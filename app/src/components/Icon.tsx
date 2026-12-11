@@ -119,6 +119,12 @@ const paths: Record<string, string> = {
   highlight: 'M15.2 3.8l5 5-9.8 9.8-5.2.6.6-5.2zM4 20h16',
   template: 'M6 3h9l4 4v14H6zM15 3v4h4M9 11h6M9 15h4',
   'chevron-left': 'M15 6l-6 6 6 6',
+  bolt: 'M13 2L4 14h7l-1 8 9-12h-7z',
+  branch: 'M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9',
+  target: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 18a6 6 0 1 0 0-12 6 6 0 0 0 0 12zM12 14a2 2 0 1 0 0-4 2 2 0 0 0 0 4z',
+  quote: 'M9 11H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3v6a4 4 0 0 1-4 4M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3v6a4 4 0 0 1-4 4',
+  annotate: 'M4 4h10v8H4zM14 14l6 6M15 20h5v-5',
+  coffee: 'M17 8h1a4 4 0 0 1 0 8h-1M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V8zM6 2v3M10 2v3M14 2v3',
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof paths | string; size?: number }) {

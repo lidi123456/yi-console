@@ -4,7 +4,11 @@ import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { ENGINE_ORIGIN, EngineNote, OWNER_SYNC_ORIGIN, splitLeadingEngineBlocks, summarizeEngineText } from './EngineNote';
 import { ContextRefBar } from './ContextRefBar';
-import { parseContextMessage } from '../contextRefs';
+import { addContextRefToChat, parseContextMessage } from '../contextRefs';
+import { ChatSearchBar } from './ChatSearchBar';
+import { getActiveFocusElement, getActivePaneOwner, initPaneFocusTracking, isSecondaryPaneEl } from '../paneFocus';
+import { RewindPopover, type RewindTarget } from './RewindPopover';
+import { SelectionQuoteBar } from './SelectionQuoteBar';
 import { parseFindingFollowUp } from '../reviewState';
 import { type ImgCtx } from '../chatImages';
 import { sessionImageCache } from '../imageCache';
@@ -67,7 +71,7 @@ const tBots = getT('bots');
 type Item =
   | { k: 'desktop'; key: string; ev: GatewayEvent }
   | { k: 'user'; key: string; seq: number; text: string; ts: number; images: ImageRef[]; origin?: string }
-  | { k: 'text'; key: string; ts: number; text: string; id?: string; ask?: AsyncAsk }
+  | { k: 'text'; key: string; seq?: number; ts: number; text: string; id?: string; ask?: AsyncAsk }
   | { k: 'thinking'; key: string; ts: number; text: string }
   | {
       k: 'tool';
@@ -223,7 +227,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
         turnStart ??= e.ts;
         break;
       case 'assistant_text':
-        items.push({ k: 'text', key, ts: e.ts, text: e.text, id: e.id });
+        items.push({ k: 'text', key, seq: e.seq, ts: e.ts, text: e.text, id: e.id });
         turnTexts.push(e.text);
         break;
       case 'async_question': {
@@ -403,6 +407,15 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
         compact.close();
         items.push({ k: 'note', key, text: t('turnCutOffByRestart'), tone: 'muted' });
         break;
+      case 'rewound':
+        compact.close();
+        items.push({
+          k: 'note',
+          key,
+          text: e.filesRestored ? t('rewoundTurnWithFiles', { turn: e.turn }) : t('rewoundTurnChatOnly', { turn: e.turn }),
+          tone: 'muted',
+        });
+        break;
       case 'compact': {
         const item = compact.onCompact(key, e);
         if (item) items.push(item);
@@ -527,7 +540,7 @@ function CopyPre({
 }
 
 /** Mobile-only plain-text selection sheet: clean text with no interactive links or cards, making partial drag-selection easy on phones */
-function SelectTextModal({ text, onClose }: { text: string; onClose: () => void }) {
+function SelectTextModal({ text, sessionId, onClose }: { text: string; sessionId?: string; onClose: () => void }) {
   useLang();
   useBack(true, onClose);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -572,6 +585,35 @@ function SelectTextModal({ text, onClose }: { text: string; onClose: () => void 
           <strong>{t('selectText')}</strong>
           <span className="muted small">{t('selectTextHint')}</span>
         </div>
+        {sessionId && (
+          <button
+            type="button"
+            className="btn small"
+            onPointerDown={(e) => e.preventDefault()}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              const payload = selected.trim() || text.trim();
+              if (!payload) return;
+              addContextRefToChat(
+                sessionId,
+                {
+                  kind: 'quote',
+                  path: 'chat',
+                  label: getT('composer')('quoteRefBadge'),
+                  quoteSource: 'chat',
+                  fromLine: 1,
+                  toLine: Math.max(1, payload.split(/\r?\n/).length),
+                  content: payload,
+                },
+                { focus: true },
+              );
+              onClose();
+            }}
+          >
+            <Icon name="quote" size={13} />
+            <span>{getT('composer')('quoteToComposer')}</span>
+          </button>
+        )}
         <button
           type="button"
           className={`btn small ${selected.trim() ? 'primary' : ''}`}
@@ -1130,7 +1172,12 @@ function MsgImage({ hostId, sessionId, img }: { hostId: string; sessionId: strin
   if (failed) return <div className="msg-img msg-img-missing">{t('imageUnavailable')}</div>;
   if (!src) return <div className="msg-img msg-img-loading" />;
   return (
-    <button className="msg-img" title={t('clickToZoomRightClick')} onClick={() => openImage(src)} onContextMenu={(e) => imageMenu(e, src)}>
+    <button
+      className="msg-img"
+      title={t('clickToZoomRightClick')}
+      onClick={() => openImage(src, { hostId, sessionId })}
+      onContextMenu={(e) => imageMenu(e, src, { target: { hostId, sessionId } })}
+    >
       <img src={src} alt="" />
     </button>
   );
@@ -2443,6 +2490,7 @@ function ModernTurnFooter({
   onBringBack,
   onSelectText,
   onSaveNote,
+  onFork,
 }: {
   it: Item & { k: 'turn' };
   latest: boolean;
@@ -2451,6 +2499,7 @@ function ModernTurnFooter({
   onBringBack?: (text: string) => void;
   onSelectText?: (text: string) => void;
   onSaveNote?: (text: string) => void;
+  onFork?: (throughSeq: number, worktree: boolean) => void;
 }) {
   useLang();
   const u = it.usage;
@@ -2507,6 +2556,24 @@ function ModernTurnFooter({
               onClick={() => onSaveNote(it.text)}
             >
               <Icon name="note" size={14} />
+            </button>
+          )}
+          {onFork && (
+            <button
+              type="button"
+              className="m-act-btn"
+              title={t('forkFromReplyHint')}
+              aria-label={t('forkFromReply')}
+              onClick={() => onFork(it.seq, false)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                openMenu(e, [
+                  { label: t('forkFromReply'), icon: 'branch', run: () => onFork(it.seq, false) },
+                  { label: t('forkIntoNewWorktree'), icon: 'git-worktree', run: () => onFork(it.seq, true) },
+                ]);
+              }}
+            >
+              <Icon name="branch" size={14} />
             </button>
           )}
           {onSelectText && (
@@ -2752,6 +2819,8 @@ export const ChatView = memo(function ChatView({
   const hideCompactCmd = info?.tool === 'claude' || info?.tool === 'codex' || info?.tool === 'cursor' || info?.tool === 'antigravity';
   const [, lang] = useLang();
   const [copiedUserKey, setCopiedUserKey] = useState<string | null>(null);
+  const [rewindTarget, setRewindTarget] = useState<RewindTarget | null>(null);
+  const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const copyUserTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
@@ -2803,6 +2872,72 @@ export const ChatView = memo(function ChatView({
   const clockOffsetMs = getHostClockOffset(hostId);
   const liveTextTruncated = [...(liveMeta?.values() ?? [])].some((m) => m.truncated);
   const liveThoughtTruncated = [...(liveThinkingMeta?.values() ?? [])].some((m) => m.truncated);
+
+  // Cmd/Ctrl+F toggles in-chat search bar when chat pane is visible and owns current focus
+  useEffect(() => {
+    if (inSubagentView) return;
+    initPaneFocusTracking();
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const onKey = (e: KeyboardEvent) => {
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      if (!mod || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'f') return;
+      const el = ref.current;
+      // Ignore hidden keep-alive panes (e.g. closed FilePanel side-chat tabs)
+      if (!el || el.offsetParent === null) return;
+      const tgt = e.target as HTMLElement | null;
+      if (tgt?.closest('.cm-editor, .xterm, .notes-shell, .modal-bg, .dlg-bg, .palette, .qo, [role="dialog"]')) return;
+      if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim, .qo-scrim, .lightbox')) return;
+      // Only block .file-panel when focus is NOT inside a side chat / review pane (.wp-side-pane)
+      const focusEl = getActiveFocusElement(tgt);
+      if (tgt?.closest('.file-panel') && !tgt?.closest('.wp-side-pane')) return;
+      if (focusEl?.closest('.file-panel') && !focusEl?.closest('.wp-side-pane')) return;
+      // Scope Cmd/Ctrl+F strictly to whichever pane currently owns focus (main vs .compare-pane vs .wp-side-pane)
+      const myPane = isSecondaryPaneEl(el);
+      const ownerPane = getActivePaneOwner(tgt);
+      if (myPane) {
+        if (ownerPane !== myPane) return;
+      } else if (ownerPane) {
+        return;
+      }
+      e.preventDefault();
+      setChatSearchOpen(true);
+    };
+    const onJump = (e: Event) => {
+      const d = (e as CustomEvent<{ sessionId?: string; seq?: number }>).detail;
+      if (!d?.seq || (d.sessionId && info?.id && d.sessionId !== info.id)) return;
+      const el = ref.current?.querySelector<HTMLElement>(`[data-seq="${d.seq}"], [data-prompt-seq="${d.seq}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.remove('chat-search-hit');
+        void el.offsetWidth;
+        el.classList.add('chat-search-hit');
+        setTimeout(() => el.classList.remove('chat-search-hit'), 1800);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('yi-console:jump-to-seq', onJump);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('yi-console:jump-to-seq', onJump);
+    };
+  }, [inSubagentView, info?.id]);
+
+  const handleFork = async (throughSeq: number, worktree: boolean) => {
+    if (!hostId || !info) return;
+    try {
+      const forked = await rpc<SessionInfo>(hostId, 'session.fork', {
+        sessionId: info.id,
+        throughSeq,
+        worktree,
+      });
+      if (forked?.id) {
+        toast(worktree ? t('forkedIntoWorktreeToast') : t('forkedSessionToast'));
+        navigate({ kind: 'session', hostId, sessionId: forked.id });
+      }
+    } catch (e) {
+      errorToast(e);
+    }
+  };
   const liveThoughtStartLocal = earliestLiveStartLocal(liveThinkingMeta, clockOffsetMs);
   const busy = info && (info.status === 'running' || info.status === 'starting');
   const isBotChat = info?.bot?.role === 'bot';
@@ -2891,6 +3026,18 @@ export const ChatView = memo(function ChatView({
     }
   };
   const canOlder = items.length > shown.length || !!hasMore;
+  // If a rewind truncated every loaded message in the current window while older turns exist on disk,
+  // automatically fetch one older page so the conversation doesn't look empty.
+  const autoOlderAfterRewindRef = useRef<number>(0);
+  useEffect(() => {
+    if (!hasMore || loadingOlder || !onLoadOlder) return;
+    const hasConversationEvent = events.some((e) => e.kind !== 'rewound' && e.kind !== 'status');
+    if (hasConversationEvent) return;
+    const lastRw = [...events].reverse().find((e) => e.kind === 'rewound');
+    if (!lastRw || autoOlderAfterRewindRef.current === lastRw.seq) return;
+    autoOlderAfterRewindRef.current = lastRw.seq;
+    onLoadOlder();
+  }, [events, hasMore, loadingOlder, onLoadOlder]);
 
   const [away, setAway] = useState(false);
   const [promptStickyVisible, setPromptStickyVisible] = useState(false);
@@ -3341,13 +3488,24 @@ export const ChatView = memo(function ChatView({
       onClick={(e) => {
         // Click an image in a reply to enlarge it
         const t = e.target as HTMLElement;
-        if (t.tagName === 'IMG' && t.closest('.md') && !t.closest('.mermaid-block')) openImage((t as HTMLImageElement).src);
+        if (t.tagName === 'IMG' && t.closest('.md') && !t.closest('.mermaid-block')) {
+          openImage((t as HTMLImageElement).src, hostId && info?.id ? { hostId, sessionId: info.id } : undefined);
+        }
       }}
       onContextMenu={(e) => {
         const t = e.target as HTMLElement;
-        if (t.tagName === 'IMG' && t.closest('.md') && !t.closest('.mermaid-block')) imageMenu(e, (t as HTMLImageElement).src);
+        if (t.tagName === 'IMG' && t.closest('.md') && !t.closest('.mermaid-block')) {
+          imageMenu(e, (t as HTMLImageElement).src, hostId && info?.id ? { target: { hostId, sessionId: info.id } } : undefined);
+        }
       }}
     >
+      <ChatSearchBar
+        open={chatSearchOpen}
+        onClose={() => setChatSearchOpen(false)}
+        containerRef={ref}
+        contentRev={`${events.length}:${lastEventSeq}:${shown.length}:${liveText.length}`}
+      />
+      {!inSubagentView && <SelectionQuoteBar containerRef={ref} sessionId={info?.id} source="chat" />}
       {syncFloat && (
         <div
           className={`chat-sync-float-anchor${hasStickyPromptBar ? ' under-prompt' : ''}`}
@@ -3427,9 +3585,34 @@ export const ChatView = memo(function ChatView({
               const followUp = parseFindingFollowUp(parsed.text);
               const shownText = followUp.text;
               const canReedit = !!onReedit && !!(shownText.trim() || parsed.refs.length > 0 || it.images.length > 0);
+              const canRewind = !busy && !inSubagentView && !!hostId && !!info && info.mode === 'structured' && !info.sideChat && !info.review && !info.bot;
               const isUserCopied = copiedUserKey === it.key;
               const userActionButtons = () => (
                 <>
+                  {canRewind && (
+                    <button
+                      type="button"
+                      className="m-act-btn"
+                      title={t('rewindToHere')}
+                      aria-label={t('rewindToHere')}
+                      onClick={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const covered = (info?.checkpoints ?? []).filter((c) => c.userSeq >= it.seq);
+                        const ckpt =
+                          covered.find((c) => c.userSeq === it.seq) ??
+                          covered[0];
+                        setRewindTarget({
+                          seq: it.seq,
+                          preview: shownText.trim().slice(0, 140),
+                          checkpoint: ckpt,
+                          checkpoints: covered,
+                          anchorRect: rect,
+                        });
+                      }}
+                    >
+                      <Icon name="undo" size={13} />
+                    </button>
+                  )}
                   {canReedit && (
                     <button
                       type="button"
@@ -3469,6 +3652,7 @@ export const ChatView = memo(function ChatView({
                 <div
                   key={ownerSplit && !isBotChat ? undefined : it.key}
                   data-key={it.key}
+                  data-seq={it.seq}
                   data-prompt-seq={it.seq}
                   className="msg-user"
                 >
@@ -3524,7 +3708,7 @@ export const ChatView = memo(function ChatView({
                 if (pendingOutside) return null;
               }
               return (
-                <div key={it.key} data-key={it.key} className="tl tl-text msg-assistant">
+                <div key={it.key} data-key={it.key} data-seq={it.seq} className="tl tl-text msg-assistant">
                   <span className="tl-dot" />
                   <Markdown text={it.text} />
                 </div>
@@ -3546,6 +3730,7 @@ export const ChatView = memo(function ChatView({
                   onOpenTurnDiff={onOpenTurnDiff}
                   onBringBack={onBringBack}
                   onSelectText={setSelectingText}
+                  onFork={!inSubagentView && hostId && info && info.mode === 'structured' && !info.sideChat && !info.review && !info.bot ? handleFork : undefined}
                   onSaveNote={(replyText) => {
                     const src = effectiveNotesSrc() ?? '';
                     const linkHost = hostId ? (src ? unmapHost(src, hostId) ?? hostId : hostId) : undefined;
@@ -3652,7 +3837,8 @@ export const ChatView = memo(function ChatView({
         )}
       </div>
     </div>
-    {selectingText !== null && createPortal(<SelectTextModal text={selectingText} onClose={() => setSelectingText(null)} />, document.body)}
+    {selectingText !== null && createPortal(<SelectTextModal text={selectingText} sessionId={info?.id} onClose={() => setSelectingText(null)} />, document.body)}
+    {rewindTarget && hostId && info && createPortal(<RewindPopover hostId={hostId} sessionId={info.id} target={rewindTarget} onClose={() => setRewindTarget(null)} />, document.body)}
     </SubagentCtx.Provider>
     </DesktopCtx.Provider>
     </ImgContext.Provider>

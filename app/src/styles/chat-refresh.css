@@ -291,10 +291,9 @@
 }
 
 .composer-wrap > .composer-sheets {
-  margin: 0 10px -8px;
+  margin: 0 2px 8px;
   border: 1px solid var(--border);
-  border-bottom: none;
-  border-radius: 12px 12px 0 0;
+  border-radius: 12px;
   overflow: hidden;
   background: var(--chat-sheet-bg);
   position: relative;
@@ -314,19 +313,6 @@
   border: none;
   border-radius: 0;
   background: var(--chat-sheet-bg);
-}
-
-.composer-wrap > .composer-sheets > .bg-tasks:last-child:not(.open) > .bg-tasks-head,
-.composer-wrap > .composer-sheets > .bg-tasks:last-child.open > .bg-task:last-child > .bg-task-row:last-child {
-  padding-bottom: 14px;
-}
-
-.composer-wrap > .composer-sheets > .bg-tasks:last-child.open > .bg-task:last-child > .bg-output:last-child {
-  margin-bottom: 14px;
-}
-
-.composer-wrap > .composer-sheets > .bg-tasks.plan-dock:last-child.open {
-  padding-bottom: 10px;
 }
 
 .composer-wrap > .composer-sheets > .queue {
@@ -353,10 +339,6 @@
 
 .composer-wrap > .composer-sheets > .queue .queue-item.drop {
   box-shadow: inset 0 2px 0 var(--accent);
-}
-
-.composer-wrap > .composer-sheets > .queue:last-child > :last-child {
-  padding-bottom: 14px;
 }
 
 .composer {
@@ -602,7 +584,7 @@
     margin-top: 10px;
   }
   .composer-wrap > .composer-sheets {
-    margin: 0 6px -8px;
+    margin: 0 0 8px;
   }
   .chat.modern .msg-user-actions {
     height: auto;

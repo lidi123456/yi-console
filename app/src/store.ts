@@ -746,6 +746,13 @@ function addEvents(
       const parsed = parseSessionKey(key);
       if (parsed) deleteSessionDiskCache(parsed[0], parsed[1]);
     },
+    onRewind: () => {
+      deleteChatScrollState(key);
+      deleteReviewPaneState(key);
+      persistedFingerprints.delete(key);
+      const parsed = parseSessionKey(key);
+      if (parsed) deleteSessionDiskCache(parsed[0], parsed[1]);
+    },
   });
   if (res.diffChanged) d.diffVersion++;
   clearResolvedCatchUpState(key, d);
@@ -773,6 +780,13 @@ function addSnapshotEvents(
       dismissComposerReedit(key);
       deleteChatScrollState(key);
       deleteReviewPaneState(key);
+      const parsed = parseSessionKey(key);
+      if (parsed) deleteSessionDiskCache(parsed[0], parsed[1]);
+    },
+    onRewind: () => {
+      deleteChatScrollState(key);
+      deleteReviewPaneState(key);
+      persistedFingerprints.delete(key);
       const parsed = parseSessionKey(key);
       if (parsed) deleteSessionDiskCache(parsed[0], parsed[1]);
     },
@@ -1386,7 +1400,8 @@ function reportLang(hostId: string) {
 function isMainSessionVisible(hostId: string, sessionId: string): boolean {
   const v = state.view;
   const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
-  return visible && v.kind === 'session' && v.hostId === hostId && v.sessionId === sessionId;
+  if (!visible) return false;
+  return (v.kind === 'session' && v.hostId === hostId && v.sessionId === sessionId) || isChildSessionVisible(hostId, sessionId);
 }
 
 export async function refreshSessions(hostId: string) {
@@ -1406,6 +1421,7 @@ export async function refreshSessions(hostId: string) {
     }
     if (seenNow.length) markSeen(seenNow);
     setState((s) => ({ sessions: { ...s.sessions, [hostId]: list } }));
+    tryRestoreLastSession(hostId, list);
     for (const x of list) {
       const k = skey(hostId, x.id);
       const cached = sessionData.get(k);
@@ -1534,11 +1550,11 @@ export function invalidateSnippets(hostId: string) {
 let toastId = 1;
 
 /** Shows a toast. A 'loading' toast stays until dismissed; the returned function removes it. info/error auto-dismiss. */
-export function toast(text: string, kind: Toast['kind'] = 'info', action?: Toast['action']): () => void {
+export function toast(text: string, kind: Toast['kind'] = 'info', action?: Toast['action'], durationMs?: number): () => void {
   const t: Toast = { id: toastId++, text, kind, action };
   setState((s) => ({ toasts: [...s.toasts.slice(-3), t] }));
   const close = () => setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== t.id) }));
-  if (kind !== 'loading') setTimeout(close, kind === 'error' ? 8000 : action ? 6000 : 4000);
+  if (kind !== 'loading') setTimeout(close, durationMs ?? (kind === 'error' ? 8000 : action ? 6000 : 4000));
   return close;
 }
 
@@ -2056,7 +2072,81 @@ export function toggleSidebar() {
   }
 }
 
+const LAST_SESSION_KEY = 'yi-console-last-session';
+const RESTORE_LAST_VIEW_KEY = 'yi-console-restore-last-view';
+const KEEP_AWAKE_MODE_KEY = 'yi-console-keep-awake';
+let startupRestoreAttempted = false;
+
+export type KeepAwakeMode = 'agent' | 'on' | 'off';
+
+export function getRestoreLastView(): boolean {
+  try {
+    return localStorage.getItem(RESTORE_LAST_VIEW_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+export function setRestoreLastView(enabled: boolean) {
+  try {
+    localStorage.setItem(RESTORE_LAST_VIEW_KEY, enabled ? '1' : '0');
+  } catch { /* ignore */ }
+}
+
+export function getKeepAwakeMode(): KeepAwakeMode {
+  try {
+    const v = localStorage.getItem(KEEP_AWAKE_MODE_KEY);
+    if (v === 'on' || v === 'off' || v === 'agent') return v;
+  } catch { /* ignore */ }
+  return 'agent';
+}
+
+export function setKeepAwakeMode(mode: KeepAwakeMode) {
+  try {
+    localStorage.setItem(KEEP_AWAKE_MODE_KEY, mode);
+    window.dispatchEvent(new CustomEvent('yi-console:keep-awake-changed', { detail: mode }));
+  } catch { /* ignore */ }
+}
+
+function readSavedLastSession(): SessionRef | null {
+  try {
+    const raw = localStorage.getItem(LAST_SESSION_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj.hostId === 'string' && typeof obj.sessionId === 'string') {
+      return { hostId: obj.hostId, sessionId: obj.sessionId };
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function saveLastSession(ref: SessionRef) {
+  try {
+    localStorage.setItem(LAST_SESSION_KEY, JSON.stringify(ref));
+  } catch { /* ignore */ }
+}
+
+function tryRestoreLastSession(hostId: string, list: SessionInfo[]) {
+  if (startupRestoreAttempted || !getRestoreLastView()) return;
+  if (state.view.kind !== 'new' || past.length > 0) {
+    startupRestoreAttempted = true;
+    return;
+  }
+  const saved = readSavedLastSession();
+  if (!saved) {
+    startupRestoreAttempted = true;
+    return;
+  }
+  if (saved.hostId !== hostId) return;
+  const hit = list.find((s) => s.id === saved.sessionId && isHostSession(s));
+  startupRestoreAttempted = true;
+  if (hit) {
+    replaceView({ kind: 'session', hostId, sessionId: hit.id });
+  }
+}
+
 export function navigate(view: View) {
+  startupRestoreAttempted = true;
   let next = normalizeView(view);
   if (next.kind === 'session') {
     const resolved = resolveChildSession(next.hostId, next.sessionId);
@@ -2122,6 +2212,7 @@ function show(view: View, opts?: { skipPrevSeen?: boolean }) {
     const cur = sessionData.get(nextKey);
     if (cur) touchSession(nextKey, cur);
     recentSessions = recordSessionVisit(recentSessions, { hostId: view.hostId, sessionId: view.sessionId });
+    saveLastSession({ hostId: view.hostId, sessionId: view.sessionId });
   }
   if (!isSettingsView(view)) {
     lastNonSettingsView = view;
@@ -2582,8 +2673,10 @@ function onNotification(hostId: string, method: string, p: any) {
       const sideChat = !!(sess?.sideChat ?? p.sideChat ?? isReview);
       const viewingParent = v.kind === 'session' && v.hostId === hostId && !!parentId && v.sessionId === parentId;
       const viewingStandaloneSide = sideChat && !parentId && isChildSessionVisible(hostId, p.sessionId);
+      const viewingCompareOrEmbedded = isChildSessionVisible(hostId, p.sessionId);
       const viewing =
         viewingStandaloneSide ||
+        viewingCompareOrEmbedded ||
         (v.kind === 'session' &&
           v.hostId === hostId &&
           (v.sessionId === p.sessionId || (viewingParent && isChildSessionVisible(hostId, p.sessionId))));

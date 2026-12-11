@@ -566,16 +566,17 @@
   width: 15px;
   height: 15px;
   margin-top: 2px;
+  background: transparent;
   border: 1.5px solid var(--border-2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--bg);
 }
-.q-mark.dot {
+.q-mark.is-radio {
   border-radius: 50%;
 }
-.q-mark.box {
+.q-mark.is-box {
   border-radius: 4px;
 }
 .q-opt.on .q-mark {
@@ -602,6 +603,7 @@
 }
 .q-actions {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
 }

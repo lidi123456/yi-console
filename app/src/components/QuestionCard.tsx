@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getLocaleResource, getT, trErr, trKey, useLang } from '../i18n';
+import { getActivePaneOwner, initPaneFocusTracking, isSecondaryPaneEl } from '../paneFocus';
 import type { ErrorDetail } from '../rpcError';
 import type { Question, QuestionAnswer, QuestionOption } from '../types';
 import { Icon } from './Icon';
@@ -62,6 +63,7 @@ export function QuestionCard({
   const [draft, setDraft] = useState<Draft>({});
   const [busy, setBusy] = useState(false);
   const [folded, setFolded] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
   const shownTitle = displayTitle(title, titleDetail);
 
   if (resolved) return <Resolved title={shownTitle} questions={questions} resolved={resolved} />;
@@ -89,8 +91,62 @@ export function QuestionCard({
   const submit = () =>
     run(() => onSubmit?.(questions.map((q) => ({ questionId: q.id, selected: get(q).selected, text: get(q).text.trim() || undefined }))));
 
+  const keyStateRef = useRef({ questions, answered, pick, ready, submit });
+  keyStateRef.current = { questions, answered, pick, ready, submit };
+
+  // Keyboard 1..9 quick option selection & Enter submit when focus is outside modals, editors, and other interactive controls
+  useEffect(() => {
+    if (resolved || folded || busy) return;
+    initPaneFocusTracking();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (e.key !== 'Enter' && (e.key < '1' || e.key > '9')) return;
+      const card = cardRef.current;
+      if (!card || card.offsetParent === null) return;
+      if (document.querySelector('.modal-bg, .dlg-bg, .ctx-menu, .palette-scrim, .qo-scrim, .rewind-pop, .lightbox, [role="dialog"]')) return;
+      const tgt = e.target as HTMLElement | null;
+      if (tgt) {
+        if (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.tagName === 'SELECT' || tgt.isContentEditable) return;
+        const inCard = card.contains(tgt);
+        if (!inCard && tgt.closest('.term-panel, .sidebar, .notes-shell, button, a')) return;
+        if (!inCard && tgt.closest('.file-panel') && !tgt.closest('.wp-side-pane')) return;
+        if (e.key === 'Enter' && (tgt.tagName === 'BUTTON' || tgt.tagName === 'A')) return;
+      }
+      // Scope shortcuts strictly to the pane owning focus (main vs .compare-pane vs .wp-side-pane)
+      const myPane = isSecondaryPaneEl(card);
+      const ownerPane = getActivePaneOwner(tgt);
+      if (myPane) {
+        if (ownerPane !== myPane && !(tgt && card.contains(tgt))) return;
+      } else if (ownerPane) {
+        return;
+      }
+      // If multiple visible pending question cards coexist in the same pane, only the last one handles shortcuts
+      const scopeRoot = myPane ?? card.closest<HTMLElement>('.chat, .session-view') ?? document.body;
+      const visiblePending = Array.from(scopeRoot.querySelectorAll<HTMLElement>('[data-pending-question="1"]')).filter(
+        (el) => el.offsetParent !== null && isSecondaryPaneEl(el) === myPane,
+      );
+      if (visiblePending.length > 0 && visiblePending[visiblePending.length - 1] !== card) return;
+      const cur = keyStateRef.current;
+      if (e.key >= '1' && e.key <= '9') {
+        const idx = Number(e.key) - 1;
+        const targetQ =
+          cur.questions.find((q) => !cur.answered(q) && q.options.length > 0) ??
+          cur.questions.find((q) => q.options.length > 0);
+        if (targetQ && idx < targetQ.options.length) {
+          e.preventDefault();
+          cur.pick(targetQ, targetQ.options[idx].id);
+        }
+      } else if (e.key === 'Enter' && !e.shiftKey && cur.ready) {
+        e.preventDefault();
+        void cur.submit();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [resolved, folded, busy]);
+
   return (
-    <div className={`q-card ${compact ? 'compact' : ''} ${folded ? 'folded' : ''}`} role="group" aria-label={shownTitle}>
+    <div ref={cardRef} data-pending-question="1" className={`q-card ${compact ? 'compact' : ''} ${folded ? 'folded' : ''}`} role="group" aria-label={shownTitle}>
       <div className="q-head" onClick={compact ? () => setFolded(!folded) : undefined}>
         <Icon name="chat" size={15} />
         <span className="q-title">{shownTitle}</span>
@@ -124,7 +180,7 @@ export function QuestionCard({
               </div>
               {q.options.length > 0 && (
                 <div className="q-options" role={q.multiSelect ? 'group' : 'radiogroup'}>
-                  {q.options.map((o) => {
+                  {q.options.map((o, oi) => {
                     const on = cur.selected.includes(o.id);
                     return (
                       <button
@@ -135,11 +191,12 @@ export function QuestionCard({
                         className={`q-opt ${on ? 'on' : ''}`}
                         onClick={() => pick(q, o.id)}
                       >
-                        <span className={`q-mark ${q.multiSelect ? 'box' : 'dot'}`}>{on && <Icon name="check" size={11} />}</span>
+                        <span className={`q-mark ${q.multiSelect ? 'is-box' : 'is-radio'}`}>{on && <Icon name="check" size={11} />}</span>
                         <span className="q-opt-body">
                           <span className="q-opt-label">{optionText(o)}</span>
                           {o.description && <span className="q-opt-desc">{o.description}</span>}
                         </span>
+                        {oi < 9 && <kbd className="q-opt-kbd hide-mobile">{oi + 1}</kbd>}
                       </button>
                     );
                   })}
@@ -162,6 +219,11 @@ export function QuestionCard({
         })}
       </div>
       <div className="q-actions">
+        {questions.some((q) => q.options.length > 0) && (
+          <span className="q-kbd-hint muted small hide-mobile">
+            {t('kbdSelectHint', { max: Math.min(9, Math.max(...questions.map((q) => q.options.length))) })}
+          </span>
+        )}
         {onSkip && (
           <button className="btn small" disabled={busy} onClick={() => run(onSkip)}>
             {t('skip')}

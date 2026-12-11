@@ -13,5 +13,6 @@
   "skipped": "Skipped",
   "unanswered": "(Unanswered)",
   "listSep": ", ",
-  "multiSelectHints": "multi,select all,choose all,multiple"
+  "multiSelectHints": "multi,select all,choose all,multiple",
+  "kbdSelectHint": "Press 1–{{max}} to select · Enter to submit"
 }

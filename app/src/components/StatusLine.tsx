@@ -38,6 +38,8 @@ export const TEMPLATE_VARS = ['model', 'context', 'tokens', 'cost', 'lastTurn', 
 const GIT_KEYS = ['branch', 'dirty', 'changed', 'ahead', 'behind'];
 const COMPACT_LOCAL_KEYS = new Set(['model', 'context', 'tokens', 'cost', 'lastTurn', 'account', 'tool', 'status']);
 const COMPACT_DEFAULT_ITEMS = ['model', 'context', 'tokens', 'cost', 'lastTurn'];
+/** Fields already visible in the desktop session header + composer toolbar (suppressed below composer to reduce noise). */
+const DESKTOP_DEDUPE_KEYS = new Set(['model', 'context', 'branch', 'tokens', 'cost']);
 
 // ---------- Host settings cache: fetched once per host, invalidated when the settings page saves ----------
 
@@ -219,12 +221,15 @@ export function StatusLine({
   events,
   compact = false,
   reserveSpace = false,
+  desktopDedupe = false,
 }: {
   hostId: string;
   info: SessionInfo;
   events: HubEvent[];
   compact?: boolean;
   reserveSpace?: boolean;
+  /** Hide default fields already shown in the desktop header/composer unless an error, custom command, or extra field is present. */
+  desktopDedupe?: boolean;
 }) {
   useLang();
   const [cfg, setCfg] = useState<StatusLineSettings | null>(null);
@@ -326,7 +331,8 @@ export function StatusLine({
   } else if (cfg.template.trim()) {
     builtin = cfg.template.replace(/\{(\w+)\}/g, (_, k: string) => v[k] ?? `{${k}}`);
   } else {
-    builtin = cfg.items
+    const itemsToShow = desktopDedupe ? cfg.items.filter((id) => !DESKTOP_DEDUPE_KEYS.has(id)) : cfg.items;
+    builtin = itemsToShow
       .map((id) => itemText(id, v, git))
       .filter(Boolean)
       .join('  ·  ');
@@ -336,7 +342,7 @@ export function StatusLine({
   const showCmd = !compact && !!cmd?.text && !cfg.template.includes('{command}');
   const showErr = !compact && !!err && !showCmd;
   if (!builtin.trim() && !showCmd && !showErr) {
-    if ((reserveSpace || compact) && hasConfiguredFields) {
+    if ((reserveSpace || compact) && !desktopDedupe && hasConfiguredFields) {
       return <div className="status-line status-line-empty" aria-hidden="true" />;
     }
     return null;

@@ -342,7 +342,7 @@ export function resolveWaitingSince(params: {
   }
   for (let i = params.events.length - 1; i >= 0; i--) {
     const e = params.events[i];
-    if (e.kind === 'turn_end' || e.kind === 'cleared' || e.kind === 'interrupted') break;
+    if (e.kind === 'turn_end' || e.kind === 'cleared' || e.kind === 'rewound' || e.kind === 'interrupted') break;
     if (e.seq > 0 && typeof e.ts === 'number' && e.ts > 0) {
       if (anchorServerTs === null || e.ts > anchorServerTs) {
         anchorServerTs = e.ts;
@@ -786,7 +786,14 @@ function isLiveSegmentSuperseded(
 export function applyEventsToStream(
   d: SessionStreamState,
   evs: HubEvent[],
-  opts?: { authoritative?: boolean; sinceSeq?: number; reset?: boolean; replay?: boolean; onClear?: () => void },
+  opts?: {
+    authoritative?: boolean;
+    sinceSeq?: number;
+    reset?: boolean;
+    replay?: boolean;
+    onClear?: () => void;
+    onRewind?: () => void;
+  },
 ): { changed: boolean; diffChanged: boolean; gapDetected: boolean } {
   if (evs.length === 0) return { changed: false, diffChanged: false, gapDetected: false };
   const recordPending = !opts?.authoritative && !opts?.replay;
@@ -912,6 +919,45 @@ export function applyEventsToStream(
     if (postUsers.length > 0) {
       d.userMessages = mergeUserMessages(d.userMessages, postUsers, d.clearSeq);
     }
+    const rewoundEvents = d.events.filter((e): e is Extract<HubEvent, { kind: 'rewound' }> => e.kind === 'rewound');
+    if (rewoundEvents.length > 0) {
+      let anyDropped = false;
+      const incomingRewind = evs.some((e) => e.kind === 'rewound' && e.seq > d.clearSeq);
+      // Apply all `rewound` markers in chronological ascending seq order so multi-rewind backlogs never resurrect earlier turns.
+      for (const rw of rewoundEvents) {
+        const hadDropped = d.events.some((e) => e.seq >= rw.toSeq && e.seq < rw.seq);
+        if (hadDropped) {
+          anyDropped = true;
+          const kept: HubEvent[] = [];
+          for (const e of d.events) {
+            if (e.seq >= rw.toSeq && e.seq < rw.seq) {
+              d.seqs.delete(e.seq);
+              continue;
+            }
+            kept.push(e);
+          }
+          d.events = kept;
+        }
+        d.userMessages = d.userMessages.filter((um) => um.seq < rw.toSeq || um.seq > rw.seq);
+        if (rw.toSeq <= 1) {
+          d.hasMore = false;
+        }
+        // Only bridge `contiguousSeq` across the truncated seq hole when no gap existed before `rw.toSeq`.
+        if (d.contiguousSeq >= rw.toSeq - 1 || d.events.length === 0 || (d.events[0]?.seq ?? 0) >= rw.seq) {
+          if (rw.seq > d.contiguousSeq) d.contiguousSeq = rw.seq;
+        }
+      }
+      if (anyDropped) {
+        diffChanged = true;
+        d.resetEpoch++;
+        clearAllLive(d);
+        d.livePlaceholderSeq = null;
+        d.pendingLiveDeltas = [];
+      }
+      if (anyDropped || incomingRewind) {
+        opts?.onRewind?.();
+      }
+    }
   }
 
   if (opts?.authoritative && (opts.reset || opts.sinceSeq == null || opts.sinceSeq <= d.contiguousSeq)) {
@@ -939,6 +985,7 @@ export function applySnapshotToStream(
     infoStatus?: string;
     infoLastSeq?: number;
     onClear?: () => void;
+    onRewind?: () => void;
   },
 ): { changed: boolean; diffChanged: boolean; gapDetected: boolean } {
   let changed = false;
@@ -997,13 +1044,14 @@ export function applySnapshotToStream(
     reset: opts.reset,
     replay: true,
     onClear: opts.onClear,
+    onRewind: opts.onRewind,
   });
   changed = changed || snapRes.changed;
   diffChanged = diffChanged || snapRes.diffChanged;
 
   const trailRes =
     trailingEvents.length > 0
-      ? applyEventsToStream(d, trailingEvents, { replay: true, onClear: opts.onClear })
+      ? applyEventsToStream(d, trailingEvents, { replay: true, onClear: opts.onClear, onRewind: opts.onRewind })
       : { changed: false, diffChanged: false, gapDetected: false };
   changed = changed || trailRes.changed;
   diffChanged = diffChanged || trailRes.diffChanged;

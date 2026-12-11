@@ -70,6 +70,23 @@ export function QueueList({
     }
   };
   const n = queued.length;
+  const toolSupportsSteer =
+    info.status === 'running' &&
+    (info.tool === 'claude' ||
+      info.tool === 'codex' ||
+      info.tool === 'antigravity' ||
+      info.tool === 'qoder' ||
+      info.tool === 'codebuddy' ||
+      info.tool === 'kiro');
+  const isAcpSteerTool =
+    info.tool === 'antigravity' || info.tool === 'qoder' || info.tool === 'codebuddy' || info.tool === 'kiro';
+  const canSteerItem = (q: (typeof queued)[number]): boolean => {
+    if (!toolSupportsSteer) return false;
+    const plain = parseContextMessage(q.text).text;
+    if (isAcpSteerTool && plain.trimStart().startsWith('/')) return false;
+    if (info.tool === 'kiro' && (q.images > 0 || !plain.trim())) return false;
+    return true;
+  };
   if (n === 0) {
     // Cut off by a restart with nothing queued: continue that turn, or leave it
     return (
@@ -108,6 +125,19 @@ export function QueueList({
           </button>
         </div>
       )}
+      {n >= 1 && (
+        <div className="queue-head-bar">
+          <span className="queue-head-title muted small">
+            <Icon name="clock" size={12} />
+            <span>{t('queueHeaderStatus', { n })}</span>
+          </span>
+          {n >= 2 && (
+            <button type="button" className="btn small" onClick={() => act({ action: 'mergeAll' })} title={t('mergeAllQueuedHint')}>
+              {t('mergeAllQueued')}
+            </button>
+          )}
+        </div>
+      )}
       {queued.map((q, i) => {
         const parsed = parseContextMessage(q.text);
         const startEdit = () => setEditing({ id: q.id, text: parsed.text, refs: parsed.refs });
@@ -137,6 +167,7 @@ export function QueueList({
             <span className="queue-grip hide-mobile" title={t('dragToReorder')}>
               <Icon name="grip" size={14} />
             </span>
+            <span className="queue-idx mono">#{i + 1}</span>
             {editing?.id === q.id ? (
               <textarea
                 className="queue-edit"
@@ -169,9 +200,16 @@ export function QueueList({
                 <Icon name="up" size={14} />
               </button>
             )}
-            <button className="btn small" title={t('interruptCurrentTurnAndSend')} onClick={() => act({ id: q.id, action: 'sendNow' })}>
-              {t('sendNow')}
-            </button>
+            {canSteerItem(q) ? (
+              <button className="btn small queue-steer-btn" title={t('steerQueuedHint')} onClick={() => act({ id: q.id, action: 'steer' })}>
+                <Icon name="bolt" size={12} />
+                {t('steerNow')}
+              </button>
+            ) : (
+              <button className="btn small" title={t('interruptCurrentTurnAndSend')} onClick={() => act({ id: q.id, action: 'sendNow' })}>
+                {t('sendNow')}
+              </button>
+            )}
             {i === 0 && !paused && (
               <button className="icon-btn" title={t('pauseQueue')} onClick={() => act({ action: 'pause' })}>
                 <Icon name="pause" size={14} />

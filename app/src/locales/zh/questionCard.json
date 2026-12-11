@@ -13,5 +13,6 @@
   "skipped": "已跳过",
   "unanswered": "（未回答）",
   "listSep": "、",
-  "multiSelectHints": "多选,可多选,多项,multi"
+  "multiSelectHints": "多选,可多选,多项,multi",
+  "kbdSelectHint": "按 1–{{max}} 选择 · Enter 提交"
 }

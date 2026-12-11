@@ -68,6 +68,7 @@ export interface BrowserBookmark {
 }
 export type SessionMode = 'structured' | 'terminal';
 export type SessionStatus = 'starting' | 'idle' | 'running' | 'waiting-permission' | 'exited' | 'error';
+export type SendDelivery = 'auto' | 'queue' | 'steer';
 
 export interface Usage {
   inputTokens: number;
@@ -115,6 +116,8 @@ export interface SessionInfo {
   backgroundTasks?: BackgroundTask[];
   /** Terminal opened in the session page's bottom panel: the chat session it belongs to; not listed separately in the sidebar etc. */
   parentId?: string;
+  /** Workspace / worktree directory for a shared bottom-panel terminal (survives individual chat session switches & deletes) */
+  workspaceDir?: string | null;
   /** True when this child session (`parentId` set) is a hidden side chat */
   sideChat?: boolean;
   /** Number of user messages already in the tool session when switching from chat to terminal (switching back only imports the ones after) */
@@ -206,9 +209,9 @@ export interface BotLink {
   clientId?: string;
 }
 
-/** Ordinary top-level host session: neither a bottom-panel terminal (`parentId`) nor a Bot / Bot-task session (`bot`) */
+/** Ordinary top-level host session: neither a bottom-panel terminal (`parentId`/`workspaceDir`) nor a Bot / Bot-task session (`bot`) */
 export function isHostSession(s: SessionInfo): boolean {
-  return !s.parentId && !s.bot && !s.sideChat;
+  return !s.parentId && !s.workspaceDir && !s.bot && !s.sideChat;
 }
 
 /** Hidden child side chat or AI code review session attached to a parent session */
@@ -666,6 +669,8 @@ export type EventBody =
   | { kind: 'system'; text: string; detail?: ErrorDetail | null }
   /** /clear: all events before this one have been deleted on yi-agentd */
   | { kind: 'cleared' }
+  /** session.rewind: events from toSeq onward were truncated; optional filesRestored & undoRef */
+  | { kind: 'rewound'; toSeq: number; turn: number; filesRestored: boolean; undoRef?: string | null }
   /** Continue with another tool: `to` in the original session (the work went to sessionId), else in the new one */
   | { kind: 'handoff'; sessionId: string; tool: ToolKind; to: boolean }
   | {

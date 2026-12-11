@@ -18,6 +18,25 @@ function openRef(r: ContextRef, hostId?: string, sessionId?: string, cwd?: strin
     navigate({ kind: 'notes', vaultId: r.vaultId, path: r.path });
     return;
   }
+  if (r.kind === 'quote') {
+    if (r.quoteSeq) {
+      window.dispatchEvent(new CustomEvent('yi-console:jump-to-seq', { detail: { sessionId, seq: r.quoteSeq } }));
+    } else if (hostId && sessionId && r.quoteSource === 'file' && r.path) {
+      let p = filePath(r.path, cwd);
+      if (/^[a-zA-Z]:[\\/]/.test(p)) p = p.replace(/\//g, '\\');
+      openFileInPanel(hostId, sessionId, p, { line: r.fromLine, endLine: r.toLine });
+    }
+    return;
+  }
+  if (r.kind === 'paste') return;
+  if (r.kind === 'dom') {
+    if (hostId && sessionId && r.sourceFile) {
+      let p = filePath(r.sourceFile, cwd);
+      if (/^[a-zA-Z]:[\\/]/.test(p)) p = p.replace(/\//g, '\\');
+      openFileInPanel(hostId, sessionId, p, { line: r.sourceLine || 1 });
+    }
+    return;
+  }
   if (!hostId || !sessionId || r.untitled || r.kind === 'terminal') return;
   if (r.kind === 'side') {
     if (r.sideSessionId) openFileInPanel(hostId, sessionId, `side:${r.sideSessionId}`);
@@ -70,6 +89,7 @@ export function ContextRefBar({
   cwd,
   onRemove,
   onEditReview,
+  onExpandPaste,
   onSendReviews,
   onClearReviews,
   sending,
@@ -81,6 +101,7 @@ export function ContextRefBar({
   cwd?: string;
   onRemove?: (id: string) => void;
   onEditReview?: (ref: ContextRef) => void;
+  onExpandPaste?: (ref: ContextRef) => void;
   onSendReviews?: () => void;
   onClearReviews?: () => void;
   sending?: boolean;
@@ -107,6 +128,9 @@ export function ContextRefBar({
         : []),
       ...(canOpen && r.kind === 'review' && r.sideSessionId
         ? [{ label: t('openReviewSideChat'), icon: 'sparkles', run: () => openFileInPanel(hostId, sessionId, `side:${r.sideSessionId}`) }]
+        : []),
+      ...(r.kind === 'paste' && onExpandPaste
+        ? [{ label: t('expandPasteToText'), icon: 'edit', run: () => onExpandPaste(r) }]
         : []),
       ...(r.kind === 'review' && onEditReview
         ? [{ label: t('editReviewComment'), icon: 'edit', run: () => onEditReview(r) }]
@@ -158,36 +182,73 @@ export function ContextRefBar({
           const isSide = r.kind === 'side';
           const isSession = r.kind === 'session';
           const isNote = r.kind === 'note';
-          const name = isNote ? (r.label || basename(r.path)) : isTerm || isSide || isSession ? r.path : basename(r.path);
-          const clickable = isNote || (canOpen && !r.untitled && !isTerm && ((!isSide && !isSession) || !!r.sideSessionId));
+          const isQuote = r.kind === 'quote';
+          const isPaste = r.kind === 'paste';
+          const isDom = r.kind === 'dom';
+          const name = isNote
+            ? (r.label || basename(r.path))
+            : isQuote
+              ? (r.label || t('quoteRefBadge'))
+              : isPaste
+                ? (r.label || t('pasteRefBadge'))
+                : isDom
+                  ? (r.component ? `<${r.component}>` : (r.selector || r.label || t('domRefBadge')))
+                  : isTerm || isSide || isSession
+                    ? r.path
+                    : basename(r.path);
+          const clickable =
+            isNote ||
+            (isQuote && (!!r.quoteSeq || (canOpen && r.quoteSource === 'file'))) ||
+            (isPaste && !!onExpandPaste) ||
+            (isDom && canOpen && !!r.sourceFile) ||
+            (canOpen && !r.untitled && !isTerm && !isPaste && !isQuote && !isDom && ((!isSide && !isSession) || !!r.sideSessionId));
           const lineCount = Math.max(1, r.toLine - r.fromLine + 1);
           const fullLoc = isNote
             ? `${tn('notes')} · ${r.path}`
-            : isSide
-            ? `${t('sideChatRefBadge')} · ${r.path}`
-            : isSession
-              ? t('sessionRefLoc', { tool: r.comment ?? '', title: r.path })
-              : isTerm
-              ? `${r.path} · ${t('terminalLines', { n: lineCount })}${r.exitCode !== undefined ? ` · exit ${r.exitCode}` : ''}`
-              : `${r.reviewSource ? `${r.reviewSource} · ` : ''}${r.path}:${lines}${r.commit ? ` @${r.commit.slice(0, 7)}` : ''}`;
+            : isQuote
+              ? `${r.label || t('quoteRefBadge')}${r.quoteSeq ? ` #${r.quoteSeq}` : ''}`
+              : isPaste
+                ? t('pasteRefLoc', { n: lineCount, chars: r.content.length })
+                : isDom
+                  ? `${r.component ? `<${r.component}> · ` : ''}${r.sourceFile ? `${r.sourceFile}${r.sourceLine ? `:${r.sourceLine}` : ''}` : (r.selector || r.path)}`
+                  : isSide
+                    ? `${t('sideChatRefBadge')} · ${r.path}`
+                    : isSession
+                      ? t('sessionRefLoc', { tool: r.comment ?? '', title: r.path })
+                      : isTerm
+                        ? `${r.path} · ${t('terminalLines', { n: lineCount })}${r.exitCode !== undefined ? ` · exit ${r.exitCode}` : ''}`
+                        : `${r.reviewSource ? `${r.reviewSource} · ` : ''}${r.path}:${lines}${r.commit ? ` @${r.commit.slice(0, 7)}` : ''}`;
           return (
             <div
               key={r.id}
-              className={`cref-chip ${clickable ? 'clickable' : ''} ${onRemove ? 'removable' : ''} ${isReview ? 'review' : ''} ${r.reviewSource ? 'ai-review' : ''} ${isTerm ? 'terminal' : ''} ${isSide || isSession ? 'side' : ''}`}
+              className={`cref-chip ${clickable ? 'clickable' : ''} ${onRemove ? 'removable' : ''} ${isReview ? 'review' : ''} ${r.reviewSource ? 'ai-review' : ''} ${isTerm ? 'terminal' : ''} ${isSide || isSession ? 'side' : ''} ${isQuote ? 'quote' : ''} ${isPaste ? 'paste' : ''} ${isDom ? 'dom' : ''}`}
               role={clickable ? 'button' : undefined}
               tabIndex={clickable ? 0 : undefined}
               aria-label={fullLoc}
-              onClick={() => clickable && openRef(r, hostId, sessionId, cwd)}
+              onClick={() => {
+                if (isPaste && onExpandPaste) {
+                  onExpandPaste(r);
+                } else if (clickable) {
+                  openRef(r, hostId, sessionId, cwd);
+                }
+              }}
               onKeyDown={(e) => {
                 if (clickable && (e.key === 'Enter' || e.key === ' ')) {
                   e.preventDefault();
-                  openRef(r, hostId, sessionId, cwd);
+                  if (isPaste && onExpandPaste) onExpandPaste(r);
+                  else openRef(r, hostId, sessionId, cwd);
                 }
               }}
               onContextMenu={(e) => menu(e, r)}
             >
               {isNote ? (
                 <Icon name="note" size={13} />
+              ) : isQuote ? (
+                <Icon name="comment" size={13} />
+              ) : isPaste ? (
+                <Icon name="copy" size={13} />
+              ) : isDom ? (
+                <Icon name="sparkles" size={13} />
               ) : isSide ? (
                 <Icon name="sideChat" size={13} />
               ) : isSession ? (
@@ -204,6 +265,12 @@ export function ContextRefBar({
               <span className="cref-name truncate">{name}</span>
               {isNote ? (
                 <span className="cref-lines">{r.comment || tn('notes')}</span>
+              ) : isQuote ? (
+                <span className="cref-comment truncate">{r.content.replace(/\s+/g, ' ').slice(0, 48)}</span>
+              ) : isPaste ? (
+                <span className="cref-lines">{t('pasteLinesBadge', { n: lineCount })}</span>
+              ) : isDom ? (
+                <span className="cref-comment truncate">{r.comment || r.sourceFile || r.selector || ''}</span>
               ) : isSide ? (
                 r.comment ? <span className="cref-comment truncate">{r.comment}</span> : <span className="cref-lines">{t('sideChatRefBadge')}</span>
               ) : isSession ? (

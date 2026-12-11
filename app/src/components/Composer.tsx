@@ -1,7 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, hostSnippets, navigate, openNewSession, sessionInfo, toast, useStore } from '../store';
+import { errorToast, hostSnippets, navigate, openNewSession, peekSession, sessionInfo, toast, useStore } from '../store';
 import {
   addComposerUpload,
   appendComposerText,
@@ -33,7 +33,7 @@ import {
 } from '../composerState';
 import { clearSession, openFilesInPanel, showChanges } from './SessionActions';
 import { isTauri, rpc } from '../transport';
-import { TOOL_LABEL, type ImageRef, type SessionInfo, type SlashCommand, type Snippet } from '../types';
+import { TOOL_LABEL, type ImageRef, type SendDelivery, type SessionInfo, type SlashCommand, type Snippet } from '../types';
 import { fuzzyScore, isMobile, toB64 as toB64Str } from '../util';
 import { DRAG_REF, extractDroppedEntries, isMobilePlatform, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
 import { computeCaretInsertion, type FocusIntent } from '../composerFocus';
@@ -374,14 +374,19 @@ export function Composer({
     info.tool === 'qoder' ||
     info.tool === 'codebuddy' ||
     info.tool === 'kiro';
-  const steer =
-    queued.length === 0 &&
-    (info.tool === 'claude' ||
-      info.tool === 'codex' ||
-      (acpSteerTool &&
-        info.status === 'running' &&
-        !text.trimStart().startsWith('/') &&
-        (info.tool !== 'kiro' || imgs.length === 0)));
+  const canSteer =
+    info.tool === 'claude' ||
+    info.tool === 'codex' ||
+    (acpSteerTool &&
+      info.status === 'running' &&
+      !text.trimStart().startsWith('/') &&
+      (info.tool !== 'kiro' || imgs.length === 0));
+  const steer = queued.length === 0 && canSteer;
+  const histIdxRef = useRef(-1);
+  const histDraftRef = useRef('');
+  const lastPasteUndoRef = useRef<{ refId: string; pasted: string; at: number } | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressFiredRef = useRef(false);
 
   useEffect(() => {
     setDismissed('');
@@ -392,6 +397,9 @@ export function Composer({
     setSel(0);
     setCommands([]);
     setFiles(null);
+    histIdxRef.current = -1;
+    histDraftRef.current = '';
+    lastPasteUndoRef.current = null;
   }, [key]);
 
   // "Add to chat" from the workspace files: append @path to the end of the draft, and consume queued Bot prefills
@@ -717,6 +725,22 @@ export function Composer({
         icon: 'refresh',
         apply: () => (clearSlash(), rpc(hostId, 'session.compact', { sessionId: info.id }).then(() => toast(t('compactingContext')), errorToast)),
       });
+    if (info.mode !== 'terminal' && !compact && !isBotMain)
+      builtin.splice(insertIdx + 1, 0, {
+        key: 'b-fork',
+        label: 'fork',
+        desc: t('forkSessionSlashDesc'),
+        group: 'Yi Console',
+        icon: 'branch',
+        apply: () => {
+          clearSlash();
+          void rpc<SessionInfo>(hostId, 'session.fork', { sessionId: info.id })
+            .then((forked) => {
+              if (forked?.id) navigate({ kind: 'session', hostId, sessionId: forked.id });
+            })
+            .catch(errorToast);
+        },
+      });
     if (info.mode !== 'terminal')
       builtin.splice(insertIdx + 1, 0, {
         key: 'b-clear',
@@ -1004,6 +1028,7 @@ export function Composer({
     fallbackInfo: SessionInfo,
     transform?: (text: string) => string,
     afterSend?: () => void,
+    delivery: SendDelivery = 'auto',
   ) => {
     flushPendingImeToStore(from);
     const curSnap = getComposerSnapshot(from);
@@ -1073,8 +1098,9 @@ export function Composer({
         images: curImgs.map((i) => ({ mimeType: i.mimeType, data: i.data })),
         // Referenced sessions: the daemon grants yi_session read access when this message is delivered
         readSessions: sessionRefIds(curRefs),
-        // Turn still running: steer-capable tools read it on their next step; ineligible cases queue until turn end
+        // Running turns default to safe Queue; explicit Cmd/Ctrl+Enter passes Steer
         queue: true,
+        delivery,
       };
       // Direct owner messages in an active Bot chat go through `bots.send` so pending notes/memories/SOP updates
       // ride along; fall back to `session.send` when the Bot engine is offline or runs an older version.
@@ -1121,24 +1147,38 @@ export function Composer({
     }
   };
 
-  const send = () => {
+  const send = (delivery?: SendDelivery) => {
     const from = key;
     const hId = hostId;
     const sid = info.id;
     const fallbackInfo = info;
     const transform = transformSend;
     const afterSend = onAfterSend;
+    const resolvedDelivery: SendDelivery = delivery ?? (busy ? 'queue' : 'auto');
+    histIdxRef.current = -1;
+    histDraftRef.current = '';
+    lastPasteUndoRef.current = null;
     flushPendingImeToStore(from);
     const cur = getComposerSnapshot(from);
     if ((cur.reedit?.loadingImages ?? 0) > 0) return;
     // Files still uploading: spin for now; once done (and the references are in the input box) endUploadJob runs executeSend
     if (cur.pendingUploads > 0) {
       armWaitSend(from, () => {
-        void executeSend(from, hId, sid, fallbackInfo, transform, afterSend);
+        void executeSend(from, hId, sid, fallbackInfo, transform, afterSend, resolvedDelivery);
       });
       return;
     }
-    return executeSend(from, hId, sid, fallbackInfo, transform, afterSend);
+    return executeSend(from, hId, sid, fallbackInfo, transform, afterSend, resolvedDelivery);
+  };
+
+  const steerFirstQueued = async () => {
+    const first = queued[0];
+    if (!first) return;
+    try {
+      await rpc(hostId, 'session.queue', { sessionId: info.id, id: first.id, action: 'steer' });
+    } catch (e) {
+      errorToast(e);
+    }
   };
 
   /** Recall a queued message into the input box (↑ in an empty input box) */
@@ -1196,15 +1236,89 @@ export function Composer({
       cyclePerm();
       return;
     }
-    // ↑ in an empty input box: recall the last queued message for editing
-    if (e.key === 'ArrowUp' && !text && queued.length > 0) {
+    // Cmd/Ctrl+Z right after a large paste auto-collapsed into a pill: undo collapse back to plain text
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && lastPasteUndoRef.current) {
+      const undo = lastPasteUndoRef.current;
+      if (Date.now() - undo.at < 30_000 && refs.some((r) => r.id === undo.refId)) {
+        e.preventDefault();
+        lastPasteUndoRef.current = null;
+        setRefs((l) => l.filter((x) => x.id !== undo.refId));
+        insertAtCaret(undo.pasted);
+        return;
+      }
+      lastPasteUndoRef.current = null;
+    }
+    // ↑ in an empty input box: recall last queued message, else browse prior sent prompts
+    if (e.key === 'ArrowUp' && (!text || histIdxRef.current >= 0)) {
+      const el = ta.current;
+      const atStart = !el || (el.selectionStart === 0 && el.selectionEnd === 0);
+      if (!text && queued.length > 0 && histIdxRef.current < 0) {
+        e.preventDefault();
+        recallQueued(queued[queued.length - 1].id);
+        return;
+      }
+      if (atStart || histIdxRef.current >= 0) {
+        const hist = (peekSession(key)?.userMessages ?? [])
+          .filter((m) => m.origin !== 'bot-engine')
+          .map((m) => parseContextMessage(m.text).text.trim())
+          .filter(Boolean);
+        if (hist.length > 0) {
+          e.preventDefault();
+          if (histIdxRef.current < 0) {
+            histDraftRef.current = text;
+            histIdxRef.current = hist.length - 1;
+          } else if (histIdxRef.current > 0) {
+            histIdxRef.current -= 1;
+          }
+          const next = hist[histIdxRef.current] ?? '';
+          setText(next);
+          requestAnimationFrame(() => {
+            ta.current?.setSelectionRange(next.length, next.length);
+            setCaret(next.length);
+          });
+          return;
+        }
+      }
+    }
+    if (e.key === 'ArrowDown' && histIdxRef.current >= 0) {
+      const hist = (peekSession(key)?.userMessages ?? [])
+        .filter((m) => m.origin !== 'bot-engine')
+        .map((m) => parseContextMessage(m.text).text.trim())
+        .filter(Boolean);
       e.preventDefault();
-      recallQueued(queued[queued.length - 1].id);
+      if (histIdxRef.current < hist.length - 1) {
+        histIdxRef.current += 1;
+        const next = hist[histIdxRef.current] ?? '';
+        setText(next);
+        requestAnimationFrame(() => {
+          ta.current?.setSelectionRange(next.length, next.length);
+          setCaret(next.length);
+        });
+      } else {
+        histIdxRef.current = -1;
+        const restore = histDraftRef.current;
+        histDraftRef.current = '';
+        setText(restore);
+      }
+      return;
+    }
+    // Cmd/Ctrl+Enter while running: explicit mid-turn Steer (or steer queue #1 if input is empty)
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !isMobile()) {
+      e.preventDefault();
+      if (busy && canSteer) {
+        if (hasText) {
+          void send('steer');
+        } else if (queued.length > 0) {
+          void steerFirstQueued();
+        }
+      } else {
+        void send('auto');
+      }
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey && !isMobile()) {
       e.preventDefault();
-      send();
+      void send(busy ? 'queue' : 'auto');
     }
   };
 
@@ -1316,7 +1430,12 @@ export function Composer({
           <div className="attach-row">
             {imgs.map((im, i) => (
               <div key={i} className="attach" title={t('doubleClickToZoom', { name: im.name })}>
-                <img src={im.url} alt="" onDoubleClick={() => openImage(im.url)} onContextMenu={(e) => imageMenu(e, im.url)} />
+                <img
+                  src={im.url}
+                  alt=""
+                  onDoubleClick={() => openImage(im.url, { hostId, sessionId: info.id })}
+                  onContextMenu={(e) => imageMenu(e, im.url, { target: { hostId, sessionId: info.id } })}
+                />
                 <button className="attach-x" title={t('remove')} onClick={() => setImgs((cur) => cur.filter((x) => x !== im))}>
                   <Icon name="x" size={12} />
                 </button>
@@ -1346,6 +1465,10 @@ export function Composer({
             )?.trim();
             if (next) setRefs((l) => l.map((x) => (x.id === r.id ? { ...x, comment: next } : x)));
           }}
+          onExpandPaste={(r) => {
+            setRefs((l) => l.filter((x) => x.id !== r.id));
+            insertAtCaret(r.content);
+          }}
           onSendReviews={() => void send()}
           onClearReviews={() => {
             for (const r of refs) {
@@ -1364,8 +1487,8 @@ export function Composer({
               !connected
                 ? t('hostNotConnected')
                 : busy
-                  ? steer
-                    ? t('typeAFollowUpAi')
+                  ? canSteer
+                    ? t('runningQueueSteerPh', { mod: /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl' })
                     : t('typeAMessageToQueue')
                   : placeholder
                     ? placeholder
@@ -1377,6 +1500,7 @@ export function Composer({
             }
             disabled={!connected}
             onChange={(e) => {
+              histIdxRef.current = -1;
               setText(e.target.value);
               setCaret(e.target.selectionStart ?? e.target.value.length);
               onPrewarm?.();
@@ -1415,6 +1539,28 @@ export function Composer({
               if (copied && plain === copied.plain) {
                 e.preventDefault();
                 insertAtCaret(copied.ref);
+                return;
+              }
+              // Auto-collapse large multi-line / long pasted text (>=15 lines or >=1200 chars) into a compact paste pill
+              if (plain && info.mode !== 'terminal') {
+                const lines = plain.split(/\r?\n/);
+                const trimmedPlain = plain.trim();
+                const isSingleUrl = lines.length === 1 && /^https?:\/\/\S+$/i.test(trimmedPlain);
+                if (!isSingleUrl && (lines.length >= 15 || plain.length >= 1200)) {
+                  e.preventDefault();
+                  const refId = nextContextRefId();
+                  const pasteRef: ContextRef = {
+                    id: refId,
+                    kind: 'paste',
+                    path: 'paste.txt',
+                    label: t('pasteRefBadge'),
+                    fromLine: 1,
+                    toLine: lines.length,
+                    content: plain,
+                  };
+                  setRefs((cur) => [...cur, pasteRef]);
+                  lastPasteUndoRef.current = { refId, pasted: plain, at: Date.now() };
+                }
               }
             }}
             onKeyDown={onKeyDown}
@@ -1507,11 +1653,70 @@ export function Composer({
             <button className="send-btn stop" onClick={onInterrupt} title={t('stopEsc')}>
               <Icon name="stop" size={16} />
             </button>
+          ) : busy && hasText && !sending && !waitSend && !loadingReeditImages ? (
+            <div className="send-split">
+              {canSteer && !isMobile() && (
+                <button
+                  type="button"
+                  className="btn small steer-btn"
+                  disabled={!connected}
+                  onClick={() => void send('steer')}
+                  title={t('steerMidTurnHint')}
+                >
+                  <Icon name="bolt" size={13} />
+                  <span>{t('steerAction')}</span>
+                  <kbd className="send-kbd">{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘↵' : 'Ctrl↵'}</kbd>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn primary small queue-action-btn"
+                disabled={!connected}
+                onClick={() => {
+                  if (longPressFiredRef.current) {
+                    longPressFiredRef.current = false;
+                    return;
+                  }
+                  void send('queue');
+                }}
+                onTouchStart={(e) => {
+                  if (!isMobile() || !canSteer) return;
+                  longPressFiredRef.current = false;
+                  const touch = e.touches[0];
+                  const cx = touch?.clientX ?? 200;
+                  const cy = touch?.clientY ?? 300;
+                  if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = setTimeout(() => {
+                    longPressFiredRef.current = true;
+                    openMenu({ clientX: cx, clientY: cy - 88 }, [
+                      { label: t('queueAction'), icon: 'history', run: () => void send('queue') },
+                      { label: t('steerAction'), icon: 'bolt', run: () => void send('steer') },
+                    ]);
+                  }, 320);
+                }}
+                onTouchEnd={() => {
+                  if (longPressTimerRef.current) {
+                    clearTimeout(longPressTimerRef.current);
+                    longPressTimerRef.current = null;
+                  }
+                }}
+                onTouchCancel={() => {
+                  if (longPressTimerRef.current) {
+                    clearTimeout(longPressTimerRef.current);
+                    longPressTimerRef.current = null;
+                  }
+                }}
+                title={t('queueSendAfterCurrentTurn')}
+              >
+                <span>{t('queueAction')}</span>
+                {!isMobile() && <kbd className="send-kbd">↵</kbd>}
+              </button>
+            </div>
           ) : (
             <button
               className={`send-btn ${busy && !steer ? 'queue-send' : ''} ${sending || waitSend || loadingReeditImages ? 'loading' : ''}`}
               disabled={(!hasText && !uploads.length) || sending || waitSend || loadingReeditImages || !connected}
-              onClick={send}
+              onClick={() => void send(busy ? 'queue' : 'auto')}
               title={
                 loadingReeditImages
                   ? t('waitingForReeditImages')
@@ -1520,13 +1725,11 @@ export function Composer({
                     : sending
                       ? t('sending')
                       : busy
-                        ? steer
-                          ? t('sendToAiReadOn')
-                          : t('queueSendAfterCurrentTurn')
+                        ? t('queueSendAfterCurrentTurn')
                         : t('send')
               }
             >
-              {sending || waitSend || loadingReeditImages ? <span className="spinner send-spin" /> : <Icon name={busy && !steer ? 'history' : 'arrowUp'} size={18} />}
+              {sending || waitSend || loadingReeditImages ? <span className="spinner send-spin" /> : <Icon name={busy ? 'history' : 'arrowUp'} size={18} />}
             </button>
           )}
         </div>

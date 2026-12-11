@@ -4,7 +4,17 @@
 //   code / unified diff / inline review comment / terminal output, while ChatView and QueueList strip the blocks and
 //   render only compact clickable pills above the user bubble.
 
-export type ContextRefKind = 'diff' | 'code' | 'review' | 'terminal' | 'side' | 'session' | 'note';
+export type ContextRefKind =
+  | 'diff'
+  | 'code'
+  | 'review'
+  | 'terminal'
+  | 'side'
+  | 'session'
+  | 'note'
+  | 'quote'
+  | 'paste'
+  | 'dom';
 
 export interface ContextRef {
   id: string;
@@ -23,6 +33,8 @@ export interface ContextRef {
   deleted?: number;
   /** Inline review comment text when kind === 'review', short summary when kind === 'side', or tool label when kind === 'session' */
   comment?: string;
+  /** Which side of a split diff a human inline review comment was anchored on ('a' = old/left, 'b' = new/right) */
+  diffSide?: 'a' | 'b';
   /** Non-zero exit code when kind === 'terminal' (from OSC 133 triage) */
   exitCode?: number;
   /** Side chat session id when kind === 'side' or 'review' (allows clicking the pill to reopen that side chat tab), or the
@@ -34,10 +46,22 @@ export interface ContextRef {
   reviewFindingId?: string;
   /** Vault id when kind === 'note' */
   vaultId?: string;
-  /** Display title when kind === 'note' */
+  /** Display title when kind === 'note', 'quote', 'paste', or 'dom' */
   label?: string;
-  /** Unified diff hunk (for 'diff' / 'review'), raw selected lines (for 'code' / 'terminal'), side chat conclusion markdown, or
-   *  the daemon's budgeted session digest (for 'session'), or note markdown (for 'note') */
+  /** Originating message seq when kind === 'quote' (clicking scrolls back to that message) */
+  quoteSeq?: number;
+  /** Source kind when kind === 'quote' ('chat' | 'file') */
+  quoteSource?: 'chat' | 'file';
+  /** CSS selector when kind === 'dom' */
+  selector?: string;
+  /** React/Vue component name when kind === 'dom' */
+  component?: string;
+  /** Source file path when kind === 'dom' */
+  sourceFile?: string;
+  /** Source line number when kind === 'dom' */
+  sourceLine?: number;
+  /** Unified diff hunk (for 'diff' / 'review'), raw selected lines (for 'code' / 'terminal' / 'quote' / 'paste'), side chat conclusion markdown, or
+   *  the daemon's budgeted session digest (for 'session'), note markdown (for 'note'), or DOM/CSS metadata (for 'dom') */
   content: string;
 }
 
@@ -81,6 +105,8 @@ export function sameContextRef(a: ContextRefInput, b: ContextRefInput): boolean 
     (a.reviewSource ?? '') === (b.reviewSource ?? '') &&
     (a.reviewFindingId ?? '') === (b.reviewFindingId ?? '') &&
     (a.vaultId ?? '') === (b.vaultId ?? '') &&
+    (a.quoteSeq ?? 0) === (b.quoteSeq ?? 0) &&
+    (a.selector ?? '') === (b.selector ?? '') &&
     a.content === b.content
   );
 }
@@ -301,11 +327,13 @@ export function serializeContextRef(r: ContextRefInput): string {
   const lang =
     r.kind === 'diff' || r.kind === 'review'
       ? 'diff'
-      : r.kind === 'terminal'
+      : r.kind === 'terminal' || r.kind === 'paste'
         ? 'text'
-        : r.kind === 'side' || r.kind === 'session' || r.kind === 'note'
-          ? 'markdown'
-          : extLang(r.path);
+        : r.kind === 'dom'
+          ? 'html'
+          : r.kind === 'side' || r.kind === 'session' || r.kind === 'note' || r.kind === 'quote'
+            ? 'markdown'
+            : extLang(r.path);
   const codeBlock = `${fence}${lang}\n${normContent}\n${fence}`;
   const noteVault = r.vaultId || 'default';
   const noteImages = r.kind === 'note' ? extractNoteImageRefs(normContent) : [];
@@ -331,7 +359,13 @@ export function serializeContextRef(r: ContextRefInput): string {
           ? `${sessionRefLead(r.sideSessionId ?? '')}\n${normContent}`
           : r.kind === 'note'
             ? `${noteLead}\n${normContent}`
-            : codeBlock;
+            : r.kind === 'quote'
+              ? `Quoted excerpt (${r.label || r.path}${r.quoteSeq ? ` #${r.quoteSeq}` : ''}):\n${normContent}`
+              : r.kind === 'paste'
+                ? `Pasted text (${r.toLine} lines):\n${codeBlock}`
+                : r.kind === 'dom'
+                  ? `Selected UI element (${r.component ? `<${r.component}> ` : ''}${r.selector || r.path}${r.sourceFile ? ` @ ${r.sourceFile}${r.sourceLine ? `:${r.sourceLine}` : ''}` : ''})${r.comment ? ` — User request: ${r.comment.trim()}` : ''}:\n${normContent}`
+                  : codeBlock;
   const tag = pickTag(inner);
   const attrs = [
     `kind="${r.kind}"`,
@@ -344,7 +378,7 @@ export function serializeContextRef(r: ContextRefInput): string {
     if (r.added) attrs.push(`add="${r.added}"`);
     if (r.deleted) attrs.push(`del="${r.deleted}"`);
   }
-  if ((r.kind === 'review' || r.kind === 'side' || r.kind === 'session' || r.kind === 'note') && r.comment) {
+  if ((r.kind === 'review' || r.kind === 'side' || r.kind === 'session' || r.kind === 'note' || r.kind === 'dom') && r.comment) {
     attrs.push(`comment="${escAttr(r.comment.trim())}"`);
   }
   if (r.kind === 'terminal' && r.exitCode !== undefined) {
@@ -362,8 +396,20 @@ export function serializeContextRef(r: ContextRefInput): string {
   if (r.kind === 'note' && r.vaultId) {
     attrs.push(`vault="${escAttr(r.vaultId)}"`);
   }
-  if (r.kind === 'note' && r.label) {
+  if ((r.kind === 'note' || r.kind === 'quote' || r.kind === 'paste' || r.kind === 'dom') && r.label) {
     attrs.push(`label="${escAttr(r.label)}"`);
+  }
+  if (r.kind === 'quote' && r.quoteSeq) {
+    attrs.push(`qseq="${r.quoteSeq}"`);
+  }
+  if (r.kind === 'quote' && r.quoteSource) {
+    attrs.push(`qsrc="${r.quoteSource}"`);
+  }
+  if (r.kind === 'dom') {
+    if (r.selector) attrs.push(`sel="${escAttr(r.selector)}"`);
+    if (r.component) attrs.push(`comp="${escAttr(r.component)}"`);
+    if (r.sourceFile) attrs.push(`sfile="${escAttr(r.sourceFile)}"`);
+    if (r.sourceLine) attrs.push(`sline="${r.sourceLine}"`);
   }
   return `<${tag} ${attrs.join(' ')}>\n${inner}\n</${tag}>`;
 }
@@ -392,7 +438,15 @@ export function parseContextMessage(raw: string): { text: string; refs: ContextR
     const attrs: Record<string, string> = {};
     for (const m of attrStr.matchAll(ATTR_RE)) attrs[m[1]] = unescAttr(m[2]);
     const kind: ContextRefKind =
-      attrs.kind === 'diff' || attrs.kind === 'review' || attrs.kind === 'terminal' || attrs.kind === 'side' || attrs.kind === 'session' || attrs.kind === 'note'
+      attrs.kind === 'diff' ||
+      attrs.kind === 'review' ||
+      attrs.kind === 'terminal' ||
+      attrs.kind === 'side' ||
+      attrs.kind === 'session' ||
+      attrs.kind === 'note' ||
+      attrs.kind === 'quote' ||
+      attrs.kind === 'paste' ||
+      attrs.kind === 'dom'
         ? attrs.kind
         : 'code';
     const path = attrs.path || 'snippet';
@@ -412,7 +466,14 @@ export function parseContextMessage(raw: string): { text: string; refs: ContextR
         trimmed = trimmed.slice(nl + 1).trim();
       }
     }
-    if ((kind === 'side' && trimmed.startsWith('Side chat notes (')) || (kind === 'session' && trimmed.startsWith(SESSION_LEAD)) || (kind === 'note' && trimmed.startsWith('Referenced Note ('))) {
+    if (
+      (kind === 'side' && trimmed.startsWith('Side chat notes (')) ||
+      (kind === 'session' && trimmed.startsWith(SESSION_LEAD)) ||
+      (kind === 'note' && trimmed.startsWith('Referenced Note (')) ||
+      (kind === 'quote' && trimmed.startsWith('Quoted excerpt (')) ||
+      (kind === 'paste' && trimmed.startsWith('Pasted text (')) ||
+      (kind === 'dom' && trimmed.startsWith('Selected UI element ('))
+    ) {
       const nl = trimmed.indexOf('\n');
       if (nl > 0) trimmed = trimmed.slice(nl + 1).trim();
     }
@@ -438,6 +499,12 @@ export function parseContextMessage(raw: string): { text: string; refs: ContextR
       reviewFindingId: attrs.fid || undefined,
       vaultId: attrs.vault || undefined,
       label: attrs.label || undefined,
+      quoteSeq: attrs.qseq ? Number(attrs.qseq) || undefined : undefined,
+      quoteSource: attrs.qsrc === 'chat' || attrs.qsrc === 'file' ? attrs.qsrc : undefined,
+      selector: attrs.sel || undefined,
+      component: attrs.comp || undefined,
+      sourceFile: attrs.sfile || undefined,
+      sourceLine: attrs.sline ? Number(attrs.sline) || undefined : undefined,
       content,
     });
     return '';
