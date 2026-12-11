@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { rpc } from '../transport';
 import { fuzzyScore } from '../util';
@@ -50,8 +51,9 @@ export function QuickOpen({
 }) {
   const [, lang] = useLang();
   const [q, setQ] = useState<string>(initial);
-  const [files, setFiles] = useState<string[] | null>(null);
+  const [files, setFiles] = useState<Array<{ path: string; ignored?: boolean }> | null>(null);
   const [sel, setSel] = useState(0);
+  useBack(true, onClose);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const navMode = useRef<'key' | 'mouse'>('key');
@@ -68,8 +70,8 @@ export function QuickOpen({
     }
     let alive = true;
     const t = setTimeout(() => {
-      rpc<{ path: string; isDir: boolean }[]>(hostId, 'fs.search', { root, query: term, limit: 60 })
-        .then((r) => alive && setFiles(r.filter((x) => !x.isDir).map((x) => x.path)))
+      rpc<{ path: string; isDir: boolean; ignored?: boolean }[]>(hostId, 'fs.search', { root, query: term, limit: 60 })
+        .then((r) => alive && setFiles(r.filter((x) => !x.isDir).map((x) => ({ path: x.path, ignored: x.ignored }))))
         .catch(() => alive && setFiles([]));
     }, 120);
     return () => {
@@ -105,8 +107,17 @@ export function QuickOpen({
         run: () => onGoto(s.line),
       }));
     }
-    const paths = term ? files ?? [] : recent;
-    return paths.map((p) => ({ key: p, label: base(p), detail: dirOf(p), file: p, run: () => onOpen(p) }));
+    if (term) {
+      return (files ?? []).map((f) => ({
+        key: f.path,
+        label: base(f.path),
+        detail: dirOf(f.path),
+        badge: f.ignored ? t('ignoredBadge') : undefined,
+        file: f.path,
+        run: () => onOpen(f.path),
+      }));
+    }
+    return recent.map((p) => ({ key: p, label: base(p), detail: dirOf(p), file: p, run: () => onOpen(p) }));
   }, [mode, term, files, recent, symbols, current, onGoto, onOpen, lang]);
 
   useEffect(() => {
@@ -150,6 +161,28 @@ export function QuickOpen({
             placeholder={t('fileNameSymbolsLine')}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
+              const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? e.metaKey : e.ctrlKey;
+              const k = e.key.toLowerCase();
+              if (mod && !e.altKey) {
+                if (e.shiftKey && k === 'o') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQ('@' + term);
+                  return;
+                }
+                if (!e.shiftKey && k === 'g') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQ(':' + term);
+                  return;
+                }
+                if (!e.shiftKey && k === 'p') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQ(term);
+                  return;
+                }
+              }
               if (e.key === 'Escape') {
                 e.preventDefault();
                 onClose();

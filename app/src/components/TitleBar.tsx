@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getT } from '../i18n';
-import { goBack, goForward, toggleSidebar, useStore } from '../store';
+import { getKeepAwakeMode, goBack, goForward, setKeepAwakeMode, toggleSidebar, useStore, type KeepAwakeMode } from '../store';
 import { isTauri } from '../transport';
 import { Icon } from './Icon';
 import { MOD } from './Palette';
@@ -48,6 +48,17 @@ export function TitleBar() {
   const canBack = useStore((s) => s.canBack);
   const canForward = useStore((s) => s.canForward);
   const hidden = useStore((s) => s.sidebarHidden);
+  const [awakeMode, setAwakeMode] = useState<KeepAwakeMode>(getKeepAwakeMode);
+  useEffect(() => {
+    const sync = () => setAwakeMode(getKeepAwakeMode());
+    window.addEventListener('yi-console:keep-awake-changed', sync);
+    return () => window.removeEventListener('yi-console:keep-awake-changed', sync);
+  }, []);
+  const cycleAwake = () => {
+    const next: KeepAwakeMode = awakeMode === 'agent' ? 'on' : awakeMode === 'on' ? 'off' : 'agent';
+    setKeepAwakeMode(next);
+    setAwakeMode(next);
+  };
   const drag = customFrame ? { 'data-tauri-drag-region': true } : {};
   return (
     <div className={`titlebar ${customFrame && isMac ? 'mac' : ''} ${customFrame ? 'framed' : ''}`} {...drag}>
@@ -66,6 +77,29 @@ export function TitleBar() {
         </button>
       </div>
       <div className="grow" {...drag} />
+      {customFrame && (
+        <button
+          type="button"
+          className={`tb-awake-btn ${awakeMode !== 'off' ? 'on' : ''}`}
+          title={
+            awakeMode === 'on'
+              ? t('keepAwakeAlways')
+              : awakeMode === 'agent'
+                ? t('keepAwakeAuto')
+                : t('keepAwakeOff')
+          }
+          onClick={cycleAwake}
+        >
+          <Icon name="coffee" size={13} />
+          <span>
+            {awakeMode === 'on'
+              ? t('keepAwakeBadgeOn')
+              : awakeMode === 'agent'
+                ? t('keepAwakeBadgeAuto')
+                : t('keepAwakeBadgeOff')}
+          </span>
+        </button>
+      )}
       <TitleBarStatus />
       {customFrame && !isMac && <WindowButtons />}
     </div>

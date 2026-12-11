@@ -3,7 +3,7 @@ import { addContextRefToChat } from '../contextRefs';
 import { getT, trErr } from '../i18n';
 import { errorToast, loadSession, peekSession, skey, toast, useStore } from '../store';
 import { rpc } from '../transport';
-import type { SessionInfo } from '../types';
+import { normDirPath, type SessionInfo } from '../types';
 import { lsGet, lsSet } from '../util';
 import { Icon } from './Icon';
 import { TermTools, TerminalView, type TerminalApi } from './TerminalView';
@@ -20,10 +20,20 @@ const EMPTY: SessionInfo[] = [];
 
 export function TermPanel({ hostId, info, onClose }: { hostId: string; info: SessionInfo; onClose: () => void }) {
   const all = useStore((s) => s.sessions[hostId]) ?? EMPTY;
-  const mine = all.filter((s) => s.parentId === info.id && s.tool === 'shell' && !s.sideChat).sort((a, b) => a.createdAt - b.createdAt);
+  const wsKey = normDirPath(info.cwd);
+  // Worktree / workspace-shared tmux terminals anchored to (hostId, normDirPath(cwd)), plus legacy per-session parentId terminals
+  const mine = all
+    .filter(
+      (s) =>
+        s.tool === 'shell' &&
+        !s.sideChat &&
+        ((!!s.workspaceDir && normDirPath(s.workspaceDir) === wsKey) || s.parentId === info.id),
+    )
+    .sort((a, b) => a.createdAt - b.createdAt);
   // Cleanly exited terminals are being closed (below): leave them out right away
   const tabs = mine.filter((s) => s.status !== 'exited');
-  const [active, setActive] = useState<string>(() => lsGet(`term-tab-${info.id}`, ''));
+  const tabPrefKey = `term-tab-ws-${hostId}:${wsKey}`;
+  const [active, setActive] = useState<string>(() => lsGet(tabPrefKey, lsGet(`term-tab-${info.id}`, '')));
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
   const [failed, setFailed] = useState<Record<string, { exitCode: number; output: string }>>({});
@@ -73,7 +83,7 @@ export function TermPanel({ hostId, info, onClose }: { hostId: string; info: Ses
   };
 
   const pick = (id: string) => {
-    lsSet(`term-tab-${info.id}`, id);
+    lsSet(tabPrefKey, id);
     setActive(id);
   };
 
@@ -86,9 +96,9 @@ export function TermPanel({ hostId, info, onClose }: { hostId: string; info: Ses
       const s = await rpc<SessionInfo>(hostId, 'session.create', {
         tool: 'shell',
         cwd: info.cwd,
+        workspaceDir: info.cwd,
         mode: 'terminal',
         title: `${tx('terminal')} ${n}`,
-        parentId: info.id,
         cols: 120,
         rows: 12,
       });

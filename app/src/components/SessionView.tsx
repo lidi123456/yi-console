@@ -10,7 +10,7 @@ import { getT, useLang } from '../i18n';
 import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
-import { TOOL_LABEL, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
+import { isHostSession, normDirPath, TOOL_LABEL, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
 import { fmtUsage, isMobile, lsGet, lsSet, shortPath, STATUS_LABEL } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { openMenu } from './Overlay';
@@ -18,6 +18,8 @@ import { writeClipboard } from '../clipboard';
 import { exportSession, OPEN_CHANGES, OPEN_FILE, openFileInPanel, openFilesInPanel, renameSession, renameWorktreeBranch, sessionMenu, showChanges, showTurnDiff, takeOpenChangesCwd } from './SessionActions';
 import { AI_PREFIX } from './AiBrowser';
 import { beginWidthDrag, FilePanel } from './FilePanel';
+import { CompareSessionPane } from './CompareSessionPane';
+import { openWorktreeSpaceModal } from './WorktreeSpaceModal';
 import { SideChatsMenu, sideTabPath, startSideChat } from './SideChatTab';
 import { TermPanel } from './TermPanel';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
@@ -143,11 +145,39 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const [files, setFiles] = useState(() => lsGet(filesKey, false));
   // Option 1A keep-alive: mount FilePanel on first open in this session and keep it mounted via CSS hidden until session unmount
   const [filesMounted, setFilesMounted] = useState(() => lsGet(filesKey, false));
+  const [compareSessionId, setCompareSessionId] = useState<string | null>(null);
   useEffect(() => {
     const f = lsGet(filesKey, false);
     setFiles(f);
     setFilesMounted(f);
+    setCompareSessionId(null);
   }, [filesKey]);
+  // Lift Cmd/Ctrl+P QuickOpen globally inside SessionView when FilePanel is closed (FilePanel handles it when open)
+  useEffect(() => {
+    if (filesOnly || browserOnly || files) return;
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || getState().palette) return;
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      if (!mod || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'p') return;
+      if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim, .qo-scrim')) return;
+      const tgt = e.target as HTMLElement | null;
+      if (tgt?.closest('.xterm, .term, .modal-bg, .dlg-bg, .palette, .qo')) return;
+      e.preventDefault();
+      if (window.innerWidth > 760 && window.innerWidth < 1360 && !getState().sidebarHidden) {
+        setState({ sidebarHidden: true });
+      }
+      lsSet(filesKey, true);
+      setFiles(true);
+      setFilesMounted(true);
+      setFull(false);
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('yi-console:open-quick', { detail: { hostId, sessionId, mode: '' } }));
+      }, 60);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [files, filesKey, filesOnly, browserOnly, hostId, sessionId]);
   // Active directory in the file panel (defaults to info.cwd; can switch to any detected git worktree of the same repo)
   const panelCwdKey = `file-panel-cwd-${key}`;
   const [panelCwd, setPanelCwd] = useState(() => lsGet(panelCwdKey, ''));
@@ -176,11 +206,20 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
     setTempPanelCwd('');
   };
   const activeFileCwd = tempPanelCwd || panelCwd || info?.cwd || '';
+  const guardChatWidthForRightPane = () => {
+    if (typeof window !== 'undefined' && window.innerWidth > 760 && window.innerWidth < 1360 && !getState().sidebarHidden) {
+      setState({ sidebarHidden: true });
+    }
+  };
   const toggleFiles = () => {
     const next = !files;
     lsSet(filesKey, next);
     setFiles(next);
-    if (next) setFilesMounted(true);
+    if (next) {
+      setFilesMounted(true);
+      guardChatWidthForRightPane();
+      if (compareSessionId && window.innerWidth < 1760) setCompareSessionId(null);
+    }
     setFull(false);
   };
   // "View changes" / a file link in a reply: open the file panel (which switches itself to "Changes" or opens the file)
@@ -194,6 +233,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
       } else {
         setTempPanelCwd('');
       }
+      guardChatWidthForRightPane();
       lsSet(filesKey, true);
       setFiles(true);
       setFilesMounted(true);
@@ -633,6 +673,8 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
 
   return (
     <div className="session-split" ref={split} style={{ '--panel-w': `${panelW}px` } as React.CSSProperties}>
+    <div className="workbench-main">
+    <div className="workbench-columns">
     <div className="session-view">
       <header className="session-head">
         <button className="icon-btn show-mobile session-nav-btn" onClick={() => setState({ sidebarOpen: true })} aria-label={t('menu')}>
@@ -673,6 +715,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                     },
                     '-',
                     { label: sa('viewChanges'), icon: 'diff', run: () => showChanges(hostId, sessionId) },
+                    { label: t('wtPopoverManageSpace'), icon: 'git-worktree', run: () => openWorktreeSpaceModal(hostId) },
                   ]);
                 }}
               >
@@ -706,6 +749,10 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 onViewChanges={() => {
                   setWtMenuAnchor(null);
                   showChanges(hostId, sessionId);
+                }}
+                onManageSpace={() => {
+                  setWtMenuAnchor(null);
+                  openWorktreeSpaceModal(hostId);
                 }}
                 onClose={() => setWtMenuAnchor(null)}
               />
@@ -858,6 +905,59 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 onClick={() => setUsage(true)}
               >
                 <Icon name="chart" size={16} />
+              </button>
+            )}
+            {!filesOnly && !browserOnly && info.tool !== 'shell' && info.bot?.role !== 'bot' && (
+              <button
+                type="button"
+                className={`head-toggle-btn head-compare-btn hide-mobile ${compareSessionId ? 'active' : ''}`}
+                aria-pressed={!!compareSessionId}
+                title={compareSessionId ? t('closeComparePane') : t('splitCompareTip')}
+                aria-label={t('splitComparePane')}
+                onClick={(e) => {
+                  if (compareSessionId) {
+                    setCompareSessionId(null);
+                    return;
+                  }
+                  const peers = (getState().sessions[hostId] ?? [])
+                    .filter(
+                      (s) =>
+                        isHostSession(s) &&
+                        s.id !== sessionId &&
+                        s.tool !== 'files' &&
+                        s.tool !== 'browser' &&
+                        s.tool !== 'shell' &&
+                        s.mode !== 'terminal',
+                    )
+                    .sort((a, b) => {
+                      const sameA = normDirPath(a.cwd) === normDirPath(info.cwd) ? 0 : 1;
+                      const sameB = normDirPath(b.cwd) === normDirPath(info.cwd) ? 0 : 1;
+                      return sameA - sameB || b.updatedAt - a.updatedAt;
+                    });
+                  if (!peers.length) {
+                    toast(t('noOtherSessionToCompare'));
+                    return;
+                  }
+                  const r = e.currentTarget.getBoundingClientRect();
+                  openMenu(
+                    { clientX: r.right - 220, clientY: r.bottom + 4 },
+                    peers.slice(0, 12).map((p) => ({
+                      label: p.title || t('newSession'),
+                      hint: `${TOOL_LABEL[p.tool]}${p.worktree?.branch ? ` · ${p.worktree.branch}` : ''}`,
+                      run: () => {
+                        guardChatWidthForRightPane();
+                        if (files && window.innerWidth < 1760) {
+                          lsSet(filesKey, false);
+                          setFiles(false);
+                        }
+                        setCompareSessionId(p.id);
+                      },
+                    })),
+                  );
+                }}
+              >
+                <Icon name="columns" size={14} />
+                <span className="narrow-hide">{t('compareShort')}</span>
               </button>
             )}
             {info.tool !== 'shell' && info.bot?.role !== 'bot' && (
@@ -1267,7 +1367,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 onExport={() => exportSession(hostId, info, 'download')}
                 onRename={rename}
               />
-              <StatusLine hostId={hostId} info={info} events={data.events} reserveSpace />
+              <StatusLine hostId={hostId} info={info} events={data.events} reserveSpace desktopDedupe={isChatMode && !mobileViewport} />
             </div>
           </div>
           {docked && (
@@ -1293,7 +1393,21 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
           )}
         </div>
       )}
-      {term && connected && info.tool !== 'shell' && <TermPanel key={key} hostId={hostId} info={info} onClose={toggleTerm} />}
+    </div>
+      {!filesOnly && !browserOnly && compareSessionId && (
+        <CompareSessionPane
+          hostId={hostId}
+          sessionId={compareSessionId}
+          primarySessionId={sessionId}
+          primaryCwd={info.cwd}
+          onSwitchSession={(nextId) => setCompareSessionId(nextId)}
+          onClose={() => setCompareSessionId(null)}
+        />
+      )}
+    </div>
+      {term && connected && info.tool !== 'shell' && (
+        <TermPanel key={`term-${hostId}-${normDirPath(info.cwd)}`} hostId={hostId} info={info} onClose={toggleTerm} />
+      )}
     </div>
       {!filesOnly && !browserOnly && files && full && <div className="panel-scrim hide-mobile" onClick={() => setFull(false)} title={t('exitFullscreen')} />}
       {!filesOnly && !browserOnly && files && !full && fileOpen && <div className="panel-resizer hide-mobile" onPointerDown={dragPanel} title={t('dragToResize')} />}
@@ -1368,6 +1482,7 @@ function WorktreeHeadPopover({
   onCopyBranch,
   onCopyDir,
   onViewChanges,
+  onManageSpace,
   onClose,
 }: {
   anchor: HTMLElement;
@@ -1380,6 +1495,7 @@ function WorktreeHeadPopover({
   onCopyBranch: () => void;
   onCopyDir: () => void;
   onViewChanges: () => void;
+  onManageSpace: () => void;
   onClose: () => void;
 }) {
   useLang();
@@ -1437,6 +1553,10 @@ function WorktreeHeadPopover({
           <button type="button" className="btn small" onClick={onViewChanges}>
             <Icon name="diff" size={12} />
             <span>{t('wtPopoverViewChanges')}</span>
+          </button>
+          <button type="button" className="btn small" onClick={onManageSpace}>
+            <Icon name="git-worktree" size={12} />
+            <span>{t('wtPopoverManageSpace')}</span>
           </button>
         </div>
         <div className="wt-head-pop-meta">

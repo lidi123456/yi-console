@@ -1,10 +1,16 @@
 {
+  "backAlt": "后退（{{key}}）",
+  "close": "关闭",
+  "forwardAlt": "前进（{{key}}）",
+  "hideSidebar": "收起侧边栏（{{mod}}+B）",
+  "keepAwakeAlways": "防休眠：始终开启（点击切换）",
+  "keepAwakeAuto": "防休眠：运行任务时自动保持（点击切换）",
+  "keepAwakeBadgeAuto": "自动保活",
+  "keepAwakeBadgeOff": "休眠默认",
+  "keepAwakeBadgeOn": "常亮保活",
+  "keepAwakeOff": "防休眠：已关闭（点击切换）",
+  "maximize": "最大化",
   "minimize": "最小化",
   "restore": "还原",
-  "maximize": "最大化",
-  "close": "关闭",
-  "backAlt": "后退（{{key}}）",
-  "forwardAlt": "前进（{{key}}）",
-  "showSidebar": "展开侧边栏（{{mod}}+B）",
-  "hideSidebar": "收起侧边栏（{{mod}}+B）"
+  "showSidebar": "展开侧边栏（{{mod}}+B）"
 }

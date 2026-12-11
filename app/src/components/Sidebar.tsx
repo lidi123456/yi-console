@@ -4,12 +4,13 @@ import { getT, trErr, useLang } from '../i18n';
 import { hubCall, rpc } from '../transport';
 import { errorToast, isSettingsView, leaveSettings, navigate, openCliImportModal, openNewSession, openSettings, setState, toast, useStore, type HostEntry } from '../store';
 import { setNotesFocusRail, useNotesState } from '../notes';
-import { isHostSession, isSideChatSession, sessionProjectDir, type SessionInfo } from '../types';
+import { isHostSession, isSideChatSession, normDirPath, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
 import { writeClipboard } from '../clipboard';
 import { isLocalBrowserHost, resolveBrowserEngine } from '../browserEngine';
 import { openBrowserProfileModal } from './BrowserProfileModal';
+import { openWorktreeSpaceModal } from './WorktreeSpaceModal';
 import { NATIVE_WEB } from './NativeWeb';
 import { deleteDirSessions, openTerminal, renameSession, sessionMenu } from './SessionActions';
 import { sideChatTitle } from '../sideChat';
@@ -176,6 +177,7 @@ function SessionRow({
   s,
   active,
   showDir,
+  hideWorktreeSub,
   sides,
   now,
 }: {
@@ -183,6 +185,8 @@ function SessionRow({
   s: SessionInfo;
   active: boolean;
   showDir?: boolean;
+  /** Suppress the green branch subtitle when already nested inside a `.wt-group` branch card. */
+  hideWorktreeSub?: boolean;
   sides?: SessionInfo[];
   now: number;
 }) {
@@ -197,6 +201,7 @@ function SessionRow({
         )
       : null;
   const wt = s.worktree;
+  const showWtLine = !!wt && !hideWorktreeSub;
   const wtBranch = wt ? wt.branch.replace(/^yi\//, '') : '';
   const termLive = isTerminalLiveSession(s);
   const main = resolveMainStatus(s, { unseen: unseenTurn(hostId, s), active });
@@ -297,9 +302,9 @@ function SessionRow({
       ? `${s.title || tx('newSession')}\n${s.browser.profileName} · ${browserEngine === 'cdp' ? 'Chrome (CDP)' : tx('nativeWebviewEngine')}${s.browser.tabs?.length ? ` · ${tx('tabsCount', { count: s.browser.tabs.length })}` : ''}${sideTip ? `\n${sideTip}` : ''}`
       : `${s.title || tx('newSession')}\n${s.cwd}\n${mainStateLabel}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
   return (
-    <div className={`session-row-wrap ${active ? 'active' : ''} ${wt ? 'has-wt' : ''}`}>
+    <div className={`session-row-wrap ${active ? 'active' : ''} ${showWtLine ? 'has-wt' : ''}`}>
       <button
-        className={`session-row s-${cls} ${active ? 'active' : ''} ${unread ? 'is-unread' : ''} ${wt ? 'row-wt' : ''}`}
+        className={`session-row s-${cls} ${active ? 'active' : ''} ${unread ? 'is-unread' : ''} ${showWtLine ? 'row-wt' : ''}`}
         onClick={() => navigate({ kind: 'session', hostId, sessionId: s.id })}
         onContextMenu={(e) => openMenu(e, sessionMenu(hostId, s))}
         onKeyDown={(e) => {
@@ -310,7 +315,7 @@ function SessionRow({
         }}
         title={rowTitle}
       >
-        {wt ? (
+        {showWtLine && wt ? (
           <>
             <span className="row-main">{mainLine}</span>
             <span className="row-wt-line">
@@ -393,6 +398,7 @@ function dirMenu(hostId: string, cwd: string, connected: boolean): (MenuItem | '
     { label: tx('newSessionInDirectory'), icon: 'plus', disabled: !connected, run: () => openNewSession({ hostId, cwd }) },
     { label: tx('browseDirectory'), icon: 'folder', disabled: !connected, run: () => navigate({ kind: 'files', hostId, path: cwd }) },
     { label: tx('openTerminalInDirectory'), icon: 'terminal', disabled: !connected, run: () => openTerminal(hostId, cwd) },
+    { label: tx('manageWorktreeSpace'), icon: 'git-worktree', disabled: !connected, run: () => openWorktreeSpaceModal(hostId) },
     { label: tx('copyPath'), icon: 'copy', run: () => writeClipboard(cwd).then(() => toast(tx('pathCopied'))) },
     '-',
     { label: tx('deleteAllSessionsInDirectory'), icon: 'trash', danger: true, disabled: !connected, run: () => deleteDirSessions(hostId, cwd) },
@@ -418,6 +424,7 @@ function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
     { label: tx('usageStats'), icon: 'chart', run: () => navigate({ kind: 'stats', hostId: id }) },
     { label: tx('portForwarding'), icon: 'external', run: () => navigate({ kind: 'ports', hostId: id }) },
     { label: tx('memory'), icon: 'book', run: () => navigate({ kind: 'memory', hostId: id }) },
+    { label: tx('manageWorktreeSpace'), icon: 'git-worktree', run: () => openWorktreeSpaceModal(id) },
     '-',
     { label: tx('hostSettings'), icon: 'settings', run: () => openSettings({ section: 'sessions', hostId: id }) },
     ...(h.config.kind !== 'local'
@@ -491,6 +498,12 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
   const now = useSlowClock();
   // Collapsed project directories and Web Browser group, remembered locally per host
   const [folded, setFolded] = useState<string[]>(() => lsGet(`fold-dirs-${id}`, []));
+  const [foldedWt, setFoldedWt] = useState<string[]>(() => lsGet(`fold-wt-${id}`, []));
+  const toggleWtFold = (k: string) => {
+    const next = foldedWt.includes(k) ? foldedWt.filter((x) => x !== k) : [...foldedWt, k];
+    lsSet(`fold-wt-${id}`, next);
+    setFoldedWt(next);
+  };
   const [foldWeb, setFoldWeb] = useState<boolean>(() => lsGet(`fold-web-${id}`, false));
   const toggleFoldWeb = () => {
     const next = !foldWeb;
@@ -759,9 +772,109 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
                     list.filter(isActive).map((s) => <SessionRow key={s.id} hostId={id} s={s} active sides={sideByParent.get(s.id)} now={now} />)
                   ) : (
                     <>
-                      {recent.map((s) => (
-                        <SessionRow key={s.id} hostId={id} s={s} active={isActive(s)} sides={sideByParent.get(s.id)} now={now} />
-                      ))}
+                      {(() => {
+                        // Auto-group >=2 sessions sharing the same managed worktree branch & cwd into a collapsible worktree card
+                        const wtCounts = new Map<string, SessionInfo[]>();
+                        for (const s of recent) {
+                          if (!s.worktree?.branch) continue;
+                          const wk = `${normDirPath(s.cwd)}::${s.worktree.branch}`;
+                          const arr = wtCounts.get(wk) ?? [];
+                          arr.push(s);
+                          wtCounts.set(wk, arr);
+                        }
+                        const renderedWt = new Set<string>();
+                        return recent.map((s) => {
+                          const wk = s.worktree?.branch ? `${normDirPath(s.cwd)}::${s.worktree.branch}` : '';
+                          const members = wk ? wtCounts.get(wk) : undefined;
+                          if (!members || members.length < 2) {
+                            return <SessionRow key={s.id} hostId={id} s={s} active={isActive(s)} sides={sideByParent.get(s.id)} now={now} />;
+                          }
+                          if (renderedWt.has(wk)) return null;
+                          renderedWt.add(wk);
+                          const wtCollapsed = !q && foldedWt.includes(wk);
+                          const wtSum = summarizeGroup(members);
+                          const wtKeyNorm = normDirPath(s.cwd);
+                          const liveTerms = (sessions ?? []).filter(
+                            (x) =>
+                              x.tool === 'shell' &&
+                              x.status !== 'exited' &&
+                              !!x.workspaceDir &&
+                              normDirPath(x.workspaceDir) === wtKeyNorm,
+                          ).length;
+                          return (
+                            <div className="wt-group" key={`wt-${wk}`}>
+                              <div className="wt-group-head">
+                                <button
+                                  type="button"
+                                  className="wt-group-toggle"
+                                  onClick={() => toggleWtFold(wk)}
+                                  onContextMenu={(e) =>
+                                    openMenu(e, [
+                                      {
+                                        label: tx('newSessionInBranch', { branch: s.worktree!.branch }),
+                                        icon: 'plus',
+                                        disabled: !connected,
+                                        run: () => openNewSession({ hostId: id, cwd: s.cwd }),
+                                      },
+                                      {
+                                        label: tx('manageWorktreeSpace'),
+                                        icon: 'git-worktree',
+                                        disabled: !connected,
+                                        run: () => openWorktreeSpaceModal(id),
+                                      },
+                                    ])
+                                  }
+                                  title={`${s.worktree!.branch} · ${s.cwd}`}
+                                >
+                                  <span className={`chev ${wtCollapsed ? '' : 'open'}`}>
+                                    <Icon name="chevron" size={10} />
+                                  </span>
+                                  <Icon name="git-branch" size={11} />
+                                  <span className="wt-group-branch truncate">{s.worktree!.branch}</span>
+                                  <span
+                                    className="wt-group-meta"
+                                    title={
+                                      liveTerms > 0
+                                        ? tx('wtGroupMetaWithTerms', { sessions: members.length, terms: liveTerms })
+                                        : tx('wtGroupMetaSessions', { sessions: members.length })
+                                    }
+                                  >
+                                    <span className="wt-count-pill">{members.length}</span>
+                                    {liveTerms > 0 && (
+                                      <span className="wt-term-pill">
+                                        <Icon name="terminal" size={10} />
+                                        {liveTerms}
+                                      </span>
+                                    )}
+                                    {wtSum && <GroupSummaryMark kind={wtSum} />}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`wt-group-add ${connected ? '' : 'hidden'}`}
+                                  title={tx('newSessionInBranch', { branch: s.worktree!.branch })}
+                                  onClick={() => openNewSession({ hostId: id, cwd: s.cwd })}
+                                >
+                                  <Icon name="plus" size={11} />
+                                </button>
+                              </div>
+                              <div className="wt-group-body">
+                                {(wtCollapsed ? members.filter(isActive) : members).map((m) => (
+                                  <SessionRow
+                                    key={m.id}
+                                    hostId={id}
+                                    s={m}
+                                    active={isActive(m)}
+                                    hideWorktreeSub
+                                    sides={sideByParent.get(m.id)}
+                                    now={now}
+                                  />
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        });
+                      })()}
                       <OldList k={cwd} old={old} open={showOld.includes(cwd)} onToggle={toggleOld} hostId={id} isActive={isActive} sideByParent={sideByParent} now={now} />
                     </>
                   )}

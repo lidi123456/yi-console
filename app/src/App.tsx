@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { FilesView } from './components/FilesView';
 import { HistoryView } from './components/HistoryView';
 import { Home } from './components/Home';
@@ -21,8 +21,10 @@ import { BotSource } from './bots';
 import { Palette, useShortcuts } from './components/Palette';
 import { ContinueCliModalHost } from './components/ContinueCliModal';
 import { SearchView } from './components/SearchView';
-import { isSettingsView, setState, skey, useStore } from './store';
-import { countPendingApprovalSessions } from './overview';
+import { getKeepAwakeMode, isSettingsView, setState, skey, useStore, type KeepAwakeMode } from './store';
+import { countPendingApprovalSessions, unseenTurn, useSeenVersion } from './overview';
+import { isTauri } from './transport';
+import { isHostSession } from './types';
 import { Overlays, useContextMenu } from './components/Overlay';
 import { customFrame, TitleBar } from './components/TitleBar';
 import { TitleBarStatus } from './components/TitleBarStatus';
@@ -30,6 +32,7 @@ import { Lightbox } from './components/Lightbox';
 import { UpgradeOverlay } from './components/Upgrade';
 import { AccountManagerHost } from './components/AccountManagerModal';
 import { BrowserProfileModalHost } from './components/BrowserProfileModal';
+import { WorktreeSpaceModalHost } from './components/WorktreeSpaceModal';
 import { getT, useLang } from './i18n';
 
 const t = getT('app');
@@ -122,11 +125,40 @@ export function App() {
   useContextMenu();
   useLang();
   const view = useStore((s) => s.view);
+  const sessions = useStore((s) => s.sessions);
   const sideHidden = useStore((s) => s.sidebarHidden);
+  const seenV = useSeenVersion();
   const attn = useStore((s) => countPendingApprovalSessions(s.sessions));
+  const [awakeMode, setAwakeMode] = useState<KeepAwakeMode>(getKeepAwakeMode);
+  useEffect(() => {
+    const onAwake = () => setAwakeMode(getKeepAwakeMode());
+    window.addEventListener('yi-console:keep-awake-changed', onAwake);
+    return () => window.removeEventListener('yi-console:keep-awake-changed', onAwake);
+  }, []);
   useEffect(() => {
     document.title = attn > 0 ? `(${attn}) Yi Console` : 'Yi Console';
   }, [attn]);
+  // Sync desktop tray badge & OS keep-awake assertion when running / waiting / unread counts change
+  useEffect(() => {
+    if (!isTauri) return;
+    let running = 0;
+    let unread = 0;
+    for (const [hostId, list] of Object.entries(sessions)) {
+      for (const s of list) {
+        if (!isHostSession(s)) continue;
+        if (s.status === 'running' || s.status === 'starting') running++;
+        const isCur = view.kind === 'session' && view.hostId === hostId && view.sessionId === s.id;
+        if (!isCur && unseenTurn(hostId, s)) unread++;
+      }
+    }
+    const wantAwake = awakeMode === 'on' || (awakeMode === 'agent' && (running > 0 || attn > 0));
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => {
+        void invoke('set_tray_badge', { attention: attn, running, unread }).catch(() => {});
+        void invoke('set_keep_awake', { enabled: wantAwake }).catch(() => {});
+      })
+      .catch(() => {});
+  }, [sessions, attn, view, seenV, awakeMode]);
   const inSettings = isSettingsView(view);
   return (
     <div className={`app ${sideHidden && !inSettings ? 'side-hidden' : ''} ${customFrame ? 'framed' : ''}`}>
@@ -149,6 +181,7 @@ export function App() {
       </div>
       <AccountManagerHost />
       <BrowserProfileModalHost />
+      <WorktreeSpaceModalHost />
       <ConnectAppModalHost />
       <Palette />
       <QuickCaptureHost />

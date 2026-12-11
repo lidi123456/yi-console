@@ -3,6 +3,9 @@
   "untitledSession": "新会话",
   "shortcuts": {
     "palette": "命令面板：跳到会话、执行操作",
+    "quickOpen": "快速打开工作区文件",
+    "findInSession": "在当前对话或终端中搜索",
+    "prioritySession": "命令面板内秒切前排会话",
     "newSession": "新建会话（浏览器里用 Alt+N）",
     "switchSession": "上一个 / 下一个会话",
     "switchPrompt": "上一条 / 下一条提问（会话内）",

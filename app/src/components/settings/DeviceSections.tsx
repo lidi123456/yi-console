@@ -20,6 +20,8 @@ import {
   DEFAULT_NOTIFY,
   DEFAULT_SESSION_CACHE,
   errorToast,
+  getKeepAwakeMode,
+  getRestoreLastView,
   getSessionCacheStats,
   historyTail,
   navigate,
@@ -27,10 +29,13 @@ import {
   saveClientSettings,
   SESSION_CACHE_LIMIT_OPTIONS,
   setHistoryTail,
+  setKeepAwakeMode,
+  setRestoreLastView,
   systemNotify,
   TAIL_OPTIONS,
   toast,
   useStore,
+  type KeepAwakeMode,
 } from '../../store';
 import { isAppDark, setTheme, useTheme, type Theme } from '../../theme';
 import { isTauri } from '../../transport';
@@ -86,6 +91,8 @@ export function AppearanceSection() {
   const [lang] = useLang();
   const fp = useFontPrefs();
   const [tail, setTail] = useState(historyTail);
+  const [restoreLast, setRestoreLast] = useState(getRestoreLastView);
+  const [awakeMode, setAwakeMode] = useState<KeepAwakeMode>(getKeepAwakeMode);
   const client = useStore((s) => s.client);
   const cacheMaxMb = client?.sessionCache?.maxMb ?? DEFAULT_SESSION_CACHE.maxMb;
   const [cacheStats, setCacheStats] = useState<SessionCacheStats | null>(null);
@@ -249,6 +256,31 @@ export function AppearanceSection() {
       </SettingSection>
 
       <SettingSection title={ts('sectionChatDisplay')}>
+        <SettingRow title={tx('restoreLastSession')} desc={tx('restoreLastSessionDesc')}>
+          <Switch
+            checked={restoreLast}
+            onChange={(v) => {
+              setRestoreLastView(v);
+              setRestoreLast(v);
+            }}
+          />
+        </SettingRow>
+        {isTauri && (
+          <SettingRow title={tx('keepAwake')} desc={tx('keepAwakeDesc')}>
+            <Segmented<KeepAwakeMode>
+              value={awakeMode}
+              options={[
+                ['agent', tx('keepAwakeModeAgent')],
+                ['on', tx('keepAwakeModeOn')],
+                ['off', tx('keepAwakeModeOff')],
+              ]}
+              onChange={(m) => {
+                setKeepAwakeMode(m);
+                setAwakeMode(m);
+              }}
+            />
+          </SettingRow>
+        )}
         <SettingRow title={tx('messagesLoadedWhenOpeningA')} desc={tx('loadThisManyRecentRecords')}>
           <select
             value={tail}

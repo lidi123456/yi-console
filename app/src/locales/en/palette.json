@@ -3,6 +3,9 @@
   "untitledSession": "New Session",
   "shortcuts": {
     "palette": "Command Palette: jump to session or run action",
+    "quickOpen": "Quick open workspace file",
+    "findInSession": "Search in current chat or terminal",
+    "prioritySession": "Jump to top session inside Command Palette",
     "newSession": "New Session (Alt+N in browser)",
     "switchSession": "Previous / Next session",
     "switchPrompt": "Previous / Next prompt (in session)",

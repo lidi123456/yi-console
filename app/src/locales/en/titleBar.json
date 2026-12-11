@@ -1,10 +1,16 @@
 {
+  "backAlt": "Back ({{key}})",
+  "close": "Close",
+  "forwardAlt": "Forward ({{key}})",
+  "hideSidebar": "Hide Sidebar ({{mod}}+B)",
+  "keepAwakeAlways": "Keep awake: Always on (click to cycle)",
+  "keepAwakeAuto": "Keep awake: Active while sessions run (click to cycle)",
+  "keepAwakeBadgeAuto": "Auto",
+  "keepAwakeBadgeOff": "Off",
+  "keepAwakeBadgeOn": "Awake",
+  "keepAwakeOff": "Keep awake: Off (click to cycle)",
+  "maximize": "Maximize",
   "minimize": "Minimize",
   "restore": "Restore",
-  "maximize": "Maximize",
-  "close": "Close",
-  "backAlt": "Back ({{key}})",
-  "forwardAlt": "Forward ({{key}})",
-  "showSidebar": "Show Sidebar ({{mod}}+B)",
-  "hideSidebar": "Hide Sidebar ({{mod}}+B)"
+  "showSidebar": "Show Sidebar ({{mod}}+B)"
 }

@@ -4,14 +4,18 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
+import { useBack } from '../back';
 import { readClipboard, writeClipboard } from '../clipboard';
 import { getT } from '../i18n';
-import { getSession, loadSession, notifySessionDetached, skey } from '../store';
+import { getSession, getState, loadSession, notifySessionDetached, sessionInfo, skey } from '../store';
 import { drainTermBacklog } from '../sessionStream';
 import { rpc } from '../transport';
+import { openUrl } from './PortsView';
 import { lsGet, lsSet, toB64 } from '../util';
 import { Icon } from './Icon';
 import { openMenu } from './Overlay';
+import { openFileInPanel } from './SessionActions';
+import { filePath } from '../chatImages';
 import { isAppDark, onThemeChange, useTheme } from '../theme';
 import { termFontFamily, useFontPrefs } from '../fontPrefs';
 
@@ -181,8 +185,17 @@ export function TerminalView({
   const dark = isDark(prefs.scheme);
   const fitRef = useRef<() => void>(() => {});
   const [hasSel, setHasSel] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchMatches, setSearchMatches] = useState<Array<{ line: number; col: number; len: number }>>([]);
+  const [searchIdx, setSearchIdx] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const cbRef = useRef({ onAddSelection, onCommandExit });
   cbRef.current = { onAddSelection, onCommandExit };
+  useBack(searchOpen, () => {
+    setSearchOpen(false);
+    termRef.current?.focus();
+  });
 
   // Sessions in tmux scroll tmux's own history. position is the number of lines from the bottom, history is the total history lines
   const [scroll, setScroll] = useState<{ inTmux: boolean; position: number; history: number }>({ inTmux: false, position: 0, history: 0 });
@@ -356,6 +369,15 @@ export function TerminalView({
         readClipboard(false).then((t) => t && term.paste(t));
         return false;
       }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && k === 'f') {
+        e.preventDefault();
+        setSearchOpen(true);
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
+        return false;
+      }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'l' && cbRef.current.onAddSelection && term.hasSelection()) {
         const sel = term.getSelection().trim();
         if (sel) {
@@ -389,6 +411,72 @@ export function TerminalView({
         cmdStartLine = null;
       }
       return false;
+    });
+    // OSC 52 clipboard write support (bounded to 1 MiB for safety)
+    const osc52 = term.parser.registerOscHandler(52, (data) => {
+      const semi = data.indexOf(';');
+      if (semi < 0) return false;
+      const b64 = data.slice(semi + 1).trim();
+      if (!b64 || b64 === '?' || b64.length > 1_400_000) return false;
+      try {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        if (decoded) void writeClipboard(decoded);
+      } catch { /* ignore invalid base64 */ }
+      return true;
+    });
+    // Clickable URLs (localhost opens in-panel web tab) and file:line:col stack trace jumps
+    const LINK_RE = /(https?:\/\/[^\s"'<>)\]]+)|((?:[A-Za-z]:[\\/]|[./~])?[\w./\\-]+\.[A-Za-z0-9]{1,8}:(\d+)(?::(\d+))?)/g;
+    const linkProvider = term.registerLinkProvider({
+      provideLinks: (bufferLineNumber, callback) => {
+        const line = term.buffer.active.getLine(bufferLineNumber - 1);
+        if (!line) {
+          callback(undefined);
+          return;
+        }
+        const text = line.translateToString(false);
+        const links: Array<{
+          range: { start: { x: number; y: number }; end: { x: number; y: number } };
+          text: string;
+          activate: () => void;
+        }> = [];
+        LINK_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = LINK_RE.exec(text)) !== null) {
+          const full = m[0];
+          const startX = m.index + 1;
+          const endX = m.index + full.length;
+          const urlHit = m[1];
+          const fileHit = m[2];
+          const lineNum = m[3] ? Number(m[3]) : 1;
+          links.push({
+            range: { start: { x: startX, y: bufferLineNumber }, end: { x: endX, y: bufferLineNumber } },
+            text: full,
+            activate: () => {
+              const st = getState();
+              const activeSid = st.view.kind === 'session' && st.view.hostId === hostId ? st.view.sessionId : sessionId;
+              if (urlHit) {
+                if (/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?/i.test(urlHit) && activeSid) {
+                  openFileInPanel(hostId, activeSid, `web:${urlHit}`);
+                } else {
+                  openUrl(urlHit);
+                }
+                return;
+              }
+              if (fileHit && activeSid) {
+                const rawPath = fileHit.replace(/:\d+(?::\d+)?$/, '');
+                const curInfo = sessionInfo(hostId, activeSid) ?? sessionInfo(hostId, sessionId);
+                let resolved = filePath(rawPath, curInfo?.cwd);
+                if (/^[a-zA-Z]:[\\/]/.test(resolved)) resolved = resolved.replace(/\//g, '\\');
+                openFileInPanel(hostId, activeSid, resolved, { line: lineNum });
+              }
+            },
+          });
+        }
+        callback(links.length ? links : undefined);
+      },
     });
     const selSub = term.onSelectionChange(() => {
       const text = term.getSelection();
@@ -473,6 +561,8 @@ export function TerminalView({
       outSub.dispose();
       selSub.dispose();
       osc133.dispose();
+      osc52.dispose();
+      linkProvider.dispose();
       if (apiRef) apiRef.current = null;
       clearTimeout(histTimer);
       clearTimeout(resizeTimer);
@@ -527,8 +617,99 @@ export function TerminalView({
     termRef.current?.focus();
   };
 
+  useEffect(() => {
+    if (!searchOpen) {
+      setSearchMatches([]);
+      setSearchIdx(0);
+      return;
+    }
+    const term = termRef.current;
+    const q = searchQuery.trim().toLowerCase();
+    if (!term || !q) {
+      setSearchMatches([]);
+      setSearchIdx(0);
+      return;
+    }
+    const buf = term.buffer.active;
+    const hits: Array<{ line: number; col: number; len: number }> = [];
+    for (let row = 0; row < buf.length && hits.length < 500; row++) {
+      const line = buf.getLine(row);
+      if (!line) continue;
+      const lower = line.translateToString(true).toLowerCase();
+      let from = 0;
+      while (from < lower.length && hits.length < 500) {
+        const at = lower.indexOf(q, from);
+        if (at < 0) break;
+        hits.push({ line: row, col: at, len: q.length });
+        from = at + q.length;
+      }
+    }
+    setSearchMatches(hits);
+    const nextIdx = hits.length ? hits.length - 1 : 0;
+    setSearchIdx(nextIdx);
+    if (hits.length) {
+      const h = hits[nextIdx];
+      term.scrollToLine(Math.max(0, h.line - Math.floor(term.rows / 3)));
+      term.select(h.col, h.line, h.len);
+    }
+  }, [searchOpen, searchQuery]);
+
+  const jumpSearch = (delta: 1 | -1) => {
+    const term = termRef.current;
+    if (!term || !searchMatches.length) return;
+    const next = (searchIdx + delta + searchMatches.length) % searchMatches.length;
+    setSearchIdx(next);
+    const h = searchMatches[next];
+    term.scrollToLine(Math.max(0, h.line - Math.floor(term.rows / 3)));
+    term.select(h.col, h.line, h.len);
+  };
+
   return (
     <div className={`term-wrap ${dark ? 'term-dark' : 'term-light'}`}>
+      {searchOpen && (
+        <div className="term-search-bar" role="search">
+          <Icon name="search" size={13} />
+          <input
+            ref={searchInputRef}
+            type="text"
+            className="term-search-input"
+            value={searchQuery}
+            placeholder={t('searchTerminalPlaceholder')}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setSearchOpen(false);
+                termRef.current?.focus();
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                jumpSearch(e.shiftKey ? -1 : 1);
+              }
+            }}
+          />
+          <span className="muted small mono">
+            {searchQuery.trim() ? (searchMatches.length ? `${searchIdx + 1}/${searchMatches.length}` : '0/0') : ''}
+          </span>
+          <button type="button" className="icon-btn" onClick={() => jumpSearch(-1)} disabled={!searchMatches.length} title={t('prevMatch')}>
+            <Icon name="up" size={12} />
+          </button>
+          <button type="button" className="icon-btn" onClick={() => jumpSearch(1)} disabled={!searchMatches.length} title={t('nextMatch')}>
+            <Icon name="down" size={12} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => {
+              setSearchOpen(false);
+              termRef.current?.focus();
+            }}
+            title={t('closeSearch')}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      )}
       <div
         className="term"
         ref={el}

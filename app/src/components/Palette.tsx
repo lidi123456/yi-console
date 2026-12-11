@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessions, openNewSession, setState, toggleSidebar, useStore } from '../store';
 import { openQuickCapture, openQuickSwitcher } from '../notes';
-import { renameSession } from './SessionActions';
+import { openFileInPanel, renameSession } from './SessionActions';
+import { isDiskBackedTabKey, stripDiffTabPrefix } from '../fileTabPredicates';
 import { TOOL_LABEL } from '../types';
 import { basename, fuzzyScore, timeAgo } from '../util';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
@@ -18,6 +20,7 @@ interface Entry {
   icon?: string;
   tool?: string;
   cls?: string;
+  hotkey?: string;
   run: () => void;
 }
 
@@ -27,6 +30,9 @@ export const MOD = isMac ? '⌘' : 'Ctrl';
 export function getShortcuts(): [string, string][] {
   return [
     [`${MOD}+K`, t('shortcuts.palette')],
+    [`${MOD}+P`, t('shortcuts.quickOpen')],
+    [`${MOD}+F`, t('shortcuts.findInSession')],
+    [`${MOD}+1..6`, t('shortcuts.prioritySession')],
     [`${MOD}+Shift+F`, t('search.all')],
     [`${MOD}+N`, t('shortcuts.newSession')],
     ['Alt+↑ / Alt+↓', t('shortcuts.switchSession')],
@@ -149,6 +155,9 @@ export function Palette() {
   const list = useRef<HTMLDivElement>(null);
   const navMode = useRef<'key' | 'mouse'>('key');
 
+  const close = () => setState({ palette: false });
+  useBack(open, close);
+
   useEffect(() => {
     if (open) {
       setQ('');
@@ -160,7 +169,7 @@ export function Palette() {
   const entries = useMemo(() => {
     if (!open) return [];
     const hostName = (id: string) => hosts.find((h) => h.config.id === id)?.config.name ?? '';
-    const sess: Entry[] = orderedSessions().map(({ hostId, s }) => {
+    const rawSess = orderedSessions().map(({ hostId, s }) => {
       const cls = sessionStatusClass(s);
       const isCur = view.kind === 'session' && view.hostId === hostId && view.sessionId === s.id;
       const badgeCls =
@@ -169,15 +178,52 @@ export function Palette() {
           : isSessionUnread(s, { unseen: unseenTurn(hostId, s), active: isCur })
             ? 'unread'
             : undefined;
+      const prio = badgeCls === 'attn' || badgeCls === 'err' ? 0 : badgeCls === 'unread' ? 1 : 2;
       return {
-        key: `s-${hostId}-${s.id}`,
-        label: s.title || t('untitledSession'),
-        sub: `${TOOL_LABEL[s.tool]} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
-        tool: s.tool,
-        cls: badgeCls,
-        run: () => navigate({ kind: 'session', hostId, sessionId: s.id }),
+        prio,
+        updatedAt: s.updatedAt,
+        entry: {
+          key: `s-${hostId}-${s.id}`,
+          label: s.title || t('untitledSession'),
+          sub: `${TOOL_LABEL[s.tool]} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
+          tool: s.tool,
+          cls: badgeCls,
+          run: () => navigate({ kind: 'session', hostId, sessionId: s.id }),
+        } as Entry,
       };
     });
+    const prioritySess = [...rawSess]
+      .sort((a, b) => a.prio - b.prio || b.updatedAt - a.updatedAt)
+      .map((x, idx) => (idx < 6 ? { ...x.entry, hotkey: `${MOD}+${idx + 1}` } : x.entry));
+    const sess: Entry[] = rawSess.map((x) => x.entry);
+    // Index open FilePanel tabs for the active session so Cmd+K can jump straight to open editor/diff tabs
+    const openTabEntries: Entry[] = [];
+    if (view.kind === 'session') {
+      try {
+        const curSess = sessions[view.hostId]?.find((x) => x.id === view.sessionId);
+        const tabStoreKey = curSess?.cwd ? `wp-open-${view.hostId}/${curSess.cwd}` : '';
+        const saved = tabStoreKey ? localStorage.getItem(tabStoreKey) : null;
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.tabs) ? parsed.tabs : [];
+          const seenPaths = new Set<string>();
+          for (const item of list.slice(0, 30)) {
+            const raw = typeof item === 'string' ? item : typeof item?.path === 'string' ? item.path : '';
+            if (!raw || !isDiskBackedTabKey(raw)) continue;
+            const p = stripDiffTabPrefix(raw);
+            if (!p || seenPaths.has(p)) continue;
+            seenPaths.add(p);
+            openTabEntries.push({
+              key: `tab-${p}`,
+              label: basename(p),
+              sub: p,
+              icon: 'file',
+              run: () => openFileInPanel(view.hostId, view.sessionId, p),
+            });
+          }
+        }
+      } catch { /* ignore */ }
+    }
     const v = getState().view;
     const activeHostId =
       ('hostId' in v && v.hostId && hosts.some((h) => h.config.id === v.hostId && h.status.status === 'connected')
@@ -225,8 +271,8 @@ export function Palette() {
       sub: `${MOD}+Shift+F`,
       run: () => navigate({ kind: 'search', q: query || undefined }),
     };
-    if (!query) return [...sess.slice(0, 12), ...acts, search];
-    const ranked = [...sess, ...acts]
+    if (!query) return [...prioritySess.slice(0, 12), ...openTabEntries.slice(0, 4), ...acts, search];
+    const ranked = [...sess, ...openTabEntries, ...acts]
       .map((e) => ({ e, s: Math.max(fuzzyScore(e.label, query) * 2, fuzzyScore(e.sub ?? '', query)) }))
       .filter((x) => x.s >= 0)
       .sort((a, b) => b.s - a.s)
@@ -247,7 +293,6 @@ export function Palette() {
   }, [sel]);
 
   if (!open) return null;
-  const close = () => setState({ palette: false });
   const pick = (e?: Entry) => {
     if (!e) return;
     close();
@@ -265,6 +310,15 @@ export function Palette() {
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing) return;
+              const mod = isMac ? e.metaKey : e.ctrlKey;
+              if (mod && !e.shiftKey && !e.altKey && !q.trim() && e.key >= '1' && e.key <= '6') {
+                const idx = Number(e.key) - 1;
+                if (entries[idx]?.hotkey) {
+                  e.preventDefault();
+                  pick(entries[idx]);
+                  return;
+                }
+              }
               if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
@@ -301,6 +355,7 @@ export function Palette() {
               <span className="palette-label truncate">{e.label}</span>
               {e.cls === 'busy' ? <StatusSpinner size={12} /> : e.cls && <span className={`sdot sdot-${e.cls}`} />}
               {e.sub && <span className="palette-sub truncate">{e.sub}</span>}
+              {e.hotkey && <kbd className="palette-hotkey hide-mobile">{e.hotkey}</kbd>}
             </button>
           ))}
         </div>

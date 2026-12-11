@@ -4,7 +4,7 @@ import { isUnknownMethod } from '../rpcError';
 import { selectableTools } from '../newSessionTools';
 import { errorToast, getState, handleSessionsRemoved, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
-import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
+import { isHostSession, normDirPath, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { markSeen, markUnread, unseenTurn } from '../overview';
@@ -261,19 +261,36 @@ export async function deleteDirSessions(hostId: string, cwd: string) {
   const ordered = activeSid
     ? [...list.filter((s) => s.id !== activeSid), ...list.filter((s) => s.id === activeSid)]
     : list;
+  // Also reap hidden workspace-scoped shared terminals whose directory is no longer owned by any surviving session.
+  const deletingIds = new Set(ordered.map((s) => s.id));
+  const allHostSessions = getState().sessions[hostId] ?? [];
+  const survivingCwds = new Set(
+    allHostSessions
+      .filter((s) => isHostSession(s) && !deletingIds.has(s.id))
+      .map((s) => normDirPath(s.cwd)),
+  );
+  const removedCwds = new Set([normDirPath(cwd), ...ordered.map((s) => normDirPath(s.cwd))]);
+  const wsTerms = allHostSessions.filter(
+    (s) =>
+      !!s.workspaceDir &&
+      !deletingIds.has(s.id) &&
+      removedCwds.has(normDirPath(s.workspaceDir)) &&
+      !survivingCwds.has(normDirPath(s.workspaceDir)),
+  );
+  const allToDelete = [...ordered, ...wsTerms];
   const release = markSessionsDeleting(
     hostId,
-    ordered.map((s) => s.id),
+    allToDelete.map((s) => s.id),
   );
   const deleted: string[] = [];
   let failed = 0;
   try {
-    for (const s of ordered) {
+    for (const s of allToDelete) {
       try {
         await rpc(hostId, 'session.delete', { sessionId: s.id });
         deleted.push(s.id);
       } catch {
-        failed++;
+        if (deletingIds.has(s.id)) failed++;
       }
     }
   } finally {
