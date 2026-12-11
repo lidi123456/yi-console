@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { writeClipboard } from '../../clipboard';
 import { getComposerSnapshot, setComposerRefs, subscribeComposer } from '../../composerState';
 import { addContextRefToChat, type ContextRef } from '../../contextRefs';
@@ -13,7 +13,14 @@ import { askText, openMenu } from '../Overlay';
 import { FileIcon } from '../fileIcons';
 
 const tx = getT('filePanel');
-const EMPTY_COMPOSER_SNAP: { refs: ContextRef[] } = { refs: [] };
+const EMPTY_REFS: ContextRef[] = [];
+/** Default line cap per file inside Combined Diff so huge new files (+1500 lines) render instantaneously. */
+const COMBINED_INITIAL_MAX_LINES = 250;
+/** Skip parsing giant minified/lockfile diffs (> 350 KB) until explicitly expanded by the user. */
+const COMBINED_LARGE_DIFF_BYTES = 350_000;
+const INITIAL_MOUNTED_COUNT = 5;
+const FETCH_BATCH_SIZE = 4;
+const FETCH_DEBOUNCE_MS = 60;
 
 export interface CombinedDiffEntry {
   rel: string;
@@ -46,11 +53,13 @@ function hashDiffText(diffText: string): string {
   return (h >>> 0).toString(16);
 }
 
-/**
- * Combined Diff continuous review view: stacks all changed files vertically with sticky headers,
- * persistent Viewed checkboxes (resetting on content change), viewport IntersectionObserver lazy diff fetching
- * across Uncommitted / Branch / Turn scopes, and quick inline comment injection into the session Composer.
- */
+/** Estimate an offscreen file body height before first measurement so scrollbar proportions stay steady. */
+function estimateBodyHeight(entry: CombinedDiffEntry): number {
+  const changed = (entry.added ?? 0) + (entry.deleted ?? 0);
+  if (changed <= 0) return 72;
+  return Math.min(Math.max(changed * 20 + 48, 72), 340);
+}
+
 /** Parse the real new-file line span from unified diff hunk headers (`@@ -a,b +c,d @@`). */
 export function diffNewLineRange(unified: string): { fromLine: number; toLine: number } {
   if (!unified) return { fromLine: 1, toLine: 1 };
@@ -70,6 +79,226 @@ export function diffNewLineRange(unified: string): { fromLine: number; toLine: n
   return { fromLine: minFrom, toLine: Math.max(minFrom, maxTo) };
 }
 
+interface HunkPayload {
+  fromLine: number;
+  toLine: number;
+  added?: number;
+  deleted?: number;
+  content: string;
+}
+
+const handleCopyHunkStatic = (content: string) => {
+  void writeClipboard(content).then(() => toast(tx('diffCopied')));
+};
+
+const CombinedDiffFileCard = memo(
+  function CombinedDiffFileCard({
+    entry,
+    done,
+    diffText,
+    loading,
+    inWindow,
+    placeholderHeight,
+    expanded,
+    entryReviews,
+    canComment,
+    sectionRef,
+    onBodyHeight,
+    onToggleViewed,
+    onOpenSingleFile,
+    onAddFileComment,
+    onAddHunk,
+    onExpand,
+    onEditReview,
+    onDeleteReview,
+  }: {
+  entry: CombinedDiffEntry;
+  done: boolean;
+  diffText: string | null | undefined;
+  loading: boolean;
+  inWindow: boolean;
+  placeholderHeight: number;
+  expanded: boolean;
+  entryReviews: ContextRef[];
+  canComment: boolean;
+  sectionRef: (el: HTMLElement | null) => void;
+  onBodyHeight: (rel: string, height: number) => void;
+  onToggleViewed: (entry: CombinedDiffEntry) => void;
+  onOpenSingleFile: (absPath: string) => void;
+  onAddFileComment: (entry: CombinedDiffEntry) => void;
+  onAddHunk: (entry: CombinedDiffEntry, hunk: HunkPayload) => void;
+  onExpand: (rel: string) => void;
+  onEditReview: (hr: ContextRef) => void;
+  onDeleteReview: (id: string) => void;
+}) {
+  useLang();
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const stCode = (entry.status || 'M')[0].toUpperCase();
+  const isGiantDiff = !expanded && typeof diffText === 'string' && diffText.length > COMBINED_LARGE_DIFF_BYTES;
+
+  // Keep FileDiff object & callbacks referentially stable so React.memo(PaneDiff) hits on sibling updates.
+  const fileDiff = useMemo(
+    () => (diffText ? { path: entry.rel, unified: diffText } : null),
+    [entry.rel, diffText],
+  );
+  const handleAddHunk = useCallback(
+    (hunk: HunkPayload) => onAddHunk(entry, hunk),
+    [onAddHunk, entry],
+  );
+  const handleExpand = useCallback(() => onExpand(entry.rel), [onExpand, entry.rel]);
+
+  // Capture rendered body height into parent ref map (no state update) so offscreen placeholders keep scroll steady.
+  useLayoutEffect(() => {
+    if (!inWindow || done || diffText == null) return;
+    const el = bodyRef.current;
+    if (!el) return;
+    const record = () => {
+      const h = el.offsetHeight;
+      if (h > 40) onBodyHeight(entry.rel, h);
+    };
+    record();
+    return record;
+  }, [inWindow, done, diffText, expanded, entry.rel, onBodyHeight]);
+
+  return (
+    <section
+      data-rel={entry.rel}
+      ref={sectionRef}
+      className={`cdiff-file ${done ? 'viewed' : ''}`}
+    >
+      <header className="cdiff-file-head">
+        <label className="cdiff-viewed-check">
+          <input type="checkbox" checked={done} onChange={() => onToggleViewed(entry)} />
+          <span>{tx('viewedLabel')}</span>
+        </label>
+        <FileIcon name={entry.rel} size={13} />
+        <button
+          type="button"
+          className="cdiff-file-path mono truncate"
+          title={tx('openSingleDiff')}
+          onClick={() => onOpenSingleFile(entry.abs)}
+        >
+          {entry.rel}
+        </button>
+        <span className={`wp-commit-st st-${stCode}`}>{stCode}</span>
+        {(entry.added || entry.deleted) && (
+          <span className="cdiff-stat mono">
+            {!!entry.added && <span className="ls-a">+{entry.added}</span>}
+            {!!entry.deleted && <span className="ls-d">−{entry.deleted}</span>}
+          </span>
+        )}
+        {canComment && (
+          <button
+            type="button"
+            className="btn small ghost cdiff-comment-btn"
+            onClick={() => onAddFileComment(entry)}
+            title={tx('addInlineReviewCommentTitle')}
+          >
+            <Icon name="comment" size={12} />
+            <span>{tx('commentBtn')}</span>
+          </button>
+        )}
+      </header>
+      {entryReviews.length > 0 && (
+        <div className="cdiff-file-reviews">
+          {entryReviews.map((hr) => (
+            <div key={hr.id} className="human-inline-review">
+              <div className="human-inline-review-head">
+                <Icon name="comment" size={12} />
+                <strong>{tx('myInlineReviewLabel')}</strong>
+                <span className="muted small mono">
+                  L{hr.fromLine}
+                  {hr.toLine > hr.fromLine ? `-${hr.toLine}` : ''}
+                </span>
+                <div className="grow" />
+                <button
+                  type="button"
+                  className="btn small ghost"
+                  onClick={() => onEditReview(hr)}
+                >
+                  <Icon name="edit" size={11} />
+                </button>
+                <button
+                  type="button"
+                  className="btn small ghost"
+                  onClick={() => onDeleteReview(hr.id)}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              </div>
+              <div className="human-inline-review-body">{hr.comment}</div>
+            </div>
+          ))}
+        </div>
+      )}
+      {!done &&
+        (inWindow ? (
+          <div className="cdiff-file-body" ref={bodyRef}>
+            {(loading && diffText == null) || diffText == null ? (
+              <div className="muted small pad">{tx('loadingDiff')}</div>
+            ) : isGiantDiff ? (
+              <div className="cdiff-large-guard">
+                <span className="muted small">
+                  {tx('largeDiffCollapsedHint', { size: Math.round(diffText.length / 1024) })}
+                </span>
+                <button type="button" className="btn small ghost" onClick={handleExpand}>
+                  {tx('expandLargeDiff')}
+                </button>
+                <button type="button" className="btn small ghost" onClick={() => onOpenSingleFile(entry.abs)}>
+                  {tx('openSingleDiff')}
+                </button>
+              </div>
+            ) : fileDiff ? (
+              <PaneDiff
+                diff={fileDiff}
+                layout="unified"
+                maxLines={expanded ? undefined : COMBINED_INITIAL_MAX_LINES}
+                onShowMore={expanded ? undefined : handleExpand}
+                onAddHunk={canComment ? handleAddHunk : undefined}
+                onCopyHunk={handleCopyHunkStatic}
+              />
+            ) : (
+              <div className="muted small pad">{tx('binaryOrEmptyDiff')}</div>
+            )}
+          </div>
+        ) : (
+          <div className="cdiff-offscreen" style={{ height: placeholderHeight }} aria-hidden="true" />
+        ))}
+    </section>
+  );
+},
+  (prev, next) =>
+    prev.done === next.done &&
+    prev.diffText === next.diffText &&
+    prev.loading === next.loading &&
+    prev.inWindow === next.inWindow &&
+    (prev.inWindow || prev.placeholderHeight === next.placeholderHeight) &&
+    prev.expanded === next.expanded &&
+    prev.entryReviews === next.entryReviews &&
+    prev.canComment === next.canComment &&
+    prev.sectionRef === next.sectionRef &&
+    prev.onBodyHeight === next.onBodyHeight &&
+    prev.onToggleViewed === next.onToggleViewed &&
+    prev.onOpenSingleFile === next.onOpenSingleFile &&
+    prev.onAddFileComment === next.onAddFileComment &&
+    prev.onAddHunk === next.onAddHunk &&
+    prev.onExpand === next.onExpand &&
+    prev.onEditReview === next.onEditReview &&
+    prev.onDeleteReview === next.onDeleteReview &&
+    prev.entry.rel === next.entry.rel &&
+    prev.entry.abs === next.entry.abs &&
+    prev.entry.refPath === next.entry.refPath &&
+    prev.entry.status === next.entry.status &&
+    prev.entry.added === next.entry.added &&
+    prev.entry.deleted === next.entry.deleted &&
+    prev.entry.oldPath === next.entry.oldPath,
+);
+
+/**
+ * Combined Diff continuous review view: stacks changed files vertically with sticky headers,
+ * persistent Viewed checkboxes (resetting on content change), windowed viewport mounting + debounced
+ * lazy diff fetching across Uncommitted / Branch / Turn scopes, and inline comment injection.
+ */
 export function CombinedDiffView({
   hostId,
   cwd,
@@ -99,14 +328,15 @@ export function CombinedDiffView({
 }) {
   useLang();
   const sKey = sessionId ? sessionKeyOf(hostId, sessionId) : '';
-  const composerSnap = useSyncExternalStore(
+  // Subscribe only to `refs` (never `text`), so typing in the Composer triggers zero CombinedDiff re-renders.
+  const composerRefs = useSyncExternalStore(
     useCallback((cb: () => void) => (sKey ? subscribeComposer(sKey, cb) : () => {}), [sKey]),
-    () => (sKey ? getComposerSnapshot(sKey) : EMPTY_COMPOSER_SNAP),
-    () => (sKey ? getComposerSnapshot(sKey) : EMPTY_COMPOSER_SNAP),
+    () => (sKey ? getComposerSnapshot(sKey).refs : EMPTY_REFS),
+    () => (sKey ? getComposerSnapshot(sKey).refs : EMPTY_REFS),
   );
   const humanReviewsByPath = useMemo(() => {
     const map = new Map<string, ContextRef[]>();
-    for (const r of composerSnap.refs) {
+    for (const r of composerRefs) {
       if (r.kind !== 'review' || r.reviewSource || r.commit) continue;
       const k = normalizeReviewPath(r.path);
       if (!k) continue;
@@ -115,7 +345,37 @@ export function CombinedDiffView({
       else map.set(k, [r]);
     }
     return map;
-  }, [composerSnap.refs]);
+  }, [composerRefs]);
+
+  const reviewsByRel = useMemo(() => {
+    const map = new Map<string, ContextRef[]>();
+    if (humanReviewsByPath.size === 0) return map;
+    for (const entry of entries) {
+      const k1 = normalizeReviewPath(entry.refPath || entry.rel);
+      const k2 = normalizeReviewPath(entry.rel);
+      const r1 = k1 ? (humanReviewsByPath.get(k1) ?? EMPTY_REFS) : EMPTY_REFS;
+      const r2 = k2 && k2 !== k1 ? (humanReviewsByPath.get(k2) ?? EMPTY_REFS) : EMPTY_REFS;
+      if (r1.length === 0 && r2.length === 0) continue;
+      if (r2.length === 0) {
+        map.set(entry.rel, r1);
+        continue;
+      }
+      if (r1.length === 0) {
+        map.set(entry.rel, r2);
+        continue;
+      }
+      const seenIds = new Set<string>();
+      const merged: ContextRef[] = [];
+      for (const r of [...r1, ...r2]) {
+        if (seenIds.has(r.id)) continue;
+        seenIds.add(r.id);
+        merged.push(r);
+      }
+      map.set(entry.rel, merged);
+    }
+    return map;
+  }, [entries, humanReviewsByPath]);
+
   const scopeTag =
     scope === 'turn'
       ? `turn:${turnBaseRef ?? ''}:${turnEndRef ?? ''}`
@@ -127,15 +387,37 @@ export function CombinedDiffView({
   const [diffs, setDiffs] = useState<Record<string, string | null>>(() => ({ ...initialDiffs }));
   const [loadingMap, setLoadingMap] = useState<Record<string, boolean>>({});
   const [hideViewed, setHideViewed] = useState(false);
-  const [visibleRels, setVisibleRels] = useState<Set<string>>(() => new Set(entries.slice(0, 6).map((e) => e.rel)));
+  const [expandedRels, setExpandedRels] = useState<Set<string>>(() => new Set());
+  const [mountedRels, setMountedRels] = useState<Set<string>>(
+    () => new Set(entries.slice(0, INITIAL_MOUNTED_COUNT).map((e) => e.rel)),
+  );
+
   const listRef = useRef<HTMLDivElement>(null);
   const observerRef = useRef<IntersectionObserver | null>(null);
   const sectionNodesRef = useRef<Map<string, HTMLElement>>(new Map());
   const refCallbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+  const bodyHeightsRef = useRef<Map<string, number>>(new Map());
   const inFlightRef = useRef<Set<string>>(new Set());
+  const staleRelsRef = useRef<Set<string>>(new Set());
+  const diffsRef = useRef(diffs);
+  diffsRef.current = diffs;
+  const mountedRelsRef = useRef(mountedRels);
+  mountedRelsRef.current = mountedRels;
+  const unmountedRef = useRef(false);
   const epochRef = useRef(0);
+  const refreshRevRef = useRef(refreshRev);
+  refreshRevRef.current = refreshRev;
+  const prevScopeKeyRef = useRef(`${hostId}::${cwd}::${scopeTag}`);
+  const prevRefreshRevRef = useRef(refreshRev);
   // Tracks content hashes observed in this session so silent edits with unchanged +/- counts still reopen Viewed.
   const loadedHashRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   useEffect(() => {
     loadedHashRef.current = {};
@@ -173,19 +455,54 @@ export function CombinedDiffView({
     [storageKey],
   );
 
-  // Reset cached diffs when scope, repo, or git revision refreshes so silent content edits update diffs and invalidate Viewed.
+  // Hard reset only when repo/scope changes; soft-mark cached diffs stale on background refreshRev polls so
+  // live AI sessions do not flash "Loading…" or wipe offscreen diffs every 2 seconds.
   useEffect(() => {
-    epochRef.current++;
-    inFlightRef.current.clear();
-    setLoadingMap({});
-    setDiffs({ ...initialDiffs });
-    setVisibleRels((prev) => {
-      const next = new Set<string>(entries.slice(0, 6).map((e) => e.rel));
-      for (const rel of prev) {
-        if (entries.some((e) => e.rel === rel)) next.add(rel);
+    const scopeKey = `${hostId}::${cwd}::${scopeTag}`;
+    const scopeChanged = prevScopeKeyRef.current !== scopeKey;
+    const revChanged = prevRefreshRevRef.current !== refreshRev;
+    prevScopeKeyRef.current = scopeKey;
+    prevRefreshRevRef.current = refreshRev;
+
+    if (scopeChanged) {
+      epochRef.current++;
+      inFlightRef.current.clear();
+      staleRelsRef.current.clear();
+      bodyHeightsRef.current.clear();
+      setExpandedRels(new Set());
+      setLoadingMap({});
+      setDiffs({ ...initialDiffs });
+      setMountedRels(new Set(entries.slice(0, INITIAL_MOUNTED_COUNT).map((e) => e.rel)));
+      if (listRef.current) listRef.current.scrollTop = 0;
+      // Re-observe existing sections so reused DOM nodes re-emit intersection against the reset viewport.
+      if (observerRef.current) {
+        observerRef.current.disconnect();
+        for (const node of sectionNodesRef.current.values()) {
+          observerRef.current.observe(node);
+        }
       }
-      return next;
-    });
+      return;
+    }
+
+    if (revChanged) {
+      const validRels = new Set(entries.map((e) => e.rel));
+      for (const rel of Object.keys(diffsRef.current)) {
+        if (validRels.has(rel)) staleRelsRef.current.add(rel);
+      }
+      setMountedRels((prev) => {
+        let changed = false;
+        const next = new Set<string>();
+        for (const rel of prev) {
+          if (validRels.has(rel)) next.add(rel);
+          else changed = true;
+        }
+        if (next.size === 0 && entries.length > 0) {
+          for (const e of entries.slice(0, INITIAL_MOUNTED_COUNT)) next.add(e.rel);
+          changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hostId, cwd, scopeTag, refreshRev]);
 
@@ -198,6 +515,7 @@ export function CombinedDiffView({
       for (const [k, v] of Object.entries(initialDiffs)) {
         if (v != null && next[k] !== v) {
           next[k] = v;
+          staleRelsRef.current.delete(k);
           changed = true;
         }
       }
@@ -205,37 +523,44 @@ export function CombinedDiffView({
     });
   }, [initialDiffs, recordLoadedDiffs]);
 
-  // Viewport IntersectionObserver: only fetch diffs for files scrolled near the visible viewport
+  // Persistent IntersectionObserver: mounts cards within ±900px of the viewport and unmounts far-offscreen
+  // diff bodies (keeping measured placeholder heights) so 65+ changed files stay smooth at 60fps.
   useEffect(() => {
     const root = listRef.current;
     if (typeof IntersectionObserver === 'undefined') {
-      setVisibleRels(new Set(entries.map((e) => e.rel)));
+      setMountedRels(new Set(entries.map((e) => e.rel)));
       return;
     }
     const obs = new IntersectionObserver(
       (obsEntries) => {
-        const newlyVisible: string[] = [];
+        const entering: string[] = [];
+        const leaving: string[] = [];
         for (const oe of obsEntries) {
-          if (oe.isIntersecting) {
-            const rel = (oe.target as HTMLElement).dataset.rel;
-            if (rel) newlyVisible.push(rel);
-          }
+          const rel = (oe.target as HTMLElement).dataset.rel;
+          if (!rel) continue;
+          if (oe.isIntersecting) entering.push(rel);
+          else leaving.push(rel);
         }
-        if (newlyVisible.length) {
-          setVisibleRels((prev) => {
-            let added = false;
-            const next = new Set(prev);
-            for (const r of newlyVisible) {
-              if (!next.has(r)) {
-                next.add(r);
-                added = true;
-              }
+        if (!entering.length && !leaving.length) return;
+        setMountedRels((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const r of entering) {
+            if (!next.has(r)) {
+              next.add(r);
+              changed = true;
             }
-            return added ? next : prev;
-          });
-        }
+          }
+          for (const r of leaving) {
+            if (next.has(r)) {
+              next.delete(r);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
       },
-      { root, rootMargin: '400px 0px' },
+      { root, rootMargin: '900px 0px' },
     );
     observerRef.current = obs;
     for (const node of sectionNodesRef.current.values()) obs.observe(node);
@@ -243,7 +568,8 @@ export function CombinedDiffView({
       obs.disconnect();
       if (observerRef.current === obs) observerRef.current = null;
     };
-  }, [entries]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const bindSectionRef = useCallback((rel: string) => {
     let cb = refCallbacksRef.current.get(rel);
@@ -262,6 +588,10 @@ export function CombinedDiffView({
       refCallbacksRef.current.set(rel, cb);
     }
     return cb;
+  }, []);
+
+  const recordBodyHeight = useCallback((rel: string, height: number) => {
+    bodyHeightsRef.current.set(rel, height);
   }, []);
 
   const entriesByRel = useMemo(() => new Map(entries.map((e) => [e.rel, e])), [entries]);
@@ -298,97 +628,160 @@ export function CombinedDiffView({
     [scope, turnBaseRef, turnEndRef, hostId, cwd, branchBase, entriesByRel],
   );
 
-  const visibleKey = useMemo(() => [...visibleRels].sort().join('\n'), [visibleRels]);
+  const isEntryViewed = useCallback(
+    (entry: CombinedDiffEntry): boolean => {
+      const saved = viewed[entry.rel];
+      if (!saved) return false;
+      return saved === diffFingerprint(entry);
+    },
+    [viewed],
+  );
 
-  // Lazily fetch diffs only for visible/near-viewport files in small batches of 6
+  const activeFetchKey = useMemo(
+    () =>
+      entries
+        .filter((e) => mountedRels.has(e.rel) && (!isEntryViewed(e) || staleRelsRef.current.has(e.rel)))
+        .map((e) => `${e.rel}:${isEntryViewed(e) ? 'v' : 'u'}`)
+        .join('\n'),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [entries, mountedRels, isEntryViewed, refreshRev],
+  );
+
+  // Debounced lazy diff fetch for viewport files (4 files/batch): skips first-time load of already-viewed
+  // collapsed files, but still soft-refreshes stale viewed files in viewport so silent same-line-count edits
+  // reopen Viewed via loadedHashRef. In-flight chunks commit as long as component is mounted and epoch matches.
   useEffect(() => {
     const myEpoch = epochRef.current;
-    let alive = true;
-    const missing = entries
-      .map((e) => e.rel)
-      .filter((rel) => visibleRels.has(rel) && diffs[rel] == null && !inFlightRef.current.has(rel));
-    if (!missing.length) return;
+    const myRev = refreshRev;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || unmountedRef.current || epochRef.current !== myEpoch) return;
+      const targets = entries
+        .filter((e) => {
+          if (!mountedRelsRef.current.has(e.rel)) return false;
+          if (inFlightRef.current.has(e.rel)) return false;
+          if (staleRelsRef.current.has(e.rel)) return true;
+          return !isEntryViewed(e) && diffsRef.current[e.rel] == null;
+        })
+        .map((e) => e.rel);
+      if (!targets.length) return;
 
-    const batchSize = 6;
+      const run = async () => {
+        for (let i = 0; i < targets.length && !cancelled && !unmountedRef.current && epochRef.current === myEpoch; i += FETCH_BATCH_SIZE) {
+          // Skip files the user already scrolled past while an earlier batch was in flight.
+          const chunk = targets
+            .slice(i, i + FETCH_BATCH_SIZE)
+            .filter((r) => mountedRelsRef.current.has(r) && !inFlightRef.current.has(r));
+          if (!chunk.length) continue;
 
-    const run = async () => {
-      for (let i = 0; i < missing.length && alive && epochRef.current === myEpoch; i += batchSize) {
-        const chunk = missing.slice(i, i + batchSize);
-        chunk.forEach((r) => inFlightRef.current.add(r));
-        setLoadingMap((m) => {
-          const next = { ...m };
-          chunk.forEach((r) => {
-            next[r] = true;
-          });
-          return next;
-        });
-        try {
-          const res = await fetchChunk(chunk);
-          if (!alive || epochRef.current !== myEpoch) return;
-          const got: Record<string, string> = {};
-          for (const f of res?.files ?? []) {
-            if (typeof f.path === 'string') got[f.path] = f.diff ?? '';
-          }
-          for (const r of chunk) {
-            if (!(r in got)) got[r] = '';
-          }
-          recordLoadedDiffs(got);
-          setDiffs((cur) => ({ ...cur, ...got }));
-        } catch {
-          if (!alive || epochRef.current !== myEpoch) return;
-          setDiffs((cur) => {
-            const next = { ...cur };
-            for (const r of chunk) if (!(r in next)) next[r] = '';
-            return next;
-          });
-        } finally {
-          chunk.forEach((r) => inFlightRef.current.delete(r));
-          if (alive && epochRef.current === myEpoch) {
+          chunk.forEach((r) => inFlightRef.current.add(r));
+          const initialLoads = chunk.filter((r) => diffsRef.current[r] == null);
+          if (initialLoads.length > 0) {
             setLoadingMap((m) => {
               const next = { ...m };
-              chunk.forEach((r) => {
-                delete next[r];
+              initialLoads.forEach((r) => {
+                next[r] = true;
               });
               return next;
             });
           }
+          try {
+            const res = await fetchChunk(chunk);
+            if (unmountedRef.current || epochRef.current !== myEpoch) return;
+            const got: Record<string, string> = {};
+            for (const f of res?.files ?? []) {
+              if (typeof f.path === 'string') got[f.path] = f.diff ?? '';
+            }
+            for (const r of chunk) {
+              if (!(r in got)) got[r] = '';
+              if (refreshRevRef.current === myRev) staleRelsRef.current.delete(r);
+            }
+            recordLoadedDiffs(got);
+            setDiffs((cur) => {
+              let changed = false;
+              const next = { ...cur };
+              for (const [k, v] of Object.entries(got)) {
+                if (next[k] !== v) {
+                  next[k] = v;
+                  changed = true;
+                }
+              }
+              return changed ? next : cur;
+            });
+          } catch {
+            if (unmountedRef.current || epochRef.current !== myEpoch) return;
+            setDiffs((cur) => {
+              let changed = false;
+              const next = { ...cur };
+              for (const r of chunk) {
+                if (refreshRevRef.current === myRev) staleRelsRef.current.delete(r);
+                if (next[r] == null) {
+                  next[r] = '';
+                  changed = true;
+                }
+              }
+              return changed ? next : cur;
+            });
+          } finally {
+            if (epochRef.current === myEpoch) {
+              chunk.forEach((r) => inFlightRef.current.delete(r));
+            }
+            if (initialLoads.length > 0 && !unmountedRef.current && epochRef.current === myEpoch) {
+              setLoadingMap((m) => {
+                let changed = false;
+                const next = { ...m };
+                for (const r of initialLoads) {
+                  if (r in next) {
+                    delete next[r];
+                    changed = true;
+                  }
+                }
+                return changed ? next : m;
+              });
+            }
+          }
         }
-      }
-    };
-    void run();
+      };
+      void run();
+    }, FETCH_DEBOUNCE_MS);
     return () => {
-      alive = false;
+      cancelled = true;
+      window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostId, cwd, scopeTag, refreshRev, visibleKey]);
+  }, [hostId, cwd, scopeTag, refreshRev, activeFetchKey]);
 
-  const isEntryViewed = (entry: CombinedDiffEntry): boolean => {
-    const saved = viewed[entry.rel];
-    if (!saved) return false;
-    return saved === diffFingerprint(entry);
-  };
+  const toggleViewed = useCallback(
+    (entry: CombinedDiffEntry) => {
+      const fp = diffFingerprint(entry);
+      setViewed((cur) => {
+        const next = { ...cur };
+        if (next[entry.rel] === fp) delete next[entry.rel];
+        else next[entry.rel] = fp;
+        lsSet(storageKey, next);
+        return next;
+      });
+    },
+    [storageKey],
+  );
 
-  const toggleViewed = (entry: CombinedDiffEntry) => {
-    const fp = diffFingerprint(entry);
-    setViewed((cur) => {
-      const next = { ...cur };
-      if (next[entry.rel] === fp) delete next[entry.rel];
-      else next[entry.rel] = fp;
-      lsSet(storageKey, next);
+  const expandFile = useCallback((rel: string) => {
+    setExpandedRels((prev) => {
+      if (prev.has(rel)) return prev;
+      const next = new Set(prev);
+      next.add(rel);
       return next;
     });
-  };
+  }, []);
 
   const reviewedCount = useMemo(
     () => entries.reduce((acc, e) => acc + (isEntryViewed(e) ? 1 : 0), 0),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [entries, viewed],
+    [entries, isEntryViewed],
   );
 
   const visibleEntries = useMemo(
     () => (hideViewed ? entries.filter((e) => !isEntryViewed(e)) : entries),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [entries, hideViewed, viewed],
+    [entries, hideViewed, isEntryViewed],
   );
 
   const allReviewed = entries.length > 0 && reviewedCount === entries.length;
@@ -411,14 +804,14 @@ export function CombinedDiffView({
     if (entry && hideViewed && isEntryViewed(entry)) {
       setHideViewed(false);
     }
-    setVisibleRels((prev) => {
+    setMountedRels((prev) => {
       if (prev.has(relPath)) return prev;
       const next = new Set(prev);
       next.add(relPath);
       return next;
     });
     requestAnimationFrame(() => {
-      sectionNodesRef.current.get(relPath)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      sectionNodesRef.current.get(relPath)?.scrollIntoView({ behavior: 'auto', block: 'start' });
     });
   };
 
@@ -437,67 +830,100 @@ export function CombinedDiffView({
     );
   };
 
-  const addFileComment = async (entry: CombinedDiffEntry) => {
-    if (!sessionId) return;
-    const comment = (
-      await askText({
-        title: tx('addInlineReviewCommentTitle'),
-        label: entry.refPath || entry.rel,
-        placeholder: tx('addInlineReviewCommentPh'),
-      })
-    )?.trim();
-    if (!comment) return;
-    let rawDiff = diffs[entry.rel];
-    if (rawDiff == null) {
-      const myEpoch = epochRef.current;
-      try {
-        const res = await fetchChunk([entry.rel]);
-        const found = (res?.files ?? []).find((f) => f.path === entry.rel)?.diff ?? '';
-        rawDiff = found;
-        if (epochRef.current === myEpoch) {
-          recordLoadedDiffs({ [entry.rel]: found });
-          setDiffs((cur) => (cur[entry.rel] == null ? { ...cur, [entry.rel]: found } : cur));
+  const addFileComment = useCallback(
+    async (entry: CombinedDiffEntry) => {
+      if (!sessionId) return;
+      const comment = (
+        await askText({
+          title: tx('addInlineReviewCommentTitle'),
+          label: entry.refPath || entry.rel,
+          placeholder: tx('addInlineReviewCommentPh'),
+        })
+      )?.trim();
+      if (!comment) return;
+      let rawDiff = diffsRef.current[entry.rel];
+      if (rawDiff == null || staleRelsRef.current.has(entry.rel)) {
+        const myEpoch = epochRef.current;
+        try {
+          const res = await fetchChunk([entry.rel]);
+          const found = (res?.files ?? []).find((f) => f.path === entry.rel)?.diff ?? '';
+          rawDiff = found;
+          if (!unmountedRef.current && epochRef.current === myEpoch) {
+            staleRelsRef.current.delete(entry.rel);
+            recordLoadedDiffs({ [entry.rel]: found });
+            setDiffs((cur) => (cur[entry.rel] !== found ? { ...cur, [entry.rel]: found } : cur));
+          }
+        } catch {
+          rawDiff = rawDiff ?? '';
         }
-      } catch {
-        rawDiff = '';
       }
-    }
-    const { fromLine, toLine } = diffNewLineRange(rawDiff);
-    addContextRefToChat(
-      sessionId,
-      {
-        kind: 'review',
-        path: entry.refPath || entry.rel,
-        fromLine,
-        toLine,
-        added: entry.added ?? undefined,
-        deleted: entry.deleted ?? undefined,
-        comment,
-        content: rawDiff.slice(0, 6000) || entry.rel,
-      },
-      { focus: false },
-    );
-  };
+      const { fromLine, toLine } = diffNewLineRange(rawDiff);
+      addContextRefToChat(
+        sessionId,
+        {
+          kind: 'review',
+          path: entry.refPath || entry.rel,
+          fromLine,
+          toLine,
+          added: entry.added ?? undefined,
+          deleted: entry.deleted ?? undefined,
+          comment,
+          content: rawDiff.slice(0, 6000) || entry.rel,
+        },
+        { focus: false },
+      );
+    },
+    [sessionId, fetchChunk, recordLoadedDiffs],
+  );
 
-  const addHunkToChat = (
-    entry: CombinedDiffEntry,
-    hunk: { fromLine: number; toLine: number; added?: number; deleted?: number; content: string },
-  ) => {
-    if (!sessionId) return;
-    addContextRefToChat(
-      sessionId,
-      {
-        kind: 'diff',
-        path: entry.refPath || entry.rel,
-        fromLine: hunk.fromLine,
-        toLine: hunk.toLine,
-        added: hunk.added,
-        deleted: hunk.deleted,
-        content: hunk.content,
-      },
-      { focus: true },
-    );
-  };
+  const addHunkToChat = useCallback(
+    (entry: CombinedDiffEntry, hunk: HunkPayload) => {
+      if (!sessionId) return;
+      addContextRefToChat(
+        sessionId,
+        {
+          kind: 'diff',
+          path: entry.refPath || entry.rel,
+          fromLine: hunk.fromLine,
+          toLine: hunk.toLine,
+          added: hunk.added,
+          deleted: hunk.deleted,
+          content: hunk.content,
+        },
+        { focus: true },
+      );
+    },
+    [sessionId],
+  );
+
+  const handleEditReview = useCallback(
+    async (hr: ContextRef) => {
+      const next = (
+        await askText({
+          title: tx('editInlineReviewTitle'),
+          label: `${hr.path}:${hr.fromLine}`,
+          value: hr.comment ?? '',
+        })
+      )?.trim();
+      if (next && sKey) {
+        setComposerRefs(sKey, (cur) => cur.map((x) => (x.id === hr.id ? { ...x, comment: next } : x)));
+      }
+    },
+    [sKey],
+  );
+
+  const onOpenSingleFileRef = useRef(onOpenSingleFile);
+  onOpenSingleFileRef.current = onOpenSingleFile;
+  const handleOpenSingleFile = useCallback((absPath: string) => {
+    onOpenSingleFileRef.current(absPath);
+  }, []);
+
+  const handleDeleteReview = useCallback(
+    (id: string) => {
+      if (sKey) setComposerRefs(sKey, (cur) => cur.filter((x) => x.id !== id));
+    },
+    [sKey],
+  );
 
   return (
     <div className="cdiff-wrap">
@@ -536,129 +962,29 @@ export function CombinedDiffView({
         {visibleEntries.length === 0 ? (
           <div className="muted small pad">{entries.length ? tx('allFilesReviewed') : tx('noChanges')}</div>
         ) : (
-          visibleEntries.map((entry) => {
-            const done = isEntryViewed(entry);
-            const diffText = diffs[entry.rel];
-            const loading = !!loadingMap[entry.rel];
-            const nearViewport = visibleRels.has(entry.rel);
-            const stCode = (entry.status || 'M')[0].toUpperCase();
-            const k1 = normalizeReviewPath(entry.refPath || entry.rel);
-            const k2 = normalizeReviewPath(entry.rel);
-            const r1 = k1 ? (humanReviewsByPath.get(k1) ?? []) : [];
-            const r2 = k2 && k2 !== k1 ? (humanReviewsByPath.get(k2) ?? []) : [];
-            const seenIds = new Set<string>();
-            const entryReviews: ContextRef[] = [];
-            for (const r of [...r1, ...r2]) {
-              if (seenIds.has(r.id)) continue;
-              seenIds.add(r.id);
-              entryReviews.push(r);
-            }
-            return (
-              <section
-                key={entry.rel}
-                data-rel={entry.rel}
-                ref={bindSectionRef(entry.rel)}
-                className={`cdiff-file ${done ? 'viewed' : ''}`}
-              >
-                <header className="cdiff-file-head">
-                  <label className="cdiff-viewed-check">
-                    <input type="checkbox" checked={done} onChange={() => toggleViewed(entry)} />
-                    <span>{tx('viewedLabel')}</span>
-                  </label>
-                  <FileIcon name={entry.rel} size={13} />
-                  <button
-                    type="button"
-                    className="cdiff-file-path mono truncate"
-                    title={tx('openSingleDiff')}
-                    onClick={() => onOpenSingleFile(entry.abs)}
-                  >
-                    {entry.rel}
-                  </button>
-                  <span className={`wp-commit-st st-${stCode}`}>{stCode}</span>
-                  {(entry.added || entry.deleted) && (
-                    <span className="cdiff-stat mono">
-                      {!!entry.added && <span className="ls-a">+{entry.added}</span>}
-                      {!!entry.deleted && <span className="ls-d">−{entry.deleted}</span>}
-                    </span>
-                  )}
-                  {sessionId && (
-                    <button
-                      type="button"
-                      className="btn small ghost cdiff-comment-btn"
-                      onClick={() => void addFileComment(entry)}
-                      title={tx('addInlineReviewCommentTitle')}
-                    >
-                      <Icon name="comment" size={12} />
-                      <span>{tx('commentBtn')}</span>
-                    </button>
-                  )}
-                </header>
-                {entryReviews.length > 0 && (
-                  <div className="cdiff-file-reviews">
-                    {entryReviews.map((hr) => (
-                      <div key={hr.id} className="human-inline-review">
-                        <div className="human-inline-review-head">
-                          <Icon name="comment" size={12} />
-                          <strong>{tx('myInlineReviewLabel')}</strong>
-                          <span className="muted small mono">
-                            L{hr.fromLine}
-                            {hr.toLine > hr.fromLine ? `-${hr.toLine}` : ''}
-                          </span>
-                          <div className="grow" />
-                          <button
-                            type="button"
-                            className="btn small ghost"
-                            onClick={async () => {
-                              const next = (
-                                await askText({
-                                  title: tx('editInlineReviewTitle'),
-                                  label: `${hr.path}:${hr.fromLine}`,
-                                  value: hr.comment ?? '',
-                                })
-                              )?.trim();
-                              if (next && sKey) {
-                                setComposerRefs(sKey, (cur) =>
-                                  cur.map((x) => (x.id === hr.id ? { ...x, comment: next } : x)),
-                                );
-                              }
-                            }}
-                          >
-                            <Icon name="edit" size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn small ghost"
-                            onClick={() =>
-                              sKey && setComposerRefs(sKey, (cur) => cur.filter((x) => x.id !== hr.id))
-                            }
-                          >
-                            <Icon name="x" size={11} />
-                          </button>
-                        </div>
-                        <div className="human-inline-review-body">{hr.comment}</div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {!done && (
-                  <div className="cdiff-file-body">
-                    {!nearViewport || (loading && diffText == null) || diffText == null ? (
-                      <div className="muted small pad">{tx('loadingDiff')}</div>
-                    ) : diffText ? (
-                      <PaneDiff
-                        diff={{ path: entry.rel, unified: diffText }}
-                        layout="unified"
-                        onAddHunk={sessionId ? (hunk) => addHunkToChat(entry, hunk) : undefined}
-                        onCopyHunk={(content) => void writeClipboard(content).then(() => toast(tx('diffCopied')))}
-                      />
-                    ) : (
-                      <div className="muted small pad">{tx('binaryOrEmptyDiff')}</div>
-                    )}
-                  </div>
-                )}
-              </section>
-            );
-          })
+          visibleEntries.map((entry) => (
+            <CombinedDiffFileCard
+              key={entry.rel}
+              entry={entry}
+              done={isEntryViewed(entry)}
+              diffText={diffs[entry.rel]}
+              loading={!!loadingMap[entry.rel]}
+              inWindow={mountedRels.has(entry.rel)}
+              placeholderHeight={bodyHeightsRef.current.get(entry.rel) ?? estimateBodyHeight(entry)}
+              expanded={expandedRels.has(entry.rel)}
+              entryReviews={reviewsByRel.get(entry.rel) ?? EMPTY_REFS}
+              canComment={!!sessionId}
+              sectionRef={bindSectionRef(entry.rel)}
+              onBodyHeight={recordBodyHeight}
+              onToggleViewed={toggleViewed}
+              onOpenSingleFile={handleOpenSingleFile}
+              onAddFileComment={addFileComment}
+              onAddHunk={addHunkToChat}
+              onExpand={expandFile}
+              onEditReview={handleEditReview}
+              onDeleteReview={handleDeleteReview}
+            />
+          ))
         )}
       </div>
     </div>

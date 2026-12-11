@@ -2309,7 +2309,7 @@ pub mod methods {
     pub const SESSION_REWIND_UNDO: &str = "session.rewindUndo";
     /// {cwd, baseRef, endRef, diff?, paths?} -> {repo, baseRef, endRef, total?, files}: diff between two hidden checkpoint refs
     pub const GIT_REF_DIFF: &str = "git.refDiff";
-    /// Inspect repo worktree config (`.yi/worktree.yaml` / `orca.yaml` + `.worktreeinclude`) and script trust state
+    /// Inspect repo worktree config (`.yi/worktree.yaml` + `.worktreeinclude`) and script trust state
     pub const GIT_WORKTREE_CONFIG: &str = "git.worktreeConfig";
     /// Trust (by SHA-256) and execute a worktree `setup` or `archive` hook script
     pub const GIT_WORKTREE_RUN_HOOK: &str = "git.worktreeRunHook";

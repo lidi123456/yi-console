@@ -85,15 +85,19 @@ function writeDraftText(key: string, v: string) {
   }
 }
 
+const EMPTY_IMGS: Attached[] = [];
+const EMPTY_REFS: ContextRef[] = [];
+const EMPTY_UPLOADS: Upload[] = [];
+
 function readDraftRefs(key: string): ContextRef[] {
-  if (typeof sessionStorage === 'undefined') return [];
+  if (typeof sessionStorage === 'undefined') return EMPTY_REFS;
   try {
     const raw = sessionStorage.getItem(draftRefsKey(key));
-    if (!raw) return [];
+    if (!raw) return EMPTY_REFS;
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ContextRef[]) : [];
+    return Array.isArray(parsed) && parsed.length > 0 ? (parsed as ContextRef[]) : EMPTY_REFS;
   } catch {
-    return [];
+    return EMPTY_REFS;
   }
 }
 
@@ -107,9 +111,6 @@ function writeDraftRefs(key: string, list: ContextRef[]) {
   }
 }
 
-const EMPTY_IMGS: Attached[] = [];
-const EMPTY_REFS: ContextRef[] = [];
-const EMPTY_UPLOADS: Upload[] = [];
 const EMPTY_SNAPSHOT: ComposerSnapshot = {
   text: '',
   imgs: EMPTY_IMGS,
@@ -257,7 +258,8 @@ export function setComposerImages(key: string, next: Attached[] | ((cur: Attache
 
 export function setComposerRefs(key: string, next: ContextRef[] | ((cur: ContextRef[]) => ContextRef[])) {
   const e = ensureEntry(key);
-  const val = typeof next === 'function' ? next(e.refs) : next;
+  const raw = typeof next === 'function' ? next(e.refs) : next;
+  const val = raw.length === 0 ? EMPTY_REFS : raw;
   if (val === e.refs) return;
   e.refs = val;
   markReeditDirty(e);

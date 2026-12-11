@@ -1,7 +1,7 @@
-/* M1-M4 Orca-inspired Workbench: Queue/Steer, Quote/Paste/Search, Rewind, Worktree Grouping,
-   Split Compare, Combined Diff, Human Inline Review, Conflict/PR, Lightbox Annotator, Design Mode */
+/* Workbench: Queue/Steer, Quote/Paste/Search, Rewind, Worktree Grouping,
+   Combined Diff, Human Inline Review, Conflict/PR, Lightbox Annotator, Design Mode */
 
-/* ---------- M1: Queue vs Steer split buttons & Queue merge bar ---------- */
+/* ---------- Queue vs Steer split buttons & Queue merge bar ---------- */
 .send-split {
   display: inline-flex;
   align-items: center;
@@ -115,7 +115,7 @@
   }
 }
 
-/* ---------- M1: Quote / Paste / DOM context ref chips ---------- */
+/* ---------- Quote / Paste / DOM context ref chips ---------- */
 .cref-chip.quote {
   border-color: color-mix(in srgb, var(--brand-accent, #2563eb) 42%, var(--border));
   background: color-mix(in srgb, var(--brand-accent, #2563eb) 9%, var(--panel));
@@ -131,7 +131,7 @@
   background: color-mix(in srgb, var(--brand-accent, #2563eb) 11%, var(--panel));
 }
 
-/* ---------- M1: Floating Selection Quote Bar ---------- */
+/* ---------- Floating Selection Quote Bar ---------- */
 .sel-quote-bar {
   position: fixed;
   transform: translate(-50%, -100%);
@@ -175,7 +175,7 @@
   filter: brightness(1.08);
 }
 
-/* ---------- M1: In-chat & Terminal Search Bar ---------- */
+/* ---------- In-chat & Terminal Search Bar ---------- */
 .chat-search-bar,
 .term-search-bar {
   position: sticky;
@@ -219,7 +219,7 @@
   transition: outline-color 0.25s ease;
 }
 
-/* ---------- M1: QuestionCard hotkeys, Palette hotkeys & Keep-Awake ---------- */
+/* ---------- QuestionCard hotkeys, Palette hotkeys & Keep-Awake ---------- */
 .q-opt-kbd {
   margin-left: auto;
   min-width: 18px;
@@ -261,7 +261,7 @@
   flex-shrink: 0;
 }
 
-/* ---------- M2: Rewind Popover ---------- */
+/* ---------- Rewind Popover ---------- */
 .rewind-pop {
   position: fixed;
   z-index: 960;
@@ -330,7 +330,7 @@
   gap: 8px;
 }
 
-/* ---------- M2: Worktree Sidebar Auto-Grouping ---------- */
+/* ---------- Worktree Sidebar Auto-Grouping ---------- */
 .wt-group {
   margin: 3px 6px 5px;
   border-radius: 9px;
@@ -439,7 +439,7 @@
   }
 }
 
-/* ---------- M3: Worktree Hook Chip & Space Manager Modal ---------- */
+/* ---------- Worktree Hook Chip & Space Manager Modal ---------- */
 .wt-hook-chip,
 .pr-chip {
   display: inline-flex;
@@ -545,7 +545,7 @@
   border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
 }
 
-/* ---------- M3: Combined Diff & Human Inline Review ---------- */
+/* ---------- Combined Diff & Human Inline Review ---------- */
 .cdiff-wrap {
   flex: 1;
   min-height: 0;
@@ -554,6 +554,7 @@
 }
 
 .cdiff-top {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -641,7 +642,9 @@
 
 .cdiff-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
@@ -649,10 +652,38 @@
 }
 
 .cdiff-file {
+  flex: 0 0 auto;
   border: 1px solid var(--border);
   border-radius: 9px;
-  overflow: hidden;
+  overflow: clip;
   background: var(--bg);
+}
+
+.cdiff-file-body {
+  overflow-x: auto;
+  contain: layout style;
+}
+
+.cdiff-offscreen {
+  width: 100%;
+  background: transparent;
+}
+
+.cdiff-large-guard,
+.pd-more-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  font-family: var(--font);
+  font-size: 12px;
+}
+
+.cdiff-large-guard {
+  border-top: none;
 }
 
 .cdiff-file.viewed {
@@ -734,7 +765,7 @@
   line-height: 1.45;
 }
 
-/* ---------- M3: Conflict Banner, Commit Hook Output & PR Popover ---------- */
+/* ---------- Conflict Banner, Commit Hook Output & PR Popover ---------- */
 .wp-conflict-banner {
   margin: 6px 8px;
   padding: 8px 10px;
@@ -816,11 +847,6 @@
   color: var(--ok);
 }
 
-.pr-chip.create {
-  border-color: color-mix(in srgb, var(--brand-accent, #2563eb) 45%, var(--border));
-  color: var(--brand-accent, #2563eb);
-}
-
 .pr-pop {
   position: absolute;
   right: 0;
@@ -899,53 +925,12 @@
   border: 1px solid var(--border);
 }
 
-.pr-create-modal {
-  width: min(520px, calc(100vw - 32px));
-}
-
-.pr-create-body {
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.pr-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.pr-field input,
-.pr-field textarea {
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  font-size: 12.5px;
-}
-
-.pr-check-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.pr-modal-foot {
-  padding: 10px 14px;
-  border-top: 1px solid var(--border);
-  gap: 8px;
-}
-
 .wb {
   position: relative;
   container-type: inline-size;
 }
 
-/* ---------- M4: Lightbox Annotator ---------- */
+/* ---------- Lightbox Annotator ---------- */
 .ann-overlay {
   width: min(1040px, 94vw);
   max-height: 92vh;
@@ -1059,7 +1044,7 @@
   font-size: 12px;
 }
 
-/* ---------- M4: Browser Design Mode Overlay & Tray ---------- */
+/* ---------- Browser Design Mode Overlay & Tray ---------- */
 .dm-toggle-btn.active {
   color: var(--brand-accent, #2563eb);
   background: color-mix(in srgb, var(--brand-accent, #2563eb) 14%, transparent);

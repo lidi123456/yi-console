@@ -2249,7 +2249,7 @@ pub fn worktree_add_with(
 }
 
 /// Unlink symlinked/junctioned dependency directories inside a worktree before removal so git never trips on them.
-/// Includes both standard dependency dirs and any custom `sharedDirectories` from `.yi/worktree.yaml` / `orca.yaml`.
+/// Includes both standard dependency dirs and any custom `sharedDirectories` from `.yi/worktree.yaml`.
 fn unlink_worktree_deps(wt_dir: &Path) {
     let Ok(wt_canon) = wt_dir.canonicalize() else {
         return;

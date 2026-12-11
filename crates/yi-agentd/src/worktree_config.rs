@@ -1,4 +1,4 @@
-//! Repository-checked-in worktree environment config (`.yi/worktree.yaml` / `orca.yaml` + `.worktreeinclude`),
+//! Repository-checked-in worktree environment config (`.yi/worktree.yaml` + `.worktreeinclude`),
 //! SHA-256 hook trust registry, safe hook execution, and managed worktree disk-usage scanner.
 
 use anyhow::Result;
@@ -109,7 +109,7 @@ fn sanitize_rel_entry(raw: &str) -> Option<String> {
     Some(norm.to_string())
 }
 
-/// Minimal, strict YAML subset parser for `.yi/worktree.yaml` and `orca.yaml`.
+/// Minimal, strict YAML subset parser for `.yi/worktree.yaml`.
 /// Supports top-level `scripts:`, `worktree:`, `setupAgentStartupPolicy:`, block scalars (`|`/`>`), and string lists.
 pub fn parse_worktree_yaml(raw: &str) -> WorktreeRepoConfig {
     let mut cfg = WorktreeRepoConfig::default();
@@ -231,7 +231,7 @@ pub fn parse_worktree_yaml(raw: &str) -> WorktreeRepoConfig {
     cfg
 }
 
-/// Load `.yi/worktree.yaml` (preferred) or `orca.yaml` plus `.worktreeinclude` from `repo_root`.
+/// Load `.yi/worktree.yaml` plus `.worktreeinclude` from `repo_root`.
 pub fn load_repo_config(repo_root: &Path) -> WorktreeRepoConfig {
     let mut cfg = WorktreeRepoConfig::default();
     let Ok(repo_canon) = repo_root.canonicalize() else {
@@ -249,7 +249,7 @@ pub fn load_repo_config(repo_root: &Path) -> WorktreeRepoConfig {
         }
         std::fs::read_to_string(&canon).ok()
     };
-    for candidate in [".yi/worktree.yaml", ".yi/worktree.yml", "orca.yaml", "orca.yml"] {
+    for candidate in [".yi/worktree.yaml", ".yi/worktree.yml"] {
         if let Some(raw) = safe_read_repo_file(candidate) {
             cfg = parse_worktree_yaml(&raw);
             cfg.found = true;
@@ -453,7 +453,7 @@ pub fn inspect_worktree_config(cwd: &str) -> Result<Value> {
     }))
 }
 
-/// Return custom `sharedDirectories` declared by `.yi/worktree.yaml` or `orca.yaml` for this repo/worktree.
+/// Return custom `sharedDirectories` declared by `.yi/worktree.yaml` for this repo/worktree.
 pub fn custom_shared_dirs(repo_or_wt: &Path) -> Vec<String> {
     let Some(repo) = crate::gitops::main_repo_root(repo_or_wt).or_else(|| crate::gitops::repo_root(repo_or_wt)) else {
         return Vec::new();
@@ -644,11 +644,9 @@ pub fn run_worktree_hook_with(
     };
 
     cmd.current_dir(&wt_dir)
-        .env("ORCA_ROOT_PATH", &root_str)
-        .env("ORCA_WORKTREE_PATH", &wt_str)
-        .env("ORCA_WORKSPACE_NAME", &wt_name)
         .env("YI_ROOT_PATH", &root_str)
         .env("YI_WORKTREE_PATH", &wt_str)
+        .env("YI_WORKSPACE_NAME", &wt_name)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -832,7 +830,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_orca_yaml_scripts_and_shared_dirs() {
+    fn parse_worktree_yaml_scripts_and_shared_dirs() {
         let yaml = r#"
 setupAgentStartupPolicy: wait-for-setup
 worktree:
@@ -868,7 +866,8 @@ scripts:
             .current_dir(&repo)
             .output()
             .unwrap();
-        std::fs::write(repo.join("orca.yaml"), "scripts:\n  setup: |\n    echo hi\n").unwrap();
+        std::fs::create_dir_all(repo.join(".yi")).unwrap();
+        std::fs::write(repo.join(".yi/worktree.yaml"), "scripts:\n  setup: |\n    echo hi\n").unwrap();
         let err = run_worktree_hook(repo.to_str().unwrap(), repo.to_str().unwrap(), "setup", None).unwrap_err();
         let ae = err.downcast_ref::<AppError>().expect("AppError");
         assert_eq!(ae.key(), Some("worktree.hookUntrusted"));
@@ -889,7 +888,8 @@ scripts:
                 .output()
                 .unwrap();
         }
-        std::fs::write(repo_a.join("orca.yaml"), "scripts:\n  setup: |\n    echo hi\n").unwrap();
+        std::fs::create_dir_all(repo_a.join(".yi")).unwrap();
+        std::fs::write(repo_a.join(".yi/worktree.yaml"), "scripts:\n  setup: |\n    echo hi\n").unwrap();
         let err = run_worktree_hook(repo_a.to_str().unwrap(), repo_b.to_str().unwrap(), "setup", None).unwrap_err();
         let ae = err.downcast_ref::<AppError>().expect("AppError");
         assert_eq!(ae.key(), Some("worktree.invalidPath"));
@@ -967,7 +967,8 @@ scripts:
         let yaml = "scripts:\n  setup: |\n    echo hook-ok\n    start /B cmd /C \"ping -n 15 127.0.0.1 >nul\"\n  archive: |\n    echo archived\n";
         #[cfg(not(windows))]
         let yaml = "scripts:\n  setup: |\n    echo hook-ok\n    (sleep 15 &) >/dev/null 2>&1 || true\n  archive: |\n    echo archived\n";
-        std::fs::write(repo.join("orca.yaml"), yaml).unwrap();
+        std::fs::create_dir_all(repo.join(".yi")).unwrap();
+        std::fs::write(repo.join(".yi/worktree.yaml"), yaml).unwrap();
 
         let cfg = inspect_worktree_config(repo.to_str().unwrap()).unwrap();
         let setup_sha = cfg["setupSha256"].as_str().unwrap().to_string();

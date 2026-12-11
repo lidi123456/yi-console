@@ -351,14 +351,14 @@ export function FilePanel({
   const [prRefreshTick, setPrRefreshTick] = useState(0);
   const [conflictStatus, setConflictStatus] = useState<{ inConflict: boolean; operation?: string | null; files: string[] } | null>(null);
   const [reviewPreset, setReviewPreset] = useState<ReviewLaunchPreset | null>(null);
-  const composerSnap = useSyncExternalStore(
+  const composerRefs = useSyncExternalStore(
     useCallback((cb: () => void) => subscribeComposer(sessionKey, cb), [sessionKey]),
-    () => getComposerSnapshot(sessionKey),
-    () => getComposerSnapshot(sessionKey),
+    () => getComposerSnapshot(sessionKey).refs,
+    () => getComposerSnapshot(sessionKey).refs,
   );
   const humanReviewRefs = useMemo(
-    () => composerSnap.refs.filter((r) => r.kind === 'review' && !r.reviewSource),
-    [composerSnap.refs],
+    () => composerRefs.filter((r) => r.kind === 'review' && !r.reviewSource),
+    [composerRefs],
   );
   const refreshConflictStatus = useCallback(() => {
     if (!visible || !hostId || !cwd) return;
@@ -4502,7 +4502,7 @@ export function FilePanel({
   const combinedRefreshSeqRef = useRef(0);
   const combinedRefreshRev = useMemo(
     () => String(++combinedRefreshSeqRef.current),
-    [git, branchDiff, turnDiff, diffScope, effBranchBase, activeTurnCkpt?.endRef],
+    [activeChangesGit, diffScope, effBranchBase, activeTurnCkpt?.baseRef, activeTurnCkpt?.endRef],
   );
   const combinedDiffEntries = useMemo(
     () =>
@@ -4604,7 +4604,6 @@ export function FilePanel({
               cwd={cwd}
               sessionId={standalone ? undefined : sessionId}
               branch={git.branch}
-              defaultBranch={effDefaultBranch}
               onRefreshTrigger={prRefreshTick}
             />
             {onSwitchCwd && isOtherWorktree && baseCwd && (

@@ -87,7 +87,7 @@ export async function maybeApproveArchiveHook(
   const ok = await askConfirm({
     title: tx('worktreeArchiveHookTrustTitle'),
     message: tx('worktreeArchiveHookTrustBody', {
-      file: cfg.configPath || 'orca.yaml',
+      file: cfg.configPath || '.yi/worktree.yaml',
       sha256: hook.sha256.slice(0, 16),
       script: hook.script.slice(0, 400),
     }),
@@ -97,7 +97,7 @@ export async function maybeApproveArchiveHook(
 }
 
 /**
- * Compact worktree hook chip(s) shown when a repository declares `.yi/worktree.yaml` or `orca.yaml`
+ * Compact worktree hook chip(s) shown when a repository declares `.yi/worktree.yaml`
  * `scripts.setup` / `scripts.archive`; enforces explicit SHA-256 trust confirmation before running
  * arbitrary repo scripts.
  */
@@ -139,7 +139,7 @@ export function WorktreeHookBanner({
       const ok = await askConfirm({
         title: tx('worktreeHookTrustTitle'),
         message: tx('worktreeHookTrustBody', {
-          file: cfg.configPath || 'orca.yaml',
+          file: cfg.configPath || '.yi/worktree.yaml',
           sha256: setupHook.sha256.slice(0, 16),
           script: setupHook.script.slice(0, 400),
         }),
@@ -174,7 +174,7 @@ export function WorktreeHookBanner({
     const ok = await askConfirm({
       title: tx('worktreeArchiveHookTrustTitle'),
       message: tx('worktreeArchiveHookTrustBody', {
-        file: cfg.configPath || 'orca.yaml',
+        file: cfg.configPath || '.yi/worktree.yaml',
         sha256: untrustedArchiveHook.sha256.slice(0, 16),
         script: untrustedArchiveHook.script.slice(0, 400),
       }),

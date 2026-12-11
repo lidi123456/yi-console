@@ -134,11 +134,16 @@ function buildPaneHunks(lines: PLine[]): Map<number, PaneHunkInfo> {
 export const PaneDiff = memo(function PaneDiff({
   diff,
   layout,
+  maxLines,
+  onShowMore,
   onAddHunk,
   onCopyHunk,
 }: {
   diff: FileDiff;
   layout: 'unified' | 'split';
+  /** Cap rendered rows for large files (defaults to PANE_MAX); pass `onShowMore` to expose an inline expand button. */
+  maxLines?: number;
+  onShowMore?: () => void;
   onAddHunk?: (hunk: PaneHunkInfo) => void;
   onCopyHunk?: (content: string) => void;
 }) {
@@ -173,7 +178,9 @@ export const PaneDiff = memo(function PaneDiff({
     }
     return out;
   }, [lines, hunks, layout]);
-  const more = (layout === 'split' ? rows.length : lines.length) - PANE_MAX;
+  const limit = maxLines ?? PANE_MAX;
+  const totalCount = layout === 'split' ? rows.length : lines.length;
+  const more = totalCount - limit;
   if (!lines.some((l) => l.t !== 'hunk' || l.text.startsWith('Binary files '))) {
     return <div className="pd-empty muted small">{t('bothSidesAreTheSame')}</div>;
   }
@@ -199,7 +206,7 @@ export const PaneDiff = memo(function PaneDiff({
   return (
     <div className={`pd mono pd-${layout}`}>
       {layout === 'unified'
-        ? lines.slice(0, PANE_MAX).map((l, i) =>
+        ? lines.slice(0, limit).map((l, i) =>
             l.t === 'hunk' ? (
               <div key={i} className="pd-row pd-hunk">
                 <span className="pd-hunk-text">{l.text}</span>
@@ -214,7 +221,7 @@ export const PaneDiff = memo(function PaneDiff({
               </div>
             ),
           )
-        : rows.slice(0, PANE_MAX).map(({ pair: [a, b], hunk }, i) =>
+        : rows.slice(0, limit).map(({ pair: [a, b], hunk }, i) =>
             a.t === 'hunk' ? (
               <div key={i} className="pd-row pd-hunk">
                 <span className="pd-hunk-text">{a.text}</span>
@@ -231,7 +238,16 @@ export const PaneDiff = memo(function PaneDiff({
               </div>
             ),
           )}
-      {more > 0 && <div className="pd-row pd-hunk">{t('moreLinesNotShown', { more })}</div>}
+      {more > 0 &&
+        (onShowMore ? (
+          <div className="pd-more-bar">
+            <button type="button" className="btn small ghost" onClick={onShowMore}>
+              {tx('showMoreDiffLines', { n: more })}
+            </button>
+          </div>
+        ) : (
+          <div className="pd-row pd-hunk">{t('moreLinesNotShown', { more })}</div>
+        ))}
     </div>
   );
 });

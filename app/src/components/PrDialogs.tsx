@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { insertOrAppendComposerText, focusComposerAtEnd } from '../composerState';
 import { getT, useLang } from '../i18n';
-import { errorToast, skey as sessionKey, toast } from '../store';
+import { skey as sessionKey, toast } from '../store';
 import { rpc } from '../transport';
 import { Icon } from './Icon';
 import { openUrl } from './PortsView';
@@ -48,126 +48,6 @@ export interface PrCommentItem {
 }
 
 /**
- * Create PR / MR modal backed by host-local `gh` / `glab` CLI (zero cloud server dependency).
- * Loads the repository's PR template via `git.prTemplate` and submits via `git.prCreate`.
- */
-export function CreatePrDialog({
-  hostId,
-  cwd,
-  branch,
-  defaultBranch,
-  onCreated,
-  onClose,
-}: {
-  hostId: string;
-  cwd: string;
-  branch: string;
-  defaultBranch?: string | null;
-  onCreated: () => void;
-  onClose: () => void;
-}) {
-  useLang();
-  useBack(true, onClose);
-  const [title, setTitle] = useState(() => branch.replace(/[-_/]+/g, ' ').trim());
-  const [body, setBody] = useState('');
-  const [base, setBase] = useState(defaultBranch || '');
-  const [draft, setDraft] = useState(false);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    let alive = true;
-    rpc<{ template?: string | null; defaultTitle?: string | null }>(hostId, 'git.prTemplate', { cwd })
-      .then((res) => {
-        if (!alive) return;
-        if (res?.template) setBody(res.template);
-        if (res?.defaultTitle && !title) setTitle(res.defaultTitle);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostId, cwd]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (document.querySelector('.dlg-bg')) return;
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  const submit = async () => {
-    if (busy || !title.trim()) return;
-    setBusy(true);
-    try {
-      const res = await rpc<{ url?: string; number?: number }>(hostId, 'git.prCreate', {
-        cwd,
-        title: title.trim(),
-        body,
-        base: base.trim() || undefined,
-        draft,
-      });
-      toast(tx('prCreatedToast', { number: res?.number ?? '' }));
-      if (res?.url) openUrl(res.url);
-      onCreated();
-      onClose();
-    } catch (e) {
-      errorToast(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="modal-bg" onClick={onClose}>
-      <div className="modal pr-create-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={tx('createPrTitle')}>
-        <div className="modal-head">
-          <div className="row">
-            <Icon name="git-pull" size={16} />
-            <h3>{tx('createPrTitle')}</h3>
-            {branch && <span className="wp-commit-branch mono">{branch}</span>}
-          </div>
-          <button type="button" className="icon-btn" onClick={onClose} title={tx('close')}>
-            <Icon name="x" size={15} />
-          </button>
-        </div>
-        <div className="pr-create-body">
-          <label className="pr-field">
-            <span className="small muted">{tx('prTitleLabel')}</span>
-            <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder={tx('prTitlePh')} />
-          </label>
-          <label className="pr-field">
-            <span className="small muted">{tx('prBaseLabel')}</span>
-            <input type="text" className="mono" value={base} onChange={(e) => setBase(e.target.value)} placeholder={defaultBranch || 'main'} />
-          </label>
-          <label className="pr-field">
-            <span className="small muted">{tx('prBodyLabel')}</span>
-            <textarea rows={7} value={body} onChange={(e) => setBody(e.target.value)} placeholder={tx('prBodyPh')} />
-          </label>
-          <label className="pr-check-row">
-            <input type="checkbox" checked={draft} onChange={(e) => setDraft(e.target.checked)} />
-            <span>{tx('prDraftToggle')}</span>
-          </label>
-        </div>
-        <div className="row end pr-modal-foot">
-          <button type="button" className="btn small" disabled={busy} onClick={onClose}>
-            {tx('cancel')}
-          </button>
-          <button type="button" className="btn primary small" disabled={busy || !title.trim()} onClick={() => void submit()}>
-            {busy ? tx('creatingPr') : tx('createPrSubmit')}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/**
  * Compact PR & CI Checks chip for the FilePanel context bar (`PR #128 · CI 1 fail / 4 pass ▾`),
  * expanding into a popover that inspects failing CI logs and review comments and sends them to AI in 1 click.
  */
@@ -176,20 +56,17 @@ export function PrStatusBadge({
   cwd,
   sessionId,
   branch,
-  defaultBranch,
   onRefreshTrigger,
 }: {
   hostId: string;
   cwd: string;
   sessionId?: string;
   branch?: string | null;
-  defaultBranch?: string | null;
   onRefreshTrigger?: number;
 }) {
   useLang();
   const [status, setStatus] = useState<ForgeStatusResult | null>(null);
   const [popOpen, setPopOpen] = useState(false);
-  const [createOpen, setCreateOpen] = useState(false);
   const [checks, setChecks] = useState<PrCheckItem[]>([]);
   const [comments, setComments] = useState<PrCommentItem[]>([]);
   const [loadingDetails, setLoadingDetails] = useState(false);
@@ -289,30 +166,9 @@ export function PrStatusBadge({
     sendToAi(tx('addressPrCommentsPrompt', { pr: status?.pr?.number ?? '', comments: formatted }));
   };
 
-  if (!status?.available || !status.authenticated) return null;
+  if (!status?.available || !status.authenticated || !status.pr) return null;
 
   const pr = status.pr;
-  if (!pr) {
-    if (!branch || branch === defaultBranch || branch === 'main' || branch === 'master') return null;
-    return (
-      <>
-        <button type="button" className="pr-chip create" onClick={() => setCreateOpen(true)} title={tx('createPrTitle')}>
-          <Icon name="git-pull" size={12} />
-          <span>{tx('createPrBtn')}</span>
-        </button>
-        {createOpen && (
-          <CreatePrDialog
-            hostId={hostId}
-            cwd={cwd}
-            branch={branch}
-            defaultBranch={defaultBranch}
-            onCreated={loadStatus}
-            onClose={() => setCreateOpen(false)}
-          />
-        )}
-      </>
-    );
-  }
 
   const cs = pr.checksSummary;
   const hasFail = (cs?.failed ?? 0) > 0;

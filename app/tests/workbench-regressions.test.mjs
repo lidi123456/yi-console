@@ -8,7 +8,7 @@ import { applyEventsToStream, createSessionStream } from '../src/sessionStream.t
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const srcDir = path.resolve(__dirname, '../src');
 
-describe('M4 audit regression guards', () => {
+describe('workbench regression guards', () => {
   test('multiple chronological rewound markers in one replay never resurrect earlier rewound turns', () => {
     const d = createSessionStream();
     d.loaded = true;
@@ -74,10 +74,10 @@ describe('M4 audit regression guards', () => {
     assert.match(m[1], /\.dm-tray\b/);
   });
 
-  test('orca-workbench.css uses only valid design tokens (no --muted or --hover) and isolates .wb positioning', () => {
-    const css = fs.readFileSync(path.join(srcDir, 'styles/orca-workbench.css'), 'utf8');
-    assert.equal(/var\(--muted\b/.test(css), false, 'orca-workbench.css must not use undefined var(--muted)');
-    assert.equal(/var\(--hover\b/.test(css), false, 'orca-workbench.css must not use undefined var(--hover)');
+  test('workbench.css uses only valid design tokens (no --muted or --hover) and isolates .wb positioning', () => {
+    const css = fs.readFileSync(path.join(srcDir, 'styles/workbench.css'), 'utf8');
+    assert.equal(/var\(--muted\b/.test(css), false, 'workbench.css must not use undefined var(--muted)');
+    assert.equal(/var\(--hover\b/.test(css), false, 'workbench.css must not use undefined var(--hover)');
     assert.match(css, /\.wb\s*\{[\s\S]*?position:\s*relative;/);
   });
 
@@ -124,7 +124,7 @@ describe('M4 audit regression guards', () => {
     assert.equal(d.hasMore, false);
   });
 
-  test('P0-1/P0-2/P0-3/P1-4/P1-5/P1-6 UX polish structural invariants hold', () => {
+  test('workbench UX polish structural invariants hold', () => {
     const qSrc = fs.readFileSync(path.join(srcDir, 'components/QuestionCard.tsx'), 'utf8');
     const cmCss = fs.readFileSync(path.join(srcDir, 'styles/chat-modern.css'), 'utf8');
     const crCss = fs.readFileSync(path.join(srcDir, 'styles/chat-refresh.css'), 'utf8');
@@ -134,37 +134,37 @@ describe('M4 audit regression guards', () => {
     const svSrc = fs.readFileSync(path.join(srcDir, 'components/SessionView.tsx'), 'utf8');
     const zhFp = JSON.parse(fs.readFileSync(path.join(srcDir, 'locales/zh/filePanel.json'), 'utf8'));
 
-    // P0-2: QuestionCard radio mark must never collide with global .dot status class
+    // QuestionCard radio mark must never collide with global .dot status class
     assert.equal(qSrc.includes("? 'box' : 'dot'"), false);
     assert.match(qSrc, /is-radio/);
     assert.match(cmCss, /\.q-mark\s*\{[\s\S]*?background:\s*transparent;/);
 
-    // P0-3: Queue tray must have positive bottom gap (never -8px overlapping composer focus ring)
+    // Queue tray must have positive bottom gap (never -8px overlapping composer focus ring)
     assert.equal(/composer-sheets[\s\S]{0,120}-8px/.test(crCss), false);
 
-    // P0-1: Shared terminal stays anchored to Worktree cwd and narrow viewports guard main chat width
+    // Shared terminal stays anchored to Worktree cwd and narrow viewports guard main chat width
     assert.match(svSrc, /key=\{`term-\$\{hostId\}-\$\{normDirPath\(info\.cwd\)\}`\}/);
     assert.match(svSrc, /guardChatWidthForRightPane/);
     assert.equal(svSrc.includes('CompareSessionPane'), false);
 
-    // P1-4: Combined Diff is localized in zh (not raw English) and renders PaneDiff + human-inline-review
+    // Combined Diff is localized in zh (not raw English) and renders PaneDiff + human-inline-review
     assert.notEqual(zhFp.combinedDiffTitle, 'Combined Diff');
     assert.ok(zhFp.combinedDiffTitle.trim().length > 0);
     assert.match(cdSrc, /<PaneDiff\b/);
     assert.match(cdSrc, /human-inline-review/);
 
-    // P1-5: Enabled AI browser globe button opens live panel directly
+    // Enabled AI browser globe button opens live panel directly
     assert.match(buSrc, /openFileInPanel\(hostId,\s*info\.id,\s*`\$\{AI_PREFIX\}\$\{info\.id\}`\)/);
 
-    // P1-6: Sidebar grouped sessions hide duplicate worktree subtitle and use terminal icon pill
+    // Sidebar grouped sessions hide duplicate worktree subtitle and use terminal icon pill
     assert.match(sbSrc, /hideWorktreeSub/);
     assert.match(sbSrc, /wt-term-pill/);
     assert.match(sbSrc, /openWorktreeSpaceModal/);
 
-    // Post-review polish invariants (all 5 review catches)
+    // Post-review polish invariants
     const fpSrc = fs.readFileSync(path.join(srcDir, 'components/FilePanel.tsx'), 'utf8');
     const tbSrc = fs.readFileSync(path.join(srcDir, 'components/filepanel/TabBar.tsx'), 'utf8');
-    const owCss = fs.readFileSync(path.join(srcDir, 'styles/orca-workbench.css'), 'utf8');
+    const wbCss = fs.readFileSync(path.join(srcDir, 'styles/workbench.css'), 'utf8');
     // 1. CombinedDiffView parses real hunk ranges (not raw patch line counts), filters commit reviews, merges k1/k2, and caches ref callbacks
     assert.match(cdSrc, /export function diffNewLineRange/);
     assert.equal(cdSrc.includes("rawDiff.split('\\n').length"), false);
@@ -176,9 +176,45 @@ describe('M4 audit regression guards', () => {
     // 3. FilePanel delegates Worktree Space Manager to global WorktreeSpaceModalHost (no duplicate local wtSpaceOpen modal)
     assert.equal(fpSrc.includes('wtSpaceOpen'), false);
     // 4. Queue action primary button uses brand cobalt accent matching the normal send button
-    assert.match(owCss, /\.send-split \.queue-action-btn\s*\{[\s\S]*?background:\s*var\(--brand-accent\);/);
+    assert.match(wbCss, /\.send-split \.queue-action-btn\s*\{[\s\S]*?background:\s*var\(--brand-accent\);/);
     // 5. Touch long-press on enabled BrowserUsePanel globe button opens status/disable menu
     assert.match(buSrc, /onPointerDown/);
     assert.match(buSrc, /openEnabledMenu/);
+  });
+
+  test('CombinedDiffView prevents flex squishing, uses windowed memoized cards, and PrStatusBadge omits Create PR button', () => {
+    const cdSrc = fs.readFileSync(path.join(srcDir, 'components/filepanel/CombinedDiffView.tsx'), 'utf8');
+    const dvSrc = fs.readFileSync(path.join(srcDir, 'components/DiffView.tsx'), 'utf8');
+    const prSrc = fs.readFileSync(path.join(srcDir, 'components/PrDialogs.tsx'), 'utf8');
+    const wbCss = fs.readFileSync(path.join(srcDir, 'styles/workbench.css'), 'utf8');
+
+    // .cdiff-file must never shrink inside flex-column .cdiff-list and must use overflow: clip (not hidden) for sticky headers
+    assert.match(wbCss, /\.cdiff-file\s*\{[\s\S]*?flex:\s*0 0 auto;[\s\S]*?overflow:\s*clip;/);
+    assert.match(wbCss, /\.cdiff-file-body\s*\{[\s\S]*?overflow-x:\s*auto;/);
+
+    // CombinedDiffView subscribes only to composer refs (zero re-renders on draft typing), memoizes per-file cards,
+    // unmounts far-offscreen bodies with height placeholders, soft-refreshes stale diffs without wiping cache,
+    // and caps initial rendered lines via PaneDiff maxLines / onShowMore.
+    const fpSrc = fs.readFileSync(path.join(srcDir, 'components/FilePanel.tsx'), 'utf8');
+    assert.match(cdSrc, /getComposerSnapshot\(sKey\)\.refs/);
+    assert.match(fpSrc, /getComposerSnapshot\(sessionKey\)\.refs/);
+    assert.equal(fpSrc.includes('composerSnap'), false, 'FilePanel should subscribe only to composer refs');
+    assert.match(cdSrc, /const CombinedDiffFileCard = memo\(/);
+    assert.match(cdSrc, /cdiff-offscreen/);
+    assert.match(cdSrc, /staleRelsRef/);
+    assert.match(cdSrc, /unmountedRef/);
+    assert.match(cdSrc, /if\s*\(epochRef\.current === myEpoch\)\s*\{\s*chunk\.forEach\(\(r\) => inFlightRef\.current\.delete\(r\)\);/);
+    assert.match(cdSrc, /if\s*\(listRef\.current\)\s*listRef\.current\.scrollTop = 0;/);
+    assert.match(cdSrc, /if\s*\(staleRelsRef\.current\.has\(e\.rel\)\)\s*return true;/);
+    assert.match(cdSrc, /rawDiff == null \|\| staleRelsRef\.current\.has\(entry\.rel\)/);
+    assert.match(cdSrc, /COMBINED_INITIAL_MAX_LINES/);
+    assert.match(dvSrc, /maxLines\?:\s*number;/);
+    assert.match(dvSrc, /onShowMore\?:\s*\(\)\s*=>\s*void;/);
+
+    // Create PR button and modal are removed; PrStatusBadge renders only when an existing PR is found
+    assert.equal(prSrc.includes('CreatePrDialog'), false);
+    assert.equal(prSrc.includes('createPrBtn'), false);
+    assert.equal(prSrc.includes('pr-chip create'), false);
+    assert.match(prSrc, /if\s*\(!status\?\.available \|\| !status\.authenticated \|\| !status\.pr\)\s*return null;/);
   });
 });
