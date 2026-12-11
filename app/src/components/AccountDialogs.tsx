@@ -185,7 +185,19 @@ export function addOptions(tool: ToolKind, summary: ToolAccountsSummary | undefi
 }
 
 /** A layer inside the account manager (scrim + content); only explicit close actions or Esc / Android back dismiss it (not backdrop clicks) */
-export function Layer({ onClose, drawer, children, wide }: { onClose: () => void; drawer?: boolean; wide?: boolean; children: ReactNode }) {
+export function Layer({
+  onClose,
+  drawer,
+  children,
+  wide,
+  className,
+}: {
+  onClose: () => void;
+  drawer?: boolean;
+  wide?: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
   useBack(true, onClose);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -198,9 +210,10 @@ export function Layer({ onClose, drawer, children, wide }: { onClose: () => void
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose]);
+  const cls = drawer ? 'acc-drawer' : ['acc-dlg', wide ? 'wide' : '', className ?? ''].filter(Boolean).join(' ');
   return (
     <div className="acc-layer">
-      <div className={drawer ? 'acc-drawer' : `acc-dlg ${wide ? 'wide' : ''}`} role="dialog">
+      <div className={cls} role="dialog">
         {children}
       </div>
     </div>

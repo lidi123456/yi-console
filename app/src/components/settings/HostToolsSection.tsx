@@ -3,7 +3,7 @@ import { getT, trErr, useLang } from '../../i18n';
 import { isUnknownMethod } from '../../rpcError';
 import { errorToast, openSettings, setHostTools, setToolJob, toast, useStore, type HostEntry } from '../../store';
 import { rpc } from '../../transport';
-import { supportsAccountsTool, TOOL_LABEL, type ToolInfo, type ToolJob, type ToolKind, type ToolLatest } from '../../types';
+import { supportsAccountsTool, supportsProviderAuthTool, TOOL_LABEL, type ToolInfo, type ToolJob, type ToolKind, type ToolLatest } from '../../types';
 import { openAccountManager } from '../AccountManagerModal';
 import { older, semver } from '../HostTools';
 import { Icon, ToolBadge } from '../Icon';
@@ -326,8 +326,11 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
               </div>
             )}
 
-            {!isShell && supportsAccountsTool(selected) && (
-              <SettingSection title={ts('sectionToolAccounts')} first>
+            {!isShell && (supportsAccountsTool(selected) || supportsProviderAuthTool(selected)) && (
+              <SettingSection
+                title={supportsProviderAuthTool(selected) ? ts('sectionToolProviders') : ts('sectionToolAccounts')}
+                first
+              >
                 <SettingRow
                   title={
                     curInfo?.activeAccountLabel
@@ -336,21 +339,25 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                         ? tv('configuredAccounts', { n: curInfo.accountCount })
                         : tv('noConfiguredAccounts')
                   }
-                  desc={tv('toolAccountsDesc')}
+                  desc={supportsProviderAuthTool(selected) ? ts('toolProvidersDesc') : tv('toolAccountsDesc')}
                 >
                   <button
                     type="button"
                     className="btn small"
                     onClick={() => openAccountManager({ hostId, tool: selected })}
                   >
-                    <Icon name="key" size={13} /> {tv('manageAccounts')}
+                    <Icon name="key" size={13} />{' '}
+                    {supportsProviderAuthTool(selected) ? ts('manageProviders') : tv('manageAccounts')}
                   </button>
                 </SettingRow>
               </SettingSection>
             )}
 
             {draft && (
-              <SettingSection title={ts('sectionToolLaunch')} first={isShell || !supportsAccountsTool(selected)}>
+              <SettingSection
+                title={ts('sectionToolLaunch')}
+                first={isShell || (!supportsAccountsTool(selected) && !supportsProviderAuthTool(selected))}
+              >
                 <SettingRow title={ts('toolCommandLabel')} desc={ts('toolCommandDesc')}>
                   <input
                     className="ss-inp ss-inp-md mono"

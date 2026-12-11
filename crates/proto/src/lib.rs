@@ -318,6 +318,11 @@ impl ToolKind {
         )
     }
 
+    /// Multi-provider AI coding tools that manage per-provider credentials (e.g. OpenCode integrations)
+    pub fn supports_provider_auth(&self) -> bool {
+        matches!(self, ToolKind::Opencode)
+    }
+
     pub fn parse(s: &str) -> Option<ToolKind> {
         ToolKind::ALL.into_iter().find(|t| t.as_str() == s)
     }
@@ -1735,6 +1740,63 @@ pub struct AccountLoginUpdate {
     /// When the device code stops working (ms since the epoch), if the CLI said so
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+    /// Multi-provider tools (e.g. OpenCode): integration/provider ID being signed in
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+}
+
+/// One stored credential belonging to a provider integration of a multi-provider tool (e.g. OpenCode).
+/// Secrets are never returned by list RPCs; only a masked preview is exposed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCredentialView {
+    pub id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub label: String,
+    /// "oauth" | "key" | "external"
+    pub auth_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_id: Option<String>,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_preview: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// One authentication method offered by a provider integration in the Add dialog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthMethod {
+    pub id: String,
+    /// "device" | "apiKey" | "terminal"
+    pub kind: String,
+    pub label: String,
+}
+
+/// Known provider integration catalog entry for a multi-provider tool (e.g. OpenCode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub methods: Vec<ProviderAuthMethod>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<String>,
+}
+
+/// Response payload for `tools.accounts.providers.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthSummary {
+    pub tool: ToolKind,
+    pub credentials: Vec<ProviderCredentialView>,
+    pub catalog: Vec<ProviderCatalogEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_env_vars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<AccountLoginUpdate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2538,6 +2600,22 @@ pub mod methods {
     /// {tool, apiConfig, accountId?} -> {ok, models?, error?}: whether an API key profile's endpoint answers
     /// (Claude / Codex / Antigravity: GET the models list). A redacted key falls back to the saved account's
     pub const TOOLS_ACCOUNTS_TEST: &str = "tools.accounts.test";
+    /// Multi-provider tool credentials & catalog {tool} -> ProviderAuthSummary (OpenCode)
+    pub const TOOLS_ACCOUNTS_PROVIDERS_LIST: &str = "tools.accounts.providers.list";
+    /// Save an API key credential for a provider integration {tool, providerId, apiKey, label?, active?} -> ProviderAuthSummary
+    pub const TOOLS_ACCOUNTS_PROVIDERS_SAVE_KEY: &str = "tools.accounts.providers.saveKey";
+    /// Switch the active credential for a provider integration {tool, providerId, credentialId} -> ProviderAuthSummary
+    pub const TOOLS_ACCOUNTS_PROVIDERS_SWITCH: &str = "tools.accounts.providers.switch";
+    /// Remove (log out) a credential for a provider integration {tool, providerId, credentialId} -> ProviderAuthSummary
+    pub const TOOLS_ACCOUNTS_PROVIDERS_REMOVE: &str = "tools.accounts.providers.remove";
+    /// Export stored credentials as JSON bundle {tool, providerId?} -> {bundle}
+    pub const TOOLS_ACCOUNTS_PROVIDERS_EXPORT: &str = "tools.accounts.providers.export";
+    /// Import credentials JSON bundle {tool, bundle} -> {imported, summary}
+    pub const TOOLS_ACCOUNTS_PROVIDERS_IMPORT: &str = "tools.accounts.providers.import";
+    /// Start an in-app device-code OAuth login for a provider integration {tool, providerId, method} -> AccountLoginUpdate
+    pub const TOOLS_ACCOUNTS_PROVIDERS_LOGIN_START: &str = "tools.accounts.providers.loginStart";
+    /// Cancel a running provider login job {jobId} -> AccountLoginUpdate
+    pub const TOOLS_ACCOUNTS_PROVIDERS_LOGIN_CANCEL: &str = "tools.accounts.providers.loginCancel";
     /// Switch account in-place inside an existing session {sessionId, accountId, autoContinue?}
     pub const SESSION_SWITCH_ACCOUNT: &str = "session.switchAccount";
     /// {refresh?} -> {tools: {<tool>: {latest?, error?, via?, canUpdate}}, jobs: {<tool>: ToolJob}, info: [ToolInfo]}: the newest published

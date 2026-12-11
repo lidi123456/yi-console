@@ -509,6 +509,7 @@ export interface AccountLoginUpdate {
   errorDetail?: ErrorDetail | null;
   /** When the device code expires (ms since the epoch) */
   expiresAt?: number | null;
+  providerId?: string | null;
 }
 
 export interface AccountQuotaEntry {
@@ -778,6 +779,41 @@ export interface ToolInfo {
 
 export const supportsAccountsTool = (tool: ToolKind): boolean =>
   tool !== 'opencode' && tool !== 'pi' && tool !== 'shell' && tool !== 'files' && tool !== 'browser';
+
+export const supportsProviderAuthTool = (tool: ToolKind): boolean => tool === 'opencode';
+
+export interface ProviderCredentialView {
+  id: string;
+  providerId: string;
+  providerName: string;
+  label: string;
+  authType: 'oauth' | 'key' | 'external' | string;
+  methodId?: string | null;
+  active: boolean;
+  keyPreview?: string | null;
+  updatedAt: number;
+}
+
+export interface ProviderAuthMethod {
+  id: string;
+  kind: 'device' | 'apiKey' | 'terminal' | string;
+  label: string;
+}
+
+export interface ProviderCatalogEntry {
+  id: string;
+  name: string;
+  methods: ProviderAuthMethod[];
+  envVars?: string[];
+}
+
+export interface ProviderAuthSummary {
+  tool: ToolKind;
+  credentials: ProviderCredentialView[];
+  catalog: ProviderCatalogEntry[];
+  detectedEnvVars?: string[];
+  logins?: AccountLoginUpdate[];
+}
 
 /** A tool upgrade on a host (`tools.update`); versions are what `--version` printed before and after */
 export interface ToolJob {

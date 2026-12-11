@@ -5,6 +5,7 @@ import { rpc } from '../transport';
 import {
   TOOL_LABEL,
   supportsAccountsTool,
+  supportsProviderAuthTool,
   type AccountLoginUpdate,
   type AccountProfileView,
   type AccountQuotaEntry,
@@ -34,9 +35,11 @@ import {
   type LoginKind,
 } from './AccountDialogs';
 
+import { ProviderAuthPanel } from './ProviderAuthPanel';
+
 const tx = getT('accounts');
 
-const ACCOUNT_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'];
+const ACCOUNT_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode'];
 
 /** The provider replaces the account's ChatGPT login (an OAuth account that doesn't send that login anywhere) */
 function actualMismatch(acc: AccountProfileView) {
@@ -146,8 +149,12 @@ export function AccountManagerModal({
   const activeHost = hosts.find((h) => h.config.id === hostId);
   const isLocal = activeHost?.config.kind === 'local';
   const canSwitchHost = !sessionId && connectedHosts.some((h) => h.config.id !== hostId);
-  const [tool, setTool] = useState<ToolKind>(() => (initialTool && supportsAccountsTool(initialTool) ? initialTool : 'claude'));
+  const [tool, setTool] = useState<ToolKind>(() =>
+    initialTool && (supportsAccountsTool(initialTool) || supportsProviderAuthTool(initialTool)) ? initialTool : 'claude',
+  );
   const [summaries, setSummaries] = useState<Record<string, ToolAccountsSummary>>({});
+  const [providerCounts, setProviderCounts] = useState<Record<string, number>>({});
+  const [providerLayerOpen, setProviderLayerOpen] = useState(false);
   const [quotasByAcc, setQuotasByAcc] = useState<Record<string, AccountQuotaEntry>>({});
   const [probing, setProbing] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -177,17 +184,18 @@ export function AccountManagerModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && !layer) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !layer && !providerLayerOpen) {
         e.preventDefault();
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, layer]);
+  }, [onClose, layer, providerLayerOpen]);
 
   const loadToolQuotas = useCallback(
     async (targetTool: ToolKind, refresh: boolean, refreshInactive: boolean): Promise<boolean> => {
+      if (supportsProviderAuthTool(targetTool)) return false;
       if (hostIdRef.current !== hostId || !mountedRef.current) return false;
       const epoch = hostEpochRef.current;
       const isProbe = refresh || refreshInactive;
@@ -222,6 +230,7 @@ export function AccountManagerModal({
 
   const loadAccounts = useCallback(
     async (targetTool?: ToolKind) => {
+      if (targetTool && supportsProviderAuthTool(targetTool)) return;
       if (hostIdRef.current !== hostId || !mountedRef.current) return;
       const epoch = hostEpochRef.current;
       setLoading(true);
@@ -238,7 +247,9 @@ export function AccountManagerModal({
         });
         setOrder(null);
         // A sign-in still running from before (the window was closed meanwhile): show it again
-        const active = (r.logins ?? []).find((j) => j.tool === (targetTool ?? tool) && j.running);
+        const active = (r.logins ?? []).find(
+          (j) => !supportsProviderAuthTool(j.tool) && j.tool === (targetTool ?? tool) && j.running,
+        );
         if (active) {
           setLoginJob(active);
           setLayer((l) => l ?? { k: 'login', mode: active.mode, loginKind: loginKindOf(active.tool, active.mode) });
@@ -269,11 +280,12 @@ export function AccountManagerModal({
   useEffect(() => {
     const offAcc = onAccountsUpdated((h, updatedTool) => {
       if (h !== hostId) return;
+      if (updatedTool && supportsProviderAuthTool(updatedTool)) return;
       void loadAccounts(updatedTool);
       if (!updatedTool || updatedTool === tool) void loadToolQuotas(tool, false, false);
     });
     const offLogin = onAccountLogin((h, upd) => {
-      if (h !== hostId || upd.tool !== tool) return;
+      if (h !== hostId || upd.tool !== tool || supportsProviderAuthTool(upd.tool)) return;
       setLoginJob((cur) => (cur && cur.jobId !== upd.jobId && cur.running ? cur : upd));
       if (!upd.running) {
         void loadAccounts(tool);
@@ -534,6 +546,10 @@ export function AccountManagerModal({
   const captureOpt = options.find((o) => o.kind === 'capture');
   const captureSource = captureOpt?.kind === 'capture' ? captureOpt.source : undefined;
 
+  const handleProviderCountChange = useCallback((t: ToolKind, cnt: number) => {
+    setProviderCounts((prev) => (prev[t] === cnt ? prev : { ...prev, [t]: cnt }));
+  }, []);
+
   const switchHost = (nextHostId: string) => {
     if (nextHostId === hostId || busy || loginJob?.running) return;
     hostIdRef.current = nextHostId;
@@ -541,10 +557,12 @@ export function AccountManagerModal({
     probeReqRef.current += 1;
     setHostId(nextHostId);
     setSummaries({});
+    setProviderCounts({});
     setQuotasByAcc({});
     setProbing(false);
     setLoading(true);
     setLayer(null);
+    setProviderLayerOpen(false);
     setLoginJob(null);
     setDetails(false);
     setOrder(null);
@@ -555,14 +573,17 @@ export function AccountManagerModal({
     if (k === tool) return;
     setTool(k);
     setLayer(null);
+    setProviderLayerOpen(false);
     setLoginJob(null);
     setDetails(false);
     setOrder(null);
-    if (!summaries[k]) void loadAccounts(k);
+    if (!supportsProviderAuthTool(k) && !summaries[k]) void loadAccounts(k);
   };
 
+  const isProviderTool = supportsProviderAuthTool(tool);
+
   return (
-    <div className="modal-bg" onMouseDown={() => { if (!layer) onClose(); }}>
+    <div className="modal-bg" onMouseDown={() => { if (!layer && !providerLayerOpen) onClose(); }}>
       <div className="modal acc2" role="dialog" onMouseDown={(e) => e.stopPropagation()}>
         <nav className="acc2-rail" aria-label={tx('toolSelector')}>
           <div className="acc2-rail-title">{tx('title')}</div>
@@ -578,7 +599,7 @@ export function AccountManagerModal({
                   { clientX: r.left, clientY: r.bottom + 4 },
                   connectedHosts.map((h) => {
                     const cnt = (h.status.hello?.tools ?? []).reduce(
-                      (sum, ti) => sum + (supportsAccountsTool(ti.kind) ? (ti.accountCount ?? 0) : 0),
+                      (sum, ti) => sum + (supportsAccountsTool(ti.kind) || supportsProviderAuthTool(ti.kind) ? (ti.accountCount ?? 0) : 0),
                       0,
                     );
                     return {
@@ -597,9 +618,11 @@ export function AccountManagerModal({
             </button>
           )}
           {ACCOUNT_TOOLS.map((k) => {
+            const isProv = supportsProviderAuthTool(k);
             const s = summaries[k];
-            const n = s?.accounts.length ?? 0;
-            const dot = toolDot(s);
+            const helloCnt = activeHost?.status.hello?.tools.find((t) => t.kind === k)?.accountCount ?? 0;
+            const n = isProv ? (providerCounts[k] ?? helloCnt) : (s?.accounts.length ?? 0);
+            const dot = isProv ? (n > 0 ? 'ok' : '') : toolDot(s);
             return (
               <button key={k} type="button" className={`acc2-ti ${tool === k ? 'on' : ''}`} onClick={() => switchTool(k)}>
                 <ToolBadge tool={k} size={18} />
@@ -618,6 +641,16 @@ export function AccountManagerModal({
           </button>
         </nav>
 
+        {isProviderTool ? (
+          <ProviderAuthPanel
+            key={`${hostId}::${tool}`}
+            hostId={hostId}
+            tool={tool}
+            onClose={onClose}
+            onCountChange={handleProviderCountChange}
+            onLayerChange={setProviderLayerOpen}
+          />
+        ) : (
         <div className="acc2-main">
           <div className="acc2-head">
             <ToolBadge tool={tool} size={22} />
@@ -837,6 +870,7 @@ export function AccountManagerModal({
             )}
           </div>
         </div>
+        )}
 
         {layer?.k === 'add' && <AddChooser tool={tool} options={options} onPick={pick} onClose={() => setLayer(null)} />}
         {layer?.k === 'login' && (

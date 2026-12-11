@@ -577,6 +577,9 @@ impl Hub {
     }
 
     pub fn publish_accounts_updated(&self, tool: ToolKind, active_account_id: Option<String>) {
+        if tool.supports_provider_auth() {
+            crate::probe::clear_tool_cache(tool);
+        }
         let active = active_account_id.or_else(|| self.accounts.active_account_id(tool));
         self.publish(
             None,

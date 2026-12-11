@@ -1,0 +1,771 @@
+//! Multi-provider credential management for tools like OpenCode (`opencode auth`).
+//!
+//! Credentials remain stored natively in the host's `opencode.db` (`credential` table) so
+//! chat mode, terminal mode, history, usage stats, and direct CLI usage stay in sync.
+//! Listing reads `opencode.db` read-only with secrets masked; all mutations go through the
+//! official `opencode auth` CLI (`import`, `switch`, `logout`, `export`).
+
+use crate::adapters::acp::opencode::opencode_db_path;
+use anyhow::{bail, Result};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use yi_proto::{
+    error_codes, AccountLoginUpdate, AppError, DaemonSettings, ProviderAuthMethod,
+    ProviderAuthSummary, ProviderCatalogEntry, ProviderCredentialView, ToolKind,
+};
+
+const MAX_IMPORT_BYTES: usize = 1024 * 1024;
+const OPENCODE_CLI_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Curated catalog of popular OpenCode provider integrations and their supported auth methods.
+pub fn opencode_catalog() -> Vec<ProviderCatalogEntry> {
+    let key_method = || ProviderAuthMethod {
+        id: "key".into(),
+        kind: "apiKey".into(),
+        label: "API Key".into(),
+    };
+    let entry = |id: &str, name: &str, methods: Vec<ProviderAuthMethod>, env_vars: &[&str]| {
+        ProviderCatalogEntry {
+            id: id.into(),
+            name: name.into(),
+            methods,
+            env_vars: env_vars.iter().map(|s| (*s).to_string()).collect(),
+        }
+    };
+    vec![
+        entry(
+            "opencode",
+            "OpenCode",
+            vec![
+                ProviderAuthMethod {
+                    id: "device".into(),
+                    kind: "device".into(),
+                    label: "Device Code Login".into(),
+                },
+                key_method(),
+            ],
+            &["OPENCODE_API_KEY"],
+        ),
+        entry(
+            "openai",
+            "OpenAI",
+            vec![
+                ProviderAuthMethod {
+                    id: "chatgpt-headless".into(),
+                    kind: "device".into(),
+                    label: "ChatGPT Device Login".into(),
+                },
+                key_method(),
+                ProviderAuthMethod {
+                    id: "chatgpt-browser".into(),
+                    kind: "terminal".into(),
+                    label: "ChatGPT Browser / Terminal".into(),
+                },
+            ],
+            &["OPENAI_API_KEY"],
+        ),
+        entry("anthropic", "Anthropic", vec![key_method()], &["ANTHROPIC_API_KEY"]),
+        entry(
+            "google",
+            "Google Gemini",
+            vec![key_method()],
+            &["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
+        ),
+        entry(
+            "github-copilot",
+            "GitHub Copilot",
+            vec![ProviderAuthMethod {
+                id: "device".into(),
+                kind: "terminal".into(),
+                label: "Terminal Device Login".into(),
+            }],
+            &[],
+        ),
+        entry("openrouter", "OpenRouter", vec![key_method()], &["OPENROUTER_API_KEY"]),
+        entry("deepseek", "DeepSeek", vec![key_method()], &["DEEPSEEK_API_KEY"]),
+        entry("xai", "xAI", vec![key_method()], &["XAI_API_KEY"]),
+        entry("groq", "Groq", vec![key_method()], &["GROQ_API_KEY"]),
+        entry("mistral", "Mistral", vec![key_method()], &["MISTRAL_API_KEY"]),
+        entry("moonshotai", "Moonshot AI", vec![key_method()], &["MOONSHOT_API_KEY"]),
+        entry("zai", "Z.AI", vec![key_method()], &["ZAI_API_KEY", "ZHIPU_API_KEY"]),
+        entry("alibaba", "Alibaba / Qwen", vec![key_method()], &["DASHSCOPE_API_KEY"]),
+        entry("fireworks-ai", "Fireworks AI", vec![key_method()], &["FIREWORKS_API_KEY"]),
+        entry("togetherai", "Together AI", vec![key_method()], &["TOGETHER_API_KEY"]),
+    ]
+}
+
+pub fn provider_display_name(provider_id: &str) -> String {
+    for c in opencode_catalog() {
+        if c.id.eq_ignore_ascii_case(provider_id) {
+            return c.name;
+        }
+    }
+    provider_id
+        .split(['-', '_'])
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let mut chs = part.chars();
+            match chs.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chs.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Mask an API key for display without leaking secret material.
+pub fn mask_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "****".into();
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}…{suffix}")
+}
+
+/// Validate a provider/credential/method identifier passed as a CLI positional argument.
+/// Strictly allows safe ASCII identifier characters so Windows `cmd /c` wrappers cannot interpret metacharacters.
+pub fn validate_cli_token(raw: &str, field: &str) -> Result<String> {
+    let s = raw.trim();
+    let valid_char = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | '@')
+    };
+    if s.is_empty() || s.len() > 128 || s.starts_with('-') || !s.chars().all(valid_char) {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.invalidProviderParam",
+            format!("Invalid {field}"),
+        )
+        .param("field", field));
+    }
+    Ok(s.to_string())
+}
+
+fn ensure_supported_tool(tool: ToolKind) -> Result<()> {
+    if !tool.supports_provider_auth() {
+        bail!(AppError::unsupported(
+            "account.providerAuthUnsupported",
+            format!("Provider credential management is not supported for {}", tool.as_str()),
+        )
+        .param("tool", tool.as_str()));
+    }
+    Ok(())
+}
+
+/// Read stored OpenCode credentials from a specific SQLite database path (read-only).
+pub fn read_opencode_credentials(db_path: &Path) -> Vec<ProviderCredentialView> {
+    if !db_path.is_file() {
+        return vec![];
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(con) = Connection::open_with_flags(db_path, flags) else {
+        return vec![];
+    };
+    let _ = con.busy_timeout(Duration::from_millis(500));
+    let has_table: bool = con
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'credential' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !has_table {
+        return vec![];
+    }
+    let Ok(mut stmt) = con.prepare(
+        "SELECT id, integration_id, label, value, method_id, COALESCE(active, 0), COALESCE(time_updated, 0) \
+         FROM credential \
+         ORDER BY integration_id ASC, COALESCE(active, 0) DESC, COALESCE(time_updated, 0) DESC, id ASC",
+    ) else {
+        return vec![];
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+        ))
+    }) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for (id, integ, label, raw_val, method_id, active_i, updated_at) in rows.flatten() {
+        let Some(provider_id) = integ.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let parsed = serde_json::from_str::<Value>(&raw_val).ok();
+        let auth_type = parsed
+            .as_ref()
+            .and_then(|v| v["type"].as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let key_preview = if auth_type == "key" {
+            parsed
+                .as_ref()
+                .and_then(|v| v["key"].as_str())
+                .filter(|k| !k.trim().is_empty())
+                .map(mask_key)
+        } else {
+            None
+        };
+        let provider_name = provider_display_name(&provider_id);
+        let clean_label = if label.trim().is_empty() {
+            provider_name.clone()
+        } else {
+            label.trim().to_string()
+        };
+        out.push(ProviderCredentialView {
+            id,
+            provider_id,
+            provider_name,
+            label: clean_label,
+            auth_type,
+            method_id: method_id.filter(|s| !s.trim().is_empty()),
+            active: active_i != 0,
+            key_preview,
+            updated_at,
+        });
+    }
+    out
+}
+
+/// Active OAuth credential read strictly host-side for quota probing (never exposed over RPC).
+#[derive(Debug, Clone)]
+pub struct ActiveOAuthToken {
+    pub access: String,
+    pub account_id: Option<String>,
+}
+
+/// Read the active OAuth access token for a specific OpenCode provider from `opencode.db` (read-only).
+/// Only inspects active credentials (`active != 0`) so switching to an API key never falls back to an inactive OAuth token.
+pub fn read_active_oauth_token(db_path: &Path, provider_id: &str) -> Option<ActiveOAuthToken> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = Connection::open_with_flags(db_path, flags).ok()?;
+    let _ = con.busy_timeout(Duration::from_millis(500));
+    let mut stmt = con
+        .prepare(
+            "SELECT value FROM credential \
+             WHERE lower(integration_id) = lower(?1) AND COALESCE(active, 0) != 0 \
+             ORDER BY COALESCE(time_updated, 0) DESC, id ASC \
+             LIMIT 1",
+        )
+        .ok()?;
+    let raw_val = stmt.query_row([provider_id], |r| r.get::<_, String>(0)).ok()?;
+    let v = serde_json::from_str::<Value>(&raw_val).ok()?;
+    if v["type"].as_str() != Some("oauth") {
+        return None;
+    }
+    let access = v["access"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    let account_id = v["metadata"]["accountId"]
+        .as_str()
+        .or_else(|| v["metadata"]["account_id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ActiveOAuthToken {
+        access: access.to_string(),
+        account_id,
+    })
+}
+
+/// Detected host environment variables recognized by OpenCode providers.
+pub fn opencode_detected_env_vars() -> Vec<String> {
+    let catalog = opencode_catalog();
+    detected_opencode_env_vars(&catalog)
+}
+
+/// Summary `(credential_count, active_providers_label)` for `ToolInfo` on `hello` / `tools.detect`.
+pub fn opencode_tool_summary_from_db(db_path: &Path) -> (usize, Option<String>) {
+    let creds = read_opencode_credentials(db_path);
+    if creds.is_empty() {
+        return (0, None);
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for c in creds.iter().filter(|c| c.active).chain(creds.iter()) {
+        let key = c.provider_id.to_ascii_lowercase();
+        if seen.insert(key) {
+            names.push(c.provider_name.clone());
+        }
+    }
+    let label = match names.len() {
+        0 => None,
+        1 => Some(names[0].clone()),
+        2 => Some(format!("{}, {}", names[0], names[1])),
+        n => Some(format!("{}, {} +{}", names[0], names[1], n - 2)),
+    };
+    (creds.len(), label)
+}
+
+pub fn opencode_tool_summary() -> (usize, Option<String>) {
+    let Some(db) = opencode_db_path() else {
+        return (0, None);
+    };
+    opencode_tool_summary_from_db(&db)
+}
+
+fn detected_opencode_env_vars(catalog: &[ProviderCatalogEntry]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for entry in catalog {
+        for var in &entry.env_vars {
+            if seen.insert(var.clone()) && crate::tools::host_env_var(var).is_some() {
+                out.push(var.clone());
+            }
+        }
+    }
+    out
+}
+
+pub fn list(tool: ToolKind, logins: Vec<AccountLoginUpdate>) -> Result<ProviderAuthSummary> {
+    ensure_supported_tool(tool)?;
+    let catalog = opencode_catalog();
+    let detected_env_vars = detected_opencode_env_vars(&catalog);
+    let credentials = opencode_db_path()
+        .map(|db| read_opencode_credentials(&db))
+        .unwrap_or_default();
+    Ok(ProviderAuthSummary {
+        tool,
+        credentials,
+        catalog,
+        detected_env_vars,
+        logins,
+    })
+}
+
+fn resolve_opencode(settings: &DaemonSettings) -> Result<std::path::PathBuf> {
+    crate::tools::resolve(ToolKind::Opencode, settings).ok_or_else(|| {
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "account.executableNotFound",
+            "Executable for opencode not found",
+        )
+        .param("tool", "opencode")
+        .into()
+    })
+}
+
+fn run_opencode_cli(program: &Path, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String> {
+    let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut cmd = crate::adapters::std_command(program, &args_owned);
+    crate::proctree::prepare_std(&mut cmd);
+    cmd.stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        AppError::i18n(
+            "process.spawnFailed",
+            format!("Failed to start opencode: {e}"),
+        )
+        .param("program", "opencode")
+        .param("cause", e.to_string())
+    })?;
+    let tree = crate::proctree::Tree::attach_std(&child);
+
+    // Pump stdin, stdout, and stderr concurrently so large import bundles cannot deadlock pipe buffers.
+    let stdin_handle = match (stdin_data, child.stdin.take()) {
+        (Some(bytes), Some(mut sin)) => {
+            let owned = bytes.to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = sin.write_all(&owned);
+            }))
+        }
+        _ => None,
+    };
+    let stdout_handle = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + OPENCODE_CLI_TIMEOUT;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None if Instant::now() >= deadline => {
+                tree.kill();
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                let msg = "Timed out waiting for opencode auth command".to_string();
+                bail!(AppError::i18n("account.providerCliFailed", msg.clone()).param("cause", msg));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    if !status.success() {
+        let msg = strip_ansi_simple(&stderr)
+            .lines()
+            .rev()
+            .chain(strip_ansi_simple(&stdout).lines().rev())
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !matches!(*l, "│" | "└" | "┌" | "└  Failed"))
+            .unwrap_or("opencode auth command failed")
+            .trim_start_matches(['■', '◇', '●', '│', ' '])
+            .to_string();
+        bail!(AppError::i18n("account.providerCliFailed", msg.clone()).param("cause", msg));
+    }
+    Ok(stdout)
+}
+
+fn strip_ansi_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Validate a raw JSON bundle before importing into OpenCode.
+pub fn validate_import_bundle(bundle: &str) -> Result<(String, usize)> {
+    if bundle.len() > MAX_IMPORT_BYTES {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.providerImportTooLarge",
+            "Credential bundle exceeds maximum allowed size",
+        ));
+    }
+    let val: Value = serde_json::from_str(bundle).map_err(|_| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.providerInvalidBundle",
+            "Invalid OpenCode credentials JSON (expected a JSON array exported by opencode auth export)",
+        )
+    })?;
+    let Some(arr) = val.as_array() else {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.providerInvalidBundle",
+            "Invalid OpenCode credentials JSON (expected a JSON array exported by opencode auth export)",
+        ));
+    };
+    if arr.is_empty() {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.providerImportEmpty",
+            "Credential bundle contains no entries",
+        ));
+    }
+    for item in arr {
+        let Some(id) = item["id"].as_str() else {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "account.providerInvalidBundle",
+                "Invalid OpenCode credentials JSON (each entry requires id, integrationID, and value)",
+            ));
+        };
+        let Some(integration_id) = item["integrationID"].as_str() else {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "account.providerInvalidBundle",
+                "Invalid OpenCode credentials JSON (each entry requires id, integrationID, and value)",
+            ));
+        };
+        if !item.is_object() || !item["value"].is_object() {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "account.providerInvalidBundle",
+                "Invalid OpenCode credentials JSON (each entry requires id, integrationID, and value)",
+            ));
+        }
+        validate_cli_token(id, "credentialId")?;
+        validate_cli_token(integration_id, "providerId")?;
+    }
+    Ok((serde_json::to_string(&val)?, arr.len()))
+}
+
+pub fn save_key(
+    tool: ToolKind,
+    settings: &DaemonSettings,
+    provider_id: &str,
+    api_key: &str,
+    label: Option<&str>,
+    active: bool,
+) -> Result<()> {
+    ensure_supported_tool(tool)?;
+    let pid = validate_cli_token(provider_id, "providerId")?;
+    let key = api_key.trim();
+    if key.is_empty() {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.apiKeyRequired",
+            "API key is required",
+        ));
+    }
+    let prog = resolve_opencode(settings)?;
+    let cred_id = format!("cred_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let clean_label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} API Key", provider_display_name(&pid)));
+    let payload = json!([{
+        "id": cred_id,
+        "integrationID": pid,
+        "label": clean_label,
+        "active": active,
+        "value": {
+            "type": "key",
+            "key": key,
+        }
+    }]);
+    let bytes = serde_json::to_vec(&payload)?;
+    run_opencode_cli(&prog, &["auth", "import"], Some(&bytes))?;
+    if active {
+        // Ensure OpenCode marks the newly saved credential as the single active one for this provider.
+        run_opencode_cli(&prog, &["auth", "switch", &pid, &cred_id], None)?;
+    }
+    Ok(())
+}
+
+pub fn switch_credential(
+    tool: ToolKind,
+    settings: &DaemonSettings,
+    provider_id: &str,
+    credential_id: &str,
+) -> Result<()> {
+    ensure_supported_tool(tool)?;
+    let pid = validate_cli_token(provider_id, "providerId")?;
+    let cid = validate_cli_token(credential_id, "credentialId")?;
+    let prog = resolve_opencode(settings)?;
+    run_opencode_cli(&prog, &["auth", "switch", &pid, &cid], None)?;
+    Ok(())
+}
+
+pub fn remove_credential(
+    tool: ToolKind,
+    settings: &DaemonSettings,
+    provider_id: &str,
+    credential_id: &str,
+) -> Result<()> {
+    ensure_supported_tool(tool)?;
+    let pid = validate_cli_token(provider_id, "providerId")?;
+    let cid = validate_cli_token(credential_id, "credentialId")?;
+    let prog = resolve_opencode(settings)?;
+    run_opencode_cli(&prog, &["auth", "logout", &pid, &cid], None)?;
+    Ok(())
+}
+
+pub fn export_credentials(
+    tool: ToolKind,
+    settings: &DaemonSettings,
+    provider_id: Option<&str>,
+) -> Result<String> {
+    ensure_supported_tool(tool)?;
+    let prog = resolve_opencode(settings)?;
+    let stdout = if let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = validate_cli_token(pid, "providerId")?;
+        run_opencode_cli(&prog, &["auth", "export", &clean], None)?
+    } else {
+        run_opencode_cli(&prog, &["auth", "export"], None)?
+    };
+    let parsed: Value = serde_json::from_str(stdout.trim()).map_err(|_| {
+        AppError::i18n(
+            "account.providerExportInvalid",
+            "opencode auth export returned unexpected output",
+        )
+    })?;
+    Ok(serde_json::to_string_pretty(&parsed)?)
+}
+
+pub fn import_credentials(tool: ToolKind, settings: &DaemonSettings, bundle: &str) -> Result<usize> {
+    ensure_supported_tool(tool)?;
+    let (normalized, count) = validate_import_bundle(bundle)?;
+    let prog = resolve_opencode(settings)?;
+    run_opencode_cli(&prog, &["auth", "import"], Some(normalized.as_bytes()))?;
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_api_keys_safely() {
+        assert_eq!(mask_key("short"), "****");
+        assert_eq!(mask_key("12345678"), "****");
+        assert_eq!(mask_key("sk-proj-abcdef123456"), "sk-p…3456");
+    }
+
+    #[test]
+    fn validates_cli_tokens_against_flag_and_shell_injection() {
+        assert_eq!(validate_cli_token("openai", "providerId").unwrap(), "openai");
+        assert_eq!(
+            validate_cli_token("github-copilot", "providerId").unwrap(),
+            "github-copilot"
+        );
+        assert_eq!(
+            validate_cli_token("org.acme/model:v1@us", "providerId").unwrap(),
+            "org.acme/model:v1@us"
+        );
+        for bad in [
+            "",
+            "--standalone",
+            "foo bar",
+            "foo\nbar",
+            "openai&calc",
+            "a|b",
+            "a>out",
+            "a<in",
+            "a^b",
+            "%PATH%",
+            "cred\"1",
+            "a!b",
+            "a(b)",
+            "a;b",
+            "a`id`",
+            "a$b",
+            "a\\b",
+        ] {
+            assert!(validate_cli_token(bad, "providerId").is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn reads_opencode_credentials_and_builds_summary_without_leaking_secrets() {
+        let dir = std::env::temp_dir().join(format!("yi-oc-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("opencode.db");
+        let con = Connection::open(&db).unwrap();
+        con.execute_batch(
+            r#"
+            CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT,
+                label TEXT NOT NULL,
+                value TEXT NOT NULL,
+                connector_id TEXT,
+                method_id TEXT,
+                active INTEGER,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            INSERT INTO credential VALUES ('c1', 'openai', 'Work OpenAI', '{"type":"key","key":"sk-super-secret-9999"}', NULL, 'key', 1, 1000, 2000);
+            INSERT INTO credential VALUES ('c2', 'openai', 'ChatGPT Plus', '{"type":"oauth","access":"tok_abc","metadata":{"accountId":"acct_1"}}', NULL, 'chatgpt-headless', 0, 1000, 1500);
+            INSERT INTO credential VALUES ('c3', 'anthropic', 'Claude Key', '{"type":"key","key":"sk-ant-1234567890"}', NULL, 'key', 1, 1000, 1800);
+            INSERT INTO credential VALUES ('c4', 'deepseek', 'DeepSeek', '{"type":"key","key":"ds-1234567890"}', NULL, 'key', 1, 1000, 1700);
+            "#,
+        )
+        .unwrap();
+        drop(con);
+
+        let creds = read_opencode_credentials(&db);
+        assert_eq!(creds.len(), 4);
+        let c1 = creds.iter().find(|c| c.id == "c1").unwrap();
+        assert_eq!(c1.provider_id, "openai");
+        assert_eq!(c1.provider_name, "OpenAI");
+        assert_eq!(c1.auth_type, "key");
+        assert!(c1.active);
+        assert_eq!(c1.key_preview.as_deref(), Some("sk-s…9999"));
+        assert!(!c1.key_preview.as_deref().unwrap().contains("secret"));
+
+        let c2 = creds.iter().find(|c| c.id == "c2").unwrap();
+        assert_eq!(c2.auth_type, "oauth");
+        assert!(!c2.active);
+        assert!(c2.key_preview.is_none());
+
+        // Active openai credential is an API key; inactive OAuth credential must NOT be returned.
+        assert!(read_active_oauth_token(&db, "openai").is_none());
+
+        // Activating the OAuth credential exposes its token for quota probing.
+        let con = Connection::open(&db).unwrap();
+        con.execute_batch("UPDATE credential SET active = 0 WHERE id = 'c1'; UPDATE credential SET active = 1 WHERE id = 'c2';")
+            .unwrap();
+        drop(con);
+        let oauth = read_active_oauth_token(&db, "openai").unwrap();
+        assert_eq!(oauth.access, "tok_abc");
+        assert_eq!(oauth.account_id.as_deref(), Some("acct_1"));
+
+        let (cnt, lbl) = opencode_tool_summary_from_db(&db);
+        assert_eq!(cnt, 4);
+        assert_eq!(lbl.as_deref(), Some("Anthropic, DeepSeek +1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_import_bundle_format() {
+        assert!(validate_import_bundle("not json").is_err());
+        assert!(validate_import_bundle("{}").is_err());
+        assert!(validate_import_bundle("[]").is_err());
+        assert!(validate_import_bundle(r#"[{"id":"c1"}]"#).is_err());
+        assert!(validate_import_bundle(
+            r#"[{"id":"c1&calc","integrationID":"openai","label":"Bad","active":true,"value":{"type":"key","key":"sk-1"}}]"#,
+        )
+        .is_err());
+        assert!(validate_import_bundle(
+            r#"[{"id":"c1","integrationID":"openai|calc","label":"Bad","active":true,"value":{"type":"key","key":"sk-1"}}]"#,
+        )
+        .is_err());
+        let (norm, n) = validate_import_bundle(
+            r#"[{"id":"c1","integrationID":"openai","label":"Test","active":true,"value":{"type":"key","key":"sk-1234567890"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        assert!(norm.contains("integrationID"));
+    }
+}

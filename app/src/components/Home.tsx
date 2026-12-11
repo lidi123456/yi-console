@@ -7,7 +7,7 @@ import { sideChatTitle } from '../sideChat';
 import { errorToast, navigate, openNewSession, useStore } from '../store';
 import { rpc } from '../transport';
 import type { HostEntry } from '../store';
-import { isHostSession, sessionProjectDir, supportsAccountsTool, TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
+import { isHostSession, sessionProjectDir, supportsAccountsTool, supportsProviderAuthTool, TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
 import { basename, fmtTokens, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
@@ -582,7 +582,7 @@ export function Home() {
     for (const h of connected) {
       const parts: string[] = [];
       for (const ti of h.status.hello?.tools ?? []) {
-        if (!supportsAccountsTool(ti.kind)) continue;
+        if (!supportsAccountsTool(ti.kind) && !supportsProviderAuthTool(ti.kind)) continue;
         const cnt = ti.accountCount ?? 0;
         total += cnt;
         if (ti.activeAccountLabel) parts.push(`${TOOL_LABEL[ti.kind]}: ${ti.activeAccountLabel}`);
@@ -597,17 +597,20 @@ export function Home() {
     const rememberedHost = lsGet('last-host', '');
     const targetHost =
       connected.find((h) => h.config.id === rememberedHost) ??
-      connected.find((h) => (h.status.hello?.tools ?? []).some((ti) => supportsAccountsTool(ti.kind) && (ti.accountCount ?? 0) > 0)) ??
+      connected.find((h) =>
+        (h.status.hello?.tools ?? []).some((ti) => (supportsAccountsTool(ti.kind) || supportsProviderAuthTool(ti.kind)) && (ti.accountCount ?? 0) > 0),
+      ) ??
       connected[0];
     if (!targetHost) return;
     const hostTools = targetHost.status.hello?.tools ?? [];
     const lastTool = lsGet<ToolKind>('last-tool', 'claude');
+    const canManage = (k: ToolKind) => supportsAccountsTool(k) || supportsProviderAuthTool(k);
     const pickTool =
-      (supportsAccountsTool(lastTool) && hostTools.some((ti) => ti.kind === lastTool && (ti.available || (ti.accountCount ?? 0) > 0))
+      (canManage(lastTool) && hostTools.some((ti) => ti.kind === lastTool && (ti.available || (ti.accountCount ?? 0) > 0))
         ? lastTool
         : undefined) ??
-      hostTools.find((ti) => supportsAccountsTool(ti.kind) && (ti.accountCount ?? 0) > 0)?.kind ??
-      hostTools.find((ti) => supportsAccountsTool(ti.kind) && ti.available)?.kind;
+      hostTools.find((ti) => canManage(ti.kind) && (ti.accountCount ?? 0) > 0)?.kind ??
+      hostTools.find((ti) => canManage(ti.kind) && ti.available)?.kind;
     openAccountManager({ hostId: targetHost.config.id, tool: pickTool });
   };
 

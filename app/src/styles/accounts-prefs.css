@@ -1583,3 +1583,140 @@
   transform: translateX(16px);
 }
 
+/* Multi-provider credential panel (OpenCode) */
+.prov-group {
+  border: 1px solid var(--hairline);
+  border-radius: 11px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.prov-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg-2);
+}
+.prov-av {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+}
+.prov-group-title {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+.prov-cred-list {
+  display: flex;
+  flex-direction: column;
+}
+.prov-cred-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-top: 1px solid var(--hairline);
+}
+.prov-cred-row:first-child {
+  border-top: 0;
+}
+.prov-cred-row.active {
+  background: color-mix(in srgb, var(--ok) 5%, transparent);
+}
+.prov-cred-label {
+  font-weight: 500;
+  font-size: 13px;
+  word-break: break-word;
+}
+.prov-add-dlg {
+  max-width: 560px;
+}
+.prov-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.prov-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-2);
+  color: var(--text-3);
+}
+.prov-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text);
+  outline: none;
+}
+.prov-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 116px;
+  overflow-y: auto;
+}
+.prov-pill {
+  padding: 4px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.prov-pill:hover {
+  background: var(--bg-2);
+  color: var(--text);
+}
+.prov-pill.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+.prov-key-box,
+.prov-term-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--bg-2);
+}
+.prov-key-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.prov-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.prov-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text-2);
+  align-self: flex-start;
+}
+.prov-check input[type='checkbox'] {
+  width: auto;
+  flex: none;
+  margin: 0;
+}
+
+

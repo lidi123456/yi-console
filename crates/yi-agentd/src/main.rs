@@ -36,6 +36,7 @@ mod paths;
 mod ports;
 mod probe;
 mod proctree;
+mod provider_auth;
 mod proxy;
 mod statusline;
 mod relay;

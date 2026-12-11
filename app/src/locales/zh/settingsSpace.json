@@ -117,5 +117,8 @@
   "pairWillAdd": "将添加「{{name}}」（经中继 {{relay}}）",
   "memoryPolicyDirectShort": "直接保存",
   "memoryPolicyConfirmShort": "待确认",
-  "memoryPolicyReadonlyShort": "仅只读"
+  "memoryPolicyReadonlyShort": "仅只读",
+  "sectionToolProviders": "供应商凭据",
+  "toolProvidersDesc": "接入 OpenAI、Anthropic、Google、OpenCode 等模型供应商，并管理该主机已保存的凭据",
+  "manageProviders": "管理供应商"
 }

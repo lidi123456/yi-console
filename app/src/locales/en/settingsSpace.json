@@ -117,5 +117,8 @@
   "pairWillAdd": "Will add “{{name}}” via relay {{relay}}",
   "memoryPolicyDirectShort": "Direct",
   "memoryPolicyConfirmShort": "Confirm",
-  "memoryPolicyReadonlyShort": "Read-only"
+  "memoryPolicyReadonlyShort": "Read-only",
+  "sectionToolProviders": "Provider credentials",
+  "toolProvidersDesc": "Connect OpenAI, Anthropic, Google, OpenCode, or other model providers and manage stored credentials",
+  "manageProviders": "Manage providers"
 }

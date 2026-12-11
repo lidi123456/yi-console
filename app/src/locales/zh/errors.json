@@ -91,7 +91,14 @@
     "switchRollback": "切换系统登录凭据失败，已自动回滚：{{cause}}",
     "targetNotFound": "目标账号不存在：{{id}}",
     "testConnectionUnsupported": "{{tool}} 不支持测试连接",
-    "toolUnsupported": "该工具不支持账号管理"
+    "toolUnsupported": "该工具不支持账号管理",
+    "invalidProviderParam": "无效的 {{field}} 参数",
+    "providerAuthUnsupported": "{{tool}} 不支持供应商凭据管理",
+    "providerCliFailed": "{{cause}}",
+    "providerImportTooLarge": "凭据包超过大小限制",
+    "providerInvalidBundle": "OpenCode 凭据 JSON 格式无效（请提供 opencode auth export 导出的数组）",
+    "providerImportEmpty": "凭据包为空",
+    "providerExportInvalid": "opencode auth export 返回内容格式异常"
   },
   "agy": {
     "subagentWaitingApproval": "子 agent 在等待审批，但 agy 不会把子 agent 的审批请求转给 Yi Console。可在「后台任务」中停止它，或切到「全部放行」后重试，也可切到终端模式处理。"
@@ -827,6 +834,13 @@
     "noAvailableCreditPacks": "当前账号没有可用积分包",
     "noQuotaInfo": "当前账号没有额度信息（例如使用 API Key 计费）",
     "noSubscriptionQuota": "当前账号没有订阅额度信息（例如使用 API Key 计费）",
+    "opencodeApiKeyOnlyNote": "当前通过 API Key 或第三方提供商接入（未连接 OpenCode Go 或 ChatGPT OAuth 订阅额度）",
+    "opencodeBudgetAll": "Console 预算",
+    "opencodeBudgetScope": "Console 预算 · {{scope}}",
+    "opencodeGoMonthly": "OpenCode Go · 每月",
+    "opencodeGoRolling": "OpenCode Go · 滚动窗口",
+    "opencodeGoWeekly": "OpenCode Go · 每周",
+    "opencodeNotConnected": "尚未连接 OpenCode 账号或提供商；可在账号管理中登录或添加 API Key",
     "payAsYouGo": "按量付费",
     "personalBonusCredits": "个人专属积分",
     "planCredits": "套餐积分",

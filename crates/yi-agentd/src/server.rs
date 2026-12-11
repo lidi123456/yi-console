@@ -71,10 +71,17 @@ pub(crate) fn tools(hub: &Hub, refresh: bool) -> Vec<ToolInfo> {
         g.clone().unwrap_or_default()
     };
     for t in &mut list {
-        let (cnt, active_id, active_label) = hub.accounts.summary(t.kind);
-        t.account_count = cnt;
-        t.active_account_id = active_id;
-        t.active_account_label = active_label;
+        if t.kind == ToolKind::Opencode {
+            let (cnt, active_label) = crate::provider_auth::opencode_tool_summary();
+            t.account_count = cnt;
+            t.active_account_id = None;
+            t.active_account_label = active_label;
+        } else {
+            let (cnt, active_id, active_label) = hub.accounts.summary(t.kind);
+            t.account_count = cnt;
+            t.active_account_id = active_id;
+            t.active_account_label = active_label;
+        }
     }
     list
 }
@@ -2311,7 +2318,12 @@ async fn dispatch_inner(
                 )
             })
             .await?;
-            let active_logins = hub.logins.active_jobs(tool_filter);
+            let active_logins: Vec<_> = hub
+                .logins
+                .active_jobs(tool_filter)
+                .into_iter()
+                .filter(|j| j.tool.supports_accounts())
+                .collect();
             json!({ "tools": list, "logins": active_logins })
         }
         TOOLS_ACCOUNTS_CAPTURE => {
@@ -2594,6 +2606,115 @@ async fn dispatch_inner(
             })
             .await??;
             serde_json::to_value(view)?
+        }
+        TOOLS_ACCOUNTS_PROVIDERS_LIST => {
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let logins = hub.logins.active_jobs(Some(tool));
+            let summary = tokio::task::spawn_blocking(move || crate::provider_auth::list(tool, logins)).await??;
+            serde_json::to_value(summary)?
+        }
+        TOOLS_ACCOUNTS_PROVIDERS_SAVE_KEY => {
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let provider_id = s(&p, "providerId")?.to_string();
+            let api_key = s(&p, "apiKey")?.to_string();
+            let label = p["label"].as_str().map(str::to_string);
+            let active = p["active"].as_bool().unwrap_or(true);
+            let settings = hub.settings.read().unwrap().clone();
+            let hub2 = hub.clone();
+            let summary = tokio::task::spawn_blocking(move || {
+                crate::provider_auth::save_key(tool, &settings, &provider_id, &api_key, label.as_deref(), active)?;
+                hub2.publish_accounts_updated(tool, None);
+                let logins = hub2.logins.active_jobs(Some(tool));
+                crate::provider_auth::list(tool, logins)
+            })
+            .await??;
+            serde_json::to_value(summary)?
+        }
+        TOOLS_ACCOUNTS_PROVIDERS_SWITCH => {
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let provider_id = s(&p, "providerId")?.to_string();
+            let credential_id = s(&p, "credentialId")?.to_string();
+            let settings = hub.settings.read().unwrap().clone();
+            let hub2 = hub.clone();
+            let summary = tokio::task::spawn_blocking(move || {
+                crate::provider_auth::switch_credential(tool, &settings, &provider_id, &credential_id)?;
+                hub2.publish_accounts_updated(tool, None);
+                let logins = hub2.logins.active_jobs(Some(tool));
+                crate::provider_auth::list(tool, logins)
+            })
+            .await??;
+            serde_json::to_value(summary)?
+        }
+        TOOLS_ACCOUNTS_PROVIDERS_REMOVE => {
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let provider_id = s(&p, "providerId")?.to_string();
+            let credential_id = s(&p, "credentialId")?.to_string();
+            let settings = hub.settings.read().unwrap().clone();
+            let hub2 = hub.clone();
+            let summary = tokio::task::spawn_blocking(move || {
+                crate::provider_auth::remove_credential(tool, &settings, &provider_id, &credential_id)?;
+                hub2.publish_accounts_updated(tool, None);
+                let logins = hub2.logins.active_jobs(Some(tool));
+                crate::provider_auth::list(tool, logins)
+            })
+            .await??;
+            serde_json::to_value(summary)?
+        }
+        TOOLS_ACCOUNTS_PROVIDERS_EXPORT => {
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let provider_id = p["providerId"].as_str().map(str::to_string);
+            let settings = hub.settings.read().unwrap().clone();
+            let bundle = tokio::task::spawn_blocking(move || {
+                crate::provider_auth::export_credentials(tool, &settings, provider_id.as_deref())
+            })
+            .await??;
+            json!({ "bundle": bundle })
+        }
+        TOOLS_ACCOUNTS_PROVIDERS_IMPORT => {
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let bundle = s(&p, "bundle")?.to_string();
+            let settings = hub.settings.read().unwrap().clone();
+            let hub2 = hub.clone();
+            let (imported, summary) = tokio::task::spawn_blocking(move || {
+                let n = crate::provider_auth::import_credentials(tool, &settings, &bundle)?;
+                hub2.publish_accounts_updated(tool, None);
+                let logins = hub2.logins.active_jobs(Some(tool));
+                let s = crate::provider_auth::list(tool, logins)?;
+                Ok::<_, anyhow::Error>((n, s))
+            })
+            .await??;
+            json!({ "imported": imported, "summary": summary })
+        }
+        TOOLS_ACCOUNTS_PROVIDERS_LOGIN_START => {
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let provider_id = s(&p, "providerId")?.to_string();
+            let method = s(&p, "method")?.to_string();
+            let settings = hub.settings.read().unwrap().clone();
+            let emit_hub = hub.clone();
+            let emit: crate::account_login::LoginEmitFn = Arc::new(move |upd| {
+                emit_hub.publish(None, methods::EV_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
+            });
+            let changed_hub = hub.clone();
+            let on_changed: crate::account_login::AccountsChangedFn = Arc::new(move |t, aid, _| {
+                changed_hub.publish_accounts_updated(t, aid);
+            });
+            let hub2 = hub.clone();
+            let upd = tokio::task::spawn_blocking(move || {
+                hub2.logins
+                    .start_provider_login(tool, &provider_id, &method, &settings, emit, on_changed)
+            })
+            .await??;
+            serde_json::to_value(upd)?
+        }
+        TOOLS_ACCOUNTS_PROVIDERS_LOGIN_CANCEL => {
+            let job_id = s(&p, "jobId")?.to_string();
+            let emit_hub = hub.clone();
+            let emit: crate::account_login::LoginEmitFn = Arc::new(move |upd| {
+                emit_hub.publish(None, methods::EV_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
+            });
+            let hub2 = hub.clone();
+            let upd = tokio::task::spawn_blocking(move || hub2.logins.cancel(&job_id, emit)).await??;
+            serde_json::to_value(upd)?
         }
         SESSION_SWITCH_ACCOUNT => {
             let sid = s(&p, "sessionId")?.to_string();
@@ -3861,6 +3982,8 @@ mod tests {
         let probe_methods: &[(&str, Value)] = &[
             (methods::TOOLS_ACCOUNTS_REVEAL, json!({ "tool": "claude", "id": "default" })),
             (methods::TOOLS_ACCOUNTS_EXPORT, json!({})),
+            (methods::TOOLS_ACCOUNTS_PROVIDERS_LIST, json!({ "tool": "opencode" })),
+            (methods::TOOLS_ACCOUNTS_PROVIDERS_EXPORT, json!({ "tool": "opencode" })),
             (methods::PROXY_CONNECT, json!({ "host": "127.0.0.1", "port": 80 })),
             (methods::PORT_CONNECT, json!({ "port": 80 })),
             (methods::SESSION_SET_PERMISSION_MODE, json!({ "sessionId": "s1", "mode": "bypass" })),

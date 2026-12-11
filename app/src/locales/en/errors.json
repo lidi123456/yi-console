@@ -91,7 +91,14 @@
     "switchRollback": "Failed to switch host credentials (rolled back): {{cause}}",
     "targetNotFound": "Target account not found: {{id}}",
     "testConnectionUnsupported": "Connection testing is not supported for {{tool}}",
-    "toolUnsupported": "This tool does not support account management"
+    "toolUnsupported": "This tool does not support account management",
+    "invalidProviderParam": "Invalid {{field}}",
+    "providerAuthUnsupported": "Provider credential management is not supported for {{tool}}",
+    "providerCliFailed": "{{cause}}",
+    "providerImportTooLarge": "Credential bundle exceeds maximum allowed size",
+    "providerInvalidBundle": "Invalid OpenCode credentials JSON (expected a JSON array exported by opencode auth export)",
+    "providerImportEmpty": "Credential bundle contains no entries",
+    "providerExportInvalid": "opencode auth export returned unexpected output"
   },
   "agy": {
     "subagentWaitingApproval": "A subagent is waiting for approval, but agy does not forward subagent approval requests to Yi Console. Stop it in Background Tasks, switch to Bypass All and try again, or handle it in terminal mode."
@@ -827,6 +834,13 @@
     "noAvailableCreditPacks": "No available credit packs for this account",
     "noQuotaInfo": "No quota information for this account (e.g. API key billing)",
     "noSubscriptionQuota": "No subscription quota information for this account (e.g. API key billing)",
+    "opencodeApiKeyOnlyNote": "Connected via API key or third-party providers (no OpenCode Go or ChatGPT OAuth subscription quota)",
+    "opencodeBudgetAll": "Console Budget",
+    "opencodeBudgetScope": "Console Budget · {{scope}}",
+    "opencodeGoMonthly": "OpenCode Go · Monthly",
+    "opencodeGoRolling": "OpenCode Go · Rolling",
+    "opencodeGoWeekly": "OpenCode Go · Weekly",
+    "opencodeNotConnected": "No OpenCode account or providers connected yet; open Account Manager to sign in or add an API key",
     "payAsYouGo": "Pay-as-you-go",
     "personalBonusCredits": "Personal Bonus Credits",
     "planCredits": "Plan Credits",

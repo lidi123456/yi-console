@@ -3,7 +3,7 @@ import { getT, trErr, useLang } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { errorToast, setHostTools, setToolJob, toast, useStore } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, supportsAccountsTool, type ToolInfo, type ToolJob, type ToolLatest } from '../types';
+import { TOOL_LABEL, supportsAccountsTool, supportsProviderAuthTool, type ToolInfo, type ToolJob, type ToolLatest } from '../types';
 import { lsGet, lsSet } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { Icon, ToolBadge } from './Icon';
@@ -198,7 +198,7 @@ export function HostTools({ hostId, tools }: { hostId: string; tools: ToolInfo[]
                   {refreshingModels.has(t.kind) ? tx('refreshingModels') : tx('refreshModels')}
                 </button>
               )}
-              {supportsAccountsTool(t.kind) && (
+              {(supportsAccountsTool(t.kind) || supportsProviderAuthTool(t.kind)) && (
                 <button
                   className="btn small"
                   onClick={() => openAccountManager({ hostId, tool: t.kind })}

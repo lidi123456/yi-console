@@ -173,6 +173,7 @@ impl LoginManager {
             error: None,
             error_detail: None,
             expires_at: None,
+            provider_id: None,
         };
 
         let job = Arc::new(LoginJob {
@@ -202,6 +203,150 @@ impl LoginManager {
         });
 
         Ok(init_state)
+    }
+
+    /// Start an in-app device-code login flow for a multi-provider tool (e.g. OpenCode).
+    pub fn start_provider_login(
+        self: &Arc<Self>,
+        tool: ToolKind,
+        provider_id: &str,
+        method: &str,
+        settings: &DaemonSettings,
+        emit: LoginEmitFn,
+        on_changed: AccountsChangedFn,
+    ) -> Result<AccountLoginUpdate> {
+        if !tool.supports_provider_auth() {
+            bail!(AppError::unsupported(
+                "account.providerAuthUnsupported",
+                format!("Provider login is not supported for {}", tool.as_str()),
+            )
+            .param("tool", tool.as_str()));
+        }
+        let pid = crate::provider_auth::validate_cli_token(provider_id, "providerId")?;
+        let meth = crate::provider_auth::validate_cli_token(method, "method")?;
+        let program = crate::tools::resolve(tool, settings).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.executableNotFound",
+                format!("Executable for {} not found", tool.as_str()),
+            )
+            .param("tool", tool.as_str())
+        })?;
+
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let init_state = AccountLoginUpdate {
+            job_id: job_id.clone(),
+            tool,
+            account_id: None,
+            mode: meth.clone(),
+            running: true,
+            ok: None,
+            url: None,
+            code: None,
+            prompt: None,
+            needs_input: false,
+            output: Vec::new(),
+            error: None,
+            error_detail: None,
+            expires_at: None,
+            provider_id: Some(pid.clone()),
+        };
+
+        let job = Arc::new(LoginJob {
+            tool,
+            target_account_id: None,
+            staging_id: job_id.clone(),
+            staging_dir: None,
+            cleanup_dir_on_abort: false,
+            login_home: None,
+            keyring_backup: Mutex::new(None),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            state: Mutex::new(init_state.clone()),
+            handles: Mutex::new(RunningHandles {
+                cancel_fn: None,
+                stdin_tx: None,
+                pty_master: None,
+            }),
+        });
+
+        // Atomically verify no overlapping login is running and register the new job under one lock.
+        {
+            let mut g = self.jobs.lock().unwrap();
+            if g.values()
+                .any(|j| j.tool == tool && j.state.lock().unwrap().running)
+            {
+                bail!(AppError::coded(
+                    error_codes::CONFLICT,
+                    "account.loginAlreadyRunning",
+                    format!(
+                        "A login flow is already running for {}; finish or cancel it first",
+                        tool.as_str()
+                    ),
+                )
+                .param("tool", tool.as_str()));
+            }
+            g.insert(job_id.clone(), job.clone());
+        }
+        emit(init_state.clone());
+
+        let mgr = self.clone();
+        std::thread::spawn(move || {
+            mgr.run_provider_job(job, program, pid, meth, emit, on_changed);
+        });
+
+        Ok(init_state)
+    }
+
+    fn run_provider_job(
+        &self,
+        job: Arc<LoginJob>,
+        program: PathBuf,
+        provider_id: String,
+        method: String,
+        emit: LoginEmitFn,
+        on_changed: AccountsChangedFn,
+    ) {
+        let res = match job.tool {
+            ToolKind::Opencode => {
+                let args = ["auth", "login", provider_id.as_str(), "--method", method.as_str()];
+                self.run_pty(&job, &program, &args, &emit)
+            }
+            _ => Err(anyhow::anyhow!("unsupported provider auth tool")),
+        };
+
+        match res {
+            Ok(()) => {
+                let updated = {
+                    let mut st = job.state.lock().unwrap();
+                    if !st.running {
+                        return;
+                    }
+                    st.running = false;
+                    st.ok = Some(true);
+                    st.needs_input = false;
+                    st.error = None;
+                    st.error_detail = None;
+                    st.clone()
+                };
+                emit(updated);
+                on_changed(job.tool, None, false);
+            }
+            Err(err) => {
+                let updated = {
+                    let mut st = job.state.lock().unwrap();
+                    if !st.running {
+                        return;
+                    }
+                    st.running = false;
+                    st.ok = Some(false);
+                    st.needs_input = false;
+                    st.error = Some(err.to_string());
+                    st.error_detail = err_detail(&err);
+                    st.clone()
+                };
+                emit(updated);
+            }
+        }
     }
 
     pub fn send_input(&self, job_id: &str, input: &str, emit: LoginEmitFn) -> Result<AccountLoginUpdate> {
@@ -262,11 +407,7 @@ impl LoginManager {
                 )
                 .param("jobId", job_id)
             })?;
-        let cancel_fn = job.handles.lock().unwrap().cancel_fn.take();
-        if let Some(f) = cancel_fn {
-            f();
-        }
-        self.restore_on_abort(&job);
+        // Mark cancelled before taking cancel_fn so run_pty/run_piped cannot miss cancellation after installing cancel_fn.
         let updated = {
             let mut st = job.state.lock().unwrap();
             if st.running {
@@ -278,6 +419,11 @@ impl LoginManager {
             }
             st.clone()
         };
+        let cancel_fn = job.handles.lock().unwrap().cancel_fn.take();
+        if let Some(f) = cancel_fn {
+            f();
+        }
+        self.restore_on_abort(&job);
         emit(updated.clone());
         Ok(updated)
     }
@@ -535,11 +681,16 @@ impl LoginManager {
         args: &[&str],
         emit: &LoginEmitFn,
     ) -> Result<()> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::piped())
+        let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut cmd = crate::adapters::std_command(program, &args_owned);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
         let (sets, unsets) = self.resolve_env(job);
         for (k, v) in sets {
             cmd.env(k, v);
@@ -556,6 +707,9 @@ impl LoginManager {
                     Ok(())
                 });
             }
+        }
+        if !job.state.lock().unwrap().running {
+            return Ok(());
         }
         let mut child = cmd.spawn()?;
         watch_spawned(job, Some(child.id()));
@@ -596,6 +750,16 @@ impl LoginManager {
                     let _ = c.kill();
                 }
             }));
+        }
+        // Re-check after installing cancel_fn in case cancel() arrived during spawn.
+        if !job.state.lock().unwrap().running {
+            if let Some(f) = job.handles.lock().unwrap().cancel_fn.take() {
+                f();
+            }
+            if let Some(ref mut c) = *child_arc.lock().unwrap() {
+                let _ = c.wait();
+            }
+            return Ok(());
         }
 
         let t1 = stdout.map(|r| {
@@ -667,7 +831,19 @@ impl LoginManager {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        let mut cmd = CommandBuilder::new(program);
+        let is_script = program
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            .unwrap_or(false);
+        let mut cmd = if cfg!(windows) && is_script {
+            let mut c = CommandBuilder::new("cmd");
+            c.arg("/c");
+            c.arg(program);
+            c
+        } else {
+            CommandBuilder::new(program)
+        };
         for a in args {
             cmd.arg(a);
         }
@@ -679,6 +855,9 @@ impl LoginManager {
         }
         for k in unsets {
             cmd.env_remove(k);
+        }
+        if !job.state.lock().unwrap().running {
+            return Ok(());
         }
         let mut child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
@@ -708,6 +887,15 @@ impl LoginManager {
                     let _ = kill.kill();
                 }
             }));
+        }
+        // Re-check after installing cancel_fn so a cancel() racing with spawn cannot leak an orphan PTY process.
+        if !job.state.lock().unwrap().running {
+            if let Some(f) = job.handles.lock().unwrap().cancel_fn.take() {
+                f();
+            }
+            drop(job.handles.lock().unwrap().pty_master.take());
+            let _ = child.wait();
+            return Ok(());
         }
 
         let j_r = job.clone();
@@ -818,10 +1006,11 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
             st.code = Some(c);
         }
         let low = clean.to_ascii_lowercase();
-        if low.contains("paste")
-            || low.contains("enter code")
-            || low.contains("authorization code")
-            || low.contains("press enter")
+        if st.provider_id.is_none()
+            && (low.contains("paste")
+                || low.contains("enter code")
+                || low.contains("authorization code")
+                || low.contains("press enter"))
         {
             st.needs_input = true;
             st.prompt = Some(clean);
@@ -1002,5 +1191,59 @@ mod tests {
             extract_url(line).as_deref(),
             Some("https://accounts.google.com/o/oauth2/auth?client_id=123&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback")
         );
+    }
+
+    #[test]
+    fn extracts_opencode_device_code_without_requesting_stdin_input() {
+        let sample = concat!(
+            "┌  Connect an integration\n",
+            "●  Enter code: SPFD-TSHH\n",
+            "●  https://opencode.ai/console/device?user_code=SPFD-TSHH&client_id=opencode-cli\n",
+            "◇  Waiting for authorization...\n",
+        );
+        let init = AccountLoginUpdate {
+            job_id: "j1".into(),
+            tool: ToolKind::Opencode,
+            account_id: None,
+            mode: "device".into(),
+            running: true,
+            ok: None,
+            url: None,
+            code: None,
+            prompt: None,
+            needs_input: false,
+            output: Vec::new(),
+            error: None,
+            error_detail: None,
+            expires_at: None,
+            provider_id: Some("opencode".into()),
+        };
+        let job = LoginJob {
+            tool: ToolKind::Opencode,
+            target_account_id: None,
+            staging_id: "j1".into(),
+            staging_dir: None,
+            cleanup_dir_on_abort: false,
+            login_home: None,
+            keyring_backup: Mutex::new(None),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            state: Mutex::new(init),
+            handles: Mutex::new(RunningHandles {
+                cancel_fn: None,
+                stdin_tx: None,
+                pty_master: None,
+            }),
+        };
+        let emit: LoginEmitFn = Arc::new(|_| {});
+        for line in sample.lines() {
+            ingest_line(&job, line, &emit);
+        }
+        let st = job.state.lock().unwrap();
+        assert_eq!(st.code.as_deref(), Some("SPFD-TSHH"));
+        assert_eq!(
+            st.url.as_deref(),
+            Some("https://opencode.ai/console/device?user_code=SPFD-TSHH&client_id=opencode-cli")
+        );
+        assert!(!st.needs_input, "OpenCode device flow must not prompt for stdin");
     }
 }

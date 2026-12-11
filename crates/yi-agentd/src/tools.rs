@@ -360,6 +360,11 @@ pub fn codex_no_daemon(p: &Path) -> bool {
     }
     let mut cmd = crate::adapters::std_command(p, &["--help".to_string()]);
     cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     let Some(out) = run_with_timeout(&mut cmd, Duration::from_secs(8)) else {
         return false;
     };
@@ -369,8 +374,13 @@ pub fn codex_no_daemon(p: &Path) -> bool {
 }
 
 fn version_of(p: &Path) -> Option<String> {
-    let mut cmd = std::process::Command::new(p);
-    cmd.arg("--version").stdin(std::process::Stdio::null());
+    let mut cmd = crate::adapters::std_command(p, &["--version".to_string()]);
+    cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     let out = run_with_timeout(&mut cmd, Duration::from_secs(8))?;
     let s = String::from_utf8_lossy(&out);
     s.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string())

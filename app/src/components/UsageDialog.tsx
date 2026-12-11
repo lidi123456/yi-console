@@ -4,7 +4,7 @@ import { getT, trErr } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { errorToast, onAccountsUpdated, toast } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, supportsAccountsTool, type Quota, type SessionInfo, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
+import { TOOL_LABEL, supportsAccountsTool, supportsProviderAuthTool, type Quota, type SessionInfo, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
 import { fmtTokens } from '../util';
 import { isAccountManagerOpen, openAccountManager } from './AccountManagerModal';
 import { Icon, ToolBadge } from './Icon';
@@ -170,7 +170,7 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
                 <span style={{ whiteSpace: 'nowrap' }}>{TOOL_LABEL[info.tool]} {t('quota')}</span>
                 <span className="grow" />
                 <span className="usage-quota-acts">
-                  {supportsAccountsTool(info.tool) && (
+                  {(supportsAccountsTool(info.tool) || supportsProviderAuthTool(info.tool)) && (
                     <button
                       className="btn xs"
                       onClick={() =>

@@ -265,7 +265,7 @@ export function SettingsView({ hostId }: { hostId: string }) {
         <div className="card-title">{t('toolAccounts')}</div>
         <p className="muted small">{t('toolAccountsDesc')}</p>
         <div className="settings-acc-list">
-          {(['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'] as ToolKind[]).map((k) => {
+          {(['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode'] as ToolKind[]).map((k) => {
             const detected = host?.status.hello?.tools.find((x) => x.kind === k);
             return (
               <div key={k} className="settings-acc-row">

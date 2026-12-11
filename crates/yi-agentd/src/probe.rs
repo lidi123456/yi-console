@@ -1881,6 +1881,475 @@ fn antigravity_quota(usage: &Value) -> Value {
     .to_value()
 }
 
+#[derive(Debug, Default)]
+struct OpencodeUsageSlice {
+    windows: Vec<QuotaWindow>,
+    plan: Option<String>,
+    identity: Option<String>,
+}
+
+fn json_epoch_ms(v: &Value) -> Value {
+    let ms = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64));
+    match ms {
+        Some(n) if n > 0 => json!(n),
+        _ => Value::Null,
+    }
+}
+
+fn round_pct(v: f64) -> f64 {
+    (v.clamp(0.0, 100.0) * 10.0).round() / 10.0
+}
+
+/// Parse OpenCode v2 `GET /api/experimental/usage/limits` `data` object (`UsageLimits.Info`).
+fn parse_opencode_usage_limits(data: &Value) -> OpencodeUsageSlice {
+    let mut out = OpencodeUsageSlice::default();
+    if !data.is_object() {
+        return out;
+    }
+    let workspace = &data["workspace"];
+    out.identity = workspace["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| workspace["id"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string);
+
+    let mut has_go = false;
+    if let Some(go) = data["go"].as_object() {
+        for (field, fallback_label, label_key) in [
+            ("rolling", "OpenCode Go · Rolling", "quota.opencodeGoRolling"),
+            ("weekly", "OpenCode Go · Weekly", "quota.opencodeGoWeekly"),
+            ("monthly", "OpenCode Go · Monthly", "quota.opencodeGoMonthly"),
+        ] {
+            if let Some(m) = go.get(field).filter(|v| v.is_object()) {
+                has_go = true;
+                let pct = m["percent"].as_f64().map(round_pct);
+                out.windows.push(QuotaWindow {
+                    label: fallback_label.to_string(),
+                    label_key: Some(label_key.to_string()),
+                    label_params: None,
+                    used_percent: json!(pct),
+                    resets_at: json_epoch_ms(&m["resetsAt"]),
+                    detail: None,
+                    detail_i18n: None,
+                });
+            }
+        }
+    }
+
+    let mut has_budgets = false;
+    for b in data["budgets"].as_array().into_iter().flatten() {
+        if !b.is_object() {
+            continue;
+        }
+        has_budgets = true;
+        let spent = b["spent"].as_f64().unwrap_or(0.0);
+        let limit = b["limit"].as_f64().unwrap_or(0.0);
+        let scope_label = {
+            let model_names: Vec<&str> = b["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    m["name"]
+                        .as_str()
+                        .or_else(|| m["modelID"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .collect();
+            let vendors: Vec<&str> = b["vendors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .collect();
+            if !model_names.is_empty() {
+                if model_names.len() <= 2 {
+                    Some(model_names.join(", "))
+                } else {
+                    Some(format!("{}, {} +{}", model_names[0], model_names[1], model_names.len() - 2))
+                }
+            } else if !vendors.is_empty() {
+                Some(vendors.join(", "))
+            } else {
+                None
+            }
+        };
+        let (label, label_key, label_params) = match scope_label {
+            Some(scope) => (
+                format!("Console Budget · {scope}"),
+                Some("quota.opencodeBudgetScope".to_string()),
+                label_params_map(&[("scope", json!(scope))]),
+            ),
+            None => (
+                "Console Budget".to_string(),
+                Some("quota.opencodeBudgetAll".to_string()),
+                None,
+            ),
+        };
+        let (used_percent, detail, detail_i18n) = if limit > 0.0 {
+            (
+                json!(round_pct(spent / limit * 100.0)),
+                Some(format!("${spent:.2} / ${limit:.2}")),
+                None,
+            )
+        } else {
+            let used_str = format!("${spent:.2}");
+            (
+                Value::Null,
+                Some(format!("Used {used_str}")),
+                Some(ErrorDetail::new("quota.usedAmount").param("used", used_str)),
+            )
+        };
+        out.windows.push(QuotaWindow {
+            label,
+            label_key,
+            label_params,
+            used_percent,
+            resets_at: json_epoch_ms(&b["resetsAt"]),
+            detail,
+            detail_i18n,
+        });
+    }
+
+    out.plan = if has_go {
+        Some("OpenCode Go".to_string())
+    } else if has_budgets {
+        Some("OpenCode Console".to_string())
+    } else {
+        None
+    };
+    out
+}
+
+/// Extract optional `(chatgpt_account_id, email)` from an OpenAI OAuth JWT payload without logging secrets.
+fn decode_jwt_chatgpt_claims(jwt: &str) -> (Option<String>, Option<String>) {
+    use base64::Engine;
+    let mut parts = jwt.split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return (None, None);
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+    else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return (None, None);
+    };
+    let account_id = v["https://api.openai.com/auth"]["chatgpt_account_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let email = v["https://api.openai.com/profile"]["email"]
+        .as_str()
+        .or_else(|| v["email"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (account_id, email)
+}
+
+fn format_chatgpt_plan(plan_type: Option<&str>) -> Option<String> {
+    let raw = plan_type.map(str::trim).filter(|s| !s.is_empty())?;
+    let pretty = match raw.to_ascii_lowercase().as_str() {
+        "plus" => "ChatGPT Plus".to_string(),
+        "pro" => "ChatGPT Pro".to_string(),
+        "team" => "ChatGPT Team".to_string(),
+        "enterprise" => "ChatGPT Enterprise".to_string(),
+        "free" => "ChatGPT Free".to_string(),
+        _ => format!("ChatGPT {raw}"),
+    };
+    Some(pretty)
+}
+
+/// Parse ChatGPT `GET /backend-api/wham/usage` response into quota windows.
+fn parse_chatgpt_wham_usage(v: &Value, fallback_email: Option<&str>) -> OpencodeUsageSlice {
+    let mut out = OpencodeUsageSlice::default();
+    if !v.is_object() {
+        return out;
+    }
+    let rl = &v["rate_limit"];
+    for key in ["primary_window", "secondary_window"] {
+        let Some(w) = rl.get(key).filter(|o| o.is_object()) else {
+            continue;
+        };
+        let secs = w["limit_window_seconds"].as_u64().unwrap_or(0);
+        let mins = secs.div_ceil(60);
+        let (label, label_key, label_params) = match mins {
+            300 => (
+                "ChatGPT 5-hour".to_string(),
+                Some("quota.groupFiveHour".to_string()),
+                label_params_map(&[("group", json!("ChatGPT"))]),
+            ),
+            10080 => (
+                "ChatGPT Weekly".to_string(),
+                Some("quota.groupWeekly".to_string()),
+                label_params_map(&[("group", json!("ChatGPT"))]),
+            ),
+            m if m > 0 => {
+                let (wlbl, _, _) = window_label(m);
+                (format!("ChatGPT {wlbl}"), None, None)
+            }
+            _ => (
+                if key == "primary_window" {
+                    "ChatGPT 5-hour".to_string()
+                } else {
+                    "ChatGPT Weekly".to_string()
+                },
+                Some(if key == "primary_window" {
+                    "quota.groupFiveHour".to_string()
+                } else {
+                    "quota.groupWeekly".to_string()
+                }),
+                label_params_map(&[("group", json!("ChatGPT"))]),
+            ),
+        };
+        let used_percent = w["used_percent"]
+            .as_f64()
+            .map(round_pct)
+            .map(|p| json!(p))
+            .unwrap_or(Value::Null);
+        let resets_at = w["reset_at"]
+            .as_i64()
+            .filter(|&n| n > 0)
+            .map(|n| json!(if n > 1_000_000_000_000 { n } else { n * 1000 }))
+            .unwrap_or(Value::Null);
+        out.windows.push(QuotaWindow {
+            label,
+            label_key,
+            label_params,
+            used_percent,
+            resets_at,
+            detail: None,
+            detail_i18n: None,
+        });
+    }
+    out.plan = format_chatgpt_plan(v["plan_type"].as_str())
+        .or_else(|| (!out.windows.is_empty()).then(|| "ChatGPT".to_string()));
+    out.identity = v["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_email.map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string);
+    out
+}
+
+async fn fetch_opencode_console_limits(settings: &DaemonSettings) -> Result<OpencodeUsageSlice> {
+    let prog = crate::tools::resolve(ToolKind::Opencode, settings).ok_or_else(|| {
+        AppError::coded(error_codes::NOT_FOUND, "quota.toolNotFound", "opencode was not found on this machine")
+            .param("tool", "opencode")
+    })?;
+    let args = vec![
+        "api".to_string(),
+        "--standalone".to_string(),
+        "GET".to_string(),
+        "/api/experimental/usage/limits".to_string(),
+    ];
+    let mut cmd: tokio::process::Command = adapters::std_command(&prog, &args).into();
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let child = cmd.spawn().map_err(|e| anyhow!("Failed to run opencode api: {e}"))?;
+    let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .map_err(|_| {
+            AppError::i18n("quota.probeTimeout", "Timed out querying opencode").param("tool", "opencode")
+        })??;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("opencode api exited with error");
+        bail!("{msg}");
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(OpencodeUsageSlice::default());
+    }
+    let v: Value = serde_json::from_str(trimmed).map_err(|_| {
+        AppError::i18n("quota.backendInvalidQuotaData", "Backend did not return valid quota data")
+    })?;
+    Ok(parse_opencode_usage_limits(&v["data"]))
+}
+
+fn fetch_chatgpt_wham_usage(oauth: &crate::provider_auth::ActiveOAuthToken) -> Result<OpencodeUsageSlice> {
+    let (jwt_acct, jwt_email) = decode_jwt_chatgpt_claims(&oauth.access);
+    let account_id = oauth.account_id.as_deref().or(jwt_acct.as_deref());
+    let mut req = ureq::get("https://chatgpt.com/backend-api/wham/usage")
+        .header("Accept", "application/json")
+        .header("User-Agent", "opencode/2.5.1")
+        .header("Authorization", &format!("Bearer {}", oauth.access));
+    if let Some(aid) = account_id.filter(|s| !s.is_empty()) {
+        req = req.header("ChatGPT-Account-Id", aid);
+    }
+    let mut resp = req
+        .config()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(12)))
+        .build()
+        .call()?;
+    let status = resp.status().as_u16();
+    if status == 401 || status == 403 {
+        bail!(AppError::unauthorized(CODEX_LOGIN_EXPIRED_KEY, CODEX_LOGIN_EXPIRED));
+    }
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("ChatGPT usage endpoint returned HTTP {status}");
+    }
+    let v: Value = serde_json::from_str(&body).map_err(|_| {
+        AppError::i18n("quota.backendInvalidQuotaData", "Backend did not return valid quota data")
+    })?;
+    Ok(parse_chatgpt_wham_usage(&v, jwt_email.as_deref()))
+}
+
+fn build_opencode_quota(
+    console: Option<Result<OpencodeUsageSlice>>,
+    chatgpt: Option<Result<OpencodeUsageSlice>>,
+    providers_label: Option<String>,
+    has_any_auth: bool,
+) -> Result<Value> {
+    let mut windows = Vec::new();
+    let mut plans = Vec::new();
+    let mut identities = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
+
+    for slice_res in [console, chatgpt].into_iter().flatten() {
+        match slice_res {
+            Ok(slice) => {
+                windows.extend(slice.windows);
+                if let Some(p) = slice.plan {
+                    if !plans.contains(&p) {
+                        plans.push(p);
+                    }
+                }
+                if let Some(id) = slice.identity {
+                    if !identities.contains(&id) {
+                        identities.push(id);
+                    }
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    // Do not turn a total probe failure into a cached Ok(QuotaInfo); let probe::quota skip caching and surface the error.
+    if windows.is_empty() {
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+    }
+
+    let plan_val = if !plans.is_empty() {
+        json!(plans.join(" · "))
+    } else if windows.is_empty() {
+        providers_label.map(|s| json!(s)).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let email_val = if !identities.is_empty() {
+        json!(identities.join(" · "))
+    } else {
+        Value::Null
+    };
+
+    let (note, note_detail) = if let Some(e) = first_err {
+        // Partial success: keep the windows that succeeded and surface the secondary source failure beneath them.
+        (
+            Some(format!("Failed to read usage: {e}")),
+            Some(
+                ErrorDetail::new("quota.usageReadFailed")
+                    .param_cause("cause", err_detail(&e), e.to_string()),
+            ),
+        )
+    } else if !windows.is_empty() {
+        (None, None)
+    } else if has_any_auth {
+        (
+            Some("Connected via API key or third-party providers (no OpenCode Go or ChatGPT OAuth subscription quota)".to_string()),
+            Some(ErrorDetail::new("quota.opencodeApiKeyOnlyNote")),
+        )
+    } else {
+        (
+            Some("No OpenCode account or providers connected yet; open Account Manager to sign in or add an API key".to_string()),
+            Some(ErrorDetail::new("quota.opencodeNotConnected")),
+        )
+    };
+
+    Ok(QuotaInfo {
+        account: json!({
+            "plan": plan_val,
+            "email": email_val,
+        }),
+        windows,
+        note,
+        note_detail,
+    }
+    .to_value())
+}
+
+/// Probe OpenCode quota: OpenCode Go / Console budgets via `opencode api --standalone GET /api/experimental/usage/limits`
+/// plus optional ChatGPT OAuth quota when OpenCode holds an active `openai` OAuth credential.
+async fn opencode_account(settings: &DaemonSettings) -> Result<Value> {
+    let (creds, env_vars, providers_label, openai_oauth) = tokio::task::spawn_blocking(|| {
+        let db = crate::adapters::acp::opencode::opencode_db_path();
+        let creds = db
+            .as_deref()
+            .map(crate::provider_auth::read_opencode_credentials)
+            .unwrap_or_default();
+        let env_vars = crate::provider_auth::opencode_detected_env_vars();
+        let providers_label = db
+            .as_deref()
+            .and_then(|p| crate::provider_auth::opencode_tool_summary_from_db(p).1);
+        let openai_oauth = db
+            .as_deref()
+            .and_then(|p| crate::provider_auth::read_active_oauth_token(p, "openai"));
+        (creds, env_vars, providers_label, openai_oauth)
+    })
+    .await?;
+
+    let has_opencode_console = creds.iter().any(|c| c.provider_id.eq_ignore_ascii_case("opencode"))
+        || env_vars.iter().any(|v| v == "OPENCODE_API_KEY");
+    let has_any_auth = !creds.is_empty() || !env_vars.is_empty();
+
+    let console_fut = async {
+        if has_opencode_console {
+            Some(fetch_opencode_console_limits(settings).await)
+        } else {
+            None
+        }
+    };
+    let chatgpt_fut = async {
+        if let Some(oauth) = openai_oauth {
+            match tokio::task::spawn_blocking(move || fetch_chatgpt_wham_usage(&oauth)).await {
+                Ok(res) => Some(res),
+                Err(e) => Some(Err(anyhow!("ChatGPT quota task failed: {e}"))),
+            }
+        } else {
+            None
+        }
+    };
+
+    let (console_res, chatgpt_res) = tokio::join!(console_fut, chatgpt_fut);
+    build_opencode_quota(console_res, chatgpt_res, providers_label, has_any_auth)
+}
+
 fn codebuddy_call(base: &str, path: &str, token: &str, ent_id: Option<&str>) -> Result<Value> {
     let url = format!("{base}{path}");
     let mut req = ureq::post(&url)
@@ -2093,10 +2562,10 @@ async fn run_with_env(
             ..Default::default()
         }),
         ToolKind::Antigravity => acp(tool, settings, penv, false).await,
-        ToolKind::Opencode if want_quota => bail!(AppError::unsupported(
-            "quota.toolUnsupported",
-            "OpenCode does not have a single-provider account quota",
-        )),
+        ToolKind::Opencode if want_quota => Ok(Probe {
+            quota: Some(opencode_account(settings).await?),
+            ..Default::default()
+        }),
         ToolKind::Opencode => acp(tool, settings, penv, false).await,
         ToolKind::Pi if want_quota => bail!(AppError::unsupported(
             "quota.toolUnsupported",
@@ -2174,6 +2643,13 @@ pub fn cached_quota(tool: ToolKind, account_id: &str, base_dir: &Path) -> Option
 
 pub fn clear_account_cache(tool: ToolKind, account_id: &str) {
     let key = quota_cache_key(tool, Some(account_id));
+    if let Some(m) = QUOTA_CACHE.lock().unwrap().as_mut() {
+        m.remove(&key);
+    }
+}
+
+pub fn clear_tool_cache(tool: ToolKind) {
+    let key = quota_cache_key(tool, None);
     if let Some(m) = QUOTA_CACHE.lock().unwrap().as_mut() {
         m.remove(&key);
     }
@@ -2471,14 +2947,15 @@ pub async fn quotas(
 ) -> Result<Value> {
     let settings = hub.settings.read().unwrap().clone();
     let tools_list: Vec<ToolKind> = match tool_filter {
-        Some(t) if t.supports_accounts() => vec![t],
+        Some(t) if t.supports_accounts() || t.supports_provider_auth() => vec![t],
         Some(_) => vec![],
         None => ToolKind::ALL
             .into_iter()
-            .filter(|t| t.supports_accounts())
+            .filter(|t| t.supports_accounts() || t.supports_provider_auth())
             .filter(|t| {
                 crate::tools::resolve(*t, &settings).is_some()
                     || !hub.accounts.all_accounts_for_tool(*t).is_empty()
+                    || (*t == ToolKind::Opencode && crate::provider_auth::opencode_tool_summary().0 > 0)
             })
             .collect(),
     };
@@ -3351,6 +3828,161 @@ mod tests {
             probe_res.authoritative_efforts.unwrap(),
             HashSet::from(["m1".to_string()])
         );
+    }
+
+    #[test]
+    fn opencode_usage_limits_parses_go_and_budgets() {
+        let data = json!({
+            "workspace": {
+                "id": "wrk_123",
+                "name": "Acme Workspace",
+                "usageURL": "https://opencode.ai/workspace/wrk_123/usage"
+            },
+            "go": {
+                "rolling": { "percent": 42.34, "limited": false, "resetsAt": 1796990000000_i64 },
+                "weekly": { "percent": 18.0, "limited": false, "resetsAt": 1797500000000_i64 },
+                "monthly": { "percent": 65.5, "limited": false, "resetsAt": 1799000000000_i64 }
+            },
+            "budgets": [
+                {
+                    "id": "bdg_1",
+                    "limit": 100.0,
+                    "spent": 23.45,
+                    "scope": "combined",
+                    "per": "set",
+                    "coverage": "all",
+                    "models": [],
+                    "vendors": [],
+                    "picked": true,
+                    "shared": false,
+                    "resetsAt": 1799000000000_i64
+                },
+                {
+                    "id": "bdg_2",
+                    "limit": 50.0,
+                    "spent": 12.5,
+                    "scope": "combined",
+                    "per": "model",
+                    "coverage": "models",
+                    "models": [{"providerID": "anthropic", "modelID": "claude-sonnet-4-6", "name": "Claude Sonnet"}],
+                    "vendors": ["anthropic"],
+                    "picked": true,
+                    "shared": false,
+                    "resetsAt": 1799000000000_i64
+                }
+            ]
+        });
+        let slice = parse_opencode_usage_limits(&data);
+        assert_eq!(slice.plan.as_deref(), Some("OpenCode Go"));
+        assert_eq!(slice.identity.as_deref(), Some("Acme Workspace"));
+        assert_eq!(slice.windows.len(), 5);
+        assert_eq!(slice.windows[0].label_key.as_deref(), Some("quota.opencodeGoRolling"));
+        assert_eq!(slice.windows[0].used_percent, json!(42.3));
+        assert_eq!(slice.windows[0].resets_at, json!(1796990000000_i64));
+        assert_eq!(slice.windows[1].label_key.as_deref(), Some("quota.opencodeGoWeekly"));
+        assert_eq!(slice.windows[2].label_key.as_deref(), Some("quota.opencodeGoMonthly"));
+        assert_eq!(slice.windows[3].label_key.as_deref(), Some("quota.opencodeBudgetAll"));
+        assert_eq!(slice.windows[3].detail.as_deref(), Some("$23.45 / $100.00"));
+        assert_eq!(slice.windows[3].used_percent, json!(23.5));
+        assert_eq!(slice.windows[4].label_key.as_deref(), Some("quota.opencodeBudgetScope"));
+        assert_eq!(
+            slice.windows[4].label_params.as_ref().unwrap()["scope"],
+            json!("Claude Sonnet")
+        );
+        assert_eq!(slice.windows[4].detail.as_deref(), Some("$12.50 / $50.00"));
+    }
+
+    #[test]
+    fn opencode_chatgpt_wham_usage_and_merge() {
+        use base64::Engine;
+        let payload = json!({
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acct_xyz" },
+            "https://api.openai.com/profile": { "email": "dev@example.com" }
+        });
+        let jwt = format!(
+            "eyJhbGciOiJub25lIn0.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string())
+        );
+        let (acct, email) = decode_jwt_chatgpt_claims(&jwt);
+        assert_eq!(acct.as_deref(), Some("acct_xyz"));
+        assert_eq!(email.as_deref(), Some("dev@example.com"));
+
+        let wham = json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 27.5,
+                    "limit_window_seconds": 18000,
+                    "reset_at": 1796990000_i64
+                },
+                "secondary_window": {
+                    "used_percent": 61,
+                    "limit_window_seconds": 604800,
+                    "reset_at": 1797500000_i64
+                }
+            }
+        });
+        let cg = parse_chatgpt_wham_usage(&wham, email.as_deref());
+        assert_eq!(cg.plan.as_deref(), Some("ChatGPT Plus"));
+        assert_eq!(cg.identity.as_deref(), Some("dev@example.com"));
+        assert_eq!(cg.windows.len(), 2);
+        assert_eq!(cg.windows[0].label_key.as_deref(), Some("quota.groupFiveHour"));
+        assert_eq!(cg.windows[0].label_params.as_ref().unwrap()["group"], json!("ChatGPT"));
+        assert_eq!(cg.windows[0].resets_at, json!(1796990000000_i64));
+        assert_eq!(cg.windows[1].label_key.as_deref(), Some("quota.groupWeekly"));
+
+        // Merge with OpenCode Go
+        let go = parse_opencode_usage_limits(&json!({
+            "workspace": { "id": "w1", "name": "My WS", "usageURL": "https://opencode.ai" },
+            "go": {
+                "rolling": { "percent": 10, "limited": false, "resetsAt": 1796990000000_i64 },
+                "weekly": { "percent": 20, "limited": false, "resetsAt": 1797500000000_i64 },
+                "monthly": { "percent": 30, "limited": false, "resetsAt": 1799000000000_i64 }
+            },
+            "budgets": []
+        }));
+        let merged =
+            build_opencode_quota(Some(Ok(go)), Some(Ok(cg)), Some("OpenCode, OpenAI".into()), true).unwrap();
+        assert_eq!(merged["windows"].as_array().unwrap().len(), 5);
+        assert_eq!(merged["account"]["plan"], json!("OpenCode Go · ChatGPT Plus"));
+        assert_eq!(merged["account"]["email"], json!("My WS · dev@example.com"));
+        assert!(merged["note"].is_null());
+
+        // Partial success + secondary source failure preserves windows and surfaces error note
+        let go_again = parse_opencode_usage_limits(&json!({
+            "workspace": { "id": "w1", "name": "My WS", "usageURL": "https://opencode.ai" },
+            "go": {
+                "rolling": { "percent": 10, "limited": false, "resetsAt": 1796990000000_i64 }
+            },
+            "budgets": []
+        }));
+        let partial = build_opencode_quota(
+            Some(Ok(go_again)),
+            Some(Err(anyhow!("ChatGPT login expired"))),
+            Some("OpenCode, OpenAI".into()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(partial["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(partial["noteDetail"]["key"], json!("quota.usageReadFailed"));
+
+        // Total failure returns Err so probe::quota does not cache transient errors
+        assert!(build_opencode_quota(
+            Some(Err(anyhow!("network timeout"))),
+            None,
+            Some("OpenCode".into()),
+            true,
+        )
+        .is_err());
+
+        // Fallback notes when no subscription quota windows are present and no errors occurred
+        let api_only = build_opencode_quota(None, None, Some("OpenAI, Anthropic".into()), true).unwrap();
+        assert_eq!(api_only["windows"].as_array().unwrap().len(), 0);
+        assert_eq!(api_only["account"]["plan"], json!("OpenAI, Anthropic"));
+        assert_eq!(api_only["noteDetail"]["key"], json!("quota.opencodeApiKeyOnlyNote"));
+
+        let empty = build_opencode_quota(None, None, None, false).unwrap();
+        assert_eq!(empty["noteDetail"]["key"], json!("quota.opencodeNotConnected"));
     }
 }
 
