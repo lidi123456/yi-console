@@ -16,6 +16,7 @@ pub(crate) use antigravity::extract_created_subagent_ids as extract_agy_subagent
 pub(crate) use antigravity::read_agy_subagent_log;
 pub(crate) use cursor::config_params;
 pub use cursor::is_compact_command;
+pub(crate) use opencode::{opencode_config_model_id, opencode_effort_option};
 
 use super::{qoder_tasks, AdapterCmd, JsonProc, Prompt, StartSpec};
 use crate::hub::Emitter;
@@ -31,7 +32,7 @@ use cursor::{base_model, config_pending, next_config, retry_failed_model, split_
 use dispatch::handle;
 use elicitation::{elicit_response, PendingElicit};
 use kiro::{kiro_discard_steers, KiroState, KiroSteer};
-use opencode::OpencodeState;
+use opencode::{next_opencode_effort, OpencodeState};
 use qoder::{qoder_interrupt_orphan_grace, qoder_orphan_settle, qoder_wake_settle, QoderState};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -51,7 +52,7 @@ enum Pending {
     Prompt,
     SetModel,
     SetConfig,
-    /// Antigravity's `thought_level` option
+    /// Antigravity's `thought_level` / OpenCode's `effort` option
     SetEffort,
     AgyResume,
     /// Dedicated mid-turn steer RPC (`session/steer` for CodeBuddy, `_session/steer` for Kiro)
@@ -372,7 +373,14 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
             agy: AgyState { enabled: spec.tool == ToolKind::Antigravity, effort: spec.effort.clone().filter(|e| !e.is_empty() && spec.tool == ToolKind::Antigravity), ..Default::default() },
             cursor: CursorState { enabled: spec.tool == ToolKind::Cursor, ..Default::default() },
             qoder: QoderState { config_dir: (spec.tool == ToolKind::Qoder).then(|| qoder_tasks::config_dir(&spec.cwd, &spec.env, &spec.env_unset)), ..Default::default() },
-            opencode: OpencodeState { enabled: spec.tool == ToolKind::Opencode, ..Default::default() },
+            opencode: OpencodeState {
+                enabled: spec.tool == ToolKind::Opencode,
+                effort: spec.effort.clone().filter(|e| !e.is_empty() && spec.tool == ToolKind::Opencode),
+                reset_effort: spec.tool == ToolKind::Opencode
+                    && spec.resume.is_some()
+                    && spec.effort.as_deref().map_or(true, str::is_empty),
+                ..Default::default()
+            },
             ..Default::default()
         };
     let init = st.req(
@@ -415,6 +423,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                 if let Some(m) = next_model(&mut st) { let _ = p.send(&m).await; }
                 if let Some(m) = next_config(&mut st) { let _ = p.send(&m).await; }
                 if let Some(m) = next_effort(&mut st) { let _ = p.send(&m).await; }
+                if let Some(m) = next_opencode_effort(&mut st) { let _ = p.send(&m).await; }
                 drain_queued_prompt(&mut st, &em, &mut p).await;
             }
             _ = agy_tick.tick(), if agy_refresh.is_none() && (st.agy.watch.is_some() || (st.agy.enabled && st.prompting && (!st.agy.open_bg_calls.is_empty() || !st.agy.bg_tasks.is_empty() || !st.agy.carry.bg_tasks.is_empty() || !st.agy.pending_calls.is_empty() || !st.agy.prompt_subs.is_empty() || !st.agy.carry.subs.is_empty()))) => {
@@ -524,6 +533,16 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                         st.agy.effort = Some(effort);
                         if let Some(m) = next_effort(&mut st) { let _ = p.send(&m).await; }
                     }
+                }
+                Some(AdapterCmd::SetEffort(effort)) if spec.tool == ToolKind::Opencode => {
+                    if effort.is_empty() {
+                        st.opencode.effort = None;
+                        st.opencode.reset_effort = true;
+                    } else {
+                        st.opencode.effort = Some(effort);
+                        st.opencode.reset_effort = false;
+                    }
+                    if let Some(m) = next_opencode_effort(&mut st) { let _ = p.send(&m).await; }
                 }
                 Some(AdapterCmd::SetPermissionMode(mode)) => {
                     let was_plan = st.perm == "plan";

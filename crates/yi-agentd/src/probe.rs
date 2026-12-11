@@ -6,10 +6,10 @@ use crate::util::now_ms;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use yi_proto::*;
 
@@ -283,10 +283,31 @@ async fn converse_in_env(
     }
 }
 
+/// Outcome of probing a tool's model catalog.
+/// For OpenCode, `authoritative_efforts` records the exact subset of model ids whose `effort` options
+/// were actually observed (so a sweep truncated by deadline, error, or v1 `-32601` does not overwrite
+/// cached efforts or clear active sessions' effort on unswept models). `None` means every model is complete.
+#[derive(Default)]
+pub struct ModelsProbe {
+    pub models: Vec<ModelOption>,
+    pub authoritative_efforts: Option<HashSet<String>>,
+}
+
+impl ModelsProbe {
+    /// Whether every returned model's effort list was authoritatively inspected by this probe.
+    pub fn efforts_complete(&self) -> bool {
+        match &self.authoritative_efforts {
+            None => true,
+            Some(inspected) => !self.models.is_empty() && self.models.iter().all(|m| inspected.contains(&m.id)),
+        }
+    }
+}
+
 /// Per-tool results
 #[derive(Default)]
 struct Probe {
     models: Vec<ModelOption>,
+    authoritative_efforts: Option<HashSet<String>>,
     quota: Option<Value>,
 }
 
@@ -611,6 +632,10 @@ fn is_kiro_unsupported_method(v: &Value) -> bool {
         || msg.to_ascii_lowercase().contains("method not found")
 }
 
+/// Wall-clock budget for OpenCode's sequential per-model `session/set_config_option` effort sweep
+/// inside `AcpProbe`, leaving ample headroom before `MODELS_TIMEOUT` (90 s) for `session/delete`.
+const OPENCODE_EFFORT_SWEEP_BUDGET: Duration = Duration::from_secs(25);
+
 struct AcpProbe {
     tool: ToolKind,
     cwd: String,
@@ -619,6 +644,10 @@ struct AcpProbe {
     kiro_v3: bool,
     kiro_tried_v3: bool,
     kiro_tried_v2: bool,
+    opencode_sweep: VecDeque<String>,
+    opencode_inflight: Option<(u64, String)>,
+    opencode_next_id: u64,
+    opencode_deadline: Option<Instant>,
     sid: String,
     out: Probe,
     error: Option<String>,
@@ -634,10 +663,40 @@ impl AcpProbe {
             kiro_v3: false,
             kiro_tried_v3: false,
             kiro_tried_v2: false,
+            opencode_sweep: VecDeque::new(),
+            opencode_inflight: None,
+            opencode_next_id: 100,
+            opencode_deadline: None,
             sid: String::new(),
             out: Probe::default(),
             error: None,
         }
+    }
+
+    fn mark_opencode_inspected(&mut self, model_id: &str) {
+        self.out
+            .authoritative_efforts
+            .get_or_insert_with(HashSet::new)
+            .insert(model_id.to_string());
+    }
+
+    fn send_next_opencode_model(&mut self) -> Step {
+        if self.opencode_deadline.is_some_and(|d| Instant::now() >= d) {
+            self.opencode_sweep.clear();
+            return self.finish_or_delete();
+        }
+        let Some(model) = self.opencode_sweep.pop_front() else {
+            return self.finish_or_delete();
+        };
+        let req_id = self.opencode_next_id;
+        self.opencode_next_id += 1;
+        self.opencode_inflight = Some((req_id, model.clone()));
+        Step::Send(vec![json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/set_config_option",
+            "params": {"sessionId": self.sid, "configId": "model", "value": model}
+        })])
     }
 
     fn kiro_usage(&self) -> bool {
@@ -758,6 +817,43 @@ impl AcpProbe {
                     adapters::acp::parse_models(r)
                 };
                 self.sid = r["sessionId"].as_str().unwrap_or("").to_string();
+                if self.tool == ToolKind::Opencode && !self.want_quota {
+                    // Track exactly which OpenCode models had their effort options observed in this probe.
+                    self.out.authoritative_efforts = Some(HashSet::new());
+                    let has_config_model = r["configOptions"].as_array().is_some_and(|arr| {
+                        arr.iter().any(|o| {
+                            o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model")
+                        })
+                    });
+                    if has_config_model {
+                        let current = adapters::acp::opencode_config_model_id(r);
+                        if let Some(cur_id) = current.as_deref() {
+                            // Promote OpenCode's default/active model to index 0 so "Tool Default"
+                            // in the new-session picker inherits its exact effort levels.
+                            if let Some(pos) = self.out.models.iter().position(|m| m.id == cur_id) {
+                                if pos > 0 {
+                                    let active = self.out.models.remove(pos);
+                                    self.out.models.insert(0, active);
+                                }
+                                if let Some(eff) = adapters::acp::opencode_effort_option(r) {
+                                    self.out.models[0].efforts = eff.levels;
+                                }
+                                self.mark_opencode_inspected(cur_id);
+                            }
+                        }
+                        if !self.sid.is_empty() && self.out.models.len() > 1 {
+                            self.opencode_sweep = self
+                                .out
+                                .models
+                                .iter()
+                                .filter(|m| current.as_deref() != Some(m.id.as_str()))
+                                .map(|m| m.id.clone())
+                                .collect();
+                            self.opencode_deadline = Some(Instant::now() + OPENCODE_EFFORT_SWEEP_BUDGET);
+                            return self.send_next_opencode_model();
+                        }
+                    }
+                }
                 if self.kiro_usage() {
                     self.send_kiro_v2_usage()
                 } else {
@@ -796,6 +892,29 @@ impl AcpProbe {
                 self.handle_kiro_usage_result(r)
             }
             4 => Step::Done,
+            _ if self.opencode_inflight.as_ref().is_some_and(|(rid, _)| *rid == id) => {
+                let (_, target_model) = self.opencode_inflight.take().unwrap();
+                if let Some(err) = v.get("error") {
+                    if err["code"].as_i64() == Some(-32601) {
+                        // Older OpenCode without `session/set_config_option`: stop sweeping cleanly.
+                        self.opencode_sweep.clear();
+                        return self.finish_or_delete();
+                    }
+                    return self.send_next_opencode_model();
+                }
+                let ret_model = adapters::acp::opencode_config_model_id(r);
+                let model_id = ret_model.as_deref().unwrap_or(target_model.as_str());
+                if r["configOptions"].is_array() && (ret_model.is_none() || model_id == target_model) {
+                    let levels = adapters::acp::opencode_effort_option(r)
+                        .map(|o| o.levels)
+                        .unwrap_or_default();
+                    if let Some(m) = self.out.models.iter_mut().find(|m| m.id == model_id) {
+                        m.efforts = levels;
+                        self.mark_opencode_inspected(model_id);
+                    }
+                }
+                self.send_next_opencode_model()
+            }
             _ => Step::Wait,
         }
     }
@@ -1933,14 +2052,14 @@ async fn run_with_env(
             if let Some(api_key) = penv.env.get("CURSOR_API_KEY").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                 let endpoint = cursor_api_endpoint(penv);
                 return Ok(Probe {
-                    models: vec![],
                     quota: Some(cursor_api_key_account(api_key, &endpoint, &penv.identity).await?),
+                    ..Default::default()
                 });
             }
         }
         return Ok(Probe {
-            models: vec![],
             quota: Some(api_key_quota(tool, penv)),
+            ..Default::default()
         });
     }
     match tool {
@@ -1956,22 +2075,22 @@ async fn run_with_env(
             Ok(p)
         }
         ToolKind::Qoder if want_quota => Ok(Probe {
-            models: vec![],
             quota: Some(qoder_account(settings, penv).await?),
+            ..Default::default()
         }),
         ToolKind::Codebuddy if want_quota => Ok(Probe {
-            models: vec![],
             quota: Some(codebuddy_account(settings).await?),
+            ..Default::default()
         }),
         ToolKind::Qoder | ToolKind::Codebuddy => acp(tool, settings, penv, false).await,
         ToolKind::Cursor if want_quota => Ok(Probe {
-            models: vec![],
             quota: Some(cursor_account(settings, penv).await?),
+            ..Default::default()
         }),
         ToolKind::Cursor => acp(tool, settings, penv, false).await,
         ToolKind::Antigravity if want_quota => Ok(Probe {
-            models: vec![],
             quota: Some(antigravity_account(settings, penv).await?),
+            ..Default::default()
         }),
         ToolKind::Antigravity => acp(tool, settings, penv, false).await,
         ToolKind::Opencode if want_quota => bail!(AppError::unsupported(
@@ -2110,6 +2229,12 @@ fn enrich_quota(mut v: Value, tool: ToolKind, penv: &ProbeEnv, at: i64) -> Value
 /// The tool's models from a short-lived process on `account`, already resolved by the caller (`Hub::model_account`)
 /// so the answer is saved for the account it came from; `None` = the system login
 pub async fn models(hub: &Arc<Hub>, tool: ToolKind, settings: &DaemonSettings, account: Option<&str>) -> Result<Vec<ModelOption>> {
+    Ok(models_detailed(hub, tool, settings, account).await?.models)
+}
+
+/// Same as `models`, also returning which models had authoritative effort inspection (used by OpenCode
+/// partial sweeps so unswept models keep their cached efforts).
+pub async fn models_detailed(hub: &Arc<Hub>, tool: ToolKind, settings: &DaemonSettings, account: Option<&str>) -> Result<ModelsProbe> {
     let resolved = match account {
         Some(id) => Some(hub.accounts.resolve_exact(tool, id).ok_or_else(|| {
             AppError::coded(
@@ -2161,14 +2286,17 @@ pub async fn models(hub: &Arc<Hub>, tool: ToolKind, settings: &DaemonSettings, a
         .param("tool", tool.as_str()));
     }
     let penv = resolved.as_ref().map(ProbeEnv::from_resolved).unwrap_or_default();
-    let models = run_with_env(tool, settings, &penv, false).await?.models;
+    let probe = run_with_env(tool, settings, &penv, false).await?;
     if host_changed(epoch) {
         bail!(AppError::busy(
             "account.hostChangedDuringModels",
             "Active account changed while loading the model list; result discarded, please retry",
         ));
     }
-    Ok(models)
+    Ok(ModelsProbe {
+        models: probe.models,
+        authoritative_efforts: probe.authoritative_efforts,
+    })
 }
 
 /// Account quota: {tool, accountId?, accountLabel?, account:{email,plan}, windows:[{label,labelKey?,labelParams?,usedPercent,resetsAt,detail?,detailI18n?}], note?, noteDetail?, fetchedAt}
@@ -3045,6 +3173,184 @@ mod tests {
         // Unknown planName normalizes to null
         let unk = kiro_quota(&json!({"success": true, "data": {"planName": "Unknown", "billingCycleReset": "Unknown", "usageBreakdowns": []}}));
         assert!(unk["account"]["plan"].is_null());
+    }
+
+    #[test]
+    fn opencode_acp_probe_sweeps_per_model_efforts_and_handles_v1_fallback() {
+        let mut st = AcpProbe::new(ToolKind::Opencode, "/tmp/probe".into(), false, None);
+        let Step::Send(msgs) = st.on_message(&json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}})) else {
+            panic!("expected session/new");
+        };
+        assert_eq!(msgs[0]["method"], "session/new");
+
+        // session/new returns 3 models with `hydrogen` active and offering low/medium/high/xhigh/default
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "sessionId": "ses_oc_1",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "google-ai-plan/gemini-4-hydrogen",
+                        "options": [
+                            {"value": "google-ai-plan/gemini-3.5-flash-lite", "name": "Flash-Lite"},
+                            {"value": "google-ai-plan/gemini-4-hydrogen", "name": "Hydrogen"},
+                            {"value": "opencode/big-pickle", "name": "Big Pickle"}
+                        ]
+                    },
+                    {
+                        "id": "effort",
+                        "category": "thought_level",
+                        "currentValue": "default",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"},
+                            {"value": "xhigh", "name": "Xhigh"},
+                            {"value": "default", "name": "Default"}
+                        ]
+                    }
+                ]
+            }
+        })) else {
+            panic!("expected first per-model set_config_option");
+        };
+        // Default/active model promoted to index 0 with `"default"` stripped from `efforts`
+        assert_eq!(st.out.models[0].id, "google-ai-plan/gemini-4-hydrogen");
+        assert_eq!(st.out.models[0].efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(msgs[0]["method"], "session/set_config_option");
+        assert_eq!(msgs[0]["params"]["configId"], "model");
+        assert_eq!(msgs[0]["params"]["value"], "google-ai-plan/gemini-3.5-flash-lite");
+        let req1 = msgs[0]["id"].as_u64().unwrap();
+
+        // First swept model reports minimal/low/medium/high/default -> proceeds to big-pickle
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": req1,
+            "result": {
+                "configOptions": [
+                    {"id": "model", "category": "model", "currentValue": "google-ai-plan/gemini-3.5-flash-lite", "options": []},
+                    {
+                        "id": "effort",
+                        "category": "thought_level",
+                        "currentValue": "default",
+                        "options": [
+                            {"value": "minimal", "name": "Minimal"},
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"},
+                            {"value": "default", "name": "Default"}
+                        ]
+                    }
+                ]
+            }
+        })) else {
+            panic!("expected second per-model set_config_option");
+        };
+        assert_eq!(msgs[0]["params"]["value"], "opencode/big-pickle");
+        let req2 = msgs[0]["id"].as_u64().unwrap();
+
+        // Second swept model omits `effort` -> ends sweep and deletes temporary probe session
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": req2,
+            "result": {
+                "configOptions": [
+                    {"id": "model", "category": "model", "currentValue": "opencode/big-pickle", "options": []}
+                ]
+            }
+        })) else {
+            panic!("expected session/delete after sweep");
+        };
+        assert_eq!(msgs[0]["method"], "session/delete");
+        assert_eq!(msgs[0]["params"]["sessionId"], "ses_oc_1");
+        assert!(matches!(st.on_message(&json!({"jsonrpc": "2.0", "id": 4, "result": {}})), Step::Done));
+        assert_eq!(st.out.models[1].id, "google-ai-plan/gemini-3.5-flash-lite");
+        assert_eq!(st.out.models[1].efforts, vec!["minimal", "low", "medium", "high"]);
+        assert_eq!(st.out.models[2].id, "opencode/big-pickle");
+        assert!(st.out.models[2].efforts.is_empty());
+        let complete = ModelsProbe {
+            models: st.out.models.clone(),
+            authoritative_efforts: st.out.authoritative_efforts.clone(),
+        };
+        assert!(complete.efforts_complete(), "all 3 models were inspected");
+
+        // Older OpenCode returning -32601 on set_config_option aborts sweep immediately and marks only m1 inspected
+        let mut v1 = AcpProbe::new(ToolKind::Opencode, "/tmp/probe".into(), false, None);
+        let _ = v1.on_message(&json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}));
+        let Step::Send(msgs) = v1.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "sessionId": "ses_oc_v1",
+                "configOptions": [{
+                    "id": "model",
+                    "currentValue": "m1",
+                    "options": [{"value": "m1", "name": "M1"}, {"value": "m2", "name": "M2"}, {"value": "m3", "name": "M3"}]
+                }]
+            }
+        })) else {
+            panic!("expected sweep request");
+        };
+        let req_v1 = msgs[0]["id"].as_u64().unwrap();
+        let Step::Send(msgs) = v1.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": req_v1,
+            "error": {"code": -32601, "message": "Method not found"}
+        })) else {
+            panic!("expected session/delete after -32601");
+        };
+        assert_eq!(msgs[0]["method"], "session/delete");
+        assert!(v1.opencode_sweep.is_empty());
+        let partial_v1 = ModelsProbe {
+            models: v1.out.models.clone(),
+            authoritative_efforts: v1.out.authoritative_efforts.clone(),
+        };
+        assert!(!partial_v1.efforts_complete());
+        assert_eq!(
+            partial_v1.authoritative_efforts.unwrap(),
+            HashSet::from(["m1".to_string()])
+        );
+
+        // Per-model RPC error and expired budget leave unswept models out of authoritative_efforts
+        let mut partial = AcpProbe::new(ToolKind::Opencode, "/tmp/probe".into(), false, None);
+        let _ = partial.on_message(&json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}));
+        let Step::Send(msgs) = partial.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "sessionId": "ses_oc_partial",
+                "configOptions": [{
+                    "id": "model",
+                    "currentValue": "m1",
+                    "options": [{"value": "m1", "name": "M1"}, {"value": "m2", "name": "M2"}, {"value": "m3", "name": "M3"}]
+                }]
+            }
+        })) else {
+            panic!("expected first sweep");
+        };
+        let req_m2 = msgs[0]["id"].as_u64().unwrap();
+        // Force deadline expired before m3 so m2 errors and m3 is skipped
+        partial.opencode_deadline = Some(Instant::now() - Duration::from_secs(1));
+        let Step::Send(msgs) = partial.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": req_m2,
+            "error": {"code": -32602, "message": "temporary model error"}
+        })) else {
+            panic!("expected session/delete after budget expired");
+        };
+        assert_eq!(msgs[0]["method"], "session/delete");
+        let probe_res = ModelsProbe {
+            models: partial.out.models.clone(),
+            authoritative_efforts: partial.out.authoritative_efforts.clone(),
+        };
+        assert!(!probe_res.efforts_complete());
+        assert_eq!(
+            probe_res.authoritative_efforts.unwrap(),
+            HashSet::from(["m1".to_string()])
+        );
     }
 }
 

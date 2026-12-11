@@ -78,6 +78,10 @@ impl Store {
                  model TEXT PRIMARY KEY,
                  options TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS daemon_meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS queues (
                  session_id TEXT PRIMARY KEY,
                  items TEXT NOT NULL
@@ -236,6 +240,25 @@ impl Store {
         self.conn.lock().unwrap().execute(
             "INSERT OR REPLACE INTO model_configs(model, options) VALUES (?1, ?2)",
             params![model, serde_json::to_string(&options)?],
+        )?;
+        Ok(())
+    }
+
+    /// Small daemon-wide metadata key/value entries persisted across restarts.
+    pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
+        let v: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM daemon_meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?;
+        Ok(v)
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO daemon_meta(key, value) VALUES (?1, ?2)",
+            params![key, value],
         )?;
         Ok(())
     }

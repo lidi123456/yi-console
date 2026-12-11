@@ -740,6 +740,14 @@ pub struct Hub {
     command_flights: Arc<CommandFlights>,
     /// Cursor models whose cached "no parameters" was confirmed by Cursor since this daemon started (see `stored_config`)
     config_checked: Mutex<HashSet<String>>,
+    /// Persisted flag indicating a complete OpenCode per-model effort sweep succeeded (`daemon_meta`)
+    opencode_efforts_swept: AtomicBool,
+    /// In-memory flag indicating an OpenCode stale-cache effort probe was already attempted in this daemon run
+    opencode_models_attempted: AtomicBool,
+    /// Single-flight guard for spawning background OpenCode effort probes
+    opencode_models_probing: AtomicBool,
+    /// Async single-flight lock serializing `tools.models` and background `session.models` OpenCode probes
+    opencode_probe_lock: tokio::sync::Mutex<()>,
     /// Per-tool multi-account credential profiles & failover configuration
     pub accounts: Arc<crate::accounts::AccountManager>,
     /// Interactive / device-auth account login manager
@@ -858,6 +866,12 @@ impl Hub {
         let (bus, _) = broadcast::channel(4096);
         let accounts = Arc::new(crate::accounts::AccountManager::new());
         let logins = Arc::new(crate::account_login::LoginManager::new(accounts.clone()));
+        let opencode_efforts_swept = store
+            .meta_get(models::OPENCODE_EFFORTS_SWEPT_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
         let hub = Arc::new(Hub {
             store,
             sessions: Mutex::new(HashMap::new()),
@@ -883,6 +897,10 @@ impl Hub {
             tool_commands: Mutex::new(HashMap::new()),
             command_flights: Arc::new(CommandFlights::default()),
             config_checked: Mutex::new(HashSet::new()),
+            opencode_efforts_swept: AtomicBool::new(opencode_efforts_swept),
+            opencode_models_attempted: AtomicBool::new(false),
+            opencode_models_probing: AtomicBool::new(false),
+            opencode_probe_lock: tokio::sync::Mutex::new(()),
             accounts,
             logins,
             worktree_sync_gen: AtomicU64::new(0),
@@ -904,6 +922,12 @@ impl Hub {
     ) -> Arc<Hub> {
         let (bus, _) = broadcast::channel(4096);
         let logins = Arc::new(crate::account_login::LoginManager::new(accounts.clone()));
+        let opencode_efforts_swept = store
+            .meta_get(models::OPENCODE_EFFORTS_SWEPT_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
         let hub = Arc::new(Hub {
             store,
             sessions: Mutex::new(HashMap::new()),
@@ -924,6 +948,10 @@ impl Hub {
             tool_commands: Mutex::new(HashMap::new()),
             command_flights: Arc::new(CommandFlights::default()),
             config_checked: Mutex::new(HashSet::new()),
+            opencode_efforts_swept: AtomicBool::new(opencode_efforts_swept),
+            opencode_models_attempted: AtomicBool::new(false),
+            opencode_models_probing: AtomicBool::new(false),
+            opencode_probe_lock: tokio::sync::Mutex::new(()),
             accounts,
             logins,
             worktree_sync_gen: AtomicU64::new(0),

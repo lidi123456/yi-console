@@ -18,7 +18,8 @@ use super::kiro::{
     kiro_lock_holder, kiro_mcp_identity, kiro_recover_uninjected_steers, parse_kiro_commands,
 };
 use super::opencode::{
-    apply_opencode_config_update, opencode_config_modes, opencode_exit_suffix, opencode_usage_update,
+    apply_opencode_config_update, handle_opencode_effort_error, opencode_config_model_id,
+    opencode_config_modes, opencode_exit_suffix, opencode_usage_update, read_opencode_effort,
     seed_opencode_usage, take_opencode_prompt_usage,
 };
 use super::qoder::{
@@ -295,6 +296,10 @@ fn handle_error(
         }
         Pending::SetEffort => {
             // Don't try again on every option update
+            if st.opencode.enabled {
+                handle_opencode_effort_error(st, em, msg);
+                return Ok(out);
+            }
             st.agy.effort = None;
             st.agy.thought_current = None;
             em.event(EventBody::error_coded(
@@ -471,8 +476,10 @@ fn handle_result(
             }
             let agy = spec.tool == ToolKind::Antigravity;
             let opencode = spec.tool == ToolKind::Opencode;
-            let models = if agy { antigravity_models(r) } else { parse_models(r) };
+            let mut models = if agy { antigravity_models(r) } else { parse_models(r) };
             if agy { read_thought_level(st, r); }
+            let mut opencode_active_model: Option<String> = None;
+            let mut opencode_has_config = false;
             if opencode {
                 let has_legacy_models = r["models"]["availableModels"]
                     .as_array()
@@ -482,14 +489,35 @@ fn handle_result(
                         .any(|o| o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model"))
                 });
                 st.opencode.config_model = has_config_model && !has_legacy_models;
+                opencode_has_config = read_opencode_effort(st, r);
+                if opencode_has_config {
+                    if let Some(cur_model) = opencode_config_model_id(r) {
+                        if let Some(pos) = models.iter().position(|m| m.id == cur_model) {
+                            models[pos].efforts = st.opencode.effort_levels.clone();
+                            // On a fresh session, `currentValue` is OpenCode's default model: keep it first
+                            // so "Tool Default" in the new-session picker inherits its efforts.
+                            if kind == Pending::Session && pos > 0 {
+                                let active = models.remove(pos);
+                                models.insert(0, active);
+                            }
+                        }
+                        opencode_active_model = Some(cur_model);
+                    }
+                }
             }
             st.cursor.parameterized = spec.tool == ToolKind::Cursor && r["configOptions"].is_array();
             if st.cursor.parameterized { apply_config_options(st, r); }
             else if spec.tool == ToolKind::Cursor { em.model_config_settled(); }
             // Antigravity's currentModelId is a model+level variant and OpenCode v2 reports the current model
             // only in `configOptions[id=="model"].currentValue`.
-            let current = if agy || opencode { config_params(r).and_then(|(m, _)| m) } else { None }
-                .or_else(|| r["models"]["currentModelId"].as_str().map(str::to_string));
+            let current = if opencode {
+                opencode_config_model_id(r)
+            } else if agy {
+                config_params(r).and_then(|(m, _)| m)
+            } else {
+                None
+            }
+            .or_else(|| r["models"]["currentModelId"].as_str().map(str::to_string));
             // If the model recorded on the session (picked at creation or switched later) differs from the tool's current one, switch to it
             let queued_config = std::mem::take(&mut st.cursor.config_queue);
             let want = st
@@ -539,6 +567,8 @@ fn handle_result(
                     let wanted = st.cursor.wanted.clone();
                     st.cursor.config_queue.extend(wanted);
                 }
+                st.cursor.config_queue.extend(queued_config);
+                em.models(models);
             } else {
                 if agy {
                     st.agy.models = models.clone();
@@ -550,15 +580,34 @@ fn handle_result(
                         }
                     }
                 }
+                let wanted = want.filter(|w| listed(w));
+                if opencode {
+                    // Publish OpenCode's merged models BEFORE `em.model(c)` so the active model's live efforts
+                    // are already in place when `em.model` sanitizes the session's effort.
+                    em.opencode_models(models, opencode_active_model.as_deref(), kind != Pending::Session);
+                } else {
+                    em.models(models);
+                }
                 st.model_current = current.clone();
-                match (want.filter(|w| listed(w)), &current) {
+                match (wanted, &current) {
                     (Some(w), c) if c.as_deref() != Some(w.as_str()) => out.push(set_model(st, &w)),
-                    (_, Some(c)) => em.model(c),
+                    (_, Some(c)) => {
+                        if opencode
+                            && opencode_has_config
+                            && st
+                                .opencode
+                                .effort
+                                .as_deref()
+                                .is_some_and(|e| !st.opencode.effort_levels.iter().any(|l| l == e))
+                        {
+                            st.opencode.effort = None;
+                        }
+                        em.model(c);
+                    }
                     _ => {}
                 }
+                st.cursor.config_queue.extend(queued_config);
             }
-            st.cursor.config_queue.extend(queued_config);
-            em.models(models);
             let modes = r["modes"]["availableModes"].as_array().cloned().unwrap_or_default();
             if modes.is_empty() && opencode {
                 let (plan, base) = opencode_config_modes(r);
@@ -916,6 +965,29 @@ fn handle_result(
                         st.agy.effort = None;
                     }
                 }
+                if st.opencode.enabled {
+                    if read_opencode_effort(st, r) {
+                        let ret_model = opencode_config_model_id(r);
+                        let target = ret_model.as_deref().unwrap_or(m.as_str());
+                        em.model_efforts(target, st.opencode.effort_levels.clone());
+                        // Only drop desired effort when this switch is the latest pick (not superseded by
+                        // `queued_model`) and the returned `configOptions` actually describe target model `m`.
+                        if st.queued_model.is_none()
+                            && ret_model.as_deref().map_or(true, |ret| ret == m)
+                            && st
+                                .opencode
+                                .effort
+                                .as_deref()
+                                .is_some_and(|e| !st.opencode.effort_levels.iter().any(|l| l == e))
+                        {
+                            st.opencode.effort = None;
+                        }
+                    } else {
+                        // Response lacked `configOptions` (e.g. OpenCode v1 legacy `session/set_model`):
+                        // clear previous model's cached effort options so stale levels never leak.
+                        st.opencode.clear_effort_options();
+                    }
+                }
                 // The session already names it (the hub records a pick before sending it); a newer pick, queued
                 // here or still on its way, keeps the session on that one
                 if st.queued_model.is_none() {
@@ -929,7 +1001,14 @@ fn handle_result(
             apply_config_options(st, r);
             publish_config(st, em);
         }
-        Pending::SetEffort => read_thought_level(st, r),
+        Pending::SetEffort => {
+            if st.opencode.enabled {
+                st.opencode.effort_inflight = None;
+                read_opencode_effort(st, r);
+            } else {
+                read_thought_level(st, r);
+            }
+        }
         Pending::AgyResume => {
             st.agy.carry.unresumed_items.clear();
             st.agy.last_streamed_steps = st.agy.last_streamed_steps.max(st.agy.wake_from);

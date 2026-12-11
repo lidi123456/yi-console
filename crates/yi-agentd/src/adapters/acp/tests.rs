@@ -5672,4 +5672,447 @@ mod model_config_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn opencode_v2_effort_selection_model_switch_and_resume() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Opencode);
+        // Pre-populate saved cache with efforts for one model (simulating earlier probe)
+        hub.remember_models_for(
+            ToolKind::Opencode,
+            None,
+            &[ModelOption {
+                id: "google-ai-plan/gemini-4-carbon".into(),
+                name: "Carbon".into(),
+                description: String::new(),
+                resolved: String::new(),
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default_effort: String::new(),
+            }],
+        );
+        hub.set_model("s", "google-ai-plan/gemini-4-neon").unwrap();
+        hub.set_effort("s", "xhigh").unwrap();
+
+        let spec = StartSpec {
+            tool: ToolKind::Opencode,
+            mode: SessionMode::Structured,
+            cwd: PathBuf::from("/tmp/repo"),
+            resume: None,
+            replay: false,
+            replay_skip: 0,
+            model: Some("google-ai-plan/gemini-4-neon".into()),
+            effort: Some("xhigh".into()),
+            model_config_options: vec![],
+            permission_mode: "default".into(),
+            command: None,
+            program: PathBuf::from("opencode"),
+            extra_args: vec![],
+            mcp_servers: vec![],
+            mcp_fingerprint: String::new(),
+            allow_mcp: vec![],
+            system_prompt: None,
+            system_notice: false,
+            memory_prompt: None,
+            memory_notice: false,
+            cols: 80,
+            rows: 24,
+            tmux: None,
+            session_id: None,
+            env: Default::default(),
+            env_unset: vec![],
+            account_id: None,
+            data_dir: None,
+            auth_method: None,
+            account_handoff: None,
+            fork_session: false,
+            fork_fallback_handoff: None,
+        };
+        let mut st = State {
+            tool: Some(ToolKind::Opencode),
+            perm: "default".into(),
+            opencode: opencode::OpencodeState {
+                enabled: true,
+                effort: Some("xhigh".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sess_req = st.req(Pending::Session, "session/new", json!({}));
+        let sess_id = sess_req["id"].as_u64().unwrap();
+
+        // session/new starts on big-pickle (no effort option) while spec wants gemini-4-neon + xhigh
+        let outs = handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": sess_id,
+                "result": {
+                    "sessionId": "ses_oc_eff",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "opencode/big-pickle",
+                            "options": [
+                                {"value": "opencode/big-pickle", "name": "Big Pickle"},
+                                {"value": "google-ai-plan/gemini-4-carbon", "name": "Carbon"},
+                                {"value": "google-ai-plan/gemini-4-neon", "name": "Neon"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        // Model switch goes out; saved effort on session and carbon's cached efforts are preserved
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0]["method"], "session/set_config_option");
+        assert_eq!(outs[0]["params"]["configId"], "model");
+        assert_eq!(outs[0]["params"]["value"], "google-ai-plan/gemini-4-neon");
+        assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("xhigh"));
+        let sm = hub.session_models("s").unwrap();
+        let carbon = sm["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "google-ai-plan/gemini-4-carbon")
+            .unwrap();
+        assert_eq!(carbon["efforts"], json!(["low", "medium", "high"]));
+        // Effort waits until SetModel settles
+        assert!(opencode::next_opencode_effort(&mut st).is_none());
+        assert!(!st.ready_to_prompt());
+
+        // SetModel resolves with Neon's effort options (`currentValue: "default"`) -> next_opencode_effort sends xhigh
+        let set_model_id = outs[0]["id"].as_u64().unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": set_model_id,
+                "result": {
+                    "configOptions": [
+                        {"id": "model", "category": "model", "currentValue": "google-ai-plan/gemini-4-neon", "options": []},
+                        {
+                            "id": "effort",
+                            "category": "thought_level",
+                            "currentValue": "default",
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "medium", "name": "Medium"},
+                                {"value": "high", "name": "High"},
+                                {"value": "xhigh", "name": "Xhigh"},
+                                {"value": "default", "name": "Default"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        let sm = hub.session_models("s").unwrap();
+        let neon = sm["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "google-ai-plan/gemini-4-neon")
+            .unwrap();
+        assert_eq!(neon["efforts"], json!(["low", "medium", "high", "xhigh"]));
+
+        let eff_req = opencode::next_opencode_effort(&mut st).expect("expected SetEffort xhigh");
+        assert_eq!(eff_req["method"], "session/set_config_option");
+        assert_eq!(eff_req["params"]["configId"], "effort");
+        assert_eq!(eff_req["params"]["value"], "xhigh");
+        assert!(!st.ready_to_prompt(), "prompt must wait for SetEffort");
+        let eff_id = eff_req["id"].as_u64().unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": eff_id,
+                "result": {
+                    "configOptions": [
+                        {"id": "model", "category": "model", "currentValue": "google-ai-plan/gemini-4-neon", "options": []},
+                        {
+                            "id": "effort",
+                            "category": "thought_level",
+                            "currentValue": "xhigh",
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "medium", "name": "Medium"},
+                                {"value": "high", "name": "High"},
+                                {"value": "xhigh", "name": "Xhigh"},
+                                {"value": "default", "name": "Default"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        assert!(st.ready_to_prompt());
+        assert!(opencode::next_opencode_effort(&mut st).is_none());
+
+        // Clearing back to Default sends `"default"`
+        st.opencode.effort = None;
+        st.opencode.reset_effort = true;
+        let reset_req = opencode::next_opencode_effort(&mut st).expect("expected reset to default");
+        assert_eq!(reset_req["params"]["configId"], "effort");
+        assert_eq!(reset_req["params"]["value"], "default");
+        let reset_id = reset_req["id"].as_u64().unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": reset_id,
+                "result": {
+                    "configOptions": [
+                        {"id": "model", "category": "model", "currentValue": "google-ai-plan/gemini-4-neon", "options": []},
+                        {
+                            "id": "effort",
+                            "category": "thought_level",
+                            "currentValue": "default",
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "xhigh", "name": "Xhigh"},
+                                {"value": "default", "name": "Default"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        assert!(opencode::next_opencode_effort(&mut st).is_none());
+
+        // SetEffort error rolls back Hub/SQLite effort to OpenCode's previous value without retry loop
+        hub.set_effort("s", "xhigh").unwrap();
+        assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("xhigh"));
+        st.opencode.effort = Some("xhigh".into());
+        let fail_req = opencode::next_opencode_effort(&mut st).expect("expected SetEffort");
+        let fail_id = fail_req["id"].as_u64().unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc": "2.0", "id": fail_id, "error": {"code": -32602, "message": "effort rejected"}}),
+            &em,
+        )
+        .unwrap();
+        assert!(st.opencode.effort.is_none());
+        assert_eq!(st.opencode.effort_current.as_deref(), Some("default"));
+        assert_eq!(hub.info("s").unwrap().effort, None, "Hub/UI effort must roll back on SetEffort error");
+        assert!(opencode::next_opencode_effort(&mut st).is_none());
+
+        // SetEffort error superseded by a newer user pick leaves the newer pick intact and dispatches it next
+        hub.set_effort("s", "xhigh").unwrap();
+        st.opencode.effort = Some("xhigh".into());
+        let sup_req = opencode::next_opencode_effort(&mut st).expect("expected SetEffort xhigh");
+        let sup_id = sup_req["id"].as_u64().unwrap();
+        // User picks "low" before "xhigh" fails
+        hub.set_effort("s", "low").unwrap();
+        st.opencode.effort = Some("low".into());
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc": "2.0", "id": sup_id, "error": {"code": -32602, "message": "stale error"}}),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(st.opencode.effort.as_deref(), Some("low"));
+        assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("low"));
+        let next_req = opencode::next_opencode_effort(&mut st).expect("expected newer pick low to dispatch");
+        assert_eq!(next_req["params"]["value"], "low");
+        let next_id = next_req["id"].as_u64().unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": next_id,
+                "result": {
+                    "configOptions": [
+                        {"id": "model", "category": "model", "currentValue": "google-ai-plan/gemini-4-neon", "options": []},
+                        {
+                            "id": "effort",
+                            "category": "thought_level",
+                            "currentValue": "low",
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "xhigh", "name": "Xhigh"},
+                                {"value": "default", "name": "Default"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+
+        // Failed reset-to-Default rolls back Hub/SQLite from None to the previous confirmed level ("low")
+        hub.set_effort("s", "").unwrap();
+        assert_eq!(hub.info("s").unwrap().effort, None);
+        st.opencode.effort = None;
+        st.opencode.reset_effort = true;
+        let bad_reset = opencode::next_opencode_effort(&mut st).expect("expected reset to default");
+        let bad_reset_id = bad_reset["id"].as_u64().unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc": "2.0", "id": bad_reset_id, "error": {"code": -32602, "message": "cannot reset"}}),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(st.opencode.effort.as_deref(), Some("low"));
+        assert_eq!(st.opencode.effort_current.as_deref(), Some("low"));
+        assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("low"));
+
+        // Superseded SetModel response with queued_model does NOT clear st.opencode.effort;
+        // and configOptions-less v1 SetModel clears stale effort_levels
+        st.opencode.effort = Some("xhigh".into());
+        let sup_m_req = set_model(&mut st, "opencode/big-pickle");
+        let sup_m_id = sup_m_req["id"].as_u64().unwrap();
+        st.queued_model = Some("google-ai-plan/gemini-4-neon".into());
+        handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": sup_m_id,
+                "result": {
+                    "configOptions": [
+                        {"id": "model", "category": "model", "currentValue": "opencode/big-pickle", "options": []}
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(
+            st.opencode.effort.as_deref(),
+            Some("xhigh"),
+            "superseded SetModel must not clear effort chosen for queued_model"
+        );
+        // Dispatch queued model and simulate configOptions-less v1 response -> clears stale effort options
+        let v1_m_req = next_model(&mut st).expect("expected queued model switch");
+        let v1_m_id = v1_m_req["id"].as_u64().unwrap();
+        st.opencode.effort_levels = vec!["low".into(), "xhigh".into()];
+        st.opencode.effort_current = Some("low".into());
+        handle(&mut st, &spec, &json!({"jsonrpc": "2.0", "id": v1_m_id, "result": {}}), &em).unwrap();
+        assert!(st.opencode.effort_levels.is_empty());
+        assert!(st.opencode.effort_current.is_none());
+
+        // Switching to a model without effort clears an unsupported effort
+        st.opencode.effort = Some("xhigh".into());
+        hub.set_effort("s", "xhigh").unwrap();
+        let sw_req = set_model(&mut st, "opencode/big-pickle");
+        let sw_id = sw_req["id"].as_u64().unwrap();
+        hub.set_model("s", "opencode/big-pickle").unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": sw_id,
+                "result": {
+                    "configOptions": [
+                        {"id": "model", "category": "model", "currentValue": "opencode/big-pickle", "options": []}
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        assert!(st.opencode.effort.is_none());
+        assert!(st.opencode.effort_levels.is_empty());
+        assert_eq!(hub.info("s").unwrap().effort, None);
+
+        // config_option_update arriving during session/load or session/resume (`st.loading == true`) must be ignored
+        let mut st_load = State {
+            tool: Some(ToolKind::Opencode),
+            perm: "default".into(),
+            loading: true,
+            opencode: opencode::OpencodeState {
+                enabled: true,
+                effort: Some("xhigh".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        hub.set_model("s", "google-ai-plan/gemini-4-neon").unwrap();
+        hub.set_effort("s", "xhigh").unwrap();
+        update(
+            &mut st_load,
+            &em,
+            &json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {"id": "model", "category": "model", "currentValue": "opencode/big-pickle", "options": []}
+                ]
+            }),
+        );
+        assert_eq!(st_load.opencode.effort.as_deref(), Some("xhigh"));
+        assert_eq!(hub.info("s").unwrap().model.as_deref(), Some("google-ai-plan/gemini-4-neon"));
+        assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("xhigh"));
+
+        // Resuming a session with effort=None resets a previously saved non-default OpenCode variant to "default"
+        let mut st_res = State {
+            tool: Some(ToolKind::Opencode),
+            perm: "default".into(),
+            opencode: opencode::OpencodeState {
+                enabled: true,
+                effort: None,
+                reset_effort: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut res_spec = spec.clone();
+        res_spec.resume = Some("ses_oc_eff".into());
+        res_spec.model = None;
+        res_spec.effort = None;
+        let res_req = st_res.req(Pending::Resume, "session/resume", json!({}));
+        let res_id = res_req["id"].as_u64().unwrap();
+        handle(
+            &mut st_res,
+            &res_spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": res_id,
+                "result": {
+                    "sessionId": "ses_oc_eff",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "google-ai-plan/gemini-4-neon",
+                            "options": [{"value": "google-ai-plan/gemini-4-neon", "name": "Neon"}]
+                        },
+                        {
+                            "id": "effort",
+                            "category": "thought_level",
+                            "currentValue": "xhigh",
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "xhigh", "name": "Xhigh"},
+                                {"value": "default", "name": "Default"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        let res_reset = opencode::next_opencode_effort(&mut st_res).expect("expected reset to default on resume");
+        assert_eq!(res_reset["params"]["configId"], "effort");
+        assert_eq!(res_reset["params"]["value"], "default");
+    }
 }

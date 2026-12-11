@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const OPENCODE_EFFORTS_SWEPT_KEY: &str = "opencode_efforts_swept";
+
 /// The models a session's process reported, and the session's account then: after an account switch the list no
 /// longer applies (the next process reports the new account's)
 #[derive(Default)]
@@ -201,7 +203,7 @@ impl Hub {
             if i.mode == SessionMode::Terminal {
                 return Err(AppError::unsupported("model.terminalNoEffort", "Changing thinking effort is not supported in terminal mode").into());
             }
-            if !matches!(i.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Pi) {
+            if !matches!(i.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Opencode | ToolKind::Pi) {
                 return Err(AppError::unsupported(
                     "model.toolNoEffort",
                     format!("{} does not support adjusting thinking effort", i.tool.as_str()),
@@ -282,6 +284,17 @@ impl Hub {
             }
         }
         let models = self.models_for(&rt);
+        // Upgrade a pre-effort or single-session-populated OpenCode list once in the background until
+        // a full per-model effort sweep has completed (persisted in `daemon_meta`).
+        if info.tool == ToolKind::Opencode
+            && info.mode == SessionMode::Structured
+            && !models.is_empty()
+            && !self.opencode_efforts_swept.load(Ordering::Acquire)
+            && !self.opencode_models_attempted.load(Ordering::Acquire)
+        {
+            let account = self.model_account(ToolKind::Opencode, info.account_id.as_deref());
+            self.discover_opencode_models_bg(account);
+        }
         Ok(json!({ "current": info.model, "models": models }))
     }
 
@@ -331,6 +344,123 @@ impl Hub {
         self.saved_models(tool, account).is_some()
     }
 
+    /// Whether `tools.models` should probe `tool` on `account`: either nothing is saved yet, or
+    /// OpenCode has not yet completed a full per-model effort sweep and has not yet been attempted
+    /// since this daemon started.
+    pub fn needs_models_probe(&self, tool: ToolKind, account: Option<&str>) -> bool {
+        if self.saved_models(tool, account).is_none() {
+            return true;
+        }
+        tool == ToolKind::Opencode
+            && !self.opencode_efforts_swept.load(Ordering::Acquire)
+            && !self.opencode_models_attempted.load(Ordering::Acquire)
+    }
+
+    /// Record the outcome of an OpenCode effort sweep. Always marks the current daemon run as attempted
+    /// (avoiding repeated 90 s stalls when probing fails or hits the 25 s sweep budget); only a complete
+    /// sweep persists `opencode_efforts_swept` across restarts.
+    pub fn mark_opencode_probe_result(&self, complete: bool) {
+        self.opencode_models_attempted.store(true, Ordering::Release);
+        if complete {
+            self.opencode_efforts_swept.store(true, Ordering::Release);
+            let _ = self.store.meta_set(OPENCODE_EFFORTS_SWEPT_KEY, "1");
+        }
+    }
+
+    pub(super) fn opencode_needs_background_sweep(&self) -> bool {
+        !self.opencode_efforts_swept.load(Ordering::Acquire)
+            && !self.opencode_models_attempted.load(Ordering::Acquire)
+    }
+
+    /// Update a single model's cached `efforts` in `models.json` when a live session learns them
+    /// (e.g. OpenCode switching to a model via `session/set_config_option`).
+    pub(super) fn update_model_efforts(
+        &self,
+        tool: ToolKind,
+        account: Option<&str>,
+        model_id: &str,
+        efforts: &[String],
+    ) {
+        let mut m = self.tool_models.lock().unwrap();
+        let key = models_key(tool, account);
+        let Some(list) = m.get_mut(&key) else {
+            return;
+        };
+        let Some(entry) = list.iter_mut().find(|o| o.id == model_id) else {
+            return;
+        };
+        if entry.efforts == efforts {
+            return;
+        }
+        entry.efforts = efforts.to_vec();
+        if let Ok(b) = serde_json::to_vec(&*m) {
+            let _ = std::fs::write(models_path(), b);
+        }
+    }
+
+    /// Single-flight OpenCode model+effort probe shared by `tools.models` and background `session.models`
+    /// upgrades so concurrent callers never spawn duplicate `opencode acp` sweeps and failed probes on an
+    /// existing cache mark this daemon run as attempted instead of stalling every picker open.
+    pub async fn probe_opencode_models_once(
+        self: &Arc<Self>,
+        account: Option<String>,
+        had_cached: bool,
+    ) -> Vec<ModelOption> {
+        let _guard = self.opencode_probe_lock.lock().await;
+        if !self.needs_models_probe(ToolKind::Opencode, account.as_deref()) {
+            return self.saved_or_fallback(ToolKind::Opencode, account.as_deref());
+        }
+        let settings = self.settings.read().unwrap().clone();
+        match crate::probe::models_detailed(self, ToolKind::Opencode, &settings, account.as_deref()).await {
+            Ok(res) if !res.models.is_empty() => {
+                let complete = res.efforts_complete();
+                self.mark_opencode_probe_result(complete);
+                self.apply_refreshed_models_with_scope(
+                    ToolKind::Opencode,
+                    account.as_deref(),
+                    &res.models,
+                    res.authoritative_efforts.as_ref(),
+                )
+            }
+            Ok(_) => {
+                if had_cached || self.saved_models(ToolKind::Opencode, account.as_deref()).is_some() {
+                    self.mark_opencode_probe_result(false);
+                }
+                self.saved_or_fallback(ToolKind::Opencode, account.as_deref())
+            }
+            Err(e) => {
+                if had_cached || self.saved_models(ToolKind::Opencode, account.as_deref()).is_some() {
+                    self.mark_opencode_probe_result(false);
+                }
+                crate::warn!("refreshing OpenCode model efforts failed: {e}");
+                self.saved_or_fallback(ToolKind::Opencode, account.as_deref())
+            }
+        }
+    }
+
+    /// One-shot background refresh for an OpenCode `models.json` cache that has not yet completed a full
+    /// per-model effort sweep.
+    pub(super) fn discover_opencode_models_bg(self: &Arc<Self>, account: Option<String>) {
+        if !self.opencode_needs_background_sweep() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .opencode_models_probing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let hub = self.clone();
+        handle.spawn(async move {
+            let _ = hub.probe_opencode_models_once(account, true).await;
+            hub.opencode_models_probing.store(false, Ordering::Release);
+        });
+    }
+
     /// Save what the tool reported on `account` (resolved; `None` = the system login)
     /// Returns false when nothing was saved: an empty list, or a Cursor list cut short against what is saved
     pub fn remember_models_for(&self, tool: ToolKind, account: Option<&str>, models: &[ModelOption]) -> bool {
@@ -371,16 +501,16 @@ impl Hub {
         // few models (`short_cursor_list`), measured against this account's own saved list
         let saved = self.saved_models(tool, probed_account.as_deref()).unwrap_or_default();
         let incomplete = |m: &[ModelOption]| m.is_empty() || short_cursor_list(tool, m, &saved);
-        let mut models = crate::probe::models(self, tool, &settings, probed_account.as_deref()).await?;
+        let mut probed = crate::probe::models_detailed(self, tool, &settings, probed_account.as_deref()).await?;
         // Usually a passing failure: one more try, within what is left of the budget (dropping the probe ends its process)
         let left = crate::probe::MODELS_BUDGET.saturating_sub(started.elapsed());
-        if tool == ToolKind::Cursor && incomplete(&models) && left >= std::time::Duration::from_secs(20) {
-            let again = crate::probe::models(self, tool, &settings, probed_account.as_deref());
-            models = tokio::time::timeout(left, again)
+        if tool == ToolKind::Cursor && incomplete(&probed.models) && left >= std::time::Duration::from_secs(20) {
+            let again = crate::probe::models_detailed(self, tool, &settings, probed_account.as_deref());
+            probed = tokio::time::timeout(left, again)
                 .await
                 .map_err(|_| AppError::timeout("model.cursorQueryTimeout", "Timed out querying Cursor models"))??;
         }
-        if models.is_empty() {
+        if probed.models.is_empty() {
             return Err(AppError::i18n(
                 "model.emptyList",
                 format!("{} returned no models", tool.as_str()),
@@ -389,26 +519,61 @@ impl Hub {
             .into());
         }
         // Reported as a failure, not as "no change": the saved list is kept
-        if incomplete(&models) {
+        if incomplete(&probed.models) {
             return Err(AppError::i18n(
                 "model.cursorIncompleteList",
                 format!(
                     "Cursor returned an incomplete model list ({} vs {} previously); kept previous list, please try again later",
-                    models.len(),
+                    probed.models.len(),
                     saved.len()
                 ),
             )
-            .param("count", models.len())
+            .param("count", probed.models.len())
             .param("prev", saved.len())
             .into());
         }
-        Ok(self.apply_refreshed_models(tool, probed_account.as_deref(), &models))
+        if tool == ToolKind::Opencode {
+            self.mark_opencode_probe_result(probed.efforts_complete());
+        }
+        Ok(self.apply_refreshed_models_with_scope(
+            tool,
+            probed_account.as_deref(),
+            &probed.models,
+            probed.authoritative_efforts.as_ref(),
+        ))
     }
 
     /// Save a list `probed_account` (already resolved; `None` = the tool has no account) reported, and hand it to
-    /// the sessions of `tool` that resolve to that account now; returns the saved list
-    pub(super) fn apply_refreshed_models(&self, tool: ToolKind, probed_account: Option<&str>, models: &[ModelOption]) -> Vec<ModelOption> {
-        self.remember_models_for(tool, probed_account, models);
+    /// the sessions of `tool` that resolve to that account now; returns the saved list.
+    pub fn apply_refreshed_models(&self, tool: ToolKind, probed_account: Option<&str>, models: &[ModelOption]) -> Vec<ModelOption> {
+        self.apply_refreshed_models_with_scope(tool, probed_account, models, None)
+    }
+
+    /// Same as `apply_refreshed_models`, scoped by `authoritative_efforts`: when `Some(inspected)`, models not
+    /// in `inspected` keep any previously cached `efforts` (in both `models.json` and per-session model lists)
+    /// and never clear a session's active `effort` just because a partial sweep did not reach them.
+    pub fn apply_refreshed_models_with_scope(
+        &self,
+        tool: ToolKind,
+        probed_account: Option<&str>,
+        models: &[ModelOption],
+        authoritative_efforts: Option<&HashSet<String>>,
+    ) -> Vec<ModelOption> {
+        let mut merged = models.to_vec();
+        if let Some(inspected) = authoritative_efforts {
+            let previous = self.saved_models(tool, probed_account).unwrap_or_default();
+            for m in &mut merged {
+                if !inspected.contains(&m.id) && m.efforts.is_empty() {
+                    if let Some(prev) = previous.iter().find(|p| p.id == m.id && !p.efforts.is_empty()) {
+                        m.efforts = prev.efforts.clone();
+                        if m.default_effort.is_empty() {
+                            m.default_effort = prev.default_effort.clone();
+                        }
+                    }
+                }
+            }
+        }
+        self.remember_models_for(tool, probed_account, &merged);
         // A cut-short Cursor list is not saved (see `short_cursor_list`), the saved one stays in effect
         let effective = self.saved_or_fallback(tool, probed_account);
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
@@ -420,12 +585,33 @@ impl Hub {
                 if i.tool != tool || self.model_account(tool, i.account_id.as_deref()).as_deref() != probed_account {
                     return false;
                 }
-                let next_effort = sanitize_effort(i.tool, i.model.as_deref(), i.effort.clone(), &effective);
+                let model_authoritative = match (authoritative_efforts, i.model.as_deref().filter(|s| !s.is_empty())) {
+                    (Some(inspected), Some(mid)) => inspected.contains(mid),
+                    _ => true,
+                };
+                let next_effort = if model_authoritative {
+                    sanitize_effort(i.tool, i.model.as_deref(), i.effort.clone(), &effective)
+                } else {
+                    i.effort.clone()
+                };
                 {
                     let mut proc = rt.proc.lock().unwrap();
                     // Sessions without a list of their own already read the saved one
                     if !proc.models.list.is_empty() {
-                        proc.models = SessionModels { account: probed_account.map(str::to_string), list: effective.clone() };
+                        let mut session_list = effective.clone();
+                        if let Some(inspected) = authoritative_efforts {
+                            for m in &mut session_list {
+                                if !inspected.contains(&m.id) && m.efforts.is_empty() {
+                                    if let Some(prev) = proc.models.list.iter().find(|p| p.id == m.id && !p.efforts.is_empty()) {
+                                        m.efforts = prev.efforts.clone();
+                                        if m.default_effort.is_empty() {
+                                            m.default_effort = prev.default_effort.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        proc.models = SessionModels { account: probed_account.map(str::to_string), list: session_list };
                     }
                     if i.effort != next_effort && next_effort.is_none() {
                         cleared_on = Some(proc.generation);
@@ -512,7 +698,7 @@ pub(super) fn sanitize_effort(
     models: &[ModelOption],
 ) -> Option<String> {
     let effort = effort.filter(|e| !e.is_empty())?;
-    if !matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Pi) {
+    if !matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Opencode | ToolKind::Pi) {
         return None;
     }
     let Some(opt) = find_model_option(model, models) else {

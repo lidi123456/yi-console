@@ -414,6 +414,153 @@ fn switching_to_model_without_effort_clears_previous_effort() {
 }
 
 #[test]
+fn opencode_effort_validation_sanitization_and_stale_cache_probe() {
+    let (hub, em, mut rx) = test_emitter();
+    hub.get("s").unwrap().info.lock().unwrap().tool = ToolKind::Opencode;
+    let model = |id: &str, efforts: &[&str]| ModelOption {
+        id: id.into(),
+        name: id.into(),
+        description: String::new(),
+        resolved: String::new(),
+        efforts: efforts.iter().map(|s| (*s).into()).collect(),
+        default_effort: String::new(),
+    };
+
+    // A stale pre-effort cached OpenCode list (all empty efforts) triggers one probe until marked attempted/swept
+    hub.remember_models_for(
+        ToolKind::Opencode,
+        None,
+        &[
+            model("google-ai-plan/gemini-4-hydrogen", &[]),
+            model("opencode/big-pickle", &[]),
+        ],
+    );
+    assert!(hub.needs_models_probe(ToolKind::Opencode, None));
+
+    // A live session populating ONLY one model's efforts does NOT satisfy full sweep: needs_models_probe stays true
+    em.opencode_models(
+        vec![
+            model("google-ai-plan/gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
+            model("google-ai-plan/gemini-4-carbon", &[]),
+            model("opencode/big-pickle", &[]),
+        ],
+        Some("google-ai-plan/gemini-4-hydrogen"),
+        false,
+    );
+    assert!(
+        hub.needs_models_probe(ToolKind::Opencode, None),
+        "single-model live write must not suppress full effort sweep for remaining models"
+    );
+
+    // Partial/failed attempt suppresses repeat probes in this daemon run without persisting full sweep
+    hub.mark_opencode_probe_result(false);
+    assert!(!hub.needs_models_probe(ToolKind::Opencode, None));
+    assert_eq!(hub.store.meta_get(models::OPENCODE_EFFORTS_SWEPT_KEY).unwrap(), None);
+
+    // Complete sweep persists the marker in SQLite `daemon_meta`
+    hub.mark_opencode_probe_result(true);
+    assert_eq!(hub.store.meta_get(models::OPENCODE_EFFORTS_SWEPT_KEY).unwrap().as_deref(), Some("1"));
+
+    // Populate per-model efforts
+    em.models(vec![
+        model("google-ai-plan/gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
+        model("google-ai-plan/gemini-4-carbon", &["low", "medium", "high"]),
+        model("opencode/big-pickle", &[]),
+    ]);
+    assert!(!hub.needs_models_probe(ToolKind::Opencode, None));
+
+    // Partial sweep truncation: only `big-pickle` and `carbon` were inspected (`carbon` now has no efforts),
+    // while `hydrogen` was NOT reached (returned with empty `efforts`).
+    // `hydrogen` must preserve its cached efforts AND active sessions on `hydrogen` must keep their effort!
+    hub.set_model("s", "google-ai-plan/gemini-4-hydrogen").unwrap();
+    hub.set_effort("s", "xhigh").unwrap();
+    while rx.try_recv().is_ok() {}
+    let inspected = HashSet::from([
+        "google-ai-plan/gemini-4-carbon".to_string(),
+        "opencode/big-pickle".to_string(),
+    ]);
+    let effective = hub.apply_refreshed_models_with_scope(
+        ToolKind::Opencode,
+        None,
+        &[
+            model("google-ai-plan/gemini-4-hydrogen", &[]),
+            model("google-ai-plan/gemini-4-carbon", &[]),
+            model("opencode/big-pickle", &[]),
+        ],
+        Some(&inspected),
+    );
+    let hyd = effective.iter().find(|m| m.id == "google-ai-plan/gemini-4-hydrogen").unwrap();
+    assert_eq!(hyd.efforts, vec!["low", "medium", "high", "xhigh"]);
+    let carb = effective.iter().find(|m| m.id == "google-ai-plan/gemini-4-carbon").unwrap();
+    assert!(carb.efforts.is_empty(), "inspected model's empty efforts are authoritative");
+    assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("xhigh"));
+    assert!(rx.try_recv().is_err(), "partial sweep must not send SetEffort(\"\") for uninspected model");
+
+    // Restore carbon efforts and test normal switching/validation
+    em.models(vec![
+        model("google-ai-plan/gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
+        model("google-ai-plan/gemini-4-carbon", &["low", "medium", "high"]),
+        model("opencode/big-pickle", &[]),
+    ]);
+
+    // Supported effort is accepted and carried across compatible models
+    hub.set_model("s", "google-ai-plan/gemini-4-hydrogen").unwrap();
+    hub.set_effort("s", "high").unwrap();
+    assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("high"));
+    hub.set_model("s", "google-ai-plan/gemini-4-carbon").unwrap();
+    assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("high"));
+
+    // Unsupported effort for carbon (`xhigh`) is rejected
+    assert!(hub.set_effort("s", "xhigh").is_err());
+
+    // Switching from hydrogen/xhigh to big-pickle clears effort and sends SetEffort("")
+    hub.set_model("s", "google-ai-plan/gemini-4-hydrogen").unwrap();
+    hub.set_effort("s", "xhigh").unwrap();
+    while rx.try_recv().is_ok() {}
+    hub.set_model("s", "opencode/big-pickle").unwrap();
+    assert_eq!(hub.info("s").unwrap().effort, None);
+    assert!(matches!(rx.try_recv().unwrap(), AdapterCmd::SetModel(m) if m == "opencode/big-pickle"));
+    assert!(matches!(rx.try_recv().unwrap(), AdapterCmd::SetEffort(e) if e.is_empty()));
+
+    // Setting effort on a model without effort options is rejected; clearing is allowed
+    assert!(hub.set_effort("s", "low").is_err());
+    hub.set_effort("s", "").unwrap();
+}
+
+#[tokio::test]
+async fn opencode_stale_cache_probe_failure_marks_attempted_without_persisting_sweep() {
+    let (hub, _em, _rx) = test_emitter();
+    hub.settings.write().unwrap().tools.insert(
+        "opencode".into(),
+        yi_proto::ToolOverride {
+            command: "/nonexistent-opencode-binary-for-test".into(),
+            ..Default::default()
+        },
+    );
+    let cached = vec![ModelOption {
+        id: "google-ai-plan/gemini-4-hydrogen".into(),
+        name: "Hydrogen".into(),
+        description: String::new(),
+        resolved: String::new(),
+        efforts: vec![],
+        default_effort: String::new(),
+    }];
+    hub.remember_models_for(ToolKind::Opencode, None, &cached);
+    assert!(hub.needs_models_probe(ToolKind::Opencode, None));
+
+    // Concurrent calls share the single-flight lock, fall back to cached models, mark attempted for this run,
+    // and leave the persistent `opencode_efforts_swept` flag unset so a future restart or refresh retries.
+    let (a, b) = tokio::join!(
+        hub.probe_opencode_models_once(None, true),
+        hub.probe_opencode_models_once(None, true),
+    );
+    assert_eq!(a, cached);
+    assert_eq!(b, cached);
+    assert!(!hub.needs_models_probe(ToolKind::Opencode, None));
+    assert_eq!(hub.store.meta_get(models::OPENCODE_EFFORTS_SWEPT_KEY).unwrap(), None);
+}
+
+#[test]
 fn session_id_path_guard() {
     assert!(safe_sid(&uuid::Uuid::new_v4().to_string()));
     for bad in ["", "..", "../../victim", "/home/me", "a/b", r"C:\x", "abc def"] {

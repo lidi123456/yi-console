@@ -2243,12 +2243,18 @@ async fn dispatch_inner(
                 let models = hub.refresh_models(tool, account).await?;
                 let added = models.iter().filter(|m| !cached.iter().any(|c| c.id == m.id)).count();
                 json!({ "models": models, "added": added, "changed": models != cached })
-            } else if !hub.has_saved_models(tool, account.as_deref()) {
-                // This tool hasn't been used on this account yet: start a temporary process to ask
-                let settings = hub.settings.read().unwrap().clone();
-                let models = crate::probe::models(hub, tool, &settings, account.as_deref()).await.unwrap_or_default();
-                hub.remember_models_for(tool, account.as_deref(), &models);
-                serde_json::to_value(if models.is_empty() { cached } else { hub.saved_or_fallback(tool, account.as_deref()) })?
+            } else if hub.needs_models_probe(tool, account.as_deref()) {
+                if tool == ToolKind::Opencode {
+                    // Single-flight OpenCode sweep shared with background `session.models` upgrades.
+                    let models = hub.probe_opencode_models_once(account, !cached.is_empty()).await;
+                    serde_json::to_value(models)?
+                } else {
+                    // This tool hasn't been used on this account yet: start a temporary process to ask
+                    let settings = hub.settings.read().unwrap().clone();
+                    let models = crate::probe::models(hub, tool, &settings, account.as_deref()).await.unwrap_or_default();
+                    hub.remember_models_for(tool, account.as_deref(), &models);
+                    serde_json::to_value(if models.is_empty() { cached } else { hub.saved_or_fallback(tool, account.as_deref()) })?
+                }
             } else {
                 serde_json::to_value(cached)?
             }
