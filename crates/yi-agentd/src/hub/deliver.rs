@@ -91,14 +91,15 @@ pub(super) fn supports_mid_turn_steer(
 ) -> bool {
     match tool {
         ToolKind::Claude | ToolKind::Codex => true,
-        ToolKind::Antigravity | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Kiro => {
-            // While an ACP approval or question prompt is open, hold follow-ups in the hub queue
+        ToolKind::Antigravity | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Kiro | ToolKind::Pi => {
+            // While an approval or question prompt is open, hold follow-ups in the hub queue
             // so steering cannot race or dismiss the open prompt (e.g. Antigravity closes open prompts
             // when a new `session/prompt` supersedes the turn).
             if status == SessionStatus::WaitingPermission {
                 return false;
             }
-            // Control and leading slash commands wait for the current turn to end.
+            // Control and leading slash commands wait for the current turn to end (Pi's `steer` also
+            // rejects extension slash commands, which must go through `prompt`).
             if text.trim_start().starts_with('/') {
                 return false;
             }
@@ -108,7 +109,7 @@ pub(super) fn supports_mid_turn_steer(
             }
             true
         }
-        ToolKind::Cursor | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => false,
+        ToolKind::Cursor | ToolKind::Opencode | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => false,
     }
 }
 
@@ -1341,7 +1342,7 @@ impl Hub {
         parts.join("\n\n")
     }
 
-    /// True when a side chat can safely use a provider-native fork (`claude --fork-session` / Codex `thread/fork`)
+    /// True when a side chat can safely use a provider-native fork (`claude --fork-session` / Codex `thread/fork` / `pi --fork`)
     /// from its parent session: same provider & account, strong native session id, and parent is currently idle.
     pub(super) fn can_native_fork_side(&self, info: &SessionInfo) -> Option<(String, String)> {
         if !info.side_chat
@@ -1351,7 +1352,7 @@ impl Hub {
         {
             return None;
         }
-        if !matches!(info.tool, ToolKind::Claude | ToolKind::Codex) {
+        if !matches!(info.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Pi) {
             return None;
         }
         let pid = info.parent_id.as_deref()?;

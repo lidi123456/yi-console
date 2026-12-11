@@ -260,6 +260,10 @@ pub enum ToolKind {
     Codebuddy,
     /// Google's Antigravity CLI (agy), via ACP
     Antigravity,
+    /// OpenCode CLI (opencode), via ACP
+    Opencode,
+    /// Pi coding agent CLI (pi), via native RPC mode
+    Pi,
     /// Any command, terminal mode only
     Shell,
     /// No process: the session page is just the workspace file panel (plus the bottom terminal panel)
@@ -269,7 +273,7 @@ pub enum ToolKind {
 }
 
 impl ToolKind {
-    pub const ALL: [ToolKind; 10] = [
+    pub const ALL: [ToolKind; 12] = [
         ToolKind::Claude,
         ToolKind::Codex,
         ToolKind::Cursor,
@@ -277,6 +281,8 @@ impl ToolKind {
         ToolKind::Qoder,
         ToolKind::Codebuddy,
         ToolKind::Antigravity,
+        ToolKind::Opencode,
+        ToolKind::Pi,
         ToolKind::Shell,
         ToolKind::Files,
         ToolKind::Browser,
@@ -291,6 +297,8 @@ impl ToolKind {
             ToolKind::Qoder => "qoder",
             ToolKind::Codebuddy => "codebuddy",
             ToolKind::Antigravity => "antigravity",
+            ToolKind::Opencode => "opencode",
+            ToolKind::Pi => "pi",
             ToolKind::Shell => "shell",
             ToolKind::Files => "files",
             ToolKind::Browser => "browser",
@@ -304,7 +312,10 @@ impl ToolKind {
 
     /// AI coding tools that can manage multiple OAuth / API-key accounts
     pub fn supports_accounts(&self) -> bool {
-        !matches!(self, ToolKind::Shell | ToolKind::Files | ToolKind::Browser)
+        !matches!(
+            self,
+            ToolKind::Opencode | ToolKind::Pi | ToolKind::Shell | ToolKind::Files | ToolKind::Browser
+        )
     }
 
     pub fn parse(s: &str) -> Option<ToolKind> {

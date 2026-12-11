@@ -13,9 +13,9 @@ Claude Code、Codex 这类 AI 编程工具都跑在命令行里：开多个会�
 Yi Console 把它们统一管起来：
 
 ### 多工具与会话
-- **一个界面用多种工具**：Claude Code、Codex、Cursor、Kiro、Qoder、CodeBuddy、Antigravity，以及普通终端、独立文件工作区和独立 Web 浏览器会话。
+- **一个界面用多种工具**：Claude Code、Codex、Cursor、Kiro、Qoder、CodeBuddy、Antigravity、OpenCode、Pi，以及普通终端、独立文件工作区和独立 Web 浏览器会话。
 - **会话不会断**：每台机器上有一个后台服务托管所有会话。关掉窗口、电脑休眠、手机切到后台，工具都继续干活；回来后接着看。Android 端还配备双进程后台保活与原生通知。
-- **对话与终端无缝协作**：在对话界面（消息、工具调用、文件改动、审批按钮）和工具自己的终端界面之间随时切换且不丢上下文；支持运行中直接插话引导（Claude Code、Codex、Antigravity、Qoder、CodeBuddy、Kiro）、持久化消息队列、统一 `/<skill>` 技能调用、Mermaid 图表与 KaTeX 数学公式、提问大纲与历史导航。
+- **对话与终端无缝协作**：在对话界面（消息、工具调用、文件改动、审批按钮）和工具自己的终端界面之间随时切换且不丢上下文；支持运行中直接插话引导（Claude Code、Codex、Antigravity、Qoder、CodeBuddy、Kiro、Pi）、持久化消息队列、统一 `/<skill>` 技能调用、Mermaid 图表与 KaTeX 数学公式、提问大纲与历史导航。
 - **接上以前的会话**：按项目分组批量导入外部 CLI 历史会话（不启动进程）、在对话中 `@` 引用其他会话，或通过 `yi_console` 把一个会话交给另一个工具接着做。
 
 ### 工作区、Git Worktree 与 AI 代码审阅
@@ -59,6 +59,8 @@ Yi Console 把它们统一管起来：
    | Qoder CLI | 安装 `qodercli`，执行 `qodercli login` |
    | CodeBuddy Code | `npm i -g @tencent-ai/codebuddy-code`，运行 `codebuddy` 后输入 `/login` |
    | Antigravity CLI | 安装 `agy`，运行一次 `agy` 登录（远程主机上用 `agy acp --login`） |
+   | OpenCode | 安装 `opencode`，运行 `opencode auth login` 或在交互界面 `/connect` 配置模型供应商（也内置免费模型） |
+   | Pi | 安装 `pi`（`@earendil-works/pi-coding-agent`），运行 `pi auth login <provider>` 或配置对应供应商 API Key |
 
    不装 AI 工具也可以，只把它当终端、文件工作区或浏览器用。
 
@@ -84,7 +86,7 @@ Yi Console 把它们统一管起来：
 ```
   桌面 / 手机 App                         浏览器（yi-web，开发调试用）
         │
-        ├── 本机 ──────────────── yi-agentd ── Claude Code / Codex / Cursor / Kiro / Qoder / CodeBuddy / Antigravity / 终端 / 文件 / 浏览器
+        ├── 本机 ──────────────── yi-agentd ── Claude Code / Codex / Cursor / Kiro / Qoder / CodeBuddy / Antigravity / OpenCode / Pi / 终端 / 文件 / 浏览器
         ├── SSH ───────────────── yi-agentd ── …
         └── 中继（端到端加密）── yi-agentd ── …
 ```
@@ -110,4 +112,4 @@ Yi Console 把它们统一管起来：
 
 [MIT License](LICENSE)
 
-Claude Code、Codex、Cursor、Kiro、Qoder、CodeBuddy、Antigravity 是各自所有者的商标，Yi Console 与这些公司没有关联。界面中的工具图标取自 [@lobehub/icons](https://github.com/lobehub/lobe-icons)（MIT）。
+Claude Code、Codex、Cursor、Kiro、Qoder、CodeBuddy、Antigravity、OpenCode、Pi 是各自所有者的商标，Yi Console 与这些公司没有关联。界面中的工具图标取自 [@lobehub/icons](https://github.com/lobehub/lobe-icons)（MIT）及各开源项目徽标（MIT）。

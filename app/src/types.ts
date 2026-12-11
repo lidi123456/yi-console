@@ -4,7 +4,7 @@
 import type { ErrorDetail } from './rpcError';
 export type { ErrorDetail };
 
-export type ToolKind = 'claude' | 'codex' | 'cursor' | 'kiro' | 'qoder' | 'codebuddy' | 'antigravity' | 'shell' | 'files' | 'browser';
+export type ToolKind = 'claude' | 'codex' | 'cursor' | 'kiro' | 'qoder' | 'codebuddy' | 'antigravity' | 'opencode' | 'pi' | 'shell' | 'files' | 'browser';
 export type BrowserEngine = 'native' | 'cdp';
 
 export interface BrowserTabState {
@@ -733,7 +733,8 @@ export interface ToolInfo {
   activeAccountLabel?: string | null;
 }
 
-export const supportsAccountsTool = (tool: ToolKind): boolean => tool !== 'shell' && tool !== 'files' && tool !== 'browser';
+export const supportsAccountsTool = (tool: ToolKind): boolean =>
+  tool !== 'opencode' && tool !== 'pi' && tool !== 'shell' && tool !== 'files' && tool !== 'browser';
 
 /** A tool upgrade on a host (`tools.update`); versions are what `--version` printed before and after */
 export interface ToolJob {
@@ -1163,6 +1164,8 @@ const TOOL_LABEL_BASE: Record<ToolKind, string> = {
   qoder: 'Qoder',
   codebuddy: 'CodeBuddy',
   antigravity: 'Antigravity',
+  opencode: 'OpenCode',
+  pi: 'Pi',
   shell: 'Terminal',
   files: 'Files',
   browser: 'Web Browser',

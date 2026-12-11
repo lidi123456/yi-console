@@ -468,6 +468,10 @@ function resumeCommand(info: SessionInfo): string | null {
       return `codebuddy --resume ${id}`;
     case 'antigravity':
       return `agy --conversation ${id}`;
+    case 'opencode':
+      return `opencode -s ${id}`;
+    case 'pi':
+      return `pi --session ${id}`;
     default:
       return null;
   }

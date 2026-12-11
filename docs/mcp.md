@@ -2,7 +2,7 @@
 
 [English](mcp.en.md)
 
-在主机设置的「MCP 服务器」中统一配置外部工具，供 Claude Code、Codex、Cursor、Kiro、Qoder、CodeBuddy 和 Antigravity 的聊天模式使用。配置在目标主机上运行，客户端平台不影响此能力；它独立于仅支持 Windows 的「操作电脑」。终端模式继续使用各 CLI 原有配置。
+在主机设置的「MCP 服务器」中统一配置外部工具，供 Claude Code、Codex、Cursor、Kiro、Qoder、CodeBuddy、Antigravity、OpenCode 和 Pi 的聊天模式使用。配置在目标主机上运行，客户端平台不影响此能力；它独立于仅支持 Windows 的「操作电脑」。终端模式继续使用各 CLI 原有配置。
 
 ## 配置
 
@@ -17,7 +17,8 @@
 
 - Claude Code：当前进程的 `--mcp-config`。
 - Codex：当前进程的 `-c mcp_servers.<name>=...`。
-- Cursor、Kiro、Qoder、CodeBuddy、Antigravity：ACP `session/new` / `session/load` 的 `mcpServers`。
+- Cursor、Kiro、Qoder、CodeBuddy、Antigravity、OpenCode：ACP `session/new` / `session/load` 的 `mcpServers`。
+- Pi：通过内置扩展调用 Pi 原生 `pi.registerMcpServer` 仅对当前会话注册，不修改 `~/.pi/agent/mcp.json`。
 - HTTP 需要 CLI 支持对应传输；ACP 工具必须在初始化能力中声明 HTTP 支持，否则显示错误。凭据通过配置传递，不替用户完成远程 OAuth 登录。
 
 不修改各工具的全局 MCP 文件，已有 CLI 配置继续生效。命名冲突应在主机设置中改名；`yi_computer_use` 保留给内置桌面网关，不能创建同名外接服务器。外接 MCP 沿用工具自身的审批，内置桌面的窗口授权不会自动信任其他服务器。

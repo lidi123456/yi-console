@@ -156,6 +156,8 @@ async fn list_query_with_store(
     let want_kiro = want(ToolKind::Kiro);
     let want_cursor = want(ToolKind::Cursor);
     let want_agy = want(ToolKind::Antigravity);
+    let want_opencode = want(ToolKind::Opencode);
+    let want_pi = want(ToolKind::Pi);
 
     if want_claude {
         let index = store
@@ -369,6 +371,49 @@ async fn list_query_with_store(
         }
     }
 
+    if want_opencode {
+        if let Some(db_path) = crate::adapters::acp::opencode::opencode_db_path() {
+            let since = opts.since_ms;
+            let entries = tokio::task::spawn_blocking(move || list_opencode_db(&db_path, since))
+                .await
+                .unwrap_or_default();
+            raw.extend(entries.into_iter().map(|e| (e, None)));
+        } else if !opts.local_only {
+            if let Some(p) = crate::tools::resolve(ToolKind::Opencode, settings) {
+                let account_key = "default".to_string();
+                if let Ok(entries) = list_acp_singleflight(
+                    ToolKind::Opencode,
+                    &account_key,
+                    &p,
+                    &Default::default(),
+                    &[],
+                    None,
+                    store,
+                )
+                .await
+                {
+                    raw.extend(entries.into_iter().map(|e| (e, None)));
+                }
+            }
+        }
+    }
+
+    if want_pi {
+        let index = store
+            .and_then(|s| s.load_history_index(ToolKind::Pi.as_str()).ok())
+            .unwrap_or_default();
+        let since = opts.since_ms;
+        let (entries, upserts, stale, hit_cache) =
+            tokio::task::spawn_blocking(move || scan_pi_indexed(index, since))
+                .await
+                .unwrap_or_default();
+        if let Some(s) = store {
+            let _ = s.upsert_history_index_batch(ToolKind::Pi.as_str(), &upserts, &stale);
+        }
+        from_cache |= hit_cache;
+        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
+    }
+
     // Deduplicate same (tool, id) entries if multiple roots/sources surfaced the same id,
     // carrying along the winning source path so PATH_CACHE points to the selected copy.
     let deduped = deduplicate_history_entries(raw);
@@ -532,6 +577,19 @@ pub fn read_limited(
             let p = find_qoder_file(id).ok_or_else(|| session_not_found("Qoder", id))?;
             let size = std::fs::metadata(&p).ok().map(|m| m.len());
             let (evs, truncated) = read_claude_limited(&p, max_events)?;
+            Ok((evs, truncated, size))
+        }
+        ToolKind::Opencode => {
+            let db = crate::adapters::acp::opencode::opencode_db_path()
+                .ok_or_else(|| session_not_found("OpenCode", id))?;
+            let size = std::fs::metadata(&db).ok().map(|m| m.len());
+            let (evs, truncated) = read_opencode_db_limited(&db, id, max_events)?;
+            Ok((evs, truncated, size))
+        }
+        ToolKind::Pi => {
+            let p = find_pi_file(id).ok_or_else(|| session_not_found("Pi", id))?;
+            let size = std::fs::metadata(&p).ok().map(|m| m.len());
+            let (evs, truncated) = read_pi_limited(&p, max_events)?;
             Ok((evs, truncated, size))
         }
         _ => Err(AppError::unsupported(
@@ -912,6 +970,7 @@ pub fn tool_session_exists(tool: ToolKind, id: &str) -> bool {
     let dir = match tool {
         ToolKind::Claude => return claude_session_exists(id),
         ToolKind::Qoder => return find_qoder_file(id).is_some(),
+        ToolKind::Pi => return find_pi_file(id).is_some(),
         ToolKind::Codebuddy => ".codebuddy",
         _ => return true,
     };
@@ -1245,13 +1304,17 @@ pub fn session_file(tool: ToolKind, id: &str) -> Option<PathBuf> {
             let p = kiro_cli_dir().join(format!("{id}.jsonl"));
             p.is_file().then_some(p)
         }
+        ToolKind::Pi => find_pi_file(id),
         _ => None,
     }
 }
 
 /// Tools whose session id is set with --session-id on the first terminal-mode launch
 pub fn pins_session_id(tool: ToolKind) -> bool {
-    matches!(tool, ToolKind::Claude | ToolKind::Qoder | ToolKind::Codebuddy)
+    matches!(
+        tool,
+        ToolKind::Claude | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Pi
+    )
 }
 
 /// A tool session that a terminal-mode process may have created, for `Hub::guess_terminal_session`
@@ -1333,7 +1396,7 @@ pub fn kiro_term_candidates(pids: &std::collections::HashSet<u32>) -> Vec<TermCa
 /// Whether the tool's own session log has a user message
 pub fn has_user(tool: ToolKind, id: &str, path: &Path) -> bool {
     match tool {
-        ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder => read(tool, id)
+        ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder | ToolKind::Opencode | ToolKind::Pi => read(tool, id)
             .map(|evs| evs.iter().any(|e| matches!(e, EventBody::UserMessage { .. })))
             .unwrap_or(false),
         _ => {
@@ -2875,6 +2938,673 @@ pub fn read_codex_subagent_log(p: &Path, max_events: usize) -> Result<SubagentDi
     })
 }
 
+// ---------------- Pi local tree-JSONL history ----------------
+
+pub(crate) fn pi_sessions_root() -> PathBuf {
+    if let Ok(dir) = std::env::var("PI_CODING_AGENT_SESSION_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir).join("sessions");
+        }
+    }
+    crate::paths::home().join(".pi").join("agent").join("sessions")
+}
+
+fn collect_pi_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push(p);
+        } else if p.is_dir() {
+            if let Ok(sub) = std::fs::read_dir(&p) {
+                for s in sub.flatten() {
+                    let sp = s.path();
+                    if sp.is_file() && sp.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                        out.push(sp);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_pi_file(id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        return None;
+    }
+    if let Some(p) = lookup_cached_path(ToolKind::Pi, id) {
+        return Some(p);
+    }
+    let suffix = format!("_{id}.jsonl");
+    let exact = format!("{id}.jsonl");
+    for p in collect_pi_files(&pi_sessions_root()) {
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if fname == exact || fname.ends_with(&suffix) {
+            remember_path(ToolKind::Pi, id, &p);
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn scan_pi_indexed(
+    index: HashMap<String, CachedHistoryRow>,
+    since_ms: Option<i64>,
+) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
+    let files = collect_pi_files(&pi_sessions_root());
+    scan_indexed_files(ToolKind::Pi, files, index, since_ms, scan_pi_file)
+}
+
+fn pi_user_text(msg: &Value) -> String {
+    let content = &msg["content"];
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| (b["type"].as_str() == Some("text")).then(|| b["text"].as_str()).flatten())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn scan_pi_file(path: &Path, mtime_ms: i64, size: u64) -> Option<HistoryEntry> {
+    let f = File::open(path).ok()?;
+    let reader = BufReader::new(f);
+    let mut id = String::new();
+    let mut cwd = String::new();
+    let mut updated_at = mtime_ms;
+    let mut custom_name = String::new();
+    let mut first_user = String::new();
+    let mut msg_count = 0u32;
+
+    for (idx, line) in reader.lines().enumerate() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) {
+            updated_at = updated_at.max(ts);
+        }
+        match v["type"].as_str().unwrap_or("") {
+            "session" if idx == 0 || id.is_empty() => {
+                if let Some(s) = v["id"].as_str() {
+                    id = s.to_string();
+                }
+                if let Some(c) = v["cwd"].as_str() {
+                    cwd = c.to_string();
+                }
+            }
+            "session_info" => {
+                if let Some(n) = v["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    custom_name = n.to_string();
+                }
+            }
+            "message" => {
+                let msg = &v["message"];
+                if msg["role"].as_str() == Some("user") {
+                    msg_count = msg_count.saturating_add(1);
+                    if first_user.is_empty() {
+                        let txt = pi_user_text(msg);
+                        let clean = txt.trim();
+                        if !clean.is_empty() {
+                            first_user = truncate(clean.lines().next().unwrap_or(clean), 120);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if id.is_empty() {
+        return None;
+    }
+    let title = if !custom_name.is_empty() {
+        custom_name
+    } else {
+        first_user
+    };
+    Some(HistoryEntry {
+        tool: ToolKind::Pi,
+        id,
+        cwd,
+        title,
+        updated_at,
+        message_count: Some(msg_count as u64),
+        readable: true,
+        imported_session_id: None,
+        project_root: None,
+        branch: None,
+        file_size: Some(size),
+        noise: msg_count == 0,
+    })
+}
+
+fn read_pi_limited(path: &Path, max_events: Option<usize>) -> Result<(Vec<EventBody>, bool)> {
+    let text = std::fs::read_to_string(path)?;
+    let mut entries: Vec<Value> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut last_tree_idx: Option<usize> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if v["type"].as_str() == Some("session") {
+            continue;
+        }
+        let idx = entries.len();
+        if let Some(eid) = v["id"].as_str().filter(|s| !s.is_empty()) {
+            by_id.insert(eid.to_string(), idx);
+            last_tree_idx = Some(idx);
+        }
+        entries.push(v);
+    }
+
+    // Trace active branch from the latest leaf entry back to root; fall back to linear order for v1 files.
+    let ordered: Vec<&Value> = if let Some(mut cur_idx) = last_tree_idx {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(cur_idx) {
+            let entry = &entries[cur_idx];
+            chain.push(entry);
+            let Some(pid) = entry["parentId"].as_str().filter(|s| !s.is_empty()) else {
+                break;
+            };
+            let Some(&pidx) = by_id.get(pid) else {
+                break;
+            };
+            cur_idx = pidx;
+        }
+        chain.reverse();
+        chain
+    } else {
+        entries.iter().collect()
+    };
+
+    let mut evs: Vec<EventBody> = Vec::new();
+    let mut call_idx: HashMap<String, usize> = HashMap::new();
+    let mut seg_n = 0u64;
+
+    for entry in ordered {
+        match entry["type"].as_str().unwrap_or("") {
+            "message" => {
+                let msg = &entry["message"];
+                match msg["role"].as_str().unwrap_or("") {
+                    "user" => {
+                        let txt = pi_user_text(msg);
+                        if !txt.trim().is_empty() {
+                            evs.push(EventBody::UserMessage {
+                                text: txt,
+                                images: vec![],
+                                origin: None,
+                            });
+                        }
+                    }
+                    "assistant" => {
+                        for block in msg["content"].as_array().into_iter().flatten() {
+                            match block["type"].as_str().unwrap_or("") {
+                                "thinking" => {
+                                    if let Some(t) = block["thinking"].as_str().filter(|s| !s.trim().is_empty()) {
+                                        seg_n += 1;
+                                        evs.push(EventBody::Thinking {
+                                            id: format!("pi-h-{seg_n}"),
+                                            text: t.to_string(),
+                                        });
+                                    }
+                                }
+                                "text" => {
+                                    if let Some(t) = block["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                                        seg_n += 1;
+                                        evs.push(EventBody::AssistantText {
+                                            id: format!("pi-h-{seg_n}"),
+                                            text: t.to_string(),
+                                        });
+                                    }
+                                }
+                                "toolCall" => {
+                                    let cid = block["id"].as_str().unwrap_or("").to_string();
+                                    let name = block["name"].as_str().unwrap_or("tool").to_string();
+                                    let input = block["arguments"].clone();
+                                    let title = input["command"]
+                                        .as_str()
+                                        .or_else(|| input["path"].as_str())
+                                        .unwrap_or(&name)
+                                        .to_string();
+                                    if !cid.is_empty() {
+                                        call_idx.insert(cid.clone(), evs.len());
+                                    }
+                                    evs.push(EventBody::ToolCall {
+                                        id: cid,
+                                        name,
+                                        title,
+                                        input,
+                                        diffs: vec![],
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(usage) = crate::adapters::pi::parse_usage(&msg["usage"]) {
+                            evs.push(EventBody::Usage { usage });
+                        }
+                    }
+                    "toolResult" => {
+                        let cid = msg["toolCallId"].as_str().unwrap_or("").to_string();
+                        let output = crate::adapters::pi::extract_content_text(&msg["content"]);
+                        let is_error = msg["isError"].as_bool().unwrap_or(false);
+                        if let Some(diff) = msg["details"]["diff"].as_str().filter(|d| !d.is_empty()) {
+                            if let Some(&idx) = call_idx.get(&cid) {
+                                if let Some(EventBody::ToolCall { input, diffs, .. }) = evs.get_mut(idx) {
+                                    let path = input["path"]
+                                        .as_str()
+                                        .or_else(|| input["file_path"].as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    diffs.push(FileDiff {
+                                        path,
+                                        old_text: None,
+                                        new_text: None,
+                                        unified: Some(diff.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                        evs.push(EventBody::ToolResult {
+                            id: cid,
+                            output: truncate(&output, 64 * 1024),
+                            is_error,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            "compaction" => {
+                evs.push(EventBody::Compact {
+                    phase: "done".into(),
+                    trigger: Some("auto".into()),
+                    pre_tokens: entry["tokensBefore"].as_u64(),
+                    post_tokens: None,
+                    duration_ms: None,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(limit) = max_events {
+        if evs.len() > limit {
+            let drop_n = evs.len() - limit;
+            evs.drain(0..drop_n);
+            return Ok((evs, true));
+        }
+    }
+    Ok((evs, false))
+}
+
+// ---------------- OpenCode read-only SQLite history (`opencode.db`) ----------------
+
+fn open_opencode_db_ro(db_path: &Path) -> Option<rusqlite::Connection> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = rusqlite::Connection::open_with_flags(db_path, flags).ok()?;
+    let _ = con.busy_timeout(Duration::from_millis(500));
+    Some(con)
+}
+
+fn sqlite_table_exists(con: &rusqlite::Connection, table: &str) -> bool {
+    con.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+        [table],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
+fn list_opencode_db(db_path: &Path, since_ms: Option<i64>) -> Vec<HistoryEntry> {
+    let Some(con) = open_opencode_db_ro(db_path) else {
+        return vec![];
+    };
+    let since = since_ms.unwrap_or(0);
+    let mut out = Vec::new();
+
+    if sqlite_table_exists(&con, "session_v2") && sqlite_table_exists(&con, "session_message") {
+        let sql = "SELECT s.id, s.directory, COALESCE(s.title, ''), s.time_updated, \
+                   (SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.type = 'user') AS ucnt \
+                   FROM session_v2 s \
+                   WHERE s.parent_id IS NULL AND s.time_archived IS NULL AND s.time_updated >= ?1 \
+                   ORDER BY s.time_updated DESC";
+        if let Ok(mut stmt) = con.prepare(sql) {
+            if let Ok(rows) = stmt.query_map([since], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (id, cwd, title, updated_at, ucnt) = row;
+                    let msg_count = ucnt.max(0) as u32;
+                    let is_default_title = title.starts_with("New session - ");
+                    out.push(HistoryEntry {
+                        tool: ToolKind::Opencode,
+                        id,
+                        cwd,
+                        title: if is_default_title && msg_count == 0 { String::new() } else { title },
+                        updated_at,
+                        message_count: Some(msg_count as u64),
+                        readable: true,
+                        imported_session_id: None,
+                        project_root: None,
+                        branch: None,
+                        file_size: None,
+                        noise: msg_count == 0,
+                    });
+                }
+            }
+        }
+    } else if sqlite_table_exists(&con, "session") {
+        let sql = "SELECT id, directory, COALESCE(title, ''), time_updated \
+                   FROM session \
+                   WHERE parent_id IS NULL AND time_archived IS NULL AND time_updated >= ?1 \
+                   ORDER BY time_updated DESC";
+        if let Ok(mut stmt) = con.prepare(sql) {
+            if let Ok(rows) = stmt.query_map([since], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) {
+                for (id, cwd, title, updated_at) in rows.flatten() {
+                    out.push(HistoryEntry {
+                        tool: ToolKind::Opencode,
+                        id,
+                        cwd,
+                        title,
+                        updated_at,
+                        message_count: Some(1),
+                        readable: true,
+                        imported_session_id: None,
+                        project_root: None,
+                        branch: None,
+                        file_size: None,
+                        noise: false,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_opencode_part(evs: &mut Vec<EventBody>, seg_n: &mut u64, part_type: &str, call_id: Option<&str>, data: &Value) {
+    match part_type {
+        "reasoning" => {
+            if let Some(t) = data["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                *seg_n += 1;
+                evs.push(EventBody::Thinking {
+                    id: format!("oc-h-{}", *seg_n),
+                    text: t.to_string(),
+                });
+            }
+        }
+        "text" => {
+            if let Some(t) = data["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                *seg_n += 1;
+                evs.push(EventBody::AssistantText {
+                    id: format!("oc-h-{}", *seg_n),
+                    text: t.to_string(),
+                });
+            }
+        }
+        "tool" => {
+            let cid = call_id
+                .or_else(|| data["id"].as_str())
+                .or_else(|| data["callID"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = data["name"]
+                .as_str()
+                .or_else(|| data["tool"].as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let state = &data["state"];
+            let input = state["input"].clone();
+            let title = state["title"]
+                .as_str()
+                .or_else(|| input["command"].as_str())
+                .or_else(|| input["filePath"].as_str())
+                .or_else(|| input["path"].as_str())
+                .unwrap_or(&name)
+                .to_string();
+            evs.push(EventBody::ToolCall {
+                id: cid.clone(),
+                name,
+                title,
+                input,
+                diffs: vec![],
+            });
+            let status = state["status"].as_str().unwrap_or("");
+            if matches!(status, "completed" | "error") {
+                let mut output = state["output"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        state["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|c| c["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                if let Some(err) = state["error"].as_str().filter(|s| !s.is_empty()) {
+                    if output.is_empty() {
+                        output = err.to_string();
+                    }
+                }
+                let mut nonzero_exit = false;
+                if let Some(code) = state["metadata"]["exit"].as_i64().filter(|c| *c != 0) {
+                    nonzero_exit = true;
+                    if !output.is_empty() && !output.ends_with('\n') {
+                        output.push('\n');
+                    }
+                    output.push_str(&format!("exit code: {code}"));
+                }
+                evs.push(EventBody::ToolResult {
+                    id: cid,
+                    output: truncate(&output, 64 * 1024),
+                    is_error: status == "error" || nonzero_exit,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_opencode_db_limited(
+    db_path: &Path,
+    id: &str,
+    max_events: Option<usize>,
+) -> Result<(Vec<EventBody>, bool)> {
+    let con = open_opencode_db_ro(db_path).ok_or_else(|| session_not_found("OpenCode", id))?;
+    let mut evs: Vec<EventBody> = Vec::new();
+    let mut seg_n = 0u64;
+
+    if sqlite_table_exists(&con, "session_v2") && sqlite_table_exists(&con, "session_message") {
+        let exists: bool = con
+            .query_row("SELECT 1 FROM session_v2 WHERE id = ?1 LIMIT 1", [id], |_| Ok(true))
+            .unwrap_or(false);
+        if !exists {
+            return Err(session_not_found("OpenCode", id));
+        }
+
+        let mut parts_by_msg: HashMap<String, Vec<(String, Option<String>, Value)>> = HashMap::new();
+        if sqlite_table_exists(&con, "session_part") {
+            if let Ok(mut pstmt) = con.prepare(
+                "SELECT message_id, type, call_id, data FROM session_part WHERE session_id = ?1 ORDER BY message_id, ordinal",
+            ) {
+                if let Ok(rows) = pstmt.query_map([id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for (mid, ptype, cid, raw) in rows.flatten() {
+                        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                            parts_by_msg.entry(mid).or_default().push((ptype, cid, v));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut mstmt = con.prepare(
+            "SELECT id, type, data FROM session_message WHERE session_id = ?1 ORDER BY seq, time_created",
+        )?;
+        let rows = mstmt.query_map([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        for (mid, mtype, raw) in rows.flatten() {
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            match mtype.as_str() {
+                "user" => {
+                    if let Some(txt) = data["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                        evs.push(EventBody::UserMessage {
+                            text: txt.to_string(),
+                            images: vec![],
+                            origin: None,
+                        });
+                    }
+                }
+                "assistant" => {
+                    if let Some(parts) = parts_by_msg.get(&mid) {
+                        for (ptype, cid, pdata) in parts {
+                            push_opencode_part(&mut evs, &mut seg_n, ptype, cid.as_deref(), pdata);
+                        }
+                    }
+                    let tok = &data["tokens"];
+                    let usage = Usage {
+                        input_tokens: tok["input"].as_u64().unwrap_or(0),
+                        output_tokens: tok["output"].as_u64().unwrap_or(0)
+                            + tok["reasoning"].as_u64().unwrap_or(0),
+                        cache_read_tokens: tok["cache"]["read"].as_u64().unwrap_or(0),
+                        cache_write_tokens: tok["cache"]["write"].as_u64().unwrap_or(0),
+                        cost_usd: data["cost"].as_f64().unwrap_or(0.0),
+                        credits: 0.0,
+                    };
+                    if usage.input_tokens
+                        + usage.output_tokens
+                        + usage.cache_read_tokens
+                        + usage.cache_write_tokens
+                        > 0
+                        || usage.cost_usd > 0.0
+                    {
+                        evs.push(EventBody::Usage { usage });
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if sqlite_table_exists(&con, "session") && sqlite_table_exists(&con, "message") {
+        let exists: bool = con
+            .query_row("SELECT 1 FROM session WHERE id = ?1 LIMIT 1", [id], |_| Ok(true))
+            .unwrap_or(false);
+        if !exists {
+            return Err(session_not_found("OpenCode", id));
+        }
+        let mut parts_by_msg: HashMap<String, Vec<Value>> = HashMap::new();
+        if sqlite_table_exists(&con, "part") {
+            if let Ok(mut pstmt) = con.prepare(
+                "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY time_created, id",
+            ) {
+                if let Ok(rows) = pstmt.query_map([id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (mid, raw) in rows.flatten() {
+                        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                            parts_by_msg.entry(mid).or_default().push(v);
+                        }
+                    }
+                }
+            }
+        }
+        let mut mstmt = con.prepare(
+            "SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created, id",
+        )?;
+        let rows = mstmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for (mid, raw) in rows.flatten() {
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let role = data["role"].as_str().unwrap_or("");
+            if role == "user" {
+                let text = parts_by_msg
+                    .get(&mid)
+                    .map(|ps| {
+                        ps.iter()
+                            .filter(|p| p["type"].as_str() == Some("text"))
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if !text.trim().is_empty() {
+                    evs.push(EventBody::UserMessage {
+                        text,
+                        images: vec![],
+                        origin: None,
+                    });
+                }
+            } else if role == "assistant" {
+                if let Some(parts) = parts_by_msg.get(&mid) {
+                    for p in parts {
+                        let ptype = p["type"].as_str().unwrap_or("");
+                        push_opencode_part(&mut evs, &mut seg_n, ptype, p["callID"].as_str(), p);
+                    }
+                }
+            }
+        }
+    } else {
+        return Err(session_not_found("OpenCode", id));
+    }
+
+    if let Some(limit) = max_events {
+        if evs.len() > limit {
+            let drop_n = evs.len() - limit;
+            evs.drain(0..drop_n);
+            return Ok((evs, true));
+        }
+    }
+    Ok((evs, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3285,5 +4015,104 @@ mod codebuddy_tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pi_tree_history_scan_and_read() {
+        let dir = std::env::temp_dir().join(format!("yi-pi-hist-{}", uuid::Uuid::new_v4()));
+        let sub = dir.join("--tmp-repo--");
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = sub.join("2026-12-11T07-00-00-000Z_pi-sess-1.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"session","version":3,"id":"pi-sess-1","timestamp":"2026-12-11T07:00:00.000Z","cwd":"/tmp/repo"}"#, "\n",
+                r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-11T07:00:01.000Z","message":{"role":"user","content":"Fix bug","timestamp":1796972401000}}"#, "\n",
+                r#"{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-11T07:00:02.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Inspecting"},{"type":"toolCall","id":"tc1","name":"edit","arguments":{"path":"a.rs"}}],"provider":"openai","model":"gpt-6.2-sol","usage":{"input":100,"output":20,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.001}},"stopReason":"toolUse","timestamp":1796972402000}}"#, "\n",
+                r#"{"type":"message","id":"m_abandoned","parentId":"m1","timestamp":"2026-12-11T07:00:02.500Z","message":{"role":"assistant","content":[{"type":"text","text":"Abandoned branch"}],"provider":"openai","model":"gpt-6.2-sol","stopReason":"stop","timestamp":1796972402500}}"#, "\n",
+                r#"{"type":"message","id":"m3","parentId":"m2","timestamp":"2026-12-11T07:00:03.000Z","message":{"role":"toolResult","toolCallId":"tc1","toolName":"edit","content":[{"type":"text","text":"ok"}],"details":{"diff":"--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-a\n+b\n"},"isError":false,"timestamp":1796972403000}}"#, "\n",
+                r#"{"type":"message","id":"m4","parentId":"m3","timestamp":"2026-12-11T07:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Fixed!"}],"provider":"openai","model":"gpt-6.2-sol","stopReason":"stop","timestamp":1796972404000}}"#, "\n",
+                r#"{"type":"session_info","id":"s1","parentId":"m4","timestamp":"2026-12-11T07:00:05.000Z","name":"Bug fix session"}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        let entry = super::scan_pi_file(&path, 1796972405000, 1000).unwrap();
+        assert_eq!(entry.id, "pi-sess-1");
+        assert_eq!(entry.cwd, "/tmp/repo");
+        assert_eq!(entry.title, "Bug fix session");
+        assert_eq!(entry.message_count, Some(1));
+
+        let (evs, truncated) = super::read_pi_limited(&path, None).unwrap();
+        assert!(!truncated);
+        assert!(!evs.iter().any(|e| matches!(e, super::EventBody::AssistantText { text, .. } if text == "Abandoned branch")));
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::UserMessage { text, .. } if text == "Fix bug")));
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::Thinking { text, .. } if text == "Inspecting")));
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::ToolCall { id, diffs, .. } if id == "tc1" && !diffs.is_empty())));
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::ToolResult { id, is_error: false, .. } if id == "tc1")));
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::AssistantText { text, .. } if text == "Fixed!")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_v2_sqlite_history_list_and_read() {
+        let dir = std::env::temp_dir().join(format!("yi-oc-hist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                directory TEXT NOT NULL,
+                title TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                time_archived INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                time_created INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                data TEXT NOT NULL
+            );
+            INSERT INTO session_v2 VALUES ('ses_1', NULL, '/tmp/proj', 'Echo test', 1796973378000, 1796973382000, NULL);
+            INSERT INTO session_message VALUES ('m1', 'ses_1', 'user', 1, 1796973378100, '{"text":"Run echo hi"}');
+            INSERT INTO session_message VALUES ('m2', 'ses_1', 'assistant', 2, 1796973378200, '{"cost":0.01,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":10,"write":0}}}');
+            INSERT INTO session_part VALUES ('m2', 'ses_1', 0, 'tool', 'call_1', '{"type":"tool","id":"call_1","name":"shell","state":{"status":"completed","input":{"command":"echo hi"},"content":[{"type":"text","text":"hi\n"}],"metadata":{"exit":0}}}');
+            INSERT INTO session_part VALUES ('m2', 'ses_1', 1, 'tool', 'call_2', '{"type":"tool","id":"call_2","name":"shell","state":{"status":"completed","input":{"command":"false"},"content":[{"type":"text","text":"boom"}],"metadata":{"exit":2}}}');
+            INSERT INTO session_part VALUES ('m2', 'ses_1', 2, 'text', NULL, '{"type":"text","text":"DONE"}');
+            "#,
+        )
+        .unwrap();
+        drop(con);
+
+        let entries = super::list_opencode_db(&db, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "ses_1");
+        assert_eq!(entries[0].title, "Echo test");
+        assert_eq!(entries[0].message_count, Some(1));
+
+        let (evs, truncated) = super::read_opencode_db_limited(&db, "ses_1", None).unwrap();
+        assert!(!truncated);
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::UserMessage { text, .. } if text == "Run echo hi")));
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::ToolCall { id, name, .. } if id == "call_1" && name == "shell")));
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::ToolResult { id, output, is_error: false } if id == "call_1" && output.contains("hi"))));
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::ToolResult { id, output, is_error: true } if id == "call_2" && output.contains("boom\nexit code: 2"))));
+        assert!(evs.iter().any(|e| matches!(e, super::EventBody::AssistantText { text, .. } if text == "DONE")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

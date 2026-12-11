@@ -373,7 +373,8 @@ export function Composer({
     info.tool === 'antigravity' ||
     info.tool === 'qoder' ||
     info.tool === 'codebuddy' ||
-    info.tool === 'kiro';
+    info.tool === 'kiro' ||
+    info.tool === 'pi';
   const canSteer =
     info.tool === 'claude' ||
     info.tool === 'codex' ||

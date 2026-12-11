@@ -3,6 +3,7 @@
   "jsonlOneJsonObjectPer2": "jsonl，每行一个 JSON。type==\"response_item\" 且 payload.type==\"message\" 的是对话，payload.role 为 user / assistant，正文在 payload.content[].text（role=user 的前几条可能是 AGENTS.md、环境信息等系统注入内容）；payload.type 为 function_call / custom_tool_call 的是工具调用，*_output 是结果；reasoning 可忽略。",
   "jsonlOneJsonObjectPer3": "jsonl，每行一个 JSON。kind==\"Prompt\" 是用户消息，kind==\"AssistantMessage\" 是回复，正文在 data.content[] 中 kind==\"text\" 的 data；kind==\"ToolResults\" 是工具结果，\"Compaction\" 是上下文压缩摘要。",
   "jsonlOneJsonObjectPer4": "jsonl，每行一个 JSON。type==\"message\" 的是对话，role 为 user / assistant，正文在 content[].text（content 的 type 为 input_text / output_text）。",
+  "jsonlOneJsonObjectPer5": "树形 jsonl，每行一个通过 id/parentId 关联的 JSON。type==\"message\" 的行包含 message.role（user / assistant / toolResult）和内容块（text / thinking / toolCall）；从最后一条沿 parentId 回溯到根即当前活跃分支。",
   "toolOfTheOriginalSession": "原会话的工具名，如 Claude Code",
   "titleOfTheOriginalSession": "原会话的标题",
   "workingDirectory": "工作目录",

@@ -4,6 +4,7 @@
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod pi;
 pub mod pty;
 pub(crate) mod qoder_tasks;
 
@@ -186,8 +187,11 @@ pub fn start(spec: StartSpec, em: Emitter, rx: mpsc::UnboundedReceiver<AdapterCm
         (SessionMode::Structured, ToolKind::Codex) => {
             tokio::spawn(codex::run(spec, em, rx));
         }
-        (SessionMode::Structured, ToolKind::Cursor | ToolKind::Kiro | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Antigravity) => {
+        (SessionMode::Structured, ToolKind::Cursor | ToolKind::Kiro | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Antigravity | ToolKind::Opencode) => {
             tokio::spawn(acp::run(spec, em, rx));
+        }
+        (SessionMode::Structured, ToolKind::Pi) => {
+            tokio::spawn(pi::run(spec, em, rx));
         }
         // Files and Browser sessions have no coding-tool process; Hub::launch never gets here
         (SessionMode::Structured, ToolKind::Files | ToolKind::Browser) => {}

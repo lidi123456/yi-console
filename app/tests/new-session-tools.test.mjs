@@ -17,6 +17,8 @@ const ALL_KINDS = [
   'qoder',
   'codebuddy',
   'antigravity',
+  'opencode',
+  'pi',
   'shell',
   'files',
   'browser',

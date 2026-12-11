@@ -893,6 +893,16 @@
   color: var(--c-antigravity);
 }
 
+.sub-tool-badge.tool-opencode {
+  background: color-mix(in srgb, var(--c-opencode) 14%, transparent);
+  color: var(--c-opencode);
+}
+
+.sub-tool-badge.tool-pi {
+  background: color-mix(in srgb, var(--c-pi) 14%, transparent);
+  color: var(--c-pi);
+}
+
 .sub-title {
   flex: 1 1 120px;
   min-width: 0;

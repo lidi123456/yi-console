@@ -123,6 +123,8 @@ pub fn supported(tool: ToolKind) -> bool {
             | ToolKind::Qoder
             | ToolKind::Codebuddy
             | ToolKind::Antigravity
+            | ToolKind::Opencode
+            | ToolKind::Pi
     )
 }
 
@@ -533,7 +535,13 @@ pub fn inject(tool: ToolKind, servers: &[McpServerConfig], args: &mut Vec<String
             for server in servers { args.extend(["-c".into(), format!("mcp_servers.{}={}", server.name, toml(&cli_config(server, true)))]); }
             vec![]
         }
-        ToolKind::Cursor | ToolKind::Kiro | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Antigravity => servers.iter().map(|server| match server.transport {
+        ToolKind::Cursor
+        | ToolKind::Kiro
+        | ToolKind::Qoder
+        | ToolKind::Codebuddy
+        | ToolKind::Antigravity
+        | ToolKind::Opencode
+        | ToolKind::Pi => servers.iter().map(|server| match server.transport {
             McpTransport::Stdio => json!({"name":server.name,"command":server.command,"args":server.args,"env":server.env.iter().map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>()}),
             McpTransport::Http => json!({"name":server.name,"type":"http","url":server.url,"headers":server.headers.iter().map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>()}),
         }).collect(),
@@ -557,6 +565,8 @@ mod tests {
             ToolKind::Qoder,
             ToolKind::Codebuddy,
             ToolKind::Antigravity,
+            ToolKind::Opencode,
+            ToolKind::Pi,
         ] {
             let mut args = vec!["--existing".into()];
             let servers = inject(tool, &[fixture()], &mut args);

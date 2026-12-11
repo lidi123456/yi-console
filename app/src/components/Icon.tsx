@@ -168,6 +168,10 @@ const CODEBUDDY = 'M18.777 1.647c.28-.02.536.114.972.51 1.018.926 2.437 2.828 3.
 // Antigravity's arch comes from @lobehub/icons (MIT); the colours follow its Google-colour logo
 const ANTIGRAVITY =
   'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z';
+// OpenCode nested geometric frame mark (inspired by anomalyco/opencode, MIT)
+const OPENCODE_FRAME = 'M5 5h14v14H5V5zm3.5 3.5v7h7v-7h-7z';
+// Pi geometric symbol mark (inspired by badlogic/pi-mono, MIT)
+const PI_MARK = 'M6.2 7.8h11.6M9.6 7.8v8.4c0 .8-.4 1.4-1.1 1.8M14.4 7.8v7.2c0 1.3.8 2 2 2';
 
 function toolTitle(tool: string) {
   return (TOOL_LABEL as Record<string, string>)[tool as ToolKind] ?? tool;
@@ -240,6 +244,21 @@ function toolLogo(tool: string, gid: string) {
               <stop offset="1" stopColor="#3186FF" />
             </linearGradient>
           </defs>
+        </>
+      );
+    case 'opencode':
+      return (
+        <>
+          <path d={TILE} fill="#141416" />
+          <path d={OPENCODE_FRAME} fill="#fff" fillRule="evenodd" />
+          <rect x="10.25" y="11" width="3.5" height="2.75" fill="#2dd4bf" />
+        </>
+      );
+    case 'pi':
+      return (
+        <>
+          <path d={TILE} fill="#e11d48" />
+          <path d={PI_MARK} fill="none" stroke="#fff" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
         </>
       );
     case 'files':

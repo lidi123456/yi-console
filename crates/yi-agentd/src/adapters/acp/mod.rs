@@ -6,6 +6,7 @@ mod cursor;
 mod dispatch;
 mod elicitation;
 mod kiro;
+pub(crate) mod opencode;
 mod qoder;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ use cursor::{base_model, config_pending, next_config, retry_failed_model, split_
 use dispatch::handle;
 use elicitation::{elicit_response, PendingElicit};
 use kiro::{kiro_discard_steers, KiroState, KiroSteer};
+use opencode::OpencodeState;
 use qoder::{qoder_interrupt_orphan_grace, qoder_orphan_settle, qoder_wake_settle, QoderState};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -97,6 +99,7 @@ struct State {
     cursor: CursorState,
     kiro: KiroState,
     codebuddy: CodebuddyState,
+    opencode: OpencodeState,
     /// The computer use notice still has to go out with the next prompt (once per launch)
     desktop_notice: bool,
     /// The same for the AI browser (yi_browser)
@@ -339,7 +342,12 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
 
 pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<AdapterCmd>) {
     let args = build_args(&spec);
-    let mut p = match JsonProc::spawn_with_env(&spec.program, &args, &spec.cwd, &spec.env, &spec.env_unset) {
+    let mut env = spec.env.clone();
+    if spec.tool == ToolKind::Opencode && spec.permission_mode == "bypass" {
+        env.entry("OPENCODE_PERMISSION".into())
+            .or_insert_with(|| r#"{"*":"allow"}"#.into());
+    }
+    let mut p = match JsonProc::spawn_with_env(&spec.program, &args, &spec.cwd, &env, &spec.env_unset) {
         Ok(p) => p,
         Err(e) => return em.exited_coded(
             ErrorDetail::new("process.spawnFailed").param("program", spec.tool.as_str()).param("cause", e.to_string()),
@@ -364,6 +372,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
             agy: AgyState { enabled: spec.tool == ToolKind::Antigravity, effort: spec.effort.clone().filter(|e| !e.is_empty() && spec.tool == ToolKind::Antigravity), ..Default::default() },
             cursor: CursorState { enabled: spec.tool == ToolKind::Cursor, ..Default::default() },
             qoder: QoderState { config_dir: (spec.tool == ToolKind::Qoder).then(|| qoder_tasks::config_dir(&spec.cwd, &spec.env, &spec.env_unset)), ..Default::default() },
+            opencode: OpencodeState { enabled: spec.tool == ToolKind::Opencode, ..Default::default() },
             ..Default::default()
         };
     let init = st.req(
@@ -960,6 +969,13 @@ fn set_model(st: &mut State, model: &str) -> Value {
     // Clear the previous model's thinking levels so next_effort waits for the new model's configOptions
     st.agy.thought_levels.clear();
     st.agy.thought_current = None;
+    if st.opencode.config_model {
+        return st.req(
+            Pending::SetModel,
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"model","value":model}),
+        );
+    }
     st.req(
         Pending::SetModel,
         "session/set_model",
@@ -1119,9 +1135,11 @@ fn gateway_tool(name: &str, kind: Option<&str>, title: &str, input: &Value) -> O
     let check_server = |server: &str, is_known: &dyn Fn(&str) -> bool| -> Option<String> {
         let double_prefix = format!("mcp__{server}__");
         let single_prefix = format!("mcp_{server}_");
+        let bare_prefix = format!("{server}_");
         let known = |n: &str| {
             n.strip_prefix(&double_prefix)
                 .or_else(|| n.strip_prefix(&single_prefix))
+                .or_else(|| n.strip_prefix(&bare_prefix))
                 .filter(|t| is_known(t))
                 .map(|t| format!("{double_prefix}{t}"))
         };
@@ -1150,7 +1168,9 @@ fn gateway_tool(name: &str, kind: Option<&str>, title: &str, input: &Value) -> O
 
 fn new_or_load(st: &mut State, spec: &StartSpec) -> Value {
     match &spec.resume {
-        Some(sid) if st.agy.enabled && !spec.replay && st.can_resume => resume_session(st, spec, sid),
+        Some(sid) if (st.agy.enabled || st.opencode.enabled) && !spec.replay && st.can_resume => {
+            resume_session(st, spec, sid)
+        }
         Some(sid) => load_session(st, spec, sid),
         None => new_session(st, spec),
     }
@@ -1271,6 +1291,7 @@ fn login_hint(spec: &StartSpec, msg: &str) -> String {
             ToolKind::Qoder => "qodercli login",
             ToolKind::Codebuddy => "codebuddy (then run /login)",
             ToolKind::Antigravity => "agy acp --login",
+            ToolKind::Opencode => "opencode auth login",
             _ => "the CLI login command",
         };
         format!("{msg}\nRun `{cmd}` on this machine to sign in first")

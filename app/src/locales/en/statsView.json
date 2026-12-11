@@ -10,7 +10,7 @@
   "d": "{{d}}d",
   "credits": "Credits",
   "cost": "Cost",
-  "claudeCodeCodexQoderAnd": "Claude Code, Codex, Antigravity, Qoder, and CodeBuddy usage is read from each tool’s own logs on this host, including use outside Yi Console (older Antigravity sessions without log tokens fall back to Yi Console records). Kiro only counts Yi Console sessions, and Cursor does not report per-turn usage. Qoder and Kiro use credits; CodeBuddy records both tokens and credits. Cost currently only counts what Claude Code reports in Yi Console chat sessions.",
+  "claudeCodeCodexQoderAnd": "Claude Code, Codex, Antigravity, Qoder, CodeBuddy, OpenCode, and Pi usage is read from each tool’s own logs/database on this host, including use outside Yi Console (older Antigravity sessions without log tokens fall back to Yi Console records). Kiro only counts Yi Console sessions, and Cursor does not report per-turn usage. Qoder and Kiro use credits; CodeBuddy records both tokens and credits. Cost counts Claude Code chat sessions plus OpenCode and Pi local records.",
   "onlyStructuredYiConsoleSessions": "Only structured Yi Console sessions are counted. Claude Code reports cost; Codex reports tokens; Kiro uses credits.",
   "thisHostSDaemonIs2": "This host’s daemon is old and does not count terminal use. Restart it from Hosts for a fuller picture.",
   "calculatingTheFirstReadOf": "Calculating… (the first read of tool logs can take a few seconds)",

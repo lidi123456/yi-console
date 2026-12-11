@@ -77,9 +77,10 @@ export function QueueList({
       info.tool === 'antigravity' ||
       info.tool === 'qoder' ||
       info.tool === 'codebuddy' ||
-      info.tool === 'kiro');
+      info.tool === 'kiro' ||
+      info.tool === 'pi');
   const isAcpSteerTool =
-    info.tool === 'antigravity' || info.tool === 'qoder' || info.tool === 'codebuddy' || info.tool === 'kiro';
+    info.tool === 'antigravity' || info.tool === 'qoder' || info.tool === 'codebuddy' || info.tool === 'kiro' || info.tool === 'pi';
   const canSteerItem = (q: (typeof queued)[number]): boolean => {
     if (!toolSupportsSteer) return false;
     const plain = parseContextMessage(q.text).text;

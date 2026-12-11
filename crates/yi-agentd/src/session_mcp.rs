@@ -42,7 +42,10 @@ When allowed, `rename` updates only the current session's title and managed work
 
 /// Tools whose own session log `history::read` can parse; used for terminal-mode targets, whose typed input is not in our event log
 fn native_log_tool(tool: ToolKind) -> bool {
-    matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder)
+    matches!(
+        tool,
+        ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder | ToolKind::Opencode | ToolKind::Pi
+    )
 }
 
 pub fn tool_names() -> impl Iterator<Item = &'static str> {

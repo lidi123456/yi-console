@@ -796,6 +796,7 @@
   },
   "quota": {
     "activeSessionSkippedProbe": "当前有活跃会话正在运行，已跳过切换探测",
+    "toolUnsupported": "该工具为多供应商聚合模式，不支持单一账号额度查询",
     "addOnCredits": "增购积分",
     "agyNoQuota": "agy 未返回额度数据",
     "apiKeyBillingNote": "API Key 按量计费（无固定订阅周期额度限制）",

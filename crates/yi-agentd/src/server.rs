@@ -2117,6 +2117,9 @@ async fn dispatch_inner(
                         let path = crate::history::session_file(tool, &ext);
                         let has = match &path {
                             Some(f) if terminal => crate::history::has_user(tool, &ext, f),
+                            None if terminal && tool == ToolKind::Opencode => {
+                                crate::history::has_user(tool, &ext, std::path::Path::new(""))
+                            }
                             _ => logged > 0,
                         };
                         (path, has)

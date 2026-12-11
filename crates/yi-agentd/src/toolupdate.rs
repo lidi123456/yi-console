@@ -24,7 +24,14 @@ const LATEST_TTL_MS: i64 = 10 * 60_000;
 /// The tool's own update subcommand
 fn update_args(kind: ToolKind) -> Option<&'static [&'static str]> {
     Some(match kind {
-        ToolKind::Claude | ToolKind::Codex | ToolKind::Cursor | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Antigravity => &["update"],
+        ToolKind::Claude
+        | ToolKind::Codex
+        | ToolKind::Cursor
+        | ToolKind::Qoder
+        | ToolKind::Codebuddy
+        | ToolKind::Antigravity
+        | ToolKind::Pi => &["update"],
+        ToolKind::Opencode => &["upgrade"],
         // Without it Kiro asks for confirmation on stdin
         ToolKind::Kiro => &["update", "--non-interactive"],
         ToolKind::Shell | ToolKind::Files | ToolKind::Browser => return None,
@@ -37,6 +44,8 @@ fn npm_package(kind: ToolKind) -> Option<&'static str> {
         ToolKind::Claude => Some("@anthropic-ai/claude-code"),
         ToolKind::Codex => Some("@openai/codex"),
         ToolKind::Codebuddy => Some("@tencent-ai/codebuddy-code"),
+        ToolKind::Opencode => Some("@opencode/cli"),
+        ToolKind::Pi => Some("@earendil-works/pi-coding-agent"),
         _ => None,
     }
 }

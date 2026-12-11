@@ -17,6 +17,10 @@ use super::kiro::{
     compaction_status, kiro_discard_steers, kiro_handle_meta_steering, kiro_handle_session_update,
     kiro_lock_holder, kiro_mcp_identity, kiro_recover_uninjected_steers, parse_kiro_commands,
 };
+use super::opencode::{
+    apply_opencode_config_update, opencode_config_modes, opencode_exit_suffix, opencode_usage_update,
+    seed_opencode_usage, take_opencode_prompt_usage,
+};
 use super::qoder::{
     qoder_context, qoder_orphan_touch, qoder_orphaned_prompt_settled, qoder_wake_touch,
     seed_codebuddy_usage, seed_qoder_usage, sync_codebuddy_usage, sync_qoder_usage,
@@ -393,12 +397,12 @@ fn handle_result(
                 st.auth_tried = true;
                 out.push(st.req(Pending::Auth, "authenticate", json!({"methodId": explicit})));
             } else {
-                // Antigravity's first method is a browser sign-in on the host; leave it to `agy acp --login`
+                // Antigravity and OpenCode use interactive terminal/browser login; leave auth to the CLI login hint
                 st.auth_method = r["authMethods"]
                     .as_array()
                     .and_then(|a| a.first())
                     .and_then(|m| m["id"].as_str())
-                    .filter(|_| spec.tool != ToolKind::Antigravity)
+                    .filter(|_| !matches!(spec.tool, ToolKind::Antigravity | ToolKind::Opencode))
                     .map(str::to_string);
                 out.push(new_or_load(st, spec));
             }
@@ -452,22 +456,39 @@ fn handle_result(
                     st.codebuddy.usage_seeded = true;
                     st.codebuddy.turn_credits = 0.0;
                     st.codebuddy.acp_credited_advance = 0.0;
+                } else if spec.tool == ToolKind::Opencode {
+                    st.opencode.seen_cost_usd = 0.0;
+                    st.opencode.turn_cost_usd = 0.0;
                 }
             } else if matches!(kind, Pending::Load | Pending::Resume) {
                 if spec.tool == ToolKind::Qoder {
                     seed_qoder_usage(st);
                 } else if spec.tool == ToolKind::Codebuddy {
                     seed_codebuddy_usage(st);
+                } else if spec.tool == ToolKind::Opencode {
+                    seed_opencode_usage(st);
                 }
             }
             let agy = spec.tool == ToolKind::Antigravity;
+            let opencode = spec.tool == ToolKind::Opencode;
             let models = if agy { antigravity_models(r) } else { parse_models(r) };
             if agy { read_thought_level(st, r); }
+            if opencode {
+                let has_legacy_models = r["models"]["availableModels"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty());
+                let has_config_model = r["configOptions"].as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|o| o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model"))
+                });
+                st.opencode.config_model = has_config_model && !has_legacy_models;
+            }
             st.cursor.parameterized = spec.tool == ToolKind::Cursor && r["configOptions"].is_array();
             if st.cursor.parameterized { apply_config_options(st, r); }
             else if spec.tool == ToolKind::Cursor { em.model_config_settled(); }
-            // Antigravity's currentModelId is a model+level variant; its `model` option holds the model itself
-            let current = if agy { config_params(r).and_then(|(m, _)| m) } else { None }
+            // Antigravity's currentModelId is a model+level variant and OpenCode v2 reports the current model
+            // only in `configOptions[id=="model"].currentValue`.
+            let current = if agy || opencode { config_params(r).and_then(|(m, _)| m) } else { None }
                 .or_else(|| r["models"]["currentModelId"].as_str().map(str::to_string));
             // If the model recorded on the session (picked at creation or switched later) differs from the tool's current one, switch to it
             let queued_config = std::mem::take(&mut st.cursor.config_queue);
@@ -539,22 +560,28 @@ fn handle_result(
             st.cursor.config_queue.extend(queued_config);
             em.models(models);
             let modes = r["modes"]["availableModes"].as_array().cloned().unwrap_or_default();
-            st.plan_mode = modes
-                .iter()
-                .filter_map(|m| m["id"].as_str())
-                .find(|id| id.contains("plan"))
-                .map(str::to_string);
-            st.base_mode = r["modes"]["currentModeId"]
-                .as_str()
-                .filter(|m| !m.contains("plan"))
-                .map(str::to_string)
-                .or_else(|| {
-                    modes
-                        .iter()
-                        .filter_map(|m| m["id"].as_str())
-                        .find(|id| !id.contains("plan"))
-                        .map(str::to_string)
-                });
+            if modes.is_empty() && opencode {
+                let (plan, base) = opencode_config_modes(r);
+                st.plan_mode = plan;
+                st.base_mode = base;
+            } else {
+                st.plan_mode = modes
+                    .iter()
+                    .filter_map(|m| m["id"].as_str())
+                    .find(|id| id.contains("plan"))
+                    .map(str::to_string);
+                st.base_mode = r["modes"]["currentModeId"]
+                    .as_str()
+                    .filter(|m| !m.contains("plan"))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        modes
+                            .iter()
+                            .filter_map(|m| m["id"].as_str())
+                            .find(|id| !id.contains("plan"))
+                            .map(str::to_string)
+                    });
+            }
             if st.native_modes {
                 st.native_mode = r["modes"]["currentModeId"].as_str().map(str::to_string);
             }
@@ -583,7 +610,12 @@ fn handle_result(
                 if let Some(msg) = meta_error(r) {
                     em.event(EventBody::error(login_hint(spec, &msg)));
                 }
-                if spec.tool == ToolKind::Antigravity {
+                if spec.tool == ToolKind::Opencode {
+                if let Some(usage) = take_opencode_prompt_usage(st, r) {
+                    em.event(EventBody::Usage { usage });
+                }
+            }
+            if spec.tool == ToolKind::Antigravity {
                     if let Some(usage) = prompt_usage(&r["usage"]) {
                         em.event(EventBody::Usage { usage });
                     }
@@ -650,6 +682,11 @@ fn handle_result(
             } else {
                 None
             };
+            if spec.tool == ToolKind::Opencode {
+                if let Some(usage) = take_opencode_prompt_usage(st, r) {
+                    em.event(EventBody::Usage { usage });
+                }
+            }
             if spec.tool == ToolKind::Antigravity {
                 if let Some(usage) = prompt_usage(&r["usage"]) {
                     em.event(EventBody::Usage { usage });
@@ -1134,6 +1171,7 @@ fn update_with(
 ) {
     match u["sessionUpdate"].as_str().unwrap_or("") {
         "config_option_update" if st.cursor.parameterized => apply_config_options(st, u),
+        "config_option_update" if st.opencode.enabled => apply_opencode_config_update(st, em, u),
         "config_option_update" => read_thought_level(st, u),
         "available_commands_update" => {
             let mut list: Vec<SlashCommand> = u["availableCommands"]
@@ -1210,7 +1248,9 @@ fn update_with(
                     em.context(used / size * 100.0);
                 }
             }
-            if !st.loading && !st.agy.enabled && st.qoder.config_dir.is_none() {
+            if st.opencode.enabled {
+                opencode_usage_update(st, u);
+            } else if !st.loading && !st.agy.enabled && st.qoder.config_dir.is_none() {
                 let currency = u["cost"]["currency"].as_str().unwrap_or("").trim();
                 let is_credits = currency.is_empty()
                     || currency.eq_ignore_ascii_case("credit")
@@ -1368,6 +1408,16 @@ fn update_with(
                 if output.is_empty() && !command_text && !u["rawOutput"].is_null() {
                     output = raw_output_text(&crate::computer_use::display_value(&u["rawOutput"]));
                 }
+                let mut opencode_nonzero = false;
+                if st.opencode.enabled {
+                    if let Some(suffix) = opencode_exit_suffix(u) {
+                        opencode_nonzero = true;
+                        if !output.is_empty() && !output.ends_with('\n') {
+                            output.push('\n');
+                        }
+                        output.push_str(&suffix);
+                    }
+                }
                 // `agy acp` reports invoke_subagent / send_message completed immediately after spawning, with empty output,
                 // and background run_command / schedule / run_workflow with a "Tool is running as a background task" notice.
                 // Hold the ToolResult until the background work finishes and produces its real result.
@@ -1448,7 +1498,7 @@ fn update_with(
                     em.event(EventBody::ToolResult {
                         id: id.clone(),
                         output: crate::util::truncate(&output, 64 * 1024),
-                        is_error: status == "failed",
+                        is_error: status == "failed" || opencode_nonzero,
                     });
                 }
             }

@@ -3,6 +3,7 @@
   "jsonlOneJsonObjectPer2": "JSONL, one JSON object per line. Entries with type==\"response_item\" and payload.type==\"message\" are the conversation; payload.role is user / assistant and the text is in payload.content[].text (the first few role=user entries may be injected content such as AGENTS.md or environment info). payload.type function_call / custom_tool_call are tool calls, *_output are their results; reasoning can be ignored.",
   "jsonlOneJsonObjectPer3": "JSONL, one JSON object per line. kind==\"Prompt\" is a user message, kind==\"AssistantMessage\" is a reply, with the text in the data of data.content[] items whose kind==\"text\"; kind==\"ToolResults\" are tool results and \"Compaction\" is a context compaction summary.",
   "jsonlOneJsonObjectPer4": "JSONL, one JSON object per line. Entries with type==\"message\" are the conversation; role is user / assistant and the text is in content[].text (content type input_text / output_text).",
+  "jsonlOneJsonObjectPer5": "JSONL tree, one JSON object per line linked by id/parentId. Entries with type==\"message\" contain message.role (user / assistant / toolResult) and content blocks (text / thinking / toolCall); trace from the last entry back to root for the active branch.",
   "toolOfTheOriginalSession": "Tool of the original session, e.g. Claude Code",
   "titleOfTheOriginalSession": "Title of the original session",
   "workingDirectory": "Working directory",

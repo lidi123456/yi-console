@@ -125,6 +125,8 @@ export const TOOL_VAR: Record<string, string> = {
   qoder: 'var(--c-qoder)',
   codebuddy: 'var(--c-codebuddy)',
   antigravity: 'var(--c-antigravity)',
+  opencode: 'var(--c-opencode)',
+  pi: 'var(--c-pi)',
   shell: 'var(--c-shell)',
 };
 

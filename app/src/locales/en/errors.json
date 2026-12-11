@@ -796,6 +796,7 @@
   },
   "quota": {
     "activeSessionSkippedProbe": "Active session is running; skipped switch probe",
+    "toolUnsupported": "This tool does not have a single-provider account quota",
     "addOnCredits": "Add-on Credits",
     "agyNoQuota": "agy did not return quota data",
     "apiKeyBillingNote": "Pay-as-you-go API key billing (no fixed subscription cycle limit)",

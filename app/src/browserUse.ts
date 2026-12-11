@@ -6,6 +6,6 @@ export function canUseBrowser(hello: Pick<Hello, 'os'> | undefined, info: Pick<S
     !!hello &&
     hello.os !== 'android' &&
     info.mode === 'structured' &&
-    ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'].includes(info.tool)
+    ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'].includes(info.tool)
   );
 }

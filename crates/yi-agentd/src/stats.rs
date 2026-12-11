@@ -909,15 +909,258 @@ fn add_project_weight(
     entry.1 += w;
 }
 
+/// Parse Pi JSONL session files (`~/.pi/agent/sessions/--<cwd>--/*.jsonl`).
+fn parse_pi(text: &str, default_sid: &str) -> ParsedFile {
+    let mut cwd = String::new();
+    let mut session_id = default_sid.to_string();
+    let mut recs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let etype = v["type"].as_str().unwrap_or("");
+        match etype {
+            "session" => {
+                if let Some(c) = v["cwd"].as_str().filter(|s| !s.is_empty()) {
+                    cwd = normalize_cwd(c);
+                }
+                if let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) {
+                    session_id = id.to_string();
+                }
+            }
+            "message" => {
+                let msg = &v["message"];
+                if msg["role"].as_str() != Some("assistant") {
+                    continue;
+                }
+                let Some(usage) = crate::adapters::pi::parse_usage(&msg["usage"]) else {
+                    continue;
+                };
+                let ts = msg["timestamp"]
+                    .as_i64()
+                    .or_else(|| v["timestamp"].as_str().and_then(parse_iso))
+                    .unwrap_or(0);
+                if ts <= 0 {
+                    continue;
+                }
+                let model = crate::adapters::pi::format_model_id(
+                    msg["provider"].as_str(),
+                    msg["model"].as_str(),
+                )
+                .unwrap_or_default();
+                let key = v["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|id| format!("pi:{ts}:{id}"));
+                recs.push(Rec {
+                    ts,
+                    model,
+                    usage,
+                    key,
+                    is_message: true,
+                });
+            }
+            "usage" | "compaction" | "branch_summary" => {
+                let Some(usage) = crate::adapters::pi::parse_usage(&v["usage"]) else {
+                    continue;
+                };
+                let ts = v["timestamp"].as_str().and_then(parse_iso).unwrap_or(0);
+                if ts <= 0 {
+                    continue;
+                }
+                let model = crate::adapters::pi::format_model_id(
+                    v["provider"].as_str(),
+                    v["model"].as_str(),
+                )
+                .unwrap_or_default();
+                let key = v["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|id| format!("pi:{ts}:{id}"));
+                recs.push(Rec {
+                    ts,
+                    model,
+                    usage,
+                    key,
+                    is_message: false,
+                });
+            }
+            _ => {}
+        }
+    }
+    ParsedFile {
+        cwd,
+        session_id,
+        recs,
+        child_conv_ids: vec![],
+    }
+}
+
+/// Read OpenCode assistant request usage directly from its local SQLite database (`opencode.db`),
+/// supporting both v2 (`session_v2`/`session_message`) and v1 (`session`/`message`) schemas.
+fn read_opencode_db_usage(
+    db_path: &Path,
+    since_ms: i64,
+    until_ms: Option<i64>,
+    wt_map: &HashMap<String, String>,
+) -> Option<Vec<(Rec, String, String)>> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = rusqlite::Connection::open_with_flags(db_path, flags).ok()?;
+    let _ = con.busy_timeout(std::time::Duration::from_millis(500));
+
+    let has_table = |name: &str| {
+        con.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+            [name],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    };
+
+    let until = until_ms.unwrap_or(i64::MAX);
+    let mut items = Vec::new();
+
+    if has_table("session_v2") && has_table("session_message") {
+        let mut stmt = con
+            .prepare(
+                "SELECT m.id, m.session_id, m.time_created, m.data, s.directory \
+                 FROM session_message m \
+                 JOIN session_v2 s ON s.id = m.session_id \
+                 WHERE m.type = 'assistant' AND m.time_created >= ?1 AND m.time_created < ?2",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([since_ms, until], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .ok()?;
+        for (mid, sid, ts, raw, dir) in rows.flatten() {
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let tok = &data["tokens"];
+            let usage = Usage {
+                input_tokens: u(&tok["input"]),
+                output_tokens: u(&tok["output"]) + u(&tok["reasoning"]),
+                cache_read_tokens: u(&tok["cache"]["read"]),
+                cache_write_tokens: u(&tok["cache"]["write"]),
+                cost_usd: data["cost"].as_f64().unwrap_or(0.0),
+                credits: 0.0,
+            };
+            if usage_tokens(&usage) == 0 && usage.cost_usd == 0.0 {
+                continue;
+            }
+            let model = match (
+                data["model"]["providerID"].as_str().filter(|s| !s.is_empty()),
+                data["model"]["id"].as_str().filter(|s| !s.is_empty()),
+            ) {
+                (Some(p), Some(m)) => format!("{p}/{m}"),
+                (None, Some(m)) => m.to_string(),
+                _ => String::new(),
+            };
+            let proj_cwd = resolve_project_cwd(&normalize_cwd(&dir), wt_map);
+            items.push((
+                Rec {
+                    ts,
+                    model,
+                    usage,
+                    key: Some(mid),
+                    is_message: true,
+                },
+                proj_cwd,
+                sid,
+            ));
+        }
+        return Some(items);
+    }
+
+    if has_table("session") && has_table("message") {
+        let mut stmt = con
+            .prepare(
+                "SELECT m.id, m.session_id, m.time_created, m.data, s.directory \
+                 FROM message m \
+                 JOIN session s ON s.id = m.session_id \
+                 WHERE m.time_created >= ?1 AND m.time_created < ?2",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([since_ms, until], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .ok()?;
+        for (mid, sid, ts, raw, dir) in rows.flatten() {
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if data["role"].as_str() != Some("assistant") {
+                continue;
+            }
+            let tok = &data["tokens"];
+            let usage = Usage {
+                input_tokens: u(&tok["input"]),
+                output_tokens: u(&tok["output"]) + u(&tok["reasoning"]),
+                cache_read_tokens: u(&tok["cache"]["read"]),
+                cache_write_tokens: u(&tok["cache"]["write"]),
+                cost_usd: data["cost"].as_f64().unwrap_or(0.0),
+                credits: 0.0,
+            };
+            if usage_tokens(&usage) == 0 && usage.cost_usd == 0.0 {
+                continue;
+            }
+            let model = match (
+                data["providerID"].as_str().filter(|s| !s.is_empty()),
+                data["modelID"].as_str().filter(|s| !s.is_empty()),
+            ) {
+                (Some(p), Some(m)) => format!("{p}/{m}"),
+                (None, Some(m)) => m.to_string(),
+                _ => String::new(),
+            };
+            let proj_cwd = resolve_project_cwd(&normalize_cwd(&dir), wt_map);
+            items.push((
+                Rec {
+                    ts,
+                    model,
+                    usage,
+                    key: Some(mid),
+                    is_message: true,
+                },
+                proj_cwd,
+                sid,
+            ));
+        }
+        return Some(items);
+    }
+
+    None
+}
+
 pub fn usage(store: &Store, q: &UsageQuery) -> anyhow::Result<Value> {
-    let sources: [(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile); 4] = [
+    let sources: [(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile); 5] = [
         ("claude", crate::history::claude_roots(), parse_claude),
         ("codex", crate::history::codex_roots(), parse_codex),
         ("qoder", crate::history::qoder_roots(), parse_qoder),
         ("codebuddy", vec![crate::history::codebuddy_root()], parse_codebuddy),
+        ("pi", vec![crate::history::pi_sessions_root()], parse_pi),
     ];
     let agy_root = crate::history::antigravity_brain_root();
-    usage_with_sources_and_agy(store, q, now_ms(), &sources, Some(&agy_root))
+    let opencode_db = crate::adapters::acp::opencode::opencode_db_path();
+    usage_with_sources_and_extras(store, q, now_ms(), &sources, Some(&agy_root), opencode_db.as_deref())
 }
 
 #[cfg(test)]
@@ -994,12 +1237,24 @@ fn collect_tool_records(
     }
 }
 
+#[cfg(test)]
 fn usage_with_sources_and_agy(
     store: &Store,
     q: &UsageQuery,
     now: i64,
     sources: &[(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile)],
     agy_brain_root: Option<&Path>,
+) -> anyhow::Result<Value> {
+    usage_with_sources_and_extras(store, q, now, sources, agy_brain_root, None)
+}
+
+fn usage_with_sources_and_extras(
+    store: &Store,
+    q: &UsageQuery,
+    now: i64,
+    sources: &[(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile)],
+    agy_brain_root: Option<&Path>,
+    opencode_db: Option<&Path>,
 ) -> anyhow::Result<Value> {
     let (since_ms, until_ms, range_val) = resolve_range(q, now);
     let want_cwd = q
@@ -1118,6 +1373,24 @@ fn usage_with_sources_and_agy(
         }
     }
 
+    if let Some(db_path) = opencode_db.filter(|p| p.is_file()) {
+        if let Some(items) = read_opencode_db_usage(db_path, since_ms, until_ms, &wt_map) {
+            from_logs.push("opencode");
+            collect_tool_records(
+                "opencode",
+                items,
+                since_ms,
+                until_ms,
+                want_cwd.as_deref(),
+                q.tz_offset_min,
+                &mut agg,
+                &mut project_weights,
+                &mut active_sessions,
+                &mut messages,
+            );
+        }
+    }
+
     // Yi Console's own records: for tools whose logs already include tokens and credits, take only cost (Claude);
     // for Antigravity, skip rows starting within transcript log coverage and retain earlier rows without local
     // transcript tokens; take everything for Kiro / Cursor.
@@ -1138,7 +1411,8 @@ fn usage_with_sources_and_agy(
             from_logs.contains(&row.tool.as_str())
         };
         if covered_by_logs {
-            if row.usage.cost_usd == 0.0 || !cwd_matches {
+            // OpenCode and Pi logs already record USD cost directly; skip usage_log cost to avoid double counting.
+            if matches!(row.tool.as_str(), "opencode" | "pi") || row.usage.cost_usd == 0.0 || !cwd_matches {
                 continue;
             }
             let us = Usage {
@@ -1919,6 +2193,119 @@ mod tests {
         assert_eq!(v_day2_alpha["totals"]["antigravity"]["outputTokens"].as_u64(), Some(10));
         assert_eq!(v_day2_alpha["summary"]["sessions"].as_u64(), Some(1));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_jsonl_usage_parses_tokens_and_cost() {
+        let text = concat!(
+            r#"{"type":"session","version":3,"id":"pi-s1","timestamp":"2026-12-11T07:00:00.000Z","cwd":"/repo/pi"}"#, "\n",
+            r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-11T07:00:02.000Z","message":{"role":"assistant","provider":"openai","model":"gpt-6.2-sol","usage":{"input":1000,"output":250,"cacheRead":400,"cacheWrite":50,"cost":{"total":0.015}},"timestamp":1796972402000}}"#, "\n",
+            r#"{"type":"usage","id":"u1","parentId":"m1","timestamp":"2026-12-11T07:00:05.000Z","kind":"cache_warm","provider":"openai","model":"gpt-6.2-sol","usage":{"input":0,"output":0,"cacheRead":500,"cacheWrite":0,"cost":{"total":0.001}}}"#, "\n",
+        );
+        let pf = parse_pi(text, "fallback");
+        assert_eq!(pf.cwd, "/repo/pi");
+        assert_eq!(pf.session_id, "pi-s1");
+        assert_eq!(pf.recs.len(), 2);
+        assert_eq!(pf.recs[0].model, "openai/gpt-6.2-sol");
+        assert_eq!(pf.recs[0].usage.input_tokens, 1000);
+        assert_eq!(pf.recs[0].usage.output_tokens, 250);
+        assert_eq!(pf.recs[0].usage.cache_read_tokens, 400);
+        assert_eq!(pf.recs[0].usage.cache_write_tokens, 50);
+        assert!((pf.recs[0].usage.cost_usd - 0.015).abs() < 1e-6);
+        assert_eq!(pf.recs[0].key.as_deref(), Some("pi:1796972402000:m1"));
+        assert_eq!(pf.recs[1].key.as_deref(), Some("pi:1796972405000:u1"));
+        assert!(pf.recs[0].is_message);
+        assert!(!pf.recs[1].is_message);
+    }
+
+    #[test]
+    fn pi_jsonl_usage_avoids_cross_session_short_id_collision_while_deduping_forks() {
+        let root = test_dir("pi-dedupe");
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let f1 = sessions.join("s1.jsonl");
+        let f2 = sessions.join("s2.jsonl");
+        let f_fork = sessions.join("s1_fork.jsonl");
+        let s1_line = r#"{"type":"message","id":"deadbeef","parentId":null,"timestamp":"2026-12-11T07:00:02.000Z","message":{"role":"assistant","provider":"openai","model":"gpt-6.2-sol","usage":{"input":100,"output":20,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.01}},"timestamp":1796972402000}}"#;
+        let s2_line = r#"{"type":"message","id":"deadbeef","parentId":null,"timestamp":"2026-12-11T08:00:02.000Z","message":{"role":"assistant","provider":"openai","model":"gpt-6.2-sol","usage":{"input":200,"output":30,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.02}},"timestamp":1796976002000}}"#;
+        std::fs::write(
+            &f1,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-1\",\"cwd\":\"/repo/pi\"}}\n{s1_line}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &f2,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-2\",\"cwd\":\"/repo/pi\"}}\n{s2_line}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &f_fork,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-1-fork\",\"cwd\":\"/repo/pi\"}}\n{s1_line}\n"
+            ),
+        )
+        .unwrap();
+
+        let store = Store::open(&root.join("yi.db")).unwrap();
+        let q = UsageQuery { all: true, ..Default::default() };
+        let sources: &[(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile)] =
+            &[("pi", vec![sessions], parse_pi)];
+        let v = usage_with_sources_and_extras(&store, &q, 1796980000000, sources, None, None).unwrap();
+        assert_eq!(v["totals"]["pi"]["inputTokens"].as_u64(), Some(300));
+        assert_eq!(v["totals"]["pi"]["outputTokens"].as_u64(), Some(50));
+        assert!((v["totals"]["pi"]["costUsd"].as_f64().unwrap() - 0.03).abs() < 1e-6);
+        assert_eq!(v["summary"]["messages"].as_u64(), Some(2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opencode_v2_sqlite_usage_aggregates_without_double_counting() {
+        let root = test_dir("opencode-db");
+        let db = root.join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        let ts = 1796973380000i64;
+        con.execute_batch(&format!(
+            r#"
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL);
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+            INSERT INTO session_v2 VALUES ('ses_1', '/repo/oc');
+            INSERT INTO session_message VALUES ('m1', 'ses_1', 'assistant', {ts}, '{{"model":{{"id":"deepseek-v4.1-flash-free","providerID":"opencode"}},"cost":0.02,"tokens":{{"input":300,"output":40,"reasoning":10,"cache":{{"read":100,"write":5}}}}}}');
+            "#
+        ))
+        .unwrap();
+        drop(con);
+
+        let store = Store::open(&root.join("yi.db")).unwrap();
+        store
+            .log_usage(
+                "s-oc",
+                "opencode",
+                ts,
+                &Usage {
+                    input_tokens: 300,
+                    output_tokens: 50,
+                    cache_read_tokens: 100,
+                    cache_write_tokens: 5,
+                    cost_usd: 0.02,
+                    credits: 0.0,
+                },
+                "/repo/oc",
+                "opencode/deepseek-v4.1-flash-free",
+                "ses_1",
+            )
+            .unwrap();
+        let q = UsageQuery { all: true, ..Default::default() };
+        let v = usage_with_sources_and_extras(&store, &q, ts + 60_000, &[], None, Some(&db)).unwrap();
+        assert_eq!(v["totals"]["opencode"]["inputTokens"].as_u64(), Some(300));
+        assert_eq!(v["totals"]["opencode"]["outputTokens"].as_u64(), Some(50));
+        assert_eq!(v["totals"]["opencode"]["cacheReadTokens"].as_u64(), Some(100));
+        assert_eq!(v["totals"]["opencode"]["cacheWriteTokens"].as_u64(), Some(5));
+        assert!((v["totals"]["opencode"]["costUsd"].as_f64().unwrap() - 0.02).abs() < 1e-6);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

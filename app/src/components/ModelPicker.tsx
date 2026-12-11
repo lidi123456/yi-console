@@ -29,6 +29,7 @@ function modelLabel(current: string | null | undefined, models: ModelOption[]) {
 
 const EFFORT_KEYS = {
   none: 'effortNone',
+  off: 'effortNone',
   'extra-high': 'effortExtraHigh',
   minimal: 'effortMinimal',
   low: 'effortLow',

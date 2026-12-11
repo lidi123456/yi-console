@@ -1,7 +1,7 @@
 import { isHostSession, type HistoryEntry, type SessionInfo, type ToolKind } from './types.ts';
 
-export const HISTORY_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'];
-export const LOCAL_HISTORY_TOOLS: ToolKind[] = ['claude', 'codex', 'kiro', 'cursor'];
+export const HISTORY_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
+export const LOCAL_HISTORY_TOOLS: ToolKind[] = ['claude', 'codex', 'kiro', 'cursor', 'opencode', 'pi'];
 
 export type HistoryRange = '7d' | '30d' | 'all';
 

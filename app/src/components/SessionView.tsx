@@ -403,7 +403,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
     return s;
   }, [data.events, data.events.length]);
 
-  const hideCompactCmd = info?.tool === 'claude' || info?.tool === 'codex' || info?.tool === 'cursor' || info?.tool === 'antigravity';
+  const hideCompactCmd = info?.tool === 'claude' || info?.tool === 'codex' || info?.tool === 'cursor' || info?.tool === 'antigravity' || info?.tool === 'pi';
   const prompts = useMemo(
     () =>
       buildPromptEntries(data.userMessages, loadedUserSeqs, hideCompactCmd, {

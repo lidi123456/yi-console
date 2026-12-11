@@ -23,6 +23,8 @@ export function permModes(tool: ToolKind, mode: SessionMode) {
     qoder: ['default', 'acceptEdits', 'bypass'],
     codebuddy: ['default', 'acceptEdits', 'plan', 'bypass'],
     antigravity: ['default', 'acceptEdits', 'auto', 'plan', 'bypass'],
+    opencode: mode === 'structured' ? ['default', 'acceptEdits', 'plan', 'bypass'] : ['default', 'bypass'],
+    pi: mode === 'structured' ? ['default', 'acceptEdits', 'plan', 'bypass'] : ['default', 'plan'],
     shell: [],
     files: [],
     browser: [],

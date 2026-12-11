@@ -20,7 +20,7 @@ export interface PlanState {
 }
 
 /** These tool calls are shown by the task list instead (failed ones are shown as usual) */
-export const PLAN_TOOLS = new Set(['TodoWrite', 'todo_list', 'TaskCreate', 'TaskUpdate']);
+export const PLAN_TOOLS = new Set(['TodoWrite', 'todowrite', 'todo_list', 'TaskCreate', 'TaskUpdate']);
 
 type Rec = Record<string, unknown>;
 
@@ -85,6 +85,16 @@ export class PlanTracker {
         if (this.plan?.sessionScoped && (e.name === 'TaskCreate' || e.name === 'TaskUpdate')) return false;
         const input = (e.input && typeof e.input === 'object' ? e.input : {}) as Rec;
         this.calls.set(e.id, { name: e.name, input });
+        if (e.name === 'todowrite' && Array.isArray(input.todos)) {
+          const entries = (input.todos as Rec[])
+            .map((x) => ({
+              content: str(x.content),
+              status: str(x.status || 'pending').toLowerCase(),
+            }))
+            .filter((x) => x.content && x.status !== 'cancelled');
+          this.plan = entries.length ? { entries } : null;
+          return true;
+        }
         if (e.name !== 'TaskUpdate') return false;
         // Status updates don't wait for the result: for a missing number the result is "Task #N not found", and it isn't found here either, so it's naturally ignored
         const t = this.tasks.get(str(input.taskId));

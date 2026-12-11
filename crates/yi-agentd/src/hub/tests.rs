@@ -1958,6 +1958,32 @@ async fn side_chat_native_fork_eligibility_and_session_mcp_family_isolation() {
     diff_acc.account_id = Some("acc-2".into());
     assert!(hub.can_native_fork_side(&diff_acc).is_none());
 
+    // Pi supports native `--fork` side chats as well
+    {
+        let prt = hub.get("parent").unwrap();
+        let mut pinfo = prt.info.lock().unwrap();
+        pinfo.tool = ToolKind::Pi;
+        pinfo.external_id = Some("pi-parent-uuid".into());
+        pinfo.account_id = None;
+        hub.store.save_session(&pinfo).unwrap();
+    }
+    let mut pi_side = side_info.clone();
+    pi_side.tool = ToolKind::Pi;
+    pi_side.account_id = None;
+    assert_eq!(
+        hub.can_native_fork_side(&pi_side),
+        Some(("parent".into(), "pi-parent-uuid".into()))
+    );
+    // Restore parent back to Claude for subsequent assertions
+    {
+        let prt = hub.get("parent").unwrap();
+        let mut pinfo = prt.info.lock().unwrap();
+        pinfo.tool = ToolKind::Claude;
+        pinfo.external_id = Some("claude-parent-uuid".into());
+        pinfo.account_id = Some("acc-1".into());
+        hub.store.save_session(&pinfo).unwrap();
+    }
+
     // Populate parent + unrelated sessions and verify yi_session MCP gateway
     let long_reply = format!("HEAD_{}_TAIL", "a".repeat(500));
     let seq_user = hub.emit_returning_seq("parent", 0, EventBody::UserMessage {

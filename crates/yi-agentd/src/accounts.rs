@@ -600,7 +600,7 @@ impl AccountManager {
                 supports_device_auth: false,
                 supports_interactive_login: false,
             },
-            ToolKind::Shell | ToolKind::Files | ToolKind::Browser => ToolCapabilities {
+            ToolKind::Opencode | ToolKind::Pi | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => ToolCapabilities {
                 oauth_isolation: AccountIsolation::HostActive,
                 supports_oauth: false,
                 supports_api_key: false,
@@ -2826,7 +2826,7 @@ impl AccountManager {
             ToolKind::Codex => {
                 add(&mut res, ".codex/auth.json");
             }
-            ToolKind::Shell | ToolKind::Files | ToolKind::Browser => {}
+            ToolKind::Opencode | ToolKind::Pi | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => {}
         }
         res
     }

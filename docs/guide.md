@@ -29,21 +29,23 @@ English: [User guide](guide.en.md)
 | Qoder | `qodercli` 已登录（执行 `qodercli login`）。安装脚本放在 `~/.qoder/bin/qodercli/`，不在 PATH 里也能找到 |
 | CodeBuddy | `codebuddy`（npm 包 `@tencent-ai/codebuddy-code`）已登录：运行一次 `codebuddy`，输入 `/login` |
 | Antigravity | `agy` 已登录：运行一次 `agy`；SSH 远程主机上没有浏览器，执行 `agy acp --login` 粘贴验证码。Windows 安装脚本放在 `%LOCALAPPDATA%\agy\bin`，不在 PATH 里也能找到 |
+| OpenCode | `opencode` 已安装（`opencode auth login` 或在交互界面 `/connect` 登录，也可直接使用内置免费模型）；默认安装目录 `~/.opencode/bin` 不在 PATH 里也能找到 |
+| Pi | `pi`（`@earendil-works/pi-coding-agent`）已安装并配置供应商凭证（`pi auth login <provider>` 或环境变量 API Key） |
 
 yi-agentd 会读取登录 shell 的 PATH，并检查常见的安装目录。仍然找不到时，在主机设置里填写完整路径，或者设置环境变量 `YI_CONSOLE_PATH` 追加搜索目录。
 
 各工具在对话模式下支持的功能：
 
-| 功能 | Claude Code | Codex | Cursor | Kiro | Qoder | CodeBuddy | Antigravity |
-|---|---|---|---|---|---|---|---|
-| 会话中切换模型 | ✓ | ✓（下一回合生效） | ✓ | ✓ | ✓ | ✓ | ✓ |
-| 思考等级 | ✓（立即生效） | ✓（下一回合生效） | — | — | — | — | ✓（下一回合生效） |
-| 图片输入（单张 ≤ 5MB，png/jpeg/gif/webp） | ✓ | ✓ | ✓ | 看工具是否声明支持 | ✓ | ✓ | ✓ |
-| 上下文占用 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — |
-| 审批模式 | 全部 | 全部 | 默认 / 自动接受编辑 / 只读规划 / 全部放行 | 同 Cursor | 没有只读规划 | 同 Cursor | 全部（自动审批用工具自己的 auto 模式；子 agent 要执行命令时只有全部放行不会卡住，见下） |
-| 账号额度（用量统计页） | 5 小时 / 每周窗口 | 5 小时 / 每周窗口 | 套餐内、Auto、API 用量和按量付费（同 cursor-agent 的 `/usage`） | 套餐用量 | 套餐积分、增购与专属资源包 | 套餐积分与平台奖励积分 | 按模型组的 5 小时 / 每周窗口，AI 积分 |
-| 用量统计的 token 来源 | 工具自己的日志（终端里直接用的也算） | 工具自己的日志（终端里直接用的也算） | Yi Console 会话 | Yi Console 会话 | 工具自己的日志（按 credits 计） | 工具自己的日志（token + credits） | Yi Console 会话 |
-| 导入历史会话 | ✓ | ✓ | ✓ | ✓ | ✓（可直接查看） | ✓（继续会话后查看） | ✓（继续会话后查看） |
+| 功能 | Claude Code | Codex | Cursor | Kiro | Qoder | CodeBuddy | Antigravity | OpenCode | Pi |
+|---|---|---|---|---|---|---|---|---|---|
+| 会话中切换模型 | ✓ | ✓（下一回合生效） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| 思考等级 | ✓（立即生效） | ✓（下一回合生效） | — | — | — | — | ✓（下一回合生效） | — | ✓（下一回合生效） |
+| 图片输入（单张 ≤ 5MB，png/jpeg/gif/webp） | ✓ | ✓ | ✓ | 看工具是否声明支持 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| 上下文占用 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| 审批模式 | 全部 | 全部 | 默认 / 自动接受编辑 / 只读规划 / 全部放行 | 同 Cursor | 没有只读规划 | 同 Cursor | 全部（自动审批用工具自己的 auto 模式；子 agent 要执行命令时只有全部放行不会卡住，见下） | 同 Cursor | 同 Cursor（通过内置扩展实时拦截） |
+| 账号额度（用量统计页） | 5 小时 / 每周窗口 | 5 小时 / 每周窗口 | 套餐内、Auto、API 用量和按量付费（同 cursor-agent 的 `/usage`） | 套餐用量 | 套餐积分、增购与专属资源包 | 套餐积分与平台奖励积分 | 按模型组的 5 小时 / 每周窗口，AI 积分 | —（多供应商模式） | —（多供应商模式） |
+| 用量统计的 token 来源 | 工具自己的日志（终端里直接用的也算） | 工具自己的日志（终端里直接用的也算） | Yi Console 会话 | Yi Console 会话 | 工具自己的日志（按 credits 计） | 工具自己的日志（token + credits） | 工具自己的日志（旧会话回退数据库） | 工具本地数据库 `opencode.db`（含费用） | 工具自己的日志（含费用） |
+| 导入历史会话 | ✓ | ✓ | ✓ | ✓ | ✓（可直接查看） | ✓（继续会话后查看） | ✓（继续会话后查看） | ✓（可直接查看） | ✓（可直接查看） |
 
 Codex 和 Antigravity 的子 agent 跟 Claude Code 的后台任务一样处理：主 agent 回复完，这一轮就结束，可以接着对话；还在跑的子 agent 显示在输入框上方的后台任务栏里，可以单独停止。子 agent 的工具调用带「子 agent」标记，它的最后回复显示在启动它的那一步里，做完时对话里会留一行提示。Antigravity 收到子 agent 的汇报后会自己接着回复；Codex 不会，需要你再发一条消息让它继续。
 

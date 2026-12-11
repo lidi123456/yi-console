@@ -155,6 +155,35 @@ pub fn interactive_args(spec: &StartSpec) -> Vec<String> {
                 _ => {}
             }
         }
+        ToolKind::Opencode => {
+            // OpenCode v2 interactive TUI takes --session and --auto; model/agent switches happen inside the TUI
+            if let Some(r) = &spec.resume {
+                a.extend(["--session".into(), r.clone()]);
+            }
+            if spec.permission_mode == "bypass" {
+                a.push("--auto".into());
+            }
+        }
+        ToolKind::Pi => {
+            if let Some(r) = &spec.resume {
+                if let Some(path) = crate::history::session_file(ToolKind::Pi, r) {
+                    a.extend(["--session".into(), path.to_string_lossy().into_owned()]);
+                } else {
+                    a.extend(["--session".into(), r.clone()]);
+                }
+            } else if let Some(id) = &spec.session_id {
+                a.extend(["--session-id".into(), id.clone()]);
+            }
+            if let Some(m) = model {
+                a.extend(["--model".into(), m.clone()]);
+            }
+            if let Some(e) = spec.effort.as_ref().filter(|e| !e.is_empty()) {
+                a.extend(["--thinking".into(), e.clone()]);
+            }
+            if spec.permission_mode == "plan" {
+                a.extend(["--tools".into(), "read,grep,find,ls".into()]);
+            }
+        }
         ToolKind::Shell => {
             if let Some(c) = spec.command.as_ref().filter(|c| !c.trim().is_empty()) {
                 if cfg!(windows) {

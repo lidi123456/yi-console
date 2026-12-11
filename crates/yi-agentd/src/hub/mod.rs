@@ -684,6 +684,12 @@ pub fn permission_modes(tool: ToolKind, mode: SessionMode) -> &'static [&'static
         (Codebuddy, _) => &["default", "acceptEdits", "plan", "bypass"],
         // Antigravity's own modes (default / accept-edits / auto / plan), allow-all answers every request
         (Antigravity, _) => &["default", "acceptEdits", "auto", "plan", "bypass"],
+        // OpenCode: ACP supports build/plan + approval modes; interactive TUI supports default / --auto
+        (Opencode, Structured) => &["default", "acceptEdits", "plan", "bypass"],
+        (Opencode, Terminal) => &["default", "bypass"],
+        // Pi: RPC mode uses our built-in extension tool_call hook for all four modes; terminal mode supports default / --tools read-only plan
+        (Pi, Structured) => &["default", "acceptEdits", "plan", "bypass"],
+        (Pi, Terminal) => &["default", "plan"],
         (Shell | Files | Browser, _) => &[],
     }
 }
@@ -1761,7 +1767,12 @@ impl Hub {
         // for those that aren't (ACP tools), let the tool replay it on session/load
         let mut replay = p.resume_id.is_some();
         if let Some(rid) = &p.resume_id {
-            if mode == SessionMode::Structured && matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder) {
+            if mode == SessionMode::Structured
+                && matches!(
+                    tool,
+                    ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder | ToolKind::Opencode | ToolKind::Pi
+                )
+            {
                 if let Ok(evs) = crate::history::read_in(tool, rid, target_dir.as_deref()) {
                     for ev in evs {
                         self.emit(&info.id, 0, ev);
@@ -2587,7 +2598,10 @@ impl Hub {
             && info.tool != ToolKind::Shell
             && info.external_id.is_some()
             && (info.last_seq == 0
-                || (!matches!(info.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder)
+                || (!matches!(
+                    info.tool,
+                    ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder | ToolKind::Opencode | ToolKind::Pi
+                )
                     && self.store.count_user_messages(&info.id).is_ok_and(|n| n == 0)))
     }
 
@@ -2674,7 +2688,7 @@ impl Hub {
         }
         let cur = rt.info.lock().unwrap().clone();
         let tool = cur.tool;
-        let offline = matches!(tool, ToolKind::Claude | ToolKind::Codex);
+        let offline = matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Opencode | ToolKind::Pi);
         let history = |ext: &Option<String>| ext.as_deref().and_then(|e| crate::history::read(tool, e).ok());
         let mut import = vec![];
         let mut skip = 0;
@@ -2916,7 +2930,7 @@ impl Hub {
         let launched = rt.proc.lock().unwrap().launched_mode.clone();
         let restart = match info.tool {
             ToolKind::Claude => mode == "bypass" && launched != "bypass",
-            ToolKind::Antigravity => (mode == "bypass") != (launched == "bypass"),
+            ToolKind::Antigravity | ToolKind::Opencode => (mode == "bypass") != (launched == "bypass"),
             _ => false,
         };
         if restart {
@@ -3748,7 +3762,10 @@ impl Hub {
         };
 
         let offline_evs = if mode == SessionMode::Structured
-            && matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder)
+            && matches!(
+                tool,
+                ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder | ToolKind::Opencode | ToolKind::Pi
+            )
         {
             let ext_clone = ext_id.clone();
             let td_clone = target_dir.clone();
@@ -4647,6 +4664,8 @@ fn display_name(info: &SessionInfo) -> String {
         ToolKind::Qoder => "Qoder",
         ToolKind::Codebuddy => "CodeBuddy",
         ToolKind::Antigravity => "Antigravity",
+        ToolKind::Opencode => "OpenCode",
+        ToolKind::Pi => "Pi",
         ToolKind::Shell => "Terminal",
         ToolKind::Files => "Files",
         ToolKind::Browser => "Web Browser",

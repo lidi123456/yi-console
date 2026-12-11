@@ -201,7 +201,7 @@ impl Hub {
             if i.mode == SessionMode::Terminal {
                 return Err(AppError::unsupported("model.terminalNoEffort", "Changing thinking effort is not supported in terminal mode").into());
             }
-            if !matches!(i.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity) {
+            if !matches!(i.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Pi) {
                 return Err(AppError::unsupported(
                     "model.toolNoEffort",
                     format!("{} does not support adjusting thinking effort", i.tool.as_str()),
@@ -512,7 +512,7 @@ pub(super) fn sanitize_effort(
     models: &[ModelOption],
 ) -> Option<String> {
     let effort = effort.filter(|e| !e.is_empty())?;
-    if !matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity) {
+    if !matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Pi) {
         return None;
     }
     let Some(opt) = find_model_option(model, models) else {

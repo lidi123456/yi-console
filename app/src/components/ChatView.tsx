@@ -728,7 +728,7 @@ function toolName(name: string, input?: unknown) {
   if (n === 'search_web') return 'Web Search';
   if (n === 'grep_search') return 'Grep';
   if (n === 'find_by_name') return 'Glob';
-  if (n === 'list_dir' || n === 'ls') return 'LS';
+  if (n === 'list_dir' || n === 'ls' || n === 'list') return 'LS';
   if (['read', 'view'].some((x) => n.includes(x))) return 'Read';
   if (n === 'grep') return 'Grep';
   if (n === 'glob') return 'Glob';
@@ -738,7 +738,7 @@ function toolName(name: string, input?: unknown) {
   if (n === 'task' || n === 'agent' || n === 'invoke_subagent' || n === 'dispatch_agent' || n === 'subagent' || n === 'delegate' || n === 'spawn_agent') return 'Task';
   if (n === 'swarm') return 'Task';
   if (n === 'send_message' && input && typeof input === 'object' && ('Recipient' in input || 'recipient' in input)) return 'Task';
-  if (n === 'ask_question' || n === 'run ask_question' || n === 'askuserquestion' || n === 'request_user_input') return 'AskUserQuestion';
+  if (n === 'ask_question' || n === 'run ask_question' || n === 'askuserquestion' || n === 'request_user_input' || n === 'question') return 'AskUserQuestion';
   if (n.includes('todo')) return t('todo');
   if (n === 'delete') return 'Delete';
   if (n === 'move') return 'Move';
@@ -933,8 +933,11 @@ function parseOutput(raw: string): ParsedOut {
   }
   if (typeof v === 'string') {
     // A failed Kiro command only returns one line, "exit code: N"
-    const ec = /^exit code: (\d+)\s*/.exec(v);
+    const ec = /^exit code: (-?\d+)\s*/.exec(v);
     if (ec) return { text: v.slice(ec[0].length), exitCode: +ec[1] };
+    // OpenCode appends a trailing "exit code: N" line on non-zero shell exits
+    const tailEc = /(?:^|\n)exit code: (-?\d+)\s*$/.exec(v);
+    if (tailEc) return { text: v.slice(0, tailEc.index), exitCode: +tailEc[1] };
     // Claude's Grep / Glob: no results, or "Found N files" at the start in files_with_matches mode
     if (/^No (files|matches) found/i.test(v)) return { text: v, count: 0 };
     const m = /^Found (\d+) (files?|matches?|lines?)/i.exec(v);
@@ -2796,7 +2799,7 @@ export const ChatView = memo(function ChatView({
   /** True when rendering inside a subagent inspector pane (disables nested subagent jumps and redundant subagent badges) */
   inSubagentView?: boolean;
 }) {
-  const hideCompactCmd = info?.tool === 'claude' || info?.tool === 'codex' || info?.tool === 'cursor' || info?.tool === 'antigravity';
+  const hideCompactCmd = info?.tool === 'claude' || info?.tool === 'codex' || info?.tool === 'cursor' || info?.tool === 'antigravity' || info?.tool === 'pi';
   const [, lang] = useLang();
   const [copiedUserKey, setCopiedUserKey] = useState<string | null>(null);
   const [rewindTarget, setRewindTarget] = useState<RewindTarget | null>(null);

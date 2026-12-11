@@ -266,6 +266,8 @@ pub(crate) fn scan_tool_skills_with_home(
         ToolKind::Qoder => &[".qoder/skills", ".agents/skills"],
         ToolKind::Codebuddy => &[".codebuddy/skills", ".agents/skills"],
         ToolKind::Antigravity => &[".agents/skills", ".agent/skills"],
+        ToolKind::Opencode => &[".opencode/skills", ".claude/skills", ".agents/skills"],
+        ToolKind::Pi => &[".pi/skills", ".agents/skills"],
         ToolKind::Codex | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => return vec![],
     };
 
@@ -313,6 +315,29 @@ pub(crate) fn scan_tool_skills_with_home(
         }
         ToolKind::Antigravity => {
             user_dirs.push(host_home.join(".gemini").join("config").join("skills"));
+        }
+        ToolKind::Opencode => {
+            if let Ok(cfg) = std::env::var("OPENCODE_CONFIG_DIR") {
+                if !cfg.trim().is_empty() {
+                    user_dirs.push(PathBuf::from(cfg).join("skills"));
+                }
+            }
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                if !xdg.trim().is_empty() {
+                    user_dirs.push(PathBuf::from(xdg).join("opencode").join("skills"));
+                }
+            }
+            user_dirs.push(host_home.join(".config").join("opencode").join("skills"));
+            user_dirs.push(host_home.join(".agents").join("skills"));
+        }
+        ToolKind::Pi => {
+            if let Ok(agent_dir) = std::env::var("PI_CODING_AGENT_DIR") {
+                if !agent_dir.trim().is_empty() {
+                    user_dirs.push(PathBuf::from(agent_dir).join("skills"));
+                }
+            }
+            user_dirs.push(host_home.join(".pi").join("agent").join("skills"));
+            user_dirs.push(host_home.join(".agents").join("skills"));
         }
         ToolKind::Codex | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => {}
     }

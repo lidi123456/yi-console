@@ -2,7 +2,7 @@
 
 [中文](mcp.md)
 
-Configure external tools once under **MCP servers** in host settings for Claude Code, Codex, Cursor, Kiro, Qoder, CodeBuddy, and Antigravity chat sessions. Commands execute on the session host, independently of the client platform and the Windows-only Computer Use gateway. Terminal sessions retain each CLI's original configuration.
+Configure external tools once under **MCP servers** in host settings for Claude Code, Codex, Cursor, Kiro, Qoder, CodeBuddy, Antigravity, OpenCode, and Pi chat sessions. Commands execute on the session host, independently of the client platform and the Windows-only Computer Use gateway. Terminal sessions retain each CLI's original configuration.
 
 ## Configuration
 
@@ -17,7 +17,8 @@ Environment and header values return as `********`. Saving those placeholders pr
 
 - Claude Code: process-scoped `--mcp-config`.
 - Codex: process-scoped `-c mcp_servers.<name>=...`.
-- Cursor, Kiro, Qoder, CodeBuddy, Antigravity: ACP `session/new` / `session/load` `mcpServers`.
+- Cursor, Kiro, Qoder, CodeBuddy, Antigravity, OpenCode: ACP `session/new` / `session/load` `mcpServers`.
+- Pi: session-scoped registration via a built-in extension calling Pi's native `pi.registerMcpServer`, leaving `~/.pi/agent/mcp.json` untouched.
 - HTTP requires compatible CLI transport support. ACP agents must advertise HTTP capability during initialization or the adapter reports an error. Header configuration does not perform remote OAuth sign-in.
 
 Global MCP files are not modified; existing CLI configuration remains in effect. Resolve name collisions by renaming the external server. `yi_computer_use` is reserved for the built-in desktop gateway. External MCP retains each provider's permission handling and does not inherit the desktop grant.

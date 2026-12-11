@@ -5420,4 +5420,256 @@ mod model_config_tests {
         assert_eq!(resp.tool_uses, Some(3));
         assert_eq!(resp.total_tokens, Some(1500));
     }
+
+    #[test]
+    fn opencode_v2_config_options_models_modes_and_usage() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = StartSpec {
+            tool: ToolKind::Opencode,
+            mode: SessionMode::Structured,
+            cwd: PathBuf::from("/tmp/repo"),
+            resume: None,
+            replay: false,
+            replay_skip: 0,
+            model: Some("opencode/deepseek-v4.1-flash-free".into()),
+            effort: None,
+            model_config_options: vec![],
+            permission_mode: "default".into(),
+            command: None,
+            program: PathBuf::from("opencode"),
+            extra_args: vec![],
+            mcp_servers: vec![],
+            mcp_fingerprint: String::new(),
+            allow_mcp: vec![],
+            system_prompt: None,
+            system_notice: false,
+            memory_prompt: None,
+            memory_notice: false,
+            cols: 80,
+            rows: 24,
+            tmux: None,
+            session_id: None,
+            env: Default::default(),
+            env_unset: vec![],
+            account_id: None,
+            data_dir: None,
+            auth_method: None,
+            account_handoff: None,
+            fork_session: false,
+            fork_fallback_handoff: None,
+        };
+        let mut st = State {
+            tool: Some(ToolKind::Opencode),
+            perm: "default".into(),
+            opencode: opencode::OpencodeState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let init_req = st.req(Pending::Init, "initialize", json!({}));
+        let init_id = init_req["id"].as_u64().unwrap();
+        let outs = handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "mcpCapabilities": {"http": true, "sse": false},
+                        "promptCapabilities": {"embeddedContext": true, "image": true},
+                        "sessionCapabilities": {"delete": {}, "list": {}, "resume": {}}
+                    },
+                    "authMethods": [{"id": "opencode-login", "name": "Login with opencode"}]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        assert!(st.image_ok);
+        assert!(st.can_resume);
+        assert!(st.auth_method.is_none(), "OpenCode must not auto-invoke authenticate");
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0]["method"], "session/new");
+        let sess_id = outs[0]["id"].as_u64().unwrap();
+
+        // Real OpenCode v2.5.1 session/new response using configOptions
+        let outs = handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": sess_id,
+                "result": {
+                    "sessionId": "ses_d9c0b55adffe6P8nuL3CuQvEk1",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "opencode/big-pickle",
+                            "options": [
+                                {"value": "opencode/big-pickle", "name": "OpenCode / Big Pickle"},
+                                {"value": "opencode/deepseek-v4.1-flash-free", "name": "OpenCode / DeepSeek V4.1 Flash Free"}
+                            ]
+                        },
+                        {
+                            "id": "mode",
+                            "name": "Session Mode",
+                            "category": "mode",
+                            "type": "select",
+                            "currentValue": "build",
+                            "options": [
+                                {"value": "build", "name": "Build"},
+                                {"value": "plan", "name": "Plan"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        assert!(st.opencode.config_model);
+        assert_eq!(st.plan_mode.as_deref(), Some("plan"));
+        assert_eq!(st.base_mode.as_deref(), Some("build"));
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0]["method"], "session/set_config_option");
+        assert_eq!(outs[0]["params"]["configId"], "model");
+        assert_eq!(outs[0]["params"]["value"], "opencode/deepseek-v4.1-flash-free");
+
+        // Shell tool non-zero exit appends `exit code: N`
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_1",
+                "name": "shell",
+                "title": "false",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"command": "false"}
+            }),
+        );
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_1",
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "err"}}],
+                "rawOutput": {"metadata": {"status": "completed", "exit": 2}}
+            }),
+        );
+
+        // Usage update (USD) + prompt completion usage
+        let p_req = prompt(&mut st, &em, &text_prompt("hi"));
+        let p_id = p_req["id"].as_u64().unwrap();
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "usage_update",
+                "used": 5113,
+                "size": 200000,
+                "cost": {"amount": 0.0125, "currency": "USD"}
+            }),
+        );
+        handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": p_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 4018, "outputTokens": 45, "totalTokens": 10207, "cachedReadTokens": 6144}
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(
+            &e.body,
+            EventBody::ToolResult { id, output, is_error: true } if id == "call_1" && output.contains("exit code: 2")
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            &e.body,
+            EventBody::Usage { usage }
+                if usage.input_tokens == 4018
+                    && usage.output_tokens == 45
+                    && usage.cache_read_tokens == 6144
+                    && (usage.cost_usd - 0.0125).abs() < 1e-6
+        )));
+        assert_eq!(
+            gateway_tool("yi_console_yi_call", Some("other"), "", &json!({})).as_deref(),
+            Some("mcp__yi_console__yi_call")
+        );
+    }
+
+    #[test]
+    fn opencode_resume_seeds_cost_watermark_from_db_and_loading_updates() {
+        let dir = std::env::temp_dir().join(format!("yi-oc-cost-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, cost REAL NOT NULL);
+            INSERT INTO session_v2 VALUES ('ses_resumed', 0.05);
+            "#,
+        )
+        .unwrap();
+        drop(con);
+
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            tool: Some(ToolKind::Opencode),
+            session_id: Some("ses_resumed".into()),
+            loading: true,
+            opencode: opencode::OpencodeState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        // Replayed usage_update during loading advances watermark without adding to turn_cost_usd
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "usage_update",
+                "used": 1000,
+                "size": 200000,
+                "cost": {"amount": 0.04, "currency": "USD"}
+            }),
+        );
+        assert!((st.opencode.seen_cost_usd - 0.04).abs() < 1e-6);
+        assert!((st.opencode.turn_cost_usd - 0.0).abs() < 1e-6);
+
+        // Resuming seeds from opencode.db (`0.05` > `0.04`)
+        st.loading = false;
+        opencode::seed_opencode_usage_from_db(&mut st, &db);
+        assert!((st.opencode.seen_cost_usd - 0.05).abs() < 1e-6);
+        assert!((st.opencode.turn_cost_usd - 0.0).abs() < 1e-6);
+
+        // Next turn reports cumulative `0.065`: only incremental `0.015` should be charged
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "usage_update",
+                "used": 2000,
+                "size": 200000,
+                "cost": {"amount": 0.065, "currency": "USD"}
+            }),
+        );
+        let u = opencode::take_opencode_prompt_usage(&mut st, &json!({})).unwrap();
+        assert!((u.cost_usd - 0.015).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

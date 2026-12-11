@@ -22,6 +22,8 @@ function formatHint(tool: ToolKind): string {
       return t('jsonlOneJsonObjectPer3');
     case 'codebuddy':
       return t('jsonlOneJsonObjectPer4');
+    case 'pi':
+      return t('jsonlOneJsonObjectPer5');
     default:
       return '';
   }
@@ -39,7 +41,7 @@ export const HANDOFF_VARS: [string, () => string][] = [
 ];
 
 /** Terminal-mode tools whose own log the daemon turns into a timeline for session_read (`history::read`) */
-const NATIVE_LOG_TOOLS: readonly ToolKind[] = ['claude', 'codex', 'qoder'];
+const NATIVE_LOG_TOOLS: readonly ToolKind[] = ['claude', 'codex', 'qoder', 'opencode', 'pi'];
 
 /** Whether session_read sees the whole original conversation, so the session-id template can be used */
 export function handoffViaSessionRead(info: SessionInfo): boolean {

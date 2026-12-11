@@ -47,6 +47,7 @@ pub(super) fn elicit_title(tool: ToolKind, msg: Option<&str>) -> (String, Option
             ToolKind::Kiro => "Kiro",
             ToolKind::Qoder => "Qoder",
             ToolKind::Codebuddy => "CodeBuddy",
+            ToolKind::Opencode => "OpenCode",
             _ => tool.as_str(),
         };
         (

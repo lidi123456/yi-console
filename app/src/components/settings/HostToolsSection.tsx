@@ -14,7 +14,7 @@ const tx = getT('hostTools');
 const tv = getT('settingsView');
 const ts = getT('settingsSpace');
 
-const AI_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'];
+const AI_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
 const ALL_TOOLS: ToolKind[] = [...AI_TOOLS, 'shell'];
 
 function HostOffline({ host }: { host?: HostEntry }) {

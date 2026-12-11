@@ -45,7 +45,12 @@ impl Hub {
     pub async fn guess_terminal_session(&self, id: &str) {
         let Ok(rt) = self.get(id) else { return };
         let info = rt.info.lock().unwrap().clone();
-        if info.mode != SessionMode::Terminal || !matches!(info.tool, ToolKind::Codex | ToolKind::Cursor | ToolKind::Kiro | ToolKind::Antigravity) {
+        if info.mode != SessionMode::Terminal
+            || !matches!(
+                info.tool,
+                ToolKind::Codex | ToolKind::Cursor | ToolKind::Kiro | ToolKind::Antigravity | ToolKind::Opencode
+            )
+        {
             return;
         }
         let own_runs = rt.proc.lock().unwrap().runs.clone();
@@ -69,7 +74,7 @@ impl Hub {
                 }));
             }
         }
-        let pick = if matches!(info.tool, ToolKind::Cursor | ToolKind::Antigravity) || own_runs.is_empty() {
+        let pick = if matches!(info.tool, ToolKind::Cursor | ToolKind::Antigravity | ToolKind::Opencode) || own_runs.is_empty() {
             if info.external_id.is_some() {
                 return;
             }

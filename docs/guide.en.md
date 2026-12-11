@@ -29,21 +29,23 @@ Install and log in to a tool on whichever machine you want to use it on:
 | Qoder | `qodercli` logged in (run `qodercli login`). The install script puts it in `~/.qoder/bin/qodercli/`; it's found even when that isn't on PATH |
 | CodeBuddy | `codebuddy` (npm package `@tencent-ai/codebuddy-code`) logged in: run `codebuddy` once and type `/login` |
 | Antigravity | `agy` signed in: run `agy` once; on an SSH host without a browser, run `agy acp --login` and paste the code. The Windows install script puts it in `%LOCALAPPDATA%\agy\bin`; it's found even when that isn't on PATH |
+| OpenCode | `opencode` installed (`opencode auth login` or `/connect`, or use built-in free models); `~/.opencode/bin` is detected automatically even when not on PATH |
+| Pi | `pi` (`@earendil-works/pi-coding-agent`) installed with provider credentials (`pi auth login <provider>` or provider API key env vars) |
 
 yi-agentd reads the PATH of your login shell and checks the usual install directories. If a tool still isn't found, enter its full path in the host settings, or set the `YI_CONSOLE_PATH` environment variable to add search directories.
 
 What each tool supports in chat mode:
 
-| Feature | Claude Code | Codex | Cursor | Kiro | Qoder | CodeBuddy | Antigravity |
-|---|---|---|---|---|---|---|---|
-| Switch model mid-session | ✓ | ✓ (from the next turn) | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Thinking level | ✓ (immediately) | ✓ (from the next turn) | — | — | — | — | ✓ (from the next turn) |
-| Image input (≤ 5 MB each, png/jpeg/gif/webp) | ✓ | ✓ | ✓ | if the tool declares support | ✓ | ✓ | ✓ |
-| Context usage | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — |
-| Permission modes | all | all | Default / Accept Edits / Plan / Bypass All | same as Cursor | no Plan | same as Cursor | all (Auto is the tool's own auto mode; only Bypass All lets subagents run commands without stalling, see below) |
-| Account quota (Usage Stats page) | 5-hour / weekly windows | 5-hour / weekly windows | included, Auto, API usage and on-demand (same as cursor-agent's `/usage`) | plan usage | plan credits, add-ons and dedicated packs | plan credits and bonus credits | 5-hour / weekly windows per model group, AI credits |
-| Token source for usage stats | the tool's own logs (direct terminal use counts too) | the tool's own logs (direct terminal use counts too) | Yi Console sessions | Yi Console sessions | the tool's own logs (counted in credits) | the tool's own logs (tokens + credits) | Yi Console sessions |
-| Import history sessions | ✓ | ✓ | ✓ | ✓ | ✓ (viewable right away) | ✓ (viewable after continuing) | ✓ (viewable after continuing) |
+| Feature | Claude Code | Codex | Cursor | Kiro | Qoder | CodeBuddy | Antigravity | OpenCode | Pi |
+|---|---|---|---|---|---|---|---|---|---|
+| Switch model mid-session | ✓ | ✓ (from the next turn) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Thinking level | ✓ (immediately) | ✓ (from the next turn) | — | — | — | — | ✓ (from the next turn) | — | ✓ (from the next turn) |
+| Image input (≤ 5 MB each, png/jpeg/gif/webp) | ✓ | ✓ | ✓ | if the tool declares support | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Context usage | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Permission modes | all | all | Default / Accept Edits / Plan / Bypass All | same as Cursor | no Plan | same as Cursor | all (Auto is the tool's own auto mode; only Bypass All lets subagents run commands without stalling, see below) | same as Cursor | same as Cursor (live hook via built-in extension) |
+| Account quota (Usage Stats page) | 5-hour / weekly windows | 5-hour / weekly windows | included, Auto, API usage and on-demand (same as cursor-agent's `/usage`) | plan usage | plan credits, add-ons and dedicated packs | plan credits and bonus credits | 5-hour / weekly windows per model group, AI credits | — (multi-provider) | — (multi-provider) |
+| Token source for usage stats | the tool's own logs (direct terminal use counts too) | the tool's own logs (direct terminal use counts too) | Yi Console sessions | Yi Console sessions | the tool's own logs (counted in credits) | the tool's own logs (tokens + credits) | the tool's own logs (older sessions fall back to DB) | local `opencode.db` (tokens + cost) | the tool's own logs (tokens + cost) |
+| Import history sessions | ✓ | ✓ | ✓ | ✓ | ✓ (viewable right away) | ✓ (viewable after continuing) | ✓ (viewable after continuing) | ✓ (viewable right away) | ✓ (viewable right away) |
 
 Codex and Antigravity subagents are handled like Claude Code's background tasks: the turn ends when the main agent finishes its reply, so you can keep talking, and subagents still running are listed in the background task bar above the input box, where each can be stopped. Their tool calls carry the "Subagent" tag, a subagent's last reply shows in the step that started it, and a line in the chat marks when it finished. Antigravity replies by itself once a subagent reports back; Codex doesn't, so send another message to have it carry on.
 

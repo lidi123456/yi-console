@@ -14,6 +14,8 @@ fn binary_names(kind: ToolKind) -> &'static [&'static str] {
         ToolKind::Qoder => &["qodercli"],
         ToolKind::Codebuddy => &["codebuddy", "cbc"],
         ToolKind::Antigravity => &["agy"],
+        ToolKind::Opencode => &["opencode"],
+        ToolKind::Pi => &["pi"],
         ToolKind::Shell | ToolKind::Files | ToolKind::Browser => &[],
     }
 }
@@ -69,6 +71,12 @@ pub fn fix_path() {
             home.join(".qoder").join("bin").join("qodercli"),
             // Antigravity CLI's install.ps1
             PathBuf::from(&local).join("agy").join("bin"),
+            // OpenCode's default install directory
+            home.join(".opencode").join("bin"),
+            PathBuf::from(&local).join("opencode"),
+            // Pi managed install directory
+            home.join(".pi").join("bin"),
+            PathBuf::from(&local).join("pi").join("bin"),
         ]
     } else {
         vec![
@@ -78,6 +86,8 @@ pub fn fix_path() {
             home.join(".cargo/bin"),
             home.join(".claude/local"),
             home.join(".qoder/bin/qodercli"),
+            home.join(".opencode/bin"),
+            home.join(".pi/bin"),
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/opt/homebrew/bin"),
         ]

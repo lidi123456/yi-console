@@ -7,7 +7,7 @@ import { askConfirm } from './Overlay';
 import { Segmented, Switch } from './settings/primitives';
 
 const t = getT('mcpSettings');
-const tools: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'];
+const tools: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
 export const blankMcpServer = (): McpServerConfig => ({
   name: '',
   enabled: true,

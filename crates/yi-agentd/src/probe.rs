@@ -686,8 +686,8 @@ impl AcpProbe {
         if self.sid.is_empty() {
             return Step::Done;
         }
-        // Every session Qoder (and Kiro v3) creates shows up on disk, so delete it after asking
-        if self.tool == ToolKind::Qoder {
+        // Every session Qoder, OpenCode (and Kiro v3) creates shows up on disk, so delete it after asking
+        if matches!(self.tool, ToolKind::Qoder | ToolKind::Opencode) {
             Step::Send(vec![json!({
                 "jsonrpc": "2.0",
                 "id": 4,
@@ -817,6 +817,33 @@ async fn acp(tool: ToolKind, settings: &DaemonSettings, penv: &ProbeEnv, want_qu
         bail!("{err}");
     }
     Ok(state.out)
+}
+
+/// Pi: launch an ephemeral `pi --mode rpc --no-session` process to fetch available models without leaving a session file.
+async fn pi_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
+    let mut out = Probe::default();
+    let req = json!({"id": "probe-models", "type": "get_available_models"});
+    converse_in_env(
+        ToolKind::Pi,
+        settings,
+        penv,
+        &["--mode", "rpc", "--no-session"],
+        &probe_dir(),
+        MODELS_TIMEOUT,
+        vec![req],
+        |v| {
+            if v["type"] == "response" && v["id"] == "probe-models" {
+                if v["success"].as_bool() == Some(true) {
+                    out.models = adapters::pi::parse_models(&v["data"]["models"]);
+                }
+                Step::Done
+            } else {
+                Step::Wait
+            }
+        },
+    )
+    .await?;
+    Ok(out)
 }
 
 /// Cursor lists a model's parameters only after a session switches to it. Switch an empty session to `model`,
@@ -1947,6 +1974,16 @@ async fn run_with_env(
             quota: Some(antigravity_account(settings, penv).await?),
         }),
         ToolKind::Antigravity => acp(tool, settings, penv, false).await,
+        ToolKind::Opencode if want_quota => bail!(AppError::unsupported(
+            "quota.toolUnsupported",
+            "OpenCode does not have a single-provider account quota",
+        )),
+        ToolKind::Opencode => acp(tool, settings, penv, false).await,
+        ToolKind::Pi if want_quota => bail!(AppError::unsupported(
+            "quota.toolUnsupported",
+            "Pi does not have a single-provider account quota",
+        )),
+        ToolKind::Pi => pi_models(settings, penv).await,
         ToolKind::Shell => bail!(AppError::unsupported(
             "quota.shellUnsupported",
             "Terminal sessions do not have models or quota",
