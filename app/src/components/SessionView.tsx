@@ -10,7 +10,7 @@ import { getT, useLang } from '../i18n';
 import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
-import { isHostSession, normDirPath, TOOL_LABEL, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
+import { normDirPath, TOOL_LABEL, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
 import { fmtUsage, isMobile, lsGet, lsSet, shortPath, STATUS_LABEL } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { openMenu } from './Overlay';
@@ -18,7 +18,6 @@ import { writeClipboard } from '../clipboard';
 import { exportSession, OPEN_CHANGES, OPEN_FILE, openFileInPanel, openFilesInPanel, renameSession, renameWorktreeBranch, sessionMenu, showChanges, showTurnDiff, takeOpenChangesCwd } from './SessionActions';
 import { AI_PREFIX } from './AiBrowser';
 import { beginWidthDrag, FilePanel } from './FilePanel';
-import { CompareSessionPane } from './CompareSessionPane';
 import { openWorktreeSpaceModal } from './WorktreeSpaceModal';
 import { SideChatsMenu, sideTabPath, startSideChat } from './SideChatTab';
 import { TermPanel } from './TermPanel';
@@ -145,12 +144,10 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const [files, setFiles] = useState(() => lsGet(filesKey, false));
   // Option 1A keep-alive: mount FilePanel on first open in this session and keep it mounted via CSS hidden until session unmount
   const [filesMounted, setFilesMounted] = useState(() => lsGet(filesKey, false));
-  const [compareSessionId, setCompareSessionId] = useState<string | null>(null);
   useEffect(() => {
     const f = lsGet(filesKey, false);
     setFiles(f);
     setFilesMounted(f);
-    setCompareSessionId(null);
   }, [filesKey]);
   // Lift Cmd/Ctrl+P QuickOpen globally inside SessionView when FilePanel is closed (FilePanel handles it when open)
   useEffect(() => {
@@ -218,7 +215,6 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
     if (next) {
       setFilesMounted(true);
       guardChatWidthForRightPane();
-      if (compareSessionId && window.innerWidth < 1760) setCompareSessionId(null);
     }
     setFull(false);
   };
@@ -673,8 +669,6 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
 
   return (
     <div className="session-split" ref={split} style={{ '--panel-w': `${panelW}px` } as React.CSSProperties}>
-    <div className="workbench-main">
-    <div className="workbench-columns">
     <div className="session-view">
       <header className="session-head">
         <button className="icon-btn show-mobile session-nav-btn" onClick={() => setState({ sidebarOpen: true })} aria-label={t('menu')}>
@@ -905,59 +899,6 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 onClick={() => setUsage(true)}
               >
                 <Icon name="chart" size={16} />
-              </button>
-            )}
-            {!filesOnly && !browserOnly && info.tool !== 'shell' && info.bot?.role !== 'bot' && (
-              <button
-                type="button"
-                className={`head-toggle-btn head-compare-btn hide-mobile ${compareSessionId ? 'active' : ''}`}
-                aria-pressed={!!compareSessionId}
-                title={compareSessionId ? t('closeComparePane') : t('splitCompareTip')}
-                aria-label={t('splitComparePane')}
-                onClick={(e) => {
-                  if (compareSessionId) {
-                    setCompareSessionId(null);
-                    return;
-                  }
-                  const peers = (getState().sessions[hostId] ?? [])
-                    .filter(
-                      (s) =>
-                        isHostSession(s) &&
-                        s.id !== sessionId &&
-                        s.tool !== 'files' &&
-                        s.tool !== 'browser' &&
-                        s.tool !== 'shell' &&
-                        s.mode !== 'terminal',
-                    )
-                    .sort((a, b) => {
-                      const sameA = normDirPath(a.cwd) === normDirPath(info.cwd) ? 0 : 1;
-                      const sameB = normDirPath(b.cwd) === normDirPath(info.cwd) ? 0 : 1;
-                      return sameA - sameB || b.updatedAt - a.updatedAt;
-                    });
-                  if (!peers.length) {
-                    toast(t('noOtherSessionToCompare'));
-                    return;
-                  }
-                  const r = e.currentTarget.getBoundingClientRect();
-                  openMenu(
-                    { clientX: r.right - 220, clientY: r.bottom + 4 },
-                    peers.slice(0, 12).map((p) => ({
-                      label: p.title || t('newSession'),
-                      hint: `${TOOL_LABEL[p.tool]}${p.worktree?.branch ? ` · ${p.worktree.branch}` : ''}`,
-                      run: () => {
-                        guardChatWidthForRightPane();
-                        if (files && window.innerWidth < 1760) {
-                          lsSet(filesKey, false);
-                          setFiles(false);
-                        }
-                        setCompareSessionId(p.id);
-                      },
-                    })),
-                  );
-                }}
-              >
-                <Icon name="columns" size={14} />
-                <span className="narrow-hide">{t('compareShort')}</span>
               </button>
             )}
             {info.tool !== 'shell' && info.bot?.role !== 'bot' && (
@@ -1393,18 +1334,6 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
           )}
         </div>
       )}
-    </div>
-      {!filesOnly && !browserOnly && compareSessionId && (
-        <CompareSessionPane
-          hostId={hostId}
-          sessionId={compareSessionId}
-          primarySessionId={sessionId}
-          primaryCwd={info.cwd}
-          onSwitchSession={(nextId) => setCompareSessionId(nextId)}
-          onClose={() => setCompareSessionId(null)}
-        />
-      )}
-    </div>
       {term && connected && info.tool !== 'shell' && (
         <TermPanel key={`term-${hostId}-${normDirPath(info.cwd)}`} hostId={hostId} info={info} onClose={toggleTerm} />
       )}

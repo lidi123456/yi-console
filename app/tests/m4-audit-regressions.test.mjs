@@ -142,9 +142,10 @@ describe('M4 audit regression guards', () => {
     // P0-3: Queue tray must have positive bottom gap (never -8px overlapping composer focus ring)
     assert.equal(/composer-sheets[\s\S]{0,120}-8px/.test(crCss), false);
 
-    // P0-1: Shared terminal sits below .workbench-columns spanning both split sessions
-    assert.match(svSrc, /className="workbench-main"/);
-    assert.match(svSrc, /className="workbench-columns"/);
+    // P0-1: Shared terminal stays anchored to Worktree cwd and narrow viewports guard main chat width
+    assert.match(svSrc, /key=\{`term-\$\{hostId\}-\$\{normDirPath\(info\.cwd\)\}`\}/);
+    assert.match(svSrc, /guardChatWidthForRightPane/);
+    assert.equal(svSrc.includes('CompareSessionPane'), false);
 
     // P1-4: Combined Diff is localized in zh (not raw English) and renders PaneDiff + human-inline-review
     assert.notEqual(zhFp.combinedDiffTitle, 'Combined Diff');

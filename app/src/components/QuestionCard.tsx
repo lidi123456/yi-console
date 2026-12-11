@@ -112,7 +112,7 @@ export function QuestionCard({
         if (!inCard && tgt.closest('.file-panel') && !tgt.closest('.wp-side-pane')) return;
         if (e.key === 'Enter' && (tgt.tagName === 'BUTTON' || tgt.tagName === 'A')) return;
       }
-      // Scope shortcuts strictly to the pane owning focus (main vs .compare-pane vs .wp-side-pane)
+      // Scope shortcuts strictly to the pane owning focus (main vs .wp-side-pane)
       const myPane = isSecondaryPaneEl(card);
       const ownerPane = getActivePaneOwner(tgt);
       if (myPane) {

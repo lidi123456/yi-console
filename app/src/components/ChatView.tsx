@@ -2891,7 +2891,7 @@ export const ChatView = memo(function ChatView({
       const focusEl = getActiveFocusElement(tgt);
       if (tgt?.closest('.file-panel') && !tgt?.closest('.wp-side-pane')) return;
       if (focusEl?.closest('.file-panel') && !focusEl?.closest('.wp-side-pane')) return;
-      // Scope Cmd/Ctrl+F strictly to whichever pane currently owns focus (main vs .compare-pane vs .wp-side-pane)
+      // Scope Cmd/Ctrl+F strictly to whichever pane currently owns focus (main vs .wp-side-pane)
       const myPane = isSecondaryPaneEl(el);
       const ownerPane = getActivePaneOwner(tgt);
       if (myPane) {

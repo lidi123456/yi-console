@@ -1,10 +1,10 @@
 /**
- * Tracks the most recently interacted DOM element so keyboard shortcuts scoped to split panes
- * (`.compare-pane`, `.wp-side-pane`) still know which pane the user is reading even when
+ * Tracks the most recently interacted DOM element so keyboard shortcuts scoped to side panes
+ * (`.wp-side-pane`) still know which pane the user is reading even when
  * `document.activeElement` falls back to `document.body` after clicking non-focusable prose.
  */
 
-const SECONDARY_PANE_SEL = '.compare-pane, .wp-side-pane';
+const SECONDARY_PANE_SEL = '.wp-side-pane';
 
 let lastInteractedEl: HTMLElement | null = null;
 let installed = false;
@@ -42,7 +42,7 @@ export function getActiveFocusElement(eventTarget?: EventTarget | null): HTMLEle
   return null;
 }
 
-/** Return the enclosing secondary pane (`.compare-pane` or `.wp-side-pane`), or `null` for the main workspace. */
+/** Return the enclosing secondary pane (`.wp-side-pane`), or `null` for the main workspace. */
 export function getActivePaneOwner(eventTarget?: EventTarget | null): HTMLElement | null {
   const el = getActiveFocusElement(eventTarget);
   return el ? el.closest<HTMLElement>(SECONDARY_PANE_SEL) : null;
