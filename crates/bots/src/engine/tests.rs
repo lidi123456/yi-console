@@ -412,6 +412,7 @@ async fn ycp_ws_end_to_end_rules_policy_interactions_and_isolation() {
     assert_eq!(res_arr[1]["matchedRuleId"], "r_drop_noise");
     assert_eq!(res_arr[2]["status"], "accepted");
     assert_eq!(res_arr[2]["matchedRuleId"], "r_alert");
+    let p0_ev_id = res_arr[2]["yiEventId"].as_str().unwrap().to_string();
     assert_eq!(res_arr[3]["status"], "duplicate");
 
     // Verify Bot A woke up exactly once (for the P0 alert, NOT for lunch noise)
@@ -544,6 +545,10 @@ async fn ycp_ws_end_to_end_rules_policy_interactions_and_isolation() {
 
     let stored_inter = engine.store.interaction(&inter_id).unwrap();
     assert_eq!(stored_inter.state, InteractionState::Rejected);
+    assert_eq!(stored_inter.event_id.as_deref(), Some(p0_ev_id.as_str()));
+    let p0_row = engine.store.event(&p0_ev_id).unwrap();
+    assert_eq!(p0_row.disposition, EventDisposition::Ignored);
+    assert!(p0_row.note.contains("confirmation rejected"));
 
     // 6. Test `bots.testRules` dry-run over stored events
     let dry = engine
@@ -2137,5 +2142,1028 @@ async fn changing_bot_tool_replaces_session_on_new_tool() {
     assert!(
         backend.calls("session.delete").iter().any(|p| p["sessionId"] == sid1),
         "previous tool session must be deleted when switching Bot tool"
+    );
+}
+
+fn sample_dm_event(bot_id: &str, event_id: &str, sender_id: &str, role: &str, text: &str) -> crate::ycp::protocol::InboxEvent {
+    crate::ycp::protocol::InboxEvent {
+        event_id: event_id.into(),
+        bot_id: Some(bot_id.into()),
+        source: Some("ext_chat".into()),
+        event_type: "message".into(),
+        thread: crate::ycp::protocol::ThreadInfo {
+            id: format!("dm:{sender_id}"),
+            channel_id: Some(format!("dm:{sender_id}")),
+            channel_type: "dm".into(),
+            channel_name: Some("DM".into()),
+            reply_to_id: None,
+            is_thread_scoped: false,
+        },
+        sender: crate::ycp::protocol::Sender {
+            id: sender_id.into(),
+            name: Some(sender_id.into()),
+            role: role.into(),
+            meta: json!({}),
+        },
+        content: crate::ycp::protocol::EventContent {
+            text: text.into(),
+            format: "text".into(),
+            attachments: vec![],
+        },
+        routing: crate::ycp::protocol::RoutingInfo {
+            addressed: true,
+            ..Default::default()
+        },
+        occurred_at: now_ms(),
+        url: None,
+        meta: json!({}),
+    }
+}
+
+fn emit_bot_status(engine: &Engine, bot_id: &str, sid: &str, status: &str) {
+    engine.observe(
+        "session.updated",
+        &json!({
+            "id": sid,
+            "status": status,
+            "bot": { "botId": bot_id, "role": "bot" }
+        }),
+    );
+}
+
+#[tokio::test]
+async fn reply_transitions_queued_to_delivered_without_clobbering_spawned_or_attached() {
+    let (engine, _backend) = make_engine();
+    let (bot, sid) = create_bot(
+        &engine,
+        "Reply State Bot",
+        json!({
+            "owners": [{ "connectorId": "ext_chat", "ids": ["ou_owner"] }],
+            "policy": { "replyOwner": "auto", "spawnReadonlyTask": "auto" }
+        }),
+    )
+    .await;
+    engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_chat",
+                "name": "Feishu",
+                "mode": "standalone",
+                "bindings": [{ "botId": bot.id, "enabled": true }]
+            }),
+        )
+        .await
+        .unwrap();
+
+    let r1 = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "ev_1", "ou_owner", "owner", "hello")])
+        .await;
+    let yi_ev1 = r1[0].yi_event_id.clone().unwrap();
+    assert_eq!(engine.store.event(&yi_ev1).unwrap().disposition, EventDisposition::Queued);
+
+    // Direct auto reply marks Queued -> Delivered with note="replied"
+    let rep = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "reply", "args": { "event_id": yi_ev1, "text": "Hi!" } }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(rep["isError"], json!(true));
+    let after_rep = engine.store.event(&yi_ev1).unwrap();
+    assert_eq!(after_rep.disposition, EventDisposition::Delivered);
+    assert_eq!(after_rep.note, "replied");
+
+    // Reply-then-spawn still upgrades Delivered -> Spawned
+    let sp = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "spawn_task", "args": { "title": "Follow up", "mode": "scratch", "event_ids": [yi_ev1] } }),
+        )
+        .await
+        .unwrap();
+    let sp_json: Value = serde_json::from_str(sp["content"][0]["text"].as_str().unwrap()).unwrap();
+    let tid = sp_json["taskId"].as_str().unwrap().to_string();
+    assert_eq!(engine.store.event(&yi_ev1).unwrap().disposition, EventDisposition::Spawned);
+
+    // Replying again after task spawned/finished must NOT clobber Spawned back to Delivered
+    let rep2 = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "reply", "args": { "event_id": yi_ev1, "text": "All done!" } }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(rep2["isError"], json!(true));
+    assert_eq!(engine.store.event(&yi_ev1).unwrap().disposition, EventDisposition::Spawned);
+
+    // Attach another event to the task, then reply -> must NOT clobber Attached back to Delivered
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    let r2 = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "ev_2", "ou_owner", "owner", "one more thing")])
+        .await;
+    let yi_ev2 = r2[0].yi_event_id.clone().unwrap();
+    let att = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "attach", "args": { "event_id": yi_ev2, "task_id": tid } }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(att["isError"], json!(true));
+    assert_eq!(engine.store.event(&yi_ev2).unwrap().disposition, EventDisposition::Attached);
+
+    let rep3 = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "reply", "args": { "event_id": yi_ev2, "text": "Noted" } }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(rep3["isError"], json!(true));
+    assert_eq!(engine.store.event(&yi_ev2).unwrap().disposition, EventDisposition::Attached);
+}
+
+#[tokio::test]
+async fn turn_completion_advances_queued_only_on_idle_respects_dry_run_and_multi_event_spawn_card() {
+    let (engine, _backend) = make_engine();
+    let (bot, sid) = create_bot(
+        &engine,
+        "Turn Lifecycle Bot",
+        json!({
+            "workspaces": [{ "host": "local", "cwd": "/tmp", "name": "demo" }],
+            "policy": { "spawnMutateTask": "confirm" }
+        }),
+    )
+    .await;
+    engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_chat",
+                "name": "Feishu",
+                "mode": "standalone",
+                "bindings": [{ "botId": bot.id, "enabled": true }]
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 1. `error` status must NOT mark Queued event as Delivered
+    let r_err = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "e_err", "ou_u1", "user", "fail turn")])
+        .await;
+    let ev_err = r_err[0].yi_event_id.clone().unwrap();
+    emit_bot_status(&engine, &bot.id, &sid, "error");
+    assert_eq!(engine.store.event(&ev_err).unwrap().disposition, EventDisposition::Queued);
+
+    // 2. `exited` status must NOT mark Queued event as Delivered
+    let r_exit = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "e_exit", "ou_u1", "user", "crash turn")])
+        .await;
+    let ev_exit = r_exit[0].yi_event_id.clone().unwrap();
+    emit_bot_status(&engine, &bot.id, &sid, "exited");
+    assert_eq!(engine.store.event(&ev_exit).unwrap().disposition, EventDisposition::Queued);
+
+    // 3. Normal `idle` completion marks Queued -> Delivered
+    let r_ok = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "e_ok", "ou_u1", "user", "normal turn")])
+        .await;
+    let ev_ok = r_ok[0].yi_event_id.clone().unwrap();
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev_ok).unwrap().disposition, EventDisposition::Delivered);
+
+    // 4. In `dryRun` mode, normal `idle` completion marks Queued -> Observed (never Delivered)
+    engine
+        .save_mut_with(&bot.id, "user", false, |c| {
+            c.dry_run = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let r_dry = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "e_dry", "ou_u1", "user", "dry turn")])
+        .await;
+    let ev_dry = r_dry[0].yi_event_id.clone().unwrap();
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev_dry).unwrap().disposition, EventDisposition::Observed);
+
+    // 5. Multi-event `spawn_task` confirmation keeps ALL referenced events Queued across `idle`,
+    //    and rejecting the card closes ALL of them to Ignored.
+    engine
+        .save_mut_with(&bot.id, "user", false, |c| {
+            c.dry_run = false;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let r_batch = engine
+        .ycp_inbox_push(
+            "ext_chat",
+            vec![
+                sample_dm_event(&bot.id, "e_m1", "ou_u1", "user", "fix bug part 1"),
+                sample_dm_event(&bot.id, "e_m2", "ou_u1", "user", "fix bug part 2"),
+            ],
+        )
+        .await;
+    let ev_m1 = r_batch[0].yi_event_id.clone().unwrap();
+    let ev_m2 = r_batch[1].yi_event_id.clone().unwrap();
+
+    let sp = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "spawn_task",
+                "args": {
+                    "title": "Fix bug",
+                    "mode": "worktree",
+                    "workspace": "demo",
+                    "event_ids": [ev_m1, ev_m2]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let sp_body: Value = serde_json::from_str(sp["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sp_body["pendingConfirmation"], true);
+    let sp_inter_id = sp_body["interactionId"].as_str().unwrap().to_string();
+
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev_m1).unwrap().disposition, EventDisposition::Queued);
+    assert_eq!(
+        engine.store.event(&ev_m2).unwrap().disposition,
+        EventDisposition::Queued,
+        "non-first event_id in pending spawn_task card must remain Queued"
+    );
+
+    engine
+        .resolve_interaction(&sp_inter_id, "reject", None, None, Some("Skip for now"), "owner")
+        .await
+        .unwrap();
+    assert_eq!(engine.store.event(&ev_m1).unwrap().disposition, EventDisposition::Ignored);
+    assert_eq!(engine.store.event(&ev_m2).unwrap().disposition, EventDisposition::Ignored);
+    assert!(engine.store.event(&ev_m2).unwrap().note.contains("Skip for now"));
+}
+
+#[tokio::test]
+async fn interaction_confirmations_lifecycle_resolve_reject_expire_and_auto_bind() {
+    let (engine, _backend) = make_engine();
+    let (bot, sid) = create_bot(
+        &engine,
+        "Confirm Lifecycle Bot",
+        json!({
+            "owners": [{ "connectorId": "ext_chat", "ids": ["ou_owner"] }],
+            "policy": { "replyExternal": "confirm", "sendExternal": "confirm" }
+        }),
+    )
+    .await;
+    engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_chat",
+                "name": "Feishu",
+                "mode": "standalone",
+                "bindings": [{ "botId": bot.id, "enabled": true }]
+            }),
+        )
+        .await
+        .unwrap();
+
+    // A. Pending `reply` stays Queued after `idle`, then becomes Delivered once approved
+    let r_a = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "c_a", "ou_ext", "user", "hi there")])
+        .await;
+    let ev_a = r_a[0].yi_event_id.clone().unwrap();
+    let rep_a = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "reply", "args": { "event_id": ev_a, "text": "Hello!" } }),
+        )
+        .await
+        .unwrap();
+    let rep_a_body: Value = serde_json::from_str(rep_a["content"][0]["text"].as_str().unwrap()).unwrap();
+    let int_a = rep_a_body["interactionId"].as_str().unwrap().to_string();
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev_a).unwrap().disposition, EventDisposition::Queued);
+
+    engine
+        .resolve_interaction(&int_a, "allow_once", None, None, None, "owner")
+        .await
+        .unwrap();
+    let ev_a_done = engine.store.event(&ev_a).unwrap();
+    assert_eq!(ev_a_done.disposition, EventDisposition::Delivered);
+    assert_eq!(ev_a_done.note, "replied");
+    // Drain follow-up review turn back to idle
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+
+    // B. Two pending cards on same event: rejecting non-waking `reply` keeps event Queued while
+    //    auto-bound `ask_confirm` is still pending; rejecting `ask_confirm` wakes Bot with event scope.
+    let r_b = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "c_b", "ou_ext", "user", "need help")])
+        .await;
+    let ev_b = r_b[0].yi_event_id.clone().unwrap();
+    let rep_b = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "reply", "args": { "event_id": ev_b, "text": "Draft" } }),
+        )
+        .await
+        .unwrap();
+    let int_b1 = serde_json::from_str::<Value>(rep_b["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ask_b = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "ask_confirm", "args": { "title": "Proceed?", "summary": "Confirm next step" } }),
+        )
+        .await
+        .unwrap();
+    let int_b2 = serde_json::from_str::<Value>(ask_b["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        engine.store.interaction(&int_b2).unwrap().event_id.as_deref(),
+        Some(ev_b.as_str()),
+        "ask_confirm in single-event turn must auto-bind event_id"
+    );
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev_b).unwrap().disposition, EventDisposition::Queued);
+
+    // Rejecting int_b1 while int_b2 is still pending must keep ev_b Queued
+    engine
+        .resolve_interaction(&int_b1, "reject", None, None, None, "owner")
+        .await
+        .unwrap();
+    assert_eq!(engine.store.event(&ev_b).unwrap().disposition, EventDisposition::Queued);
+
+    // Rejecting int_b2 (`confirm`) wakes Bot with ev_b in turn_events -> idle closes it to Delivered
+    engine
+        .resolve_interaction(&int_b2, "reject", None, None, None, "owner")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(
+        engine.bots.lock().unwrap().get(&bot.id).unwrap().turn_events,
+        vec![ev_b.clone()]
+    );
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev_b).unwrap().disposition, EventDisposition::Delivered);
+
+    // C. `send_message` confirmation auto-binds single turn event and transitions to Delivered on approval
+    let r_c = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "c_c", "ou_ext", "user", "forward this")])
+        .await;
+    let ev_c = r_c[0].yi_event_id.clone().unwrap();
+    let send_c = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "send_message", "args": { "connector_id": "ext_chat", "text": "Forwarded" } }),
+        )
+        .await
+        .unwrap();
+    let int_c = serde_json::from_str::<Value>(send_c["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        engine.store.interaction(&int_c).unwrap().event_id.as_deref(),
+        Some(ev_c.as_str()),
+        "send_message confirm card must auto-bind single turn event_id"
+    );
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev_c).unwrap().disposition, EventDisposition::Queued);
+    engine
+        .resolve_interaction(&int_c, "allow_once", None, None, None, "owner")
+        .await
+        .unwrap();
+    assert_eq!(engine.store.event(&ev_c).unwrap().disposition, EventDisposition::Delivered);
+    assert_eq!(engine.store.event(&ev_c).unwrap().note, "sent");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+
+    // D. Expired pending confirmation in `tick()` transitions unblocked event to Ignored
+    let r_d = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "c_d", "ou_ext", "user", "expire me")])
+        .await;
+    let ev_d = r_d[0].yi_event_id.clone().unwrap();
+    let rep_d = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "reply", "args": { "event_id": ev_d, "text": "Late reply" } }),
+        )
+        .await
+        .unwrap();
+    let int_d = serde_json::from_str::<Value>(rep_d["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    let mut inter_row = engine.store.interaction(&int_d).unwrap();
+    inter_row.expires_at = Some(1);
+    engine.store.save_interaction(&inter_row).unwrap();
+    engine.tick().await;
+    let ev_d_done = engine.store.event(&ev_d).unwrap();
+    assert_eq!(ev_d_done.disposition, EventDisposition::Ignored);
+    assert_eq!(ev_d_done.note, "confirmation expired");
+}
+
+#[tokio::test]
+async fn startup_reconciliation_heals_orphan_queued_events_preserving_inbox_and_pending() {
+    let (engine, _backend) = make_engine();
+    let (bot_a, _sid_a) = create_bot(&engine, "Normal Bot", json!({})).await;
+    let (bot_b, _sid_b) = create_bot(&engine, "DryRun Bot", json!({ "dryRun": true })).await;
+
+    let mk_ev = |id: &str, bid: &str| EventRow {
+        id: id.into(),
+        connector_id: "ext_feishu".into(),
+        bot_id: bid.into(),
+        event_key: format!("k_{id}"),
+        event_type: "message".into(),
+        text: "hello".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+
+    // 1. Orphan historical event on normal Bot A (no inbox, no pending interaction)
+    engine
+        .store
+        .add_event_with_inbox(&mk_ev("ev_orphan_a", &bot_a.id), None, now_ms())
+        .unwrap();
+
+    // 2. Queued event still waiting in bot_inbox
+    let inbox_json = serde_json::to_string(&Inbox {
+        text: "waiting".into(),
+        events: vec!["ev_in_inbox_a".into()],
+        wake: true,
+        owner: false,
+        trust: TurnTrust::External,
+        workspaces: vec![],
+        reviewing: vec![],
+        run: None,
+        rule_policy: None,
+        allowed_task_modes: vec![],
+        look_around: false,
+        db_id: None,
+    })
+    .unwrap();
+    engine
+        .store
+        .add_event_with_inbox(&mk_ev("ev_in_inbox_a", &bot_a.id), Some(&inbox_json), now_ms())
+        .unwrap();
+
+    // 3. Queued event gated by a pending `reply` interaction
+    engine
+        .store
+        .add_event_with_inbox(&mk_ev("ev_pending_reply", &bot_a.id), None, now_ms())
+        .unwrap();
+    engine
+        .store
+        .save_interaction(&crate::store::InteractionRow {
+            id: "int_keep_1".into(),
+            bot_id: bot_a.id.clone(),
+            event_id: Some("ev_pending_reply".into()),
+            kind: "reply".into(),
+            state: InteractionState::Pending,
+            title: "Reply".into(),
+            summary: "Draft".into(),
+            payload: json!({}),
+            created_at: now_ms(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 4. Queued event referenced only as the 2nd item in a pending multi-event `spawn_task` interaction
+    engine
+        .store
+        .add_event_with_inbox(&mk_ev("ev_pending_multi_2", &bot_a.id), None, now_ms())
+        .unwrap();
+    engine
+        .store
+        .save_interaction(&crate::store::InteractionRow {
+            id: "int_keep_2".into(),
+            bot_id: bot_a.id.clone(),
+            event_id: Some("ev_pending_reply".into()),
+            kind: "spawn_task".into(),
+            state: InteractionState::Pending,
+            title: "Start task".into(),
+            summary: "worktree".into(),
+            payload: json!({ "args": { "event_ids": ["ev_pending_reply", "ev_pending_multi_2"] } }),
+            created_at: now_ms(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 5. Orphan historical event on dryRun Bot B -> heals to Observed
+    engine
+        .store
+        .add_event_with_inbox(&mk_ev("ev_orphan_b", &bot_b.id), None, now_ms())
+        .unwrap();
+
+    engine.load_persisted_inbox();
+
+    assert_eq!(engine.store.event("ev_orphan_a").unwrap().disposition, EventDisposition::Delivered);
+    assert_eq!(engine.store.event("ev_in_inbox_a").unwrap().disposition, EventDisposition::Queued);
+    assert_eq!(engine.store.event("ev_pending_reply").unwrap().disposition, EventDisposition::Queued);
+    assert_eq!(engine.store.event("ev_pending_multi_2").unwrap().disposition, EventDisposition::Queued);
+    assert_eq!(engine.store.event("ev_orphan_b").unwrap().disposition, EventDisposition::Observed);
+}
+
+#[tokio::test]
+async fn event_disposition_review_hardening_guards() {
+    let (engine, _backend) = make_engine();
+    let (bot, sid) = create_bot(
+        &engine,
+        "Hardening Bot",
+        json!({
+            "owners": [{ "connectorId": "ext_chat", "ids": ["ou_owner"] }],
+            "workspaces": [{ "host": "local", "cwd": "/tmp", "name": "demo" }],
+            "policy": {
+                "replyExternal": "confirm",
+                "sendExternal": "confirm",
+                "spawnReadonlyTask": "auto",
+                "spawnMutateTask": "confirm"
+            }
+        }),
+    )
+    .await;
+    let (other_bot, _other_sid) = create_bot(&engine, "Other Bot", json!({})).await;
+    engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_chat",
+                "name": "Feishu",
+                "mode": "standalone",
+                "bindings": [{ "botId": bot.id, "enabled": true }]
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 1. [ri-0] Queued wake turn in `rt.inbox` (and `rt.sending` turn_events) must protect an event
+    //    from premature `Ignored` on sibling reject AND from premature `Delivered` on current-turn `idle`.
+    let r1 = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "rh_1", "ou_ext", "user", "two cards")])
+        .await;
+    let ev1 = r1[0].yi_event_id.clone().unwrap();
+    let rep1 = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "reply", "args": { "event_id": ev1, "text": "Draft reply" } }),
+        )
+        .await
+        .unwrap();
+    let int_rep = serde_json::from_str::<Value>(rep1["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ask1 = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "ask_confirm", "args": { "title": "Check?", "summary": "Approve step" } }),
+        )
+        .await
+        .unwrap();
+    let int_ask = serde_json::from_str::<Value>(ask1["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Bot is still busy (`running` with `turn_events = [ev1]`). Owner approves `int_ask` -> wake item queues in `rt.inbox`.
+    engine
+        .resolve_interaction(&int_ask, "allow_once", None, None, None, "owner")
+        .await
+        .unwrap();
+    // Owner rejects sibling `int_rep` before wake turn starts -> `rt.inbox` still holds wake for `ev1`, so `ev1` stays Queued!
+    engine
+        .resolve_interaction(&int_rep, "reject", None, None, None, "owner")
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.store.event(&ev1).unwrap().disposition,
+        EventDisposition::Queued,
+        "queued wake turn in rt.inbox must prevent rejecting sibling card from marking event Ignored"
+    );
+
+    // Current turn finishes `idle`: `bot_updated` must see `ev1` in `rt.inbox` and keep it Queued
+    // until the follow-up wake turn actually runs and returns to `idle`.
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(
+        engine.store.event(&ev1).unwrap().disposition,
+        EventDisposition::Queued,
+        "bot_updated must not mark event Delivered while a wake turn for it is queued in rt.inbox"
+    );
+    // Let spawned `deliver` start the wake turn, then complete it to `idle` -> now Delivered!
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(engine.bots.lock().unwrap().get(&bot.id).unwrap().turn_events, vec![ev1.clone()]);
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev1).unwrap().disposition, EventDisposition::Delivered);
+
+    // Also verify `rt.sending == true` protects `turn_events` in `close_interaction_events_if_unblocked`
+    let ev_sending = EventRow {
+        id: "ev_sending_guard".into(),
+        connector_id: "ext_chat".into(),
+        bot_id: bot.id.clone(),
+        event_key: "k_sending_guard".into(),
+        event_type: "message".into(),
+        text: "sending".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev_sending, None, now_ms()).unwrap();
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.sending = true;
+        rt.turn_events = vec!["ev_sending_guard".into()];
+    }
+    let dummy_inter = crate::store::InteractionRow {
+        id: "int_sending".into(),
+        bot_id: bot.id.clone(),
+        event_id: Some("ev_sending_guard".into()),
+        kind: "reply".into(),
+        ..Default::default()
+    };
+    assert!(!engine.close_interaction_events_if_unblocked(&dummy_inter, EventDisposition::Ignored, Some("rejected")));
+    assert_eq!(engine.store.event("ev_sending_guard").unwrap().disposition, EventDisposition::Queued);
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.sending = false;
+        rt.turn_events.clear();
+    }
+
+    // 2. [ri-1] Explicit `event_id` in `ask_confirm` and `event_ids` in `spawn_task` (before Confirm)
+    //    must validate existence, Bot ownership, and non-owner turn scope.
+    let ev_other_same_bot = EventRow {
+        id: "ev_unrelated_same_bot".into(),
+        connector_id: "ext_chat".into(),
+        bot_id: bot.id.clone(),
+        event_key: "k_unrelated".into(),
+        event_type: "message".into(),
+        text: "unrelated queued".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev_other_same_bot, None, now_ms()).unwrap();
+    let ev_foreign_bot = EventRow {
+        id: "ev_foreign_bot".into(),
+        connector_id: "ext_chat".into(),
+        bot_id: other_bot.id.clone(),
+        event_key: "k_foreign".into(),
+        event_type: "message".into(),
+        text: "other bot".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev_foreign_bot, None, now_ms()).unwrap();
+
+    let r2 = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "rh_2", "ou_ext", "user", "scoped turn")])
+        .await;
+    let ev2 = r2[0].yi_event_id.clone().unwrap();
+
+    for bad_id in ["ev_unrelated_same_bot", "ev_foreign_bot", "ev_nonexistent_typo"] {
+        let ask_bad = engine
+            .mcp_call(
+                &sid,
+                BOT_SERVER,
+                "bot_call",
+                json!({
+                    "action": "ask_confirm",
+                    "args": { "title": "Inject?", "summary": "Bad ref", "event_id": bad_id }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_bad["isError"], json!(true), "ask_confirm must reject bad event_id `{bad_id}`: {ask_bad}");
+
+        let sp_bad = engine
+            .mcp_call(
+                &sid,
+                BOT_SERVER,
+                "bot_call",
+                json!({
+                    "action": "spawn_task",
+                    "args": { "title": "Inject?", "mode": "worktree", "workspace": "demo", "event_ids": [bad_id] }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sp_bad["isError"], json!(true), "spawn_task must reject bad event_id `{bad_id}` before Confirm: {sp_bad}");
+    }
+    assert!(
+        engine.store.interactions(Some(&bot.id), Some(InteractionState::Pending), 20).unwrap().is_empty(),
+        "rejected invalid event refs must not create pending interactions"
+    );
+
+    // Valid in-scope `spawn_task` -> Confirm -> later approved when turn_events is empty still spawns cleanly
+    let sp_ok = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "spawn_task",
+                "args": { "title": "Legit patch", "mode": "worktree", "workspace": "demo", "event_ids": [ev2] }
+            }),
+        )
+        .await
+        .unwrap();
+    let sp_ok_id = serde_json::from_str::<Value>(sp_ok["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev2).unwrap().disposition, EventDisposition::Queued);
+    engine
+        .resolve_interaction(&sp_ok_id, "allow_once", None, None, None, "owner")
+        .await
+        .unwrap();
+    assert_eq!(engine.store.event(&ev2).unwrap().disposition, EventDisposition::Spawned);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+
+    // 3. [ri-3] Merged wake turns for the same event deduplicate `rt.turn_events` so `single_turn_event_id` still works
+    let r3 = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "rh_3", "ou_ext", "user", "merged wakes")])
+        .await;
+    let ev3 = r3[0].yi_event_id.clone().unwrap();
+    let c1 = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "ask_confirm", "args": { "title": "Confirm 1", "summary": "S1" } }),
+        )
+        .await
+        .unwrap();
+    let c1_id = serde_json::from_str::<Value>(c1["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c2 = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "ask_confirm", "args": { "title": "Confirm 2", "summary": "S2" } }),
+        )
+        .await
+        .unwrap();
+    let c2_id = serde_json::from_str::<Value>(c2["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Approve BOTH while Bot is still running -> two Review wake items for `ev3` queue in `rt.inbox`
+    engine.resolve_interaction(&c1_id, "allow_once", None, None, None, "owner").await.unwrap();
+    engine.resolve_interaction(&c2_id, "allow_once", None, None, None, "owner").await.unwrap();
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(
+        engine.bots.lock().unwrap().get(&bot.id).unwrap().turn_events,
+        vec![ev3.clone()],
+        "deliver() must deduplicate rt.turn_events across merged wake items"
+    );
+    let send_merged = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "send_message", "args": { "connector_id": "ext_chat", "text": "Merged follow-up" } }),
+        )
+        .await
+        .unwrap();
+    let send_merged_id = serde_json::from_str::<Value>(send_merged["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        engine.store.interaction(&send_merged_id).unwrap().event_id.as_deref(),
+        Some(ev3.as_str()),
+        "single_turn_event_id must still bind event_id after merged wake turns"
+    );
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    engine.resolve_interaction(&send_merged_id, "allow_once", None, None, None, "owner").await.unwrap();
+    assert_eq!(engine.store.event(&ev3).unwrap().disposition, EventDisposition::Delivered);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+
+    // 4. [ri-4] `upgrade_worktree` confirmation card auto-binds single turn event_id,
+    //    keeps it Queued across `idle`, and closes to Ignored when rejected.
+    let sp_repo = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "spawn_task", "args": { "title": "Inspect repo", "mode": "repo", "workspace": "demo" } }),
+        )
+        .await
+        .unwrap();
+    let repo_tid = serde_json::from_str::<Value>(sp_repo["content"][0]["text"].as_str().unwrap())
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r4 = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "rh_4", "ou_ext", "user", "please edit it")])
+        .await;
+    let ev4 = r4[0].yi_event_id.clone().unwrap();
+    let upg = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "send_task",
+                "args": { "task_id": repo_tid, "mode": "worktree", "text": "Apply the fix" }
+            }),
+        )
+        .await
+        .unwrap();
+    let upg_body: Value = serde_json::from_str(upg["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(upg_body["pendingConfirmation"], true);
+    let upg_inter_id = upg_body["interactionId"].as_str().unwrap().to_string();
+    assert_eq!(
+        engine.store.interaction(&upg_inter_id).unwrap().event_id.as_deref(),
+        Some(ev4.as_str()),
+        "upgrade_worktree confirmation card must auto-bind single turn event_id"
+    );
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(engine.store.event(&ev4).unwrap().disposition, EventDisposition::Queued);
+    engine.resolve_interaction(&upg_inter_id, "reject", None, None, None, "owner").await.unwrap();
+    assert_eq!(engine.store.event(&ev4).unwrap().disposition, EventDisposition::Ignored);
+
+    // 5. [ri1-0] `handback` and `NeedsYou` `<follow-up>` wake turns populate `rt.turn_events`
+    //    so Bot can call `spawn_task` / `ask_confirm` on the handed-back / attached event,
+    //    while `handback` rejects events not belonging to that task.
+    let r5 = engine
+        .ycp_inbox_push("ext_chat", vec![sample_dm_event(&bot.id, "rh_5", "ou_ext", "user", "parent task")])
+        .await;
+    let ev5 = r5[0].yi_event_id.clone().unwrap();
+    let sp5 = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "spawn_task", "args": { "title": "Parent task", "mode": "scratch", "event_ids": [ev5] } }),
+        )
+        .await
+        .unwrap();
+    let parent_tid = serde_json::from_str::<Value>(sp5["content"][0]["text"].as_str().unwrap())
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parent_task_sid = engine.store.task(&parent_tid).unwrap().session_id.unwrap();
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+
+    // Task tries to hand back an unrelated event NOT in `task.event_ids` -> rejected
+    let hb_bad = engine
+        .mcp_call(
+            &parent_task_sid,
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "handback", "args": { "reason": "wrong ref", "event_id": "ev_unrelated_same_bot" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb_bad["isError"], json!(true), "handback must reject events outside task.event_ids: {hb_bad}");
+
+    // Task hands back its own event `ev5` -> wakes Bot with `rt.turn_events = [ev5]`
+    let hb_ok = engine
+        .mcp_call(
+            &parent_task_sid,
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "handback", "args": { "reason": "off-topic", "event_id": ev5 } }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(hb_ok["isError"], json!(true));
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(engine.bots.lock().unwrap().get(&bot.id).unwrap().turn_events, vec![ev5.clone()]);
+
+    // Bot can call `ask_confirm(event_id: ev5)` and `spawn_task(event_ids: [ev5])` during handback turn
+    let hb_ask = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "ask_confirm", "args": { "title": "Split?", "summary": "Confirm split", "event_id": ev5 } }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(hb_ask["isError"], json!(true), "ask_confirm on handed-back event must succeed: {hb_ask}");
+    let hb_ask_id = serde_json::from_str::<Value>(hb_ask["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hb_sp = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "spawn_task",
+                "args": { "title": "Split task", "mode": "worktree", "workspace": "demo", "event_ids": [ev5] }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(hb_sp["isError"], json!(true), "spawn_task on handed-back event must succeed: {hb_sp}");
+    let hb_sp_id = serde_json::from_str::<Value>(hb_sp["content"][0]["text"].as_str().unwrap())
+        .unwrap()["interactionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    engine.resolve_interaction(&hb_ask_id, "reject", None, None, None, "owner").await.unwrap();
+    engine.resolve_interaction(&hb_sp_id, "reject", None, None, None, "owner").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(
+        engine.store.event(&ev5).unwrap().disposition,
+        EventDisposition::Spawned,
+        "handback turn idle and rejected confirmations must not overwrite Spawned disposition"
+    );
+
+    // Put `parent_tid` into NeedsYou and send a thread-scoped follow-up -> wakes Bot with `rt.turn_events = [ev6]`
+    engine
+        .store
+        .update_task(&parent_tid, |t| {
+            t.state = TaskState::NeedsYou;
+            Ok(Some(()))
+        })
+        .unwrap();
+    let mut ev6_in = sample_dm_event(&bot.id, "rh_6", "ou_ext", "user", "urgent pivot");
+    ev6_in.thread.reply_to_id = Some("rh_5".into());
+    let r6 = engine.ycp_inbox_push("ext_chat", vec![ev6_in]).await;
+    let ev6 = r6[0].yi_event_id.clone().unwrap();
+    assert_eq!(engine.store.event(&ev6).unwrap().disposition, EventDisposition::Attached);
+    assert_eq!(engine.bots.lock().unwrap().get(&bot.id).unwrap().turn_events, vec![ev6.clone()]);
+    let fu_ask = engine
+        .mcp_call(
+            &sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "ask_confirm", "args": { "title": "Pivot?", "summary": "Confirm pivot", "event_id": ev6 } }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(fu_ask["isError"], json!(true), "ask_confirm on NeedsYou follow-up must succeed: {fu_ask}");
+    emit_bot_status(&engine, &bot.id, &sid, "idle");
+    assert_eq!(
+        engine.store.event(&ev6).unwrap().disposition,
+        EventDisposition::Attached,
+        "NeedsYou follow-up idle must keep Attached disposition"
     );
 }

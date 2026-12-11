@@ -10,7 +10,9 @@ use super::{Engine, Inbox, TurnTrust, INTERACTION_DEFAULT_HOURS};
 use crate::builtin::APP_INSTANCE;
 use crate::builtin::cron::Cron;
 use crate::config::{BotConfig, PolicyDecision, Routine};
-use crate::store::{ExternalCardRef, InteractionRow, InteractionState, OutboxRow, RoutineRun, TaskState};
+use crate::store::{
+    EventDisposition, ExternalCardRef, InteractionRow, InteractionState, OutboxRow, RoutineRun, TaskState,
+};
 use crate::ycp::protocol::{
     InteractionOption, InteractionPayload, InteractionResolveParams, OutboxPayload, OutboxTarget,
 };
@@ -452,10 +454,22 @@ impl Engine {
                     }
                 }
             }
-            self.push(
+            let wake = inter.kind == "confirm" || inter.kind == "config_change";
+            let ev_ids = inter.referenced_event_ids();
+            if !wake {
+                let note = comment
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!("confirmation rejected: {}", truncate(c, 120)))
+                    .unwrap_or_else(|| "confirmation rejected".into());
+                self.close_interaction_events_if_unblocked(&inter, EventDisposition::Ignored, Some(&note));
+            }
+            self.push_with_events(
                 &inter.bot_id,
                 reject_msg,
-                inter.kind == "confirm" || inter.kind == "config_change",
+                wake,
+                TurnTrust::External,
+                if wake { ev_ids } else { vec![] },
             );
             self.changed();
             return Ok(inter);
@@ -513,7 +527,8 @@ impl Engine {
                 }
             }
         }
-        self.push_trusted(&inter.bot_id, resolved_msg, wake, TurnTrust::Review);
+        let ev_ids = if wake { inter.referenced_event_ids() } else { vec![] };
+        self.push_with_events(&inter.bot_id, resolved_msg, wake, TurnTrust::Review, ev_ids);
         self.changed();
         Ok(inter)
     }
@@ -586,6 +601,16 @@ impl Engine {
                         ..Default::default()
                     })
                     .await;
+                if let Some(eid) = inter.event_id.as_deref() {
+                    let note = if inter.kind == "reply" { "replied" } else { "sent" };
+                    let _ = self.store.transition_event_disposition(
+                        &inter.bot_id,
+                        eid,
+                        EventDisposition::Queued,
+                        EventDisposition::Delivered,
+                        Some(note),
+                    );
+                }
                 Ok(format!("outbox queued ({}, state={})", row.id, row.state))
             }
             "tool" => {

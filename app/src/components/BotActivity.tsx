@@ -11,7 +11,7 @@ import { Icon } from './Icon';
 
 const t = getT('bots');
 
-export const DISPOSITIONS = ['queued', 'held', 'attached', 'spawned', 'recorded', 'observed', 'ignored', 'filtered'];
+export const DISPOSITIONS = ['queued', 'delivered', 'held', 'attached', 'spawned', 'recorded', 'observed', 'ignored', 'filtered'];
 
 export function fmtTime(ms: number) {
   return new Date(ms).toLocaleString(isEn() ? 'en' : 'zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -21,6 +21,8 @@ export function dispositionLabel(d: string) {
   switch (d) {
     case 'queued':
       return t('dispQueued');
+    case 'delivered':
+      return t('dispDelivered');
     case 'held':
       return t('dispHeld');
     case 'attached':

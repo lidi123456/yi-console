@@ -11,7 +11,7 @@ use crate::store::{Attention, EventDisposition, EventRow, OutboxRow, TaskState};
 use crate::ycp::protocol::{InboxEvent, InboxPushResult, OutboxPayload, OutboxTarget};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use yi_proto::{error_codes, AppError};
 
 impl Engine {
@@ -23,11 +23,88 @@ impl Engine {
         self.push_item(bot_id, Inbox::note(text, wake, trust));
     }
 
+    pub(super) fn push_with_events(
+        &self,
+        bot_id: &str,
+        text: String,
+        wake: bool,
+        trust: TurnTrust,
+        events: Vec<String>,
+    ) {
+        let mut item = Inbox::note(text, wake, trust);
+        item.events = events;
+        self.push_item(bot_id, item);
+    }
+
+    /// Return the sole unique event id when the Bot's active turn is handling exactly one external event.
+    pub(super) fn single_turn_event_id(&self, bot_id: &str) -> Option<String> {
+        let bots = self.bots.lock().unwrap();
+        let rt = bots.get(bot_id)?;
+        let mut sole: Option<&str> = None;
+        for eid in &rt.turn_events {
+            match sole {
+                None => sole = Some(eid.as_str()),
+                Some(prev) if prev == eid.as_str() => {}
+                Some(_) => return None,
+            }
+        }
+        sole.map(str::to_string)
+    }
+
+    /// Transition any still-`Queued` events referenced by `inter` to `to` when neither another
+    /// `Pending` interaction nor a queued/starting wake turn in `rt.inbox` still references them.
+    pub(super) fn close_interaction_events_if_unblocked(
+        &self,
+        inter: &crate::store::InteractionRow,
+        to: EventDisposition,
+        note: Option<&str>,
+    ) -> bool {
+        let eids = inter.referenced_event_ids();
+        if eids.is_empty() {
+            return false;
+        }
+        let Ok(still_pending) = self.store.pending_interaction_event_ids(Some(&inter.bot_id)) else {
+            return false;
+        };
+        let queued_or_starting: HashSet<String> = {
+            let bots = self.bots.lock().unwrap();
+            let mut set = HashSet::new();
+            if let Some(rt) = bots.get(&inter.bot_id) {
+                for item in &rt.inbox {
+                    set.extend(item.events.iter().cloned());
+                }
+                if rt.sending {
+                    set.extend(rt.turn_events.iter().cloned());
+                }
+            }
+            set
+        };
+        let mut any = false;
+        for eid in eids {
+            if still_pending.contains(&eid) || queued_or_starting.contains(&eid) {
+                continue;
+            }
+            if self
+                .store
+                .transition_event_disposition(&inter.bot_id, &eid, EventDisposition::Queued, to, note)
+                .unwrap_or(false)
+            {
+                any = true;
+            }
+        }
+        any
+    }
+
     pub(super) fn load_persisted_inbox(&self) {
         let Ok(bots) = self.store.bots() else { return };
-        let valid_bots: HashSet<String> = bots.into_iter().map(|b| b.config.id).collect();
+        let valid_bots: HashSet<String> = bots.iter().map(|b| b.config.id.clone()).collect();
         let mut stale_ids = vec![];
-        for (id, bot_id, data) in self.store.load_inbox().unwrap_or_default() {
+        let mut inbox_events_by_bot: HashMap<String, HashSet<String>> = HashMap::new();
+        // Fail closed if `load_inbox()` fails so queued undelivered events are never reconciled away.
+        let Ok(inbox_rows) = self.store.load_inbox() else {
+            return;
+        };
+        for (id, bot_id, data) in inbox_rows {
             if !valid_bots.contains(&bot_id) {
                 stale_ids.push(id);
                 continue;
@@ -42,11 +119,34 @@ impl Engine {
                     continue;
                 }
             }
+            inbox_events_by_bot
+                .entry(bot_id.clone())
+                .or_default()
+                .extend(item.events.iter().cloned());
             item.db_id = Some(id);
             self.bots.lock().unwrap().entry(bot_id).or_default().inbox.push(item);
         }
         if !stale_ids.is_empty() {
             let _ = self.store.delete_inbox(&stale_ids);
+        }
+        // Heal orphan `queued` events per Bot that are neither waiting in `bot_inbox` nor gated by any
+        // `pending` interaction (covers historical pre-fix rows and mid-turn daemon restarts).
+        // Fail closed per Bot if pending interaction lookup fails so pending events are never clobbered.
+        for b in &bots {
+            let Ok(mut keep_ids) = self.store.pending_interaction_event_ids(Some(&b.config.id)) else {
+                continue;
+            };
+            if let Some(in_inbox) = inbox_events_by_bot.get(&b.config.id) {
+                keep_ids.extend(in_inbox.iter().cloned());
+            }
+            let target = if b.config.dry_run {
+                EventDisposition::Observed
+            } else {
+                EventDisposition::Delivered
+            };
+            let _ = self
+                .store
+                .reconcile_orphan_queued_events(&b.config.id, &keep_ids, target);
         }
     }
 
@@ -421,7 +521,14 @@ impl Engine {
             }
             // Populate turn security context BEFORE calling `session.send` so concurrent tool calls cannot race.
             rt.turn_trust = trust;
-            rt.turn_events = send_now.iter().flat_map(|i| i.events.iter().cloned()).collect();
+            rt.turn_events = {
+                let mut seen = HashSet::new();
+                send_now
+                    .iter()
+                    .flat_map(|i| i.events.iter().cloned())
+                    .filter(|eid| seen.insert(eid.clone()))
+                    .collect()
+            };
             rt.turn_runs = send_now.iter().filter_map(|i| i.run.clone()).collect();
             rt.turn_workspaces = send_now.iter().flat_map(|i| i.workspaces.iter().cloned()).collect();
             rt.turn_reviewing = send_now.iter().flat_map(|i| i.reviewing.iter().cloned()).collect();
@@ -636,6 +743,8 @@ impl Engine {
         let mut ended_runs = vec![];
         let mut ended_reviewing = vec![];
         let mut ended_trust: Option<TurnTrust> = None;
+        let mut finished_events: Vec<String> = vec![];
+        let mut queued_inbox_events: HashSet<String> = HashSet::new();
         let mut compacted_to_idle = false;
         let compact = {
             let mut bots = self.bots.lock().unwrap();
@@ -653,7 +762,15 @@ impl Engine {
                 if was_running {
                     ended_trust = Some(rt.turn_trust);
                 }
-                rt.turn_events.clear();
+                let turn_events = std::mem::take(&mut rt.turn_events);
+                // Only advance still-queued turn events on normal `idle` completion (never on `error`/`exited`),
+                // skipping any event already queued for a follow-up wake turn in `rt.inbox`.
+                if idle && was_running {
+                    finished_events = turn_events;
+                    for item in &rt.inbox {
+                        queued_inbox_events.extend(item.events.iter().cloned());
+                    }
+                }
                 rt.turn_trust = TurnTrust::Owner;
                 rt.turn_workspaces.clear();
                 rt.turn_rule_policy = None;
@@ -683,6 +800,27 @@ impl Engine {
                 false
             }
         };
+        if !finished_events.is_empty() {
+            if let Ok(pending_ev_ids) = self.store.pending_interaction_event_ids(Some(bot_id)) {
+                let target = if bot_row.config.dry_run {
+                    EventDisposition::Observed
+                } else {
+                    EventDisposition::Delivered
+                };
+                for eid in finished_events {
+                    if pending_ev_ids.contains(&eid) || queued_inbox_events.contains(&eid) {
+                        continue;
+                    }
+                    let _ = self.store.transition_event_disposition(
+                        bot_id,
+                        &eid,
+                        EventDisposition::Queued,
+                        target,
+                        None,
+                    );
+                }
+            }
+        }
         if compacted_to_idle {
             self.clear_sops_synced(bot_id);
         }
@@ -1139,6 +1277,9 @@ impl Engine {
                     wake_bot,
                     TurnTrust::External,
                 );
+                if wake_bot {
+                    item.events.push(row.id.clone());
+                }
                 item.rule_policy = eval.route.policy;
                 item.allowed_task_modes = eval.route.allowed_task_modes.clone();
                 let raw = serde_json::to_string(&item).ok();

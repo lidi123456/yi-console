@@ -583,6 +583,7 @@ export default interface Resources {
     "discoveredExtensions": "Discovered local connector extensions ({{n}})",
     "discoveryFile": "Discovery file",
     "dispAttached": "Added to task",
+    "dispDelivered": "Handled",
     "dispFiltered": "Filtered",
     "dispHeld": "Held (off hours)",
     "dispIgnored": "Ignored",

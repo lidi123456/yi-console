@@ -504,6 +504,33 @@ pub struct InteractionRow {
     pub resolved_at: Option<i64>,
 }
 
+/// Extract all deduplicated event IDs referenced by an interaction (`event_id` plus any
+/// `payload.args.event_ids` for multi-event `spawn_task` confirmations).
+pub fn collect_interaction_event_ids(event_id: Option<&str>, payload: &Value, out: &mut Vec<String>) {
+    if let Some(eid) = event_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|x| x == eid) {
+            out.push(eid.to_string());
+        }
+    }
+    if let Some(arr) = payload.pointer("/args/event_ids").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(eid) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|x| x == eid) {
+                    out.push(eid.to_string());
+                }
+            }
+        }
+    }
+}
+
+impl InteractionRow {
+    pub fn referenced_event_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_interaction_event_ids(self.event_id.as_deref(), &self.payload, &mut out);
+        out
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutboxRow {
@@ -1600,6 +1627,58 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically transition an event's disposition from `from` to `to` without overwriting other states.
+    /// Writes `note_if_empty` only when non-empty and the stored `note` is currently empty.
+    pub fn transition_event_disposition(
+        &self,
+        bot_id: &str,
+        event_id: &str,
+        from: EventDisposition,
+        to: EventDisposition,
+        note_if_empty: Option<&str>,
+    ) -> Result<bool> {
+        let c = self.db.lock().unwrap();
+        let note = note_if_empty.map(str::trim).unwrap_or("");
+        let n = c.execute(
+            "UPDATE ycp_events \
+             SET disposition = ?3, \
+                 note = CASE WHEN ?4 != '' AND note = '' THEN ?4 ELSE note END \
+             WHERE id = ?1 AND bot_id = ?2 AND disposition = ?5",
+            params![event_id, bot_id, to.as_str(), note, from.as_str()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Transition every `queued` event for `bot_id` whose id is not in `keep_ids` to `target`
+    /// inside a single transaction (used at startup to heal orphan historical/interrupted events).
+    pub fn reconcile_orphan_queued_events(
+        &self,
+        bot_id: &str,
+        keep_ids: &std::collections::HashSet<String>,
+        target: EventDisposition,
+    ) -> Result<usize> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids: Vec<String> = {
+            let mut st = tx.prepare("SELECT id FROM ycp_events WHERE bot_id = ?1 AND disposition = 'queued'")?;
+            let rows = st
+                .query_map([bot_id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut updated = 0usize;
+        for id in ids {
+            if !keep_ids.contains(&id) {
+                updated += tx.execute(
+                    "UPDATE ycp_events SET disposition = ?2 WHERE id = ?1 AND bot_id = ?3 AND disposition = 'queued'",
+                    params![id, target.as_str(), bot_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn update_event_with_inbox(&self, e: &EventRow, inbox_json: &str, now: i64) -> Result<i64> {
         let mut conn = self.db.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2040,6 +2119,33 @@ impl Store {
         let c = self.db.lock().unwrap();
         c.execute("UPDATE interactions SET result = ?2 WHERE id = ?1", params![id, result])?;
         Ok(())
+    }
+
+    /// Return all event IDs referenced by any `pending` interaction (no row limit).
+    /// Pass `Some(bot_id)` to scope to a single Bot, or `None` across all Bots.
+    pub fn pending_interaction_event_ids(&self, bot_id: Option<&str>) -> Result<std::collections::HashSet<String>> {
+        let c = self.db.lock().unwrap();
+        let mut out = std::collections::HashSet::new();
+        let mut collect_row = |eid: Option<String>, payload_s: String| {
+            let payload: Value = serde_json::from_str(&payload_s).unwrap_or(Value::Null);
+            let mut ids = Vec::new();
+            collect_interaction_event_ids(eid.as_deref(), &payload, &mut ids);
+            out.extend(ids);
+        };
+        if let Some(bid) = bot_id {
+            let mut st = c.prepare("SELECT event_id, payload_json FROM interactions WHERE bot_id = ?1 AND state = 'pending'")?;
+            for row in st.query_map([bid], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))? {
+                let (eid, payload_s) = row?;
+                collect_row(eid, payload_s);
+            }
+        } else {
+            let mut st = c.prepare("SELECT event_id, payload_json FROM interactions WHERE state = 'pending'")?;
+            for row in st.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))? {
+                let (eid, payload_s) = row?;
+                collect_row(eid, payload_s);
+            }
+        }
+        Ok(out)
     }
 
     pub fn expired_pending_interactions(&self, now: i64) -> Result<Vec<InteractionRow>> {

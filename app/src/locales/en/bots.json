@@ -102,6 +102,7 @@
   "recentEvents": "Recent events",
   "noEvents": "No events yet",
   "dispQueued": "Pending",
+  "dispDelivered": "Handled",
   "dispAttached": "Added to task",
   "dispSpawned": "Task spawned",
   "dispObserved": "Observed",

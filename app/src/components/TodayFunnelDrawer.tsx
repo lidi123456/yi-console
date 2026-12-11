@@ -21,9 +21,9 @@ function dispLabel(d: string): string {
     case 'observed':
       return t('funnelDispRecorded');
     case 'spawned':
+    case 'delivered':
     case 'handled':
       return t('funnelDispHandled');
-    case 'delivered':
     case 'queued':
     case 'attached':
       return t('funnelDispRouted');

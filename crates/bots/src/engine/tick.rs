@@ -49,6 +49,11 @@ impl Engine {
         // 2. Expire ALL overdue pending interactions via indexed query and sync external cards
         for inter in self.store.expired_pending_interactions(now).unwrap_or_default() {
             if let Ok(Some(expired)) = self.store.expire_interaction(&inter.id, now) {
+                self.close_interaction_events_if_unblocked(
+                    &expired,
+                    EventDisposition::Ignored,
+                    Some("confirmation expired"),
+                );
                 self.sync_interaction_cards(&expired, "Expired (no response in time)").await;
                 self.push(
                     &expired.bot_id,

@@ -442,6 +442,34 @@ impl Engine {
         }
     }
 
+    fn validate_event_refs(&self, bot_id: &str, ids: &[String], enforce_turn_scope: bool, action: &str) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let allowed_events = if enforce_turn_scope {
+            self.bots
+                .lock()
+                .unwrap()
+                .get(bot_id)
+                .map(|rt| rt.turn_events.clone())
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        for eid in ids {
+            let ev = self.store.event(eid)?;
+            if ev.bot_id != bot_id {
+                bail!("Event `{eid}` does not belong to this Bot.");
+            }
+            if enforce_turn_scope && !allowed_events.iter().any(|te| te == eid) {
+                bail!(
+                    "Event `{eid}` is outside the current turn's event scope and cannot be referenced by `{action}` in a non-owner turn."
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn execute_spawn_task(&self, c: &BotConfig, a: Value, enforce_policy: bool) -> Result<Value> {
         let title = truncate(str_arg(&a, "title")?, 80);
         let engine_turn = self.engine_turn(&c.id);
@@ -455,6 +483,7 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
+        self.validate_event_refs(&c.id, &event_ids, enforce_policy && engine_turn, "spawn_task")?;
 
         // Dry-run guard on external turns
         if c.dry_run && engine_turn && enforce_policy {
@@ -539,7 +568,10 @@ impl Engine {
                             c,
                             InteractionRow {
                                 kind: "spawn_task".into(),
-                                event_id: event_ids.first().cloned(),
+                                event_id: event_ids
+                                    .first()
+                                    .cloned()
+                                    .or_else(|| self.single_turn_event_id(&c.id)),
                                 title: format!("Start task: {title}"),
                                 summary: format!(
                                     "Mode: {mode}{}{}{}",
@@ -821,6 +853,7 @@ impl Engine {
                                 c,
                                 InteractionRow {
                                     kind: "upgrade_worktree".into(),
+                                    event_id: self.single_turn_event_id(&c.id),
                                     task_id: Some(t.id.clone()),
                                     title: format!("Upgrade \"{}\" to worktree", t.title),
                                     summary: truncate(text, 240),
@@ -1132,6 +1165,19 @@ impl Engine {
                 ..Default::default()
             })
             .await;
+        if self
+            .store
+            .transition_event_disposition(
+                &c.id,
+                &ev.id,
+                EventDisposition::Queued,
+                EventDisposition::Delivered,
+                Some("replied"),
+            )
+            .unwrap_or(false)
+        {
+            self.changed();
+        }
         Ok(json!({ "queued": true, "outboxId": row.id, "state": row.state }))
     }
 
@@ -1164,6 +1210,7 @@ impl Engine {
                         c,
                         InteractionRow {
                             kind: "send".into(),
+                            event_id: self.single_turn_event_id(&c.id),
                             title: format!("Send message via {}", self.connector_label(cid)),
                             summary: truncate(text, 300),
                             details: Some(text.to_string()),
@@ -1213,6 +1260,21 @@ impl Engine {
                 ..Default::default()
             })
             .await;
+        if let Some(eid) = self.single_turn_event_id(&c.id) {
+            if self
+                .store
+                .transition_event_disposition(
+                    &c.id,
+                    &eid,
+                    EventDisposition::Queued,
+                    EventDisposition::Delivered,
+                    Some("sent"),
+                )
+                .unwrap_or(false)
+            {
+                self.changed();
+            }
+        }
         Ok(json!({ "queued": true, "outboxId": row.id, "state": row.state }))
     }
 
@@ -1227,7 +1289,13 @@ impl Engine {
             }));
         }
         let details = opt_str(a, "details").map(|s| truncate(s, 2000));
-        let event_id = opt_str(a, "event_id").map(str::to_string);
+        let event_id = if let Some(explicit) = opt_str(a, "event_id") {
+            let eid = explicit.to_string();
+            self.validate_event_refs(&c.id, std::slice::from_ref(&eid), self.engine_turn(&c.id), "ask_confirm")?;
+            Some(eid)
+        } else {
+            self.single_turn_event_id(&c.id)
+        };
         let task_id = opt_str(a, "task_id").map(str::to_string);
         let options: Vec<InteractionOption> = a["options"]
             .as_array()
@@ -1532,6 +1600,7 @@ impl Engine {
                                 c,
                                 InteractionRow {
                                     kind: "tool".into(),
+                                    event_id: if is_task { None } else { self.single_turn_event_id(&c.id) },
                                     task_id: task_id.map(str::to_string),
                                     title: format!("Run MCP tool: {}.{} ({risk})", srv.name, tool_name),
                                     summary,
@@ -2097,17 +2166,17 @@ impl Engine {
             "handback" => {
                 let reason = str_arg(&a, "reason")?;
                 let eid = opt_str(&a, "event_id");
-                let ev_text = match eid {
+                let (ev_text, events) = match eid {
                     Some(id) => {
                         let ev = self.store.event(id)?;
-                        if ev.bot_id != t.bot_id {
-                            bail!("Event not found: {id}");
+                        if ev.bot_id != t.bot_id || !t.event_ids.iter().any(|x| x == &ev.id) {
+                            bail!("Event not found on this task: {id}");
                         }
-                        format!("Event `{}`: {}", ev.id, truncate(&ev.text, 400))
+                        (format!("Event `{}`: {}", ev.id, truncate(&ev.text, 400)), vec![ev.id])
                     }
-                    None => String::new(),
+                    None => (String::new(), vec![]),
                 };
-                self.push_trusted(
+                self.push_with_events(
                     &t.bot_id,
                     format!(
                         "<handback task=\"{}\" title=\"{}\">\nReason: {reason}\n{ev_text}\n</handback>",
@@ -2116,6 +2185,7 @@ impl Engine {
                     ),
                     true,
                     TurnTrust::TaskReport,
+                    events,
                 );
                 Ok(json!({ "handedBack": true }))
             }
