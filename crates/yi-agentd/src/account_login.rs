@@ -311,6 +311,10 @@ impl LoginManager {
                 let args = ["auth", "login", provider_id.as_str(), "--method", method.as_str()];
                 self.run_pty(&job, &program, &args, &emit)
             }
+            ToolKind::Pi => {
+                let args = ["auth", "login", provider_id.as_str(), "--no-browser"];
+                self.run_pty(&job, &program, &args, &emit)
+            }
             _ => Err(anyhow::anyhow!("unsupported provider auth tool")),
         };
 
@@ -969,7 +973,9 @@ fn read_stream_chunks<R: Read>(
                     ingest_line(job, &line, emit);
                 }
                 // Flush prompt lines that wait for inline stdin without a trailing newline.
-                let trimmed = pending.trim_end();
+                // Strip trailing VT/ANSI sequences (e.g. Windows ConPTY `\x1b[?25h`) first so prompts flush reliably.
+                let clean_pending = strip_ansi(&pending);
+                let trimmed = clean_pending.trim_end();
                 if trimmed.ends_with(':') || trimmed.ends_with('?') {
                     let line = std::mem::take(&mut pending);
                     ingest_line(job, &line, emit);
@@ -1006,12 +1012,19 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
             st.code = Some(c);
         }
         let low = clean.to_ascii_lowercase();
-        if st.provider_id.is_none()
-            && (low.contains("paste")
+        let needs_manual_input = if st.provider_id.is_none() {
+            low.contains("paste")
                 || low.contains("enter code")
                 || low.contains("authorization code")
-                || low.contains("press enter"))
-        {
+                || low.contains("press enter")
+        } else if st.tool == ToolKind::Pi && st.code.is_none() {
+            // Pi device-code notices say "Open <url> and enter code: <code>" (not a stdin prompt);
+            // only genuine callback-URL paste prompts (e.g. openai / google-ai-ultra) request manual input.
+            low.contains("paste") || low.contains("redirect url") || low.contains("callback url")
+        } else {
+            false
+        };
+        if needs_manual_input {
             st.needs_input = true;
             st.prompt = Some(clean);
         }
@@ -1149,6 +1162,14 @@ fn extract_device_code(line: &str) -> Option<String> {
             return Some(token.to_string());
         }
     }
+    // Generic fallback for device-code notices with non-hyphenated / numeric / lowercase codes
+    // (e.g. `Open <url> and enter code: 12345678` or `Enter code: abcd1234`).
+    static ENTER_CODE_RE: OnceLock<Regex> = OnceLock::new();
+    let enter_re = ENTER_CODE_RE
+        .get_or_init(|| Regex::new(r"(?i)\benter\s+code\s*:\s*([A-Za-z0-9][A-Za-z0-9_-]{3,31})\b").unwrap());
+    if let Some(cap) = enter_re.captures(&line) {
+        return Some(cap[1].to_string());
+    }
     None
 }
 
@@ -1245,5 +1266,143 @@ mod tests {
             Some("https://opencode.ai/console/device?user_code=SPFD-TSHH&client_id=opencode-cli")
         );
         assert!(!st.needs_input, "OpenCode device flow must not prompt for stdin");
+    }
+
+    #[test]
+    fn extracts_pi_device_code_and_browser_paste_flows() {
+        let make_job = |pid: &str| {
+            let init = AccountLoginUpdate {
+                job_id: format!("pi-{pid}"),
+                tool: ToolKind::Pi,
+                account_id: None,
+                mode: "no-browser".into(),
+                running: true,
+                ok: None,
+                url: None,
+                code: None,
+                prompt: None,
+                needs_input: false,
+                output: Vec::new(),
+                error: None,
+                error_detail: None,
+                expires_at: None,
+                provider_id: Some(pid.into()),
+            };
+            LoginJob {
+                tool: ToolKind::Pi,
+                target_account_id: None,
+                staging_id: format!("pi-{pid}"),
+                staging_dir: None,
+                cleanup_dir_on_abort: false,
+                login_home: None,
+                keyring_backup: Mutex::new(None),
+                spawned: Arc::new(Mutex::new(Vec::new())),
+                state: Mutex::new(init),
+                handles: Mutex::new(RunningHandles {
+                    cancel_fn: None,
+                    stdin_tx: None,
+                    pty_master: None,
+                }),
+            }
+        };
+        let emit: LoginEmitFn = Arc::new(|_| {});
+
+        // 1. Device code flow (openai-codex): extracts URL & code, must NOT prompt for stdin
+        let codex_job = make_job("openai-codex");
+        for line in [
+            "Select OpenAI Codex login method: Device code login (headless)",
+            "Open https://auth.openai.com/codex/device and enter code: W0BF-SFIYS",
+            "Waiting for authentication...",
+        ] {
+            ingest_line(&codex_job, line, &emit);
+        }
+        {
+            let st = codex_job.state.lock().unwrap();
+            assert_eq!(st.url.as_deref(), Some("https://auth.openai.com/codex/device"));
+            assert_eq!(st.code.as_deref(), Some("W0BF-SFIYS"));
+            assert!(!st.needs_input, "Pi device code flow must not request stdin");
+        }
+
+        // 2. Browser + paste redirect URL flow (openai / google-ai-ultra): extracts URL and enables paste input
+        let oai_job = make_job("openai");
+        for line in [
+            "Open this URL to sign in:",
+            "  https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client&state=abc",
+            "Complete login in your browser, or paste the final redirect URL here: (http://127.0.0.1:1455/auth/callback):",
+        ] {
+            ingest_line(&oai_job, line, &emit);
+        }
+        {
+            let st = oai_job.state.lock().unwrap();
+            assert_eq!(
+                st.url.as_deref(),
+                Some("https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client&state=abc")
+            );
+            assert!(st.code.is_none());
+            assert!(st.needs_input, "Pi browser-paste flow should request callback URL input");
+        }
+
+        // 3. Non-standard Pi device code (numeric/lowercase, no hyphen): extracted and must NOT trigger paste input
+        let num_job = make_job("custom-device");
+        ingest_line(
+            &num_job,
+            "Open https://example.com/device and enter code: 12345678",
+            &emit,
+        );
+        {
+            let st = num_job.state.lock().unwrap();
+            assert_eq!(st.url.as_deref(), Some("https://example.com/device"));
+            assert_eq!(st.code.as_deref(), Some("12345678"));
+            assert!(!st.needs_input, "Pi device code notice must never trigger stdin paste box");
+        }
+
+        // 4. Inline google-ai-ultra prompt with trailing Windows ConPTY ANSI sequence (no trailing newline)
+        // must flush BEFORE EOF (while the child process is still blocked waiting for stdin).
+        struct OneChunkThenAssert<'a> {
+            data: Option<&'a [u8]>,
+            job: &'a LoginJob,
+            flushed_before_eof: &'a std::sync::atomic::AtomicBool,
+        }
+        impl Read for OneChunkThenAssert<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(d) = self.data.take() {
+                    let n = d.len().min(buf.len());
+                    buf[..n].copy_from_slice(&d[..n]);
+                    Ok(n)
+                } else {
+                    if self.job.state.lock().unwrap().needs_input {
+                        self.flushed_before_eof
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(0)
+                }
+            }
+        }
+        let google_job = make_job("google-ai-ultra");
+        let flushed_before_eof = std::sync::atomic::AtomicBool::new(false);
+        let stream = concat!(
+            "Open this URL to sign in:\n",
+            "  https://accounts.google.com/o/oauth2/v2/auth?client_id=test\n",
+            "Continue with Google in your browser. If the browser is on another machine, paste the final URL from its address bar here: (http://127.0.0.1:37481/oauth2callback): \x1b[?25h"
+        );
+        let reader = OneChunkThenAssert {
+            data: Some(stream.as_bytes()),
+            job: &google_job,
+            flushed_before_eof: &flushed_before_eof,
+        };
+        read_stream_chunks(reader, &google_job, &emit, None);
+        assert!(
+            flushed_before_eof.load(std::sync::atomic::Ordering::SeqCst),
+            "Trailing ConPTY ANSI sequence must flush inline prompt BEFORE EOF"
+        );
+        {
+            let st = google_job.state.lock().unwrap();
+            assert_eq!(
+                st.url.as_deref(),
+                Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=test")
+            );
+            assert!(st.code.is_none());
+            assert!(st.needs_input);
+        }
     }
 }

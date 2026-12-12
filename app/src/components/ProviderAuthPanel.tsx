@@ -264,7 +264,7 @@ export function ProviderAuthPanel({
         ) : groups.length === 0 ? (
           <div className="acc2-empty">
             <b>{tx('providerEmptyTitle', { tool: TOOL_LABEL[tool] })}</b>
-            <span className="acc-sub">{tx('providerEmptyDesc')}</span>
+            <span className="acc-sub">{tool === 'pi' ? tx('providerEmptyDescPi') : tx('providerEmptyDesc')}</span>
             <div className="acc-btn-row">
               <button className="btn primary" onClick={() => setLayer({ k: 'add' })}>
                 <Icon name="plus" size={13} /> {tx('providerAdd')}
@@ -434,9 +434,17 @@ function AddProviderDialog({
   const currentEntry = isCustom ? null : catalog.find((c) => c.id === selectedId) ?? catalog[0] ?? null;
   const effectiveId = isCustom ? customId.trim() : currentEntry?.id ?? '';
   const effectiveName = isCustom ? effectiveId || tx('providerCustom') : currentEntry?.name ?? effectiveId;
-  const deviceMethod = currentEntry?.methods.find((m) => m.kind === 'device');
+  const oauthMethod = currentEntry?.methods.find((m) => m.kind === 'device' || m.kind === 'oauth');
   const supportsKey = isCustom || !!currentEntry?.methods.some((m) => m.kind === 'apiKey');
-  const cliCmd = effectiveId ? `opencode auth login ${effectiveId}` : 'opencode auth login';
+  const supportsMultiPerProvider = tool === 'opencode';
+  const cliCmd =
+    tool === 'pi'
+      ? effectiveId
+        ? `pi auth login ${effectiveId}`
+        : 'pi auth login <provider>'
+      : effectiveId
+        ? `opencode auth login ${effectiveId}`
+        : 'opencode auth login';
 
   const submitKey = async () => {
     if (!effectiveId || !apiKey.trim() || saving) return;
@@ -501,7 +509,7 @@ function AddProviderDialog({
           </div>
           {isCustom && (
             <label className="prov-field">
-              <span className="small muted">{tx('providerCustomIdLabel')}</span>
+              <span className="small muted">{tx('providerCustomIdLabel', { tool: TOOL_LABEL[tool] })}</span>
               <input
                 className="mono"
                 value={customId}
@@ -512,22 +520,26 @@ function AddProviderDialog({
           )}
         </div>
 
-        {deviceMethod && effectiveId && (
+        {oauthMethod && effectiveId && (
           <div className="acc-opts">
             <button
               type="button"
               className="acc-opt rec"
-              onClick={() => onStartDevice(effectiveId, effectiveName, deviceMethod.id)}
+              onClick={() => onStartDevice(effectiveId, effectiveName, oauthMethod.id)}
             >
               <span className="acc-opt-ic">
                 <Icon name="link" size={16} />
               </span>
               <span className="acc-opt-text">
                 <b>
-                  {tx('providerDeviceBtn', { provider: effectiveName })}
+                  {oauthMethod.kind === 'oauth'
+                    ? tx('providerOauthBtn', { provider: effectiveName })
+                    : tx('providerDeviceBtn', { provider: effectiveName })}
                   <span className="acc-chip dark">{tx('recommended')}</span>
                 </b>
-                <span className="muted small">{tx('providerDeviceDesc')}</span>
+                <span className="muted small">
+                  {oauthMethod.kind === 'oauth' ? tx('providerOauthDesc') : tx('providerDeviceDesc')}
+                </span>
               </span>
             </button>
           </div>
@@ -556,18 +568,22 @@ function AddProviderDialog({
                 </button>
               </div>
             </label>
-            <label className="prov-field">
-              <span className="small muted">{tx('providerLabelOptional')}</span>
-              <input
-                value={label}
-                onChange={(e) => setLabel(e.target.value)}
-                placeholder={tx('providerLabelPlaceholder', { provider: effectiveName })}
-              />
-            </label>
-            <label className="prov-check small">
-              <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} />
-              <span>{tx('providerSetActive')}</span>
-            </label>
+            {supportsMultiPerProvider && (
+              <>
+                <label className="prov-field">
+                  <span className="small muted">{tx('providerLabelOptional')}</span>
+                  <input
+                    value={label}
+                    onChange={(e) => setLabel(e.target.value)}
+                    placeholder={tx('providerLabelPlaceholder', { provider: effectiveName })}
+                  />
+                </label>
+                <label className="prov-check small">
+                  <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} />
+                  <span>{tx('providerSetActive')}</span>
+                </label>
+              </>
+            )}
             <div className="acc-btn-row">
               <button
                 type="button"
@@ -582,7 +598,7 @@ function AddProviderDialog({
         )}
 
         <div className="prov-term-box">
-          <div className="small muted">{tx('providerTerminalHint')}</div>
+          <div className="small muted">{tx('providerTerminalHint', { tool: TOOL_LABEL[tool] })}</div>
           <div className="acc-cmd">
             <code>{cliCmd}</code>
             <button type="button" className="icon-btn" title={tx('copy')} onClick={() => void copyText(cliCmd)}>
@@ -626,8 +642,23 @@ function ProviderDeviceLoginDialog({
 }) {
   useLang();
   const [showCli, setShowCli] = useState(false);
+  const [pasteInput, setPasteInput] = useState('');
+  const [sendingInput, setSendingInput] = useState(false);
   const doneOk = job?.ok === true;
   const failed = job?.ok === false;
+
+  const submitInput = async () => {
+    if (!job?.jobId || !pasteInput.trim() || sendingInput) return;
+    setSendingInput(true);
+    try {
+      await rpc(hostId, 'tools.accounts.loginInput', { jobId: job.jobId, input: pasteInput.trim() });
+      setPasteInput('');
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setSendingInput(false);
+    }
+  };
 
   const cancel = async () => {
     if (job?.running) {
@@ -670,12 +701,12 @@ function ProviderDeviceLoginDialog({
               <div className="acc-code-big" onClick={() => void copyText(job.code!)}>
                 {job.code}
               </div>
-            ) : (
+            ) : !job?.url ? (
               <div className="acc-wait">
                 <span className="acc-spin" />
                 <span>{tx('loginStarting')}</span>
               </div>
-            )}
+            ) : null}
             <div className="acc-btn-row">
               {job?.code && (
                 <button type="button" className="btn small" onClick={() => void copyText(job.code!)}>
@@ -693,12 +724,35 @@ function ProviderDeviceLoginDialog({
                 </button>
               )}
             </div>
-            {job?.url && (
+            {job?.needsInput ? (
+              <div className="prov-key-box">
+                <div className="small muted">{tx('providerPasteHint')}</div>
+                <div className="acc-input-wrap">
+                  <input
+                    className="mono"
+                    value={pasteInput}
+                    onChange={(e) => setPasteInput(e.target.value)}
+                    placeholder={tx('providerPastePlaceholder')}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && pasteInput.trim()) void submitInput();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn small primary"
+                    disabled={sendingInput || !pasteInput.trim()}
+                    onClick={() => void submitInput()}
+                  >
+                    {tx('providerPasteSubmit')}
+                  </button>
+                </div>
+              </div>
+            ) : job?.url ? (
               <div className="acc-wait">
                 <span className="acc-spin" />
                 <span>{tx('waitingBrowser')}</span>
               </div>
-            )}
+            ) : null}
           </>
         )}
 
@@ -771,7 +825,7 @@ function ImportProviderDialog({
         rows={7}
         value={text}
         onChange={(e) => setText(e.target.value)}
-        placeholder={tx('providerImportPlaceholder')}
+        placeholder={tool === 'pi' ? tx('providerImportPlaceholderPi') : tx('providerImportPlaceholder')}
       />
       <div className="acc-dlg-foot">
         <button type="button" className="btn small" onClick={onClose}>

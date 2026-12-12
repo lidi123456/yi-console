@@ -318,9 +318,9 @@ impl ToolKind {
         )
     }
 
-    /// Multi-provider AI coding tools that manage per-provider credentials (e.g. OpenCode integrations)
+    /// Multi-provider AI coding tools that manage per-provider credentials (e.g. OpenCode / Pi integrations)
     pub fn supports_provider_auth(&self) -> bool {
-        matches!(self, ToolKind::Opencode)
+        matches!(self, ToolKind::Opencode | ToolKind::Pi)
     }
 
     pub fn parse(s: &str) -> Option<ToolKind> {

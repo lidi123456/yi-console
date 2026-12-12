@@ -39,7 +39,7 @@ import { ProviderAuthPanel } from './ProviderAuthPanel';
 
 const tx = getT('accounts');
 
-const ACCOUNT_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode'];
+const ACCOUNT_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
 
 /** The provider replaces the account's ChatGPT login (an OAuth account that doesn't send that login anywhere) */
 function actualMismatch(acc: AccountProfileView) {

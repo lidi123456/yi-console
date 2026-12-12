@@ -97,6 +97,7 @@
     "providerCliFailed": "{{cause}}",
     "providerImportTooLarge": "凭据包超过大小限制",
     "providerInvalidBundle": "OpenCode 凭据 JSON 格式无效（请提供 opencode auth export 导出的数组）",
+    "piInvalidAuthBundle": "Pi auth.json 格式无效（需要以供应商 ID 为键、值为 api_key 或 oauth 对象的 JSON 对象）",
     "providerImportEmpty": "凭据包为空",
     "providerExportInvalid": "opencode auth export 返回内容格式异常"
   },
@@ -843,6 +844,8 @@
     "opencodeNotConnected": "尚未连接 OpenCode 账号或提供商；可在账号管理中登录或添加 API Key",
     "payAsYouGo": "按量付费",
     "personalBonusCredits": "个人专属积分",
+    "piApiKeyOnlyNote": "当前通过 API Key 或第三方提供商接入（未连接 ChatGPT OAuth 订阅额度）",
+    "piNotConnected": "尚未连接 Pi 提供商；可在账号管理中登录或添加 API Key",
     "planCredits": "套餐积分",
     "planUsage": "套餐内用量",
     "probeInterrupted": "查询额度被中断",

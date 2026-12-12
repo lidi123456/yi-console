@@ -71,8 +71,8 @@ pub(crate) fn tools(hub: &Hub, refresh: bool) -> Vec<ToolInfo> {
         g.clone().unwrap_or_default()
     };
     for t in &mut list {
-        if t.kind == ToolKind::Opencode {
-            let (cnt, active_label) = crate::provider_auth::opencode_tool_summary();
+        if t.kind.supports_provider_auth() {
+            let (cnt, active_label) = crate::provider_auth::tool_summary(t.kind);
             t.account_count = cnt;
             t.active_account_id = None;
             t.active_account_label = active_label;
@@ -3983,6 +3983,7 @@ mod tests {
             (methods::TOOLS_ACCOUNTS_REVEAL, json!({ "tool": "claude", "id": "default" })),
             (methods::TOOLS_ACCOUNTS_EXPORT, json!({})),
             (methods::TOOLS_ACCOUNTS_PROVIDERS_LIST, json!({ "tool": "opencode" })),
+            (methods::TOOLS_ACCOUNTS_PROVIDERS_LIST, json!({ "tool": "pi" })),
             (methods::TOOLS_ACCOUNTS_PROVIDERS_EXPORT, json!({ "tool": "opencode" })),
             (methods::PROXY_CONNECT, json!({ "host": "127.0.0.1", "port": 80 })),
             (methods::PORT_CONNECT, json!({ "port": 80 })),

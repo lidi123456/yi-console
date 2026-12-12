@@ -97,6 +97,7 @@
     "providerCliFailed": "{{cause}}",
     "providerImportTooLarge": "Credential bundle exceeds maximum allowed size",
     "providerInvalidBundle": "Invalid OpenCode credentials JSON (expected a JSON array exported by opencode auth export)",
+    "piInvalidAuthBundle": "Invalid Pi auth.json format (expected a JSON object mapping provider IDs to api_key or oauth entries)",
     "providerImportEmpty": "Credential bundle contains no entries",
     "providerExportInvalid": "opencode auth export returned unexpected output"
   },
@@ -843,6 +844,8 @@
     "opencodeNotConnected": "No OpenCode account or providers connected yet; open Account Manager to sign in or add an API key",
     "payAsYouGo": "Pay-as-you-go",
     "personalBonusCredits": "Personal Bonus Credits",
+    "piApiKeyOnlyNote": "Connected via API key or third-party providers (no ChatGPT OAuth subscription quota)",
+    "piNotConnected": "No Pi providers connected yet; open Account Manager to sign in or add an API key",
     "planCredits": "Plan Credits",
     "planUsage": "Plan Usage",
     "probeInterrupted": "Quota probe was interrupted",

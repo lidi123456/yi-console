@@ -780,7 +780,7 @@ export interface ToolInfo {
 export const supportsAccountsTool = (tool: ToolKind): boolean =>
   tool !== 'opencode' && tool !== 'pi' && tool !== 'shell' && tool !== 'files' && tool !== 'browser';
 
-export const supportsProviderAuthTool = (tool: ToolKind): boolean => tool === 'opencode';
+export const supportsProviderAuthTool = (tool: ToolKind): boolean => tool === 'opencode' || tool === 'pi';
 
 export interface ProviderCredentialView {
   id: string;
@@ -796,7 +796,7 @@ export interface ProviderCredentialView {
 
 export interface ProviderAuthMethod {
   id: string;
-  kind: 'device' | 'apiKey' | 'terminal' | string;
+  kind: 'device' | 'oauth' | 'apiKey' | 'terminal' | string;
   label: string;
 }
 

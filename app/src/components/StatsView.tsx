@@ -44,7 +44,7 @@ export const errText = quotaErrText;
 const tx = getT('statsView');
 const tw = getT('statsWidgets');
 
-const QUOTA_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode'];
+const QUOTA_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
 
 export function quotaToolsFor(tools: readonly ToolInfo[] | undefined): ToolKind[] {
   const present = QUOTA_TOOLS.filter((tool) => tools?.some((t) => t.kind === tool && (t.available || (t.accountCount ?? 0) > 0)));
