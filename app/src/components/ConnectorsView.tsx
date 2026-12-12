@@ -412,7 +412,7 @@ function CapabilitiesPanel({
                 <div className="conn-cap-info">
                   <div className="row wrap">
                     <strong className="mono conn-cap-name">{tl.name}</strong>
-                    <span className={`pill ${tl.risk === 'destructive' ? 'pill-attn' : ''}`}>{riskLabel(tl.risk)}</span>
+                    <span className={`pill ${tl.risk === 'destructive' ? 'pill-warn' : ''}`}>{riskLabel(tl.risk)}</span>
                   </div>
                   {tl.description && <div className="muted small conn-cap-desc">{tl.description}</div>}
                 </div>

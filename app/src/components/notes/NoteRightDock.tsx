@@ -92,7 +92,7 @@ export function NoteRightDock({
           className={`nrd-tab ${activeTab === 'ai' ? 'active' : ''}`}
           onClick={() => onChangeTab('ai')}
         >
-          <Icon name="spark" size={13} />
+          <Icon name="sideChat" size={13} />
           <span>{t('dockAi')}</span>
         </button>
         <button
@@ -141,7 +141,7 @@ export function NoteRightDock({
         {activeTab === 'ai' &&
           (isDraft ? (
             <div className="nrd-draft-empty">
-              <Icon name="spark" size={22} />
+              <Icon name="sideChat" size={22} />
               <p>{t('draftSaveFirstHint')}</p>
               {onSaveDraft && (
                 <button type="button" className="btn primary xs" onClick={onSaveDraft}>

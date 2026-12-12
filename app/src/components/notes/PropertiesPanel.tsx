@@ -257,7 +257,7 @@ export function PropertiesPanel({ meta, properties, allTags = [], onPatch }: Pro
 
           <div className="np-row">
             <div className="np-key">
-              <Icon name="spark" size={13} />
+              <Icon name="target" size={13} />
               <span>{t('propPriority')}</span>
             </div>
             <div className="np-val">

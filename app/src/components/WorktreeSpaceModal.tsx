@@ -416,7 +416,7 @@ export function WorktreeSpaceModal({
                 <span className="wt-space-size mono">{fmtBytes(entry.sizeBytes)}</span>
                 <button
                   type="button"
-                  className="btn small danger"
+                  className="btn small danger-soft"
                   disabled={busyPath === entry.path || cleaningAll || entry.sessionCount > 0}
                   title={entry.sessionCount > 0 ? tx('worktreeActiveRemoveBlocked') : undefined}
                   onClick={() => void removeOne(entry)}

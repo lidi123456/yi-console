@@ -146,7 +146,7 @@ function Card({ x, edge, children, multi }: { x: Item; edge: string; children: R
           <div className="ov-card-title">
             {x.parent && (
               <span className={`ov-side-tag${s.review ? ' is-review' : ''}`}>
-                <Icon name={s.review ? 'sparkles' : 'sideChat'} size={10} />
+                <Icon name={s.review ? 'review' : 'sideChat'} size={10} />
                 {s.review ? t('reviewBadge') : t('sideChatBadge')}
               </span>
             )}

@@ -465,7 +465,7 @@
   "reviewShowDismissed": "显示已忽略 ({{n}})",
   "reviewShowInline": "显示行内意见",
   "reviewShowMoreFiles": "显示全部 ({{n}})",
-  "reviewStatusAdopted": "已采纳 ✓",
+  "reviewStatusAdopted": "已采纳",
   "reviewStatusDismissed": "已忽略",
   "reviewSuggestion": "修改建议",
   "reviewSwapBranches": "交换基准和目标分支",

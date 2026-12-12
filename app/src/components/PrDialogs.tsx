@@ -229,7 +229,7 @@ export function PrStatusBadge({
                             disabled={fixingCheck === ck.name}
                             onClick={() => void fixCiWithAi(ck)}
                           >
-                            <Icon name="sparkles" size={11} />
+                            <Icon name="bolt" size={11} />
                             <span>{fixingCheck === ck.name ? tx('fetchingLog') : tx('fixCiWithAi')}</span>
                           </button>
                         )}
@@ -244,7 +244,7 @@ export function PrStatusBadge({
                     <span className="pr-pop-sec-title">{tx('prCommentsHeader', { count: comments.length })}</span>
                     {sessionId && (
                       <button type="button" className="btn small" onClick={addressCommentsWithAi}>
-                        <Icon name="sparkles" size={11} />
+                        <Icon name="comment" size={11} />
                         <span>{tx('addressCommentsWithAi')}</span>
                       </button>
                     )}

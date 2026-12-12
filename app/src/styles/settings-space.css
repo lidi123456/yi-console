@@ -39,11 +39,11 @@
   font-size: 11.5px;
   font-weight: 500;
   color: var(--shell-muted);
-  padding: 6px 14px 4px;
+  padding: 16px 16px 4px;
 }
 
 .ss-side-group.first {
-  padding-top: 2px;
+  padding-top: 8px;
 }
 
 .ss-nav-btn {
@@ -72,7 +72,7 @@
 /* Transparent native host-head switcher matching Sidebar's HostBlock */
 
 .ss-host-block {
-  margin-top: 6px;
+  margin-top: 16px;
 }
 
 .ss-host-trigger.open {
@@ -99,9 +99,9 @@
   max-height: min(360px, 60vh);
   overflow-y: auto;
   background: var(--ss-elevated);
-  border-radius: 11px;
+  border-radius: var(--r-lg);
   box-shadow: var(--ss-pop-shadow);
-  padding: 6px;
+  padding: 4px;
   z-index: 60;
   display: flex;
   flex-direction: column;
@@ -111,13 +111,14 @@
 .ss-host-opt {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   width: 100%;
-  padding: 7px 9px;
-  border-radius: 7px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
   text-align: left;
   color: var(--text-2);
   font-size: 12.5px;
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 .ss-host-opt:hover {
@@ -153,10 +154,10 @@
 .ss-search-hit {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   width: 100%;
-  padding: 7px 8px;
-  border-radius: 7px;
+  padding: 8px;
+  border-radius: var(--r-md);
   text-align: left;
   color: var(--text);
   font-size: 13px;
@@ -194,14 +195,14 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 26px max(32px, calc((100% - 760px) / 2)) 88px;
+  padding: 24px max(32px, calc((100% - 760px) / 2)) 88px;
 }
 
 .ss-hd {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 14px;
+  gap: 16px;
   margin-bottom: 20px;
   flex-wrap: wrap;
 }
@@ -209,9 +210,10 @@
 .ss-hd h1 {
   margin: 0;
   font-size: 20px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   line-height: 1.25;
+  text-wrap: balance;
 }
 
 .ss-hd-sub {
@@ -344,8 +346,8 @@
   width: auto;
   min-width: 104px;
   height: 28px;
-  padding: 0 9px;
-  border-radius: 7px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
   background: var(--ss-elevated);
   border: 1px solid var(--ss-hairline-strong);
   box-shadow: var(--ss-card-shadow);
@@ -355,8 +357,8 @@
 .ss-row-ctrl > input,
 .ss-inp {
   height: 28px;
-  padding: 0 9px;
-  border-radius: 7px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
   background: var(--ss-elevated);
   border: 1px solid var(--ss-hairline-strong);
   font-size: 12px;
@@ -401,24 +403,24 @@
 
 .ss-switch {
   flex: none;
-  width: 30px;
-  height: 17px;
-  border-radius: 999px;
+  width: 32px;
+  height: 18px;
+  border-radius: var(--r-pill);
   background: var(--ss-switch-off);
   position: relative;
-  transition: background 0.15s;
+  transition: background 150ms var(--ease-out);
 }
 
 .ss-switch i {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
-  transition: transform 0.15s;
+  transition: transform 150ms var(--ease-out);
 }
 
 .ss-switch.on {
@@ -426,13 +428,13 @@
 }
 
 .ss-switch.on i {
-  transform: translateX(13px);
+  transform: translateX(14px);
 }
 
 .ss-seg {
   display: inline-flex;
   background: var(--ss-surface-2);
-  border-radius: 7px;
+  border-radius: var(--r-md);
   padding: 2px;
   gap: 2px;
   flex: none;
@@ -453,15 +455,16 @@
 }
 
 .ss-seg button {
-  padding: 3px 9px;
-  border-radius: 5.5px;
+  padding: 4px 10px;
+  border-radius: var(--r-sm);
   font-size: 11.5px;
   font-weight: 500;
   color: var(--text-2);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   white-space: nowrap;
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 .ss-seg button:hover:not(:disabled) {
@@ -579,13 +582,13 @@
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
-  padding: 14px 16px;
+  padding: 16px;
 }
 
 .ss-theme-opt {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
   text-align: center;
   color: var(--text-2);
   font-size: 12.5px;
@@ -597,7 +600,7 @@
 }
 
 .ss-theme-pv {
-  height: 82px;
+  height: 84px;
   border-radius: 10px;
   overflow: hidden;
   display: flex;

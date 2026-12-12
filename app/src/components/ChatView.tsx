@@ -1209,7 +1209,9 @@ export function PlanList({ entries }: { entries: PlanEntry[] }) {
     <>
       {entries.map((e, i) => (
         <div key={i} className={`plan-item ${e.status}`}>
-          <span className="plan-box">{e.status === 'completed' ? '☑' : e.status === 'in_progress' ? '◼' : '☐'}</span>
+          <span className={`plan-box ${e.status}`} aria-hidden="true">
+            {e.status === 'completed' ? <Icon name="check" size={10} /> : e.status === 'in_progress' ? <i className="plan-box-dot" /> : null}
+          </span>
           <span>{e.content}</span>
         </div>
       ))}
@@ -3707,7 +3709,7 @@ export const ChatView = memo(function ChatView({
                   )}
                   {followUp.ref && (
                     <div className="msg-review-ref">
-                      <Icon name="sparkles" size={12} />
+                      <Icon name="review" size={12} />
                       {followUp.ref.file && (
                         <span className="mono msg-review-ref-loc">
                           {followUp.ref.file}

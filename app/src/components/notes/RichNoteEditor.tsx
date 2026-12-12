@@ -729,7 +729,7 @@ function calloutKindLabel(kind: CalloutKind): string {
 function calloutKindIcon(kind: CalloutKind): string {
   switch (kind) {
     case 'tip':
-      return 'spark';
+      return 'bolt';
     case 'important':
       return 'star';
     case 'warning':
@@ -1533,7 +1533,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
             {
               id: 'ai',
               section: 'ai' as const,
-              badge: '✦',
+              badge: 'AI',
               badgeTone: 'ai' as const,
               label: t('slashAi'),
               cmd: '/ai',
@@ -1544,7 +1544,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       { id: 'h1', section: 'basic', badge: 'H1', label: t('slashH1'), cmd: '/h1', kw: 'h1 heading title 1' },
       { id: 'h2', section: 'basic', badge: 'H2', label: t('slashH2'), cmd: '/h2', kw: 'h2 heading section 2' },
       { id: 'h3', section: 'basic', badge: 'H3', label: t('slashH3'), cmd: '/h3', kw: 'h3 heading sub 3' },
-      { id: 'todo', section: 'basic', badge: '☑', label: t('slashTodo'), cmd: '/todo', kw: 'todo task check checkbox' },
+      { id: 'todo', section: 'basic', badge: '[ ]', label: t('slashTodo'), cmd: '/todo', kw: 'todo task check checkbox' },
       { id: 'list', section: 'basic', badge: '•', label: t('slashList'), cmd: '/list', kw: 'list bullet ul' },
       { id: 'ol', section: 'basic', badge: '1.', label: t('slashOl'), cmd: '/ol', kw: 'ol ordered numbered list 1.' },
       { id: 'callout', section: 'basic', badge: '!', badgeTone: 'diag', label: t('slashCallout'), cmd: '/callout', kw: 'callout note tip warning admonition alert box' },

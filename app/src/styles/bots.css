@@ -37,12 +37,19 @@
   background: var(--bg);
   box-shadow: 0 1px 0 var(--border);
 }
+.bot-page .page-head select {
+  width: auto;
+  min-width: 124px;
+}
 .bot-page .card {
   padding: 18px 20px 20px;
   gap: 12px;
 }
 .bot-page .card-title {
   font-size: 14px;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 /* A card's hint reads as the subtitle of its title */
 .bot-page .card-title + p.muted {
@@ -141,7 +148,7 @@
   gap: 10px;
   padding: 12px 14px 10px;
   border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
-  border-radius: 14px;
+  border-radius: var(--r-lg);
   background: var(--panel);
   box-shadow: 0 4px 18px rgba(31, 35, 40, 0.08);
   font-size: 13px;
@@ -1222,8 +1229,7 @@
   background: var(--text-3);
 }
 .conn-dot.ok {
-  background: #22c55e;
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, #22c55e 22%, transparent);
+  background: var(--ok);
 }
 .conn-dot.idle {
   background: var(--warn, #d97706);
@@ -1449,21 +1455,21 @@
   padding: 36px 16px;
   text-align: center;
   border: 1px dashed var(--border);
-  border-radius: 14px;
+  border-radius: var(--r-lg);
   background: var(--bg-2);
 }
 
-/* Solid-brand Squircle App Icons (A2) */
+/* Flat single-color brand squircle icons */
 .conn-app-icon {
   width: 44px;
   height: 44px;
-  border-radius: 12px;
+  border-radius: var(--r-lg);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
   color: #ffffff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 6px rgba(15, 23, 42, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
 }
 .conn-app-icon.sm {
   width: 36px;
@@ -1471,61 +1477,61 @@
   border-radius: 10px;
 }
 .conn-ic-feishu {
-  background: linear-gradient(145deg, #2563eb 0%, #06b6d4 100%);
+  background: #2563eb;
 }
 .conn-ic-app-channel {
-  background: linear-gradient(145deg, #f59e0b 0%, #ea580c 100%);
+  background: #d97706;
 }
 .conn-ic-schedule {
-  background: linear-gradient(145deg, #10b981 0%, #0d9488 100%);
+  background: #0d9488;
 }
 .conn-ic-system-events {
-  background: linear-gradient(145deg, #8b5cf6 0%, #6d28d9 100%);
+  background: #6d28d9;
 }
 .conn-ic-echo {
-  background: linear-gradient(145deg, #334155 0%, #0f172a 100%);
+  background: #334155;
 }
 .conn-ic-wecom {
-  background: linear-gradient(145deg, #10b981 0%, #059669 100%);
+  background: #059669;
 }
 .conn-ic-slack {
-  background: linear-gradient(145deg, #4a154b 0%, #611f69 100%);
+  background: #4a154b;
 }
 .conn-ic-discord {
-  background: linear-gradient(145deg, #6366f1 0%, #4f46e5 100%);
+  background: #5865f2;
 }
 .conn-ic-telegram {
-  background: linear-gradient(145deg, #38bdf8 0%, #0284c7 100%);
+  background: #0284c7;
 }
 .conn-ic-dingtalk {
-  background: linear-gradient(145deg, #3b82f6 0%, #1d4ed8 100%);
+  background: #2563eb;
 }
 .conn-ic-email {
-  background: linear-gradient(145deg, #ef4444 0%, #dc2626 100%);
+  background: #dc2626;
 }
 .conn-ic-notion {
-  background: linear-gradient(145deg, #27272a 0%, #111827 100%);
+  background: #1f2937;
 }
 .conn-ic-calendar {
-  background: linear-gradient(145deg, #3b82f6 0%, #1d4ed8 100%);
+  background: #2563eb;
 }
 .conn-ic-linear {
-  background: linear-gradient(145deg, #6366f1 0%, #4338ca 100%);
+  background: #4338ca;
 }
 .conn-ic-github {
-  background: linear-gradient(145deg, #24292f 0%, #0d1117 100%);
+  background: #24292f;
 }
 .conn-ic-webhook {
-  background: linear-gradient(145deg, #f97316 0%, #dc2626 100%);
+  background: #ea580c;
 }
 .conn-ic-database {
-  background: linear-gradient(145deg, #14b8a6 0%, #0f766e 100%);
+  background: #0f766e;
 }
 .conn-ic-browser {
-  background: linear-gradient(145deg, #06b6d4 0%, #0284c7 100%);
+  background: #0284c7;
 }
 .conn-ic-custom {
-  background: linear-gradient(145deg, #475569 0%, #1e293b 100%);
+  background: #475569;
 }
 
 /* Detail Sheet Modals & Sub-Panels */
@@ -1972,7 +1978,8 @@
   background: var(--warn, #d97706);
   color: #fff;
   font-size: 10.5px;
-  font-weight: 700;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Owner Claim interaction card */
@@ -2320,7 +2327,8 @@
 }
 .funnel-metric-n {
   font-size: 18px;
-  font-weight: 700;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 1.1;
   color: var(--text);
 }

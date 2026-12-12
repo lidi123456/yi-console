@@ -872,27 +872,29 @@
 .wp-git-dock-cta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 .wp-dock-btn {
   flex: 1;
   min-width: 0;
-  height: 29px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
-  background: var(--bg-2);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--elevated);
   color: var(--text);
   font-size: 12px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 6px;
   white-space: nowrap;
+  box-shadow: var(--card-shadow);
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 .wp-dock-btn:hover:not(:disabled) {
-  background: var(--bg-3);
+  background: var(--surface-2);
   border-color: var(--border-2);
 }
 .wp-dock-btn:disabled {
@@ -902,39 +904,41 @@
 .wp-dock-btn.primary {
   flex: 1.25;
   border-color: transparent;
-  background: var(--text);
-  color: var(--panel);
+  background: var(--accent);
+  color: var(--bg);
   font-weight: 600;
+  box-shadow: var(--btn-top-hl), 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 .wp-dock-btn.primary:hover:not(:disabled) {
-  opacity: 0.88;
-  background: var(--text);
+  background: var(--accent-2);
 }
 .wp-dock-btn.ai {
-  border-color: color-mix(in srgb, var(--link) 22%, transparent);
-  background: color-mix(in srgb, var(--link) 10%, var(--panel));
-  color: var(--link);
+  border-color: var(--hairline-strong);
+  background: var(--elevated);
+  color: var(--text);
 }
 .wp-dock-btn.ai:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--link) 16%, var(--panel));
-  border-color: color-mix(in srgb, var(--link) 35%, transparent);
+  background: var(--surface-2);
+  border-color: var(--border-2);
 }
 .wp-dock-split {
   flex: 1.4;
   min-width: 0;
-  height: 29px;
+  height: 28px;
   display: inline-flex;
   align-items: stretch;
-  border-radius: 7px;
-  border: 1px solid var(--border);
-  background: var(--bg-2);
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--elevated);
   color: var(--text);
   overflow: hidden;
+  box-shadow: var(--card-shadow);
 }
 .wp-dock-split.primary {
   border-color: transparent;
-  background: var(--link);
-  color: #fff;
+  background: var(--accent);
+  color: var(--bg);
+  box-shadow: var(--btn-top-hl), 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 .wp-dock-split-main {
   flex: 1;
@@ -943,11 +947,12 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   color: inherit;
+  transition: background 140ms var(--ease-out);
 }
 .wp-dock-split.primary .wp-dock-split-main {
   font-weight: 600;
@@ -958,19 +963,20 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-left: 1px solid var(--border);
+  border-left: 1px solid var(--hairline-strong);
   color: inherit;
+  transition: background 140ms var(--ease-out);
 }
 .wp-dock-split.primary .wp-dock-split-chev {
-  border-left-color: rgba(255, 255, 255, 0.24);
+  border-left-color: color-mix(in srgb, var(--bg) 22%, transparent);
 }
 .wp-dock-split-main:hover:not(:disabled),
 .wp-dock-split-chev:hover:not(:disabled) {
-  background: var(--bg-3);
+  background: var(--surface-2);
 }
 .wp-dock-split.primary .wp-dock-split-main:hover:not(:disabled),
 .wp-dock-split.primary .wp-dock-split-chev:hover:not(:disabled) {
-  background: rgba(0, 0, 0, 0.12);
+  background: color-mix(in srgb, var(--bg) 12%, transparent);
 }
 .wp-dock-split-main:disabled,
 .wp-dock-split-chev:disabled {

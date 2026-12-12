@@ -121,7 +121,7 @@ export function NotesKanban({
                             onDispatchNote(n);
                           }}
                         >
-                          <Icon name="spark" size={11} />
+                          <Icon name="send" size={11} />
                           <span>{t('sendToAiShort')}</span>
                         </button>
                         {n.checksTotal > 0 && (

@@ -46,7 +46,7 @@ export const SETTINGS_NAV: NavDef[] = [
   { id: 'notify', group: 'device', icon: 'bell', labelKey: 'navNotify', kwKey: 'searchKwNotify' },
   { id: 'about', group: 'device', icon: 'shield', labelKey: 'navAbout', kwKey: 'searchKwAbout' },
   { id: 'connect', group: 'host', icon: 'link', labelKey: 'navConnect', kwKey: 'searchKwConnect' },
-  { id: 'tools', group: 'host', icon: 'sparkles', labelKey: 'navTools', kwKey: 'searchKwTools' },
+  { id: 'tools', group: 'host', icon: 'cpu', labelKey: 'navTools', kwKey: 'searchKwTools' },
   { id: 'sessions', group: 'host', icon: 'terminal', labelKey: 'navSessions', kwKey: 'searchKwSessions' },
   { id: 'ai', group: 'host', icon: 'layers', labelKey: 'navAi', kwKey: 'searchKwAi' },
   { id: 'snippets', group: 'host', icon: 'list', labelKey: 'navSnippets', kwKey: 'searchKwSnippets' },

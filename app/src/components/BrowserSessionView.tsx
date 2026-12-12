@@ -1837,7 +1837,7 @@ export function BrowserSessionView({
             title={t('copilotDrawerButton')}
             onClick={() => setDrawerMode(drawer === 'copilot' ? 'none' : 'copilot')}
           >
-            <Icon name="sparkles" size={14} />
+            <Icon name="bot" size={14} />
             <span className="hide-mobile">{t('copilotShort')}</span>
             {copilotBusy && <span className="bs-live-dot" />}
           </button>
@@ -2091,7 +2091,7 @@ export function BrowserSessionView({
                 className={drawer === 'copilot' ? 'active' : ''}
                 onClick={() => setDrawerMode('copilot')}
               >
-                <Icon name="sparkles" size={13} />
+                <Icon name="bot" size={13} />
                 <span>{t('copilotDrawerTab')}</span>
                 {copilotBusy && <span className="bs-live-dot" />}
               </button>

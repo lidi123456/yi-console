@@ -231,7 +231,7 @@ export function Palette() {
         : null) ?? hosts.find((h) => h.status.status === 'connected')?.config.id;
     const activeCwd = v.kind === 'session' ? sessions[v.hostId]?.find((x) => x.id === v.sessionId)?.cwd : undefined;
     const acts: Entry[] = [
-      { key: 'a-new', label: t('actions.newSession'), icon: 'plus', sub: `${MOD}+N`, run: newSession },
+      { key: 'a-new', label: t('actions.newSession'), icon: 'plus', hotkey: `${MOD}+N`, run: newSession },
       ...(activeHostId
         ? [
             {
@@ -268,7 +268,7 @@ export function Palette() {
       key: 'a-search',
       label: query ? t('search.query', { query }) : t('search.all'),
       icon: 'search',
-      sub: `${MOD}+Shift+F`,
+      hotkey: `${MOD}+Shift+F`,
       run: () => navigate({ kind: 'search', q: query || undefined }),
     };
     if (!query) return [...prioritySess.slice(0, 12), ...openTabEntries.slice(0, 4), ...acts, search];
@@ -313,7 +313,7 @@ export function Palette() {
               const mod = isMac ? e.metaKey : e.ctrlKey;
               if (mod && !e.shiftKey && !e.altKey && !q.trim() && e.key >= '1' && e.key <= '6') {
                 const idx = Number(e.key) - 1;
-                if (entries[idx]?.hotkey) {
+                if (entries[idx]?.hotkey === `${MOD}+${idx + 1}`) {
                   e.preventDefault();
                   pick(entries[idx]);
                   return;

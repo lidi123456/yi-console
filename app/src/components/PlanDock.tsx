@@ -20,7 +20,7 @@ export function PlanDock({ events, busy, alive }: { events: HubEvent[]; busy: bo
   return (
     <div className={`bg-tasks plan-dock ${open ? 'open' : ''}`}>
       <button className="bg-tasks-head" onClick={() => setOpen(!open)} title={plan.title}>
-        {cur.active && (busy || plan.sessionScoped) ? <span className="spinner" /> : <span className="plan-dock-icon">☐</span>}
+        {cur.active && (busy || plan.sessionScoped) ? <span className="spinner" /> : <span className="plan-dock-icon" aria-hidden="true" />}
         <span className="bg-tasks-count">{t('tasks', { done, length: entries.length })}</span>
         <span className="bg-tasks-sum plan-dock-cur truncate" title={cur.entry.content}>
           {(cur.active ? t('now') : t('next')) + cur.entry.content}

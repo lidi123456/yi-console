@@ -261,10 +261,11 @@ export function FilesView({ hostId, path }: { hostId: string; path?: string }) {
             <span>{t('loadingFile')}</span>
           </div>
         ) : (
-          <div className="center-msg muted">
-            {t('selectAFileToPreview')}
-            <button className="link-btn" onClick={() => navigate({ kind: 'history', hostId })}>
-              {t('viewHistory')}
+          <div className="center-msg muted files-empty">
+            <Icon name="file" size={24} />
+            <span>{t('selectAFileToPreview')}</span>
+            <button type="button" className="btn small" onClick={() => navigate({ kind: 'history', hostId })}>
+              <Icon name="history" size={13} /> {t('viewHistory')}
             </button>
           </div>
         )}

@@ -613,7 +613,7 @@ function PendingList({
   return (
     <div className="mem-pending">
       <div className="mem-pending-title">
-        <Icon name="sparkles" size={14} />
+        <Icon name="inbox" size={14} />
         <span>{t('pendingHeading', { count: pending.length })}</span>
       </div>
       <div className="mem-pending-list">
@@ -643,7 +643,7 @@ function PendingList({
                       {t('editAndApprove')}
                     </button>
                   )}
-                  <button type="button" className="btn xs primary" onClick={() => resolve(p, true)}>
+                  <button type="button" className="btn xs mem-approve-btn" onClick={() => resolve(p, true)}>
                     <Icon name="check" size={11} /> {t('approve')}
                   </button>
                 </div>

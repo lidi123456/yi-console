@@ -1969,7 +1969,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     activeSessions.sort((a, b) => (b.s.updatedAt ?? 0) - (a.s.updatedAt ?? 0));
 
     return [
-      { label: t('dispatchNewSession'), icon: 'spark', run: () => dispatchNoteToNewSession(target, false) },
+      { label: t('dispatchNewSession'), icon: 'send', run: () => dispatchNoteToNewSession(target, false) },
       { label: t('dispatchPlanMode'), icon: 'book', run: () => dispatchNoteToNewSession(target, true) },
       ...(activeSessions.length > 0
         ? [
@@ -2409,7 +2409,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         icon: 'file',
         run: () => void writeClipboard(n.path).then(() => toast(t('copiedText'))),
       },
-      { label: t('dispatchNewSession'), icon: 'spark', run: () => dispatchNoteToNewSession(n, false) },
+      { label: t('dispatchNewSession'), icon: 'send', run: () => dispatchNoteToNewSession(n, false) },
       '-',
       { label: t('deleteNote'), icon: 'trash', danger: true, run: () => void handleDelete(n, false) },
     ]);
@@ -2937,7 +2937,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       </button>
                     ) : (
                       <button type="button" className="nl-kbd-btn hide-mobile" onClick={openQuickSwitcher}>
-                        {`${MOD} O`}
+                        {MOD === '⌘' ? '⌘O' : 'Ctrl+O'}
                       </button>
                     )}
                   </div>
@@ -3368,7 +3368,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       title={`${t('aiSideTitle')} (${MOD}+J)`}
                       onClick={() => toggleRightDock('ai')}
                     >
-                      <Icon name="spark" size={13} />
+                      <Icon name="sideChat" size={13} />
                       <span>{t('dockAi')}</span>
                     </button>
 
@@ -3444,7 +3444,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       className={`ne-outline-btn ne-ai-btn ${dockOpen && dockTab === 'ai' ? 'active' : ''}`}
                       onClick={() => toggleRightDock('ai')}
                     >
-                      <Icon name="spark" size={13} />
+                      <Icon name="sideChat" size={13} />
                       <span>{t('dockAi')}</span>
                     </button>
                   </div>

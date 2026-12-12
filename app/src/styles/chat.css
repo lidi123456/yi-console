@@ -318,7 +318,6 @@
 .tl-think .tl-head {
   gap: 8px;
   color: var(--text-2);
-  font-style: italic;
 }
 
 .tl-think .tl-arg {
@@ -478,8 +477,32 @@
 .plan-box {
   flex: none;
   width: 14px;
-  text-align: center;
+  height: 14px;
+  margin-top: 2px;
+  border-radius: 3px;
+  border: 1.5px solid var(--border-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--text-3);
+}
+
+.plan-box.completed {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.plan-box.in_progress {
+  border-color: var(--brand-accent);
+}
+
+.plan-box-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+  background: var(--brand-accent);
+  display: block;
 }
 
 .plan-head {
@@ -500,9 +523,10 @@
 .plan-dock-icon {
   flex: none;
   width: 11px;
-  font-size: 12px;
-  line-height: 1;
-  color: var(--text-3);
+  height: 11px;
+  border-radius: 2.5px;
+  border: 1.5px solid var(--text-3);
+  display: inline-block;
 }
 
 .plan-dock .plan-dock-cur {

@@ -34,8 +34,13 @@
 .hi-title-row h2 {
   margin: 0;
   font-size: 18px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+html[lang^='zh'] .hi-title-row h2,
+html[lang^='ja'] .hi-title-row h2 {
+  letter-spacing: 0;
 }
 
 .hi-host-chip {
@@ -97,13 +102,13 @@
   min-width: 180px;
   max-width: 340px;
   height: 32px;
-  padding: 0 9px;
+  padding: 0 10px;
   border: 1px solid var(--border-2);
-  border-radius: 8px;
+  border-radius: var(--r-md);
   background: var(--bg);
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   color: var(--text-3);
 }
 
@@ -338,7 +343,7 @@
 }
 
 .hi-row.selected {
-  background: var(--focus);
+  background: var(--surface-2);
 }
 
 .hi-row.selected::before {
@@ -347,8 +352,8 @@
   left: 0;
   top: 0;
   bottom: 0;
-  width: 3px;
-  background: var(--link);
+  width: 2px;
+  background: var(--accent);
 }
 
 .hi-row.imported {
@@ -440,9 +445,9 @@
 }
 
 .hi-row-cta.primary {
-  background: var(--link);
-  border-color: var(--link);
-  color: #ffffff;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
 }
 
 .hi-row-cta.hi-row-open {
@@ -477,7 +482,7 @@
   bottom: 12px;
   background: var(--panel);
   border: 1px solid var(--border-2);
-  border-radius: 11px;
+  border-radius: var(--r-lg);
   padding: 10px 14px;
   display: flex;
   align-items: center;
@@ -545,17 +550,21 @@
 .hi-pv-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 4px 0;
 }
 
 .hi-pv-chip {
-  font-size: 11px;
-  color: var(--text-2);
-  background: var(--bg-2);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 2px 7px;
+  font-size: 11.5px;
+  color: var(--text-3);
   font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.hi-pv-chip + .hi-pv-chip::before {
+  content: '·';
+  margin: 0 7px;
+  color: var(--border-2);
 }
 
 .hi-pv-chat-wrap {
@@ -573,8 +582,8 @@
 
 .hi-pv-notice {
   margin: 0 14px 10px;
-  padding: 7px 10px;
-  border-radius: 7px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
   background: var(--bg-2);
   border: 1px solid var(--border);
   font-size: 11.5px;

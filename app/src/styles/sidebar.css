@@ -54,7 +54,7 @@
   width: 34px;
   height: 34px;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--r-md);
   background: transparent;
   color: var(--text-2);
   display: inline-flex;
@@ -72,7 +72,7 @@
 .side-rail-btn.active {
   background: var(--brand-accent);
   color: #ffffff;
-  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.28);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
 .side-rail-dot {
@@ -92,13 +92,14 @@
   min-width: 14px;
   height: 14px;
   padding: 0 3px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   background: var(--bg);
   color: var(--brand-accent);
   font-size: 9.5px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 14px;
   text-align: center;
+  font-variant-numeric: tabular-nums;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
 }
 
@@ -182,12 +183,13 @@ body.resizing .side-resizer::after {
 .nav-item {
   height: var(--side-row-h);
   padding: 0 8px;
-  margin: 0 6px 1px;
-  width: calc(100% - 12px);
+  margin: 0 8px 2px;
+  width: calc(100% - 16px);
   gap: 8px;
-  border-radius: 7px;
+  border-radius: var(--r-md);
   font-size: var(--fs-side);
   color: var(--text);
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 .nav-item > svg {
@@ -233,11 +235,12 @@ body.resizing .side-resizer::after {
 
 .side-search {
   height: var(--side-row-h);
-  margin: 5px 6px 6px;
+  margin: 4px 8px 8px;
   padding: 0 8px;
-  border-radius: 7px;
+  border-radius: var(--r-md);
   background: var(--side-search-bg);
   border: 1px solid var(--side-search-border);
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out);
 }
 
 .side-search:focus-within {
@@ -262,12 +265,26 @@ body.resizing .side-resizer::after {
 }
 
 .kbd-btn {
-  border: none;
-  padding: 0 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  min-width: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--side-search-border);
+  background: var(--side-hover);
+  font: 500 10.5px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
   color: var(--shell-muted);
+  white-space: nowrap;
+  flex: none;
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 .kbd-btn:hover {
+  background: var(--side-active);
+  border-color: var(--side-search-focus-border);
   color: var(--text);
 }
 
@@ -277,8 +294,19 @@ body.resizing .side-resizer::after {
 
 .kbd-hint {
   margin-left: auto;
-  font: 10.5px/16px var(--mono);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--side-search-border);
+  background: var(--side-hover);
+  font: 500 10px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
   color: var(--shell-muted);
+  flex: none;
 }
 
 /* The sidebar scrolls but shows no scrollbar (the system scrollbar is thick and covers content on the right) */
@@ -294,19 +322,19 @@ body.resizing .side-resizer::after {
 /* ---- Hosts ---- */
 .host-block {
   margin: 0;
-  padding: 6px 0 8px;
+  padding: 4px 0;
 }
 
 .host-block + .host-block {
-  margin-top: 6px;
+  margin-top: 12px;
 }
 
 .host-head {
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 30px;
-  padding: 0 6px;
+  height: 32px;
+  padding: 0 8px;
 }
 
 .host-name {
@@ -314,10 +342,11 @@ body.resizing .side-resizer::after {
   height: 28px;
   padding: 0 6px 0 8px;
   gap: 8px;
-  border-radius: 7px;
+  border-radius: var(--r-md);
   font-size: var(--fs-side);
   font-weight: 600;
   color: var(--text);
+  transition: background 140ms var(--ease-out);
 }
 
 .host-name:hover {
@@ -414,7 +443,8 @@ body.resizing .side-resizer::after {
   align-items: center;
   gap: 4px;
   height: 24px;
-  padding: 6px 12px 0 14px;
+  padding: 4px 12px 0 16px;
+  margin-top: 4px;
   font-size: var(--fs-side-aux);
   color: var(--shell-muted);
 }
@@ -436,11 +466,12 @@ body.resizing .side-resizer::after {
 .session-row {
   height: var(--side-row-h);
   padding: 0 8px;
-  margin: 0 6px 1px;
-  width: calc(100% - 12px);
+  margin: 0 8px 2px;
+  width: calc(100% - 16px);
   gap: 8px;
-  border-radius: 7px;
+  border-radius: var(--r-md);
   color: var(--text);
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 /* Titles are grey normally, brighter and slightly bolder when unread, and full contrast on hover / selection;
@@ -473,9 +504,9 @@ body.resizing .side-resizer::after {
   align-items: stretch;
   justify-content: center;
   height: auto;
-  min-height: 45px;
-  padding-top: 5px;
-  padding-bottom: 5px;
+  min-height: 44px;
+  padding-top: 4px;
+  padding-bottom: 4px;
   gap: 2px;
 }
 
@@ -566,8 +597,8 @@ body.resizing .side-resizer::after {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 15px;
-  padding: 0 4.5px;
+  height: 16px;
+  padding: 0 4px;
   border-radius: 4px;
   font-size: 10px;
   font-weight: 600;
@@ -584,8 +615,8 @@ body.resizing .side-resizer::after {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 5px;
-  min-width: 14px;
+  gap: 4px;
+  min-width: 16px;
 }
 
 /* Side chat active/unread indicator in the parent row's status slot: crisp halo distinguishing it from main status */
@@ -684,15 +715,12 @@ body.resizing .side-resizer::after {
   gap: 8px;
   height: 28px;
   padding: 0 8px 0 10px;
-  margin: 6px 6px 0;
-  width: calc(100% - 12px);
-  border-radius: 7px;
+  margin: 8px 8px 0;
+  width: calc(100% - 16px);
+  border-radius: var(--r-md);
   font-size: var(--fs-side-aux);
-  color: var(--text-3);
-}
-
-.add-host {
   color: var(--shell-muted);
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 .add-host:hover {

@@ -1004,7 +1004,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
             <div className="ne-board-diff-bar">
               <div className="ne-board-diff-head">
                 <span className="ne-diff-bar-title">
-                  <Icon name="spark" size={13} />
+                  <Icon name="review" size={13} />
                   <span>{pendingWrite.summary || t('aiBoardProposalTitle')}</span>
                 </span>
                 {activeDiffSummary && (
@@ -1056,7 +1056,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
             activeDiffSummary && (
               <div className="ne-diff-bar">
                 <span className="ne-diff-bar-title">
-                  <Icon name="spark" size={13} />
+                  <Icon name="review" size={13} />
                   <span>{t('aiDiffProposalCount', { count: Math.max(1, activeDiffSummary.hunks.length) })}</span>
                 </span>
                 <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>

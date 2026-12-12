@@ -210,7 +210,7 @@ export function TermPanel({ hostId, info, onClose }: { hostId: string; info: Ses
         )}
         {canChat && cur && (
           <button type="button" className="term-triage-btn" title={tx('triageRecentTitle')} onClick={triageRecent}>
-            <Icon name="sparkles" size={12} />
+            <Icon name="bolt" size={12} />
             <span>{tx('triageRecent')}</span>
           </button>
         )}

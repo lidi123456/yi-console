@@ -74,7 +74,7 @@ export function BrowserCopilotDrawer({
     return (
       <div className="bs-copilot-upgrade">
         <div className="bs-copilot-upgrade-ico">
-          <Icon name="sparkles" size={24} />
+          <Icon name="bot" size={24} />
         </div>
         <div className="bs-copilot-upgrade-title">{t('copilotNeedsCdpTitle')}</div>
         <p className="muted small">{t('copilotNeedsCdpDesc')}</p>
@@ -132,7 +132,7 @@ export function BrowserCopilotDrawer({
           </button>
         ) : (
           <span className="bs-copilot-bar-title">
-            <Icon name="sparkles" size={14} />
+            <Icon name="bot" size={14} />
             <span>{t('copilotTitle')}</span>
           </span>
         )}
@@ -179,7 +179,7 @@ export function BrowserCopilotDrawer({
       ) : (
         <div className="bs-copilot-upgrade">
           <div className="bs-copilot-upgrade-ico">
-            <Icon name="sparkles" size={24} />
+            <Icon name="bot" size={24} />
           </div>
           <div className="bs-copilot-upgrade-title">{t('copilotReadyTitle')}</div>
           <p className="muted small">{t('copilotReadyDesc')}</p>
@@ -188,7 +188,7 @@ export function BrowserCopilotDrawer({
               <button
                 key={tk}
                 type="button"
-                className="btn primary small"
+                className="btn small"
                 disabled={!connected || creating}
                 onClick={() => void createCopilot(tk)}
               >

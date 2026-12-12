@@ -475,7 +475,7 @@
   "reviewShowDismissed": "Show dismissed ({{n}})",
   "reviewShowInline": "Show inline",
   "reviewShowMoreFiles": "Show all ({{n}})",
-  "reviewStatusAdopted": "Adopted ✓",
+  "reviewStatusAdopted": "Adopted",
   "reviewStatusDismissed": "Dismissed",
   "reviewSuggestion": "Suggestion",
   "reviewSwapBranches": "Swap base and target branches",

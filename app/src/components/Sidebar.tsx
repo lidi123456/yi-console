@@ -1072,7 +1072,7 @@ export function Sidebar() {
                   title={tx('commandPaletteJumpToSession')}
                   onClick={() => setState({ palette: true })}
                 >
-                  {MOD}K
+                  {MOD === '⌘' ? '⌘K' : `${MOD}+K`}
                 </button>
               )}
             </div>

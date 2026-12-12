@@ -136,7 +136,7 @@ export function TabBar({
                 onAuxClick={(e) => e.button === 1 && closeTab(t)}
                 onContextMenu={(e) => openMenu(e, [{ label: tx('close'), icon: 'x', run: () => closeTab(t) }, ...closeItems(t)])}
               >
-                {sattn ? <span className="wp-side-dot attn" /> : sbusy ? <span className="wp-side-dot running" /> : <Icon name={isRevSide ? 'sparkles' : 'sideChat'} size={13} />}
+                {sattn ? <span className="wp-side-dot attn" /> : sbusy ? <span className="wp-side-dot running" /> : <Icon name={isRevSide ? 'review' : 'sideChat'} size={13} />}
                 <span className="truncate">{label}</span>
                 <button
                   className="wp-ftab-x"
@@ -198,7 +198,7 @@ export function TabBar({
                 onAuxClick={(e) => e.button === 1 && closeTab(t)}
                 onContextMenu={(e) => openMenu(e, [{ label: tx('close'), icon: 'x', run: () => closeTab(t) }, ...closeItems(t)])}
               >
-                <Icon name="sparkles" size={13} />
+                <Icon name="review" size={13} />
                 <span className="truncate">{reviewTabLabel(t)}</span>
                 <button
                   className="wp-ftab-x"

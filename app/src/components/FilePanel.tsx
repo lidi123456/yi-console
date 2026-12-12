@@ -1793,12 +1793,12 @@ export function FilePanel({
                   : commitTabLabel(t) ?? nameOf(t),
           icon: isSideTab(t)
             ? isRevSide
-              ? 'sparkles'
+              ? 'review'
               : 'sideChat'
             : isSubagentTab(t)
               ? 'chat'
               : isReviewTab(t)
-                ? 'sparkles'
+                ? 'review'
                 : isWebTab(t)
                   ? 'globe'
                   : isCommitTab(t) || isDiffT
@@ -4824,7 +4824,7 @@ export function FilePanel({
                 </button>
                 {!standalone && (
                   <button type="button" className="btn small primary" onClick={resolveConflictsWithAi}>
-                    <Icon name="sparkles" size={12} />
+                    <Icon name="bolt" size={12} />
                     <span>{tx('resolveWithAiBtn')}</span>
                   </button>
                 )}
@@ -4976,7 +4976,7 @@ export function FilePanel({
                               { clientX: r.right - 220, clientY: r.bottom + 4 },
                               reviewSessions.map((rs) => ({
                                 label: sideChatTitle(rs),
-                                icon: 'sparkles',
+                                icon: 'review',
                                 active: rs.id === activeReviewId,
                                 hint: rs.review?.scopeLabel ?? TOOL_LABEL[rs.tool],
                                 run: () => setActiveReviewId(hostId, sessionId, rs.id),
@@ -5216,7 +5216,7 @@ export function FilePanel({
                   </div>
                   {!standalone && (
                     <button type="button" className="wp-dock-btn ai" title={tx('crossToolReviewTitle')} onClick={() => setReviewPreset({})}>
-                      <Icon name="sparkles" size={13} />
+                      <Icon name="review" size={13} />
                       <span>{tx('reviewBtn')}</span>
                     </button>
                   )}

@@ -181,7 +181,7 @@
   "hideBookmarksBar": "Hide bookmarks bar",
   "showBookmarksBar": "Show bookmarks bar",
   "bookmarksBarAria": "Global bookmarks bar",
-  "bookmarkBarEmptyHint": "Click ☆ in the address bar to save global bookmarks shared across all containers",
+  "bookmarkBarEmptyHint": "Click the star in the address bar to save global bookmarks shared across all containers",
   "bookmarkFolderEmpty": "No bookmarks in this folder",
   "bookmarksOverflowTitle": "More bookmarks",
   "bookmarkAddTooltip": "Bookmark this tab (global)",

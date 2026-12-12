@@ -625,7 +625,7 @@ export function NoteAiSidePane({
       {(!embedded || mobile) && (
         <div className="nai-hd">
           <span className="nai-hd-title">
-            <Icon name="spark" size={14} />
+            <Icon name="sideChat" size={14} />
             <span>{t('aiSideTitle')}</span>
           </span>
           <div className="nai-hd-acts">
@@ -862,7 +862,7 @@ export function NoteAiSidePane({
         ) : (
           <div className="nai-empty">
             <div className="nai-empty-ic">
-              <Icon name="spark" size={18} />
+              <Icon name="sideChat" size={18} />
             </div>
             <div className="nai-empty-title">{t('aiSideEmptyTitle')}</div>
             <p className="nai-empty-desc">{t('aiSideEmptyDesc')}</p>
@@ -961,7 +961,7 @@ export function NoteAiSidePane({
       <div className="nai-comp-wrap">
         {selection && (
           <div className="nai-sel-pill">
-            <Icon name="spark" size={11} />
+            <Icon name="quote" size={11} />
             <span className="truncate">
               {t('aiSideSelectionRef', {
                 from: selection.fromLine,

@@ -198,9 +198,9 @@
   gap: 6px;
   max-width: 190px;
   min-width: 84px;
-  height: 27px;
+  height: 28px;
   padding: 0 8px;
-  border-radius: 7px;
+  border-radius: var(--r-md);
   font-size: 12.5px;
   color: var(--text-2);
   background: transparent;
@@ -239,9 +239,9 @@
 }
 
 .bs-tab-add {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -259,8 +259,8 @@
   align-items: center;
   gap: 5px;
   max-width: 230px;
-  height: 26px;
-  padding: 0 9px;
+  height: 28px;
+  padding: 0 10px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--bg);
@@ -1289,9 +1289,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   background: var(--bg-3);
   color: var(--text-2);
 }
@@ -1492,8 +1492,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 9.5px;
-  font-weight: 700;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
 }
 

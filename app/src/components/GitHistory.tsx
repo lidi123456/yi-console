@@ -188,7 +188,7 @@ export function GitHistory({
     if (onReviewCommit) {
       items.push({
         label: t('aiReviewThisCommit', { short: c.short }),
-        icon: 'sparkles',
+        icon: 'review',
         run: () => onReviewCommit({ scope: 'commits', commits: [c.hash], commitInfos: [c] }),
       });
       if (!head || c.hash !== head) {
@@ -306,7 +306,7 @@ export function GitHistory({
                             onReviewCommit({ scope: 'commits', commits: [c.hash], commitInfos: [c] });
                           }}
                         >
-                          <Icon name="sparkles" size={12} />
+                          <Icon name="review" size={12} />
                         </button>
                       )}
                       <span className="wp-commit-time">{timeAgo(c.time * 1000)}</span>

@@ -173,7 +173,7 @@
   "hideBookmarksBar": "隐藏书签栏",
   "showBookmarksBar": "显示书签栏",
   "bookmarksBarAria": "全局书签栏",
-  "bookmarkBarEmptyHint": "点击地址栏右侧 ☆ 添加常用网页，将在所有浏览器容器全局共享",
+  "bookmarkBarEmptyHint": "点击地址栏右侧星标按钮添加常用网页，将在所有浏览器容器全局共享",
   "bookmarkFolderEmpty": "此文件夹暂无书签",
   "bookmarksOverflowTitle": "更多书签",
   "bookmarkAddTooltip": "将当前标签页加入全局书签",

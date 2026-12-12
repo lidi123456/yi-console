@@ -318,10 +318,11 @@
   gap: 4px;
   max-width: 200px;
   padding: 4px 10px;
-  border-radius: 8px;
+  border-radius: var(--r-md);
   border: 1px solid var(--border);
   font-size: 12.5px;
   color: var(--text-2);
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 .model-btn:hover {
@@ -570,13 +571,17 @@
 .send-btn {
   width: 32px;
   height: 32px;
-  border-radius: 9px;
+  border-radius: var(--r-md);
   background: var(--accent);
   color: var(--bg);
   display: flex;
   align-items: center;
   justify-content: center;
   flex: none;
+}
+
+.send-btn:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .send-btn.stop {

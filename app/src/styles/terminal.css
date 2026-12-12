@@ -432,22 +432,19 @@ button.tb-pill-err:hover {
   color: var(--ok);
 }
 .tb-pill-dot {
-  width: 6.5px;
-  height: 6.5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex: none;
 }
 .tb-pill-dot.ok {
   background: var(--ok);
-  box-shadow: 0 0 0 2.5px rgba(26, 127, 55, 0.18);
 }
 .tb-pill-dot.warn {
   background: var(--warn);
-  box-shadow: 0 0 0 2.5px rgba(154, 103, 0, 0.18);
 }
 .tb-pill-dot.err {
   background: var(--err);
-  box-shadow: 0 0 0 2.5px rgba(207, 34, 46, 0.18);
 }
 .tb-pill-spin {
   width: 11px;
@@ -619,15 +616,6 @@ button.tb-pill-err:hover {
     background: rgba(248, 81, 73, 0.26);
     border-color: rgba(248, 81, 73, 0.5);
   }
-  :root:not([data-theme='light']) .tb-pill-dot.ok {
-    box-shadow: 0 0 0 2.5px rgba(63, 185, 80, 0.24);
-  }
-  :root:not([data-theme='light']) .tb-pill-dot.warn {
-    box-shadow: 0 0 0 2.5px rgba(210, 153, 34, 0.24);
-  }
-  :root:not([data-theme='light']) .tb-pill-dot.err {
-    box-shadow: 0 0 0 2.5px rgba(248, 81, 73, 0.24);
-  }
   :root:not([data-theme='light']) .tb-pill-bar {
     background: rgba(255, 255, 255, 0.16);
   }
@@ -672,15 +660,6 @@ button.tb-pill-err:hover {
 :root[data-theme='dark'] button.tb-pill-err:hover {
   background: rgba(248, 81, 73, 0.26);
   border-color: rgba(248, 81, 73, 0.5);
-}
-:root[data-theme='dark'] .tb-pill-dot.ok {
-  box-shadow: 0 0 0 2.5px rgba(63, 185, 80, 0.24);
-}
-:root[data-theme='dark'] .tb-pill-dot.warn {
-  box-shadow: 0 0 0 2.5px rgba(210, 153, 34, 0.24);
-}
-:root[data-theme='dark'] .tb-pill-dot.err {
-  box-shadow: 0 0 0 2.5px rgba(248, 81, 73, 0.24);
 }
 :root[data-theme='dark'] .tb-pill-bar {
   background: rgba(255, 255, 255, 0.16);

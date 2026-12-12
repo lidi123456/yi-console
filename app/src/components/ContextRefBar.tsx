@@ -127,7 +127,7 @@ export function ContextRefBar({
           ]
         : []),
       ...(canOpen && r.kind === 'review' && r.sideSessionId
-        ? [{ label: t('openReviewSideChat'), icon: 'sparkles', run: () => openFileInPanel(hostId, sessionId, `side:${r.sideSessionId}`) }]
+        ? [{ label: t('openReviewSideChat'), icon: 'review', run: () => openFileInPanel(hostId, sessionId, `side:${r.sideSessionId}`) }]
         : []),
       ...(r.kind === 'paste' && onExpandPaste
         ? [{ label: t('expandPasteToText'), icon: 'edit', run: () => onExpandPaste(r) }]
@@ -248,7 +248,7 @@ export function ContextRefBar({
               ) : isPaste ? (
                 <Icon name="copy" size={13} />
               ) : isDom ? (
-                <Icon name="sparkles" size={13} />
+                <Icon name="target" size={13} />
               ) : isSide ? (
                 <Icon name="sideChat" size={13} />
               ) : isSession ? (
@@ -256,7 +256,7 @@ export function ContextRefBar({
               ) : isTerm ? (
                 <Icon name="terminal" size={13} />
               ) : isReview && r.reviewSource ? (
-                <Icon name="sparkles" size={13} />
+                <Icon name="review" size={13} />
               ) : isReview ? (
                 <Icon name="comment" size={13} />
               ) : (

@@ -1011,7 +1011,7 @@ export function ReviewLaunchDialog({
       <div className="modal wp-review-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div className="row">
-            <Icon name="sparkles" size={16} />
+            <Icon name="review" size={16} />
             <h3>{tx('crossToolReviewTitle')}</h3>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} title={tx('close')}>
@@ -1940,7 +1940,7 @@ export function ReviewSidePane({
     return (
       <div className="wp-side-pane">
         <div className="wp-side-empty">
-          <Icon name="sparkles" size={22} />
+          <Icon name="review" size={22} />
           <div className="wp-side-empty-title">{tx('sideChatUnavailable')}</div>
           {onDeleted && (
             <button type="button" className="btn small" onClick={onDeleted}>
@@ -1954,7 +1954,7 @@ export function ReviewSidePane({
 
   const focusedFindingChip = focusedFinding ? (
     <div className="wp-review-focus-chip">
-      <Icon name="sparkles" size={12} />
+      <Icon name="review" size={12} />
       <span className="truncate">
         {tx('reviewAskingFindingPrefix')}
         {focusedFinding.file ? ` ${focusedFinding.file}${focusedFinding.line ? `:${focusedFinding.line}` : ''} · ` : ' '}
@@ -2018,7 +2018,7 @@ export function ReviewSidePane({
             className={`wp-review-seg-btn ${viewMode === 'issues' ? 'active' : ''}`}
             onClick={() => setViewMode('issues')}
           >
-            <Icon name="sparkles" size={12} />
+            <Icon name="review" size={12} />
             <span>{tx('reviewTabFindings')}</span>
             {snapshot.hasStructuredBlock && <span className="wp-review-seg-cnt">{sevCounts.active}</span>}
           </button>

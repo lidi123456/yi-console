@@ -286,7 +286,7 @@ export function CommitDialog({
               onClick={() => void generateMessage()}
               title={tx('generateCommitMsgHint')}
             >
-              <Icon name="sparkles" size={12} />
+              <Icon name="edit" size={12} />
               <span>{generatingMsg ? tx('generatingCommitMsg') : tx('generateCommitMsg')}</span>
             </button>
           </span>
@@ -312,7 +312,7 @@ export function CommitDialog({
               <strong>{tx('commitHookFailedTitle')}</strong>
               {sessionId && (
                 <button type="button" className="btn small primary" onClick={fixHookWithAi}>
-                  <Icon name="sparkles" size={12} />
+                  <Icon name="bolt" size={12} />
                   <span>{tx('fixHookWithAi')}</span>
                 </button>
               )}

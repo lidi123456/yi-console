@@ -134,7 +134,7 @@ function outboxStateLabel(s: string) {
 function policyBadge(d?: PolicyDecision) {
   const val = d ?? 'confirm';
   const label = val === 'auto' ? t('policyAuto') : val === 'deny' ? t('policyDeny') : t('policyConfirm');
-  const cls = val === 'auto' ? 'bot-sop-on' : val === 'deny' ? 'pill-err' : 'pill-attn';
+  const cls = val === 'auto' ? 'bot-sop-on' : val === 'deny' ? 'pill-err' : 'pill-warn';
   return <span className={`pill ${cls}`}>{label}</span>;
 }
 
@@ -928,7 +928,7 @@ export function BotView({ botId }: { botId: string }) {
           {c.name || t('untitledBot')}
           {src !== 'local' && <span className="pill">{hostEntry?.config.name ?? src}</span>}
           {entry && <span className="pill bot-state">{botStateLabel(entry.state)}</span>}
-          {c.dryRun && <span className="pill pill-attn">{t('dryRunBadge')}</span>}
+          {c.dryRun && <span className="pill pill-warn">{t('dryRunBadge')}</span>}
         </h2>
         <div className="row">
           {entry?.session && (

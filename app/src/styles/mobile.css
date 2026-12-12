@@ -230,7 +230,7 @@
 .ns-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .ns-chip {
@@ -238,18 +238,21 @@
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  height: 30px;
+  height: 28px;
   padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--panel);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-md);
+  background: var(--elevated);
+  box-shadow: var(--card-shadow);
   color: var(--text-2);
-  font-size: 13px;
+  font-size: 12.5px;
   cursor: pointer;
+  transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 .ns-chip:hover:not(:disabled) {
   border-color: var(--border-2);
+  background: var(--surface-2);
   color: var(--text);
 }
 

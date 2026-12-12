@@ -314,7 +314,7 @@ export function NoteSelectionBar({
                   onDismiss();
                 }}
               >
-                <Icon name="spark" size={12} />
+                <Icon name="sideChat" size={12} />
                 <span>{t('selectionAiShort')}</span>
               </button>
               {(hasBlockMenu || hasInlineButtons) && <span className="nsb-sep" />}

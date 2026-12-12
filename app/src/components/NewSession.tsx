@@ -1021,8 +1021,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         <div className="ns-hero">
           {showStats ? (
             <button type="button" className="ns-title ns-title-toggle" aria-expanded={statsOpen} onClick={toggleStats}>
-              <Icon name={statsOpen ? 'up' : 'down'} size={14} />
               <span>{title}</span>
+              <Icon name={statsOpen ? 'up' : 'down'} size={14} />
             </button>
           ) : (
             <h2 className="ns-title">{title}</h2>

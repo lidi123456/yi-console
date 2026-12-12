@@ -283,7 +283,7 @@ export function SideChatsMenu({
                 }}
               >
                 <span className="ctx-icon">
-                  <Icon name={isReview ? 'sparkles' : 'sideChat'} size={14} />
+                  <Icon name={isReview ? 'review' : 'sideChat'} size={14} />
                 </span>
                 <span className="grow">{label}</span>
                 {!confirming && hint && (

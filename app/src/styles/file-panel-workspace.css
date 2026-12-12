@@ -2005,15 +2005,16 @@ button.wp-commit-title .chev {
   align-items: center;
   gap: 10px;
   min-height: 40px;
-  padding: 6px 12px 6px 16px;
+  padding: 8px 12px 8px 16px;
   font-size: 12.5px;
 }
 .ports-row + .ports-row {
   border-top: 1px solid var(--hairline);
 }
 .ports-port {
-  min-width: 52px;
+  min-width: 56px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .ports-proc {
   max-width: 240px;
@@ -2282,7 +2283,7 @@ button.wp-commit-title .chev {
 .aiweb-stage.hidden {
   display: none;
 }
-/* While the AI acts: a glowing orange frame round the page, like Claude in Chrome */
+/* While the AI acts: a crisp amber border round the viewport without neon glow */
 .aiweb-stage::after {
   content: '';
   position: absolute;
@@ -2290,17 +2291,11 @@ button.wp-commit-title .chev {
   pointer-events: none;
   border-radius: 2px;
   opacity: 0;
-  transition: opacity 0.3s;
-  box-shadow: inset 0 0 0 2px #f97316, inset 0 0 18px 2px rgba(249, 115, 22, 0.55), 0 0 14px 2px rgba(249, 115, 22, 0.45);
+  transition: opacity 200ms var(--ease-out);
+  box-shadow: inset 0 0 0 2px var(--brand-amber);
 }
 .aiweb-stage.glow::after {
   opacity: 1;
-  animation: aiweb-glow 2s ease-in-out infinite;
-}
-@keyframes aiweb-glow {
-  50% {
-    opacity: 0.55;
-  }
 }
 .aiweb-acting {
   position: absolute;

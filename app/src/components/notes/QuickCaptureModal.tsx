@@ -257,7 +257,7 @@ function QuickCaptureModal({ prefill }: { prefill: QuickCapturePrefill }) {
               {t('quickCaptureSave')}
             </button>
             <button type="button" className="btn primary" disabled={saving} onClick={() => void submit(true)}>
-              <Icon name="spark" size={13} /> {t('quickCaptureSaveAndAi')}
+              <Icon name="send" size={13} /> {t('quickCaptureSaveAndAi')}
             </button>
           </div>
         </div>

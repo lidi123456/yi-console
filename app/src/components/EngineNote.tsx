@@ -158,7 +158,7 @@ function describe(b: Block): { icon: string; title: string; detail?: string; ton
     case 'bot-message':
       return { icon: 'bot', title: t('noteBotMessage'), detail: b.body };
     case 'onboarding':
-      return { icon: 'sparkles', title: t('noteOnboarding'), tone: 'ok' };
+      return { icon: 'check-sq', title: t('noteOnboarding'), tone: 'ok' };
     case 'adopted': {
       const title = a.title || a.cwd || '';
       const detail = a.branch || (a.title ? a.cwd : '') || undefined;
