@@ -1,7 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, hostSnippets, navigate, openNewSession, peekSession, sessionInfo, toast, useStore } from '../store';
+import { errorToast, hostSnippets, hostStatus, navigate, openNewSession, peekSession, sessionInfo, toast, useStore } from '../store';
 import {
   addComposerUpload,
   appendComposerText,
@@ -33,7 +33,7 @@ import {
 } from '../composerState';
 import { clearSession, openFilesInPanel, showChanges } from './SessionActions';
 import { isTauri, rpc } from '../transport';
-import { TOOL_LABEL, type ImageRef, type SendDelivery, type SessionInfo, type SlashCommand, type Snippet } from '../types';
+import { sessionToolLabel, type ImageRef, type SendDelivery, type SessionInfo, type SlashCommand, type Snippet } from '../types';
 import { fuzzyScore, isMobile, toB64 as toB64Str } from '../util';
 import { DRAG_REF, extractDroppedEntries, isMobilePlatform, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
 import { computeCaretInsertion, type FocusIntent } from '../composerFocus';
@@ -597,20 +597,24 @@ export function Composer({
             }))
         : [];
       // Other sessions on this host: no query shows a few recent ones from the same directory, a query matches title / tool
+      const acpAgents = hostStatus(hostId).hello?.acpAgents;
       const sessionItems: PopItem[] = refSessions
-        .filter((rs) => (q ? (rs.title || '').toLowerCase().includes(q) || TOOL_LABEL[rs.tool].toLowerCase().includes(q) : rs.cwd === info.cwd))
+        .filter((rs) => (q ? (rs.title || '').toLowerCase().includes(q) || sessionToolLabel(rs, acpAgents).toLowerCase().includes(q) : rs.cwd === info.cwd))
         .slice(0, q ? 8 : 5)
-        .map((rs) => ({
-          key: `session-${rs.id}`,
-          label: rs.title?.trim() || t('untitledSessionRef'),
-          desc: rs.cwd === info.cwd ? t('sessionMentionHint', { tool: TOOL_LABEL[rs.tool] }) : t('sessionMentionHintCwd', { tool: TOOL_LABEL[rs.tool], cwd: rs.cwd }),
-          group: t('sessionsGroup'),
-          icon: 'chat',
-          apply: () => {
-            replaceTrigger('');
-            referenceSession(hostId, info.id, rs);
-          },
-        }));
+        .map((rs) => {
+          const rsTool = sessionToolLabel(rs, acpAgents);
+          return {
+            key: `session-${rs.id}`,
+            label: rs.title?.trim() || t('untitledSessionRef'),
+            desc: rs.cwd === info.cwd ? t('sessionMentionHint', { tool: rsTool }) : t('sessionMentionHintCwd', { tool: rsTool, cwd: rs.cwd }),
+            group: t('sessionsGroup'),
+            icon: 'chat',
+            apply: () => {
+              replaceTrigger('');
+              referenceSession(hostId, info.id, rs);
+            },
+          };
+        });
       const tn = getT('notes');
       const noteItems: PopItem[] = noteHits.map((n) => ({
         key: `note-${n.vaultId}-${n.path}`,

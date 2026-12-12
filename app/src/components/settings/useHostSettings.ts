@@ -25,7 +25,10 @@ export interface HostSettingsCtxValue {
   /** Update draft without saving yet (for text inputs / multi-field edits) */
   setDraft: (updater: (cur: DaemonSettings) => DaemonSettings) => void;
   /** Save discrete changes (toggles, selects, segments, MCP list) immediately */
-  saveImmediate: (updater: (cur: DaemonSettings) => DaemonSettings, opts?: { redetect?: boolean }) => Promise<void>;
+  saveImmediate: (
+    updater: (cur: DaemonSettings) => DaemonSettings,
+    opts?: { redetect?: boolean; rethrow?: boolean },
+  ) => Promise<boolean>;
   /** Commit pending draft edits to daemon */
   commitDraft: () => Promise<boolean>;
   /** Discard unsaved draft edits */
@@ -149,6 +152,7 @@ export function useHostSettingsState(hostId: string, connected: boolean): HostSe
       prev: DaemonSettings,
       mode: 'auto' | 'manual',
       forceRedetect?: boolean,
+      rethrow?: boolean,
     ): Promise<boolean> => {
       if (epochRef.current !== myEpoch) return false;
       try {
@@ -168,20 +172,25 @@ export function useHostSettingsState(hostId: string, connected: boolean): HostSe
         });
         if (snippetsChanged) invalidateSnippets(myHost);
         if (statusChanged) invalidateStatusLine(myHost);
-        if (toolsChanged) await redetectTools(myHost);
+        if (toolsChanged) {
+          await redetectTools(myHost).catch((e) => {
+            if (epochRef.current === myEpoch) errorToast(e);
+          });
+        }
         if (epochRef.current !== myEpoch) return false;
         if (mode === 'auto') setLastAutoSavedAt(Date.now());
         else toast(t('saved'));
         return true;
       } catch (e) {
         if (epochRef.current === myEpoch) {
-          errorToast(e);
+          if (!rethrow) errorToast(e);
           setDraftState((cur) => {
             const reverted = reconcileDraft(cur, prev, next, prev);
             draftRef.current = reverted;
             return reverted;
           });
         }
+        if (rethrow) throw e;
         return false;
       }
     },
@@ -189,16 +198,19 @@ export function useHostSettingsState(hostId: string, connected: boolean): HostSe
   );
 
   const saveImmediate = useCallback(
-    async (updater: (cur: DaemonSettings) => DaemonSettings, opts?: { redetect?: boolean }) => {
-      if (!savedRef.current) return;
+    async (
+      updater: (cur: DaemonSettings) => DaemonSettings,
+      opts?: { redetect?: boolean; rethrow?: boolean },
+    ): Promise<boolean> => {
+      if (!savedRef.current) return false;
       if (draftRef.current) draftRef.current = updater(draftRef.current);
       setDraftState((cur) => (cur ? updater(cur) : cur));
-      await enqueueWrite(async (myEpoch, myHost) => {
+      return enqueueWrite(async (myEpoch, myHost) => {
         const base = savedRef.current;
         if (!base || epochRef.current !== myEpoch) return false;
         const nextSaved = updater(base);
         if (sameJson(nextSaved, base) && !opts?.redetect) return true;
-        return persistTask(myEpoch, myHost, nextSaved, base, 'auto', opts?.redetect);
+        return persistTask(myEpoch, myHost, nextSaved, base, 'auto', opts?.redetect, opts?.rethrow);
       });
     },
     [enqueueWrite, persistTask],

@@ -64,6 +64,7 @@ pub struct StartReviewInput {
     pub range: Option<String>,
     pub excluded_files: Vec<String>,
     pub tool: Option<ToolKind>,
+    pub acp_agent_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub account_id: Option<String>,
@@ -825,7 +826,7 @@ fn pick_reviewer_tool(
 ) -> Result<ToolKind> {
     let available: Vec<ToolKind> = crate::server::tools(hub, false)
         .into_iter()
-        .filter(|t| t.available && crate::mcp::supported(t.kind))
+        .filter(|t| t.available && crate::mcp::supported(t.kind) && (t.kind != ToolKind::Acp || requested == Some(ToolKind::Acp)))
         .map(|t| t.kind)
         .collect();
     pick_reviewer_tool_from(&available, parent_tool, requested, explicit_perm)
@@ -946,7 +947,26 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let reviewer_tool = pick_reviewer_tool(hub, parent.tool, input.tool, explicit_perm)?;
+    let requested_acp_id = input
+        .acp_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let requested_tool = input.tool.or_else(|| requested_acp_id.as_ref().map(|_| ToolKind::Acp));
+    let reviewer_tool = pick_reviewer_tool(hub, parent.tool, requested_tool, explicit_perm)?;
+    let reviewer_acp_agent_id = if reviewer_tool == ToolKind::Acp {
+        requested_acp_id.or_else(|| {
+            let agents = crate::server::acp_agents(hub, false);
+            agents
+                .iter()
+                .find(|a| a.enabled && a.available && parent.acp_agent_id.as_deref() != Some(a.id.as_str()))
+                .or_else(|| agents.iter().find(|a| a.enabled && a.available))
+                .map(|a| a.id.clone())
+        })
+    } else {
+        None
+    };
     let permission_mode = match explicit_perm {
         Some(mode) => {
             if !crate::hub::permission_modes(reviewer_tool, SessionMode::Structured).contains(&mode) {
@@ -1170,6 +1190,7 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
 
     let info = hub.create(CreateParams {
         tool: reviewer_tool.as_str().to_string(),
+        acp_agent_id: reviewer_acp_agent_id,
         mode: Some(SessionMode::Structured),
         cwd: parent.cwd.clone(),
         title: Some(title),

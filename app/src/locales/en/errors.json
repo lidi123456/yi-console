@@ -1,4 +1,25 @@
 {
+  "acp": {
+    "agentDisabled": "Custom ACP agent is disabled: {{name}}",
+    "agentNotFound": "Custom ACP agent not found: {{name}}",
+    "agentRequired": "Custom ACP agent ID is required",
+    "commandNotFound": "Executable not found on PATH: {{command}}",
+    "duplicateId": "Duplicate custom ACP agent ID: {{id}}",
+    "httpMcpSkipped": "{{name}} does not advertise HTTP MCP support; skipped HTTP MCP server(s): {{servers}}",
+    "invalidColor": "ACP agent color must be a valid hex color (#RGB or #RRGGBB): {{name}}",
+    "invalidConfigChars": "ACP agent configuration contains invalid characters: {{name}}",
+    "invalidEnv": "Invalid ACP agent environment variable: {{name}}",
+    "invalidId": "ACP agent ID may only contain lowercase letters, digits, underscores, and hyphens (1–64 chars)",
+    "invalidName": "ACP agent name must be 1–64 characters without line breaks",
+    "missingCommand": "ACP agent is missing a command: {{name}}",
+    "resumeUnsupportedFresh": "{{name}} does not support native session resume; started a fresh session.",
+    "resumeUnsupportedWithDigest": "{{name}} does not support native session resume; started a fresh session with a summary of earlier messages.",
+    "secretMissingOriginal": "ACP agent secret placeholder has no saved original value; please re-enter it: {{name}}",
+    "secretRequiresReentry": "Command or arguments changed for ACP agent {{name}}; please re-enter masked environment values",
+    "startupTimeout": "{{name}} did not complete the ACP handshake within 60 seconds; verify the command, arguments, sign-in, and network",
+    "startupTimeoutDiag": "{{name}} did not complete the ACP handshake within 60 seconds:\n{{diagnostics}}",
+    "terminalUnsupported": "Custom ACP agents support chat mode only"
+  },
   "account": {
     "alreadyApiKey": "This account is already an API key account",
     "alreadyChatgptAuth": "This account is already using ChatGPT authentication",

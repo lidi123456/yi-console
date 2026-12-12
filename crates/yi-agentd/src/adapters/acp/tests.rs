@@ -3,6 +3,7 @@ use super::antigravity::*;
 use super::cursor::*;
 use super::dispatch::*;
 use super::elicitation::*;
+use super::generic::*;
 use super::kiro::*;
 use super::qoder::*;
 use super::*;
@@ -526,6 +527,8 @@ mod model_config_tests {
     #[allow(unused_imports)]
     use super::super::elicitation::*;
     #[allow(unused_imports)]
+    use super::super::generic::*;
+    #[allow(unused_imports)]
     use super::super::kiro::*;
     #[allow(unused_imports)]
     use super::super::qoder::*;
@@ -595,6 +598,7 @@ mod model_config_tests {
             permission_mode: "default".into(), command: None, program: "cursor-agent".into(), extra_args: vec![],
             mcp_servers: vec![], mcp_fingerprint: String::new(), allow_mcp: vec![], system_prompt: None, system_notice: false, memory_prompt: None, memory_notice: false, cols: 80, rows: 24, tmux: None, session_id: None,
             env: Default::default(), env_unset: vec![], account_id: None, data_dir: None, auth_method: None, account_handoff: None, fork_session: false, fork_fallback_handoff: None,
+            acp_agent_id: None, acp_agent_name: None, acp_login_hint: None, acp_pass_mcp: true, acp_bypass_args: vec![], acp_bypass_env: Default::default(),
         }
     }
 
@@ -1117,8 +1121,14 @@ mod model_config_tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
+            acp_login_hint: None,
+            acp_pass_mcp: true,
+            acp_bypass_args: vec![],
+            acp_bypass_env: Default::default(),
         };
-        let req = resume_session(&mut st4, &sp, "agy-1");
+        let req = resume_session(&mut st4, &sp, &em, "agy-1");
         let outs = handle(&mut st4, &sp, &json!({"id": req["id"], "result": r}), &em).unwrap();
         assert_eq!(st4.agy.effort, None, "effort cleared when target model offers no levels");
         assert!(outs.iter().any(|m| m["method"] == "session/set_model" && m["params"]["modelId"] == "gpt-oss-120b-medium"));
@@ -1341,6 +1351,12 @@ mod model_config_tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
+            acp_login_hint: None,
+            acp_pass_mcp: true,
+            acp_bypass_args: vec![],
+            acp_bypass_env: Default::default(),
         }
     }
 
@@ -2181,7 +2197,7 @@ mod model_config_tests {
 
         // 4. Auth error on session/resume is surfaced instead of falling back
         let mut st_auth = State { can_resume: true, agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
-        let req = new_or_load(&mut st_auth, &spec);
+        let req = new_or_load(&mut st_auth, &spec, &em);
         assert_eq!(req["method"], "session/resume");
         let rid = req["id"].as_u64().unwrap();
         let err = handle(
@@ -5457,6 +5473,12 @@ mod model_config_tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
+            acp_login_hint: None,
+            acp_pass_mcp: true,
+            acp_bypass_args: vec![],
+            acp_bypass_env: Default::default(),
         };
         let mut st = State {
             tool: Some(ToolKind::Opencode),
@@ -5726,6 +5748,12 @@ mod model_config_tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
+            acp_login_hint: None,
+            acp_pass_mcp: true,
+            acp_bypass_args: vec![],
+            acp_bypass_env: Default::default(),
         };
         let mut st = State {
             tool: Some(ToolKind::Opencode),
@@ -6114,5 +6142,768 @@ mod model_config_tests {
         let res_reset = opencode::next_opencode_effort(&mut st_res).expect("expected reset to default on resume");
         assert_eq!(res_reset["params"]["configId"], "effort");
         assert_eq!(res_reset["params"]["value"], "default");
+    }
+
+    fn generic_acp_spec(agent_id: &str, name: &str) -> StartSpec {
+        StartSpec {
+            tool: ToolKind::Acp,
+            mode: SessionMode::Structured,
+            cwd: "/tmp".into(),
+            resume: None,
+            replay: false,
+            replay_skip: 0,
+            model: None,
+            effort: None,
+            model_config_options: vec![],
+            permission_mode: "default".into(),
+            command: None,
+            program: "mock-acp".into(),
+            extra_args: vec!["--acp".into()],
+            mcp_servers: vec![],
+            mcp_fingerprint: String::new(),
+            allow_mcp: vec![],
+            system_prompt: None,
+            system_notice: false,
+            memory_prompt: None,
+            memory_notice: false,
+            cols: 80,
+            rows: 24,
+            tmux: None,
+            session_id: None,
+            env: Default::default(),
+            env_unset: vec![],
+            account_id: None,
+            data_dir: None,
+            auth_method: None,
+            account_handoff: None,
+            fork_session: false,
+            fork_fallback_handoff: None,
+            acp_agent_id: Some(agent_id.into()),
+            acp_agent_name: Some(name.into()),
+            acp_login_hint: Some("mock-acp login".into()),
+            acp_pass_mcp: true,
+            acp_bypass_args: vec!["--yolo".into()],
+            acp_bypass_env: Default::default(),
+        }
+    }
+
+    #[test]
+    fn generic_acp_config_options_custom_ids_and_set_model_fallback() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Acp);
+        let mut spec = generic_acp_spec("copilot", "GitHub Copilot");
+        spec.effort = Some("high".into());
+        let mut st = State {
+            tool: Some(ToolKind::Acp),
+            perm: "default".into(),
+            generic: GenericState { enabled: true, effort: spec.effort.clone(), ..Default::default() },
+            ..Default::default()
+        };
+        let req = st.req(Pending::Session, "session/new", json!({}));
+        let id = req["id"].as_u64().unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "sessionId": "acp-ses-1",
+                    "configOptions": [
+                        {
+                            "id": "selected_model",
+                            "category": "model",
+                            "currentValue": "gpt-5",
+                            "options": [
+                                {"value": "gpt-5", "name": "GPT-5"},
+                                {"value": "claude-sonnet", "name": "Claude Sonnet"}
+                            ]
+                        },
+                        {
+                            "id": "reasoning_effort",
+                            "category": "thought_level",
+                            "currentValue": "medium",
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "medium", "name": "Medium"},
+                                {"value": "high", "name": "High"}
+                            ]
+                        },
+                        {
+                            "id": "agent_mode",
+                            "category": "mode",
+                            "currentValue": "default",
+                            "options": [
+                                {"value": "default", "name": "Default"},
+                                {"value": "plan", "name": "Plan"}
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+
+        assert_eq!(st.generic.model_config_id, "selected_model");
+        assert_eq!(st.generic.effort_config_id, "reasoning_effort");
+        assert_eq!(st.generic.mode_config_id.as_deref(), Some("agent_mode"));
+
+        // Effort switch targets the discovered custom configId ("reasoning_effort")
+        let eff_req = next_generic_effort(&mut st).expect("expected effort config_option request");
+        assert_eq!(eff_req["method"], "session/set_config_option");
+        assert_eq!(eff_req["params"]["configId"], "reasoning_effort");
+        assert_eq!(eff_req["params"]["value"], "high");
+
+        // Model switch prefers set_config_option with the discovered custom model configId
+        let model_req = request_model(&mut st, "claude-sonnet".into()).expect("expected model request");
+        assert_eq!(model_req["method"], "session/set_config_option");
+        assert_eq!(model_req["params"]["configId"], "selected_model");
+        assert_eq!(model_req["params"]["value"], "claude-sonnet");
+
+        // Mode switch uses set_config_option with the discovered custom mode configId
+        st.perm = "plan".into();
+        let mode_req = apply_mode(&mut st, false).expect("expected mode request");
+        assert_eq!(mode_req["method"], "session/set_config_option");
+        assert_eq!(mode_req["params"]["configId"], "agent_mode");
+        assert_eq!(mode_req["params"]["value"], "plan");
+
+        // When a server lacks model configOptions, session/set_model -32601 falls back cleanly
+        let mut st2 = State {
+            tool: Some(ToolKind::Acp),
+            session_id: Some("acp-ses-2".into()),
+            model_current: Some("m1".into()),
+            generic: GenericState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let req2 = request_model(&mut st2, "m2".into()).unwrap();
+        assert_eq!(req2["method"], "session/set_model");
+        let fallback = handle(
+            &mut st2,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":req2["id"],"error":{"code":-32601,"message":"Method not found"}}),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0]["method"], "session/set_config_option");
+        assert_eq!(fallback[0]["params"]["configId"], "model");
+        assert_eq!(fallback[0]["params"]["value"], "m2");
+        assert!(st2.generic.config_model);
+    }
+
+    #[test]
+    fn generic_acp_never_auto_authenticates_without_explicit_auth_method() {
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let spec = generic_acp_spec("kimi", "Kimi Code");
+        let mut st = State {
+            tool: Some(ToolKind::Acp),
+            generic: GenericState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let init_req = st.req(Pending::Init, "initialize", json!({}));
+        let next = handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_req["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "authMethods": [{"id": "browser_oauth", "name": "Browser OAuth"}],
+                    "agentCapabilities": {}
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        assert!(st.auth_method.is_none(), "generic ACP must not auto-pick authMethods[0]");
+        assert_eq!(next[0]["method"], "session/new");
+        let ses_id = next[0]["id"].clone();
+        // Auth error must NOT send `authenticate`; it must fail cleanly with login_hint
+        let err = handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":ses_id,"error":{"code":-32000,"message":"Authentication required"}}),
+            &em,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mock-acp login"),
+            "expected login_hint in auth error: {err}"
+        );
+
+        // Explicit auth_method IS honored when configured
+        let mut spec_explicit = generic_acp_spec("kimi", "Kimi Code");
+        spec_explicit.auth_method = Some("api_key".into());
+        let mut st2 = State {
+            tool: Some(ToolKind::Acp),
+            auth_method: spec_explicit.auth_method.clone(),
+            generic: GenericState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let init2 = st2.req(Pending::Init, "initialize", json!({}));
+        let next2 = handle(
+            &mut st2,
+            &spec_explicit,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init2["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "authMethods": [{"id": "browser_oauth"}],
+                    "agentCapabilities": {}
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(st2.auth_method.as_deref(), Some("api_key"));
+        assert_eq!(next2.len(), 1);
+        assert_eq!(next2[0]["method"], "authenticate");
+        assert_eq!(next2[0]["params"]["methodId"], "api_key");
+        let after_auth = handle(
+            &mut st2,
+            &spec_explicit,
+            &json!({"jsonrpc":"2.0","id":next2[0]["id"],"result":{}}),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(after_auth.len(), 1);
+        assert_eq!(after_auth[0]["method"], "session/new");
+    }
+
+    #[test]
+    fn generic_acp_resume_unsupported_fallback_rearms_digest_and_notices() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = generic_acp_spec("goose", "Goose");
+        spec.resume = Some("old-ses-1".into());
+        spec.system_prompt = Some("Always answer in Rust.".into());
+        spec.memory_prompt = Some("<yi-memory>remember me</yi-memory>".into());
+        spec.account_handoff = Some("<yi-account-handoff>User: hello\nAssistant: hi</yi-account-handoff>".into());
+        let mut st = State {
+            tool: Some(ToolKind::Acp),
+            memory_enabled: true,
+            generic: GenericState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let init_req = st.req(Pending::Init, "initialize", json!({}));
+        let next = handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_req["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "loadSession": false }
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["method"], "session/new", "unsupported resume/load must fall back to session/new");
+        let events = hub.store.events_since("s", 0, 1000).unwrap();
+        assert!(
+            events.iter().any(|ev| matches!(&ev.body, EventBody::System { detail: Some(d), .. } if d.key == "acp.resumeUnsupportedWithDigest")),
+            "expected acp.resumeUnsupportedWithDigest system notice"
+        );
+        assert!(st.system_notice.as_deref().is_some_and(|s| s.contains("Always answer in Rust.")));
+        assert!(
+            st.memory_notice
+                .as_deref()
+                .is_some_and(|s| s.contains("remember me") || s.contains("yi-memory")),
+            "expected re-armed memory_notice: {:?}",
+            st.memory_notice
+        );
+        assert!(st.account_handoff.as_deref().is_some_and(|s| s.contains("User: hello")));
+
+        // Complete session/new and check the first prompt carries notices + handoff digest
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":next[0]["id"],"result":{"sessionId":"fresh-ses-2"}}),
+            &em,
+        )
+        .unwrap();
+        let p = prompt(&mut st, &em, &Prompt { text: "continue please".into(), images: vec![] });
+        let joined = p["params"]["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        assert!(joined.contains("Always answer in Rust."), "{joined}");
+        assert!(joined.contains("remember me") || joined.contains("yi-memory"), "{joined}");
+        assert!(joined.contains("User: hello"), "{joined}");
+        assert!(joined.contains("continue please"), "{joined}");
+        assert!(st.account_handoff.is_none(), "handoff digest is one-shot");
+    }
+
+    #[test]
+    fn generic_acp_filters_http_mcp_and_scrubs_startup_diagnostics() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = generic_acp_spec("copilot", "Copilot");
+        spec.mcp_servers = vec![
+            json!({"name": "local_stdio", "command": "node", "args": ["s.js"]}),
+            json!({"name": "remote_http", "type": "http", "url": "https://example.com/mcp"}),
+        ];
+        let mut st = State {
+            tool: Some(ToolKind::Acp),
+            generic: GenericState { enabled: true, http_mcp_ok: false, ..Default::default() },
+            ..Default::default()
+        };
+        let kept_no_http = filter_mcp_servers(&mut st, &spec, &em);
+        assert_eq!(kept_no_http.len(), 1);
+        assert_eq!(kept_no_http[0]["name"], "local_stdio");
+        let events = hub.store.events_since("s", 0, 1000).unwrap();
+        assert!(
+            events.iter().any(|ev| matches!(&ev.body, EventBody::System { detail: Some(d), .. } if d.key == "acp.httpMcpSkipped")),
+            "expected acp.httpMcpSkipped notice when HTTP MCP server is filtered"
+        );
+        st.generic.http_mcp_ok = true;
+        let kept_with_http = filter_mcp_servers(&mut st, &spec, &em);
+        assert_eq!(kept_with_http.len(), 2);
+
+        // Diagnostics combine stderr + non-JSON stdout and scrub secret env values
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("API_KEY".into(), "sk-super-secret-value-999".into());
+        let stdout_tail = std::collections::VecDeque::from(vec![
+            "Usage: my-cli --acp".to_string(),
+            "token=sk-super-secret-value-999".to_string(),
+        ]);
+        let stderr_lines = vec!["fatal: bad key sk-super-secret-value-999".to_string()];
+        let diag = format_startup_diagnostics(&stderr_lines, &stdout_tail, &env)
+            .expect("expected diagnostics");
+        assert!(diag.contains("Usage: my-cli --acp"), "{diag}");
+        assert!(!diag.contains("sk-super-secret-value-999"), "secret leaked: {diag}");
+        assert!(diag.contains("[REDACTED]"), "{diag}");
+    }
+
+    #[test]
+    fn generic_acp_usage_update_and_prompt_usage() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = generic_acp_spec("trae", "TRAE");
+        let mut st = State {
+            tool: Some(ToolKind::Acp),
+            session_id: Some("trae-1".into()),
+            generic: GenericState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "usage_update",
+                "used": 1000,
+                "size": 10000,
+                "cost": {"amount": 0.125, "currency": "USD"}
+            }),
+        );
+        let p = prompt(&mut st, &em, &Prompt { text: "hi".into(), images: vec![] });
+        handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": p["id"],
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 400,
+                        "outputTokens": 120,
+                        "cachedReadTokens": 80,
+                        "cachedWriteTokens": 20
+                    }
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+        let events = hub.store.events_since("s", 0, 1000).unwrap();
+        let saw_usage = events.iter().any(|ev| match &ev.body {
+            EventBody::Usage { usage } => {
+                usage.input_tokens == 400
+                    && usage.output_tokens == 120
+                    && usage.cache_read_tokens == 80
+                    && usage.cache_write_tokens == 20
+                    && (usage.cost_usd - 0.125).abs() < 1e-6
+            }
+            _ => false,
+        });
+        assert!(saw_usage, "expected generic ACP turn Usage event with prompt tokens + accumulated USD cost: {events:?}");
+    }
+
+    #[test]
+    fn generic_acp_preserves_cached_efforts_and_effort_before_startup_model_switch() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_acp_agent(&hub, "s", "copilot");
+        let cached = vec![
+            ModelOption {
+                id: "gpt-5".into(),
+                name: "GPT-5".into(),
+                description: String::new(),
+                resolved: String::new(),
+                efforts: vec!["medium".into()],
+                default_effort: String::new(),
+            },
+            ModelOption {
+                id: "claude-sonnet".into(),
+                name: "Claude Sonnet".into(),
+                description: String::new(),
+                resolved: String::new(),
+                efforts: vec!["low".into(), "high".into()],
+                default_effort: "medium".into(),
+            },
+        ];
+        hub.remember_models_for(ToolKind::Acp, Some("copilot"), &cached);
+        crate::hub::test_set_model(&hub, "s", "claude-sonnet", vec![]);
+        hub.set_effort("s", "high").unwrap();
+
+        let mut spec = generic_acp_spec("copilot", "GitHub Copilot");
+        spec.model = Some("claude-sonnet".into());
+        spec.effort = Some("high".into());
+        let mut st = State {
+            tool: Some(ToolKind::Acp),
+            perm: "default".into(),
+            generic: GenericState {
+                enabled: true,
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Server starts on its default model ("gpt-5") and only returns "gpt-5"'s thought_level options.
+        let req = st.req(Pending::Session, "session/new", json!({}));
+        let out = handle(
+            &mut st,
+            &spec,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "sessionId": "acp-ses-eff",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "gpt-5",
+                            "options": [
+                                {"value": "gpt-5", "name": "GPT-5"},
+                                {"value": "claude-sonnet", "name": "Claude Sonnet"}
+                            ]
+                        },
+                        {
+                            "id": "thought_level",
+                            "category": "thought_level",
+                            "currentValue": "medium",
+                            "options": [{"value": "medium", "name": "Medium"}]
+                        }
+                    ]
+                }
+            }),
+            &em,
+        )
+        .unwrap();
+
+        assert_eq!(out.len(), 1, "expected startup SetModel to target non-default model");
+        assert_eq!(out[0]["method"], "session/set_config_option");
+        assert_eq!(out[0]["params"]["value"], "claude-sonnet");
+        assert_eq!(
+            hub.info("s").unwrap().effort.as_deref(),
+            Some("high"),
+            "session effort must not be cleared before startup SetModel finishes"
+        );
+        let saved = hub.saved_models(ToolKind::Acp, Some("copilot")).unwrap();
+        let sonnet = saved.iter().find(|m| m.id == "claude-sonnet").unwrap();
+        assert_eq!(sonnet.efforts, vec!["low", "high"]);
+        assert_eq!(sonnet.default_effort, "medium");
+    }
+
+    #[test]
+    fn generic_acp_config_update_orders_efforts_guards_races_and_syncs_plan_mode() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_acp_agent(&hub, "s", "copilot");
+        let cached = vec![
+            ModelOption {
+                id: "model-a".into(),
+                name: "Model A".into(),
+                description: String::new(),
+                resolved: String::new(),
+                efforts: vec!["low".into(), "high".into()],
+                default_effort: String::new(),
+            },
+            ModelOption {
+                id: "model-b".into(),
+                name: "Model B".into(),
+                description: String::new(),
+                resolved: String::new(),
+                efforts: vec![],
+                default_effort: String::new(),
+            },
+        ];
+        hub.remember_models_for(ToolKind::Acp, Some("copilot"), &cached);
+        crate::hub::test_set_model(&hub, "s", "model-a", vec![]);
+        hub.set_effort("s", "high").unwrap();
+        crate::hub::test_set_permission_mode(&hub, "s", "plan");
+
+        let mut st = State {
+            tool: Some(ToolKind::Acp),
+            session_id: Some("acp-cfg-1".into()),
+            model_current: Some("model-a".into()),
+            perm: "plan".into(),
+            generic: GenericState {
+                enabled: true,
+                effort: Some("high".into()),
+                effort_levels: vec!["low".into(), "high".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Model switches to uncached "model-b" (with ["low", "high"] efforts) AND server exits plan mode.
+        apply_generic_config_update(
+            &mut st,
+            &em,
+            &json!({
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "model-b",
+                        "options": [
+                            {"value": "model-a", "name": "Model A"},
+                            {"value": "model-b", "name": "Model B"}
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "category": "thought_level",
+                        "currentValue": "high",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"}
+                        ]
+                    },
+                    {
+                        "id": "mode",
+                        "category": "mode",
+                        "currentValue": "default",
+                        "options": [
+                            {"value": "default", "name": "Default"},
+                            {"value": "plan", "name": "Plan"}
+                        ]
+                    }
+                ]
+            }),
+        );
+        let info = hub.info("s").unwrap();
+        assert_eq!(info.model.as_deref(), Some("model-b"));
+        assert_eq!(
+            info.effort.as_deref(),
+            Some("high"),
+            "em.model_efforts must run before em.model so info.effort is preserved"
+        );
+        assert_eq!(st.perm, "default");
+        assert_eq!(info.permission_mode.as_deref(), Some("default"));
+
+        // 2. Server entering plan mode via full config_option_update syncs st.perm and hub permission_mode.
+        apply_generic_config_update(
+            &mut st,
+            &em,
+            &json!({
+                "configOptions": [
+                    {
+                        "id": "thought_level",
+                        "category": "thought_level",
+                        "currentValue": "high",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"}
+                        ]
+                    },
+                    {
+                        "id": "mode",
+                        "category": "mode",
+                        "currentValue": "plan",
+                        "options": [
+                            {"value": "default", "name": "Default"},
+                            {"value": "plan", "name": "Plan"}
+                        ]
+                    }
+                ]
+            }),
+        );
+        assert_eq!(st.perm, "plan");
+        assert_eq!(hub.info("s").unwrap().permission_mode.as_deref(), Some("plan"));
+
+        // 3. Interleaved notification while effort_inflight is set must not clobber effort options or selection.
+        st.generic.effort_inflight = Some((Some("low".into()), Some("high".into())));
+        apply_generic_config_update(
+            &mut st,
+            &em,
+            &json!({
+                "configOptions": [
+                    {
+                        "id": "thought_level",
+                        "category": "thought_level",
+                        "currentValue": "medium",
+                        "options": [{"value": "medium", "name": "Medium"}]
+                    }
+                ]
+            }),
+        );
+        assert_eq!(st.generic.effort_levels, vec!["low", "high"]);
+        assert_eq!(st.generic.effort.as_deref(), Some("high"));
+
+        // 4. Interleaved notification while model switch is in flight must not clobber model or effort options.
+        st.generic.effort_inflight = None;
+        st.switching = Some("model-a".into());
+        apply_generic_config_update(
+            &mut st,
+            &em,
+            &json!({
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "model-c"
+                    },
+                    {
+                        "id": "thought_level",
+                        "category": "thought_level",
+                        "currentValue": "medium",
+                        "options": [{"value": "medium", "name": "Medium"}]
+                    }
+                ]
+            }),
+        );
+        assert_eq!(st.model_current.as_deref(), Some("model-b"));
+        assert_eq!(st.generic.effort_levels, vec!["low", "high"]);
+    }
+
+    #[test]
+    fn generic_acp_usage_update_watermarks_cost_across_load_and_resume() {
+        // Part A: session/load replay advances seen_cost_usd without adding to turn_cost_usd.
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_acp_agent(&hub, "s", "trae");
+        let spec = generic_acp_spec("trae", "TRAE");
+        let mut st = State {
+            tool: Some(ToolKind::Acp),
+            loading: true,
+            generic: GenericState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let load_req = st.req(Pending::Load, "session/load", json!({"sessionId": "trae-old"}));
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "usage_update",
+                "used": 500,
+                "size": 10000,
+                "cost": {"amount": 0.50, "currency": "USD"}
+            }),
+        );
+        assert!((st.generic.seen_cost_usd - 0.50).abs() < 1e-6);
+        assert_eq!(st.generic.turn_cost_usd, 0.0);
+
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc": "2.0", "id": load_req["id"], "result": {}}),
+            &em,
+        )
+        .unwrap();
+        assert!(!st.loading);
+        assert!((st.generic.seen_cost_usd - 0.50).abs() < 1e-6);
+
+        // Next live turn reports cumulative 0.65 USD -> only delta 0.15 USD is billed.
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "usage_update",
+                "used": 1200,
+                "size": 10000,
+                "cost": {"amount": 0.65, "currency": "USD"}
+            }),
+        );
+        let p = prompt(&mut st, &em, &Prompt { text: "next".into(), images: vec![] });
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc": "2.0", "id": p["id"], "result": {"stopReason": "end_turn"}}),
+            &em,
+        )
+        .unwrap();
+        let evs = hub.store.events_since("s", 0, 1000).unwrap();
+        let last_cost = evs.iter().rev().find_map(|ev| match &ev.body {
+            EventBody::Usage { usage } => Some(usage.cost_usd),
+            _ => None,
+        });
+        assert!(
+            last_cost.is_some_and(|c| (c - 0.15).abs() < 1e-6),
+            "expected incremental 0.15 USD after session/load replay, got {last_cost:?}"
+        );
+
+        // Part B: session/resume (no replay) seeds seen_cost_usd from persisted session info.usage.cost_usd.
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        crate::hub::test_set_acp_agent(&hub2, "s", "trae");
+        em2.event(EventBody::Usage {
+            usage: Usage { cost_usd: 0.80, ..Default::default() },
+        });
+        assert!((em2.session_cost_usd() - 0.80).abs() < 1e-6);
+
+        let mut st2 = State {
+            tool: Some(ToolKind::Acp),
+            generic: GenericState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let resume_req = st2.req(Pending::Resume, "session/resume", json!({"sessionId": "trae-res"}));
+        handle(
+            &mut st2,
+            &spec,
+            &json!({"jsonrpc": "2.0", "id": resume_req["id"], "result": {}}),
+            &em2,
+        )
+        .unwrap();
+        assert!((st2.generic.seen_cost_usd - 0.80).abs() < 1e-6);
+
+        update(
+            &mut st2,
+            &em2,
+            &json!({
+                "sessionUpdate": "usage_update",
+                "used": 1500,
+                "size": 10000,
+                "cost": {"amount": 0.95, "currency": "USD"}
+            }),
+        );
+        let p2 = prompt(&mut st2, &em2, &Prompt { text: "after resume".into(), images: vec![] });
+        handle(
+            &mut st2,
+            &spec,
+            &json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "end_turn"}}),
+            &em2,
+        )
+        .unwrap();
+        let evs2 = hub2.store.events_since("s", 0, 1000).unwrap();
+        let costs: Vec<f64> = evs2
+            .iter()
+            .filter_map(|ev| match &ev.body {
+                EventBody::Usage { usage } => Some(usage.cost_usd),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(costs.len(), 2);
+        assert!(
+            (costs[1] - 0.15).abs() < 1e-6,
+            "expected incremental 0.15 USD after session/resume, got {:?}",
+            costs
+        );
     }
 }

@@ -7,7 +7,7 @@ import { sideChatTitle } from '../sideChat';
 import { errorToast, navigate, openNewSession, useStore } from '../store';
 import { rpc } from '../transport';
 import type { HostEntry } from '../store';
-import { isHostSession, sessionProjectDir, supportsAccountsTool, supportsProviderAuthTool, TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
+import { isHostSession, sessionAcpAgent, sessionProjectDir, supportsAccountsTool, supportsProviderAuthTool, TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
 import { basename, fmtTokens, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
@@ -129,6 +129,8 @@ async function autoResumeAct(x: Item, action: 'restore' | 'dismiss') {
 /** Card shell: the whole card opens the session; buttons inside stop the click */
 function Card({ x, edge, children, multi }: { x: Item; edge: string; children: React.ReactNode; multi: boolean }) {
   const s = x.s;
+  const acpAgents = useStore((st) => st.hosts.find((h) => h.config.id === x.hostId)?.status.hello?.acpAgents);
+  const acp = s.tool === 'acp' ? sessionAcpAgent(s, acpAgents) : undefined;
   const title = x.parent ? sideChatTitle(s) : s.title || t('newSession');
   const parentTitle = x.parent ? x.parent.title || t('newSession') : '';
   return (
@@ -141,7 +143,7 @@ function Card({ x, edge, children, multi }: { x: Item; edge: string; children: R
       onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(x)}
     >
       <div className="ov-card-top">
-        <ToolBadge tool={s.tool} size={22} />
+        <ToolBadge tool={s.tool} size={22} label={acp?.name || s.acpAgentName} color={acp?.color} />
         <div className="min0 grow">
           <div className="ov-card-title">
             {x.parent && (
@@ -397,6 +399,8 @@ const ReviewCard = memo(function ReviewCard({ x, multi }: { x: Item; multi: bool
 
 const MiniRow = memo(function MiniRow({ x }: { x: Item }) {
   const s = x.s;
+  const acpAgents = useStore((st) => st.hosts.find((h) => h.config.id === x.hostId)?.status.hello?.acpAgents);
+  const acp = s.tool === 'acp' ? sessionAcpAgent(s, acpAgents) : undefined;
   const live = s.tool !== 'files' && s.tool !== 'browser' && (s.status === 'running' || s.status === 'starting');
   return (
     <button
@@ -405,7 +409,7 @@ const MiniRow = memo(function MiniRow({ x }: { x: Item }) {
       onContextMenu={(e) => openMenu(e, sessionMenu(x.hostId, s))}
       title={`${s.title || t('newSession')}\n${s.tool === 'browser' ? (s.browser?.profileName || '') : s.cwd}`}
     >
-      <ToolBadge tool={s.tool} size={16} />
+      <ToolBadge tool={s.tool} size={16} label={acp?.name || s.acpAgentName} color={acp?.color} />
       <span className="ov-mini-t truncate">
         {s.title || `${t('newSession')} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)}`}
       </span>

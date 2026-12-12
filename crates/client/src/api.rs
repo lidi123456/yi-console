@@ -1591,6 +1591,12 @@ impl ClientHub {
                     st["hello"]["tools"] = r.clone();
                 }
             }
+            ("acp.agents", _) => {
+                let mut st = c.status.lock().unwrap();
+                if st["hello"].is_object() {
+                    st["hello"]["acpAgents"] = r.clone();
+                }
+            }
             _ => {}
         }
         Ok(r)
@@ -3569,6 +3575,13 @@ impl ClientHub {
         } else if n.method == "session.removed" {
             if let Some(sid) = n.params["sessionId"].as_str() {
                 c.subs.lock().unwrap().remove(sid);
+            }
+        } else if n.method == "acp.agentsUpdated" {
+            if let Some(agents) = n.params.get("agents") {
+                let mut st = c.status.lock().unwrap();
+                if st["hello"].is_object() {
+                    st["hello"]["acpAgents"] = agents.clone();
+                }
             }
         }
         if n.method == "client.call" {

@@ -179,7 +179,19 @@ function toolTitle(tool: string) {
   return (TOOL_LABEL as Record<string, string>)[tool as ToolKind] ?? tool;
 }
 
-function toolLogo(tool: string, gid: string) {
+function acpMonogram(label?: string): string {
+  const s = (label ?? '').trim();
+  if (!s) return 'A';
+  const words = s.split(/[\s_-]+/).filter(Boolean);
+  if (words.length >= 2) {
+    const a = words[0][0] ?? '';
+    const b = words[1][0] ?? '';
+    if (/^[a-zA-Z0-9]$/.test(a) && /^[a-zA-Z0-9]$/.test(b)) return (a + b).toUpperCase();
+  }
+  return Array.from(s)[0]?.toUpperCase() || 'A';
+}
+
+function toolLogo(tool: string, gid: string, label?: string, color?: string) {
   switch (tool) {
     case 'claude':
       return (
@@ -263,6 +275,38 @@ function toolLogo(tool: string, gid: string) {
           <path d={PI_MARK} fill="none" stroke="#fff" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
         </>
       );
+    case 'acp': {
+      const fill = color && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(color.trim()) ? color.trim() : '#4f46e5';
+      const mono = label?.trim() ? acpMonogram(label) : null;
+      return (
+        <>
+          <path d={TILE} fill={fill} />
+          {mono ? (
+            <text
+              x="12"
+              y="12.6"
+              textAnchor="middle"
+              dominantBaseline="central"
+              fill="#fff"
+              fontSize={mono.length > 1 ? '9.2' : '11.5'}
+              fontWeight="700"
+              fontFamily="Inter, system-ui, -apple-system, sans-serif"
+            >
+              {mono}
+            </text>
+          ) : (
+            <path
+              d="M7.2 15.5l4.8-7.6 4.8 7.6M9.1 13.1h5.8"
+              fill="none"
+              stroke="#fff"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+        </>
+      );
+    }
     case 'files':
       return (
         <>
@@ -288,14 +332,25 @@ function toolLogo(tool: string, gid: string) {
   }
 }
 
-/** Tool badge: each tool's own logo */
-export function ToolBadge({ tool, size = 22 }: { tool: string; size?: number }) {
+/** Tool badge: each tool's own logo (or custom color + monogram for generic ACP agents) */
+export function ToolBadge({
+  tool,
+  size = 22,
+  label,
+  color,
+}: {
+  tool: string;
+  size?: number;
+  label?: string | null;
+  color?: string | null;
+}) {
   // Each instance gets its own gradient id so multiple badges on a page don't interfere
   const gid = 'tb' + useId().replace(/:/g, '');
+  const cleanLabel = label || undefined;
   return (
-    <span className="tool-badge" style={{ width: size, height: size }} title={toolTitle(tool)}>
+    <span className="tool-badge" style={{ width: size, height: size }} title={cleanLabel || toolTitle(tool)}>
       <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
-        {toolLogo(tool, gid)}
+        {toolLogo(tool, gid, cleanLabel, color ?? undefined)}
       </svg>
     </span>
   );

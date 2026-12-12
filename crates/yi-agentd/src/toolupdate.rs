@@ -34,7 +34,7 @@ fn update_args(kind: ToolKind) -> Option<&'static [&'static str]> {
         ToolKind::Opencode => &["upgrade"],
         // Without it Kiro asks for confirmation on stdin
         ToolKind::Kiro => &["update", "--non-interactive"],
-        ToolKind::Shell | ToolKind::Files | ToolKind::Browser => return None,
+        ToolKind::Acp | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => return None,
     })
 }
 

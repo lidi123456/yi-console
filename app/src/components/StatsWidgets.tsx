@@ -7,13 +7,13 @@ import {
   isValidDay,
   quickCustomRange,
   tokensOf,
-  TOOL_VAR,
+  usageToolColor,
   type ChartBucket,
   type HeatmapCell,
   type HeatmapGrid,
   type QuickCustomKind,
 } from '../statsCore';
-import { TOOL_LABEL, type ToolKind } from '../types';
+import { parseUsageToolKey, type AcpAgentInfo } from '../types';
 
 const t = getT('statsWidgets');
 
@@ -151,11 +151,13 @@ export function UsageHeatmap({
   compact = false,
   useCost = false,
   caption,
+  acpAgents,
 }: {
   grid: HeatmapGrid;
   compact?: boolean;
   useCost?: boolean;
   caption?: string;
+  acpAgents?: readonly AcpAgentInfo[];
 }) {
   const [, lang] = useLang();
   const [active, setActive] = useState<HeatmapCell | null>(null);
@@ -189,7 +191,7 @@ export function UsageHeatmap({
     if (!v) return t('heatmapEmpty', { day: active.day });
     const toolParts = Object.entries(active.byTool)
       .map(([k, u]) => ({
-        label: TOOL_LABEL[k as ToolKind] ?? k,
+        label: parseUsageToolKey(k, acpAgents).label,
         tok: tokensOf(u),
         credits: u.credits,
         cost: u.costUsd,
@@ -286,12 +288,14 @@ export function UsageBarChart({
   tools,
   metric,
   compact = false,
+  acpAgents,
 }: {
   buckets: ChartBucket[];
   max: number;
   tools: string[];
   metric: 'tokens' | 'credits' | 'cost';
   compact?: boolean;
+  acpAgents?: readonly AcpAgentInfo[];
 }) {
   useLang();
   const [hover, setHover] = useState<string | null>(null);
@@ -326,7 +330,7 @@ export function UsageBarChart({
                 y={y}
                 width={Math.max(bw * (1 - barGap * 2), 1)}
                 height={Math.max(h - 1, 0.8)}
-                fill={TOOL_VAR[tool] ?? 'var(--text-3)'}
+                fill={usageToolColor(tool, acpAgents)}
                 rx={bw > 8 ? 1.5 : 0.75}
               />
             ) : null;
@@ -358,16 +362,16 @@ export function UsageBarChart({
               .filter((tool) => (hovered.byTool[tool] ?? 0) > 0)
               .map((tool) => (
                 <span key={tool} className="legend">
-                  <i style={{ background: TOOL_VAR[tool] ?? 'var(--text-3)' }} />
-                  {TOOL_LABEL[tool as ToolKind] ?? tool} {fmt(hovered.byTool[tool] ?? 0)}
+                  <i style={{ background: usageToolColor(tool, acpAgents) }} />
+                  {parseUsageToolKey(tool, acpAgents).label} {fmt(hovered.byTool[tool] ?? 0)}
                 </span>
               ))}
           </>
         ) : (
           tools.map((tool) => (
             <span key={tool} className="legend">
-              <i style={{ background: TOOL_VAR[tool] ?? 'var(--text-3)' }} />
-              {TOOL_LABEL[tool as ToolKind] ?? tool}
+              <i style={{ background: usageToolColor(tool, acpAgents) }} />
+              {parseUsageToolKey(tool, acpAgents).label}
             </span>
           ))
         )}

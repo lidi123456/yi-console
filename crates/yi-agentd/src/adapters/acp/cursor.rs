@@ -194,7 +194,7 @@ pub(super) fn cursor_compact_summarized(st: &mut State, spec: &StartSpec, em: &E
     }
     st.cursor.spec_params_stale = true;
     st.resumed = false;
-    vec![new_session(st, spec)]
+    vec![new_session(st, spec, em)]
 }
 
 /// The fresh session is up: the summary waits in the hub for the next message

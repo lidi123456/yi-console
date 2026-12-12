@@ -11,6 +11,8 @@ import { isTauri, rpc } from '../transport';
 import {
   isHostSession,
   normDirPath,
+  sessionAcpAgent,
+  sessionToolLabel,
   TOOL_LABEL,
   type DirEntry,
   type FileDiff,
@@ -1876,26 +1878,44 @@ export function FilePanel({
   const reviewTabLabel = (t: string) => {
     const rsid = reviewTabSession(t);
     const meta = getReviewMeta(rsid);
-    const label = meta ? TOOL_LABEL[meta.tool] : tx('reviewTabShort');
+    const reviewSess = hostSessions.find((x) => x.id === rsid);
+    const acpAgents = hostStatus(hostId).hello?.acpAgents;
+    const label = reviewSess
+      ? sessionToolLabel(reviewSess, acpAgents)
+      : meta
+        ? meta.acpAgentName || TOOL_LABEL[meta.tool]
+        : tx('reviewTabShort');
     return `${tx('reviewTabPrefix')} (${label})`;
   };
 
   const openPlusMenu = (e: React.MouseEvent<HTMLElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
+    const acpAgents = hostStatus(hostId).hello?.acpAgents;
     const otherTools = canSideChat && sessInfo ? sideChatTools(hostId).filter((tk) => tk !== sessInfo.tool) : [];
+    const otherAcp =
+      canSideChat && sessInfo
+        ? (acpAgents ?? []).filter((a) => a.enabled && a.available && !(sessInfo.tool === 'acp' && sessInfo.acpAgentId === a.id))
+        : [];
     const items: (MenuItem | '-')[] = [
       ...(canSideChat && sessInfo
         ? [
             {
               label: tx('sideChatNew'),
               icon: 'sideChat',
-              hint: TOOL_LABEL[sessInfo.tool],
+              hint: sessionToolLabel(sessInfo, acpAgents),
               run: () => void startSideChat({ hostId, parent: sessInfo }).catch(errorToast),
             },
             ...otherTools.map((tk) => ({
               label: tx('sideChatNewWithTool', { tool: TOOL_LABEL[tk] }),
               icon: 'sideChat',
               run: () => void startSideChat({ hostId, parent: sessInfo, tool: tk }).catch(errorToast),
+            })),
+            ...otherAcp.map((a) => ({
+              label: tx('sideChatNewWithTool', { tool: a.name }),
+              tool: 'acp' as const,
+              toolLabel: a.name,
+              toolColor: a.color,
+              run: () => void startSideChat({ hostId, parent: sessInfo, tool: 'acp', acpAgentId: a.id }).catch(errorToast),
             })),
             '-' as const,
           ]
@@ -4216,10 +4236,18 @@ export function FilePanel({
         {activeReviewId && activeReviewInfo && fileIssues.length > 0 && (
           <div className="wp-diff-review-bar">
             <div className="wp-diff-review-left">
-              <ToolBadge tool={activeReviewInfo.tool} size={13} />
-              <span className="wp-diff-review-title">
-                {tx('reviewFileRibbonTitle', { tool: TOOL_LABEL[activeReviewInfo.tool], n: fileIssues.length })}
-              </span>
+              {(() => {
+                const acpAgents = hostStatus(hostId).hello?.acpAgents;
+                const acp = activeReviewInfo.tool === 'acp' ? sessionAcpAgent(activeReviewInfo, acpAgents) : undefined;
+                return (
+                  <>
+                    <ToolBadge tool={activeReviewInfo.tool} size={13} label={acp?.name || activeReviewInfo.acpAgentName} color={acp?.color} />
+                    <span className="wp-diff-review-title">
+                      {tx('reviewFileRibbonTitle', { tool: sessionToolLabel(activeReviewInfo, acpAgents), n: fileIssues.length })}
+                    </span>
+                  </>
+                );
+              })()}
               {openInFileIssues.length > 0 && (
                 <span className="wp-diff-review-open">{openInFileIssues.length}</span>
               )}
@@ -4935,7 +4963,10 @@ export function FilePanel({
                       onClick={() => void openFile(sideTabPath(activeReviewInfo.id))}
                       title={activeReviewMeta?.scopeLabel ?? tx('reviewTabPrefix')}
                     >
-                      <ToolBadge tool={activeReviewInfo.tool} size={13} />
+                      {(() => {
+                        const acp = activeReviewInfo.tool === 'acp' ? sessionAcpAgent(activeReviewInfo, hostStatus(hostId).hello?.acpAgents) : undefined;
+                        return <ToolBadge tool={activeReviewInfo.tool} size={13} label={acp?.name || activeReviewInfo.acpAgentName} color={acp?.color} />;
+                      })()}
                       {activeReviewBusy ? (
                         <span className="wp-review-ov-stat">
                           <span className="spinner mini" />
@@ -4978,7 +5009,7 @@ export function FilePanel({
                                 label: sideChatTitle(rs),
                                 icon: 'review',
                                 active: rs.id === activeReviewId,
-                                hint: rs.review?.scopeLabel ?? TOOL_LABEL[rs.tool],
+                                hint: rs.review?.scopeLabel ?? sessionToolLabel(rs, hostStatus(hostId).hello?.acpAgents),
                                 run: () => setActiveReviewId(hostId, sessionId, rs.id),
                               })),
                             );

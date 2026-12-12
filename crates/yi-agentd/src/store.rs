@@ -1551,6 +1551,8 @@ mod tests {
             restart_interrupted: false,
             background_tasks: vec![],
             browser: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
         }
     }
 

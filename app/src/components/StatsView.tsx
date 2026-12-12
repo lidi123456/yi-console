@@ -23,6 +23,7 @@ import {
 import { onAccountsUpdated, useStore } from '../store';
 import { rpc } from '../transport';
 import {
+  parseUsageToolKey,
   TOOL_LABEL,
   type AccountQuotaEntry,
   type Quota,
@@ -545,6 +546,7 @@ export function QuotaCard({
 
 export function StatsView({ hostId }: { hostId: string }) {
   const [, lang] = useLang();
+  const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
   const [range, setRange] = useState<StatsRange>({ preset: '30d' });
   const [metric, setMetric] = useState<'tokens' | 'credits' | 'cost'>('tokens');
   const [chartView, setChartView] = useState<'bars' | 'heatmap'>('bars');
@@ -727,10 +729,11 @@ export function StatsView({ hostId }: { hostId: string }) {
         {tools.map((t) => {
           const u = data!.totals[t];
           const tok = tokensOf(u);
+          const parsed = parseUsageToolKey(t, acpAgents);
           return (
             <div key={t} className="tile">
               <div className="row">
-                <ToolBadge tool={t} size={18} /> {TOOL_LABEL[t] ?? t}
+                <ToolBadge tool={parsed.tool} size={18} label={parsed.acpAgent?.name || parsed.label} color={parsed.acpAgent?.color} /> {parsed.label}
               </div>
               {tok > 0 || u.credits <= 0 ? (
                 <>
@@ -784,7 +787,7 @@ export function StatsView({ hostId }: { hostId: string }) {
             loading && !data ? (
               <div className="muted small">{tx('calculatingTheFirstReadOf')}</div>
             ) : tools.length > 0 && chart ? (
-              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={tools} metric={metric} />
+              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={tools} metric={metric} acpAgents={acpAgents} />
             ) : (
               <div className="muted small">{tx('noUsageInThisRange')}</div>
             )
@@ -800,7 +803,7 @@ export function StatsView({ hostId }: { hostId: string }) {
               </button>
             </div>
           ) : heatGrid && (heatBusy || (heatSource && heatSource.tools.length > 0)) ? (
-            <UsageHeatmap grid={heatGrid} useCost={metric === 'cost'} />
+            <UsageHeatmap grid={heatGrid} useCost={metric === 'cost'} acpAgents={acpAgents} />
           ) : heatBusy ? (
             <div className="muted small">{tx('calculatingTheFirstReadOf')}</div>
           ) : (

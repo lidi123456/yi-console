@@ -9,7 +9,7 @@ import { rpc } from '../transport';
 import { nextContextRefId, serializeContextMessage, type ContextRef } from '../contextRefs';
 import { getNotesClientMcpSpec, notesCall, unmapHost } from '../notes';
 import { openAccountManager } from './AccountManagerModal';
-import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
+import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type AcpAgentInfo, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
@@ -241,12 +241,13 @@ export function rememberDir(hostId: string, dir: string) {
   lsSet(RECENT_KEY, all);
 }
 
-function toolContext(ns: NewSessionParams): NewSessionToolContext {
+function toolContext(ns: NewSessionParams, hasOtherAcpAgent = false): NewSessionToolContext {
   return {
     resumeId: ns.resumeId,
     resumeTool: ns.tool as ToolKind | undefined,
     handoffFrom: ns.handoff?.from,
     handoffAvoid: ns.handoff?.avoid,
+    hasOtherAcpAgent,
   };
 }
 
@@ -259,15 +260,35 @@ function resolveInitialHost(ns: NewSessionParams): string {
   );
 }
 
+const LAST_ACP_AGENT_KEY = 'last-acp-agent-id';
+
+function usableAcpAgents(list: readonly AcpAgentInfo[] | undefined, ns: NewSessionParams): AcpAgentInfo[] {
+  return (list ?? []).filter(
+    (a) => a.enabled && a.available && !(ns.handoff?.from === 'acp' && ns.handoff.fromAcpAgentId === a.id),
+  );
+}
+
 /** The tool selected when the page opens */
 function initialTool(ns: NewSessionParams): ToolKind {
   const hostId = resolveInitialHost(ns);
+  const hello = hostId ? hostStatus(hostId).hello : undefined;
+  const acpList = usableAcpAgents(hello?.acpAgents, ns);
   return resolveInitialTool({
     explicitTool: ns.tool as ToolKind | undefined,
     lastTool: lsGet<ToolKind>('last-tool', 'claude'),
-    tools: hostId ? hostStatus(hostId).hello?.tools : undefined,
-    ctx: toolContext(ns),
+    tools: hello?.tools,
+    ctx: toolContext(ns, acpList.length > 0),
   });
+}
+
+function initialAcpAgentId(ns: NewSessionParams): string {
+  const hostId = resolveInitialHost(ns);
+  const acpList = usableAcpAgents(hostId ? hostStatus(hostId).hello?.acpAgents : undefined, ns);
+  const explicit = ns.acpAgentId?.trim();
+  if (explicit) return explicit;
+  const saved = lsGet<string>(LAST_ACP_AGENT_KEY, '');
+  if (saved && acpList.some((a) => a.id === saved)) return saved;
+  return acpList[0]?.id ?? saved;
 }
 
 /** A file added to the first message: images are sent with it in chat mode, everything else is uploaded after the session exists */
@@ -306,6 +327,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     setCwd(next);
   };
   const [tool, setTool] = useState<ToolKind>(() => initialTool(ns));
+  const [acpAgentId, setAcpAgentId] = useState<string>(() => initialAcpAgentId(ns));
   const [accountSummary, setAccountSummary] = useState<ToolAccountsSummary | null>(null);
   const [accountId, setAccountId] = useState<string>('');
   const [mode, setMode] = useState<'structured' | 'terminal'>('structured');
@@ -365,21 +387,35 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const st = host?.status ?? {};
   const connected = st.status === 'connected';
   const tools = st.hello?.tools ?? [];
+  const acpAgents = st.hello?.acpAgents ?? [];
   const home = st.hello?.home;
   const connectedHosts = useMemo(
     () => hosts.filter((h) => h.status.status === 'connected'),
     [hosts],
   );
-  const ctx = useMemo(() => toolContext(ns), [ns]);
+  const enabledAcpAgents = useMemo(() => usableAcpAgents(acpAgents, ns), [acpAgents, ns]);
+  const ctx = useMemo(() => toolContext(ns, enabledAcpAgents.length > 0), [ns, enabledAcpAgents.length]);
   const visibleTools = useMemo(() => selectableTools(tools, ctx), [tools, ctx]);
-  const noUsableTool = !ns.resumeId && tools.length > 0 && visibleTools.length === 0;
-  const toolReady = !!ns.resumeId || (tools.length > 0 && visibleTools.some((t) => t.kind === tool));
+  const visibleBuiltinTools = useMemo(() => visibleTools.filter((t) => t.kind !== 'acp'), [visibleTools]);
+  const curAcp = useMemo(
+    () => (tool === 'acp' ? enabledAcpAgents.find((a) => a.id === acpAgentId) ?? acpAgents.find((a) => a.id === acpAgentId) : undefined),
+    [tool, enabledAcpAgents, acpAgents, acpAgentId],
+  );
+  const hasAnyUsable = visibleBuiltinTools.length > 0 || enabledAcpAgents.length > 0;
+  const noUsableTool = !ns.resumeId && tools.length > 0 && !hasAnyUsable;
+  const toolReady =
+    !!ns.resumeId ||
+    (tool === 'acp'
+      ? enabledAcpAgents.some((a) => a.id === acpAgentId)
+      : tools.length > 0 && visibleBuiltinTools.some((t) => t.kind === tool));
   // Terminal, Files, and Web Browser sessions don't talk to an AI coding tool directly here
   const aiTool = !noUsableTool && isAiTool(tool);
+  const isAcpTool = tool === 'acp';
   const isFilesMode = !noUsableTool && !ns.handoff && tool === 'files';
   const isShellMode = !noUsableTool && !ns.handoff && tool === 'shell';
   const isBrowserMode = !noUsableTool && !ns.handoff && tool === 'browser';
-  const effectiveMode: SessionMode = isShellMode ? 'terminal' : isFilesMode || isBrowserMode ? 'structured' : mode;
+  const effectiveMode: SessionMode = isShellMode ? 'terminal' : isFilesMode || isBrowserMode || isAcpTool ? 'structured' : mode;
+  const prefKey = isAcpTool && acpAgentId ? `acp:${acpAgentId}` : tool;
   // Continue with another tool: require a selectable installed AI tool
   const handoffBlocked = !!ns.handoff && !toolReady;
   // Continuing a history session keeps it as it was: no first message
@@ -438,17 +474,19 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   // The tool's available models on the chosen account: returned directly if yi-agentd has them saved, otherwise it
   // starts the tool once to ask (a few seconds)
   const modelAccount = accountId || undefined;
+  const modelAcpAgent = isAcpTool ? acpAgentId || undefined : undefined;
   useEffect(() => {
     setModels(null);
     if (!hostId || !aiTool || !connected || !toolReady) return;
+    if (isAcpTool && !modelAcpAgent) return;
     let alive = true;
-    rpc<ModelOption[]>(hostId, 'tools.models', { tool, accountId: modelAccount })
+    rpc<ModelOption[]>(hostId, 'tools.models', { tool, accountId: modelAccount, acpAgentId: modelAcpAgent })
       .then((m) => alive && setModels(m))
       .catch(() => alive && setModels([]));
     return () => {
       alive = false;
     };
-  }, [hostId, tool, aiTool, connected, toolReady, modelAccount]);
+  }, [hostId, tool, isAcpTool, aiTool, connected, toolReady, modelAccount, modelAcpAgent]);
 
   // Cursor model parameters: cached by the host, else read from Cursor once (a few seconds). The directory only helps
   // Cursor start, so changing it doesn't ask again
@@ -478,9 +516,9 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
 
   // When the tool changes (including on open), bring back that tool's last choices
   useEffect(() => {
-    const p = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {})[tool] ?? {};
-    // Continue with another tool only uses chat mode: the first message has to be sent through chat mode
-    const m = ns.handoff || ns.noteRef ? 'structured' : (p.mode ?? lsGet<'structured' | 'terminal'>('last-mode', 'structured'));
+    const p = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {})[prefKey] ?? {};
+    // Continue with another tool and generic ACP only use chat mode
+    const m = ns.handoff || ns.noteRef || isAcpTool ? 'structured' : (p.mode ?? lsGet<'structured' | 'terminal'>('last-mode', 'structured'));
     setMode(m);
     // Continue with another tool keeps the original session's permission mode when this tool has it, else default
     const want = ns.handoff ? ns.handoff.perm || 'default' : ns.noteRef?.planMode ? 'plan' : p.perm;
@@ -488,13 +526,37 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     setModel(prefModel(p));
     setEffort(p.effort ?? '');
     setConfig(p.config ?? {});
-  }, [ns, tool]);
+  }, [ns, tool, prefKey, isAcpTool]);
 
-  // Keep the selected tool aligned with installed and mode-allowed tools (defaulting to Files when no AI tool is installed)
+  // Keep the selected tool (and custom ACP agent id) aligned with installed and mode-allowed tools
   useEffect(() => {
+    if (ns.resumeId) return;
+    if (tool === 'acp') {
+      if (enabledAcpAgents.length > 0) {
+        if (!enabledAcpAgents.some((a) => a.id === acpAgentId)) {
+          const saved = lsGet<string>(LAST_ACP_AGENT_KEY, '');
+          setAcpAgentId(enabledAcpAgents.some((a) => a.id === saved) ? saved : enabledAcpAgents[0].id);
+        }
+        return;
+      }
+      // No enabled+available custom ACP agents on this host: fall back to a built-in selectable tool
+      const next = reconcileSelectedTool('claude', tools.filter((t) => t.kind !== 'acp'), ctx);
+      if (next !== 'acp' && visibleBuiltinTools.some((t) => t.kind === next)) {
+        setTool(next);
+      } else if (visibleBuiltinTools[0]) {
+        setTool(visibleBuiltinTools[0].kind);
+      }
+      return;
+    }
     const next = reconcileSelectedTool(tool, tools, ctx);
-    if (next !== tool) setTool(next);
-  }, [ctx, hostId, tools, tool]);
+    if (next !== tool) {
+      setTool(next);
+      if (next === 'acp' && enabledAcpAgents.length > 0 && !enabledAcpAgents.some((a) => a.id === acpAgentId)) {
+        const saved = lsGet<string>(LAST_ACP_AGENT_KEY, '');
+        setAcpAgentId(enabledAcpAgents.some((a) => a.id === saved) ? saved : enabledAcpAgents[0].id);
+      }
+    }
+  }, [ns.resumeId, ctx, hostId, tools, tool, enabledAcpAgents, acpAgentId, visibleBuiltinTools]);
 
   useEffect(() => {
     if (ns.hostId) return;
@@ -874,12 +936,13 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               : cwd.trim();
       info = await rpc<SessionInfo>(hostId, 'session.create', {
         tool,
+        acpAgentId: isAcpTool ? acpAgentId || undefined : undefined,
         cwd: targetCwd,
         mode: effectiveMode,
-        accountId: aiTool && accountId ? accountId : undefined,
+        accountId: aiTool && !isAcpTool && accountId ? accountId : undefined,
         prompt: later ? undefined : prompt || undefined,
         images: later || !images.length ? undefined : images,
-        permissionMode: aiTool && permModes(tool, mode).some((m) => m[0] === perm) ? perm : 'default',
+        permissionMode: aiTool && permModes(tool, effectiveMode === 'terminal' ? 'terminal' : 'structured').some((m) => m[0] === perm) ? perm : 'default',
         model: aiTool ? model || undefined : undefined,
         effort: aiTool ? sendEffort || undefined : undefined,
         modelConfig: cursorModel ? pickConfig(cfgOptions, config) : undefined,
@@ -917,11 +980,18 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       lsSet(LAST_HOST_KEY, hostId);
       rememberDir(hostId, info.worktree?.repoRoot ?? info.cwd);
       lsSet('last-tool', tool);
+      if (isAcpTool && acpAgentId) lsSet(LAST_ACP_AGENT_KEY, acpAgentId);
       if (aiTool) {
-        // Continue with another tool always uses chat mode; don't record that as the user's chosen UI
-        if (!ns.handoff) lsSet('last-mode', mode);
+        // Continue with another tool and generic ACP always use chat mode; don't record that as the user's chosen UI
+        if (!ns.handoff && !isAcpTool) lsSet('last-mode', mode);
         const all = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {});
-        all[tool] = { mode: ns.handoff ? all[tool]?.mode : mode, perm: ns.handoff ? all[tool]?.perm : perm, model, effort: sendEffort, config };
+        all[prefKey] = {
+          mode: ns.handoff || isAcpTool ? all[prefKey]?.mode : mode,
+          perm: ns.handoff ? all[prefKey]?.perm : perm,
+          model,
+          effort: sendEffort,
+          config,
+        };
         lsSet(PREFS_KEY, all);
       }
       if (later) {
@@ -1135,26 +1205,61 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             type="button"
             className="ns-chip"
             disabled={toolLocked || !hostId || !connected}
-            title={noUsableTool ? tx('noAvailableTool') : (curTool?.version ?? curTool?.path ?? tx('tool'))}
-            onClick={(e) =>
-              menuUnder(e, [
-                ...visibleTools.map((t) => ({
+            title={
+              noUsableTool
+                ? tx('noAvailableTool')
+                : isAcpTool
+                  ? curAcp?.version ?? curAcp?.path ?? curAcp?.name ?? tx('tool')
+                  : (curTool?.version ?? curTool?.path ?? tx('tool'))
+            }
+            onClick={(e) => {
+              const items: (MenuItem | '-')[] = [
+                ...visibleBuiltinTools.map((t) => ({
                   label: TOOL_LABEL[t.kind],
                   tool: t.kind,
                   active: t.kind === tool,
                   run: () => setTool(t.kind),
                 })),
+              ];
+              if (enabledAcpAgents.length > 0) {
+                if (items.length > 0) items.push('-');
+                for (const a of enabledAcpAgents) {
+                  items.push({
+                    label: a.name,
+                    tool: 'acp',
+                    toolLabel: a.name,
+                    toolColor: a.color,
+                    hint: 'ACP',
+                    active: tool === 'acp' && acpAgentId === a.id,
+                    run: () => {
+                      setTool('acp');
+                      setAcpAgentId(a.id);
+                    },
+                  });
+                }
+              }
+              items.push(
                 '-',
+                {
+                  label: tx('manageAcpAgents'),
+                  icon: 'settings',
+                  run: () => navigate({ kind: 'settings', section: 'tools', hostId }),
+                },
                 { label: detecting ? tx('redetecting') : tx('redetectTools'), icon: 'refresh', disabled: detecting, run: redetect },
-              ])
-            }
+              );
+              menuUnder(e, items);
+            }}
           >
-            {noUsableTool ? <Icon name="alert" size={14} /> : <ToolBadge tool={tool} size={14} />}
-            <span className="truncate">{noUsableTool ? tx('noAvailableTool') : TOOL_LABEL[tool]}</span>
+            {noUsableTool ? (
+              <Icon name="alert" size={14} />
+            ) : (
+              <ToolBadge tool={tool} size={14} label={curAcp?.name} color={curAcp?.color} />
+            )}
+            <span className="truncate">{noUsableTool ? tx('noAvailableTool') : isAcpTool ? (curAcp?.name || TOOL_LABEL.acp) : TOOL_LABEL[tool]}</span>
             {detecting && <span className="spinner mini" />}
             {!toolLocked && <Icon name="down" size={11} />}
           </button>
-          {aiTool && !ns.handoff && (
+          {aiTool && !ns.handoff && !isAcpTool && (
             <button
               type="button"
               className="ns-chip"
@@ -1171,7 +1276,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               <Icon name="down" size={11} />
             </button>
           )}
-          {aiTool && (
+          {aiTool && supportsAccountsTool(tool) && (
             <button
               type="button"
               className="ns-chip"
@@ -1510,7 +1615,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   model={model}
                   effort={sendEffort}
                   models={modelList}
-                  resetKey={`${hostId}/${tool}`}
+                  resetKey={`${hostId}/${prefKey}`}
                   onModel={(id) => {
                     setModel(id);
                     // A level the new model doesn't have is dropped when sending; clear it so the button doesn't show it

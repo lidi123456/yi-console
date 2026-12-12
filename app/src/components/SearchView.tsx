@@ -3,7 +3,7 @@ import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { navigate, useStore } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type SearchHit } from '../types';
+import { sessionAcpAgent, sessionToolLabel, TOOL_LABEL, type SearchHit } from '../types';
 import { basename, timeAgo } from '../util';
 import { Icon, ToolBadge } from './Icon';
 
@@ -39,6 +39,7 @@ function Highlight({ text, q }: { text: string; q: string }) {
 
 export function SearchView({ initial }: { initial?: string }) {
   const hosts = useStore((s) => s.hosts);
+  const allSessions = useStore((s) => s.sessions);
   const [q, setQ] = useState(initial ?? '');
   const [groups, setGroups] = useState<Group[] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -113,13 +114,19 @@ export function SearchView({ initial }: { initial?: string }) {
         </div>
       )}
       {!groups && <div className="muted small">{t('onlyYiConsoleSessionsAre')}</div>}
-      {groups?.map((g) => (
+      {groups?.map((g) => {
+        const hostObj = hosts.find((h) => h.config.id === g.hostId);
+        const sess = (allSessions[g.hostId] ?? []).find((s) => s.id === g.sessionId);
+        const acpAgents = hostObj?.status.hello?.acpAgents;
+        const acp = sess?.tool === 'acp' ? sessionAcpAgent(sess, acpAgents) : undefined;
+        const toolLabel = sess ? sessionToolLabel(sess, acpAgents) : TOOL_LABEL[g.tool];
+        return (
         <div key={g.hostId + g.sessionId} className="card search-group">
           <button className="search-session" onClick={() => navigate({ kind: 'session', hostId: g.hostId, sessionId: g.sessionId })}>
-            <ToolBadge tool={g.tool} size={18} />
+            <ToolBadge tool={g.tool} size={18} label={acp?.name || sess?.acpAgentName} color={acp?.color} />
             <span className="truncate">{g.title || t('newSession')}</span>
             <span className="muted small truncate">
-              {TOOL_LABEL[g.tool]} · {hosts.find((h) => h.config.id === g.hostId)?.config.name ?? g.hostName} · {basename(g.cwd)}
+              {toolLabel} · {hostObj?.config.name ?? g.hostName} · {basename(g.cwd)}
             </span>
           </button>
           {g.hits.slice(0, 5).map((h) => (
@@ -137,7 +144,8 @@ export function SearchView({ initial }: { initial?: string }) {
           ))}
           {g.hits.length > 5 && <div className="muted small pad-x">{t('more', { v: g.hits.length - 5 })}</div>}
         </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

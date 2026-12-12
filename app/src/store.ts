@@ -58,7 +58,7 @@ import {
   remoteDesktopKey,
 } from './notes';
 import { recordSessionVisit, resolveAfterSessionRemoval, type SessionRef } from './sessionNav';
-import { isHostSession, isSideChatSession, localizeHostEntries, type AccountLoginUpdate, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type LiveStreamSnapshot, type NotifyPrefs, type SessionCachePrefs, type SessionCacheStats, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
+import { isHostSession, isSideChatSession, localizeHostEntries, type AccountLoginUpdate, type AcpAgentInfo, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type LiveStreamSnapshot, type NotifyPrefs, type SessionCachePrefs, type SessionCacheStats, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
 import { getAndroidBridge, hasAndroidBg } from './androidBridge';
 
 const t = getT('store');
@@ -106,12 +106,13 @@ export interface NewSessionParams {
   hostId?: string;
   cwd?: string;
   tool?: string;
+  acpAgentId?: string;
   resumeId?: string;
   title?: string;
   /** Continue with another tool: the original session's tool (the new session can't pick it), the prefilled first
    *  message, the original session (`session.create` handoffFrom), its permission mode (kept if the new tool has it,
    *  else default, never raised) and tools to avoid as the default pick (sessions of theirs wait for a limit reset) */
-  handoff?: { from: ToolKind; prompt: string; fromId?: string; perm?: string | null; avoid?: ToolKind[] };
+  handoff?: { from: ToolKind; fromAcpAgentId?: string | null; prompt: string; fromId?: string; perm?: string | null; avoid?: ToolKind[] };
   /** Dispatched note context from the Notes workspace */
   noteRef?: {
     vaultId: string;
@@ -1457,15 +1458,33 @@ export function hostStatus(hostId: string): HostStatus {
   return state.hosts.find((h) => h.config.id === hostId)?.status ?? {};
 }
 
-/** Re-detect installed tools on a host (yi-agentd rebuilds its PATH first) and update the host's tool list */
+/** Re-detect installed tools and custom ACP agents on a host (yi-agentd rebuilds its PATH first) */
 export async function redetectTools(hostId: string): Promise<void> {
-  setHostTools(hostId, await rpc<ToolInfo[]>(hostId, 'tools.detect'));
+  const [tools, acpAgents] = await Promise.all([
+    rpc<ToolInfo[]>(hostId, 'tools.detect'),
+    rpc<AcpAgentInfo[]>(hostId, 'acp.agents').catch((e) => {
+      if (isUnknownMethod(e)) return null;
+      throw e;
+    }),
+  ]);
+  setHostTools(hostId, tools);
+  if (acpAgents) setHostAcpAgents(hostId, acpAgents);
 }
 
 export function setHostTools(hostId: string, tools: ToolInfo[]) {
   setState((s) => ({
     hosts: s.hosts.map((h) =>
       h.config.id === hostId && h.status.hello ? { ...h, status: { ...h.status, hello: { ...h.status.hello, tools } } } : h,
+    ),
+  }));
+}
+
+export function setHostAcpAgents(hostId: string, acpAgents: AcpAgentInfo[]) {
+  setState((s) => ({
+    hosts: s.hosts.map((h) =>
+      h.config.id === hostId && h.status.hello
+        ? { ...h, status: { ...h.status, hello: { ...h.status.hello, acpAgents } } }
+        : h,
     ),
   }));
 }
@@ -2530,6 +2549,9 @@ function onNotification(hostId: string, method: string, p: any) {
     case 'tools.updating':
       setToolJob(hostId, p.tool, p.job, p.line);
       if (Array.isArray(p.tools)) setHostTools(hostId, p.tools);
+      break;
+    case 'acp.agentsUpdated':
+      if (Array.isArray(p?.agents)) setHostAcpAgents(hostId, p.agents);
       break;
     case 'accounts.updated':
       redetectTools(hostId).catch(() => {});

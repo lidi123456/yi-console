@@ -268,6 +268,7 @@ pub(crate) fn scan_tool_skills_with_home(
         ToolKind::Antigravity => &[".agents/skills", ".agent/skills"],
         ToolKind::Opencode => &[".opencode/skills", ".claude/skills", ".agents/skills"],
         ToolKind::Pi => &[".pi/skills", ".agents/skills"],
+        ToolKind::Acp => &[".agents/skills"],
         ToolKind::Codex | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => return vec![],
     };
 
@@ -337,6 +338,9 @@ pub(crate) fn scan_tool_skills_with_home(
                 }
             }
             user_dirs.push(host_home.join(".pi").join("agent").join("skills"));
+            user_dirs.push(host_home.join(".agents").join("skills"));
+        }
+        ToolKind::Acp => {
             user_dirs.push(host_home.join(".agents").join("skills"));
         }
         ToolKind::Codex | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => {}

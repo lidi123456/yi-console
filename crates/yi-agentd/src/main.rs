@@ -11,6 +11,7 @@
 
 mod account_login;
 mod accounts;
+mod acp_agents;
 mod adapters;
 mod code_nav;
 mod forge;

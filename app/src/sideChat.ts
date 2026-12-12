@@ -4,7 +4,7 @@ import { getT } from './i18n';
 import { inheritPermMode, permModes } from './perm';
 import { getSession, hostStatus, loadSession, peekSession, skey, toast } from './store';
 import { rpc } from './transport';
-import { TOOL_LABEL, type HubEvent, type SessionInfo, type ToolKind } from './types';
+import { sessionToolLabel, type AcpAgentInfo, type HubEvent, type SessionInfo, type ToolKind } from './types';
 import { STATUS_LABEL } from './util';
 import { openFileInPanel } from './components/SessionActions';
 
@@ -33,11 +33,16 @@ export function sideChatTitle(info?: Pick<SessionInfo, 'title'> | null): string 
   return title || tx('sideChatDefaultTitle');
 }
 
-/** Installed AI chat tools on a host that can back a side chat */
+/** Installed built-in AI chat tools on a host that can back a side chat */
 export function sideChatTools(hostId: string): ToolKind[] {
   return (hostStatus(hostId).hello?.tools ?? [])
-    .filter((t) => t.available && t.kind !== 'shell' && t.kind !== 'files' && t.kind !== 'browser')
+    .filter((t) => t.available && t.kind !== 'shell' && t.kind !== 'files' && t.kind !== 'browser' && t.kind !== 'acp')
     .map((t) => t.kind);
+}
+
+/** Enabled and available custom ACP agents on a host that can back a side chat */
+export function sideChatAcpAgents(hostId: string): AcpAgentInfo[] {
+  return (hostStatus(hostId).hello?.acpAgents ?? []).filter((a) => a.enabled && a.available);
 }
 
 /** Create a hidden side chat attached to `parent` and open it as a tab in the right workspace panel */
@@ -46,18 +51,28 @@ export async function startSideChat(opts: {
   parent: SessionInfo;
   prompt?: string;
   tool?: ToolKind;
+  acpAgentId?: string;
   permissionMode?: string;
 }): Promise<SessionInfo | null> {
   const { hostId, parent } = opts;
   const prompt = opts.prompt?.trim() ?? '';
-  const tool = opts.tool ?? (parent.tool !== 'shell' && parent.tool !== 'files' && parent.tool !== 'browser' ? parent.tool : sideChatTools(hostId)[0]);
+  let tool = opts.tool ?? (parent.tool !== 'shell' && parent.tool !== 'files' && parent.tool !== 'browser' ? parent.tool : sideChatTools(hostId)[0]);
+  let acpAgentId = opts.acpAgentId ?? (tool === 'acp' && parent.tool === 'acp' ? parent.acpAgentId : undefined);
+  if (!tool) {
+    const firstAcp = sideChatAcpAgents(hostId)[0];
+    if (firstAcp) {
+      tool = 'acp';
+      acpAgentId = firstAcp.id;
+    }
+  }
   if (!tool) {
     toast(tx('sideChatNoToolAvailable'), 'error');
     return null;
   }
-  const sameTool = tool === parent.tool;
+  const sameTool = tool === parent.tool && (tool !== 'acp' || acpAgentId === parent.acpAgentId);
   const created = await rpc<SessionInfo>(hostId, 'session.create', {
     tool,
+    ...(tool === 'acp' && acpAgentId ? { acpAgentId } : {}),
     mode: 'structured',
     cwd: parent.cwd,
     parentId: parent.id,
@@ -117,7 +132,7 @@ export function sideChatNeedsDeleteConfirm(hostId: string, info: SessionInfo, is
 
 /** Build the compact right-side hint for a side chat item without repeating tool/scope already shown in the title */
 export function sideChatMenuHint(info: SessionInfo, label: string): string {
-  const toolLabel = TOOL_LABEL[info.tool];
+  const toolLabel = sessionToolLabel(info);
   const scope = info.review?.scopeLabel;
   const status = STATUS_LABEL[info.status];
   return [

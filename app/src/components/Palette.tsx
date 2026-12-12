@@ -5,7 +5,7 @@ import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessi
 import { openQuickCapture, openQuickSwitcher } from '../notes';
 import { openFileInPanel, renameSession } from './SessionActions';
 import { isDiskBackedTabKey, stripDiffTabPrefix } from '../fileTabPredicates';
-import { TOOL_LABEL } from '../types';
+import { sessionAcpAgent, sessionToolLabel } from '../types';
 import { basename, fuzzyScore, timeAgo } from '../util';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { unseenTurn, useSeenVersion } from '../overview';
@@ -19,6 +19,8 @@ interface Entry {
   sub?: string;
   icon?: string;
   tool?: string;
+  toolLabel?: string;
+  toolColor?: string;
   cls?: string;
   hotkey?: string;
   run: () => void;
@@ -179,14 +181,18 @@ export function Palette() {
             ? 'unread'
             : undefined;
       const prio = badgeCls === 'attn' || badgeCls === 'err' ? 0 : badgeCls === 'unread' ? 1 : 2;
+      const acpAgents = hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents;
+      const acp = s.tool === 'acp' ? sessionAcpAgent(s, acpAgents) : undefined;
       return {
         prio,
         updatedAt: s.updatedAt,
         entry: {
           key: `s-${hostId}-${s.id}`,
           label: s.title || t('untitledSession'),
-          sub: `${TOOL_LABEL[s.tool]} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
+          sub: `${sessionToolLabel(s, acpAgents)} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
           tool: s.tool,
+          toolLabel: acp?.name || s.acpAgentName,
+          toolColor: acp?.color,
           cls: badgeCls,
           run: () => navigate({ kind: 'session', hostId, sessionId: s.id }),
         } as Entry,
@@ -351,7 +357,7 @@ export function Palette() {
               }}
               onClick={() => pick(e)}
             >
-              {e.tool ? <ToolBadge tool={e.tool} size={18} /> : <Icon name={e.icon ?? 'chat'} size={16} />}
+              {e.tool ? <ToolBadge tool={e.tool} size={18} label={e.toolLabel} color={e.toolColor} /> : <Icon name={e.icon ?? 'chat'} size={16} />}
               <span className="palette-label truncate">{e.label}</span>
               {e.cls === 'busy' ? <StatusSpinner size={12} /> : e.cls && <span className={`sdot sdot-${e.cls}`} />}
               {e.sub && <span className="palette-sub truncate">{e.sub}</span>}

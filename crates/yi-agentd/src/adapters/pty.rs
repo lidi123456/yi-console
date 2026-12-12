@@ -195,8 +195,8 @@ pub fn interactive_args(spec: &StartSpec) -> Vec<String> {
                 a.push("-l".into());
             }
         }
-        // Never launched (Hub::launch refuses); here only to keep the match exhaustive
-        ToolKind::Files | ToolKind::Browser => {}
+        // Never launched in terminal mode (Hub refuses); here only to keep the match exhaustive
+        ToolKind::Acp | ToolKind::Files | ToolKind::Browser => {}
     }
     a.extend(spec.extra_args.iter().cloned());
     a
@@ -516,6 +516,12 @@ mod tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
+            acp_login_hint: None,
+            acp_pass_mcp: true,
+            acp_bypass_args: vec![],
+            acp_bypass_env: Default::default(),
         };
         assert_eq!(
             super::interactive_args(&spec),

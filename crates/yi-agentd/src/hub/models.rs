@@ -203,7 +203,7 @@ impl Hub {
             if i.mode == SessionMode::Terminal {
                 return Err(AppError::unsupported("model.terminalNoEffort", "Changing thinking effort is not supported in terminal mode").into());
             }
-            if !matches!(i.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Opencode | ToolKind::Pi) {
+            if !matches!(i.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Opencode | ToolKind::Pi | ToolKind::Acp) {
                 return Err(AppError::unsupported(
                     "model.toolNoEffort",
                     format!("{} does not support adjusting thinking effort", i.tool.as_str()),
@@ -298,22 +298,40 @@ impl Hub {
         Ok(json!({ "current": info.model, "models": models }))
     }
 
-    /// The session's own list (while it is still on the account that reported it), else the saved one for its tool
-    /// and account. Locks `rt.info`: callers must not hold it
+    /// The session's own list (while it is still on the account/custom ACP agent that reported it), else the saved
+    /// one for its tool and account/agent. Locks `rt.info`: callers must not hold it
     pub(super) fn models_for(&self, rt: &SessionRt) -> Vec<ModelOption> {
-        let (tool, account_id) = {
+        let (tool, account_id, acp_agent_id) = {
             let i = rt.info.lock().unwrap();
-            (i.tool, i.account_id.clone())
+            (i.tool, i.account_id.clone(), i.acp_agent_id.clone())
         };
-        // The account a launch now would use: the session's, or the active one when it names none (or a deleted one)
-        let account = self.model_account(tool, account_id.as_deref());
+        // The account (or custom ACP agent id) a launch now would use
+        let scope = self.model_scope(tool, account_id.as_deref(), acp_agent_id.as_deref());
         {
             let proc = rt.proc.lock().unwrap();
-            if !proc.models.list.is_empty() && proc.models.account == account {
+            if !proc.models.list.is_empty() && proc.models.account == scope {
                 return proc.models.list.clone();
             }
         }
-        self.saved_or_fallback(tool, account.as_deref())
+        self.saved_or_fallback(tool, scope.as_deref())
+    }
+
+    /// The cache/model/command scope discriminator: for `ToolKind::Acp`, the `acp_agent_id`;
+    /// for all other tools, the resolved account id (`None` = system login).
+    pub fn model_scope(
+        &self,
+        tool: ToolKind,
+        account_id: Option<&str>,
+        acp_agent_id: Option<&str>,
+    ) -> Option<String> {
+        if tool == ToolKind::Acp {
+            acp_agent_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            self.model_account(tool, account_id)
+        }
     }
 
     /// The account a model list belongs to: `requested` (the active one when `None`); `None` = the system login
@@ -327,10 +345,17 @@ impl Hub {
     }
 
     /// Saved list on `account` (resolved). An account that hasn't reported one yet gets the system login's list,
-    /// which is also where lists saved before they were kept per account are
+    /// which is also where lists saved before they were kept per account are.
+    /// For `ToolKind::Acp`, each custom agent has its own isolated catalog and never falls back to a bare `"acp"` key.
     pub fn saved_or_fallback(&self, tool: ToolKind, account: Option<&str>) -> Vec<ModelOption> {
         self.saved_models(tool, account)
-            .or_else(|| account.and_then(|_| self.saved_models(tool, None)))
+            .or_else(|| {
+                if tool == ToolKind::Acp {
+                    None
+                } else {
+                    account.and_then(|_| self.saved_models(tool, None))
+                }
+            })
             .unwrap_or_default()
     }
 
@@ -496,6 +521,53 @@ impl Hub {
             return Err(AppError::unsupported("model.toolHasNoModels", "This tool has no selectable models").into());
         }
         let settings = self.settings.read().unwrap().clone();
+        if tool == ToolKind::Acp {
+            let agent_id = probed_account
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "acp.agentRequired",
+                        "Missing custom ACP agent ID",
+                    )
+                })?;
+            let agent = crate::acp_agents::find(&settings, agent_id)
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "acp.agentNotFound",
+                        format!("Custom ACP agent not found: {agent_id}"),
+                    )
+                    .param("name", agent_id)
+                })?;
+            if !agent.enabled {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "acp.agentDisabled",
+                    format!("Custom ACP agent is disabled: {}", agent.name),
+                )
+                .param("name", agent.name)
+                .into());
+            }
+            let models = crate::probe::acp_agent_models(&agent).await?;
+            if models.is_empty() {
+                return Err(AppError::i18n(
+                    "model.emptyList",
+                    format!("{} returned no models", agent.name),
+                )
+                .param("tool", agent.name)
+                .into());
+            }
+            return Ok(self.apply_refreshed_models_with_scope(
+                ToolKind::Acp,
+                Some(&agent.id),
+                &models,
+                None,
+            ));
+        }
         let started = std::time::Instant::now();
         // Cursor asks its server for the list on every session/new; when that request fails it lists nothing or a
         // few models (`short_cursor_list`), measured against this account's own saved list
@@ -582,7 +654,12 @@ impl Hub {
             // this account's list
             let mut cleared_on = None;
             self.set_info_any(&rt, |i| {
-                if i.tool != tool || self.model_account(tool, i.account_id.as_deref()).as_deref() != probed_account {
+                if i.tool != tool
+                    || self
+                        .model_scope(tool, i.account_id.as_deref(), i.acp_agent_id.as_deref())
+                        .as_deref()
+                        != probed_account
+                {
                     return false;
                 }
                 let model_authoritative = match (authoritative_efforts, i.model.as_deref().filter(|s| !s.is_empty())) {
@@ -637,14 +714,15 @@ impl Hub {
         effective
     }
 
-    /// `refresh_models` for the session's tool and account, answering like `session_models`
+    /// `refresh_models` for the session's tool and account (or custom ACP agent), answering like `session_models`
     pub async fn refresh_session_models(self: &Arc<Self>, id: &str) -> Result<Value> {
         let rt = self.get(id)?;
-        let (tool, account_id) = {
+        let (tool, account_id, acp_agent_id) = {
             let i = rt.info.lock().unwrap();
-            (i.tool, i.account_id.clone())
+            (i.tool, i.account_id.clone(), i.acp_agent_id.clone())
         };
-        self.refresh_models(tool, self.model_account(tool, account_id.as_deref())).await?;
+        let scope = self.model_scope(tool, account_id.as_deref(), acp_agent_id.as_deref());
+        self.refresh_models(tool, scope).await?;
         let hub = self.clone();
         let id = id.to_string();
         let mut v = tokio::task::spawn_blocking(move || hub.session_models(&id)).await??;
@@ -698,7 +776,7 @@ pub(super) fn sanitize_effort(
     models: &[ModelOption],
 ) -> Option<String> {
     let effort = effort.filter(|e| !e.is_empty())?;
-    if !matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Opencode | ToolKind::Pi) {
+    if !matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity | ToolKind::Opencode | ToolKind::Pi | ToolKind::Acp) {
         return None;
     }
     let Some(opt) = find_model_option(model, models) else {

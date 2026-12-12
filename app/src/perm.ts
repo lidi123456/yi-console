@@ -25,6 +25,7 @@ export function permModes(tool: ToolKind, mode: SessionMode) {
     antigravity: ['default', 'acceptEdits', 'auto', 'plan', 'bypass'],
     opencode: mode === 'structured' ? ['default', 'acceptEdits', 'plan', 'bypass'] : ['default', 'bypass'],
     pi: mode === 'structured' ? ['default', 'acceptEdits', 'plan', 'bypass'] : ['default', 'plan'],
+    acp: mode === 'structured' ? ['default', 'acceptEdits', 'plan', 'bypass'] : [],
     shell: [],
     files: [],
     browser: [],

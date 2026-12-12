@@ -5,6 +5,7 @@ export interface NewSessionToolContext {
   resumeTool?: ToolKind;
   handoffFrom?: ToolKind;
   handoffAvoid?: ToolKind[];
+  hasOtherAcpAgent?: boolean;
   isBot?: boolean;
 }
 
@@ -14,8 +15,12 @@ export function isAiTool(kind: ToolKind): boolean {
 
 export function isToolAllowedInMode(kind: ToolKind, ctx: NewSessionToolContext): boolean {
   if (ctx.resumeId) return kind === ctx.resumeTool;
-  if (ctx.handoffFrom) return isAiTool(kind) && kind !== ctx.handoffFrom;
-  if (ctx.isBot) return isAiTool(kind);
+  if (ctx.handoffFrom) {
+    if (!isAiTool(kind)) return false;
+    if (kind === ctx.handoffFrom) return kind === 'acp' && !!ctx.hasOtherAcpAgent;
+    return true;
+  }
+  if (ctx.isBot) return isAiTool(kind) && kind !== 'acp';
   return true;
 }
 

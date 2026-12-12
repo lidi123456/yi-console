@@ -4,6 +4,7 @@
 // To add a namespace: create en/<ns>.json and zh/<ns>.json and list them below.
 
 import zhAccounts from './zh/accounts.json';
+import zhAcpSettings from './zh/acpSettings.json';
 import zhApp from './zh/app.json';
 import zhAppUpdate from './zh/appUpdate.json';
 import zhBack from './zh/back.json';
@@ -67,6 +68,7 @@ import zhUpgrade from './zh/upgrade.json';
 import zhUsageDialog from './zh/usageDialog.json';
 import zhUtil from './zh/util.json';
 import enAccounts from './en/accounts.json';
+import enAcpSettings from './en/acpSettings.json';
 import enApp from './en/app.json';
 import enAppUpdate from './en/appUpdate.json';
 import enBack from './en/back.json';
@@ -133,6 +135,7 @@ import enUtil from './en/util.json';
 export const resources = {
   zh: {
     accounts: zhAccounts,
+    acpSettings: zhAcpSettings,
     app: zhApp,
     appUpdate: zhAppUpdate,
     back: zhBack,
@@ -198,6 +201,7 @@ export const resources = {
   },
   en: {
     accounts: enAccounts,
+    acpSettings: enAcpSettings,
     app: enApp,
     appUpdate: enAppUpdate,
     back: enBack,

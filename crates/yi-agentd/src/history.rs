@@ -130,7 +130,7 @@ pub async fn list_query(
     store: &Store,
     settings: &DaemonSettings,
     accounts: Option<&crate::accounts::AccountManager>,
-    imported_map: &HashMap<(ToolKind, String), String>,
+    imported_map: &HashMap<(ToolKind, Option<String>, String), String>,
 ) -> HistoryListResponse {
     list_query_with_store(opts, Some(store), settings, accounts, imported_map).await
 }
@@ -140,7 +140,7 @@ async fn list_query_with_store(
     store: Option<&Store>,
     settings: &DaemonSettings,
     accounts: Option<&crate::accounts::AccountManager>,
-    imported_map: &HashMap<(ToolKind, String), String>,
+    imported_map: &HashMap<(ToolKind, Option<String>, String), String>,
 ) -> HistoryListResponse {
     let t0 = Instant::now();
     let want = |t: ToolKind| opts.tool.map(|x| x == t).unwrap_or(true);
@@ -440,7 +440,7 @@ async fn list_query_with_store(
             e.project_root = root;
             e.branch = branch;
         }
-        if let Some(sid) = imported_map.get(&(e.tool, e.id.clone())) {
+        if let Some(sid) = imported_map.get(&(e.tool, None, e.id.clone())) {
             e.imported_session_id = Some(sid.clone());
         }
         if let Some(ref fc) = filter_cwd {

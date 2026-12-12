@@ -813,6 +813,8 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         review: None,
         worktree: None,
         browser: None,
+        acp_agent_id: None,
+        acp_agent_name: None,
     };
     let rt = new_rt(info);
     let (tx, rx) = mpsc::unbounded_channel();
@@ -1788,6 +1790,12 @@ fn launch_if_stopped_preserves_existing_process_when_resume_races_deliver() {
         account_handoff: None,
         fork_session: false,
         fork_fallback_handoff: None,
+        acp_agent_id: None,
+        acp_agent_name: None,
+        acp_login_hint: None,
+        acp_pass_mcp: true,
+        acp_bypass_args: vec![],
+        acp_bypass_env: Default::default(),
     };
     let before_gen = rt.proc.lock().unwrap().generation;
     let returned_tx = hub.launch_if_stopped(&rt, spec).unwrap();
@@ -2710,6 +2718,8 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         restart_interrupted: false,
         background_tasks: vec![],
         browser: None,
+        acp_agent_id: None,
+        acp_agent_name: None,
     };
 
     // 1) Polluted exited session with prior turn
@@ -5030,11 +5040,11 @@ async fn silent_batch_import_preserves_timestamps_dedups_and_spawns_zero_process
 
     let imported_map = hub.imported_external_ids();
     assert_eq!(
-        imported_map.get(&(ToolKind::Claude, "ext-claude-1".into())).map(String::as_str),
+        imported_map.get(&(ToolKind::Claude, None, "ext-claude-1".into())).map(String::as_str),
         Some(info.id.as_str())
     );
     assert_eq!(
-        imported_map.get(&(ToolKind::Cursor, "ext-cursor-1".into())).map(String::as_str),
+        imported_map.get(&(ToolKind::Cursor, None, "ext-cursor-1".into())).map(String::as_str),
         Some(resp.results[1].session_id.as_str())
     );
 }
@@ -7845,4 +7855,373 @@ fn preflight_worktree_remove_rejects_dirty_and_commit_msg_detects_new() {
     // Preflight with force=true succeeds and returns the resolved worktree path
     let resolved = crate::gitops::preflight_worktree_remove(&wt_root, Some(repo.to_str().unwrap()), &wt_path, true).unwrap();
     assert!(!resolved.is_empty());
+}
+
+fn sample_acp_agent(id: &str, name: &str, enabled: bool) -> yi_proto::AcpAgentConfig {
+    yi_proto::AcpAgentConfig {
+        id: id.into(),
+        name: name.into(),
+        enabled,
+        command: "nonexistent-acp-cli-binary".into(),
+        args: vec!["--acp".into()],
+        env: Default::default(),
+        color: Some("#2563eb".into()),
+        login_hint: None,
+        pass_mcp_servers: true,
+        auth_method: None,
+        bypass_args: vec![],
+        bypass_env: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn generic_acp_rejects_terminal_and_missing_or_disabled_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing_exe = std::env::current_exe().unwrap().display().to_string();
+    let mut copilot = sample_acp_agent("copilot", "GitHub Copilot", true);
+    copilot.command = existing_exe;
+    let missing_bin = sample_acp_agent("missing_bin", "Missing CLI", true);
+    let mut settings = DaemonSettings::default();
+    settings.acp_agents = vec![
+        copilot,
+        missing_bin,
+        sample_acp_agent("disabled_agent", "Disabled Agent", false),
+    ];
+    let hub = Hub::new(crate::store::Store::open(&dir.path().join("t.db")).unwrap(), settings);
+
+    let make = |mode: SessionMode, acp_agent_id: Option<&str>| CreateParams {
+        tool: "acp".into(),
+        cwd: dir.path().display().to_string(),
+        mode: Some(mode),
+        prompt: None,
+        images: vec![],
+        permission_mode: None,
+        model: None,
+        effort: None,
+        model_config: Default::default(),
+        command: None,
+        resume_id: None,
+        handoff_from: None,
+        title: None,
+        cols: Some(80),
+        rows: Some(24),
+        parent_id: None,
+        workspace_dir: None,
+        side_chat: false,
+        bot: None,
+        computer_use: false,
+        browser_use: false,
+        client_mcp: vec![],
+        append_system_prompt: None,
+        account_id: None,
+        review: None,
+        worktree: false,
+        worktree_branch: None,
+        worktree_base: None,
+        browser_profile_id: None,
+        browser_clone_from: None,
+        browser_profile_name: None,
+        browser_color: None,
+        browser_url: None,
+        browser_persist: None,
+        browser_engine: None,
+        acp_agent_id: acp_agent_id.map(str::to_string),
+    };
+
+    // 1. Terminal mode is strictly rejected
+    let err = hub.create(make(SessionMode::Terminal, Some("copilot"))).unwrap_err();
+    assert_eq!(err.downcast_ref::<yi_proto::AppError>().and_then(|e| e.key()), Some("acp.terminalUnsupported"));
+
+    // 2. Missing acp_agent_id is rejected
+    let err = hub.create(make(SessionMode::Structured, None)).unwrap_err();
+    assert_eq!(err.downcast_ref::<yi_proto::AppError>().and_then(|e| e.key()), Some("acp.agentRequired"));
+
+    // 3. Unknown acp_agent_id is rejected
+    let err = hub.create(make(SessionMode::Structured, Some("ghost"))).unwrap_err();
+    assert_eq!(err.downcast_ref::<yi_proto::AppError>().and_then(|e| e.key()), Some("acp.agentNotFound"));
+
+    // 4. Disabled acp_agent_id is rejected
+    let err = hub.create(make(SessionMode::Structured, Some("disabled_agent"))).unwrap_err();
+    assert_eq!(err.downcast_ref::<yi_proto::AppError>().and_then(|e| e.key()), Some("acp.agentDisabled"));
+
+    // 5. Missing command on PATH is rejected with acp.commandNotFound
+    let err = hub.create(make(SessionMode::Structured, Some("missing_bin"))).unwrap_err();
+    assert_eq!(err.downcast_ref::<yi_proto::AppError>().and_then(|e| e.key()), Some("acp.commandNotFound"));
+
+    // 6. Creating an enabled agent session succeeds in structured mode, and set_mode(Terminal) is rejected
+    let info = hub.create(make(SessionMode::Structured, Some("copilot"))).unwrap();
+    assert_eq!(info.tool, ToolKind::Acp);
+    assert_eq!(info.acp_agent_id.as_deref(), Some("copilot"));
+    assert_eq!(info.acp_agent_name.as_deref(), Some("GitHub Copilot"));
+    let err = hub.set_mode(&info.id, SessionMode::Terminal).await.unwrap_err();
+    assert_eq!(err.downcast_ref::<yi_proto::AppError>().and_then(|e| e.key()), Some("acp.terminalUnsupported"));
+}
+
+#[test]
+fn generic_acp_models_isolation_no_bare_fallback_and_scoped_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new(crate::store::Store::open(&dir.path().join("t.db")).unwrap(), DaemonSettings::default());
+    let opt = |id: &str| ModelOption {
+        id: id.into(),
+        name: id.into(),
+        description: String::new(),
+        resolved: String::new(),
+        efforts: vec![],
+        default_effort: String::new(),
+    };
+
+    // Put a bare "acp" entry and an "acp#copilot" entry; "kimi" must NEVER inherit bare "acp"
+    hub.remember_models_for(ToolKind::Acp, None, &[opt("bare-should-never-leak")]);
+    hub.remember_models_for(ToolKind::Acp, Some("copilot"), &[opt("gpt-5")]);
+    assert_eq!(hub.saved_or_fallback(ToolKind::Acp, Some("copilot")).len(), 1);
+    assert_eq!(hub.saved_or_fallback(ToolKind::Acp, Some("copilot"))[0].id, "gpt-5");
+    assert!(
+        hub.saved_or_fallback(ToolKind::Acp, Some("kimi")).is_empty(),
+        "ToolKind::Acp must never fall back to bare 'acp' model list"
+    );
+
+    // Refresh broadcast only updates sessions with the matching acp_agent_id
+    let _rx_a = live(&hub, "s-copilot", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _rx_b = live(&hub, "s-kimi", SessionMode::Structured, SessionStatus::Idle, 2);
+    {
+        let rt_a = hub.get("s-copilot").unwrap();
+        let mut info = rt_a.info.lock().unwrap();
+        info.tool = ToolKind::Acp;
+        info.acp_agent_id = Some("copilot".into());
+    }
+    {
+        let rt_b = hub.get("s-kimi").unwrap();
+        let mut info = rt_b.info.lock().unwrap();
+        info.tool = ToolKind::Acp;
+        info.acp_agent_id = Some("kimi".into());
+    }
+    hub.apply_refreshed_models(ToolKind::Acp, Some("copilot"), &[opt("gpt-5"), opt("claude-sonnet")]);
+    assert_eq!(hub.models_for(&hub.get("s-copilot").unwrap()).len(), 2);
+    assert!(hub.models_for(&hub.get("s-kimi").unwrap()).is_empty(), "refresh for copilot must not touch kimi session");
+}
+
+#[test]
+fn generic_acp_external_ids_and_usage_bucketing_are_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = DaemonSettings::default();
+    settings.acp_agents = vec![
+        sample_acp_agent("copilot", "GitHub Copilot", true),
+        sample_acp_agent("kimi", "Kimi Code", true),
+    ];
+    let hub = Hub::new(crate::store::Store::open(&dir.path().join("t.db")).unwrap(), settings);
+
+    let _rx1 = live(&hub, "s1", SessionMode::Structured, SessionStatus::Idle, 10);
+    let _rx2 = live(&hub, "s2", SessionMode::Structured, SessionStatus::Idle, 20);
+    for (sid, aid, aname) in [("s1", "copilot", "GitHub Copilot"), ("s2", "kimi", "Kimi Code")] {
+        let rt = hub.get(sid).unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Acp;
+        info.acp_agent_id = Some(aid.into());
+        info.acp_agent_name = Some(aname.into());
+        info.external_id = Some("shared-ext-42".into());
+        info.model = Some(format!("{aid}-model"));
+        hub.store.save_session(&info).unwrap();
+    }
+
+    // Imported external IDs are keyed by (tool, acp_agent_id, external_id), so same external_id never collides
+    let imported = hub.imported_external_ids();
+    assert_eq!(imported.get(&(ToolKind::Acp, Some("copilot".into()), "shared-ext-42".into())).map(String::as_str), Some("s1"));
+    assert_eq!(imported.get(&(ToolKind::Acp, Some("kimi".into()), "shared-ext-42".into())).map(String::as_str), Some("s2"));
+
+    // Usage log records distinct `acp:<agent_id>` buckets per custom agent
+    let em1 = Emitter { hub: hub.clone(), sid: "s1".into(), gen: 0 };
+    let em2 = Emitter { hub: hub.clone(), sid: "s2".into(), gen: 0 };
+    em1.event(EventBody::Usage {
+        usage: yi_proto::Usage {
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 0.05,
+            credits: 0.0,
+        },
+    });
+    em2.event(EventBody::Usage {
+        usage: yi_proto::Usage {
+            input_tokens: 3000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 0.15,
+            credits: 0.0,
+        },
+    });
+
+    let rows = hub.store.usage_rows_range(0, None).unwrap();
+    let copilot_row = rows.iter().find(|r| r.tool == "acp:copilot").expect("expected acp:copilot usage_log row");
+    let kimi_row = rows.iter().find(|r| r.tool == "acp:kimi").expect("expected acp:kimi usage_log row");
+    assert_eq!(copilot_row.usage.input_tokens, 1000);
+    assert_eq!(kimi_row.usage.input_tokens, 3000);
+}
+
+#[tokio::test]
+async fn generic_acp_history_import_rejected_and_console_session_actions_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = DaemonSettings::default();
+    settings.acp_agents = vec![
+        sample_acp_agent("copilot", "GitHub Copilot", true),
+        sample_acp_agent("kimi", "Kimi Code", true),
+        sample_acp_agent("disabled_agent", "Disabled Agent", false),
+    ];
+    let hub = Hub::new(crate::store::Store::open(&dir.path().join("t.db")).unwrap(), settings.clone());
+
+    // 1. Hub::import_history must reject ToolKind::Acp without creating a broken SQLite session.
+    let resp = hub
+        .import_history(
+            vec![HistoryImportItem {
+                tool: ToolKind::Acp,
+                id: "ext-acp-1".into(),
+                cwd: dir.path().display().to_string(),
+                title: Some("Broken".into()),
+                updated_at: None,
+                mode: Some(SessionMode::Structured),
+                account_id: None,
+            }],
+            false,
+        )
+        .await;
+    assert_eq!(resp.imported, 0);
+    assert_eq!(resp.failed, 1);
+    assert_eq!(
+        resp.results[0].error_detail.as_ref().map(|d| d.key.as_str()),
+        Some("history.toolUnsupported")
+    );
+    assert!(hub.list().is_empty(), "rejected ToolKind::Acp import must not persist any session");
+
+    // 2. Console MCP `session` domain schema, validate_confirm, and session.list consistency.
+    let _rx_c = live(&hub, "s-copilot", SessionMode::Structured, SessionStatus::Idle, 10);
+    let _rx_k = live(&hub, "s-kimi", SessionMode::Structured, SessionStatus::Idle, 20);
+    let _rx_cl = live(&hub, "s-claude", SessionMode::Structured, SessionStatus::Idle, 30);
+    for (sid, tool, aid, aname) in [
+        ("s-copilot", ToolKind::Acp, Some("copilot"), Some("GitHub Copilot")),
+        ("s-kimi", ToolKind::Acp, Some("kimi"), Some("Kimi Code")),
+        ("s-claude", ToolKind::Claude, None, None),
+    ] {
+        let rt = hub.get(sid).unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = tool;
+        info.acp_agent_id = aid.map(str::to_string);
+        info.acp_agent_name = aname.map(str::to_string);
+        info.cwd = dir.path().display().to_string();
+        hub.store.save_session(&info).unwrap();
+    }
+    let caller = hub.info("s-copilot").unwrap();
+    let action = |name: &str| {
+        crate::console_mcp::domains::session::ACTIONS
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap()
+    };
+
+    // session.create validates acpAgentId before confirmation
+    let create_act = action("create");
+    let cwd_str = dir.path().display().to_string();
+    assert!(crate::console_mcp::domains::session::validate_confirm(
+        &hub,
+        &caller,
+        create_act,
+        &json!({"tool": "acp", "cwd": cwd_str})
+    )
+    .is_err());
+    assert!(crate::console_mcp::domains::session::validate_confirm(
+        &hub,
+        &caller,
+        create_act,
+        &json!({"tool": "acp", "acpAgentId": "ghost", "cwd": cwd_str})
+    )
+    .is_err());
+    assert!(crate::console_mcp::domains::session::validate_confirm(
+        &hub,
+        &caller,
+        create_act,
+        &json!({"tool": "acp", "acpAgentId": "disabled_agent", "cwd": cwd_str})
+    )
+    .is_err());
+    assert!(crate::console_mcp::domains::session::validate_confirm(
+        &hub,
+        &caller,
+        create_act,
+        &json!({"tool": "acp", "acpAgentId": "kimi", "cwd": cwd_str})
+    )
+    .is_ok());
+
+    // session.handoff allows handing off between two distinct enabled custom ACP agents, rejects same/missing/disabled
+    let handoff_act = action("handoff");
+    assert!(crate::console_mcp::domains::session::validate_confirm(
+        &hub,
+        &caller,
+        handoff_act,
+        &json!({"tool": "acp", "acpAgentId": "copilot"})
+    )
+    .is_err());
+    assert!(crate::console_mcp::domains::session::validate_confirm(
+        &hub,
+        &caller,
+        handoff_act,
+        &json!({"tool": "acp"})
+    )
+    .is_err());
+    assert!(crate::console_mcp::domains::session::validate_confirm(
+        &hub,
+        &caller,
+        handoff_act,
+        &json!({"tool": "acp", "acpAgentId": "disabled_agent"})
+    )
+    .is_err());
+    assert!(crate::console_mcp::domains::session::validate_confirm(
+        &hub,
+        &caller,
+        handoff_act,
+        &json!({"tool": "acp", "acpAgentId": "kimi"})
+    )
+    .is_ok());
+
+    // session.history_import rejects ToolKind::Acp in validate_confirm
+    let import_act = action("history_import");
+    assert!(crate::console_mcp::domains::session::validate_confirm(
+        &hub,
+        &caller,
+        import_act,
+        &json!({"tool": "acp", "id": "ext-1"})
+    )
+    .is_err());
+
+    // history_list schema omits acpAgentId; list schema includes acpAgentId
+    let history_list_schema = (action("history_list").input_schema)();
+    assert!(history_list_schema["properties"].get("acpAgentId").is_none());
+    let list_act = action("list");
+    let list_schema = (list_act.input_schema)();
+    assert!(list_schema["properties"].get("acpAgentId").is_some());
+
+    // session.list filters by acpAgentId and returns acpAgentId + acpAgentName
+    let ctx = crate::console_mcp::domains::CallCtx {
+        hub: &hub,
+        caller: &caller,
+        cwd: dir.path(),
+        readonly_memory: false,
+        settings: &settings,
+    };
+    let filtered = crate::console_mcp::domains::session::call(
+        &ctx,
+        list_act,
+        json!({"acpAgentId": "kimi"}),
+    )
+    .await;
+    let rows = filtered["structuredContent"]["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["sessionId"], "s-kimi");
+    assert_eq!(rows[0]["acpAgentId"], "kimi");
+    assert_eq!(rows[0]["acpAgentName"], "Kimi Code");
+
+    let all = crate::console_mcp::domains::session::call(&ctx, list_act, json!({})).await;
+    let all_rows = all["structuredContent"]["sessions"].as_array().unwrap();
+    assert_eq!(all_rows.len(), 3);
+    let copilot_row = all_rows.iter().find(|r| r["sessionId"] == "s-copilot").unwrap();
+    assert_eq!(copilot_row["acpAgentId"], "copilot");
+    assert_eq!(copilot_row["acpAgentName"], "GitHub Copilot");
 }

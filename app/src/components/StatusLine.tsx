@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { getT, trErr, trKey, useLang } from '../i18n';
 import { hostStatus } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type DaemonSettings, type ErrorDetail, type HubEvent, type Quota, type SessionInfo, type StatusLineSettings } from '../types';
+import { sessionToolLabel, type DaemonSettings, type ErrorDetail, type HubEvent, type Quota, type SessionInfo, type StatusLineSettings } from '../types';
 import { basename, fmtTokens, shortPath, STATUS_LABEL } from '../util';
 
 const t = getT('statusLine');
@@ -195,7 +195,7 @@ function values(info: SessionInfo, events: HubEvent[], git: Git | null, quota: Q
     dir: basename(info.cwd),
     cwd: shortPath(info.cwd, home),
     status: STATUS_LABEL[info.status] ?? info.status,
-    tool: TOOL_LABEL[info.tool] ?? info.tool,
+    tool: sessionToolLabel(info),
     account: info.accountLabel ?? '',
     title: info.title,
     quota: q ? `${qLabel} ${Math.round(q.usedPercent ?? 0)}%` : '',

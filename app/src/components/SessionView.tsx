@@ -10,7 +10,7 @@ import { getT, useLang } from '../i18n';
 import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
-import { normDirPath, TOOL_LABEL, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
+import { normDirPath, sessionAcpAgent, sessionToolLabel, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
 import { fmtUsage, isMobile, lsGet, lsSet, shortPath, STATUS_LABEL } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { openMenu } from './Overlay';
@@ -98,6 +98,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   if (connected) everConnectedKeyRef.current = key;
   const everConnected = everConnectedKeyRef.current === key;
   const hostKind = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.config.kind);
+  const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
+  const acpAgent = info?.tool === 'acp' ? sessionAcpAgent(info, acpAgents) : undefined;
+  const infoToolLabel = info ? sessionToolLabel(info, acpAgents) : '';
   const [chatDrag, setChatDrag] = useState(false);
   const [wtMenuAnchor, setWtMenuAnchor] = useState<HTMLElement | null>(null);
   useBack(!!wtMenuAnchor, () => setWtMenuAnchor(null));
@@ -675,7 +678,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
           <Icon name="menu" />
           {attn > 0 && <span className="badge">{attn}</span>}
         </button>
-        <ToolBadge tool={info.tool} size={20} />
+        <ToolBadge tool={info.tool} size={20} label={acpAgent?.name || info.acpAgentName} color={acpAgent?.color} />
         <div className="session-meta">
           <div className="session-title-row">
             <div
@@ -754,7 +757,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
             {!filesOnly && !browserOnly && <span className={`status-chip st-${info.status}`}>{STATUS_LABEL[info.status]}</span>}
           </div>
           <div className="muted small truncate">
-            {TOOL_LABEL[info.tool]}
+            {infoToolLabel}
             {supportsAccountsTool(info.tool) && (
               <>
                 {' · '}
@@ -847,7 +850,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                   anchor={sideMenuAnchor}
                   onClose={() => setSideMenuAnchor(null)}
                   onOpenSideChat={(sc) => openFileInPanel(hostId, sessionId, sideTabPath(sc.id))}
-                  onCreateSideChat={(tool) => void startSideChat({ hostId, parent: info, tool }).catch(errorToast)}
+                  onCreateSideChat={(tool, acpAgentId) => void startSideChat({ hostId, parent: info, tool, acpAgentId }).catch(errorToast)}
                 />
               )}
             </>
@@ -1162,7 +1165,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 data.events.length === 0 && (
                   <div className="session-recover" role="status">
                     <span className="session-recover-text">
-                      {t('silentImportedReplayHint', { tool: TOOL_LABEL[info.tool] })}
+                      {t('silentImportedReplayHint', { tool: infoToolLabel })}
                     </span>
                     <button className="btn primary small" disabled={!connected || recovering} onClick={recover}>
                       {recovering && <span className="spinner" />}
@@ -1187,7 +1190,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                     <PermissionCard key={p.requestId} it={p} onAnswer={answer} compact />
                   ))}
                   {openAsk && (
-                    <AsyncAskCard key={openAsk.id} ask={openAsk} tool={info.tool} compact onSend={sendText} onSkip={() => skipAsk(openAsk.id)} />
+                    <AsyncAskCard key={openAsk.id} ask={openAsk} tool={info.tool} toolLabel={infoToolLabel} compact onSend={sendText} onSkip={() => skipAsk(openAsk.id)} />
                   )}
                 </div>
               )}

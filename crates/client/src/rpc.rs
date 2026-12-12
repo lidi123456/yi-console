@@ -54,6 +54,8 @@ pub(crate) fn rpc_timeout_secs(method: &str) -> u64 {
         | "session.create"
         | "hello"
         | "tools.detect"
+        | "acp.agents"
+        | "acp.test"
         | "tools.models"
         | "tools.modelConfig"
         | "tools.quotas"

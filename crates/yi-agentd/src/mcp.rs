@@ -125,6 +125,7 @@ pub fn supported(tool: ToolKind) -> bool {
             | ToolKind::Antigravity
             | ToolKind::Opencode
             | ToolKind::Pi
+            | ToolKind::Acp
     )
 }
 
@@ -243,6 +244,7 @@ pub fn redact(mut settings: DaemonSettings) -> DaemonSettings {
             *value = MASK.into();
         }
     }
+    crate::acp_agents::redact(&mut settings);
     settings
 }
 
@@ -541,7 +543,8 @@ pub fn inject(tool: ToolKind, servers: &[McpServerConfig], args: &mut Vec<String
         | ToolKind::Codebuddy
         | ToolKind::Antigravity
         | ToolKind::Opencode
-        | ToolKind::Pi => servers.iter().map(|server| match server.transport {
+        | ToolKind::Pi
+        | ToolKind::Acp => servers.iter().map(|server| match server.transport {
             McpTransport::Stdio => json!({"name":server.name,"command":server.command,"args":server.args,"env":server.env.iter().map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>()}),
             McpTransport::Http => json!({"name":server.name,"type":"http","url":server.url,"headers":server.headers.iter().map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>()}),
         }).collect(),
@@ -567,6 +570,7 @@ mod tests {
             ToolKind::Antigravity,
             ToolKind::Opencode,
             ToolKind::Pi,
+            ToolKind::Acp,
         ] {
             let mut args = vec!["--existing".into()];
             let servers = inject(tool, &[fixture()], &mut args);

@@ -1,7 +1,7 @@
 // Pure statistics, date-range, unit-formatting, multi-host merge, chart & heatmap helpers.
 // Kept free of DOM/React/i18n imports so Node unit tests can import it directly.
 
-import type { Usage } from './types';
+import type { AcpAgentInfo, Usage } from './types';
 
 export type StatsRangePreset = 'today' | '7d' | '30d' | '90d' | '365d' | 'all' | 'custom';
 
@@ -127,8 +127,18 @@ export const TOOL_VAR: Record<string, string> = {
   antigravity: 'var(--c-antigravity)',
   opencode: 'var(--c-opencode)',
   pi: 'var(--c-pi)',
+  acp: 'var(--c-acp)',
   shell: 'var(--c-shell)',
 };
+
+export function usageToolColor(key: string, acpAgents?: readonly AcpAgentInfo[]): string {
+  if (key.startsWith('acp:')) {
+    const id = key.slice(4);
+    const agent = acpAgents?.find((a) => a.id === id);
+    return agent?.color || 'var(--c-acp)';
+  }
+  return TOOL_VAR[key] ?? 'var(--text-3)';
+}
 
 export function tokensOf(u: Usage): number {
   return u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;

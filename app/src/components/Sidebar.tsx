@@ -4,7 +4,7 @@ import { getT, trErr, useLang } from '../i18n';
 import { hubCall, rpc } from '../transport';
 import { errorToast, isSettingsView, leaveSettings, navigate, openCliImportModal, openNewSession, openSettings, setState, toast, useStore, type HostEntry } from '../store';
 import { setNotesFocusRail, useNotesState } from '../notes';
-import { isHostSession, isSideChatSession, normDirPath, sessionProjectDir, type SessionInfo } from '../types';
+import { isHostSession, isSideChatSession, normDirPath, sessionAcpAgent, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
 import { writeClipboard } from '../clipboard';
@@ -192,6 +192,8 @@ function SessionRow({
 }) {
   const cls = sessionStatusClass(s);
   const hostKind = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind);
+  const acpAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
+  const acpAgent = s.tool === 'acp' ? sessionAcpAgent(s, acpAgents) : undefined;
   const browserEngine =
     s.tool === 'browser' && s.browser
       ? resolveBrowserEngine(
@@ -251,7 +253,7 @@ function SessionRow({
   const mainLine = (
     <>
       <span className="row-badge">
-        <ToolBadge tool={s.tool} size={16} />
+        <ToolBadge tool={s.tool} size={16} label={acpAgent?.name || s.acpAgentName} color={acpAgent?.color} />
         {s.mode === 'terminal' && s.tool !== 'shell' && (
           <span className={`row-badge-term ${termLive ? 'is-live' : ''}`}>
             <Icon name="terminal" size={9} />

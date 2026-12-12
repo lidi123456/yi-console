@@ -13,6 +13,10 @@ use super::cursor::{
     cursor_compact_summarized, cursor_context, publish_config,
 };
 use super::elicitation::{elicit_title, parse_elicitation, PendingElicit};
+use super::generic::{
+    apply_generic_config_update, config_mode_option, config_model_option, generic_usage_update,
+    handle_generic_effort_error, read_generic_effort, take_generic_prompt_usage,
+};
 use super::kiro::{
     compaction_status, kiro_discard_steers, kiro_handle_meta_steering, kiro_handle_session_update,
     kiro_lock_holder, kiro_mcp_identity, kiro_recover_uninjected_steers, parse_kiro_commands,
@@ -28,9 +32,9 @@ use super::qoder::{
     QoderOrphanGrace,
 };
 use super::{
-    apply_mode, chunk, clean_diff_texts, content_text, flush, gateway_tool, is_auth_error,
-    is_missing_session, load_session, login_hint, meta_error, meta_tool_name, new_or_load,
-    new_session, parse_models, prompt_usage, raw_output_text, set_model, Pending, Seg, State,
+    apply_mode, chunk, clean_diff_texts, content_text, fallback_to_new_session, flush, gateway_tool,
+    is_auth_error, is_missing_session, load_session, login_hint_with, meta_error, meta_tool_name,
+    new_or_load, parse_models, prompt_usage, raw_output_text, set_model, Pending, Seg, State,
 };
 use crate::adapters::StartSpec;
 use crate::hub::Emitter;
@@ -138,41 +142,44 @@ fn handle_error(
         return Ok(out);
     }
     return match kind {
-        // Antigravity's session/resume can fail when the session needs session/load (or on older agy builds).
+        // Antigravity/OpenCode/generic ACP session/resume can fail when the session needs session/load (or fallback to session/new).
         Pending::Resume if !is_auth_error(&msg) => {
-            if let Some(sid) = spec.resume.as_deref() {
-                out.push(load_session(st, spec, sid));
+            if st.generic.enabled {
+                if st.generic.can_load {
+                    if let Some(sid) = spec.resume.as_deref() {
+                        out.push(load_session(st, spec, em, sid));
+                        return Ok(out);
+                    }
+                }
+                out.push(fallback_to_new_session(st, spec, em, false));
+                Ok(out)
+            } else if let Some(sid) = spec.resume.as_deref() {
+                out.push(load_session(st, spec, em, sid));
                 Ok(out)
             } else {
-                Err(login_hint(spec, &msg))
+                Err(login_hint_with(spec, &st.generic.auth_methods, &msg))
             }
         }
         // If the process went away after the session was created but before anything was said, some tools (Cursor) never saved the session and load reports not found.
-        // Also if resuming across switched accounts fails for a non-auth reason (e.g. team/model mismatch), start a fresh session with the handoff digest.
+        // Also if resuming across switched accounts or idle-released generic ACP sessions fails for a non-auth reason, start a fresh session with the handoff digest.
         Pending::Load if is_missing_session(&msg) || (spec.account_handoff.is_some() && !is_auth_error(&msg)) => {
-            st.loading = false;
-            st.resumed = false;
-            // Fresh ACP session has not seen the memory snapshot yet
-            if st.memory_enabled {
-                st.memory_notice = em
-                    .memory_prompt_snapshot()
-                    .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
-                    .or_else(|| crate::adapters::acp_memory_reminder(spec));
-            }
-            if spec.account_handoff.is_some() {
-                st.account_handoff = spec.account_handoff.clone();
-                em.resume_fallback();
-            }
-            out.push(new_session(st, spec));
+            out.push(fallback_to_new_session(st, spec, em, false));
             Ok(out)
         }
-        Pending::Session | Pending::Load | Pending::Resume if spec.tool != ToolKind::Cursor && !st.auth_tried && st.auth_method.is_some() => {
+        Pending::Session | Pending::Load | Pending::Resume
+            if spec.tool != ToolKind::Cursor
+                && (spec.tool != ToolKind::Acp || spec.auth_method.is_some())
+                && !st.auth_tried
+                && st.auth_method.is_some() =>
+        {
             st.auth_tried = true;
             let mid = st.auth_method.clone().unwrap_or_default();
             out.push(st.req(Pending::Auth, "authenticate", json!({"methodId": mid})));
             Ok(out)
         }
-        Pending::Auth | Pending::Session | Pending::Load | Pending::Resume | Pending::Init => Err(login_hint(spec, &msg)),
+        Pending::Auth | Pending::Session | Pending::Load | Pending::Resume | Pending::Init => {
+            Err(login_hint_with(spec, &st.generic.auth_methods, &msg))
+        }
         Pending::Prompt => {
             let failed_concurrent = st.concurrent_prompts.remove(&id);
             let has_earlier_prompt = st
@@ -272,6 +279,21 @@ fn handle_error(
         }
         Pending::SetModel => {
             let target = st.switching.take().unwrap_or_default();
+            // Generic ACP fallback: if legacy `session/set_model` returns -32601, retry once with `session/set_config_option`.
+            if st.generic.enabled
+                && !st.generic.config_model
+                && !st.generic.model_fallback_tried
+                && err["code"].as_i64() == Some(-32601)
+                && !target.is_empty()
+            {
+                st.generic.config_model = true;
+                st.generic.model_fallback_tried = true;
+                if st.generic.model_config_id.is_empty() {
+                    st.generic.model_config_id = "model".into();
+                }
+                out.push(set_model(st, &target));
+                return Ok(out);
+            }
             // The user picked again meanwhile: that pick goes next and decides the model
             if st.queued_model.is_some() {
                 return Ok(out);
@@ -298,6 +320,10 @@ fn handle_error(
             // Don't try again on every option update
             if st.opencode.enabled {
                 handle_opencode_effort_error(st, em, msg);
+                return Ok(out);
+            }
+            if st.generic.enabled {
+                handle_generic_effort_error(st, em, msg);
                 return Ok(out);
             }
             st.agy.effort = None;
@@ -386,13 +412,34 @@ fn handle_result(
     let mut out = vec![];
     match kind {
         Pending::Init => {
-            if spec.mcp_servers.iter().any(|server| server["type"] == "http") && r["agentCapabilities"]["mcpCapabilities"]["http"] != true {
+            let http_mcp_ok = r["agentCapabilities"]["mcpCapabilities"]["http"] == true;
+            if spec.tool != ToolKind::Acp
+                && spec.mcp_servers.iter().any(|server| server["type"] == "http")
+                && !http_mcp_ok
+            {
                 return Err("This tool does not advertise HTTP MCP support; use stdio or change its tool scope".into());
             }
             st.image_ok = r["agentCapabilities"]["promptCapabilities"]["image"]
                 .as_bool()
                 .unwrap_or(false);
             st.can_resume = r["agentCapabilities"]["sessionCapabilities"]["resume"].is_object();
+            if st.generic.enabled {
+                st.generic.http_mcp_ok = http_mcp_ok;
+                st.generic.can_load = r["agentCapabilities"]["loadSession"].as_bool().unwrap_or(false);
+                st.generic.auth_methods = r["authMethods"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| {
+                        m["id"]
+                            .as_str()
+                            .or_else(|| m["name"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect();
+            }
             st.qoder.prompt_queueing = spec.tool == ToolKind::Qoder
                 && r["agentCapabilities"]["_meta"]["qoder"]["promptQueueing"].as_bool() == Some(true);
             // If an explicit auth_method (e.g. "gemini-api-key") is selected for the session,
@@ -402,17 +449,18 @@ fn handle_result(
                 st.auth_tried = true;
                 out.push(st.req(Pending::Auth, "authenticate", json!({"methodId": explicit})));
             } else {
-                // Antigravity and OpenCode use interactive terminal/browser login; leave auth to the CLI login hint
+                // Antigravity, OpenCode, and generic ACP agents may open a browser on authenticate;
+                // never auto-invoke authenticate unless explicitly configured.
                 st.auth_method = r["authMethods"]
                     .as_array()
                     .and_then(|a| a.first())
                     .and_then(|m| m["id"].as_str())
-                    .filter(|_| !matches!(spec.tool, ToolKind::Antigravity | ToolKind::Opencode))
+                    .filter(|_| !matches!(spec.tool, ToolKind::Antigravity | ToolKind::Opencode | ToolKind::Acp))
                     .map(str::to_string);
-                out.push(new_or_load(st, spec));
+                out.push(new_or_load(st, spec, em));
             }
         }
-        Pending::Auth => out.push(new_or_load(st, spec)),
+        Pending::Auth => out.push(new_or_load(st, spec, em)),
         Pending::Session | Pending::Load | Pending::Resume => {
             // The fresh session that replaces the compacted one
             let compacted = match &st.cursor.compact {
@@ -464,6 +512,10 @@ fn handle_result(
                 } else if spec.tool == ToolKind::Opencode {
                     st.opencode.seen_cost_usd = 0.0;
                     st.opencode.turn_cost_usd = 0.0;
+                } else if spec.tool == ToolKind::Acp {
+                    st.generic.seen_cost_usd = 0.0;
+                    st.generic.turn_cost_usd = 0.0;
+                    st.generic.turn_credits = 0.0;
                 }
             } else if matches!(kind, Pending::Load | Pending::Resume) {
                 if spec.tool == ToolKind::Qoder {
@@ -472,14 +524,22 @@ fn handle_result(
                     seed_codebuddy_usage(st);
                 } else if spec.tool == ToolKind::Opencode {
                     seed_opencode_usage(st);
+                } else if spec.tool == ToolKind::Acp {
+                    st.generic.seen_cost_usd = st.generic.seen_cost_usd.max(em.session_cost_usd());
+                    st.generic.turn_cost_usd = 0.0;
+                    st.generic.turn_credits = 0.0;
                 }
             }
             let agy = spec.tool == ToolKind::Antigravity;
             let opencode = spec.tool == ToolKind::Opencode;
+            let generic = spec.tool == ToolKind::Acp;
             let mut models = if agy { antigravity_models(r) } else { parse_models(r) };
             if agy { read_thought_level(st, r); }
             let mut opencode_active_model: Option<String> = None;
             let mut opencode_has_config = false;
+            let mut generic_config_current: Option<String> = None;
+            let mut generic_active_model: Option<String> = None;
+            let mut generic_has_config = false;
             if opencode {
                 let has_legacy_models = r["models"]["availableModels"]
                     .as_array()
@@ -505,13 +565,38 @@ fn handle_result(
                     }
                 }
             }
+            if generic {
+                if let Some((cid, cur)) = config_model_option(r) {
+                    st.generic.config_model = true;
+                    st.generic.model_config_id = cid;
+                    generic_config_current = cur;
+                }
+                generic_has_config = read_generic_effort(st, r);
+                if generic_has_config {
+                    let cur_model = generic_config_current
+                        .clone()
+                        .or_else(|| r["models"]["currentModelId"].as_str().map(str::to_string));
+                    if let Some(cur_id) = cur_model.as_deref() {
+                        if let Some(pos) = models.iter().position(|m| m.id == cur_id) {
+                            models[pos].efforts = st.generic.effort_levels.clone();
+                            if kind == Pending::Session && pos > 0 {
+                                let active = models.remove(pos);
+                                models.insert(0, active);
+                            }
+                        }
+                    }
+                    generic_active_model = cur_model;
+                }
+            }
             st.cursor.parameterized = spec.tool == ToolKind::Cursor && r["configOptions"].is_array();
             if st.cursor.parameterized { apply_config_options(st, r); }
             else if spec.tool == ToolKind::Cursor { em.model_config_settled(); }
-            // Antigravity's currentModelId is a model+level variant and OpenCode v2 reports the current model
-            // only in `configOptions[id=="model"].currentValue`.
+            // Antigravity's currentModelId is a model+level variant; OpenCode v2 and generic ACP v1 servers
+            // report the current model in `configOptions[category=="model" || id=="model"].currentValue`.
             let current = if opencode {
                 opencode_config_model_id(r)
+            } else if generic {
+                generic_config_current
             } else if agy {
                 config_params(r).and_then(|(m, _)| m)
             } else {
@@ -585,6 +670,8 @@ fn handle_result(
                     // Publish OpenCode's merged models BEFORE `em.model(c)` so the active model's live efforts
                     // are already in place when `em.model` sanitizes the session's effort.
                     em.opencode_models(models, opencode_active_model.as_deref(), kind != Pending::Session);
+                } else if generic && generic_has_config {
+                    em.generic_acp_models(models, generic_active_model.as_deref(), kind != Pending::Session);
                 } else {
                     em.models(models);
                 }
@@ -602,6 +689,16 @@ fn handle_result(
                         {
                             st.opencode.effort = None;
                         }
+                        if generic
+                            && generic_has_config
+                            && st
+                                .generic
+                                .effort
+                                .as_deref()
+                                .is_some_and(|e| !st.generic.effort_levels.iter().any(|l| l == e))
+                        {
+                            st.generic.effort = None;
+                        }
                         em.model(c);
                     }
                     _ => {}
@@ -613,21 +710,28 @@ fn handle_result(
                 let (plan, base) = opencode_config_modes(r);
                 st.plan_mode = plan;
                 st.base_mode = base;
+            } else if modes.is_empty() && generic {
+                if let Some((cid, plan, base)) = config_mode_option(r) {
+                    st.generic.mode_config_id = Some(cid);
+                    st.plan_mode = plan;
+                    st.base_mode = base;
+                }
             } else {
+                st.generic.mode_config_id = None;
                 st.plan_mode = modes
                     .iter()
                     .filter_map(|m| m["id"].as_str())
-                    .find(|id| id.contains("plan"))
+                    .find(|id| id.to_ascii_lowercase().contains("plan"))
                     .map(str::to_string);
                 st.base_mode = r["modes"]["currentModeId"]
                     .as_str()
-                    .filter(|m| !m.contains("plan"))
+                    .filter(|m| !m.to_ascii_lowercase().contains("plan"))
                     .map(str::to_string)
                     .or_else(|| {
                         modes
                             .iter()
                             .filter_map(|m| m["id"].as_str())
-                            .find(|id| !id.contains("plan"))
+                            .find(|id| !id.to_ascii_lowercase().contains("plan"))
                             .map(str::to_string)
                     });
             }
@@ -657,13 +761,17 @@ fn handle_result(
                 // keeping active turn state, background tasks, and `st.prompting` alive for the latest prompt.
                 flush(st, em);
                 if let Some(msg) = meta_error(r) {
-                    em.event(EventBody::error(login_hint(spec, &msg)));
+                    em.event(EventBody::error(login_hint_with(spec, &st.generic.auth_methods, &msg)));
                 }
                 if spec.tool == ToolKind::Opencode {
-                if let Some(usage) = take_opencode_prompt_usage(st, r) {
-                    em.event(EventBody::Usage { usage });
+                    if let Some(usage) = take_opencode_prompt_usage(st, r) {
+                        em.event(EventBody::Usage { usage });
+                    }
+                } else if spec.tool == ToolKind::Acp {
+                    if let Some(usage) = take_generic_prompt_usage(st, r) {
+                        em.event(EventBody::Usage { usage });
+                    }
                 }
-            }
             if spec.tool == ToolKind::Antigravity {
                     if let Some(usage) = prompt_usage(&r["usage"]) {
                         em.event(EventBody::Usage { usage });
@@ -690,7 +798,7 @@ fn handle_result(
             flush(st, em);
             let meta_err = meta_error(r);
             if let Some(msg) = meta_err.as_ref() {
-                em.event(EventBody::error(login_hint(spec, msg)));
+                em.event(EventBody::error(login_hint_with(spec, &st.generic.auth_methods, msg)));
             }
             if st.kiro.turn_credits > 0.0 {
                 em.event(EventBody::Usage {
@@ -733,6 +841,10 @@ fn handle_result(
             };
             if spec.tool == ToolKind::Opencode {
                 if let Some(usage) = take_opencode_prompt_usage(st, r) {
+                    em.event(EventBody::Usage { usage });
+                }
+            } else if spec.tool == ToolKind::Acp {
+                if let Some(usage) = take_generic_prompt_usage(st, r) {
                     em.event(EventBody::Usage { usage });
                 }
             }
@@ -988,6 +1100,29 @@ fn handle_result(
                         st.opencode.clear_effort_options();
                     }
                 }
+                if st.generic.enabled {
+                    if let Some((cid, _)) = config_model_option(r) {
+                        st.generic.config_model = true;
+                        st.generic.model_config_id = cid;
+                    }
+                    if read_generic_effort(st, r) {
+                        let ret_model = config_model_option(r).and_then(|(_, cur)| cur);
+                        let target = ret_model.as_deref().unwrap_or(m.as_str());
+                        em.model_efforts(target, st.generic.effort_levels.clone());
+                        if st.queued_model.is_none()
+                            && ret_model.as_deref().map_or(true, |ret| ret == m)
+                            && st
+                                .generic
+                                .effort
+                                .as_deref()
+                                .is_some_and(|e| !st.generic.effort_levels.iter().any(|l| l == e))
+                        {
+                            st.generic.effort = None;
+                        }
+                    } else {
+                        st.generic.clear_effort_options();
+                    }
+                }
                 // The session already names it (the hub records a pick before sending it); a newer pick, queued
                 // here or still on its way, keeps the session on that one
                 if st.queued_model.is_none() {
@@ -1005,6 +1140,9 @@ fn handle_result(
             if st.opencode.enabled {
                 st.opencode.effort_inflight = None;
                 read_opencode_effort(st, r);
+            } else if st.generic.enabled {
+                st.generic.effort_inflight = None;
+                read_generic_effort(st, r);
             } else {
                 read_thought_level(st, r);
             }
@@ -1182,7 +1320,7 @@ fn handle_request(
             if st.agy.watch.is_some() {
                 em.watch_active(true);
             }
-            let (title, title_detail) = elicit_title(spec.tool, params["message"].as_str());
+            let (title, title_detail) = elicit_title(spec.tool, spec.acp_agent_name.as_deref(), params["message"].as_str());
             em.event(EventBody::PermissionRequest {
                 request_id: rid,
                 tool_name: "ask_question".into(),
@@ -1251,6 +1389,7 @@ fn update_with(
     match u["sessionUpdate"].as_str().unwrap_or("") {
         "config_option_update" if st.cursor.parameterized => apply_config_options(st, u),
         "config_option_update" if st.opencode.enabled => apply_opencode_config_update(st, em, u),
+        "config_option_update" if st.generic.enabled => apply_generic_config_update(st, em, u),
         "config_option_update" => read_thought_level(st, u),
         "available_commands_update" => {
             let mut list: Vec<SlashCommand> = u["availableCommands"]
@@ -1329,6 +1468,8 @@ fn update_with(
             }
             if st.opencode.enabled {
                 opencode_usage_update(st, u);
+            } else if st.generic.enabled {
+                generic_usage_update(st, u);
             } else if !st.loading && !st.agy.enabled && st.qoder.config_dir.is_none() {
                 let currency = u["cost"]["currency"].as_str().unwrap_or("").trim();
                 let is_credits = currency.is_empty()

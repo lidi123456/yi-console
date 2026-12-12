@@ -841,6 +841,8 @@ mod tests {
             review,
             worktree: None,
             browser: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
         }
     }
 

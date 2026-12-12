@@ -49,6 +49,9 @@ export interface MenuItem {
   active?: boolean;
   /** Show this tool's badge instead of `icon` */
   tool?: string;
+  /** Optional custom display label & color for `tool === 'acp'` */
+  toolLabel?: string | null;
+  toolColor?: string | null;
   run: () => void;
 }
 
@@ -294,7 +297,7 @@ function ContextMenu({ m }: { m: MenuReq }) {
                 it.run();
               }}
             >
-              <span className="ctx-icon">{it.tool ? <ToolBadge tool={it.tool} size={14} /> : it.icon && <Icon name={it.icon} size={14} />}</span>
+              <span className="ctx-icon">{it.tool ? <ToolBadge tool={it.tool} size={14} label={it.toolLabel} color={it.toolColor} /> : it.icon && <Icon name={it.icon} size={14} />}</span>
               <span className="grow">{it.label}</span>
               {it.hint && <span className="ctx-hint">{it.hint}</span>}
             </button>

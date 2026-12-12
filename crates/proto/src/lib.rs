@@ -264,6 +264,8 @@ pub enum ToolKind {
     Opencode,
     /// Pi coding agent CLI (pi), via native RPC mode
     Pi,
+    /// User-configured generic ACP (Agent Client Protocol) coding agent
+    Acp,
     /// Any command, terminal mode only
     Shell,
     /// No process: the session page is just the workspace file panel (plus the bottom terminal panel)
@@ -273,7 +275,7 @@ pub enum ToolKind {
 }
 
 impl ToolKind {
-    pub const ALL: [ToolKind; 12] = [
+    pub const ALL: [ToolKind; 13] = [
         ToolKind::Claude,
         ToolKind::Codex,
         ToolKind::Cursor,
@@ -283,6 +285,7 @@ impl ToolKind {
         ToolKind::Antigravity,
         ToolKind::Opencode,
         ToolKind::Pi,
+        ToolKind::Acp,
         ToolKind::Shell,
         ToolKind::Files,
         ToolKind::Browser,
@@ -299,6 +302,7 @@ impl ToolKind {
             ToolKind::Antigravity => "antigravity",
             ToolKind::Opencode => "opencode",
             ToolKind::Pi => "pi",
+            ToolKind::Acp => "acp",
             ToolKind::Shell => "shell",
             ToolKind::Files => "files",
             ToolKind::Browser => "browser",
@@ -314,7 +318,7 @@ impl ToolKind {
     pub fn supports_accounts(&self) -> bool {
         !matches!(
             self,
-            ToolKind::Opencode | ToolKind::Pi | ToolKind::Shell | ToolKind::Files | ToolKind::Browser
+            ToolKind::Opencode | ToolKind::Pi | ToolKind::Acp | ToolKind::Shell | ToolKind::Files | ToolKind::Browser
         )
     }
 
@@ -513,6 +517,12 @@ pub struct SessionInfo {
     /// Isolated Web Browser session metadata (engine, container profile, tabs)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<BrowserSessionMeta>,
+    /// Selected custom ACP agent id when `tool == ToolKind::Acp`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    /// Snapshot of the custom ACP agent display name at session creation time
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_name: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -1818,6 +1828,105 @@ pub struct ToolInfo {
     pub active_account_label: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentConfig {
+    /// Unique host-local slug (`[a-z0-9_-]{1,64}`)
+    pub id: String,
+    /// Human-readable display name (e.g. "GitHub Copilot")
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Executable name on PATH or absolute path
+    pub command: String,
+    /// Full CLI arguments to enter ACP stdio mode
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Extra environment variables (values are redacted to "********" when sent to clients)
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Optional hex/token accent color for UI badges
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Optional CLI command shown when authentication fails (e.g. "copilot login")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+    /// Pass host/built-in MCP servers into ACP `session/new` / `load` / `resume`
+    #[serde(default = "yes")]
+    pub pass_mcp_servers: bool,
+    /// Explicit ACP `authenticate` methodId; when unset, `authenticate` is never called automatically
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    /// Advanced: extra CLI args appended only when permission mode is `bypass`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_args: Vec<String>,
+    /// Advanced: extra env vars injected only when permission mode is `bypass` (redacted to "********")
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bypass_env: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentInfo {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpCapabilitiesSummary {
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub load_session: bool,
+    #[serde(default)]
+    pub resume: bool,
+    #[serde(default)]
+    pub list: bool,
+    #[serde(default)]
+    pub http_mcp: bool,
+    #[serde(default)]
+    pub plan_mode: bool,
+    #[serde(default)]
+    pub thought_level: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpTestResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(default)]
+    pub capabilities: AcpCapabilitiesSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<ErrorDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelloResult {
@@ -1828,6 +1937,9 @@ pub struct HelloResult {
     pub arch: String,
     pub home: String,
     pub tools: Vec<ToolInfo>,
+    /// Detected status of host-configured custom ACP agents
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_agents: Vec<AcpAgentInfo>,
     /// Older daemons lack this field; treated as 0 (oldest)
     #[serde(default)]
     pub build_time: u64,
@@ -1951,6 +2063,9 @@ pub struct DaemonSettings {
     /// Host-owned MCP definitions shared by AI chat adapters; an empty tool list selects all AI tools.
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Host-owned custom ACP coding agents
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_agents: Vec<AcpAgentConfig>,
     #[serde(default)]
     pub tools: std::collections::BTreeMap<String, ToolOverride>,
     #[serde(default)]
@@ -2327,6 +2442,10 @@ pub mod methods {
     /// Lightweight liveness check -> {ok: true}
     pub const PING: &str = "ping";
     pub const TOOLS_DETECT: &str = "tools.detect";
+    /// Re-detect configured custom ACP agents on this host -> Vec<AcpAgentInfo>
+    pub const ACP_AGENTS: &str = "acp.agents";
+    /// Probe a draft or saved custom ACP agent configuration -> AcpTestResult
+    pub const ACP_TEST: &str = "acp.test";
     pub const SESSION_LIST: &str = "session.list";
     pub const COMPUTER_USE_STATUS: &str = "computerUse.status";
     pub const COMPUTER_USE_TARGETS: &str = "computerUse.targets";
@@ -2812,6 +2931,8 @@ pub mod methods {
     pub const EV_CONSOLE_CONFIRM_UPDATED: &str = "console.confirmUpdated";
     /// Design Mode picked element payload from a CDP browser view
     pub const EV_BROWSER_INSPECT_PICKED: &str = "browser.inspect.picked";
+    /// {agents: Vec<AcpAgentInfo>}: host-configured custom ACP agents changed
+    pub const EV_ACP_AGENTS_UPDATED: &str = "acp.agentsUpdated";
 
     /// Returns true if `method` belongs to the daemon-hosted Bot / Connector / Interaction control plane.
     pub fn is_bot_rpc(method: &str) -> bool {

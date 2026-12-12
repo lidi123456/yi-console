@@ -176,6 +176,18 @@ pub struct StartSpec {
     pub fork_session: bool,
     /// Full portable `<yi-side-context>` digest used if native fork fails and falls back to a fresh session
     pub fork_fallback_handoff: Option<String>,
+    /// Selected custom ACP agent id when `tool == ToolKind::Acp`
+    pub acp_agent_id: Option<String>,
+    /// Snapshot display name for `ToolKind::Acp`
+    pub acp_agent_name: Option<String>,
+    /// Custom login hint command for `ToolKind::Acp`
+    pub acp_login_hint: Option<String>,
+    /// Whether to pass MCP servers to a custom ACP agent (default true)
+    pub acp_pass_mcp: bool,
+    /// Advanced bypass-mode args for `ToolKind::Acp`
+    pub acp_bypass_args: Vec<String>,
+    /// Advanced bypass-mode env overrides for `ToolKind::Acp`
+    pub acp_bypass_env: std::collections::BTreeMap<String, String>,
 }
 
 pub fn start(spec: StartSpec, em: Emitter, rx: mpsc::UnboundedReceiver<AdapterCmd>) {
@@ -187,7 +199,7 @@ pub fn start(spec: StartSpec, em: Emitter, rx: mpsc::UnboundedReceiver<AdapterCm
         (SessionMode::Structured, ToolKind::Codex) => {
             tokio::spawn(codex::run(spec, em, rx));
         }
-        (SessionMode::Structured, ToolKind::Cursor | ToolKind::Kiro | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Antigravity | ToolKind::Opencode) => {
+        (SessionMode::Structured, ToolKind::Cursor | ToolKind::Kiro | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Antigravity | ToolKind::Opencode | ToolKind::Acp) => {
             tokio::spawn(acp::run(spec, em, rx));
         }
         (SessionMode::Structured, ToolKind::Pi) => {
@@ -289,6 +301,10 @@ impl JsonProc {
         s.push('\n');
         self.stdin.write_all(s.as_bytes()).await?;
         self.stdin.flush().await
+    }
+
+    pub fn stderr_tail_snapshot(&self) -> Vec<String> {
+        self.stderr_tail.lock().unwrap().iter().cloned().collect()
     }
 
     /// Wait for the process to exit; returns an error message for the user (None on a normal exit)

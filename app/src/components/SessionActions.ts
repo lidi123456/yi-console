@@ -2,9 +2,9 @@ import { botCall, refreshBots, requestAdoptSession, switchBotTool, type BotConfi
 import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { selectableTools } from '../newSessionTools';
-import { errorToast, getState, handleSessionsRemoved, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
+import { errorToast, getState, handleSessionsRemoved, hostStatus, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
-import { isHostSession, normDirPath, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
+import { isHostSession, normDirPath, sessionAcpAgent, sessionProjectDir, sessionToolLabel, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { markSeen, markUnread, unseenTurn } from '../overview';
@@ -112,7 +112,8 @@ export async function renameSession(hostId: string, info: SessionInfo) {
 
 export async function exportSession(hostId: string, info: SessionInfo, how: 'copy' | 'download') {
   try {
-    const md = sessionMarkdown(info, await allEvents(hostId, info.id), TOOL_LABEL[info.tool]);
+    const acpAgents = hostStatus(hostId).hello?.acpAgents;
+    const md = sessionMarkdown(info, await allEvents(hostId, info.id), sessionToolLabel(info, acpAgents));
     if (how === 'copy') toast((await writeClipboard(md)) ? tx('copiedAsMarkdown') : tx('failedToCopy'));
     else downloadText(`${safeFileName(info.title)}.md`, md);
   } catch (e) {
@@ -172,7 +173,8 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
       } finally {
         done();
       }
-      const md = sessionMarkdown(info, events, TOOL_LABEL[info.tool]);
+      const acpAgents = hostStatus(hostId).hello?.acpAgents;
+      const md = sessionMarkdown(info, events, sessionToolLabel(info, acpAgents));
       const name = `${safeFileName(info.title)}.md`;
       path = (await rpc<{ path: string }>(hostId, 'session.attachFile', { sessionId: info.id, name, data: toB64(md) })).path;
     }
@@ -183,7 +185,14 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
     openNewSession({
       hostId,
       cwd: info.cwd,
-      handoff: { from: info.tool, prompt: handoffPrompt(info, { path: path ?? '', exported, digest, supported }), fromId: info.id, perm: info.permissionMode, avoid },
+      handoff: {
+        from: info.tool,
+        fromAcpAgentId: info.acpAgentId,
+        prompt: handoffPrompt(info, { path: path ?? '', exported, digest, supported }),
+        fromId: info.id,
+        perm: info.permissionMode,
+        avoid,
+      },
     });
   } catch (e) {
     errorToast(e);
@@ -212,32 +221,40 @@ async function readableSessionsMenu(hostId: string, info: SessionInfo) {
     toast(tx('noReadableSessions'));
     return;
   }
+  const acpAgents = hostStatus(hostId).hello?.acpAgents;
+  const hostSessions = getState().sessions[hostId] ?? [];
   const at = { clientX: window.innerWidth / 2, clientY: Math.min(160, window.innerHeight / 3) };
   openMenu(
     at,
-    grants.map((g) => ({
-      label: g.title?.trim() || tx('untitledSession'),
-      tool: g.tool,
-      hint: g.inherited ? tx('grantInheritedFromParent') : tx('clickToRevokeReadAccess'),
-      disabled: g.inherited,
-      run: async () => {
-        const ok = await askConfirm({
-          title: tx('revokeReadAccessTitle'),
-          message: tx('revokeReadAccessMessage', { title: g.title?.trim() || tx('untitledSession') }),
-          okText: tx('revoke'),
-          danger: true,
-        });
-        if (!ok) return;
-        try {
-          await rpc(hostId, 'session.revokeRead', { sessionId: info.id, targetId: g.sessionId });
-          // A side chat may still read the target through its main session's grant
-          const left = await rpc<ReadGrant[]>(hostId, 'session.readGrants', { sessionId: info.id });
-          toast(left.some((x) => x.sessionId === g.sessionId) ? tx('readAccessStillInherited') : tx('readAccessRevoked'));
-        } catch (e) {
-          errorToast(e);
-        }
-      },
-    })),
+    grants.map((g) => {
+      const target = hostSessions.find((s) => s.id === g.sessionId);
+      const acp = target ? sessionAcpAgent(target, acpAgents) : undefined;
+      return {
+        label: g.title?.trim() || tx('untitledSession'),
+        tool: g.tool,
+        toolLabel: acp?.name || target?.acpAgentName,
+        toolColor: acp?.color,
+        hint: g.inherited ? tx('grantInheritedFromParent') : tx('clickToRevokeReadAccess'),
+        disabled: g.inherited,
+        run: async () => {
+          const ok = await askConfirm({
+            title: tx('revokeReadAccessTitle'),
+            message: tx('revokeReadAccessMessage', { title: g.title?.trim() || tx('untitledSession') }),
+            okText: tx('revoke'),
+            danger: true,
+          });
+          if (!ok) return;
+          try {
+            await rpc(hostId, 'session.revokeRead', { sessionId: info.id, targetId: g.sessionId });
+            // A side chat may still read the target through its main session's grant
+            const left = await rpc<ReadGrant[]>(hostId, 'session.readGrants', { sessionId: info.id });
+            toast(left.some((x) => x.sessionId === g.sessionId) ? tx('readAccessStillInherited') : tx('readAccessRevoked'));
+          } catch (e) {
+            errorToast(e);
+          }
+        },
+      };
+    }),
   );
 }
 
@@ -433,8 +450,9 @@ export async function duplicateSession(hostId: string, info: SessionInfo) {
   try {
     const n = await rpc<SessionInfo>(hostId, 'session.create', {
       tool: info.tool,
+      acpAgentId: info.acpAgentId || undefined,
       cwd: info.cwd,
-      mode: info.mode,
+      mode: info.tool === 'acp' ? 'structured' : info.mode,
       permissionMode: info.permissionMode || undefined,
       model: info.model || undefined,
       effort: info.effort || undefined,
@@ -478,10 +496,10 @@ function resumeCommand(info: SessionInfo): string | null {
 }
 
 /** Copy session IDs: the tool's own ID (absent before a tool session exists), the resume command, the Yi Console internal ID */
-function idItems(info: SessionInfo, opts?: { omitResume?: boolean }): MenuItem[] {
+function idItems(hostId: string, info: SessionInfo, opts?: { omitResume?: boolean }): MenuItem[] {
   const copy = (text: string, msg: string) => () => writeClipboard(text).then(() => toast(msg));
   const cmd = opts?.omitResume ? null : resumeCommand(info);
-  const tool = TOOL_LABEL[info.tool];
+  const tool = sessionToolLabel(info, hostStatus(hostId).hello?.acpAgents);
   return [
     ...(info.externalId
       ? [
@@ -669,7 +687,7 @@ function botSessionMenu(
       : []),
     { label: tx('copyAsMarkdown'), icon: 'copy', run: () => exportSession(hostId, info, 'copy') },
     { label: tx('exportMarkdownFile'), icon: 'download', run: () => exportSession(hostId, info, 'download') },
-    ...idItems(info, { omitResume: true }),
+    ...idItems(hostId, info, { omitResume: true }),
     '-',
     ...(alive ? [{ label: tx('stopProcess'), icon: 'power', run: () => call(hostId, sid, 'session.kill', {}, tx('stopped')) }] : []),
     ...(opts.inSession
@@ -741,7 +759,7 @@ export function sessionMenu(
       : []),
         ]),
     ...(info.parentId ? [] : [{ label: tx('newWithSameSettings'), icon: 'plus', run: () => duplicateSession(hostId, info) }]),
-    ...(info.tool !== 'shell' && !info.parentId
+    ...(info.tool !== 'shell' && info.tool !== 'acp' && !info.parentId
       ? [
           info.mode === 'terminal'
             ? { label: tx('switchToChatMode'), icon: 'chat', run: () => switchMode(hostId, info) }
@@ -761,7 +779,7 @@ export function sessionMenu(
     ...(canHandoffSession(info, opts.promptCount)
       ? [{ label: tx('continueInAnotherTool'), icon: 'forward', run: () => handoffSession(hostId, info) }]
       : []),
-    ...(!info.bot && !info.parentId && info.mode === 'structured' && info.tool !== 'shell'
+    ...(!info.bot && !info.parentId && info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'acp'
       ? [
           {
             label: getT('bots')('adoptSessionMenuBtn'),
@@ -817,7 +835,7 @@ export function sessionMenu(
     { label: tx('browseWorkingDirectory'), icon: 'folder', run: () => navigate({ kind: 'files', hostId, path: info.cwd }) },
     { label: tx('portForwarding'), icon: 'external', run: () => navigate({ kind: 'ports', hostId }) },
     { label: tx('copyDirectoryPath'), icon: 'copy', run: () => writeClipboard(info.cwd).then(() => toast(tx('pathCopied'))) },
-    ...idItems(info),
+    ...idItems(hostId, info),
     '-',
     ...(alive ? [{ label: tx('stopProcess'), icon: 'power', run: () => call(hostId, sid, 'session.kill', {}, tx('stopped')) }] : []),
     ...(opts.inSession
@@ -837,7 +855,7 @@ export function sideSessionMenu(hostId: string, side: SessionInfo, parent: Sessi
     '-',
     { label: tx('copyAsMarkdown'), icon: 'copy', run: () => exportSession(hostId, side, 'copy') },
     { label: tx('exportMarkdownFile'), icon: 'download', run: () => exportSession(hostId, side, 'download') },
-    ...idItems(side),
+    ...idItems(hostId, side),
     '-',
     ...(alive ? [{ label: tx('stopProcess'), icon: 'power', run: () => call(hostId, side.id, 'session.kill', {}, tx('stopped')) }] : []),
     { label: tx('deleteSideChat'), icon: 'trash', danger: true, run: () => deleteSession(hostId, side) },

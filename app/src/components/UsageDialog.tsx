@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, trErr } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
-import { errorToast, onAccountsUpdated, toast } from '../store';
+import { errorToast, hostStatus, onAccountsUpdated, toast } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, supportsAccountsTool, supportsProviderAuthTool, type Quota, type SessionInfo, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
+import { sessionAcpAgent, sessionToolLabel, supportsAccountsTool, supportsProviderAuthTool, type Quota, type SessionInfo, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
 import { fmtTokens } from '../util';
 import { isAccountManagerOpen, openAccountManager } from './AccountManagerModal';
 import { Icon, ToolBadge } from './Icon';
@@ -33,6 +33,11 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
           });
       };
       setQuota(undefined);
+      if (info.tool === 'acp') {
+        setAllGroup(null);
+        setQuota(null);
+        return;
+      }
       if (!supportsAccountsTool(info.tool)) {
         setAllGroup(null);
         loadSingle();
@@ -163,11 +168,13 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
             allGroup?.accounts[0]?.accountId ??
             null;
           const otherAccounts = allGroup ? allGroup.accounts.filter((acc) => acc.accountId !== shownAccountId) : [];
+          const acpAgents = hostStatus(hostId).hello?.acpAgents;
+          const acp = info.tool === 'acp' ? sessionAcpAgent(info, acpAgents) : undefined;
           return (
             <>
               <div className="card-title row usage-quota-head">
-                <ToolBadge tool={info.tool} size={16} />
-                <span style={{ whiteSpace: 'nowrap' }}>{TOOL_LABEL[info.tool]} {t('quota')}</span>
+                <ToolBadge tool={info.tool} size={16} label={acp?.name || info.acpAgentName} color={acp?.color} />
+                <span style={{ whiteSpace: 'nowrap' }}>{sessionToolLabel(info, acpAgents)} {t('quota')}</span>
                 <span className="grow" />
                 <span className="usage-quota-acts">
                   {(supportsAccountsTool(info.tool) || supportsProviderAuthTool(info.tool)) && (

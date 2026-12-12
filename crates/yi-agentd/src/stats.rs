@@ -1658,6 +1658,8 @@ mod tests {
                 attached: false,
             }),
             browser: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
         }
     }
 

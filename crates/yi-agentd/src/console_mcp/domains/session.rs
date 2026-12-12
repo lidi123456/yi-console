@@ -207,6 +207,31 @@ fn resolve_create_permission_mode_checked(
     Ok(effective)
 }
 
+fn validate_acp_agent(hub: &Hub, act: &ActionDef, args: &Value) -> Result<String, Value> {
+    let Some(aid) = args["acpAgentId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(fq_schema_error(
+            "session",
+            act,
+            "Missing required `acpAgentId` when `tool` is `acp`.",
+        ));
+    };
+    let settings = hub.settings.read().unwrap();
+    let Some(agent) = crate::acp_agents::find(&settings, aid) else {
+        return Err(tool_error(&format!("Custom ACP agent not found: {aid}")));
+    };
+    if !agent.enabled {
+        return Err(tool_error(&format!(
+            "Custom ACP agent is disabled: {}",
+            agent.name
+        )));
+    }
+    Ok(aid.to_string())
+}
+
 pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: &Value) -> Result<(), Value> {
     match act.name {
         "create" => {
@@ -216,6 +241,9 @@ pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: 
             let Some(target_tool) = ToolKind::parse(tool).filter(|k| crate::mcp::supported(*k)) else {
                 return Err(fq_schema_error("session", act, &format!("Unsupported AI tool `{tool}`.")));
             };
+            if target_tool == ToolKind::Acp {
+                validate_acp_agent(hub, act, args)?;
+            }
             if args["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty()).is_none() {
                 return Err(fq_schema_error("session", act, "Missing required `cwd`."));
             }
@@ -261,7 +289,25 @@ pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: 
             let Some(k) = ToolKind::parse(tool) else {
                 return Err(fq_schema_error("session", act, &format!("Unknown tool `{tool}`.")));
             };
-            if !crate::mcp::supported(k) || k == caller.tool {
+            if !crate::mcp::supported(k) {
+                return Err(fq_schema_error(
+                    "session",
+                    act,
+                    "Target `tool` must be a supported AI tool.",
+                ));
+            }
+            if k == ToolKind::Acp {
+                let target_acp = validate_acp_agent(hub, act, args)?;
+                if caller.tool == ToolKind::Acp
+                    && caller.acp_agent_id.as_deref() == Some(target_acp.as_str())
+                {
+                    return Err(fq_schema_error(
+                        "session",
+                        act,
+                        "Target custom ACP agent must differ from the current session's agent.",
+                    ));
+                }
+            } else if k == caller.tool {
                 return Err(fq_schema_error(
                     "session",
                     act,
@@ -274,7 +320,7 @@ pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: 
             let Some(tool) = args["tool"].as_str().and_then(ToolKind::parse) else {
                 return Err(fq_schema_error("session", act, "Missing or invalid `tool`."));
             };
-            if !crate::mcp::supported(tool) {
+            if !crate::mcp::supported(tool) || tool == ToolKind::Acp {
                 return Err(fq_schema_error("session", act, "Unsupported tool for history import."));
             }
             if args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).is_none() {
@@ -318,9 +364,15 @@ pub fn summarize_confirm(action: &str, args: &Value) -> Option<String> {
                     format!(" — \"{preview}{ellipsis}\"")
                 })
                 .unwrap_or_default();
-            format!(
-                "Create {} session in {}{title_part} [perm={perm}{wt}]{prompt_part}",
+            let tool_label = match (
                 args["tool"].as_str().unwrap_or("ai"),
+                args["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                ("acp", Some(aid)) => format!("acp:{aid}"),
+                (t, _) => t.to_string(),
+            };
+            format!(
+                "Create {tool_label} session in {}{title_part} [perm={perm}{wt}]{prompt_part}",
                 args["cwd"].as_str().unwrap_or(""),
             )
         }
@@ -338,10 +390,16 @@ pub fn summarize_confirm(action: &str, args: &Value) -> Option<String> {
             "Interrupt session {}",
             args["sessionId"].as_str().unwrap_or("")
         ),
-        "handoff" => format!(
-            "Hand off current session to {}",
-            args["tool"].as_str().unwrap_or("")
-        ),
+        "handoff" => {
+            let target = match (
+                args["tool"].as_str().unwrap_or(""),
+                args["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                ("acp", Some(aid)) => format!("acp:{aid}"),
+                (t, _) => t.to_string(),
+            };
+            format!("Hand off current session to {target}")
+        }
         "history_import" => format!(
             "Import external {} session {}",
             args["tool"].as_str().unwrap_or(""),
@@ -382,6 +440,7 @@ pub(crate) async fn execute_confirm_with_detail(
             };
             let p = CreateParams {
                 tool: args["tool"].as_str().unwrap_or("").to_string(),
+                acp_agent_id: args["acpAgentId"].as_str().map(str::to_string),
                 cwd: args["cwd"].as_str().unwrap_or(&caller.cwd).to_string(),
                 mode: Some(SessionMode::Structured),
                 title: args["title"].as_str().map(str::to_string),
@@ -482,6 +541,7 @@ pub(crate) async fn execute_confirm_with_detail(
                 });
             let p = CreateParams {
                 tool: target_tool,
+                acp_agent_id: args["acpAgentId"].as_str().map(str::to_string),
                 cwd: caller.cwd.clone(),
                 mode: Some(SessionMode::Structured),
                 title: (!caller.title.is_empty()).then(|| caller.title.clone()),
@@ -584,10 +644,18 @@ fn call_session_info(hub: &Hub, caller: &SessionInfo) -> Value {
         .filter(|t| t.available && crate::mcp::supported(t.kind))
         .map(|t| json!({"tool": t.kind.as_str(), "version": t.version}))
         .collect();
+    let available_acp_agents: Vec<Value> = crate::server::acp_agents(hub, false)
+        .into_iter()
+        .filter(|a| a.enabled && a.available)
+        .map(|a| json!({"id": a.id, "name": a.name, "version": a.version}))
+        .collect();
     let payload = json!({
         "sessionId": caller.id,
         "title": caller.title,
         "tool": caller.tool.as_str(),
+        "acpAgentId": caller.acp_agent_id,
+        "acpAgentName": caller.acp_agent_name,
+        "availableAcpAgents": available_acp_agents,
         "mode": caller.mode,
         "cwd": caller.cwd,
         "status": caller.status,
@@ -786,6 +854,7 @@ fn call_session_checkpoint_diff(caller: &SessionInfo, act: &ActionDef, args: &Va
 fn call_session_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
     let cwd_filter = args["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let tool_filter = args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let acp_agent_filter = args["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let status_filter = args["status"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let limit = args["limit"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
 
@@ -799,6 +868,7 @@ fn call_session_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
             })
         })
         .filter(|s| tool_filter.is_none_or(|t| s.tool.as_str() == t))
+        .filter(|s| acp_agent_filter.is_none_or(|aid| s.acp_agent_id.as_deref() == Some(aid)))
         .filter(|s| {
             status_filter.is_none_or(|st| {
                 serde_json::to_value(s.status)
@@ -824,15 +894,18 @@ fn call_session_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
                 .as_ref()
                 .map(|w| format!(" branch={}", w.branch))
                 .unwrap_or_default();
+            let tool_col = match (&s.tool, s.acp_agent_id.as_deref()) {
+                (ToolKind::Acp, Some(aid)) if !aid.is_empty() => format!("acp:{aid}"),
+                _ => s.tool.as_str().to_string(),
+            };
             text.push_str(&format!(
-                "- id={}{cur} tool={} status={:?}{wt} readable={} title=\"{title}\" cwd={}\n",
+                "- id={}{cur} tool={tool_col} status={:?}{wt} readable={} title=\"{title}\" cwd={}\n",
                 s.id,
-                s.tool.as_str(),
                 s.status,
                 readable,
                 s.cwd
             ));
-            json!({
+            let mut row = json!({
                 "sessionId": s.id,
                 "isCurrent": s.id == caller.id,
                 "title": s.title,
@@ -843,7 +916,14 @@ fn call_session_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
                 "worktree": s.worktree,
                 "readable": readable,
                 "updatedAt": s.updated_at,
-            })
+            });
+            if let Some(aid) = s.acp_agent_id.as_deref().filter(|v| !v.is_empty()) {
+                row["acpAgentId"] = json!(aid);
+            }
+            if let Some(aname) = s.acp_agent_name.as_deref().filter(|v| !v.is_empty()) {
+                row["acpAgentName"] = json!(aname);
+            }
+            row
         })
         .collect();
     tool_ok(&text, json!({"total": total, "sessions": rows}))
@@ -973,6 +1053,18 @@ async fn call_session_spawn_side_chat(
         },
         None => caller.tool,
     };
+    let target_acp_agent_id = args["acpAgentId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            (tool_kind == ToolKind::Acp && caller.tool == ToolKind::Acp)
+                .then(|| caller.acp_agent_id.clone())
+                .flatten()
+        });
+    let same_tool = tool_kind == caller.tool
+        && (tool_kind != ToolKind::Acp || target_acp_agent_id == caller.acp_agent_id);
     let title = args["title"]
         .as_str()
         .map(str::trim)
@@ -983,13 +1075,13 @@ async fn call_session_spawn_side_chat(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| (tool_kind == caller.tool).then(|| caller.model.clone()).flatten());
+        .or_else(|| same_tool.then(|| caller.model.clone()).flatten());
     let effort = args["effort"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| (tool_kind == caller.tool).then(|| caller.effort.clone()).flatten());
+        .or_else(|| same_tool.then(|| caller.effort.clone()).flatten());
     let perm = match validate_child_permission_mode(
         caller,
         Some(tool_kind),
@@ -1006,6 +1098,7 @@ async fn call_session_spawn_side_chat(
 
     let created = match hub.create(CreateParams {
         tool: tool_kind.as_str().to_string(),
+        acp_agent_id: target_acp_agent_id,
         mode: Some(SessionMode::Structured),
         cwd: caller.cwd.clone(),
         title,
@@ -1015,7 +1108,7 @@ async fn call_session_spawn_side_chat(
         permission_mode: Some(perm),
         parent_id: Some(caller.id.clone()),
         side_chat: true,
-        account_id: (tool_kind == caller.tool).then(|| caller.account_id.clone()).flatten(),
+        account_id: same_tool.then(|| caller.account_id.clone()).flatten(),
         ..Default::default()
     }) {
         Ok(info) => info,
@@ -1252,12 +1345,13 @@ pub static ACTIONS: &[ActionDef] = &[
         access: ActionAccess::ReadOnly,
         roles: ActionRoles::MAIN_AND_SIDE,
         summary: "List top-level sessions on this host (metadata only; respects read-grant boundaries).",
-        notes: "Optional filters: `cwd`, `tool`, `status`, `limit` (max 100).",
+        notes: "Optional filters: `cwd`, `tool`, `acpAgentId`, `status`, `limit` (max 100).",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "cwd": {"type": "string"},
                 "tool": {"type": "string"},
+                "acpAgentId": {"type": "string", "description": "Filter by custom ACP agent ID"},
                 "status": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100}
             }
@@ -1326,6 +1420,7 @@ pub static ACTIONS: &[ActionDef] = &[
                 "prompt": {"type": "string", "description": "Initial question or task for the side chat"},
                 "title": {"type": "string"},
                 "tool": {"type": "string", "description": "Optional AI tool (defaults to caller's tool; check `session.info` for available tools)"},
+                "acpAgentId": {"type": "string", "description": "Custom ACP agent ID when `tool` is `acp`"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
                 "permissionMode": {"type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypass"]},
@@ -1389,6 +1484,7 @@ pub static ACTIONS: &[ActionDef] = &[
             "type": "object",
             "properties": {
                 "tool": {"type": "string"},
+                "acpAgentId": {"type": "string", "description": "Custom ACP agent ID when `tool` is `acp`"},
                 "cwd": {"type": "string"},
                 "title": {"type": "string"},
                 "prompt": {"type": "string"},
@@ -1444,7 +1540,8 @@ pub static ACTIONS: &[ActionDef] = &[
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "tool": {"type": "string", "description": "Target AI tool (must differ from current tool)"},
+                "tool": {"type": "string", "description": "Target AI tool (must differ from current tool, or a different `acpAgentId` when both are `acp`)"},
+                "acpAgentId": {"type": "string", "description": "Custom ACP agent ID when `tool` is `acp`"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
                 "prompt": {"type": "string", "description": "Optional custom handoff prompt"}

@@ -4,7 +4,7 @@
 import type { ErrorDetail } from './rpcError';
 export type { ErrorDetail };
 
-export type ToolKind = 'claude' | 'codex' | 'cursor' | 'kiro' | 'qoder' | 'codebuddy' | 'antigravity' | 'opencode' | 'pi' | 'shell' | 'files' | 'browser';
+export type ToolKind = 'claude' | 'codex' | 'cursor' | 'kiro' | 'qoder' | 'codebuddy' | 'antigravity' | 'opencode' | 'pi' | 'acp' | 'shell' | 'files' | 'browser';
 export type BrowserEngine = 'native' | 'cdp';
 
 export interface BrowserTabState {
@@ -151,6 +151,10 @@ export interface SessionInfo {
   worktree?: SessionWorktree | null;
   /** Isolated Web Browser session metadata */
   browser?: BrowserSessionMeta | null;
+  /** Selected custom ACP agent id when `tool === 'acp'` */
+  acpAgentId?: string | null;
+  /** Snapshot display name of the custom ACP agent at creation time */
+  acpAgentName?: string | null;
 }
 
 export interface ReviewSessionMeta {
@@ -778,7 +782,7 @@ export interface ToolInfo {
 }
 
 export const supportsAccountsTool = (tool: ToolKind): boolean =>
-  tool !== 'opencode' && tool !== 'pi' && tool !== 'shell' && tool !== 'files' && tool !== 'browser';
+  tool !== 'opencode' && tool !== 'pi' && tool !== 'acp' && tool !== 'shell' && tool !== 'files' && tool !== 'browser';
 
 export const supportsProviderAuthTool = (tool: ToolKind): boolean => tool === 'opencode' || tool === 'pi';
 
@@ -837,6 +841,56 @@ export interface ToolLatest {
   canUpdate: boolean;
 }
 
+export interface AcpAgentConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  color?: string | null;
+  loginHint?: string | null;
+  passMcpServers: boolean;
+  authMethod?: string | null;
+  bypassArgs?: string[];
+  bypassEnv?: Record<string, string>;
+}
+
+export interface AcpAgentInfo {
+  id: string;
+  name: string;
+  enabled: boolean;
+  available: boolean;
+  path?: string | null;
+  version?: string | null;
+  color?: string | null;
+  loginHint?: string | null;
+}
+
+export interface AcpCapabilitiesSummary {
+  image: boolean;
+  loadSession: boolean;
+  resume: boolean;
+  list: boolean;
+  httpMcp: boolean;
+  planMode: boolean;
+  thoughtLevel: boolean;
+}
+
+export interface AcpTestResult {
+  ok: boolean;
+  resolvedPath?: string | null;
+  protocolVersion?: number | null;
+  agentName?: string | null;
+  agentVersion?: string | null;
+  capabilities: AcpCapabilitiesSummary;
+  authMethods?: string[];
+  models?: ModelOption[];
+  error?: string | null;
+  errorDetail?: ErrorDetail | null;
+  diagnostics?: string | null;
+}
+
 export interface Hello {
   protocol: number;
   daemonVersion: string;
@@ -845,6 +899,7 @@ export interface Hello {
   arch: string;
   home: string;
   tools: ToolInfo[];
+  acpAgents?: AcpAgentInfo[];
 }
 
 /** proxy: forwarded through a paired computer's yi-agentd to a host configured on that computer */
@@ -993,6 +1048,7 @@ export interface McpServerConfig {
 
 export interface DaemonSettings {
   mcpServers?: McpServerConfig[];
+  acpAgents?: AcpAgentConfig[];
   tools: Record<string, { command: string; extraArgs: string[] }>;
   statusLine: StatusLineSettings;
   snippets: Snippet[];
@@ -1245,6 +1301,7 @@ const TOOL_LABEL_BASE: Record<ToolKind, string> = {
   antigravity: 'Antigravity',
   opencode: 'OpenCode',
   pi: 'Pi',
+  acp: 'ACP',
   shell: 'Terminal',
   files: 'Files',
   browser: 'Web Browser',
@@ -1259,6 +1316,48 @@ export const TOOL_LABEL: Record<ToolKind, string> = new Proxy(TOOL_LABEL_BASE, {
     return target[prop as ToolKind];
   },
 });
+
+/** Look up the live detected custom ACP agent info for a session, if configured on the host. */
+export function sessionAcpAgent(
+  session: Pick<SessionInfo, 'tool' | 'acpAgentId'> | null | undefined,
+  acpAgents?: readonly AcpAgentInfo[],
+): AcpAgentInfo | undefined {
+  if (!session || session.tool !== 'acp' || !session.acpAgentId) return undefined;
+  return acpAgents?.find((a) => a.id === session.acpAgentId);
+}
+
+/** Human-readable tool label for a session, resolving custom ACP agent names with snapshot fallback. */
+export function sessionToolLabel(
+  session: Pick<SessionInfo, 'tool' | 'acpAgentId' | 'acpAgentName'> | null | undefined,
+  acpAgents?: readonly AcpAgentInfo[],
+): string {
+  if (!session) return '';
+  if (session.tool === 'acp') {
+    const live = sessionAcpAgent(session, acpAgents);
+    return live?.name || session.acpAgentName || session.acpAgentId || TOOL_LABEL.acp;
+  }
+  return TOOL_LABEL[session.tool] ?? session.tool;
+}
+
+/** Resolve a usage_log tool bucket key (e.g. `"claude"` or `"acp:copilot"`) into display metadata. */
+export function parseUsageToolKey(
+  key: string,
+  acpAgents?: readonly AcpAgentInfo[],
+): { tool: ToolKind; acpId?: string; acpAgent?: AcpAgentInfo; label: string; color?: string } {
+  if (key.startsWith('acp:')) {
+    const acpId = key.slice(4);
+    const acpAgent = acpAgents?.find((a) => a.id === acpId);
+    return {
+      tool: 'acp',
+      acpId,
+      acpAgent,
+      label: acpAgent?.name || acpId || TOOL_LABEL.acp,
+      color: acpAgent?.color || undefined,
+    };
+  }
+  const tool = key as ToolKind;
+  return { tool, label: TOOL_LABEL[tool] ?? key };
+}
 
 type LocalHostLabelResolver = () => string | undefined;
 let localHostLabelResolver: LocalHostLabelResolver | null = null;

@@ -11,13 +11,13 @@ import {
   reconcileProjectKeyForHost,
   resolveRangeBounds,
   resolveSelectedProject,
-  TOOL_VAR,
+  usageToolColor,
   useMultiHostStats,
   type StatsRange,
   type StatsRangePreset,
 } from '../stats';
 import type { HostEntry } from '../store';
-import { TOOL_LABEL, type ToolKind } from '../types';
+import { parseUsageToolKey, type AcpAgentInfo, type ToolKind } from '../types';
 import { lsGet, lsSet, timeAgo } from '../util';
 import { Icon, ToolBadge } from './Icon';
 import { openMenu } from './Overlay';
@@ -81,6 +81,15 @@ export function NewSessionStats({
   );
   const effectiveHostFilterId = selectedHost ? selectedHost.config.id : null;
   const statsHosts = useMemo(() => filterStatsHosts(hosts, effectiveHostFilterId), [hosts, effectiveHostFilterId]);
+  const allAcpAgents = useMemo(() => {
+    const map = new Map<string, AcpAgentInfo>();
+    for (const h of statsHosts) {
+      for (const a of h.status.hello?.acpAgents ?? []) {
+        if (!map.has(a.id)) map.set(a.id, a);
+      }
+    }
+    return [...map.values()];
+  }, [statsHosts]);
   const effectiveProjectKey = useMemo(
     () =>
       reconcileProjectKeyForHost(
@@ -379,7 +388,17 @@ export function NewSessionStats({
                   <div className="ns-kpi-val ns-kpi-model" title={merged?.topModel ?? undefined}>
                     {merged?.topModel ? (
                       <>
-                        {merged.topModelTool && <ToolBadge tool={merged.topModelTool} size={13} />}
+                        {merged.topModelTool && (() => {
+                          const parsed = parseUsageToolKey(merged.topModelTool, allAcpAgents);
+                          return (
+                            <ToolBadge
+                              tool={parsed.tool}
+                              size={13}
+                              label={parsed.acpAgent?.name || parsed.label}
+                              color={parsed.acpAgent?.color}
+                            />
+                          );
+                        })()}
                         <span className="truncate">{merged.topModel}</span>
                       </>
                     ) : (
@@ -396,7 +415,7 @@ export function NewSessionStats({
                   </button>
                 </div>
               ) : (
-                heatGrid && <UsageHeatmap grid={heatGrid} compact />
+                heatGrid && <UsageHeatmap grid={heatGrid} compact acpAgents={allAcpAgents} />
               )}
             </>
           )}
@@ -411,14 +430,17 @@ export function NewSessionStats({
             <div className="ns-stats-empty muted small">{t('noModels')}</div>
           ) : (
             <div className="ns-model-list">
-              {merged.modelRanking.map((m) => (
+              {merged.modelRanking.map((m) => {
+                const parsed = parseUsageToolKey(m.tool, allAcpAgents);
+                const barColor = usageToolColor(m.tool, allAcpAgents);
+                return (
                 <div key={`${m.tool}:${m.model}`} className="ns-model-row">
                   <div className="ns-model-head">
-                    <ToolBadge tool={m.tool} size={14} />
+                    <ToolBadge tool={parsed.tool} size={14} label={parsed.acpAgent?.name || parsed.label} color={parsed.acpAgent?.color} />
                     <span className="ns-model-name truncate" title={m.model}>
                       {m.model}
                     </span>
-                    <span className="ns-model-tool muted">{TOOL_LABEL[m.tool as ToolKind] ?? m.tool}</span>
+                    <span className="ns-model-tool muted">{parsed.label}</span>
                     <span className="grow" />
                     <span className="ns-model-val">
                       {m.unit === 'credits' ? t('creditsVal', { v: m.value.toFixed(2) }) : fmtTokens(m.value)}
@@ -429,12 +451,13 @@ export function NewSessionStats({
                     <i
                       style={{
                         width: `${Math.max(2, Math.min(100, m.share * 100))}%`,
-                        background: TOOL_VAR[m.tool] ?? 'var(--unread)',
+                        background: barColor === 'var(--text-3)' ? 'var(--unread)' : barColor,
                       }}
                     />
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

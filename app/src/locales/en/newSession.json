@@ -40,6 +40,7 @@
   "account": "Account",
   "defaultAccount": "Default Account",
   "manageAccounts": "Manage Accounts…",
+  "manageAcpAgents": "Manage Custom ACP Agents…",
   "mainDirectory": "Main Dir",
   "worktreeChipTip": "Run in an isolated worktree (with optional base/branch), main directory, or attach an existing worktree",
   "worktreeChipNewDefault": "Worktree",

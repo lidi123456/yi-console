@@ -5,6 +5,7 @@ mod antigravity;
 mod cursor;
 mod dispatch;
 mod elicitation;
+pub(crate) mod generic;
 mod kiro;
 pub(crate) mod opencode;
 mod qoder;
@@ -16,6 +17,7 @@ pub(crate) use antigravity::extract_created_subagent_ids as extract_agy_subagent
 pub(crate) use antigravity::read_agy_subagent_log;
 pub(crate) use cursor::config_params;
 pub use cursor::is_compact_command;
+pub(crate) use generic::{config_effort_option, config_mode_option, config_model_option};
 pub(crate) use opencode::{opencode_config_model_id, opencode_effort_option};
 
 use super::{qoder_tasks, AdapterCmd, JsonProc, Prompt, StartSpec};
@@ -31,6 +33,10 @@ use antigravity::{
 use cursor::{base_model, config_pending, next_config, retry_failed_model, split_compact, cursor_compact_start, CursorState};
 use dispatch::handle;
 use elicitation::{elicit_response, PendingElicit};
+use generic::{
+    filter_mcp_servers, format_auth_error, format_startup_diagnostics, next_generic_effort,
+    GenericState,
+};
 use kiro::{kiro_discard_steers, KiroState, KiroSteer};
 use opencode::{next_opencode_effort, OpencodeState};
 use qoder::{qoder_interrupt_orphan_grace, qoder_orphan_settle, qoder_wake_settle, QoderState};
@@ -101,6 +107,7 @@ struct State {
     kiro: KiroState,
     codebuddy: CodebuddyState,
     opencode: OpencodeState,
+    generic: GenericState,
     /// The computer use notice still has to go out with the next prompt (once per launch)
     desktop_notice: bool,
     /// The same for the AI browser (yi_browser)
@@ -280,6 +287,13 @@ pub fn acp_arg(tool: ToolKind) -> &'static str {
 }
 
 pub fn build_args(spec: &StartSpec) -> Vec<String> {
+    if spec.tool == ToolKind::Acp {
+        let mut a = spec.extra_args.clone();
+        if spec.permission_mode == "bypass" {
+            a.extend(spec.acp_bypass_args.iter().cloned());
+        }
+        return a;
+    }
     let mut a = vec![acp_arg(spec.tool).to_string()];
     if spec.tool == ToolKind::Kiro {
         if spec.permission_mode == "bypass" {
@@ -348,11 +362,25 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
         env.entry("OPENCODE_PERMISSION".into())
             .or_insert_with(|| r#"{"*":"allow"}"#.into());
     }
+    if spec.tool == ToolKind::Acp && spec.permission_mode == "bypass" {
+        for (k, v) in &spec.acp_bypass_env {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    let display_name = if spec.tool == ToolKind::Acp {
+        spec.acp_agent_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| spec.acp_agent_id.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("ACP")
+    } else {
+        spec.tool.as_str()
+    };
     let mut p = match JsonProc::spawn_with_env(&spec.program, &args, &spec.cwd, &env, &spec.env_unset) {
         Ok(p) => p,
         Err(e) => return em.exited_coded(
-            ErrorDetail::new("process.spawnFailed").param("program", spec.tool.as_str()).param("cause", e.to_string()),
-            format!("Failed to start {}: {e}", spec.tool.as_str()),
+            ErrorDetail::new("process.spawnFailed").param("program", display_name).param("cause", e.to_string()),
+            format!("Failed to start {display_name}: {e}"),
         ),
     };
     let mut st = State {
@@ -381,6 +409,14 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                     && spec.effort.as_deref().map_or(true, str::is_empty),
                 ..Default::default()
             },
+            generic: GenericState {
+                enabled: spec.tool == ToolKind::Acp,
+                effort: spec.effort.clone().filter(|e| !e.is_empty() && spec.tool == ToolKind::Acp),
+                reset_effort: spec.tool == ToolKind::Acp
+                    && spec.resume.is_some()
+                    && spec.effort.as_deref().map_or(true, str::is_empty),
+                ..Default::default()
+            },
             ..Default::default()
         };
     let init = st.req(
@@ -405,17 +441,41 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     tokio::pin!(startup_timeout);
     loop {
         tokio::select! {
-            _ = &mut startup_timeout, if spec.tool == ToolKind::Cursor && st.session_id.is_none() => {
-                fatal = Some((
-                    "Cursor did not create a session within 60 seconds. Check your account sign-in and network, then try again.".into(),
-                    Some(ErrorDetail::new("account.cursorStartupTimeout")),
-                ));
+            _ = &mut startup_timeout, if matches!(spec.tool, ToolKind::Cursor | ToolKind::Acp) && st.session_id.is_none() => {
+                if spec.tool == ToolKind::Cursor {
+                    fatal = Some((
+                        "Cursor did not create a session within 60 seconds. Check your account sign-in and network, then try again.".into(),
+                        Some(ErrorDetail::new("account.cursorStartupTimeout")),
+                    ));
+                } else {
+                    // Snapshot stderr + non-JSON stdout before `JsonProc::finish(true)` discards stderr.
+                    let stderr = p.stderr_tail_snapshot();
+                    let diag = format_startup_diagnostics(&stderr, &st.generic.startup_stdout_tail, &env);
+                    let (msg, detail) = match diag {
+                        Some(d) => (
+                            format!("{display_name} did not complete ACP handshake within 60 seconds.\n{d}"),
+                            ErrorDetail::new("acp.startupTimeoutDiag")
+                                .param("name", display_name)
+                                .param("diagnostics", d),
+                        ),
+                        None => (
+                            format!("{display_name} did not complete ACP handshake within 60 seconds. Check command, arguments, sign-in, and network."),
+                            ErrorDetail::new("acp.startupTimeout").param("name", display_name),
+                        ),
+                    };
+                    fatal = Some((msg, Some(detail)));
+                }
                 killed = true;
                 break;
             }
             line = p.stdout.next_line() => {
                 let Ok(Some(line)) = line else { break };
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    if st.generic.enabled && st.session_id.is_none() {
+                        st.generic.push_startup_stdout(&line);
+                    }
+                    continue;
+                };
                 match handle(&mut st, &spec, &v, &em) {
                     Ok(outs) => for out in outs { let _ = p.send(&out).await; },
                     Err(msg) => { fatal = Some((msg, None)); killed = true; break; }
@@ -424,6 +484,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                 if let Some(m) = next_config(&mut st) { let _ = p.send(&m).await; }
                 if let Some(m) = next_effort(&mut st) { let _ = p.send(&m).await; }
                 if let Some(m) = next_opencode_effort(&mut st) { let _ = p.send(&m).await; }
+                if let Some(m) = next_generic_effort(&mut st) { let _ = p.send(&m).await; }
                 drain_queued_prompt(&mut st, &em, &mut p).await;
             }
             _ = agy_tick.tick(), if agy_refresh.is_none() && (st.agy.watch.is_some() || (st.agy.enabled && st.prompting && (!st.agy.open_bg_calls.is_empty() || !st.agy.bg_tasks.is_empty() || !st.agy.carry.bg_tasks.is_empty() || !st.agy.pending_calls.is_empty() || !st.agy.prompt_subs.is_empty() || !st.agy.carry.subs.is_empty()))) => {
@@ -543,6 +604,16 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                         st.opencode.reset_effort = false;
                     }
                     if let Some(m) = next_opencode_effort(&mut st) { let _ = p.send(&m).await; }
+                }
+                Some(AdapterCmd::SetEffort(effort)) if spec.tool == ToolKind::Acp => {
+                    if effort.is_empty() {
+                        st.generic.effort = None;
+                        st.generic.reset_effort = true;
+                    } else {
+                        st.generic.effort = Some(effort);
+                        st.generic.reset_effort = false;
+                    }
+                    if let Some(m) = next_generic_effort(&mut st) { let _ = p.send(&m).await; }
                 }
                 Some(AdapterCmd::SetPermissionMode(mode)) => {
                     let was_plan = st.perm == "plan";
@@ -680,7 +751,30 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     }
     drop_agy_watch(&mut st, &em);
     flush(&mut st, &em);
-    let msg = p.finish(killed).await;
+    let pre_exit_stderr = if st.generic.enabled && !killed && fatal.is_none() && st.session_id.is_none() {
+        p.stderr_tail_snapshot()
+    } else {
+        vec![]
+    };
+    let mut msg = p.finish(killed).await;
+    if st.generic.enabled {
+        if let Some(m) = msg.as_mut() {
+            *m = crate::acp_agents::scrub_secrets(m, &env);
+        }
+        if !killed && fatal.is_none() && st.session_id.is_none() {
+            let stdout_diag = format_startup_diagnostics(
+                if msg.is_some() { &[] } else { &pre_exit_stderr },
+                &st.generic.startup_stdout_tail,
+                &env,
+            );
+            if let Some(diag) = stdout_diag {
+                msg = Some(match msg {
+                    Some(m) => format!("{m}\n{diag}"),
+                    None => format!("{display_name} exited before completing ACP handshake.\n{diag}"),
+                });
+            }
+        }
+    }
     match fatal {
         Some((m, Some(d))) => em.exited_coded(d, m),
         Some((m, None)) => em.exited(Some(m)),
@@ -861,7 +955,7 @@ fn build_prompt_blocks(st: &mut State, em: &Emitter, p: &Prompt, include_notices
 pub fn client_capabilities(tool: ToolKind) -> Value {
     let mut caps = json!({"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false});
     if tool == ToolKind::Cursor { caps["_meta"] = json!({"parameterizedModelPicker":true}); }
-    if tool == ToolKind::Antigravity { caps["elicitation"] = json!({"form":{}}); }
+    if matches!(tool, ToolKind::Antigravity | ToolKind::Acp) { caps["elicitation"] = json!({"form":{}}); }
     caps
 }
 
@@ -978,6 +1072,15 @@ fn apply_mode(st: &mut State, was_plan: bool) -> Option<Value> {
     } else {
         return None;
     };
+    if st.generic.enabled {
+        if let Some(cid) = st.generic.mode_config_id.clone() {
+            return Some(st.req(
+                Pending::Other,
+                "session/set_config_option",
+                json!({"sessionId":sid,"configId":cid,"value":target}),
+            ));
+        }
+    }
     Some(st.req(Pending::Other, "session/set_mode", json!({"sessionId":sid,"modeId":target})))
 }
 
@@ -993,6 +1096,18 @@ fn set_model(st: &mut State, model: &str) -> Value {
             Pending::SetModel,
             "session/set_config_option",
             json!({"sessionId":sid,"configId":"model","value":model}),
+        );
+    }
+    if st.generic.enabled && st.generic.config_model {
+        let cid = if st.generic.model_config_id.is_empty() {
+            "model"
+        } else {
+            st.generic.model_config_id.as_str()
+        };
+        return st.req(
+            Pending::SetModel,
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":cid,"value":model}),
         );
     }
     st.req(
@@ -1185,18 +1300,78 @@ fn gateway_tool(name: &str, kind: Option<&str>, title: &str, input: &Value) -> O
         .or_else(|| check_server("yi_notes", &|t| matches!(t, "notes_guide" | "notes_call")))
 }
 
-fn new_or_load(st: &mut State, spec: &StartSpec) -> Value {
-    match &spec.resume {
-        Some(sid) if (st.agy.enabled || st.opencode.enabled) && !spec.replay && st.can_resume => {
-            resume_session(st, spec, sid)
-        }
-        Some(sid) => load_session(st, spec, sid),
-        None => new_session(st, spec),
+fn mcp_servers_for(st: &mut State, spec: &StartSpec, em: &Emitter) -> Vec<Value> {
+    if st.generic.enabled {
+        filter_mcp_servers(st, spec, em)
+    } else {
+        spec.mcp_servers.clone()
     }
 }
 
-fn resume_session(st: &mut State, spec: &StartSpec, sid: &str) -> Value {
+fn fallback_to_new_session(st: &mut State, spec: &StartSpec, em: &Emitter, reason_unsupported: bool) -> Value {
+    st.loading = false;
+    st.resumed = false;
+    // Re-arm system prompt, personal memory L0 snapshot, and conversation digest for the fresh ACP session
+    st.system_notice = crate::adapters::acp_system_reminder(spec);
+    if st.memory_enabled || spec.memory_prompt.is_some() {
+        st.memory_notice = em
+            .memory_prompt_snapshot()
+            .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
+            .or_else(|| crate::adapters::acp_memory_reminder(spec));
+    }
+    if spec.account_handoff.is_some() {
+        st.account_handoff = spec.account_handoff.clone();
+        em.resume_fallback();
+    } else if reason_unsupported && spec.resume.is_some() {
+        em.resume_fallback();
+    }
+    if reason_unsupported && spec.resume.is_some() {
+        let agent = spec
+            .acp_agent_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ACP agent");
+        let (key, msg) = if spec.account_handoff.is_some() {
+            (
+                "acp.resumeUnsupportedWithDigest",
+                format!("{agent} does not support native session resume; started a fresh session with a summary of earlier messages."),
+            )
+        } else {
+            (
+                "acp.resumeUnsupportedFresh",
+                format!("{agent} does not support native session resume; started a fresh session."),
+            )
+        };
+        em.event(EventBody::system_coded(
+            ErrorDetail::new(key).param("name", agent),
+            msg,
+        ));
+    }
+    new_session(st, spec, em)
+}
+
+fn new_or_load(st: &mut State, spec: &StartSpec, em: &Emitter) -> Value {
+    match &spec.resume {
+        Some(sid) if st.generic.enabled => {
+            if !spec.replay && st.can_resume {
+                resume_session(st, spec, em, sid)
+            } else if st.generic.can_load {
+                load_session(st, spec, em, sid)
+            } else {
+                fallback_to_new_session(st, spec, em, true)
+            }
+        }
+        Some(sid) if (st.agy.enabled || st.opencode.enabled) && !spec.replay && st.can_resume => {
+            resume_session(st, spec, em, sid)
+        }
+        Some(sid) => load_session(st, spec, em, sid),
+        None => new_session(st, spec, em),
+    }
+}
+
+fn resume_session(st: &mut State, spec: &StartSpec, em: &Emitter, sid: &str) -> Value {
     let cwd = spec.cwd.display().to_string();
+    let mcp_servers = mcp_servers_for(st, spec, em);
     st.loading = true;
     st.record_replay = false;
     st.replay_skip = 0;
@@ -1205,12 +1380,13 @@ fn resume_session(st: &mut State, spec: &StartSpec, sid: &str) -> Value {
     st.req(
         Pending::Resume,
         "session/resume",
-        json!({"sessionId":sid,"cwd":cwd,"mcpServers":spec.mcp_servers}),
+        json!({"sessionId":sid,"cwd":cwd,"mcpServers":mcp_servers}),
     )
 }
 
-fn load_session(st: &mut State, spec: &StartSpec, sid: &str) -> Value {
+fn load_session(st: &mut State, spec: &StartSpec, em: &Emitter, sid: &str) -> Value {
     let cwd = spec.cwd.display().to_string();
+    let mcp_servers = mcp_servers_for(st, spec, em);
     st.loading = true;
     st.record_replay = spec.replay;
     st.replay_skip = spec.replay_skip;
@@ -1219,13 +1395,14 @@ fn load_session(st: &mut State, spec: &StartSpec, sid: &str) -> Value {
     st.req(
         Pending::Load,
         "session/load",
-        json!({"sessionId":sid,"cwd":cwd,"mcpServers":spec.mcp_servers}),
+        json!({"sessionId":sid,"cwd":cwd,"mcpServers":mcp_servers}),
     )
 }
 
-fn new_session(st: &mut State, spec: &StartSpec) -> Value {
+fn new_session(st: &mut State, spec: &StartSpec, em: &Emitter) -> Value {
     let cwd = spec.cwd.display().to_string();
-    st.req(Pending::Session, "session/new", json!({"cwd":cwd,"mcpServers":spec.mcp_servers}))
+    let mcp_servers = mcp_servers_for(st, spec, em);
+    st.req(Pending::Session, "session/new", json!({"cwd":cwd,"mcpServers":mcp_servers}))
 }
 
 
@@ -1241,7 +1418,7 @@ fn is_missing_session(msg: &str) -> bool {
 pub fn parse_models(r: &Value) -> Vec<ModelOption> {
     let listed = listed_models(r);
     let options: Vec<ModelOption> = r["configOptions"].as_array().into_iter().flatten()
-        .filter(|o| o["id"] == "model")
+        .filter(|o| o["category"] == "model" || o["id"] == "model")
         .flat_map(|o| o["options"].as_array().into_iter().flatten())
         // Grouped options hold their values one level down
         .flat_map(|v| if v["options"].is_array() { v["options"].as_array().unwrap().clone() } else { vec![v.clone()] })
@@ -1300,6 +1477,13 @@ fn meta_tool_name(u: &Value) -> Option<&str> {
 fn is_auth_error(msg: &str) -> bool {
     let lower = msg.to_lowercase();
     lower.contains("auth") || lower.contains("login") || msg.contains("401") || msg.contains("403")
+}
+
+fn login_hint_with(spec: &StartSpec, auth_methods: &[String], msg: &str) -> String {
+    if spec.tool == ToolKind::Acp {
+        return format_auth_error(spec, auth_methods, msg);
+    }
+    login_hint(spec, msg)
 }
 
 fn login_hint(spec: &StartSpec, msg: &str) -> String {

@@ -1,4 +1,25 @@
 {
+  "acp": {
+    "agentDisabled": "自定义 ACP Agent 已停用：{{name}}",
+    "agentNotFound": "未找到自定义 ACP Agent：{{name}}",
+    "agentRequired": "缺少自定义 ACP Agent ID",
+    "commandNotFound": "PATH 中未找到可执行文件：{{command}}",
+    "duplicateId": "自定义 ACP Agent ID 重复：{{id}}",
+    "httpMcpSkipped": "{{name}} 未声明支持 HTTP MCP，已跳过 HTTP MCP 服务：{{servers}}",
+    "invalidColor": "ACP Agent 颜色须为合法的十六进制色值（#RGB 或 #RRGGBB）：{{name}}",
+    "invalidConfigChars": "ACP Agent 配置包含非法字符：{{name}}",
+    "invalidEnv": "ACP Agent 环境变量无效：{{name}}",
+    "invalidId": "ACP Agent ID 只能包含小写字母、数字、下划线和连字符（1–64 字符）",
+    "invalidName": "ACP Agent 名称须为 1–64 个字符且不能换行",
+    "missingCommand": "ACP Agent 缺少启动命令：{{name}}",
+    "resumeUnsupportedFresh": "{{name}} 不支持原生会话恢复，已启动新会话。",
+    "resumeUnsupportedWithDigest": "{{name}} 不支持原生会话恢复，已携带先前对话摘要启动新会话。",
+    "secretMissingOriginal": "ACP Agent 密钥占位符缺少已保存的原值，请重新填写：{{name}}",
+    "secretRequiresReentry": "ACP Agent「{{name}}」的启动命令或参数已变更，请重新输入已脱敏的环境变量值",
+    "startupTimeout": "{{name}} 启动后 60 秒内未完成 ACP 握手，请检查启动命令、参数、登录状态和网络",
+    "startupTimeoutDiag": "{{name}} 启动后 60 秒内未完成 ACP 握手：\n{{diagnostics}}",
+    "terminalUnsupported": "自定义 ACP Agent 仅支持对话模式"
+  },
   "account": {
     "alreadyApiKey": "该账号已经是 API Key 账号",
     "alreadyChatgptAuth": "该账号已经在使用 ChatGPT 授权",

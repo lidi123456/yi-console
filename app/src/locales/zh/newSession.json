@@ -40,6 +40,7 @@
   "account": "账号",
   "defaultAccount": "默认账号",
   "manageAccounts": "管理账号…",
+  "manageAcpAgents": "管理自定义 ACP Agent…",
   "mainDirectory": "主目录",
   "worktreeChipTip": "选择在独立 Worktree（可指定基线与分支名）、主目录或接入已有 Worktree 运行",
   "worktreeChipNewDefault": "Worktree",

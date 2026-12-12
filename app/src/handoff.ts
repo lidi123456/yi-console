@@ -1,5 +1,5 @@
 import { getT } from './i18n';
-import { TOOL_LABEL, type SessionInfo, type ToolKind } from './types';
+import { sessionToolLabel, type SessionInfo, type ToolKind } from './types';
 import { lsGet, lsSet } from './util';
 
 const t = getT('handoff');
@@ -85,7 +85,7 @@ export function setHandoffTemplate(v: string | null) {
 export function handoffPrompt(info: SessionInfo, opts: { path?: string; exported?: boolean; digest?: string; supported?: boolean }): string {
   const fmt = opts.exported ? t('markdownExportedByYiConsole') : formatHint(info.tool);
   const vars: Record<string, string> = {
-    tool: TOOL_LABEL[info.tool],
+    tool: sessionToolLabel(info),
     title: info.title.trim() || t('untitledSession'),
     cwd: info.cwd,
     path: opts.path ?? '',

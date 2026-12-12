@@ -94,14 +94,18 @@ impl Emitter {
         let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
             return;
         };
-        let (tool, cwd, info_account) = {
+        let (tool, cwd, info_account, acp_agent_id) = {
             let i = rt.info.lock().unwrap();
-            (i.tool, i.cwd.clone(), i.account_id.clone())
+            (i.tool, i.cwd.clone(), i.account_id.clone(), i.acp_agent_id.clone())
         };
-        let eff_info_acc = self.hub.model_account(tool, info_account.as_deref());
+        let eff_info_acc = self.hub.model_scope(tool, info_account.as_deref(), acp_agent_id.as_deref());
         let cache_key = {
             let mut proc = rt.proc.lock().unwrap();
-            let launched = proc.launched_account.clone();
+            let launched = if tool == ToolKind::Acp {
+                eff_info_acc.clone()
+            } else {
+                proc.launched_account.clone()
+            };
             let has_proc = proc.cmd.is_some();
             let report_acc = if has_proc {
                 launched
@@ -233,10 +237,14 @@ impl Emitter {
         // A process that outlives an account switch (it ends after its turn) still reports for the account it
         // started on: saved there, and kept off the session, which now belongs to another account
         // The account the launch environment was built from (`StartSpec.account_id`, `None` = the system login)
-        let launched = rt.proc.lock().unwrap().launched_account.clone();
-        let (tool, current) = {
+        let (tool, current, acp_agent_id) = {
             let i = rt.info.lock().unwrap();
-            (i.tool, i.account_id.clone())
+            (i.tool, i.account_id.clone(), i.acp_agent_id.clone())
+        };
+        let launched = if tool == ToolKind::Acp {
+            self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref())
+        } else {
+            rt.proc.lock().unwrap().launched_account.clone()
         };
         let effective = if self.hub.remember_models_for(tool, launched.as_deref(), &models) {
             models
@@ -245,7 +253,7 @@ impl Emitter {
             self.hub.saved_models(tool, launched.as_deref()).filter(|_| tool == ToolKind::Cursor).unwrap_or(models)
         };
         rt.proc.lock().unwrap().models = SessionModels { account: launched.clone(), list: effective.clone() };
-        if self.hub.model_account(tool, current.as_deref()) != launched {
+        if self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref()) != launched {
             return;
         }
         self.hub.set_info(&self.sid, self.gen, |i| {
@@ -327,6 +335,76 @@ impl Emitter {
         });
     }
 
+    /// Models reported by a `configOptions`-based generic ACP session (`session/new`, `session/load`,
+    /// `session/resume`): like OpenCode, these servers only return `thought_level` options for the
+    /// currently active model, so preserve previously cached `efforts` on all other models and only
+    /// sanitize `i.effort` when `i.model` matches `active_model` (so a pending startup `SetModel` to
+    /// a non-default model does not prematurely clear `i.effort`).
+    pub fn generic_acp_models(&self, mut models: Vec<ModelOption>, active_model: Option<&str>, preserve_default_first: bool) {
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
+            return;
+        };
+        let (tool, current, acp_agent_id) = {
+            let i = rt.info.lock().unwrap();
+            (i.tool, i.account_id.clone(), i.acp_agent_id.clone())
+        };
+        let launched = self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref());
+        let proc_prev = rt.proc.lock().unwrap().models.list.clone();
+        let saved_prev = self.hub.saved_models(tool, launched.as_deref()).unwrap_or_default();
+        if preserve_default_first {
+            if let Some(default_id) = saved_prev.first().map(|m| m.id.as_str()) {
+                if let Some(pos) = models.iter().position(|m| m.id == default_id) {
+                    if pos > 0 {
+                        let first = models.remove(pos);
+                        models.insert(0, first);
+                    }
+                }
+            }
+        }
+        for m in &mut models {
+            if active_model == Some(m.id.as_str()) || !m.efforts.is_empty() {
+                continue;
+            }
+            if let Some(prev) = proc_prev
+                .iter()
+                .chain(saved_prev.iter())
+                .find(|p| p.id == m.id && !p.efforts.is_empty())
+            {
+                m.efforts = prev.efforts.clone();
+                if m.default_effort.is_empty() {
+                    m.default_effort = prev.default_effort.clone();
+                }
+            }
+        }
+        self.hub.remember_models_for(tool, launched.as_deref(), &models);
+        rt.proc.lock().unwrap().models = SessionModels {
+            account: launched.clone(),
+            list: models.clone(),
+        };
+        if self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref()) != launched {
+            return;
+        }
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            if active_model.is_none() || i.model.as_deref() != active_model {
+                return false;
+            }
+            let next_effort = sanitize_effort(i.tool, i.model.as_deref(), i.effort.clone(), &models);
+            if i.effort == next_effort {
+                return false;
+            }
+            i.effort = next_effort;
+            true
+        });
+    }
+
+    /// Persisted cumulative USD cost recorded on this session (used to seed cumulative `usage_update` watermarks on resume/load).
+    pub fn session_cost_usd(&self) -> f64 {
+        self.hub
+            .alive(&self.sid, self.gen)
+            .map(|rt| rt.info.lock().unwrap().usage.cost_usd)
+            .unwrap_or(0.0)
+    }
+
     /// Update the known `efforts` for a single model reported by a live ACP session (e.g. OpenCode
     /// answering `session/set_config_option` for `model` or emitting `config_option_update`), and
     /// sanitize the session's effort if that model is currently selected.
@@ -334,20 +412,24 @@ impl Emitter {
         let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
             return;
         };
+        let (tool, current, acp_agent_id) = {
+            let i = rt.info.lock().unwrap();
+            (i.tool, i.account_id.clone(), i.acp_agent_id.clone())
+        };
         let launched = {
             let mut proc = rt.proc.lock().unwrap();
             if let Some(entry) = proc.models.list.iter_mut().find(|m| m.id == model_id) {
                 entry.efforts = efforts.clone();
             }
-            proc.launched_account.clone()
-        };
-        let (tool, current) = {
-            let i = rt.info.lock().unwrap();
-            (i.tool, i.account_id.clone())
+            if tool == ToolKind::Acp {
+                self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref())
+            } else {
+                proc.launched_account.clone()
+            }
         };
         self.hub
             .update_model_efforts(tool, launched.as_deref(), model_id, &efforts);
-        if self.hub.model_account(tool, current.as_deref()) != launched {
+        if self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref()) != launched {
             return;
         }
         let models = self.hub.models_for(&rt);
@@ -937,9 +1019,14 @@ impl Hub {
                         .unwrap_or(info.cwd.as_str());
                     let model = info.model.as_deref().unwrap_or("");
                     let ext_id = info.external_id.as_deref().unwrap_or("");
+                    let usage_tool = if info.tool == ToolKind::Acp {
+                        crate::acp_agents::usage_tool_key(info.acp_agent_id.as_deref())
+                    } else {
+                        info.tool.as_str().to_string()
+                    };
                     let _ = self
                         .store
-                        .log_usage(sid, info.tool.as_str(), ts, usage, proj_cwd, model, ext_id);
+                        .log_usage(sid, &usage_tool, ts, usage, proj_cwd, model, ext_id);
                     changed = true;
                 }
                 EventBody::UserMessage { text, .. } => {

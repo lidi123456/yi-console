@@ -7,6 +7,7 @@ import { getActiveReviewId, setActiveReviewId } from '../reviewState';
 import {
   bringSideChatToMain,
   isSideChatBusy,
+  sideChatAcpAgents,
   sideChatMenuHint,
   sideChatNeedsDeleteConfirm,
   sideChatTitle,
@@ -15,7 +16,7 @@ import {
 import { resolveChatSyncState } from '../sessionStream';
 import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, retrySessionSync, skey, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type QuestionAnswer, type SessionInfo, type ToolKind } from '../types';
+import { sessionAcpAgent, sessionToolLabel, TOOL_LABEL, type QuestionAnswer, type SessionInfo, type ToolKind } from '../types';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { BgTasks } from './BgTasks';
 import { Composer, startReeditToComposer } from './Composer';
@@ -64,7 +65,7 @@ export interface SideChatsMenuProps {
   anchor: { right: number; bottom: number };
   onClose: () => void;
   onOpenSideChat: (sc: SessionInfo) => void;
-  onCreateSideChat: (tool?: ToolKind) => void;
+  onCreateSideChat: (tool?: ToolKind, acpAgentId?: string) => void;
 }
 
 /** Reactive dropdown menu for topbar "Side · N": supports opening, creating, and inline quick-deleting side chats */
@@ -233,6 +234,8 @@ export function SideChatsMenu({
   };
 
   const otherTools = sideChatTools(hostId).filter((tk) => tk !== parent.tool);
+  const otherAcpAgents = sideChatAcpAgents(hostId).filter((a) => !(parent.tool === 'acp' && parent.acpAgentId === a.id));
+  const hostAcpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
 
   return createPortal(
     <div
@@ -351,7 +354,7 @@ export function SideChatsMenu({
             <Icon name="plus" size={14} />
           </span>
           <span className="grow">{tsv('newSideChat')}</span>
-          <span className="ctx-hint">{TOOL_LABEL[parent.tool]}</span>
+          <span className="ctx-hint">{sessionToolLabel(parent, hostAcpAgents)}</span>
         </button>
         {otherTools.map((tk) => (
           <button
@@ -369,6 +372,24 @@ export function SideChatsMenu({
               <Icon name="sideChat" size={14} />
             </span>
             <span className="grow">{tsv('newSideChatWithTool', { tool: TOOL_LABEL[tk] })}</span>
+          </button>
+        ))}
+        {otherAcpAgents.map((a) => (
+          <button
+            key={`acp:${a.id}`}
+            type="button"
+            role="menuitem"
+            disabled={!connected}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onClose();
+              onCreateSideChat('acp', a.id);
+            }}
+          >
+            <span className="ctx-icon">
+              <ToolBadge tool="acp" size={14} label={a.name} color={a.color} />
+            </span>
+            <span className="grow">{tsv('newSideChatWithTool', { tool: a.name })}</span>
           </button>
         ))}
       </div>
@@ -454,6 +475,9 @@ function RegularSideChatPane({
   const info = useStore((s) => s.sessions[hostId]?.find((x) => x.id === sideSessionId));
   const hasInfo = !!info;
   const hostState = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status);
+  const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
+  const acpAgent = info?.tool === 'acp' ? sessionAcpAgent(info, acpAgents) : undefined;
+  const infoToolLabel = info ? sessionToolLabel(info, acpAgents) : '';
   const connected = hostState === 'connected';
   const prevLoadCtxRef = useRef('');
 
@@ -571,7 +595,7 @@ function RegularSideChatPane({
       <div className="wp-head wp-side-chat-head">
         {navBtns}
         <div className="wp-side-head-left">
-          <ToolBadge tool={info.tool} size={15} />
+          <ToolBadge tool={info.tool} size={15} label={acpAgent?.name || info.acpAgentName} color={acpAgent?.color} />
           <button
             type="button"
             className="wp-side-title truncate"
@@ -603,7 +627,7 @@ function RegularSideChatPane({
               <Icon name="sideChat" size={20} />
             </div>
             <div className="wp-side-empty-title">{tx('sideChatEmptyTitle')}</div>
-            <p className="wp-side-empty-desc">{tx('sideChatEmptyDesc', { tool: TOOL_LABEL[info.tool] })}</p>
+            <p className="wp-side-empty-desc">{tx('sideChatEmptyDesc', { tool: infoToolLabel })}</p>
           </div>
         ) : (
           <ChatView
@@ -640,7 +664,7 @@ function RegularSideChatPane({
             <PermissionCard key={p.requestId} it={p} onAnswer={answer} compact />
           ))}
           {openAsk && (
-            <AsyncAskCard key={openAsk.id} ask={openAsk} tool={info.tool} compact onSend={sendAskReply} onSkip={() => {}} />
+            <AsyncAskCard key={openAsk.id} ask={openAsk} tool={info.tool} toolLabel={infoToolLabel} compact onSend={sendAskReply} onSkip={() => {}} />
           )}
         </div>
       )}

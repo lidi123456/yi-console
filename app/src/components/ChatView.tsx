@@ -15,7 +15,7 @@ import { sessionImageCache } from '../imageCache';
 import { getT, trErr, trKey, useLang } from '../i18n';
 import { rpcErrorDetail, rpcErrorKey, rpcErrorMessage, type ErrorDetail } from '../rpcError';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type BotInteractionEvent, type ConsoleActionEvent, type FileDiff, type HostStatus, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
+import { sessionToolLabel as formatSessionToolLabel, TOOL_LABEL, type BotInteractionEvent, type ConsoleActionEvent, type FileDiff, type HostStatus, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
 import { isMobile } from '../util';
 import { writeClipboard } from '../clipboard';
 import {
@@ -770,7 +770,7 @@ type ToolKind = 'bash' | 'read' | 'edit' | 'search' | 'other';
 function toolKind(shown: string, it: Item & { k: 'tool' }): ToolKind {
   if (shown === 'Bash' || shown === 'PowerShell') return 'bash';
   if (shown === 'Read' || shown === 'ReviewDiff') return 'read';
-  if (shown === 'Update' || shown === 'Write' || it.diffs.length > 0) return 'edit';
+  if (shown === 'Update' || shown === 'Write' || shown === 'Delete' || shown === 'Move' || it.diffs.length > 0) return 'edit';
   if (shown === 'Grep' || shown === 'Glob' || shown === 'Search' || shown === 'LS') return 'search';
   return 'other';
 }
@@ -1059,8 +1059,10 @@ function LimitNote({ it, live, hostId, info }: { it: Extract<Item, { k: 'limit' 
 
 /** Continue with another tool: in the original session where the work went, in the new one where it came from */
 function HandoffNote({ ev, hostId }: { ev: HubEvent & { kind: 'handoff' }; hostId?: string }) {
-  const exists = useStore((s) => !!hostId && (s.sessions[hostId] ?? []).some((x) => x.id === ev.sessionId));
-  const tool = TOOL_LABEL[ev.tool] ?? ev.tool;
+  const target = useStore((s) => (hostId ? (s.sessions[hostId] ?? []).find((x) => x.id === ev.sessionId) : undefined));
+  const acpAgents = useStore((s) => (hostId ? s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents : undefined));
+  const exists = !!target;
+  const tool = target ? formatSessionToolLabel(target, acpAgents) : (TOOL_LABEL[ev.tool] ?? ev.tool);
   return (
     <div className="note note-muted handoff-note">
       <Icon name="forward" size={13} />
@@ -1268,6 +1270,7 @@ export function openAsyncAsk(events: HubEvent[]): AsyncAsk | null {
 export function AsyncAskCard({
   ask,
   tool,
+  toolLabel,
   skipped,
   onSend,
   onSkip,
@@ -1275,12 +1278,13 @@ export function AsyncAskCard({
 }: {
   ask: AsyncAsk;
   tool?: SessionInfo['tool'];
+  toolLabel?: string;
   skipped?: boolean;
   onSend?: (text: string) => Promise<void> | void;
   onSkip?: () => void;
   compact?: boolean;
 }) {
-  const name = tool ? TOOL_LABEL[tool] : 'AI';
+  const name = toolLabel || (tool ? TOOL_LABEL[tool] : 'AI');
   if (ask.answer !== undefined || skipped)
     return (
       <QuestionCard
@@ -3743,7 +3747,7 @@ export const ChatView = memo(function ChatView({
                 if (it.ask.answer !== undefined || skipped)
                   return (
                     <div key={it.key} data-key={it.key}>
-                      <AsyncAskCard ask={it.ask} tool={info?.tool} skipped={skipped} />
+                      <AsyncAskCard ask={it.ask} tool={info?.tool} toolLabel={info ? formatSessionToolLabel(info) : undefined} skipped={skipped} />
                     </div>
                   );
                 if (pendingOutside) return null;

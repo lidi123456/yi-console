@@ -16,7 +16,7 @@ fn binary_names(kind: ToolKind) -> &'static [&'static str] {
         ToolKind::Antigravity => &["agy"],
         ToolKind::Opencode => &["opencode"],
         ToolKind::Pi => &["pi"],
-        ToolKind::Shell | ToolKind::Files | ToolKind::Browser => &[],
+        ToolKind::Acp | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => &[],
     }
 }
 
@@ -291,6 +291,13 @@ pub fn resolve(kind: ToolKind, settings: &DaemonSettings) -> Option<PathBuf> {
     if matches!(kind, ToolKind::Files | ToolKind::Browser) {
         return Some(PathBuf::new());
     }
+    if kind == ToolKind::Acp {
+        return settings
+            .acp_agents
+            .iter()
+            .filter(|a| a.enabled)
+            .find_map(crate::acp_agents::resolve_program);
+    }
     binary_names(kind).iter().find_map(|n| which(n))
 }
 
@@ -320,13 +327,13 @@ pub fn detect(settings: &DaemonSettings) -> Vec<ToolInfo> {
         .map(|kind| {
             let path = resolve(kind, settings);
             let version = match (&path, kind) {
-                (Some(p), k) if k != ToolKind::Shell && k.has_process() => version_of(p),
+                (Some(p), k) if !matches!(k, ToolKind::Shell | ToolKind::Acp) && k.has_process() => version_of(p),
                 _ => None,
             };
             ToolInfo {
                 kind,
                 available: path.is_some(),
-                path: path.filter(|_| kind.has_process()).map(|p| p.display().to_string()),
+                path: path.filter(|_| kind.has_process() && kind != ToolKind::Acp).map(|p| p.display().to_string()),
                 version,
                 structured: !matches!(kind, ToolKind::Shell | ToolKind::Files | ToolKind::Browser),
                 oauth_isolation: match kind {
@@ -374,6 +381,10 @@ pub fn codex_no_daemon(p: &Path) -> bool {
 }
 
 fn version_of(p: &Path) -> Option<String> {
+    version_of_timeout(p, Duration::from_secs(8))
+}
+
+pub fn version_of_timeout(p: &Path, timeout: Duration) -> Option<String> {
     let mut cmd = crate::adapters::std_command(p, &["--version".to_string()]);
     cmd.stdin(std::process::Stdio::null());
     #[cfg(windows)]
@@ -381,7 +392,7 @@ fn version_of(p: &Path) -> Option<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = run_with_timeout(&mut cmd, Duration::from_secs(8))?;
+    let out = run_with_timeout(&mut cmd, timeout)?;
     let s = String::from_utf8_lossy(&out);
     s.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string())
 }

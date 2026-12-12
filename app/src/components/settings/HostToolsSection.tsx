@@ -3,16 +3,19 @@ import { getT, trErr, useLang } from '../../i18n';
 import { isUnknownMethod } from '../../rpcError';
 import { errorToast, openSettings, setHostTools, setToolJob, toast, useStore, type HostEntry } from '../../store';
 import { rpc } from '../../transport';
-import { supportsAccountsTool, supportsProviderAuthTool, TOOL_LABEL, type ToolInfo, type ToolJob, type ToolKind, type ToolLatest } from '../../types';
+import { TOOL_LABEL, supportsAccountsTool, supportsProviderAuthTool, type AcpAgentConfig, type AcpAgentInfo, type AcpTestResult, type ToolInfo, type ToolJob, type ToolKind, type ToolLatest } from '../../types';
 import { openAccountManager } from '../AccountManagerModal';
+import { AcpAgentModal, AcpTestResultPanel, formatArgsInput } from '../AcpAgentModal';
 import { older, semver } from '../HostTools';
 import { Icon, ToolBadge } from '../Icon';
-import { DirtySaveBar, SettingRow, SettingSection, StatusPill } from './primitives';
+import { askConfirm } from '../Overlay';
+import { DirtySaveBar, SettingRow, SettingSection, StatusPill, Switch } from './primitives';
 import { useHostSettings } from './useHostSettings';
 
 const tx = getT('hostTools');
 const tv = getT('settingsView');
 const ts = getT('settingsSpace');
+const ta = getT('acpSettings');
 
 const AI_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
 const ALL_TOOLS: ToolKind[] = [...AI_TOOLS, 'shell'];
@@ -41,30 +44,44 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   const hostId = host?.config.id ?? '';
   const connected = host?.status.status === 'connected';
   const tools = host?.status.hello?.tools ?? [];
+  const acpInfos: AcpAgentInfo[] = host?.status.hello?.acpAgents ?? [];
   const jobs = useStore((s) => s.toolJobs[hostId]) ?? {};
-  const { saved, draft, dirty, saving, setDraft, commitDraft, discardDraft } = useHostSettings();
+  const { saved, draft, dirty, saving, setDraft, saveImmediate, commitDraft, discardDraft } = useHostSettings();
 
-  const [selected, setSelected] = useState<ToolKind>('claude');
+  const [selected, setSelected] = useState<ToolKind | `acp:${string}`>('claude');
+  const [acpModal, setAcpModal] = useState<{ mode: 'add' } | { mode: 'edit'; agent: AcpAgentConfig } | null>(null);
+  const [acpTesting, setAcpTesting] = useState<string | null>(null);
+  const [acpTests, setAcpTests] = useState<Record<string, AcpTestResult>>({});
   const [latest, setLatest] = useState<Record<string, ToolLatest> | null | undefined>(undefined);
   const [checking, setChecking] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState<Set<string>>(() => new Set());
   const latestReqRef = useRef(0);
 
-  const argsKey = `${hostId}:${selected}`;
-  const [argsText, setArgsText] = useState(() => (draft?.tools[selected]?.extraArgs ?? []).join(' '));
-  const argsKeyRef = useRef<string | null>(draft ? argsKey : null);
+  const selectedBuiltin: ToolKind | null = selected.startsWith('acp:') ? null : (selected as ToolKind);
+  const selectedAcpId: string | null = selected.startsWith('acp:') ? selected.slice(4) : null;
+  const acpConfigs = draft?.acpAgents ?? saved?.acpAgents ?? [];
+
+  const argsKey = `${hostId}:${selectedBuiltin ?? ''}`;
+  const [argsText, setArgsText] = useState(() => (selectedBuiltin ? draft?.tools[selectedBuiltin]?.extraArgs ?? [] : []).join(' '));
+  const argsKeyRef = useRef<string | null>(draft && selectedBuiltin ? argsKey : null);
 
   useEffect(() => {
-    if (!draft) {
+    if (!draft || !selectedBuiltin) {
       argsKeyRef.current = null;
       setArgsText('');
       return;
     }
     if (argsKeyRef.current !== argsKey) {
       argsKeyRef.current = argsKey;
-      setArgsText((draft.tools[selected]?.extraArgs ?? []).join(' '));
+      setArgsText((draft.tools[selectedBuiltin]?.extraArgs ?? []).join(' '));
     }
-  }, [argsKey, draft, selected]);
+  }, [argsKey, draft, selectedBuiltin]);
+
+  useEffect(() => {
+    if (selectedAcpId && saved && !acpConfigs.some((a) => a.id === selectedAcpId)) {
+      setSelected('claude');
+    }
+  }, [acpConfigs, saved, selectedAcpId]);
 
   const loadLatest = async (refresh: boolean) => {
     if (!hostId || !connected) return;
@@ -121,17 +138,18 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
     }
   };
 
-  const refreshModels = async (kind: ToolKind) => {
+  const refreshModels = async (kind: ToolKind, acpAgentId?: string, displayLabel?: string) => {
     const targetHost = hostId;
-    const key = `${targetHost}:${kind}`;
+    const key = acpAgentId ? `${targetHost}:acp:${acpAgentId}` : `${targetHost}:${kind}`;
     setRefreshingModels((s) => new Set(s).add(key));
     try {
       const r = await rpc<{ models: unknown[]; added: number; changed: boolean } | unknown[]>(targetHost, 'tools.models', {
         tool: kind,
+        ...(acpAgentId ? { acpAgentId } : {}),
         refresh: true,
       });
       if (Array.isArray(r)) throw new Error(tx('needsNewerDaemonForModels'));
-      const tool = TOOL_LABEL[kind];
+      const tool = displayLabel || TOOL_LABEL[kind];
       toast(
         r.added > 0
           ? tx('modelsRefreshed', { tool, n: r.models.length, m: r.added })
@@ -147,6 +165,70 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
         next.delete(key);
         return next;
       });
+    }
+  };
+
+  const saveAcpAgent = async (agent: AcpAgentConfig, isEdit: boolean): Promise<boolean> => {
+    if (!connected || !saved) {
+      throw new Error(ts('hostOfflineDesc'));
+    }
+    const ok = await saveImmediate(
+      (cur) => {
+        const list = cur.acpAgents ?? [];
+        const next = isEdit
+          ? list.map((x) => (x.id === agent.id ? agent : x))
+          : [...list, agent];
+        return { ...cur, acpAgents: next };
+      },
+      { redetect: true, rethrow: true },
+    );
+    if (!ok) return false;
+    setSelected(`acp:${agent.id}`);
+    setAcpTests((prev) => {
+      const next = { ...prev };
+      delete next[agent.id];
+      return next;
+    });
+    return true;
+  };
+
+  const toggleAcpAgent = async (agent: AcpAgentConfig, enabled: boolean) => {
+    await saveImmediate(
+      (cur) => ({
+        ...cur,
+        acpAgents: (cur.acpAgents ?? []).map((x) => (x.id === agent.id ? { ...x, enabled } : x)),
+      }),
+      { redetect: true },
+    );
+  };
+
+  const removeAcpAgent = async (agent: AcpAgentConfig) => {
+    const ok = await askConfirm({
+      title: ta('removeTitle'),
+      message: ta('removeMessage', { name: agent.name }),
+      okText: ta('remove'),
+      danger: true,
+    });
+    if (!ok) return;
+    const removed = await saveImmediate(
+      (cur) => ({
+        ...cur,
+        acpAgents: (cur.acpAgents ?? []).filter((x) => x.id !== agent.id),
+      }),
+      { redetect: true },
+    );
+    if (removed && selected === `acp:${agent.id}`) setSelected('claude');
+  };
+
+  const runAcpTest = async (agent: AcpAgentConfig) => {
+    setAcpTesting(agent.id);
+    try {
+      const res = await rpc<AcpTestResult>(hostId, 'acp.test', { agent });
+      setAcpTests((prev) => ({ ...prev, [agent.id]: res }));
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setAcpTesting((cur) => (cur === agent.id ? null : cur));
     }
   };
 
@@ -168,13 +250,17 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
     return !!(tInfo?.available && l && c && older(c, l));
   };
 
-  const curInfo = infoOf(selected);
-  const curLatest = latest?.[selected];
-  const curJob = jobs[selected];
+  const curInfo = selectedBuiltin ? infoOf(selectedBuiltin) : undefined;
+  const curLatest = selectedBuiltin ? latest?.[selectedBuiltin] : undefined;
+  const curJob = selectedBuiltin ? jobs[selectedBuiltin] : undefined;
   const curVer = semver(curInfo?.version);
-  const curNewer = hasNewer(selected);
-  const curOverride = draft?.tools[selected];
-  const isShell = selected === 'shell';
+  const curNewer = selectedBuiltin ? hasNewer(selectedBuiltin) : false;
+  const curOverride = selectedBuiltin ? draft?.tools[selectedBuiltin] : undefined;
+  const isShell = selectedBuiltin === 'shell';
+
+  const curAcp = selectedAcpId ? acpConfigs.find((a) => a.id === selectedAcpId) : undefined;
+  const curAcpInfo = selectedAcpId ? acpInfos.find((a) => a.id === selectedAcpId) : undefined;
+  const curAcpTest = selectedAcpId ? acpTests[selectedAcpId] : undefined;
 
   return (
     <>
@@ -249,15 +335,172 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
               </div>
             );
           })}
+
+          <div className="ss-tool-sep" />
+          <div className="ss-tool-group-hd">
+            <span className="truncate">{ta('railTitle')}</span>
+            <button
+              type="button"
+              className="icon-btn"
+              title={ta('addTitle')}
+              aria-label={ta('addTitle')}
+              onClick={() => setAcpModal({ mode: 'add' })}
+            >
+              <Icon name="plus" size={13} />
+            </button>
+          </div>
+          {acpConfigs.map((a) => {
+            const info = acpInfos.find((x) => x.id === a.id);
+            const active = selected === `acp:${a.id}`;
+            return (
+              <div key={a.id} className={`ss-tool-item ${active ? 'active' : ''}`}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className="ss-tool-item-main"
+                  onClick={() => setSelected(`acp:${a.id}`)}
+                >
+                  <ToolBadge tool="acp" size={22} label={a.name} color={a.color} />
+                  <div className="grow min0">
+                    <div className="ss-tool-item-name truncate">{a.name}</div>
+                    <div className="ss-tool-item-ver truncate">
+                      {!a.enabled
+                        ? ta('disabled')
+                        : info?.available
+                          ? info.version || ts('installed')
+                          : ts('notInstalled')}
+                    </div>
+                  </div>
+                </button>
+              </div>
+            );
+          })}
+          {acpConfigs.length === 0 && (
+            <button
+              type="button"
+              className="ss-tool-add-empty"
+              onClick={() => setAcpModal({ mode: 'add' })}
+            >
+              <Icon name="plus" size={13} />
+              <span>{ta('addFirst')}</span>
+            </button>
+          )}
         </div>
 
         <div className="ss-tool-insp">
+          {curAcp ? (
+            <div className="ss-tool-insp-in">
+              <div className="ss-tool-hero">
+                <ToolBadge tool="acp" size={38} label={curAcp.name} color={curAcp.color} />
+                <div className="grow min0">
+                  <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <h2 style={{ margin: 0, fontSize: 18 }}>{curAcp.name}</h2>
+                    <span className="mono muted small">{`acp:${curAcp.id}`}</span>
+                    <StatusPill tone={!curAcp.enabled ? 'muted' : curAcpInfo?.available ? 'ok' : 'warn'}>
+                      {!curAcp.enabled
+                        ? ta('disabled')
+                        : curAcpInfo?.available
+                          ? ts('installed')
+                          : ts('notInstalled')}
+                    </StatusPill>
+                  </div>
+                  <div className="muted small mono truncate" style={{ marginTop: 2 }} title={curAcpInfo?.path ?? curAcp.command}>
+                    {curAcpInfo?.path || `${curAcp.command} ${formatArgsInput(curAcp.args)}`.trim()}
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={acpTesting === curAcp.id}
+                    onClick={() => void runAcpTest(curAcp)}
+                  >
+                    {acpTesting === curAcp.id ? <span className="spinner mini" /> : <Icon name="play" size={13} />}{' '}
+                    {acpTesting === curAcp.id ? ta('testing') : ta('testConnection')}
+                  </button>
+                  {curAcp.enabled && curAcpInfo?.available && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={refreshingModels.has(`${hostId}:acp:${curAcp.id}`)}
+                      title={tx('refreshModelsHint')}
+                      onClick={() => void refreshModels('acp', curAcp.id, curAcp.name)}
+                    >
+                      {refreshingModels.has(`${hostId}:acp:${curAcp.id}`) ? (
+                        <span className="spinner" aria-hidden="true" />
+                      ) : (
+                        <Icon name="refresh" size={13} />
+                      )}{' '}
+                      {refreshingModels.has(`${hostId}:acp:${curAcp.id}`) ? tx('refreshingModels') : tx('refreshModels')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => setAcpModal({ mode: 'edit', agent: curAcp })}
+                  >
+                    <Icon name="edit" size={13} /> {ta('edit')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small danger"
+                    onClick={() => void removeAcpAgent(curAcp)}
+                  >
+                    {ta('remove')}
+                  </button>
+                </div>
+              </div>
+
+              {curAcpTest && <AcpTestResultPanel result={curAcpTest} />}
+
+              <SettingSection title={ta('sectionConfig')} first>
+                <SettingRow title={ta('enabledLabel')} desc={ta('enabledDesc')}>
+                  <Switch
+                    checked={curAcp.enabled}
+                    onChange={(enabled) => void toggleAcpAgent(curAcp, enabled)}
+                  />
+                </SettingRow>
+                <SettingRow title={ta('commandLabel')}>
+                  <span className="mono small">{curAcp.command}</span>
+                </SettingRow>
+                <SettingRow title={ta('argsLabel')}>
+                  <span className="mono small">{formatArgsInput(curAcp.args) || '—'}</span>
+                </SettingRow>
+                <SettingRow title={ta('envLabel')}>
+                  <span className="muted small">
+                    {Object.keys(curAcp.env ?? {}).length
+                      ? ta('envCount', { n: Object.keys(curAcp.env).length })
+                      : ta('none')}
+                  </span>
+                </SettingRow>
+                {curAcp.loginHint && (
+                  <SettingRow title={ta('loginHintLabel')}>
+                    <span className="mono small">{curAcp.loginHint}</span>
+                  </SettingRow>
+                )}
+                <SettingRow title={ta('passMcpLabel')}>
+                  <span className="small">{curAcp.passMcpServers ? ta('on') : ta('off')}</span>
+                </SettingRow>
+                {curAcp.authMethod && (
+                  <SettingRow title={ta('authMethodLabel')}>
+                    <span className="mono small">{curAcp.authMethod}</span>
+                  </SettingRow>
+                )}
+                {!!curAcp.bypassArgs?.length && (
+                  <SettingRow title={ta('bypassArgsLabel')}>
+                    <span className="mono small">{formatArgsInput(curAcp.bypassArgs)}</span>
+                  </SettingRow>
+                )}
+              </SettingSection>
+            </div>
+          ) : selectedBuiltin ? (
           <div className="ss-tool-insp-in">
             <div className="ss-tool-hero">
-              <ToolBadge tool={selected} size={38} />
+              <ToolBadge tool={selectedBuiltin} size={38} />
               <div className="grow min0">
                 <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                  <h2 style={{ margin: 0, fontSize: 18 }}>{TOOL_LABEL[selected]}</h2>
+                  <h2 style={{ margin: 0, fontSize: 18 }}>{TOOL_LABEL[selectedBuiltin]}</h2>
                   {curInfo?.available && (curVer || curInfo.version) && (
                     <span className="mono muted small">{curVer ?? curInfo.version}</span>
                   )}
@@ -273,16 +516,16 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                 <button
                   type="button"
                   className="btn small"
-                  disabled={refreshingModels.has(`${hostId}:${selected}`)}
+                  disabled={refreshingModels.has(`${hostId}:${selectedBuiltin}`)}
                   title={tx('refreshModelsHint')}
-                  onClick={() => void refreshModels(selected)}
+                  onClick={() => void refreshModels(selectedBuiltin)}
                 >
-                  {refreshingModels.has(`${hostId}:${selected}`) ? (
+                  {refreshingModels.has(`${hostId}:${selectedBuiltin}`) ? (
                     <span className="spinner" aria-hidden="true" />
                   ) : (
                     <Icon name="refresh" size={13} />
                   )}{' '}
-                  {refreshingModels.has(`${hostId}:${selected}`) ? tx('refreshingModels') : tx('refreshModels')}
+                  {refreshingModels.has(`${hostId}:${selectedBuiltin}`) ? tx('refreshingModels') : tx('refreshModels')}
                 </button>
               )}
             </div>
@@ -309,7 +552,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                   type="button"
                   className="btn primary small"
                   disabled={!curLatest.canUpdate || anyRunning}
-                  onClick={() => void runUpdate(selected)}
+                  onClick={() => void runUpdate(selectedBuiltin)}
                 >
                   {ts('toolUpdateNow')}
                 </button>
@@ -326,9 +569,9 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
               </div>
             )}
 
-            {!isShell && (supportsAccountsTool(selected) || supportsProviderAuthTool(selected)) && (
+            {!isShell && (supportsAccountsTool(selectedBuiltin) || supportsProviderAuthTool(selectedBuiltin)) && (
               <SettingSection
-                title={supportsProviderAuthTool(selected) ? ts('sectionToolProviders') : ts('sectionToolAccounts')}
+                title={supportsProviderAuthTool(selectedBuiltin) ? ts('sectionToolProviders') : ts('sectionToolAccounts')}
                 first
               >
                 <SettingRow
@@ -339,15 +582,15 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                         ? tv('configuredAccounts', { n: curInfo.accountCount })
                         : tv('noConfiguredAccounts')
                   }
-                  desc={supportsProviderAuthTool(selected) ? ts('toolProvidersDesc') : tv('toolAccountsDesc')}
+                  desc={supportsProviderAuthTool(selectedBuiltin) ? ts('toolProvidersDesc') : tv('toolAccountsDesc')}
                 >
                   <button
                     type="button"
                     className="btn small"
-                    onClick={() => openAccountManager({ hostId, tool: selected })}
+                    onClick={() => openAccountManager({ hostId, tool: selectedBuiltin })}
                   >
                     <Icon name="key" size={13} />{' '}
-                    {supportsProviderAuthTool(selected) ? ts('manageProviders') : tv('manageAccounts')}
+                    {supportsProviderAuthTool(selectedBuiltin) ? ts('manageProviders') : tv('manageAccounts')}
                   </button>
                 </SettingRow>
               </SettingSection>
@@ -356,14 +599,14 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
             {draft && (
               <SettingSection
                 title={ts('sectionToolLaunch')}
-                first={isShell || (!supportsAccountsTool(selected) && !supportsProviderAuthTool(selected))}
+                first={isShell || (!supportsAccountsTool(selectedBuiltin) && !supportsProviderAuthTool(selectedBuiltin))}
               >
                 <SettingRow title={ts('toolCommandLabel')} desc={ts('toolCommandDesc')}>
                   <input
                     className="ss-inp ss-inp-md mono"
                     value={curOverride?.command ?? ''}
                     placeholder={curInfo?.path ?? ts('autoDetect')}
-                    onChange={(e) => setToolOverride(selected, { command: e.target.value })}
+                    onChange={(e) => setToolOverride(selectedBuiltin, { command: e.target.value })}
                   />
                 </SettingRow>
                 <SettingRow title={ts('toolArgsLabel')} desc={ts('toolArgsDesc')}>
@@ -375,7 +618,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                       const raw = e.target.value;
                       setArgsText(raw);
                       const parsed = raw.trim() ? raw.trim().split(/\s+/) : [];
-                      setToolOverride(selected, { extraArgs: parsed });
+                      setToolOverride(selectedBuiltin, { extraArgs: parsed });
                     }}
                   />
                 </SettingRow>
@@ -394,7 +637,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                       type="button"
                       className="btn small"
                       disabled={!curLatest?.canUpdate || anyRunning}
-                      onClick={() => void runUpdate(selected)}
+                      onClick={() => void runUpdate(selectedBuiltin)}
                     >
                       {tx('update')}
                     </button>
@@ -411,24 +654,35 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
               </SettingSection>
             )}
           </div>
+          ) : null}
         </div>
       </div>
 
-      {dirty && (
+      {dirty && selectedBuiltin && (
         <DirtySaveBar
           busy={saving}
           saveLabel={ts('saveAndRedetect')}
           onDiscard={() => {
             discardDraft();
-            setArgsText((saved?.tools[selected]?.extraArgs ?? []).join(' '));
+            setArgsText((saved?.tools[selectedBuiltin]?.extraArgs ?? []).join(' '));
           }}
           onSave={async () => {
             const before = argsText;
-            const normalized = (draft?.tools[selected]?.extraArgs ?? []).join(' ');
+            const normalized = (draft?.tools[selectedBuiltin]?.extraArgs ?? []).join(' ');
             if (await commitDraft()) {
               setArgsText((cur) => (cur === before ? normalized : cur));
             }
           }}
+        />
+      )}
+
+      {acpModal && (
+        <AcpAgentModal
+          hostId={hostId}
+          existing={acpConfigs}
+          initial={acpModal.mode === 'edit' ? acpModal.agent : null}
+          close={() => setAcpModal(null)}
+          onSave={(agent) => saveAcpAgent(agent, acpModal.mode === 'edit')}
         />
       )}
     </>

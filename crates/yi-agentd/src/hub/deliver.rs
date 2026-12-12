@@ -109,7 +109,7 @@ pub(super) fn supports_mid_turn_steer(
             }
             true
         }
-        ToolKind::Cursor | ToolKind::Opencode | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => false,
+        ToolKind::Cursor | ToolKind::Opencode | ToolKind::Acp | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => false,
     }
 }
 

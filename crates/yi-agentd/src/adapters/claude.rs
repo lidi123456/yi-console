@@ -1654,6 +1654,12 @@ mod tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
+            acp_login_hint: None,
+            acp_pass_mcp: true,
+            acp_bypass_args: vec![],
+            acp_bypass_env: Default::default(),
         };
         let args_home = build_args(&mk(home.clone(), Some("/tmp/acc1".into())));
         assert!(args_home.windows(2).any(|w| w == ["--setting-sources", "user"]));

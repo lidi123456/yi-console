@@ -19,6 +19,7 @@ const ALL_KINDS = [
   'antigravity',
   'opencode',
   'pi',
+  'acp',
   'shell',
   'files',
   'browser',
@@ -142,5 +143,20 @@ describe('newSessionTools', () => {
       'codex',
     );
     assert.equal(reconcileSelectedTool('codex', tools, ctx), 'codex');
+  });
+
+  test('custom acp tool is allowed in ordinary and cross-acp handoff modes, excluded from bot mode', () => {
+    const tools = makeTools(['acp', 'shell', 'files']);
+    assert.equal(isAiTool('acp'), true);
+    assert.equal(isToolAllowedInMode('acp', {}), true);
+    assert.equal(isToolAllowedInMode('acp', { isBot: true }), false);
+    assert.equal(isToolAllowedInMode('acp', { handoffFrom: 'claude' }), true);
+    assert.equal(isToolAllowedInMode('acp', { handoffFrom: 'acp', hasOtherAcpAgent: false }), false);
+    assert.equal(isToolAllowedInMode('acp', { handoffFrom: 'acp', hasOtherAcpAgent: true }), true);
+    assert.deepEqual(
+      selectableTools(tools, { isBot: true }).map((t) => t.kind),
+      [],
+    );
+    assert.equal(pickFallbackTool(tools, {}), 'acp');
   });
 });

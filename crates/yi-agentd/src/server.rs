@@ -29,6 +29,7 @@ async fn wait_dead(rx: &mut watch::Receiver<bool>) {
 }
 
 static TOOLS: Mutex<Option<Vec<ToolInfo>>> = Mutex::new(None);
+static ACP_AGENTS_CACHE: Mutex<Option<Vec<AcpAgentInfo>>> = Mutex::new(None);
 
 fn rollback_failed_subscribe(
     subs: &mut HashMap<String, u64>,
@@ -84,6 +85,14 @@ pub(crate) fn tools(hub: &Hub, refresh: bool) -> Vec<ToolInfo> {
         }
     }
     list
+}
+
+pub(crate) fn acp_agents(hub: &Hub, refresh: bool) -> Vec<AcpAgentInfo> {
+    let mut g = ACP_AGENTS_CACHE.lock().unwrap();
+    if refresh || g.is_none() {
+        *g = Some(crate::acp_agents::detect(&hub.settings.read().unwrap()));
+    }
+    g.clone().unwrap_or_default()
 }
 
 /// A local peer process started by this daemon (an AI tool or its children). Unknown pids count as such
@@ -580,6 +589,7 @@ where
                         | methods::REVIEW_START
                         | methods::REVIEW_FINDING_RESOLVE
                         | methods::SETTINGS_SET
+                        | methods::ACP_TEST
                         | methods::DAEMON_SHUTDOWN
                         | methods::PROXY_SET_HOSTS
                         | methods::FS_OPEN
@@ -820,12 +830,12 @@ fn is_bot_external_id(hub: &Hub, tool_str: Option<&str>, ext_id: &str) -> bool {
     let imported = hub.imported_external_ids();
     if let Some(tool) = tool_str.and_then(ToolKind::parse) {
         imported
-            .get(&(tool, ext_id.to_string()))
-            .is_some_and(|sid| is_bot_session(hub, sid))
+            .iter()
+            .any(|((t, _, eid), sid)| *t == tool && eid == ext_id && is_bot_session(hub, sid))
     } else {
         imported
             .iter()
-            .any(|((_, eid), sid)| eid == ext_id && is_bot_session(hub, sid))
+            .any(|((_, _, eid), sid)| eid == ext_id && is_bot_session(hub, sid))
     }
 }
 
@@ -982,6 +992,8 @@ async fn dispatch_inner(
         HELLO => {
             let hub2 = hub.clone();
             let tools = tokio::task::spawn_blocking(move || tools(&hub2, false)).await?;
+            let hub_acp = hub.clone();
+            let acp_list = tokio::task::spawn_blocking(move || acp_agents(&hub_acp, false)).await?;
             serde_json::to_value(HelloResult {
                 protocol: PROTOCOL_VERSION,
                 daemon_version: DAEMON_VERSION.into(),
@@ -990,6 +1002,7 @@ async fn dispatch_inner(
                 arch: std::env::consts::ARCH.into(),
                 home: crate::paths::home().display().to_string(),
                 tools,
+                acp_agents: acp_list,
                 build_time: build_time(),
             })?
         }
@@ -1004,6 +1017,36 @@ async fn dispatch_inner(
                 })
                 .await?,
             )?
+        }
+        ACP_AGENTS => {
+            let hub2 = hub.clone();
+            serde_json::to_value(
+                tokio::task::spawn_blocking(move || {
+                    crate::tools::fix_path();
+                    acp_agents(&hub2, true)
+                })
+                .await?,
+            )?
+        }
+        ACP_TEST => {
+            let raw = p.get("agent").cloned().unwrap_or_else(|| p.clone());
+            let mut draft: AcpAgentConfig = serde_json::from_value(raw)?;
+            let settings = hub.settings.read().unwrap().clone();
+            crate::acp_agents::resolve_for_test(&mut draft, &settings)?;
+            let res = crate::probe::test_acp_agent(&draft).await;
+            if res.ok && !res.models.is_empty() && !draft.id.trim().is_empty() {
+                if let Some(saved) = crate::acp_agents::find(&settings, draft.id.trim()) {
+                    if saved.command == draft.command && saved.args == draft.args {
+                        hub.apply_refreshed_models_with_scope(
+                            ToolKind::Acp,
+                            Some(&saved.id),
+                            &res.models,
+                            None,
+                        );
+                    }
+                }
+            }
+            serde_json::to_value(res)?
         }
         COMPUTER_USE_STATUS => hub.desktop.status_checked(p["sessionId"].as_str()).await,
         COMPUTER_USE_TARGETS => serde_json::to_value(hub.desktop.targets().await?)?,
@@ -1347,6 +1390,7 @@ async fn dispatch_inner(
                 range: p["range"].as_str().map(str::to_string),
                 excluded_files: str_vec("excludedFiles"),
                 tool,
+                acp_agent_id: p["acpAgentId"].as_str().map(str::to_string),
                 model: p["model"].as_str().map(str::to_string),
                 effort: p["effort"].as_str().map(str::to_string),
                 account_id: p["accountId"].as_str().map(str::to_string),
@@ -1468,7 +1512,7 @@ async fn dispatch_inner(
                     && params.parent_id.is_none()
                     && params.handoff_from.is_none()
                 {
-                    Some(hub.lock_external_import(tool, rid).await)
+                    Some(hub.lock_external_import(tool, params.acp_agent_id.as_deref(), rid).await)
                 } else {
                     None
                 }
@@ -2241,9 +2285,17 @@ async fn dispatch_inner(
         }
         TOOLS_MODELS => {
             let tool = parse_tool(s(&p, "tool")?)?;
-            // The new session page's account, the tool's active one when absent; resolved once, so reading, probing
-            // and saving all use the same account even if the active one changes meanwhile
-            let account = hub.model_account(tool, p["accountId"].as_str().filter(|s| !s.is_empty()));
+            let acp_agent_id = p["acpAgentId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            // The new session page's account (or custom ACP agent id), resolved once so reading, probing
+            // and saving all use the same scope even if the active account changes meanwhile
+            let account = hub.model_scope(
+                tool,
+                p["accountId"].as_str().filter(|s| !s.is_empty()),
+                acp_agent_id,
+            );
             let cached = hub.saved_or_fallback(tool, account.as_deref());
             if p["refresh"].as_bool() == Some(true) {
                 // The host settings' refresh button: `added` counts ids the saved list lacked, `changed` is any difference
@@ -2255,6 +2307,25 @@ async fn dispatch_inner(
                     // Single-flight OpenCode sweep shared with background `session.models` upgrades.
                     let models = hub.probe_opencode_models_once(account, !cached.is_empty()).await;
                     serde_json::to_value(models)?
+                } else if tool == ToolKind::Acp {
+                    let settings = hub.settings.read().unwrap().clone();
+                    let models = if let Some(agent) = account
+                        .as_deref()
+                        .and_then(|aid| crate::acp_agents::find(&settings, aid))
+                        .filter(|a| a.enabled)
+                    {
+                        crate::probe::acp_agent_models(agent).await.unwrap_or_default()
+                    } else {
+                        vec![]
+                    };
+                    if let Some(aid) = account.as_deref() {
+                        hub.remember_models_for(ToolKind::Acp, Some(aid), &models);
+                    }
+                    serde_json::to_value(if models.is_empty() {
+                        cached
+                    } else {
+                        hub.saved_or_fallback(tool, account.as_deref())
+                    })?
                 } else {
                     // This tool hasn't been used on this account yet: start a temporary process to ask
                     let settings = hub.settings.read().unwrap().clone();
@@ -2962,6 +3033,13 @@ async fn dispatch_inner(
                 hub.memory_changed();
             }
             *TOOLS.lock().unwrap() = None;
+            *ACP_AGENTS_CACHE.lock().unwrap() = None;
+            if old.acp_agents != new.acp_agents {
+                let hub3 = hub.clone();
+                if let Ok(agents) = tokio::task::spawn_blocking(move || acp_agents(&hub3, true)).await {
+                    hub.acp_agents_changed(agents);
+                }
+            }
             serde_json::to_value(crate::mcp::redact(new))?
         }
         "relay.pairing" => tokio::task::spawn_blocking(crate::relay::pairing_info).await??,

@@ -4,7 +4,7 @@ import { getT } from './i18n';
 import { isUnknownMethod } from './rpcError';
 import { errorToast, toast } from './store';
 import { rpc } from './transport';
-import { TOOL_LABEL, type SessionInfo } from './types';
+import { sessionToolLabel, type SessionInfo } from './types';
 
 // `@` references to other sessions on the same host. Picking one adds the pill to the draft at once (content filled
 // in when the daemon's digest arrives; sending waits for it). The referenced ids go with the message as
@@ -30,14 +30,14 @@ export function referenceableSessions(all: readonly SessionInfo[] | undefined, i
     .sort((a, b) => Number(b.cwd === info.cwd) - Number(a.cwd === info.cwd) || b.updatedAt - a.updatedAt);
 }
 
-export function buildSessionContextRef(target: Pick<SessionInfo, 'id' | 'title' | 'tool'>, digest: string): ContextRefInput {
+export function buildSessionContextRef(target: Pick<SessionInfo, 'id' | 'title' | 'tool' | 'acpAgentId' | 'acpAgentName'>, digest: string): ContextRefInput {
   const content = digest.trim();
   return {
     kind: 'session',
     path: target.title?.trim() || t('untitledSessionRef'),
     fromLine: 1,
     toLine: Math.max(1, content.split('\n').length),
-    comment: TOOL_LABEL[target.tool],
+    comment: sessionToolLabel(target),
     sideSessionId: target.id,
     content,
   };
