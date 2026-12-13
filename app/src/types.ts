@@ -27,6 +27,7 @@ export interface BrowserProfileView {
   id: string;
   name: string;
   color: string;
+  isDefault?: boolean;
   createdAt: number;
   updatedAt: number;
   sessionCount: number;
@@ -131,6 +132,8 @@ export interface SessionInfo {
   computerUse?: boolean;
   /** The AI browser (`yi_browser`) is on */
   browserUse?: boolean;
+  /** Active named browser profile (`bp-...`) bound to `yi_browser` (`null`/absent = ephemeral sandbox) */
+  browserProfileId?: string | null;
   /** The oldest approval / question still waiting (overview board) */
   pending?: PendingBrief;
   /** The current or last chat turn (chat mode only) */
@@ -1265,6 +1268,9 @@ export interface BrowserViewStatus {
   paused: boolean;
   running: boolean;
   headless: boolean;
+  profileId?: string | null;
+  profileName?: string | null;
+  profileColor?: string | null;
   url: string;
   title: string;
   loading: boolean;

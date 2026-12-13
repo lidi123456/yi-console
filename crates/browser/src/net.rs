@@ -327,24 +327,44 @@ impl Inner {
                 if !st.blocked.contains(&host) {
                     st.blocked.push(host.clone());
                 }
-                st.notes.push(if document {
+                let note = if document {
                     format!("Blocked navigation to {}: not in the allowed domains configured on this host", crate::clip(url, 200))
                 } else {
                     format!("Blocked request outside allowed domains: {host}")
-                });
+                };
+                if let Some(sid) = s {
+                    st.push_note_for_session(sid, note);
+                }
             }
             return;
         }
         let method = p["request"]["method"].as_str().unwrap_or("GET");
         let (route, scoped) = {
             let st = self.state.lock().unwrap();
-            let route = st
-                .routes
-                .iter()
-                .find(|r| crate::url_matches(&r.pattern, url) && r.resource_type.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(kind) || (method == "OPTIONS" && kind == "Preflight")))
+            let sc = st
+                .scope_of_session(session)
+                .filter(|s| s != crate::browser::PARKED_SCOPE)
+                .and_then(|s| st.scopes.get(&s));
+            let route = sc
+                .and_then(|sc| {
+                    sc.routes.iter().find(|r| {
+                        crate::url_matches(&r.pattern, url)
+                            && r.resource_type.as_deref().is_none_or(|t| {
+                                t.eq_ignore_ascii_case(kind) || (method == "OPTIONS" && kind == "Preflight")
+                            })
+                    })
+                })
                 .cloned();
             let origin = crate::tools::origin(url);
-            let scoped: Vec<(String, String)> = st.scoped_headers.iter().filter(|h| h.origin.eq_ignore_ascii_case(&origin)).flat_map(|h| h.headers.clone()).collect();
+            let scoped: Vec<(String, String)> = sc
+                .map(|sc| {
+                    sc.scoped_headers
+                        .iter()
+                        .filter(|h| h.origin.eq_ignore_ascii_case(&origin))
+                        .flat_map(|h| h.headers.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             (route, scoped)
         };
         match route {
@@ -377,18 +397,33 @@ impl Inner {
         }
     }
 
-    /// Fetch.authRequired: answer with credentials set for that origin, else cancel and tell the model
+    /// Fetch.authRequired: answer with credentials set for that origin in the tab's scope, else cancel and tell the model
     pub(crate) fn on_auth(&self, session: &str, p: &Value) {
         let url = p["request"]["url"].as_str().unwrap_or("");
         let origin = crate::tools::origin(url);
         let mut st = self.state.lock().unwrap();
-        let c = st.credentials.iter().find(|c| c.origin.as_deref().is_none_or(|o| o.eq_ignore_ascii_case(&origin))).cloned();
+        let c = st
+            .scope_of_session(session)
+            .filter(|s| s != crate::browser::PARKED_SCOPE)
+            .and_then(|s| st.scopes.get(&s))
+            .and_then(|sc| {
+                sc.credentials
+                    .iter()
+                    .find(|c| c.origin.as_deref().is_none_or(|o| o.eq_ignore_ascii_case(&origin)))
+                    .cloned()
+            });
         let answer = match &c {
             Some(c) => json!({"response": "ProvideCredentials", "username": c.username, "password": c.password}),
             None => json!({"response": "CancelAuth"}),
         };
         if c.is_none() {
-            st.notes.push(format!("{origin} requires HTTP authentication ({}): if you know the username and password, set them with browser_set credentials and reopen; otherwise ask the user", p["authChallenge"]["scheme"].as_str().unwrap_or("Basic")));
+            st.push_note_for_session(
+                session,
+                format!(
+                    "{origin} requires HTTP authentication ({}): if you know the username and password, set them with browser_set credentials and reopen; otherwise ask the user",
+                    p["authChallenge"]["scheme"].as_str().unwrap_or("Basic")
+                ),
+            );
         }
         drop(st);
         self.cdp.notify(Some(session), "Fetch.continueWithAuth", json!({"requestId": p["requestId"], "authChallengeResponse": answer}));
@@ -448,10 +483,25 @@ impl Inner {
         self.version.send_modify(|v| *v += 1);
     }
 
-    /// Interception is on while there is an allowlist, a route, origin-scoped headers or credentials
-    pub(crate) fn fetch_wanted(&self) -> bool {
+    /// Interception is on for a scope while there is a host allowlist, or the scope has a route, origin-scoped headers, or credentials
+    pub(crate) fn fetch_wanted_in_state(&self, st: &crate::browser::State, scope: Option<&str>) -> bool {
+        if !self.allowed.is_empty() {
+            return true;
+        }
+        let Some(sc) = scope
+            .filter(|s| *s != crate::browser::PARKED_SCOPE)
+            .and_then(|s| st.scopes.get(s))
+        else {
+            return false;
+        };
+        !sc.routes.is_empty() || !sc.scoped_headers.is_empty() || !sc.credentials.is_empty()
+    }
+
+    pub(crate) fn fetch_wanted_for_session(&self, session: &str, scope_hint: Option<&str>) -> bool {
         let st = self.state.lock().unwrap();
-        !self.allowed.is_empty() || !st.routes.is_empty() || !st.scoped_headers.is_empty() || !st.credentials.is_empty()
+        let resolved = st.scope_of_session(session);
+        let scope = resolved.as_deref().or(scope_hint);
+        self.fetch_wanted_in_state(&st, scope)
     }
 
     pub(crate) async fn set_fetch(&self, session: &str, on: bool) -> Result<()> {
@@ -464,12 +514,23 @@ impl Inner {
         Ok(())
     }
 
-    /// Turn interception on or off in every session after the routes changed
-    pub(crate) async fn sync_fetch(&self) -> Result<()> {
-        let on = self.fetch_wanted();
-        let sessions: Vec<String> = {
+    /// Turn interception on or off in every session belonging to `scope` after that scope's routes/headers/credentials changed
+    pub(crate) async fn sync_fetch_for_scope(&self, scope: &str) -> Result<()> {
+        let (on, sessions): (bool, Vec<String>) = {
             let st = self.state.lock().unwrap();
-            st.tabs.iter().map(|t| t.session.clone()).chain(st.oopif.values().cloned()).chain(st.workers.iter().cloned()).collect()
+            let on = self.fetch_wanted_in_state(&st, Some(scope));
+            let mut sessions: Vec<String> = st
+                .tabs
+                .iter()
+                .filter(|t| t.scope == scope)
+                .map(|t| t.session.clone())
+                .collect();
+            for s in st.oopif.values().chain(st.workers.iter()) {
+                if st.scope_of_session(s).as_deref() == Some(scope) {
+                    sessions.push(s.clone());
+                }
+            }
+            (on, sessions)
         };
         for s in sessions {
             self.set_fetch(&s, on).await?;
@@ -609,26 +670,28 @@ impl Browser {
                 };
                 {
                     let mut st = self.state();
-                    st.routes.retain(|r| r.pattern != pattern);
-                    if st.routes.len() >= 50 {
+                    let sc = st.scope_mut(&self.scope);
+                    sc.routes.retain(|r| r.pattern != pattern);
+                    if sc.routes.len() >= 50 {
                         bail!("Too many routes (max 50)");
                     }
-                    st.routes.push(route.clone());
+                    sc.routes.push(route.clone());
                 }
-                self.inner.sync_fetch().await?;
+                self.inner.sync_fetch_for_scope(&self.scope).await?;
                 Ok(format!("Added route: {pattern} -> {}", if route.abort { "abort".to_string() } else { format!("status {}", route.status) }))
             }
             "unroute" => {
                 let n = {
                     let mut st = self.state();
-                    let before = st.routes.len();
+                    let sc = st.scope_mut(&self.scope);
+                    let before = sc.routes.len();
                     match a["url"].as_str().filter(|s| !s.is_empty()) {
-                        Some(p) => st.routes.retain(|r| r.pattern != p),
-                        None => st.routes.clear(),
+                        Some(p) => sc.routes.retain(|r| r.pattern != p),
+                        None => sc.routes.clear(),
                     }
-                    before - st.routes.len()
+                    before - sc.routes.len()
                 };
-                self.inner.sync_fetch().await?;
+                self.inner.sync_fetch_for_scope(&self.scope).await?;
                 Ok(format!("Removed {n} route(s)"))
             }
             "clear" => {

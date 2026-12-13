@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
+import { syncNativeToCdpCookies, useBrowserProfiles } from '../browserProfiles';
 import { getT, trErr } from '../i18n';
-import { errorToast } from '../store';
+import { errorToast, useStore } from '../store';
 import { rpc } from '../transport';
 import type { SessionInfo } from '../types';
 import { AI_PREFIX } from './AiBrowser';
+import { openBrowserProfileModal } from './BrowserProfileModal';
 import { Icon } from './Icon';
 import { openMenu } from './Overlay';
 import { openFileInPanel } from './SessionActions';
 
 const t = getT('browserUse');
+const tbs = getT('browserSession');
 
 interface BrowserState {
   /** browserMissing / disabled / ready / paused */
@@ -22,12 +25,20 @@ interface BrowserState {
   version?: string | null;
   tabs?: { id: string; url: string; title: string; current: boolean }[] | null;
   dialog?: { kind: string; message: string } | null;
+  profileId?: string | null;
+  profileName?: string | null;
+  profileColor?: string | null;
+  defaultProfileId?: string | null;
+  defaultProfileName?: string | null;
 }
 
 /** Composer switch for the AI browser (`yi_browser`): like ComputerUsePanel, only on / off */
 export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId: string; info: SessionInfo; connected: boolean; revision: number }) {
+  const isLocal = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.config.kind === 'local');
+  const { profiles, defaultProfile } = useBrowserProfiles(hostId, connected);
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<BrowserState>();
+  const [selectedProfile, setSelectedProfile] = useState<string>('ephemeral');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const dialog = useRef<HTMLElement>(null);
@@ -50,13 +61,31 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
   }, [hostId, info.id, connected]);
   useEffect(() => {
     void refresh();
-  }, [refresh, info.browserUse, info.status, revision]);
-  const change = async (action: string) => {
+  }, [refresh, info.browserUse, info.browserProfileId, info.status, revision]);
+
+  const enabled = !!state?.enabled || !!info.browserUse;
+  const activeProfileId = state?.profileId !== undefined ? (state.profileId ?? '') : (info.browserProfileId ?? '');
+  const activeProfileObj = activeProfileId ? profiles.find((p) => p.id === activeProfileId) : undefined;
+  const activeProfileName = activeProfileObj?.name || state?.profileName || activeProfileId;
+
+  useEffect(() => {
+    if (enabled) {
+      setSelectedProfile(activeProfileId || 'ephemeral');
+    } else {
+      setSelectedProfile(defaultProfile?.id || state?.defaultProfileId || 'ephemeral');
+    }
+  }, [enabled, activeProfileId, defaultProfile?.id, state?.defaultProfileId, open]);
+
+  const change = async (action: string, extra?: Record<string, unknown>, closeOnDone = true) => {
     setBusy(true);
     setError('');
     try {
-      setState(await rpc(hostId, 'session.browserUse', { sessionId: info.id, action }));
-      setOpen(false);
+      const targetPid = typeof extra?.profileId === 'string' ? extra.profileId : '';
+      if (isLocal && targetPid && targetPid !== 'ephemeral') {
+        await syncNativeToCdpCookies(hostId, true, targetPid);
+      }
+      setState(await rpc(hostId, 'session.browserUse', { sessionId: info.id, action, ...extra }));
+      if (closeOnDone) setOpen(false);
     } catch (e) {
       setError(trErr(e));
       errorToast(e);
@@ -64,7 +93,6 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
       setBusy(false);
     }
   };
-  const enabled = !!state?.enabled || !!info.browserUse;
   const current = state?.tabs?.find((x) => x.current);
   const statusLabel = state?.paused ? t('paused') : state?.running ? t('browserRunning') : t('ready');
   const turn = info.status === 'running' || info.status === 'waiting-permission';
@@ -93,6 +121,26 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
       },
       '-',
       {
+        label: t('ephemeralProfileOption'),
+        icon: 'globe',
+        active: !activeProfileId,
+        disabled: busy || !connected,
+        run: () => void change('setProfile', { profileId: 'ephemeral' }, false),
+      },
+      ...profiles.map((p) => ({
+        label: p.isDefault ? tbs('profileOptionDefault', { name: p.name }) : p.name,
+        icon: 'layers',
+        active: activeProfileId === p.id,
+        disabled: busy || !connected,
+        run: () => void change('setProfile', { profileId: p.id }, false),
+      })),
+      {
+        label: tbs('manageContainersMenu'),
+        icon: 'layers',
+        run: () => openBrowserProfileModal(hostId),
+      },
+      '-',
+      {
         label: t('disable'),
         icon: 'power',
         danger: true,
@@ -111,7 +159,13 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
           aria-label={t('title')}
           title={
             enabled
-              ? `${current?.url ? t('activeTitle', { url: current.url, status: statusLabel }) : statusLabel} · ${t('clickToOpenLiveHint')}`
+              ? [
+                  activeProfileName,
+                  current?.url ? t('activeTitle', { url: current.url, status: statusLabel }) : statusLabel,
+                  t('clickToOpenLiveHint'),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
               : t('title')
           }
           onPointerDown={(e) => {
@@ -184,6 +238,41 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
               ) : (
                 <>
                   <p className="muted small">{t('scope')}</p>
+                  <div className="form" style={{ marginTop: 8, marginBottom: 8 }}>
+                    <label>
+                      <span className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span>{t('profileLabel')}</span>
+                        <button
+                          type="button"
+                          className="btn small"
+                          onClick={() => openBrowserProfileModal(hostId)}
+                        >
+                          <Icon name="layers" size={12} /> {tbs('manageContainersTitle')}
+                        </button>
+                      </span>
+                      <select
+                        value={selectedProfile}
+                        disabled={busy || !connected}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setSelectedProfile(nextVal);
+                          if (state.enabled) {
+                            void change('setProfile', { profileId: nextVal }, false);
+                          }
+                        }}
+                      >
+                        <option value="ephemeral">{t('ephemeralProfileOption')}</option>
+                        {profiles.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.isDefault ? tbs('profileOptionDefault', { name: p.name }) : p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <p className="muted small">
+                      {selectedProfile === 'ephemeral' ? t('ephemeralProfileHint') : t('namedProfileHint')}
+                    </p>
+                  </div>
                   {state.browserPath && <p className="muted small truncate" title={state.browserPath}>{t('browserPath', { path: state.browserPath })}</p>}
                   {state.enabled && state.running && (
                     <p className="small">{t('runningTabs', { version: state.version ?? '', count: state.tabs?.length ?? 0 })}</p>
@@ -215,7 +304,11 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
                         </button>
                       </>
                     ) : (
-                      <button className="btn primary" disabled={busy || turn} onClick={() => void change('enable')}>
+                      <button
+                        className="btn primary"
+                        disabled={busy || turn}
+                        onClick={() => void change('enable', { profileId: selectedProfile })}
+                      >
                         {t('enable')}
                       </button>
                     )}

@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
+import { syncNativeToCdpCookies, useBrowserProfiles } from '../browserProfiles';
 import { getT, useLang } from '../i18n';
 import { errorToast, onBrowserView, sessionInfo, useStore } from '../store';
 import { rpc } from '../transport';
 import type { BrowserViewStatus } from '../types';
+import { openBrowserProfileModal } from './BrowserProfileModal';
+import { DesignModeOverlay, type DesignPickedElement, type DesignTrayItem } from './DesignModeOverlay';
 import { Icon } from './Icon';
 import { askText, openMenu } from './Overlay';
-import { DesignModeOverlay, type DesignPickedElement, type DesignTrayItem } from './DesignModeOverlay';
 
 const t = getT('browserUse');
+const tbs = getT('browserSession');
 
 /** File panel tab of a session's AI browser: the live picture of the Chrome the AI drives on the session's host */
 export const AI_PREFIX = 'aiweb:';
@@ -82,7 +85,9 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
   const connected = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
   const isLocal = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.config.kind === 'local');
   const enabledInfo = useStore((s) => !!s.sessions[hostId]?.find((x) => x.id === sessionId)?.browserUse);
+  const sessionProfileId = useStore((s) => s.sessions[hostId]?.find((x) => x.id === sessionId)?.browserProfileId ?? '');
   const sessionStatus = useStore((s) => s.sessions[hostId]?.find((x) => x.id === sessionId)?.status);
+  const { profiles, defaultProfile } = useBrowserProfiles(hostId, connected);
   const [status, setStatus] = useState<BrowserViewStatus | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [visible, setVisible] = useState(() => document.visibilityState === 'visible');
@@ -217,6 +222,61 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
     } finally {
       setBusy(false);
     }
+  };
+
+  const activeProfileId = status?.profileId !== undefined ? (status.profileId ?? '') : sessionProfileId;
+  const activeProfile = useMemo(
+    () => (activeProfileId ? profiles.find((p) => p.id === activeProfileId) : undefined),
+    [profiles, activeProfileId],
+  );
+
+  const switchProfile = async (nextPid: string) => {
+    if ((nextPid || '') === (activeProfileId || '') || busy) return;
+    setBusy(true);
+    try {
+      if (nextPid && isLocal) {
+        await syncNativeToCdpCookies(hostId, true, nextPid);
+      }
+      await rpc(hostId, 'session.browserUse', {
+        sessionId,
+        action: 'setProfile',
+        profileId: nextPid || 'ephemeral',
+      });
+      setHasFrame(false);
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openProfileMenu = (e: React.MouseEvent<HTMLElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    openMenu({ clientX: r.left, clientY: r.bottom + 4 }, [
+      {
+        label: t('ephemeralProfileOption'),
+        icon: 'globe',
+        active: !activeProfileId,
+        run: () => void switchProfile(''),
+      },
+      ...(profiles.length > 0
+        ? [
+            '-' as const,
+            ...profiles.map((p) => ({
+              label: p.isDefault ? tbs('profileOptionDefault', { name: p.name }) : p.name,
+              icon: 'layers',
+              active: activeProfileId === p.id,
+              run: () => void switchProfile(p.id),
+            })),
+          ]
+        : []),
+      '-',
+      {
+        label: tbs('manageContainersMenu'),
+        icon: 'settings',
+        run: () => openBrowserProfileModal(hostId),
+      },
+    ]);
   };
 
   // Input is sent in order, one batch in flight (AGENTS.md: ordered input is queued in the frontend)
@@ -411,7 +471,24 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
         <div className="wp-empty">
           <div className="wp-empty-title">{t('viewOffTitle')}</div>
           <div className="muted small">{t('viewOffHint')}</div>
-          <button className="btn primary" disabled={busy || turn || !connected} onClick={() => void control('enable')}>
+          {defaultProfile && (
+            <div className="muted small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span className={`bs-dot bs-bg-${defaultProfile.color || 'blue'}`} />
+              <span>{t('defaultProfileReadyHint', { name: defaultProfile.name })}</span>
+            </div>
+          )}
+          <button
+            className="btn primary"
+            disabled={busy || turn || !connected}
+            onClick={() => {
+              void (async () => {
+                if (defaultProfile && isLocal) {
+                  await syncNativeToCdpCookies(hostId, true, defaultProfile.id);
+                }
+                await control('enable');
+              })();
+            }}
+          >
             {t('enable')}
           </button>
           {turn && <div className="muted small">{t('waitForTurn')}</div>}
@@ -484,6 +561,26 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
         </button>
         <button className="icon-btn" title={t('viewReload')} disabled={!running || busy} onClick={() => void control('reload')}>
           <Icon name="refresh" size={14} />
+        </button>
+        <button
+          type="button"
+          className="bs-pill"
+          title={t('profilePickerTip')}
+          disabled={busy || !connected}
+          onClick={openProfileMenu}
+        >
+          {activeProfileId ? (
+            <>
+              <span className={`bs-dot bs-bg-${activeProfile?.color || status?.profileColor || 'blue'}`} />
+              <span className="truncate">{activeProfile?.name || status?.profileName || activeProfileId}</span>
+            </>
+          ) : (
+            <>
+              <Icon name="globe" size={12} />
+              <span className="truncate">{t('ephemeralProfileShort')}</span>
+            </>
+          )}
+          <Icon name="down" size={11} />
         </button>
         <form
           className="wb-addr"
@@ -660,9 +757,27 @@ function AiCursor({ p, w, h }: { p: { x: number; y: number; clicks: number }; w:
   );
 }
 
-/** Open a URL in the session's AI browser, turning the browser on first if needed */
-export async function handToAiBrowser(hostId: string, sessionId: string, url: string) {
+/** Open a URL in the session's AI browser, turning the browser on (or switching to the handed-off profile) first if needed */
+export async function handToAiBrowser(hostId: string, sessionId: string, url: string, profileId?: string) {
   const info = sessionInfo(hostId, sessionId);
-  if (!info?.browserUse) await rpc(hostId, 'session.browserUse', { sessionId, action: 'enable' });
+  const pid = (profileId ?? '').trim();
+  if (!info?.browserUse) {
+    await rpc(hostId, 'session.browserUse', {
+      sessionId,
+      action: 'enable',
+      ...(pid ? { profileId: pid } : {}),
+      url,
+    });
+    return;
+  }
+  if (pid && (info.browserProfileId ?? '') !== pid) {
+    await rpc(hostId, 'session.browserUse', {
+      sessionId,
+      action: 'setProfile',
+      profileId: pid,
+      url,
+    });
+    return;
+  }
   await rpc(hostId, 'session.browserUse', { sessionId, action: 'open', url });
 }

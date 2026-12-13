@@ -97,6 +97,16 @@ mod webtab {
         Err(unsupported())
     }
     #[tauri::command]
+    pub async fn webtab_profile_cookies_list(profile_id: String) -> Result<Vec<NativeCookie>, crate::HubCallError> {
+        let _ = profile_id;
+        Err(unsupported())
+    }
+    #[tauri::command]
+    pub async fn webtab_profile_cookies_import(profile_id: String, cookies: Vec<NativeCookie>) -> Result<serde_json::Value, crate::HubCallError> {
+        let _ = (profile_id, cookies);
+        Err(unsupported())
+    }
+    #[tauri::command]
     pub async fn webtab_open_devtools(label: String) -> Result<(), crate::HubCallError> {
         let _ = label;
         Err(unsupported())
@@ -571,6 +581,8 @@ pub fn run() {
             webtab::webtab_cookies_delete,
             webtab::webtab_clear_data,
             webtab::webtab_clear_profile_data,
+            webtab::webtab_profile_cookies_list,
+            webtab::webtab_profile_cookies_import,
             webtab::webtab_open_devtools,
             webtab::webtab_set_zoom,
             webtab::webtab_downloads_dir,

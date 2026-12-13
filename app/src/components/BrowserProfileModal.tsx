@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useBack } from '../back';
 import { canUseNativeBrowser, isLocalBrowserHost } from '../browserEngine';
+import { BROWSER_PROFILES_UPDATED } from '../browserProfiles';
 import { getT, useLang } from '../i18n';
 import { errorToast, toast, useStore } from '../store';
 import { rpc } from '../transport';
@@ -14,7 +15,7 @@ const t = getT('browserSession');
 export const BROWSER_COLORS = ['blue', 'green', 'orange', 'purple', 'rose', 'teal'] as const;
 export type BrowserColor = (typeof BROWSER_COLORS)[number];
 
-export const BROWSER_PROFILES_UPDATED = 'yi-console:browser-profiles-updated';
+export { BROWSER_PROFILES_UPDATED };
 const OPEN_BP_MODAL = 'yi-console:open-browser-profiles';
 
 export function notifyBrowserProfilesUpdated(hostId: string) {
@@ -140,6 +141,22 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
       setEditingId(null);
       notifyBrowserProfilesUpdated(hostId);
       await load();
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleDefault = async (p: BrowserProfileView) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const nextDefault = !p.isDefault;
+      await rpc(hostId, 'browser.profiles.update', { id: p.id, isDefault: nextDefault });
+      notifyBrowserProfilesUpdated(hostId);
+      await load();
+      toast(nextDefault ? t('defaultProfileSet', { name: p.name }) : t('defaultProfileCleared'));
     } catch (e) {
       errorToast(e);
     } finally {
@@ -278,12 +295,25 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
                     <>
                       <span className={`bs-dot bs-bg-${p.color || 'blue'}`} />
                       <div className="bp-meta">
-                        <div className="bp-name truncate">{p.name}</div>
+                        <div className="bp-name truncate" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span className="truncate">{p.name}</span>
+                          {p.isDefault && <span className="acc-badge acc-badge-accent">{t('defaultBadge')}</span>}
+                        </div>
                         <div className="bp-sub muted small">
                           {t('containerMetaLine', { count: p.sessionCount, size: fmtBytes(totalSize) })}
                         </div>
                       </div>
                       <div className="bp-acts">
+                        <button
+                          type="button"
+                          className={`icon-btn ${p.isDefault ? 'active' : ''}`}
+                          title={p.isDefault ? t('unsetDefault') : t('setAsDefault')}
+                          aria-pressed={!!p.isDefault}
+                          disabled={busy}
+                          onClick={() => void toggleDefault(p)}
+                        >
+                          <Icon name="star" size={14} />
+                        </button>
                         <button
                           type="button"
                           className="icon-btn"

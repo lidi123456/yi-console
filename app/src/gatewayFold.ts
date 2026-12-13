@@ -64,6 +64,7 @@ function gatewayCallAction(server: string, input: unknown): string | null {
   if (server === BROWSER_SERVER) {
     const normalized = raw.startsWith('browser_') ? raw : `browser_${raw}`;
     if (normalized === 'browser_call' || normalized === 'browser_guide') return null;
+    if (normalized === 'browser_profiles') return 'browser_profile';
     return normalized;
   }
   return raw;

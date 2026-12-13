@@ -817,6 +817,17 @@ export function nativeCookiesImport(label: string, cookies: BrowserCookie[]): Pr
   return invoke<{ imported: number; skipped: number }>('webtab_cookies_import', { label, cookies });
 }
 
+export function nativeProfileCookiesList(profileId: string): Promise<BrowserCookie[]> {
+  return invoke<BrowserCookie[]>('webtab_profile_cookies_list', { profileId });
+}
+
+export function nativeProfileCookiesImport(
+  profileId: string,
+  cookies: BrowserCookie[],
+): Promise<{ imported: number; skipped: number }> {
+  return invoke<{ imported: number; skipped: number }>('webtab_profile_cookies_import', { profileId, cookies });
+}
+
 export function nativeCookiesDelete(label: string, name: string, domain: string, path = '/'): Promise<void> {
   return invoke<void>('webtab_cookies_delete', { label, name, domain, path });
 }

@@ -1,6 +1,8 @@
 import { McpSettingsCard } from './McpSettingsCard';
 import { openAccountManager } from './AccountManagerModal';
+import { openBrowserProfileModal } from './BrowserProfileModal';
 import { useEffect, useState } from 'react';
+import { useBrowserProfiles } from '../browserProfiles';
 import { getT } from '../i18n';
 import {
   DEFAULT_SESSION_NAMING_PROMPT,
@@ -291,7 +293,13 @@ export function SettingsView({ hostId }: { hostId: string }) {
           })}
         </div>
       </div>
-      <BrowserCard v={s.browser ?? {}} local={hostId === 'local'} onChange={(browser) => setS({ ...s, browser })} />
+      <BrowserCard
+        hostId={hostId}
+        connected={host?.status.status === 'connected'}
+        v={s.browser ?? {}}
+        local={hostId === 'local'}
+        onChange={(browser) => setS({ ...s, browser })}
+      />
       <MemoryCard hostId={hostId} v={s.memory ?? { enabled: true, writePolicy: 'direct' }} onChange={(memory) => setS({ ...s, memory })} />
       <ConsoleMcpCard v={s.consoleMcp ?? {}} onChange={(consoleMcp) => setS({ ...s, consoleMcp })} />
       <McpSettingsCard servers={s.mcpServers ?? []} onChange={(mcpServers) => setS({ ...s, mcpServers })} />
@@ -429,8 +437,22 @@ function MemoryCard({ hostId, v, onChange }: { hostId: string; v: MemorySettings
 }
 
 /** Host settings of the AI browser (`yi_browser`) */
-function BrowserCard({ v, local, onChange }: { v: BrowserSettings; local: boolean; onChange: (v: BrowserSettings) => void }) {
+function BrowserCard({
+  hostId,
+  connected,
+  v,
+  local,
+  onChange,
+}: {
+  hostId: string;
+  connected: boolean;
+  v: BrowserSettings;
+  local: boolean;
+  onChange: (v: BrowserSettings) => void;
+}) {
   const b = getT('browserUse');
+  const tbs = getT('browserSession');
+  const { profiles, defaultProfile } = useBrowserProfiles(hostId, connected);
   const denied = new Set(v.deniedActions ?? []);
   const [domains, setDomains] = useState((v.allowedDomains ?? []).join('\n'));
   const label: Record<(typeof DENIABLE)[number], string> = {
@@ -456,11 +478,24 @@ function BrowserCard({ v, local, onChange }: { v: BrowserSettings; local: boolea
             onChange={(e) => onChange({ ...v, executablePath: e.target.value.trim() || undefined })}
           />
         </label>
-        <label className="check">
-          <input type="checkbox" checked={!!v.persistentProfile} onChange={(e) => onChange({ ...v, persistentProfile: e.target.checked || undefined })} />
-          {b('settingsPersistent')}
-        </label>
-        <p className="muted small">{b('settingsPersistentHint')}</p>
+        <div className="settings-acc-row">
+          <div className="grow">
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              <strong className="small">{b('settingsProfilesLabel')}</strong>
+              {defaultProfile ? (
+                <span className="acc-badge acc-badge-accent">
+                  {b('settingsDefaultProfileBadge', { name: defaultProfile.name })}
+                </span>
+              ) : (
+                <span className="muted small">{b('settingsProfilesNoneDefault')}</span>
+              )}
+            </div>
+            <div className="muted small">{b('settingsProfilesHint', { count: profiles.length })}</div>
+          </div>
+          <button type="button" className="btn small" onClick={() => openBrowserProfileModal(hostId)}>
+            <Icon name="layers" size={14} /> {tbs('manageContainersTitle')}
+          </button>
+        </div>
         <label className="check">
           <input type="checkbox" checked={!!v.ignoreHttpsErrors} onChange={(e) => onChange({ ...v, ignoreHttpsErrors: e.target.checked || undefined })} />
           {b('settingsIgnoreCert')}

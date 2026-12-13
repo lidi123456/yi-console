@@ -96,7 +96,7 @@ impl Browser {
     /// browser_set: viewport and device, media features, network, locale, timezone, geolocation, permissions,
     /// headers and HTTP credentials. Kept for tabs opened later
     pub async fn set(&self, a: &Value) -> Result<String> {
-        let mut e = self.state().emulation.clone();
+        let mut e = self.state().scope_mut(&self.scope).emulation.clone();
         let mut done = vec![];
         let had_ua = e.user_agent.is_some();
         let reset = a["reset"].as_bool().unwrap_or(false);
@@ -104,11 +104,12 @@ impl Browser {
             e = Emulation { reset: true, ..Default::default() };
             {
                 let mut st = self.state();
-                st.scoped_headers.clear();
-                st.credentials.clear();
+                let sc = st.scope_mut(&self.scope);
+                sc.scoped_headers.clear();
+                sc.credentials.clear();
             }
             let _ = self.cdp().call(None, "Browser.resetPermissions", json!({})).await;
-            self.inner.sync_fetch().await?;
+            self.inner.sync_fetch_for_scope(&self.scope).await?;
             done.push("reset to defaults (viewport, device, media, network, locale, timezone, geolocation, permissions, headers, credentials)".to_string());
         }
         if let Some(d) = a["device"].as_str().filter(|d| !d.is_empty()) {
@@ -229,12 +230,13 @@ impl Browser {
                     let origin = crate::tools::origin(o.trim_end_matches('/'));
                     {
                         let mut st = self.state();
-                        st.scoped_headers.retain(|s| !s.origin.eq_ignore_ascii_case(&origin));
+                        let sc = st.scope_mut(&self.scope);
+                        sc.scoped_headers.retain(|s| !s.origin.eq_ignore_ascii_case(&origin));
                         if !headers.is_empty() {
-                            st.scoped_headers.push(crate::net::ScopedHeaders { origin: origin.clone(), headers: headers.clone() });
+                            sc.scoped_headers.push(crate::net::ScopedHeaders { origin: origin.clone(), headers: headers.clone() });
                         }
                     }
-                    self.inner.sync_fetch().await?;
+                    self.inner.sync_fetch_for_scope(&self.scope).await?;
                     done.push(format!("headers for {origin}: {}", headers.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join(", ")));
                 }
                 None => {
@@ -248,12 +250,13 @@ impl Browser {
             let origin = c.get("origin").and_then(Value::as_str).filter(|o| !o.is_empty()).map(|o| crate::tools::origin(o.trim_end_matches('/')));
             {
                 let mut st = self.state();
-                st.credentials.retain(|x| x.origin != origin);
+                let sc = st.scope_mut(&self.scope);
+                sc.credentials.retain(|x| x.origin != origin);
                 if !user.is_empty() {
-                    st.credentials.push(crate::net::Credentials { origin: origin.clone(), username: user, password: c.get("password").and_then(Value::as_str).unwrap_or("").to_string() });
+                    sc.credentials.push(crate::net::Credentials { origin: origin.clone(), username: user, password: c.get("password").and_then(Value::as_str).unwrap_or("").to_string() });
                 }
             }
-            self.inner.sync_fetch().await?;
+            self.inner.sync_fetch_for_scope(&self.scope).await?;
             done.push(format!("HTTP credentials ({})", origin.as_deref().unwrap_or("all origins")));
         }
         if done.is_empty() {
@@ -267,15 +270,22 @@ impl Browser {
     }
 
     async fn commit_emulation(&self, e: Emulation) -> Result<()> {
-        self.state().emulation = e.clone();
-        let tabs: Vec<String> = self.state().tabs.iter().map(|t| t.session.clone()).collect();
+        self.state().scope_mut(&self.scope).emulation = e.clone();
+        let tabs: Vec<String> = self
+            .state()
+            .tabs
+            .iter()
+            .filter(|t| t.scope == self.scope)
+            .map(|t| t.session.clone())
+            .collect();
         for s in tabs {
             self.apply_emulation(&s, &e).await?;
         }
         let mut st = self.state();
-        st.emulation.reset = false;
-        st.emulation.reset_ua = false;
-        st.emulation.reset_metrics = false;
+        let emu = &mut st.scope_mut(&self.scope).emulation;
+        emu.reset = false;
+        emu.reset_ua = false;
+        emu.reset_metrics = false;
         Ok(())
     }
 
@@ -284,7 +294,7 @@ impl Browser {
     /// the AI's current step; returns the text for the AI's next result
     pub async fn set_view_size(&self, size: Option<(u32, u32)>, device: Option<&str>) -> Result<String> {
         let _op = self.op.lock().await;
-        let mut e = self.state().emulation.clone();
+        let mut e = self.state().scope_mut(&self.scope).emulation.clone();
         let had_ua = e.user_agent.is_some();
         let what = if let Some(d) = device {
             let (w, h, scale, ua) = self::device(d).ok_or_else(|| anyhow!("Unknown device: {d}"))?;
@@ -327,7 +337,7 @@ impl Browser {
     pub async fn set_view_zoom(&self, zoom: f64) -> Result<String> {
         let _op = self.op.lock().await;
         let clamped = if zoom.is_finite() { zoom.clamp(0.25, 3.0) } else { 1.0 };
-        let mut e = self.state().emulation.clone();
+        let mut e = self.state().scope_mut(&self.scope).emulation.clone();
         let effective = effective_zoom_for_viewport(e.viewport, Some(clamped));
         e.zoom = if (effective - 1.0).abs() < 0.005 { None } else { Some(effective) };
         e.reset_metrics = e.zoom.is_none() && e.viewport.is_none();
@@ -721,7 +731,7 @@ impl Browser {
 
     /// Set or update one cookie via CDP.
     pub async fn cookie_set_raw(&self, c: &RawCookie, fallback_url: Option<&str>) -> Result<()> {
-        let tab_info = self.current_raw().ok();
+        let tab_info = self.any_tab_raw().ok();
         let tab_url = tab_info.as_ref().map(|t| t.url.as_str());
         let p = cdp_cookie_param(c, fallback_url.or(tab_url))?;
         if let Some(tab) = tab_info {
@@ -769,7 +779,7 @@ impl Browser {
         if name.trim().is_empty() {
             bail!("Missing cookie name");
         }
-        let tab = self.current_raw()?;
+        let tab = self.any_tab_raw()?;
         let mut p = json!({"name": name});
         if let Some(d) = domain.filter(|d| !d.trim().is_empty()) {
             p["domain"] = json!(d.trim());
@@ -789,7 +799,7 @@ impl Browser {
 
     /// Clear browser cookies and/or HTTP cache via CDP.
     pub async fn clear_data_raw(&self, cookies: bool, cache: bool) -> Result<()> {
-        let tab = self.current_raw()?;
+        let tab = self.any_tab_raw()?;
         if cookies {
             self.cdp().call(Some(&tab.session), "Network.clearBrowserCookies", json!({})).await?;
         }

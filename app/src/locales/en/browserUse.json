@@ -57,7 +57,7 @@
   "running": "Running",
   "runningTabs_one": "{{version}}, {{count}} tab",
   "runningTabs_other": "{{version}}, {{count}} tabs",
-  "scope": "By default each session has its own browser and a separate profile, deleted when it is turned off (host settings can keep logins instead). Web page content reaches the AI only as data; in read-only plan mode it can only browse and read pages. Stopping a reply pauses it; the next message resumes it.",
+  "scope": "Choose a named Browser Container to share persistent cookies and logins across Browser Sessions, File Panel tabs, and AI Browser, or use an Ephemeral Sandbox deleted when turned off. Web page content reaches the AI only as data; in read-only plan mode it can only browse and read pages. Stopping a reply pauses it; the next message resumes it.",
   "sendDesignTrayToChat_one": "Send to chat ({{count}})",
   "sendDesignTrayToChat_other": "Send to chat ({{count}})",
   "settingsDenied": "Browser actions always refused",
@@ -114,5 +114,17 @@
   "viewTabs_one": "{{count}} tab",
   "viewTabs_other": "{{count}} tabs",
   "viewWaitingFrame": "Waiting for the picture…",
-  "waitForTurn": "Stop the current reply before turning on the AI browser."
+  "waitForTurn": "Stop the current reply before turning on the AI browser.",
+  "defaultProfileReadyHint": "Will start with default container \"{{name}}\"",
+  "ephemeralProfileHint": "Isolated per-session browser directory; cookies and site data are deleted when AI browser turns off.",
+  "ephemeralProfileOption": "Ephemeral Sandbox (Temporary)",
+  "ephemeralProfileShort": "Ephemeral",
+  "namedProfileHint": "Shares persistent cookies and logins with Browser Sessions and File Panel tabs bound to this container; the AI can also switch profiles via browser_profile.",
+  "profileLabel": "Browser profile / container",
+  "profilePickerTip": "Switch AI browser profile / login container",
+  "settingsDefaultProfileBadge": "Default: {{name}}",
+  "settingsProfilesHint_one": "{{count}} container saved on this host · Shared across Browser Sessions, File Panel tabs, and AI Browser",
+  "settingsProfilesHint_other": "{{count}} containers saved on this host · Shared across Browser Sessions, File Panel tabs, and AI Browser",
+  "settingsProfilesLabel": "Browser Profiles & Logins",
+  "settingsProfilesNoneDefault": "(Ephemeral sandbox by default)"
 }

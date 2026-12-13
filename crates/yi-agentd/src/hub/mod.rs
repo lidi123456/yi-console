@@ -1022,7 +1022,12 @@ impl Hub {
             } else {
                 info.queue_paused.take().or_else(|| Some("restart".to_string()))
             };
-            if info.computer_use || info.browser_use { info.computer_use = false; info.browser_use = false; let _ = self.store.save_session(&info); }
+            if info.computer_use || info.browser_use || info.browser_profile_id.is_some() {
+                info.computer_use = false;
+                info.browser_use = false;
+                info.browser_profile_id = None;
+                let _ = self.store.save_session(&info);
+            }
             info.last_seq = self.store.max_seq(&info.id).unwrap_or(info.last_seq);
             if !info.tool.has_process() {
                 // Files sessions have no process: always idle
@@ -1093,17 +1098,102 @@ impl Hub {
         v
     }
 
+    /// One-shot startup migration retiring the legacy single global `browser/profiles/persistent` folder into a named
+    /// `browser_profiles` container (marked `is_default` when `settings.browser.persistent_profile` was enabled).
+    pub fn migrate_legacy_persistent_profile(&self) {
+        const META_KEY: &str = "browser.migrated_persistent_profile_v1";
+        if self.store.meta_get(META_KEY).ok().flatten().as_deref() == Some("1") {
+            return;
+        }
+        let was_enabled = self.settings.read().unwrap().browser.persistent_profile;
+        let candidate_id = format!("bp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let migrated_disk = crate::browser::migrate_legacy_persistent_dir(&candidate_id).unwrap_or(false);
+        if migrated_disk || was_enabled {
+            let has_default = self.store.default_browser_profile().ok().flatten().is_some();
+            if migrated_disk {
+                let now = now_ms();
+                let prof = BrowserProfile {
+                    id: candidate_id,
+                    name: "Saved Logins".to_string(),
+                    color: "blue".to_string(),
+                    is_default: was_enabled && !has_default,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let _ = self.store.save_browser_profile(&prof);
+            } else if was_enabled && !has_default {
+                if let Ok(mut existing) = self.store.list_browser_profiles() {
+                    if let Some(first) = existing.first_mut() {
+                        first.is_default = true;
+                        let _ = self.store.save_browser_profile(first);
+                    }
+                }
+            }
+            if was_enabled {
+                let _guard = self.settings_write.lock().unwrap();
+                let mut next = self.settings.read().unwrap().clone();
+                if next.browser.persistent_profile {
+                    next.browser.persistent_profile = false;
+                    let _ = crate::settings::save(&next);
+                    *self.settings.write().unwrap() = next;
+                }
+            }
+        }
+        let _ = self.store.meta_set(META_KEY, "1");
+    }
+
+    pub(crate) fn set_session_browser_profile(&self, sid: &str, profile_id: Option<String>) {
+        if let Ok(rt) = self.get(sid) {
+            self.persist_info_best_effort(&rt, |info| {
+                if info.browser_profile_id == profile_id {
+                    return false;
+                }
+                info.browser_profile_id = profile_id.clone();
+                true
+            });
+        }
+    }
+
+    fn resolve_ai_browser_profile(&self, requested: Option<&str>) -> Result<Option<BrowserProfile>> {
+        match requested.map(str::trim) {
+            Some(raw) if matches!(raw.to_ascii_lowercase().as_str(), "ephemeral" | "sandbox" | "temp" | "temporary" | "none") => {
+                Ok(None)
+            }
+            Some(pid) if !pid.is_empty() => {
+                if !crate::browser::is_safe_profile_id(pid) {
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "browser.invalidProfileId",
+                        "Invalid container ID",
+                    )
+                    .into());
+                }
+                let prof = self.store.get_browser_profile(pid)?.ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "browser.profileNotFound",
+                        format!("Browser container not found: {pid}"),
+                    )
+                    .param("id", pid)
+                })?;
+                Ok(Some(prof))
+            }
+            _ => self.store.default_browser_profile(),
+        }
+    }
+
     /// Kill, delete, /clear and mode switches end computer use and the AI browser
     fn revoke_desktop(&self, sid: &str) {
         let _ = self.desktop.change(sid, "stop");
         let _ = self.browsers.change(sid, "stop");
         if let Ok(rt) = self.get(sid) {
             self.persist_info_best_effort(&rt, |info| {
-                if !info.computer_use && !info.browser_use {
+                if !info.computer_use && !info.browser_use && info.browser_profile_id.is_none() {
                     return false;
                 }
                 info.computer_use = false;
                 info.browser_use = false;
+                info.browser_profile_id = None;
                 true
             });
         }
@@ -1113,10 +1203,11 @@ impl Hub {
         let _ = self.browsers.change(sid, "stop");
         if let Ok(rt) = self.get(sid) {
             self.persist_info_best_effort(&rt, |info| {
-                if !info.browser_use {
+                if !info.browser_use && info.browser_profile_id.is_none() {
                     return false;
                 }
                 info.browser_use = false;
+                info.browser_profile_id = None;
                 true
             });
         }
@@ -1124,19 +1215,71 @@ impl Hub {
 
     /// `browserUse.status`
     pub fn browser_status(&self, sid: Option<&str>) -> Value {
-        self.browsers.status(sid, &self.settings.read().unwrap())
+        let mut st = self.browsers.status(sid, &self.settings.read().unwrap());
+        if let Some(pid) = st["profileId"].as_str().map(str::to_string) {
+            if let Ok(Some(prof)) = self.store.get_browser_profile(&pid) {
+                st["profileName"] = json!(prof.name);
+                st["profileColor"] = json!(prof.color);
+            }
+        }
+        if let Ok(Some(def)) = self.store.default_browser_profile() {
+            st["defaultProfileId"] = json!(def.id);
+            st["defaultProfileName"] = json!(def.name);
+            st["defaultProfileColor"] = json!(def.color);
+        }
+        st
     }
 
-    /// `session.browserUse`: enable / stop / pause / resume. For AI sessions this toggles `yi_browser`; for `ToolKind::Browser`
-    /// sessions in CDP mode it controls the persistent container Chrome directly.
+    /// `session.browserUse`: enable / stop / pause / resume / setProfile. For AI sessions this toggles `yi_browser`; for
+    /// `ToolKind::Browser` sessions and File Panel CDP views (`fpweb-...`) it controls the persistent container Chrome directly.
     pub async fn browser_use(self: &Arc<Self>, sid: &str, action: &str, p: &Value) -> Result<Value> {
+        let settings = self.settings.read().unwrap().clone();
+        if crate::browser::is_panel_view_id(sid) {
+            if matches!(action, "stop" | "disable") {
+                self.browsers.close_container_slot(sid).await;
+                return Ok(self.browser_status(Some(sid)));
+            }
+            if let Some(pid) = p["profileId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !crate::browser::is_safe_profile_id(pid) {
+                    return Err(AppError::coded(error_codes::INVALID_PARAMS, "browser.invalidProfileId", "Invalid container ID").into());
+                }
+                if self.store.get_browser_profile(pid)?.is_none() {
+                    return Err(AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "browser.profileNotFound",
+                        format!("Browser container not found: {pid}"),
+                    )
+                    .param("id", pid)
+                    .into());
+                }
+                self.browsers.configure_panel_view(sid, pid, &settings)?;
+            }
+            match action {
+                "start" => self.browsers.start(sid, &settings).await?,
+                "size" => self.browsers.view_size(sid, p, &settings).await?,
+                "zoom" => self.browsers.view_zoom(sid, p["zoom"].as_f64().unwrap_or(1.0), &settings).await?,
+                "open" | "back" | "forward" | "reload" | "tab" | "new" | "close" | "select" | "syncTabs" => {
+                    self.browsers.navigate(sid, action, p, &settings).await?;
+                }
+                "headed" | "headless" => self.browsers.restart(sid, action == "headless", &settings).await?,
+                _ => {
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "browser.unknownCommand",
+                        "Unknown browser control command",
+                    )
+                    .into());
+                }
+            }
+            return Ok(self.browser_status(Some(sid)));
+        }
+
         let rt = self.get(sid)?;
         let info = rt.info.lock().unwrap().clone();
         let is_browser_session = info.tool == ToolKind::Browser;
         if !is_browser_session && (info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool)) {
             return Err(AppError::unsupported("browser.chatModeOnly", "AI Browser is only supported in AI chat mode").into());
         }
-        let settings = self.settings.read().unwrap().clone();
         if is_browser_session {
             let meta = info
                 .browser
@@ -1195,21 +1338,63 @@ impl Hub {
             }
             return Ok(self.browser_status(Some(sid)));
         }
-        if action == "enable" {
+        if action == "setProfile" {
+            let target_prof = self.resolve_ai_browser_profile(p["profileId"].as_str())?;
+            if self.browsers.enabled(sid) {
+                self.browsers
+                    .switch_profile(
+                        sid,
+                        target_prof.as_ref().map(|x| x.id.as_str()),
+                        target_prof.as_ref().map(|x| x.name.as_str()),
+                        &settings,
+                    )
+                    .await?;
+                self.persist_info(&rt, |info| {
+                    info.browser_use = true;
+                    info.browser_profile_id = target_prof.as_ref().map(|x| x.id.clone());
+                    true
+                })?;
+                if let Some(url) = p["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    self.browsers.navigate(sid, "open", &json!({ "url": url }), &settings).await?;
+                }
+                return Ok(self.browser_status(Some(sid)));
+            }
+            // Fall through to enable when not yet enabled
+        }
+        if action == "enable" || action == "setProfile" {
             if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission {
                 return Err(AppError::busy("browser.stopReplyFirst", "Stop the current reply before enabling AI Browser").into());
             }
-            self.browsers.configure(sid, &settings)?;
-        } else {
-            self.browsers.change(sid, action)?;
+            let target_prof = self.resolve_ai_browser_profile(p["profileId"].as_str())?;
+            self.browsers.configure_with_profile(
+                sid,
+                target_prof.as_ref().map(|x| x.id.as_str()),
+                &settings,
+            )?;
+            let active_pid = target_prof.map(|x| x.id);
+            self.persist_info(&rt, |info| {
+                info.browser_use = self.browsers.enabled(sid);
+                info.browser_profile_id = if info.browser_use { active_pid.clone() } else { None };
+                true
+            })?;
+            if let Err(error) = self.relaunch(&rt) {
+                self.revoke_browser(sid);
+                return Err(error);
+            }
+            if let Some(url) = p["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                self.browsers.navigate(sid, "open", &json!({ "url": url }), &settings).await?;
+            }
+            self.desktop_event(sid, EventBody::BrowserUse { action_id: uuid::Uuid::new_v4().to_string(), tool: "enable".into(), status: "control".into(), message: String::new(), duration_ms: 0, url: String::new(), images: vec![] });
+            return Ok(self.browser_status(Some(sid)));
         }
+        self.browsers.change(sid, action)?;
+        let still_enabled = self.browsers.enabled(sid);
+        let active_pid = if still_enabled { self.browsers.session_profile_id(sid) } else { None };
         self.persist_info(&rt, |info| {
-            info.browser_use = self.browsers.enabled(sid);
+            info.browser_use = still_enabled;
+            info.browser_profile_id = active_pid.clone();
             true
         })?;
-        if action == "enable" {
-            if let Err(error) = self.relaunch(&rt) { self.revoke_browser(sid); return Err(error); }
-        }
         self.desktop_event(sid, EventBody::BrowserUse { action_id: uuid::Uuid::new_v4().to_string(), tool: action.into(), status: "control".into(), message: String::new(), duration_ms: 0, url: String::new(), images: vec![] });
         Ok(self.browser_status(Some(sid)))
     }
@@ -1670,6 +1855,7 @@ impl Hub {
                 return Err(e);
             }
         }
+        let mut initial_ai_profile_id: Option<String> = None;
         if p.browser_use {
             let settings = self.settings.read().unwrap().clone();
             let res = if let Some(parent) = side_parent.as_ref().filter(|par| par.tool == ToolKind::Browser) {
@@ -1684,12 +1870,20 @@ impl Hub {
                     )
                     .into())
                 } else {
+                    initial_ai_profile_id = Some(meta.profile_id.clone());
                     self.browsers
                         .configure_container(&parent.id, &meta.profile_id, &settings)
                         .and_then(|_| self.browsers.configure_shared(&id, &parent.id, &settings))
                 }
             } else {
-                self.browsers.configure(&id, &settings)
+                match self.resolve_ai_browser_profile(p.browser_profile_id.as_deref()) {
+                    Ok(prof) => {
+                        initial_ai_profile_id = prof.as_ref().map(|x| x.id.clone());
+                        self.browsers
+                            .configure_with_profile(&id, prof.as_ref().map(|x| x.id.as_str()), &settings)
+                    }
+                    Err(e) => Err(e),
+                }
             };
             if let Err(e) = res {
                 let _ = self.desktop.change(&id, "stop");
@@ -1734,6 +1928,7 @@ impl Hub {
                     id: pid.clone(),
                     name,
                     color,
+                    is_default: false,
                     created_at: now,
                     updated_at: now,
                 };
@@ -1830,6 +2025,7 @@ impl Hub {
             limit_hits: 0,
             computer_use: p.computer_use,
             browser_use: p.browser_use,
+            browser_profile_id: initial_ai_profile_id,
             pending: None,
             turn: None,
             bot: p.bot.clone(),
@@ -3753,16 +3949,10 @@ impl Hub {
         );
         if let Some(meta) = browser_meta {
             if delete_profile || !meta.persist {
-                let still_referenced = self
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .any(|other| other.info.lock().unwrap().browser.as_ref().is_some_and(|b| b.profile_id == meta.profile_id));
+                let still_referenced = self.is_profile_referenced_excluding(&meta.profile_id, Some(id));
                 if !still_referenced {
                     let _ = self.store.delete_browser_profile(&meta.profile_id);
-                    let pid = meta.profile_id;
-                    std::thread::spawn(move || crate::browser::remove_container_dir(&pid));
+                    self.browsers.evict_and_remove_profile_dir(&meta.profile_id);
                 }
             }
         } else {
@@ -4039,6 +4229,7 @@ impl Hub {
             limit_hits: 0,
             computer_use: false,
             browser_use: false,
+            browser_profile_id: None,
             pending: None,
             turn: None,
             bot: None,
@@ -4321,19 +4512,112 @@ impl Hub {
             return false;
         };
         let settings = self.settings.read().unwrap().clone();
-        self.browsers.configure_container(&parent.id, &meta.profile_id, &settings).is_ok()
-            && self.browsers.configure_shared(&info.id, &parent.id, &settings).is_ok()
+        let ok = self.browsers.configure_container(&parent.id, &meta.profile_id, &settings).is_ok()
+            && self.browsers.configure_shared(&info.id, &parent.id, &settings).is_ok();
+        if ok {
+            let target_pid = Some(meta.profile_id.clone());
+            if let Ok(crt) = self.get(&info.id) {
+                self.persist_info_best_effort(&crt, |ci| {
+                    if ci.browser_use && ci.browser_profile_id == target_pid {
+                        return false;
+                    }
+                    ci.browser_use = true;
+                    ci.browser_profile_id = target_pid.clone();
+                    true
+                });
+            }
+        }
+        ok
+    }
+
+    /// Collect session IDs of all live `ToolKind::Browser` parent sessions so shared Ask AI Copilot
+    /// `side_chat` children are not double-counted or treated as independent profile consumers.
+    fn live_browser_session_ids(&self, rts: &[Arc<SessionRt>]) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        for rt in rts {
+            if rt.deleted.load(Ordering::Acquire) {
+                continue;
+            }
+            let i = rt.info.lock().unwrap();
+            if i.tool == ToolKind::Browser || i.browser.is_some() {
+                ids.insert(i.id.clone());
+            }
+        }
+        ids
+    }
+
+    /// Whether any session (Browser session or AI session via `browser_profile_id`) or active browser grant
+    /// (such as a File Panel `fpweb-*` CDP tab) other than `excluding_sid` (and its child sessions) references `profile_id`.
+    pub fn is_profile_referenced_excluding(&self, profile_id: &str, excluding_sid: Option<&str>) -> bool {
+        let rts: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let browser_parents = self.live_browser_session_ids(&rts);
+        for other in rts {
+            if other.deleted.load(Ordering::Acquire) {
+                continue;
+            }
+            let i = other.info.lock().unwrap();
+            if excluding_sid.is_some_and(|ex| i.id == ex || i.parent_id.as_deref() == Some(ex)) {
+                continue;
+            }
+            if i.side_chat && i.parent_id.as_ref().is_some_and(|p| browser_parents.contains(p)) {
+                continue;
+            }
+            if i.browser.as_ref().is_some_and(|b| b.profile_id == profile_id)
+                || i.browser_profile_id.as_deref() == Some(profile_id)
+            {
+                return true;
+            }
+        }
+        self.browsers.has_grants_for_profile_excluding(profile_id, excluding_sid)
+    }
+
+    /// Async pre-delete cleanup for `SESSION_DELETE`: closes the session's browser scope and, when deleting an
+    /// unreferenced container (`delete_profile || !meta.persist`), shuts down its `ProfileHost` Chrome before disk removal.
+    pub async fn prepare_session_delete(&self, sid: &str, delete_profile: bool) {
+        let browser_meta = self
+            .get(sid)
+            .ok()
+            .and_then(|rt| rt.info.lock().unwrap().browser.clone());
+        if let Some(meta) = browser_meta {
+            self.browsers.close_container_slot(sid).await;
+            if (delete_profile || !meta.persist)
+                && !self.is_profile_referenced_excluding(&meta.profile_id, Some(sid))
+            {
+                self.browsers.close_profile_slots(&meta.profile_id).await;
+            }
+        }
+    }
+
+    fn count_profile_consumers(&self) -> HashMap<String, u32> {
+        let rts: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let browser_parents = self.live_browser_session_ids(&rts);
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut counted_sids: HashSet<String> = HashSet::new();
+        for rt in rts {
+            if rt.deleted.load(Ordering::Acquire) {
+                continue;
+            }
+            let i = rt.info.lock().unwrap();
+            if let Some(b) = &i.browser {
+                *counts.entry(b.profile_id.clone()).or_default() += 1;
+                counted_sids.insert(i.id.clone());
+            } else if i.side_chat && i.parent_id.as_ref().is_some_and(|p| browser_parents.contains(p)) {
+                // Shared Ask AI Copilot side chat follows its parent Browser session (matches `active_profile_counts` skipping `g.shared`).
+                counted_sids.insert(i.id.clone());
+            } else if let Some(pid) = &i.browser_profile_id {
+                *counts.entry(pid.clone()).or_default() += 1;
+                counted_sids.insert(i.id.clone());
+            }
+        }
+        for (pid, n) in self.browsers.active_profile_counts(&counted_sids) {
+            *counts.entry(pid).or_default() += n;
+        }
+        counts
     }
 
     pub fn list_browser_profiles(&self) -> Result<Vec<BrowserProfileView>> {
         let profiles = self.store.list_browser_profiles()?;
-        let rts: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
-        let mut counts: HashMap<String, u32> = HashMap::new();
-        for rt in rts {
-            if let Some(b) = &rt.info.lock().unwrap().browser {
-                *counts.entry(b.profile_id.clone()).or_default() += 1;
-            }
-        }
+        let counts = self.count_profile_consumers();
         Ok(profiles
             .into_iter()
             .map(|profile| {
@@ -4361,6 +4645,7 @@ impl Hub {
                 format!("Container {count}")
             });
         let color = normalize_browser_color(p["color"].as_str());
+        let is_default = p["isDefault"].as_bool().unwrap_or(false);
         if let Some(src) = p["cloneFrom"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             if !crate::browser::is_safe_profile_id(src) || self.store.get_browser_profile(src)?.is_none() {
                 return Err(AppError::coded(
@@ -4373,7 +4658,7 @@ impl Hub {
             }
             crate::browser::clone_container_dir(src, &id)?;
         }
-        let profile = BrowserProfile { id: id.clone(), name, color, created_at: now, updated_at: now };
+        let profile = BrowserProfile { id: id.clone(), name, color, is_default, created_at: now, updated_at: now };
         self.store.save_browser_profile(&profile)?;
         let cdp_size_bytes = crate::browser::dir_size_bytes(&crate::browser::container_dir(&id));
         Ok(BrowserProfileView { profile, session_count: 0, cdp_size_bytes })
@@ -4401,11 +4686,13 @@ impl Hub {
         if let Some(color) = p["color"].as_str() {
             profile.color = normalize_browser_color(Some(color));
         }
+        if let Some(def) = p["isDefault"].as_bool() {
+            profile.is_default = def;
+        }
         profile.updated_at = now_ms();
         self.store.save_browser_profile(&profile)?;
 
         let rts: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
-        let mut count = 0u32;
         for rt in rts {
             let matches = rt
                 .info
@@ -4415,7 +4702,6 @@ impl Hub {
                 .as_ref()
                 .is_some_and(|b| b.profile_id == id);
             if matches {
-                count += 1;
                 self.persist_info_best_effort(&rt, |info| {
                     if let Some(b) = &mut info.browser {
                         b.profile_name = profile.name.clone();
@@ -4430,6 +4716,7 @@ impl Hub {
                 });
             }
         }
+        let count = self.count_profile_consumers().get(id).copied().unwrap_or(0);
         let cdp_size_bytes = crate::browser::dir_size_bytes(&crate::browser::container_dir(id));
         Ok(BrowserProfileView { profile, session_count: count, cdp_size_bytes })
     }
@@ -4438,27 +4725,45 @@ impl Hub {
         if !crate::browser::is_safe_profile_id(id) {
             return Err(AppError::coded(error_codes::INVALID_PARAMS, "browser.invalidProfileId", "Invalid container ID").into());
         }
-        let refs: Vec<String> = self
-            .sessions
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|rt| {
-                let i = rt.info.lock().unwrap();
-                i.browser.as_ref().is_some_and(|b| b.profile_id == id).then(|| i.id.clone())
-            })
-            .collect();
-        if !refs.is_empty() && !force {
+        let total_in_use = self.count_profile_consumers().get(id).copied().unwrap_or(0) as usize;
+        let all_rts: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let browser_parents = self.live_browser_session_ids(&all_rts);
+        let mut refs: Vec<String> = Vec::new();
+        let mut ai_bound: Vec<Arc<SessionRt>> = Vec::new();
+        for rt in all_rts {
+            if rt.deleted.load(Ordering::Acquire) {
+                continue;
+            }
+            let i = rt.info.lock().unwrap();
+            if i.browser.as_ref().is_some_and(|b| b.profile_id == id) {
+                refs.push(i.id.clone());
+            } else if !(i.side_chat && i.parent_id.as_ref().is_some_and(|p| browser_parents.contains(p)))
+                && i.browser_profile_id.as_deref() == Some(id)
+            {
+                drop(i);
+                ai_bound.push(rt);
+            }
+        }
+        let active_refs = total_in_use.max(refs.len() + ai_bound.len());
+        if active_refs > 0 && !force {
             return Err(AppError::coded(
                 error_codes::CONFLICT,
                 "browser.profileInUse",
                 format!(
-                    "{} browser session(s) are using this container; delete or switch them first",
-                    refs.len()
+                    "{active_refs} browser session(s) are using this container; delete or switch them first"
                 ),
             )
-            .param("count", refs.len())
+            .param("count", active_refs)
             .into());
+        }
+        let settings = self.settings.read().unwrap().clone();
+        for rt in ai_bound {
+            let sid = rt.info.lock().unwrap().id.clone();
+            let _ = self.browsers.switch_profile(&sid, None, None, &settings).await;
+            self.persist_info_best_effort(&rt, |info| {
+                info.browser_profile_id = None;
+                true
+            });
         }
         self.browsers.close_profile_slots(id).await;
         for sid in refs {
@@ -4594,11 +4899,13 @@ impl Hub {
                     };
                     let ci_mode = crt.info.lock().unwrap().mode;
                     self.retire_idle_process(&cid, &crt, ci_mode);
+                    let next_pid = enabled.then(|| target_profile_id.clone());
                     self.persist_info_best_effort(&crt, |ci| {
-                        if ci.browser_use == enabled {
+                        if ci.browser_use == enabled && ci.browser_profile_id == next_pid {
                             return false;
                         }
                         ci.browser_use = enabled;
+                        ci.browser_profile_id = next_pid.clone();
                         true
                     });
                 }
@@ -4632,20 +4939,42 @@ impl Hub {
     }
 
     pub async fn browser_session_cookies(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
-        let info = self.info(sid)?;
-        if info.tool != ToolKind::Browser {
-            return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
-        }
-        let meta = info
-            .browser
-            .as_ref()
-            .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
         let settings = self.settings.read().unwrap().clone();
-        self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
-        self.browsers.session_cookies(sid, p, &settings).await
+        if let Some(pid) = p["profileId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return self.browsers.profile_cookies(pid, p, &settings).await;
+        }
+        if crate::browser::is_panel_view_id(sid) {
+            return self.browsers.session_cookies(sid, p, &settings).await;
+        }
+        let info = self.info(sid)?;
+        if info.tool == ToolKind::Browser {
+            let meta = info
+                .browser
+                .as_ref()
+                .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
+            self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
+            return self.browsers.session_cookies(sid, p, &settings).await;
+        }
+        if self.browsers.enabled(sid) {
+            return self.browsers.session_cookies(sid, p, &settings).await;
+        }
+        Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into())
     }
 
     pub async fn browser_session_clear_data(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
+        let cookies = p["cookies"].as_bool().unwrap_or(false);
+        let cache = p["cache"].as_bool().unwrap_or(false);
+        if let Some(pid) = p["profileId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            self.browsers.session_clear_data(sid, pid, cookies, cache).await?;
+            return Ok(json!({ "ok": true }));
+        }
+        if crate::browser::is_panel_view_id(sid) {
+            let pid = self.browsers.session_profile_id(sid).ok_or_else(|| {
+                AppError::i18n("browser.missingProfileConfig", "Browser view is missing container configuration")
+            })?;
+            self.browsers.session_clear_data(sid, &pid, cookies, cache).await?;
+            return Ok(json!({ "ok": true }));
+        }
         let info = self.info(sid)?;
         if info.tool != ToolKind::Browser {
             return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
@@ -4654,8 +4983,6 @@ impl Hub {
             .browser
             .as_ref()
             .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
-        let cookies = p["cookies"].as_bool().unwrap_or(false);
-        let cache = p["cache"].as_bool().unwrap_or(false);
         self.browsers
             .session_clear_data(sid, &meta.profile_id, cookies, cache)
             .await?;
@@ -4663,26 +4990,40 @@ impl Hub {
     }
 
     pub async fn browser_session_downloads(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
-        let info = self.info(sid)?;
-        if info.tool != ToolKind::Browser {
-            return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
+        if let Some(pid) = p["profileId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return self.browsers.session_downloads(sid, Some(pid), p).await;
         }
-        let pid = info.browser.as_ref().map(|b| b.profile_id.clone());
+        if crate::browser::is_panel_view_id(sid) {
+            let pid = self.browsers.session_profile_id(sid);
+            return self.browsers.session_downloads(sid, pid.as_deref(), p).await;
+        }
+        let info = self.info(sid)?;
+        if info.tool == ToolKind::Browser {
+            let pid = info.browser.as_ref().map(|b| b.profile_id.clone());
+            return self.browsers.session_downloads(sid, pid.as_deref(), p).await;
+        }
+        let pid = self.browsers.session_profile_id(sid);
         self.browsers.session_downloads(sid, pid.as_deref(), p).await
     }
 
     pub async fn browser_session_devtools(self: &Arc<Self>, sid: &str) -> Result<Value> {
-        let info = self.info(sid)?;
-        if info.tool != ToolKind::Browser {
-            return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
-        }
-        let meta = info
-            .browser
-            .as_ref()
-            .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
         let settings = self.settings.read().unwrap().clone();
-        self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
-        self.browsers.session_devtools(sid, &settings).await
+        if crate::browser::is_panel_view_id(sid) {
+            return self.browsers.session_devtools(sid, &settings).await;
+        }
+        let info = self.info(sid)?;
+        if info.tool == ToolKind::Browser {
+            let meta = info
+                .browser
+                .as_ref()
+                .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
+            self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
+            return self.browsers.session_devtools(sid, &settings).await;
+        }
+        if self.browsers.enabled(sid) {
+            return self.browsers.session_devtools(sid, &settings).await;
+        }
+        Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into())
     }
 
     pub fn list_browser_bookmarks(&self) -> Result<Vec<BrowserBookmark>> {

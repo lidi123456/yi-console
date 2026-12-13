@@ -201,5 +201,13 @@
   "cancelDownload": "Cancel download",
   "downloadCanceledToast": "Download canceled: {{name}}",
   "openExecutableConfirmTitle": "Open executable or script file?",
-  "openExecutableConfirmMsg": "\"{{name}}\" is an executable or script file. Open it only if you trust its source."
+  "openExecutableConfirmMsg": "\"{{name}}\" is an executable or script file. Open it only if you trust its source.",
+  "defaultBadge": "Default",
+  "setAsDefault": "Set as default container",
+  "unsetDefault": "Clear default container",
+  "defaultProfileSet": "Set \"{{name}}\" as the default browser container",
+  "defaultProfileCleared": "Cleared default browser container",
+  "manageContainersMenu": "Manage Browser Containers…",
+  "profileOptionDefault": "{{name}} (Default)",
+  "engineCdpShort": "CDP"
 }

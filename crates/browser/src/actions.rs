@@ -271,7 +271,8 @@ impl Browser {
     /// one shows up
     pub(crate) async fn input(&self, tab: &Tab, method: &str, params: Value) -> Result<bool> {
         let rx = self.cdp().send(Some(&tab.session), method, params)?;
-        let opened = self.wait_until(Duration::from_secs(20), |st| st.dialog.is_some());
+        let scope = self.scope.clone();
+        let opened = self.wait_until(Duration::from_secs(20), |st| st.dialog_in(&scope).is_some());
         tokio::select! {
             r = rx => match r {
                 Ok(Ok(_)) => Ok(false),
@@ -303,8 +304,9 @@ impl Browser {
         }
         {
             let mut st = self.state();
-            let clicks = st.pointer.as_ref().map(|p| p.clicks).unwrap_or(0) + u64::from(kind == "mousePressed");
-            st.pointer = Some(crate::view::Pointer { tab: tab.target_id.clone(), x, y, clicks });
+            let sc = st.scope_mut(&self.scope);
+            let clicks = sc.pointer.as_ref().map(|p| p.clicks).unwrap_or(0) + u64::from(kind == "mousePressed");
+            sc.pointer = Some(crate::view::Pointer { tab: tab.target_id.clone(), x, y, clicks });
         }
         self.inner.bump();
         self.input(tab, "Input.dispatchMouseEvent", p).await
@@ -414,7 +416,7 @@ impl Browser {
     /// Where the current tab is, to tell what an action changed
     fn mark(&self) -> Mark {
         let st = self.state();
-        match st.current_tab() {
+        match st.current_tab_in(&self.scope) {
             Some(t) => Mark { tab: t.target_id.clone(), url: t.url.clone(), navs: t.navs },
             None => Mark::default(),
         }
@@ -597,7 +599,8 @@ impl Browser {
             _ => "load",
         };
         let target = self.current()?.target_id;
-        self.wait_until(timeout, |st| st.dialog.is_some() || st.tab(&target).is_none_or(|t| t.lifecycle.contains(name))).await
+        let scope = self.scope.clone();
+        self.wait_until(timeout, |st| st.dialog_in(&scope).is_some() || st.tab(&target).is_none_or(|t| t.lifecycle.contains(name))).await
     }
 
     pub async fn open(&self, url: &str) -> Result<String> {
@@ -606,7 +609,7 @@ impl Browser {
         self.check_allowed(&u)?;
         // A crashed page can still be navigated away from
         let tab = self.current_raw()?;
-        self.state().tab_gone = None;
+        self.state().scope_mut(&self.scope).tab_gone = None;
         let r = self.cdp().call(Some(&tab.session), "Page.navigate", json!({"url": u})).await?;
         if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
             bail!("Failed to open {u}: {e}{}", nav_hint(e, &u));
@@ -662,15 +665,18 @@ impl Browser {
                     }
                     _ => "about:blank".into(),
                 };
-                let r = self.cdp().call(None, "Target.createTarget", json!({"url": "about:blank"})).await?;
-                let target = r["targetId"].as_str().unwrap_or("").to_string();
+                let target = self.inner.create_target_in_scope(&self.scope).await?;
                 self.wait_until(Duration::from_secs(10), |st| st.tab(&target).is_some()).await?;
                 {
                     let mut st = self.state();
-                    st.current = Some(target.clone());
-                    st.tab_gone = None;
+                    if let Some(t) = st.tabs.iter_mut().find(|t| t.target_id == target) {
+                        t.scope = self.scope.clone();
+                    }
+                    let sc = st.scope_mut(&self.scope);
+                    sc.current = Some(target.clone());
+                    sc.tab_gone = None;
                     // Opened by the model itself: no "new tab" note
-                    st.notes.retain(|n| !n.starts_with(crate::browser::NEW_TAB_NOTE_PREFIX));
+                    sc.notes.retain(|n| !n.starts_with(crate::browser::NEW_TAB_NOTE_PREFIX));
                 }
                 self.inner.bump();
                 if u != "about:blank" {
@@ -679,12 +685,19 @@ impl Browser {
             }
             "select" | "close" => {
                 let id = id.ok_or_else(|| anyhow!("Missing tab id"))?;
-                let target = self.state().tabs.iter().find(|t| t.id == id).map(|t| t.target_id.clone()).ok_or_else(|| anyhow!("Tab {id} not found"))?;
+                let target = self
+                    .state()
+                    .tabs
+                    .iter()
+                    .find(|t| t.scope == self.scope && t.id == id)
+                    .map(|t| t.target_id.clone())
+                    .ok_or_else(|| anyhow!("Tab {id} not found"))?;
                 if action == "select" {
                     {
                         let mut st = self.state();
-                        st.current = Some(target.clone());
-                        st.tab_gone = None;
+                        let sc = st.scope_mut(&self.scope);
+                        sc.current = Some(target.clone());
+                        sc.tab_gone = None;
                     }
                     self.inner.bump();
                     let _ = self.cdp().call(None, "Target.activateTarget", json!({"targetId": target})).await;
@@ -692,13 +705,13 @@ impl Browser {
                         return Ok(format!("{}\n{note}", self.tab_text()));
                     }
                 } else {
-                    if self.state().tabs.len() == 1 {
+                    if self.state().tabs.iter().filter(|t| t.scope == self.scope).count() <= 1 {
                         bail!("Cannot close the last remaining tab");
                     }
                     self.cdp().call(None, "Target.closeTarget", json!({"targetId": target})).await?;
                     let _ = self.wait_until(Duration::from_secs(5), |st| st.tab(&target).is_none()).await;
                     // Closed by the AI itself: it knows
-                    self.state().tab_gone = None;
+                    self.state().scope_mut(&self.scope).tab_gone = None;
                 }
             }
             "list" => {}
@@ -713,7 +726,7 @@ impl Browser {
         let (session, crashed, dialog) = {
             let st = self.state();
             let t = st.tab(target)?;
-            (t.session.clone(), t.crashed, st.dialog.as_ref().is_some_and(|d| d.session == t.session))
+            (t.session.clone(), t.crashed, st.dialogs.contains_key(target) || st.dialogs.values().any(|d| d.session == t.session))
         };
         if dialog {
             return None;
@@ -811,7 +824,8 @@ impl Browser {
         if let Some(pattern) = &a.url {
             let target = self.current()?.target_id;
             let p = pattern.clone();
-            self.wait_until(timeout, |st| st.dialog.is_some() || st.tab(&target).is_some_and(|t| url_matches(&p, &t.url))).await.map_err(|_| anyhow!("Timed out waiting for URL matching {pattern}; current URL is {}", self.current_url()))?;
+            let scope = self.scope.clone();
+            self.wait_until(timeout, |st| st.dialog_in(&scope).is_some() || st.tab(&target).is_some_and(|t| url_matches(&p, &t.url))).await.map_err(|_| anyhow!("Timed out waiting for URL matching {pattern}; current URL is {}", self.current_url()))?;
             self.no_dialog()?;
             return Ok(format!("URL is now {}", self.current_url()));
         }
@@ -877,8 +891,8 @@ impl Browser {
 
     pub fn console(&self, level: Option<&str>, limit: usize, clear: bool) -> Result<String> {
         let mut st = self.state();
-        let cur = st.current.clone().ok_or_else(|| anyhow!("No open tabs"))?;
-        let tab = st.tabs.iter_mut().find(|t| t.target_id == cur).ok_or_else(|| anyhow!("No open tabs"))?;
+        let cur = st.scopes.get(&self.scope).and_then(|s| s.current.clone()).ok_or_else(|| anyhow!("No open tabs"))?;
+        let tab = st.tabs.iter_mut().find(|t| t.target_id == cur && t.scope == self.scope).ok_or_else(|| anyhow!("No open tabs"))?;
         let lines: Vec<&String> = tab
             .console
             .iter()
@@ -915,8 +929,9 @@ impl Browser {
             p["promptText"] = json!(t);
         }
         let before = self.mark();
+        let sess = d.session.clone();
         self.cdp().call(Some(&d.session), "Page.handleJavaScriptDialog", p).await?;
-        let _ = self.wait_until(Duration::from_secs(5), |st| st.dialog.is_none()).await;
+        let _ = self.wait_until(Duration::from_secs(5), |st| !st.dialogs.values().any(|x| x.session == sess)).await;
         Ok(format!("{} {} dialog{}", if accept { "Accepted" } else { "Dismissed" }, d.kind, self.after_action(&before).await))
     }
 
@@ -931,7 +946,7 @@ impl Browser {
         self.no_dialog()?;
         let tab = self.current()?;
         // Screenshots stay at CSS pixel size (the live view renders at 2x) unless the AI set a device scale
-        let shrink = if self.state().emulation.scale.is_some() {
+        let shrink = if self.state().scopes.get(&self.scope).and_then(|s| s.emulation.scale).is_some() {
             1.0
         } else {
             let d = self.eval(&tab.session, "devicePixelRatio").await.ok().and_then(|v| v.as_f64()).unwrap_or(1.0);
@@ -996,7 +1011,7 @@ impl Browser {
     pub fn shot_changed(&self, scope: &str, png: &[u8]) -> bool {
         let digest = format!("{:x}", md5::compute(png));
         let mut st = self.state();
-        let Some(cur) = st.current.clone() else { return true };
+        let Some(cur) = st.scopes.get(&self.scope).and_then(|s| s.current.clone()) else { return true };
         let Some(tab) = st.tabs.iter_mut().find(|t| t.target_id == cur) else { return true };
         tab.shots.insert(scope.to_string(), digest.clone()) != Some(digest)
     }

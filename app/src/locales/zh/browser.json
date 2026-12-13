@@ -26,5 +26,8 @@
   "theHostFallback": "主机",
   "back": "后退",
   "forward": "前进",
-  "blockedNavigation": "已阻止跳转到 {{url}}：只能在这里打开 http 和 https 网页"
+  "blockedNavigation": "已阻止跳转到 {{url}}：只能在这里打开 http 和 https 网页",
+  "noProfileOption": "无 Profile（默认轻量）",
+  "noProfileShort": "无 Profile",
+  "profilePickerTip": "选择当前标签页使用的浏览器 Profile / 登录容器"
 }

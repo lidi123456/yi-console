@@ -26,5 +26,8 @@
   "theHostFallback": "the host",
   "back": "Back",
   "forward": "Forward",
-  "blockedNavigation": "Blocked navigation to {{url}}: only http and https pages open here"
+  "blockedNavigation": "Blocked navigation to {{url}}: only http and https pages open here",
+  "noProfileOption": "No Profile (Lightweight Default)",
+  "noProfileShort": "No Profile",
+  "profilePickerTip": "Choose browser profile / login container for this tab"
 }

@@ -266,6 +266,7 @@ fn serve(foreground: bool) -> Result<()> {
         };
         let store = store::Store::open(&paths::db_path())?;
         let hub = hub::Hub::new(store, settings::load());
+        hub.migrate_legacy_persistent_profile();
         info!("yi-agentd {} starting, pid {}", yi_proto::DAEMON_VERSION, std::process::id());
         let bots = match yi_bots::start(std::sync::Arc::new(bot_mcp::HubBotBackend(hub.clone()))) {
             Ok(engine) => {

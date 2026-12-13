@@ -237,6 +237,7 @@
     "cloneSourceNotFound": "Source container to clone not found: {{id}}",
     "containerInUse": "This container is already in use by another Chrome (CDP) browser session; close or switch that session first",
     "containerNotStarted": "Browser container has not started yet",
+    "copilotFollowsParent": "Copilot side chats share their parent browser session's container and cannot switch profiles independently",
     "devtoolsUnavailable": "Unable to obtain DevTools URL for the current tab",
     "disabled": "AI browser is turned off; ask the user to enable it again",
     "downloadNotRegularFile": "Target is not a regular file",

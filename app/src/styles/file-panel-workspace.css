@@ -2060,6 +2060,18 @@ button.wp-commit-title .chev {
   height: 40px;
   padding: 0 8px;
   border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.wb-bar::-webkit-scrollbar {
+  display: none;
+}
+.wb-bar .bs-pill {
+  max-width: 132px;
+}
+.wb-bar .bs-addr-wrap,
+.wb-bar > .wb-addr {
+  min-width: 130px;
 }
 .wb-addr {
   flex: 1;
@@ -2078,7 +2090,7 @@ button.wp-commit-title .chev {
 }
 .wb-addr input {
   flex: 1;
-  min-width: 0;
+  min-width: 48px;
   border: none;
   background: transparent;
   padding: 0;

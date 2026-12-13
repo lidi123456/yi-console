@@ -24,30 +24,45 @@ use yi_proto::{error_codes, AppError, BrowserCookie, BrowserDownload, BrowserSet
 pub const SERVER: &str = "yi_browser";
 pub const GUIDE_TOOL: &str = "browser_guide";
 pub const CALL_TOOL: &str = "browser_call";
+pub const PROFILE_ACTION: &str = "browser_profile";
+pub const PANEL_VIEW_PREFIX: &str = "fpweb-";
 const TOP_LEVEL_TOOLS: &[&str] = &[GUIDE_TOOL, CALL_TOOL];
+
+/// True for synthetic File Panel CDP web-tab view ids (`fpweb-<alnum/hyphen/underscore>`).
+pub fn is_panel_view_id(sid: &str) -> bool {
+    sid.starts_with(PANEL_VIEW_PREFIX)
+        && sid.len() > PANEL_VIEW_PREFIX.len()
+        && crate::hub::is_safe_ticket_sid(sid)
+}
 
 /// Top-level MCP tools exposed by `yi_browser` (`browser_guide` + `browser_call`; Kiro's trust list needs the names)
 pub fn tool_names() -> impl Iterator<Item = &'static str> {
     TOP_LEVEL_TOOLS.iter().copied()
 }
 
-/// True for the 2-tool surface (`browser_guide` / `browser_call`) as well as legacy direct `browser_*` names.
+/// True for the 2-tool surface (`browser_guide` / `browser_call`) as well as `browser_profile` and legacy direct `browser_*` names.
 pub fn is_known_tool(t: &str) -> bool {
-    t == GUIDE_TOOL || t == CALL_TOOL || yi_browser::tool_names().any(|x| x == t)
+    t == GUIDE_TOOL || t == CALL_TOOL || t == PROFILE_ACTION || yi_browser::tool_names().any(|x| x == t)
 }
 
 fn normalize_browser_action(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
+    if matches!(trimmed, "browser_profile" | "profile" | "browser_profiles" | "profiles") {
+        return Some(PROFILE_ACTION);
+    }
     yi_browser::tool_names()
         .find(|&t| t == trimmed || t.strip_prefix("browser_") == Some(trimmed))
 }
 
 fn available_browser_actions_list() -> String {
-    yi_browser::tool_names().collect::<Vec<_>>().join(", ")
+    yi_browser::tool_names()
+        .chain(std::iter::once(PROFILE_ACTION))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn browser_action_schema(canonical: &str) -> Option<Value> {
-    yi_browser::tools()
+    crate::guides::all_browser_action_schemas()
         .into_iter()
         .find(|t| t["name"].as_str() == Some(canonical))
 }
@@ -107,11 +122,18 @@ fn runtime_ctx(hub: &crate::hub::Hub, sid: &str) -> crate::guides::BrowserRuntim
         .info(sid)
         .is_ok_and(|info| info.permission_mode.as_deref() == Some("plan"));
     let settings = hub.settings.read().unwrap().clone();
+    let active_profile = hub.browsers.session_profile_id(sid).map(|pid| {
+        match hub.store.get_browser_profile(&pid).ok().flatten() {
+            Some(p) => format!("{} ({})", p.name, p.id),
+            None => pid,
+        }
+    });
     crate::guides::BrowserRuntimeCtx {
         plan_mode,
         denied_actions: settings.browser.denied_actions,
         allowed_domains: settings.browser.allowed_domains,
         persistent_profile: settings.browser.persistent_profile,
+        active_profile,
     }
 }
 /// A headless browser nobody used for this long is closed; the next call starts a new one
@@ -154,26 +176,107 @@ pub struct ViewFrame {
     pub frame: Arc<yi_browser::Frame>,
 }
 
-/// The browser of one session, kept outside the grant lock so slow launches and calls don't block the gateway
+/// Shared Chrome process for one persistent container `profile_id` (`<base>/browser/containers/<profile_id>`).
+/// Multiple consumers (Browser Sessions, File Panel CDP tabs, AI Browser sessions) open isolated tab scopes inside it.
+struct ProfileHost {
+    profile_id: String,
+    profile_dir: PathBuf,
+    downloads_dir: PathBuf,
+    /// Serializes Chrome start/close/restart and on-disk clear_data for this container profile id
+    lock: Arc<AsyncMutex<()>>,
+    /// Shared root Browser handle (its initial blank tab is parked in `PARKED_SCOPE`)
+    root: AsyncMutex<Option<Arc<Browser>>>,
+    live: Mutex<Option<Arc<Browser>>>,
+    headless: AtomicBool,
+    last_used: Mutex<Option<Instant>>,
+    /// Active consumer slots bound to this profile host
+    slots: Mutex<Vec<Weak<Slot>>>,
+}
+
+impl ProfileHost {
+    fn new(profile_id: &str, lock: Arc<AsyncMutex<()>>) -> Self {
+        Self {
+            profile_id: profile_id.to_string(),
+            profile_dir: container_dir(profile_id),
+            downloads_dir: container_downloads_dir(profile_id),
+            lock,
+            root: AsyncMutex::new(None),
+            live: Mutex::new(None),
+            headless: AtomicBool::new(true),
+            last_used: Mutex::new(None),
+            slots: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn live_root(&self) -> Option<Arc<Browser>> {
+        self.live.lock().unwrap().as_ref().filter(|b| b.alive()).cloned()
+    }
+
+    fn register_slot(&self, slot: &Arc<Slot>) {
+        let mut list = self.slots.lock().unwrap();
+        list.retain(|w| w.upgrade().is_some_and(|s| !s.closed.load(Ordering::SeqCst)));
+        if !list.iter().any(|w| w.upgrade().is_some_and(|s| Arc::ptr_eq(&s, slot))) {
+            list.push(Arc::downgrade(slot));
+        }
+    }
+
+    fn unregister_slot(&self, slot: &Arc<Slot>) {
+        let mut list = self.slots.lock().unwrap();
+        list.retain(|w| {
+            w.upgrade()
+                .is_some_and(|s| !s.closed.load(Ordering::SeqCst) && !Arc::ptr_eq(&s, slot))
+        });
+    }
+
+    fn active_slots(&self) -> Vec<Arc<Slot>> {
+        let mut list = self.slots.lock().unwrap();
+        let mut out = Vec::new();
+        list.retain(|w| match w.upgrade() {
+            Some(s) if !s.closed.load(Ordering::SeqCst) && s.profile_id().as_deref() == Some(self.profile_id.as_str()) => {
+                out.push(s);
+                true
+            }
+            _ => false,
+        });
+        out
+    }
+
+    fn has_viewers(&self) -> bool {
+        self.active_slots()
+            .iter()
+            .any(|s| !s.viewers.lock().unwrap().is_empty())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotKind {
+    AiSession,
+    BrowserSession,
+    PanelView,
+}
+
+#[derive(Clone)]
+enum SlotTarget {
+    Ephemeral { dir: PathBuf, downloads: PathBuf },
+    #[cfg_attr(not(test), allow(dead_code))]
+    LegacyPersistent { dir: PathBuf, downloads: PathBuf },
+    Profile { host: Arc<ProfileHost> },
+}
+
+/// The browser view/scope of one session or File Panel tab, kept stable across profile switches so attached live views stay uninterrupted
 struct Slot {
-    /// Fixed when the grant is made, so closing deletes the directory the browser actually used
-    profile: PathBuf,
-    /// The shared or container profile that keeps logins: never deleted on stop/idle
-    persistent: bool,
-    /// Persistent container profile id when owned by a `ToolKind::Browser` session
-    profile_id: Option<String>,
-    /// Serializes Chrome start/close and on-disk clear_data per container profile id
-    profile_lock: Option<Arc<AsyncMutex<()>>>,
+    scope_id: String,
+    kind: SlotKind,
+    target: Mutex<SlotTarget>,
     /// Owner session id for shared Ask AI side-chat grants
     owner_sid: Option<String>,
-    downloads: PathBuf,
     browser: AsyncMutex<Option<Arc<Browser>>>,
-    /// The running browser, readable without waiting for a launch
+    /// The running scoped browser handle, readable without waiting for a launch
     live: Mutex<Option<Arc<Browser>>>,
     last_used: Mutex<Option<Instant>>,
     /// A browser was started before in this grant: a new one means refs and tabs are gone
     started: AtomicBool,
-    /// Headless (the default) or a real window (6.2)
+    /// Headless (the default) or a real window (6.2), for standalone non-container slots
     headless: AtomicBool,
     /// Told to the AI with its next result
     note: Mutex<Option<String>>,
@@ -186,21 +289,12 @@ struct Slot {
 }
 
 impl Slot {
-    fn with_meta(
-        profile: PathBuf,
-        persistent: bool,
-        profile_id: Option<String>,
-        profile_lock: Option<Arc<AsyncMutex<()>>>,
-        owner_sid: Option<String>,
-        downloads: PathBuf,
-    ) -> Self {
+    fn with_target(scope_id: String, kind: SlotKind, target: SlotTarget, owner_sid: Option<String>) -> Self {
         Slot {
-            profile,
-            persistent,
-            profile_id,
-            profile_lock,
+            scope_id,
+            kind,
+            target: Mutex::new(target),
             owner_sid,
-            downloads,
             browser: AsyncMutex::new(None),
             live: Mutex::new(None),
             last_used: Mutex::new(None),
@@ -213,6 +307,65 @@ impl Slot {
             viewers: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
+    }
+
+    fn needs_ai_note(&self, has_shared: bool) -> bool {
+        matches!(self.kind, SlotKind::AiSession) || (matches!(self.kind, SlotKind::BrowserSession) && has_shared)
+    }
+
+    fn profile_id(&self) -> Option<String> {
+        match &*self.target.lock().unwrap() {
+            SlotTarget::Profile { host } => Some(host.profile_id.clone()),
+            _ => None,
+        }
+    }
+
+    fn profile_host(&self) -> Option<Arc<ProfileHost>> {
+        match &*self.target.lock().unwrap() {
+            SlotTarget::Profile { host } => Some(host.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_persistent(&self) -> bool {
+        !matches!(&*self.target.lock().unwrap(), SlotTarget::Ephemeral { .. })
+    }
+
+    fn downloads_dir(&self) -> PathBuf {
+        match &*self.target.lock().unwrap() {
+            SlotTarget::Ephemeral { downloads, .. } | SlotTarget::LegacyPersistent { downloads, .. } => downloads.clone(),
+            SlotTarget::Profile { host } => host.downloads_dir.clone(),
+        }
+    }
+
+    fn profile_path(&self) -> PathBuf {
+        match &*self.target.lock().unwrap() {
+            SlotTarget::Ephemeral { dir, .. } | SlotTarget::LegacyPersistent { dir, .. } => dir.clone(),
+            SlotTarget::Profile { host } => host.profile_dir.clone(),
+        }
+    }
+
+    fn is_headless(&self) -> bool {
+        match &*self.target.lock().unwrap() {
+            SlotTarget::Profile { host } => host.headless.load(Ordering::SeqCst),
+            _ => self.headless.load(Ordering::SeqCst),
+        }
+    }
+
+    fn touch(&self) {
+        let now = Instant::now();
+        *self.last_used.lock().unwrap() = Some(now);
+        if let Some(host) = self.profile_host() {
+            *host.last_used.lock().unwrap() = Some(now);
+        }
+    }
+
+    fn is_current_browser(&self, b: &Arc<Browser>) -> bool {
+        self.live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, b))
     }
 
     fn tick(&self) {
@@ -252,6 +405,7 @@ struct Grant {
 pub struct Browsers {
     grants: Mutex<HashMap<String, Grant>>,
     profile_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    profile_hosts: Mutex<HashMap<String, Arc<ProfileHost>>>,
     /// Per-session counter bumped on pause/stop, aborting that session's in-flight call
     cancel: watch::Sender<HashMap<String, u64>>,
 }
@@ -264,6 +418,89 @@ impl Browsers {
             .entry(profile_id.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
+    }
+
+    fn profile_host(&self, profile_id: &str) -> Arc<ProfileHost> {
+        let lock = self.profile_lock(profile_id);
+        self.profile_hosts
+            .lock()
+            .unwrap()
+            .entry(profile_id.to_string())
+            .or_insert_with(|| Arc::new(ProfileHost::new(profile_id, lock)))
+            .clone()
+    }
+
+    pub fn session_profile_id(&self, sid: &str) -> Option<String> {
+        self.grants
+            .lock()
+            .unwrap()
+            .get(sid)
+            .and_then(|g| g.slot.profile_id())
+    }
+
+    pub fn has_active_viewers(&self, sid: &str) -> bool {
+        self.grants
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|g| !g.slot.viewers.lock().unwrap().is_empty())
+    }
+
+    /// Count active non-shared grants (AI sessions + File Panel CDP views, excluding `ToolKind::Browser` session ids passed in `exclude_sids`) per `profile_id`.
+    pub fn active_profile_counts(&self, exclude_sids: &std::collections::HashSet<String>) -> HashMap<String, u32> {
+        let grants = self.grants.lock().unwrap();
+        let mut counts = HashMap::new();
+        for (sid, g) in grants.iter() {
+            if g.shared || exclude_sids.contains(sid) {
+                continue;
+            }
+            if let Some(pid) = g.slot.profile_id() {
+                *counts.entry(pid).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    /// Whether any active non-shared grant other than `excluding_sid` currently targets `profile_id`
+    /// (e.g. an open File Panel `fpweb-*` CDP view or an AI session grant).
+    pub fn has_grants_for_profile_excluding(&self, profile_id: &str, excluding_sid: Option<&str>) -> bool {
+        let grants = self.grants.lock().unwrap();
+        grants.iter().any(|(sid, g)| {
+            !g.shared
+                && Some(sid.as_str()) != excluding_sid
+                && g.slot.profile_id().as_deref() == Some(profile_id)
+        })
+    }
+
+    /// Evict a `ProfileHost` from `profile_hosts`, close any running Chrome process, and then delete its container directory.
+    pub fn evict_and_remove_profile_dir(&self, profile_id: &str) {
+        if !is_safe_profile_id(profile_id) {
+            return;
+        }
+        let host = self.profile_hosts.lock().unwrap().remove(profile_id);
+        let pid = profile_id.to_string();
+        if let Some(h) = host {
+            let has_running_root = h.root.try_lock().map(|g| g.is_some()).unwrap_or(true);
+            if has_running_root {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _pguard = h.lock.lock().await;
+                        let root = h.root.lock().await.take();
+                        h.live.lock().unwrap().take();
+                        if let Some(b) = root {
+                            b.close().await;
+                        }
+                        let _ = tokio::task::spawn_blocking(move || remove_container_dir(&pid)).await;
+                    });
+                    return;
+                }
+            }
+        }
+        remove_container_downloads_dir(profile_id);
+        let dir = container_dir(profile_id);
+        if dir.exists() && std::fs::remove_dir_all(&dir).is_err() {
+            std::thread::spawn(move || remove_container_dir(&pid));
+        }
     }
 }
 
@@ -410,6 +647,28 @@ pub fn clone_container_dir(src_id: &str, dst_id: &str) -> Result<()> {
         return Ok(());
     }
     copy_dir_filtered(&src, &container_dir(dst_id))
+}
+
+/// Migrate a non-empty legacy `<base>/browser/profiles/persistent` directory into `<base>/browser/containers/<dst_id>`,
+/// returning `true` when legacy data existed and was migrated.
+pub fn migrate_legacy_persistent_dir(dst_id: &str) -> Result<bool> {
+    if !is_safe_profile_id(dst_id) {
+        return Err(err_invalid_profile_id().into());
+    }
+    let src = persistent_dir();
+    if !src.is_dir() {
+        return Ok(false);
+    }
+    let has_entries = std::fs::read_dir(&src)
+        .ok()
+        .is_some_and(|mut rd| rd.next().is_some());
+    if !has_entries {
+        let _ = std::fs::remove_dir_all(&src);
+        return Ok(false);
+    }
+    copy_dir_filtered(&src, &container_dir(dst_id))?;
+    let _ = std::fs::remove_dir_all(&src);
+    Ok(true)
 }
 
 pub fn remove_container_dir(profile_id: &str) {
@@ -572,6 +831,7 @@ impl Browsers {
         Self {
             grants: Mutex::new(HashMap::new()),
             profile_locks: Mutex::new(HashMap::new()),
+            profile_hosts: Mutex::new(HashMap::new()),
             cancel,
         }
     }
@@ -581,7 +841,21 @@ impl Browsers {
         let grants = self.grants.lock().unwrap();
         let grant = sid.and_then(|s| grants.get(s));
         let running = grant.and_then(|g| g.slot.live());
+        let profile_id = grant.and_then(|g| g.slot.profile_id());
         let b = &settings.browser;
+        let mut live_roots = 0usize;
+        for g in grants.values() {
+            if g.slot.profile_id().is_none() && g.slot.live().is_some() {
+                live_roots += 1;
+            }
+        }
+        live_roots += self
+            .profile_hosts
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|h| h.live_root().is_some())
+            .count();
         json!({
             "status": if path.is_none() { "browserMissing" }
                 else if grant.is_some_and(|g| g.paused) { "paused" }
@@ -593,8 +867,9 @@ impl Browsers {
             "version": running.as_ref().map(|b| b.version.clone()),
             "tabs": running.as_ref().map(|b| b.tab_list().into_iter().map(|(id, url, title, current)| json!({"id": id, "url": url, "title": title, "current": current})).collect::<Vec<_>>()),
             "dialog": running.as_ref().and_then(|b| b.pending_dialog()).map(|d| json!({"kind": d.kind, "message": d.message})),
-            "headless": grant.is_none_or(|g| g.slot.headless.load(Ordering::SeqCst)),
-            "persistent": grant.is_some_and(|g| g.slot.persistent),
+            "headless": grant.is_none_or(|g| g.slot.is_headless()),
+            "persistent": grant.is_some_and(|g| g.slot.is_persistent()),
+            "profileId": profile_id,
             "viewers": grant.map(|g| g.slot.viewers.lock().unwrap().len()).unwrap_or(0),
             "allowedDomains": clean_domains(&b.allowed_domains),
             "deniedActions": b.denied_actions,
@@ -602,11 +877,12 @@ impl Browsers {
             "ignoreHttpsErrors": b.ignore_https_errors,
             "hiDpi": b.hi_dpi,
             "hasDisplay": yi_browser::has_display(),
-            "runningBrowsers": grants.values().filter(|g| g.slot.live().is_some()).count(),
+            "runningBrowsers": live_roots,
         })
     }
 
-    /// Turn the browser on for a session: a fresh ticket and an empty profile. The browser itself starts on first use
+    /// Turn the browser on for a session: a fresh ticket and an empty profile (or legacy persistent dir).
+    #[cfg(test)]
     pub fn configure(&self, sid: &str, settings: &DaemonSettings) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
             return Err(err_invalid_sid().into());
@@ -621,17 +897,26 @@ impl Browsers {
         // Logins survive only without an allowlist: pages saved in the profile could run before the guard is in
         let persistent = settings.browser.persistent_profile && clean_domains(&settings.browser.allowed_domains).is_empty();
         let mut grants = self.grants.lock().unwrap();
-        if persistent && grants.iter().any(|(k, g)| k != sid && g.slot.persistent && g.slot.profile_id.is_none()) {
+        if persistent && grants.iter().any(|(k, g)| k != sid && g.slot.is_persistent() && g.slot.profile_id().is_none()) {
             return Err(err_profile_busy().into());
         }
-        let slot = Arc::new(Slot::with_meta(
-            if persistent { persistent_dir() } else { profile_dir(sid) },
-            persistent,
-            None,
-            None,
-            Some(sid.to_string()),
-            downloads_dir(sid),
-        ));
+        let target = if persistent {
+            SlotTarget::LegacyPersistent {
+                dir: persistent_dir(),
+                downloads: downloads_dir(sid),
+            }
+        } else {
+            SlotTarget::Ephemeral {
+                dir: profile_dir(sid),
+                downloads: downloads_dir(sid),
+            }
+        };
+        let kind = if is_panel_view_id(sid) {
+            SlotKind::PanelView
+        } else {
+            SlotKind::AiSession
+        };
+        let slot = Arc::new(Slot::with_target(sid.to_string(), kind, target, Some(sid.to_string())));
         let old = grants.insert(sid.to_string(), Grant { ticket, paused: false, proxy: None, nonce, slot: slot.clone(), shared: false });
         drop(grants);
         self.bump(sid);
@@ -639,14 +924,129 @@ impl Browsers {
             // The old browser goes first; the new one starts on first use with an empty profile
             Some(g) => close_slot(g.slot, false),
             None if !persistent => {
-                let _ = std::fs::remove_dir_all(&slot.profile);
+                let _ = std::fs::remove_dir_all(slot.profile_path());
             }
             None => {}
         }
         Ok(())
     }
 
-    /// Configure a persistent container-backed slot owned by a `ToolKind::Browser` session (idempotent for same profile).
+    /// Turn `yi_browser` on for an AI session bound either to a named `profile_id` (`Some("bp-...")`) or an ephemeral sandbox (`None`).
+    pub fn configure_with_profile(&self, sid: &str, profile_id: Option<&str>, settings: &DaemonSettings) -> Result<()> {
+        if !crate::hub::is_safe_ticket_sid(sid) {
+            return Err(err_invalid_sid().into());
+        }
+        if let Some(pid) = profile_id {
+            if !is_safe_profile_id(pid) {
+                return Err(err_invalid_profile_id().into());
+            }
+        }
+        if find(settings).is_none() {
+            return Err(err_browser_missing().into());
+        }
+        let path = ticket_path(sid);
+        let ticket = uuid::Uuid::new_v4().to_string();
+        write_ticket_file(&path, &ticket)?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let target = match profile_id {
+            Some(pid) => SlotTarget::Profile { host: self.profile_host(pid) },
+            None => SlotTarget::Ephemeral {
+                dir: profile_dir(sid),
+                downloads: downloads_dir(sid),
+            },
+        };
+        let kind = if is_panel_view_id(sid) {
+            SlotKind::PanelView
+        } else {
+            SlotKind::AiSession
+        };
+        let slot = Arc::new(Slot::with_target(sid.to_string(), kind, target, Some(sid.to_string())));
+        let old = self.grants.lock().unwrap().insert(
+            sid.to_string(),
+            Grant { ticket, paused: false, proxy: None, nonce, slot: slot.clone(), shared: false },
+        );
+        self.bump(sid);
+        match old {
+            Some(g) if !g.shared => close_slot(g.slot, false),
+            None if profile_id.is_none() => {
+                let _ = std::fs::remove_dir_all(slot.profile_path());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Switch an already-enabled AI session's profile in place without invalidating its live MCP ticket, proxy binding, or attached live views.
+    pub async fn switch_profile(&self, sid: &str, profile_id: Option<&str>, label_hint: Option<&str>, settings: &DaemonSettings) -> Result<()> {
+        if !crate::hub::is_safe_ticket_sid(sid) {
+            return Err(err_invalid_sid().into());
+        }
+        if let Some(pid) = profile_id {
+            if !is_safe_profile_id(pid) {
+                return Err(err_invalid_profile_id().into());
+            }
+        }
+        if find(settings).is_none() {
+            return Err(err_browser_missing().into());
+        }
+        let slot = {
+            let grants = self.grants.lock().unwrap();
+            let g = grants.get(sid).ok_or_else(|| {
+                AppError::i18n("browser.notEnabled", "AI browser is not enabled for this session")
+            })?;
+            if g.shared {
+                return Err(AppError::unsupported(
+                    "browser.copilotFollowsParent",
+                    "Browser Copilot side chats follow their parent Browser session's container",
+                )
+                .into());
+            }
+            g.slot.clone()
+        };
+        // Hold `slot.browser` across the `slot.target` replacement so no concurrent `ensure()` can observe
+        // a stale target or relaunch Chrome in the just-released container/ephemeral directory.
+        let (old_target, old_browser) = {
+            let mut bguard = slot.browser.lock().await;
+            let cur_target = slot.target.lock().unwrap().clone();
+            let cur_pid = match &cur_target {
+                SlotTarget::Profile { host } => Some(host.profile_id.as_str()),
+                _ => None,
+            };
+            let cur_persistent = !matches!(&cur_target, SlotTarget::Ephemeral { .. });
+            if cur_pid == profile_id && (profile_id.is_some() || !cur_persistent) {
+                return Ok(());
+            }
+            let new_target = match profile_id {
+                Some(pid) => SlotTarget::Profile { host: self.profile_host(pid) },
+                None => {
+                    let dir = profile_dir(sid);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    SlotTarget::Ephemeral {
+                        dir,
+                        downloads: downloads_dir(sid),
+                    }
+                }
+            };
+            let old_browser = bguard.take();
+            slot.live.lock().unwrap().take();
+            let prev = std::mem::replace(&mut *slot.target.lock().unwrap(), new_target);
+            slot.started.store(false, Ordering::SeqCst);
+            let desc = match (profile_id, label_hint) {
+                (Some(pid), Some(name)) if !name.is_empty() => format!("profile '{name}' ({pid})"),
+                (Some(pid), _) => format!("profile {pid}"),
+                (None, _) => "ephemeral temporary sandbox".to_string(),
+            };
+            *slot.note.lock().unwrap() = Some(format!(
+                "Switched AI browser to {desc}: previous tabs and element refs are no longer valid"
+            ));
+            (prev, old_browser)
+        };
+        cleanup_detached_target(&slot, old_target, old_browser, true).await;
+        slot.tick();
+        Ok(())
+    }
+
+    /// Configure a persistent container-backed slot owned by a `ToolKind::Browser` session (shared multi-scope pool, idempotent for same profile).
     pub fn configure_container(&self, sid: &str, profile_id: &str, settings: &DaemonSettings) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
             return Err(err_invalid_sid().into());
@@ -658,15 +1058,8 @@ impl Browsers {
             return Err(err_browser_missing().into());
         }
         let mut grants = self.grants.lock().unwrap();
-        if grants.iter().any(|(k, g)| k != sid && !g.shared && g.slot.profile_id.as_deref() == Some(profile_id)) {
-            return Err(AppError::busy(
-                "browser.containerInUse",
-                "This container is already in use by another Chrome (CDP) browser session; close or switch that session first",
-            )
-            .into());
-        }
         if let Some(cur) = grants.get(sid) {
-            if !cur.shared && cur.slot.profile_id.as_deref() == Some(profile_id) && !cur.slot.closed.load(Ordering::SeqCst) {
+            if !cur.shared && cur.slot.profile_id().as_deref() == Some(profile_id) && !cur.slot.closed.load(Ordering::SeqCst) {
                 return Ok(());
             }
         }
@@ -674,14 +1067,12 @@ impl Browsers {
         let ticket = uuid::Uuid::new_v4().to_string();
         write_ticket_file(&path, &ticket)?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let plock = self.profile_lock(profile_id);
-        let slot = Arc::new(Slot::with_meta(
-            container_dir(profile_id),
-            true,
-            Some(profile_id.to_string()),
-            Some(plock),
+        let host = self.profile_host(profile_id);
+        let slot = Arc::new(Slot::with_target(
+            sid.to_string(),
+            SlotKind::BrowserSession,
+            SlotTarget::Profile { host },
             Some(sid.to_string()),
-            container_downloads_dir(profile_id),
         ));
         let old = grants.insert(
             sid.to_string(),
@@ -689,6 +1080,51 @@ impl Browsers {
         );
         drop(grants);
         self.bump(sid);
+        if let Some(g) = old {
+            if !g.shared {
+                close_slot(g.slot, false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Configure or switch a lightweight File Panel CDP web-tab view (`fpweb-<id>`) backed by `profile_id`.
+    pub fn configure_panel_view(&self, view_sid: &str, profile_id: &str, settings: &DaemonSettings) -> Result<()> {
+        if !is_panel_view_id(view_sid) {
+            return Err(err_invalid_sid().into());
+        }
+        if !is_safe_profile_id(profile_id) {
+            return Err(err_invalid_profile_id().into());
+        }
+        if find(settings).is_none() {
+            return Err(err_browser_missing().into());
+        }
+        let mut grants = self.grants.lock().unwrap();
+        if let Some(cur) = grants.get(view_sid) {
+            if !cur.shared && cur.slot.profile_id().as_deref() == Some(profile_id) && !cur.slot.closed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+        let host = self.profile_host(profile_id);
+        let slot = Arc::new(Slot::with_target(
+            view_sid.to_string(),
+            SlotKind::PanelView,
+            SlotTarget::Profile { host },
+            Some(view_sid.to_string()),
+        ));
+        let old = grants.insert(
+            view_sid.to_string(),
+            Grant {
+                ticket: String::new(),
+                paused: false,
+                proxy: None,
+                nonce: String::new(),
+                slot,
+                shared: false,
+            },
+        );
+        drop(grants);
+        self.bump(view_sid);
         if let Some(g) = old {
             if !g.shared {
                 close_slot(g.slot, false);
@@ -745,7 +1181,7 @@ impl Browsers {
         Ok(())
     }
 
-    /// Close a `ToolKind::Browser` container slot cleanly (waiting for Chrome to flush cookies to disk), without deleting the container dir.
+    /// Close a container/panel slot cleanly (closing only its tab scope if other consumers remain on the shared profile Chrome), without deleting the container dir.
     pub async fn close_container_slot(&self, sid: &str) {
         let (slot, shared_sids) = {
             let mut grants = self.grants.lock().unwrap();
@@ -771,16 +1207,7 @@ impl Browsers {
         }
         if let Some(slot) = slot {
             slot.closed.store(true, Ordering::SeqCst);
-            let _pguard = match slot.profile_lock.as_ref() {
-                Some(l) => Some(l.lock().await),
-                None => None,
-            };
-            let b = slot.browser.lock().await.take();
-            slot.live.lock().unwrap().take();
-            if let Some(b) = b {
-                b.close().await;
-            }
-            slot.tick();
+            release_slot_browser(&slot, false).await;
         }
     }
 
@@ -790,10 +1217,19 @@ impl Browsers {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(k, g)| (!g.shared && g.slot.profile_id.as_deref() == Some(profile_id)).then(|| k.clone()))
+            .filter_map(|(k, g)| (!g.shared && g.slot.profile_id().as_deref() == Some(profile_id)).then(|| k.clone()))
             .collect();
         for sid in owners {
             self.close_container_slot(&sid).await;
+        }
+        let host = self.profile_hosts.lock().unwrap().remove(profile_id);
+        if let Some(h) = host {
+            let _pguard = h.lock.lock().await;
+            let root = h.root.lock().await.take();
+            h.live.lock().unwrap().take();
+            if let Some(b) = root {
+                b.close().await;
+            }
         }
     }
 
@@ -802,13 +1238,12 @@ impl Browsers {
         if !is_safe_profile_id(src_profile_id) || !is_safe_profile_id(dst_profile_id) {
             return;
         }
-        let browser = {
-            let grants = self.grants.lock().unwrap();
-            grants
-                .values()
-                .find(|g| !g.shared && g.slot.profile_id.as_deref() == Some(src_profile_id))
-                .and_then(|g| g.slot.live.lock().unwrap().clone())
-        };
+        let browser = self
+            .profile_hosts
+            .lock()
+            .unwrap()
+            .get(src_profile_id)
+            .and_then(|h| h.live_root());
         let Some(browser) = browser else { return };
         if let Ok(list) = browser.cookies_list_raw(None, true).await {
             let proto_list: Vec<BrowserCookie> = list.into_iter().map(proto_cookie).collect();
@@ -1061,7 +1496,7 @@ impl Browsers {
                     if ctx.plan_mode { "plan" } else { "normal" },
                     crate::guides::render_browser_actions_directory()
                 );
-                let actions: Vec<Value> = yi_browser::tools()
+                let actions: Vec<Value> = crate::guides::all_browser_action_schemas()
                     .into_iter()
                     .map(|t| {
                         let name = t["name"].as_str().unwrap_or("").to_string();
@@ -1140,7 +1575,7 @@ impl Browsers {
                 Ok((canonical, inner)) => (canonical.to_string(), inner),
                 Err(err_resp) => return Ok(err_resp),
             }
-        } else if yi_browser::tool_names().any(|t| t == name) {
+        } else if name == PROFILE_ACTION || yi_browser::tool_names().any(|t| t == name) {
             // Backward compatibility for legacy direct browser_* calls (e.g. resumed sessions)
             let mut map = params["arguments"].as_object().cloned().unwrap_or_default();
             // Kiro's display-only field
@@ -1154,7 +1589,15 @@ impl Browsers {
             bail!("Browser tool arguments are too large");
         }
         let info = hub.info(sid)?;
-        let category = yi_browser::category(&tool, &args).unwrap_or("interact");
+        let category = if tool == PROFILE_ACTION {
+            match args["action"].as_str().map(str::trim).unwrap_or("list") {
+                "list" => "get",
+                "use" | "switch" | "select" => "navigate",
+                _ => "storage",
+            }
+        } else {
+            yi_browser::category(&tool, &args).unwrap_or("interact")
+        };
         if info.permission_mode.as_deref() == Some("plan") && !yi_browser::READ_ONLY.contains(&category) {
             return Ok(tool_error("Read-only plan mode: only opening, browsing, and reading pages are allowed; clicking, typing, and handling dialogs are disabled"));
         }
@@ -1163,7 +1606,8 @@ impl Browsers {
             return Ok(tool_error(&format!("Host settings deny browser actions in category '{category}'")));
         }
         let (slot, nonce, shared) = self.check(sid, ticket, true)?;
-        let uploads = Self::upload_roots_for_grant(shared, &info.cwd, sid, &slot.downloads);
+        let dl_dir = slot.downloads_dir();
+        let uploads = Self::upload_roots_for_grant(shared, &info.cwd, sid, &dl_dir);
         let label = label(&tool, &args);
         let id = uuid::Uuid::new_v4().to_string();
         let event = |status: &str, ms: u64, url: String, images: Vec<ImageRef>| EventBody::BrowserUse {
@@ -1180,6 +1624,9 @@ impl Browsers {
         let mut cancel = self.cancel.subscribe();
         let before = cancel.borrow().get(sid).copied();
         let run = async {
+            if tool == PROFILE_ACTION {
+                return self.run_profile_tool(hub, sid, &slot, &args, &settings).await;
+            }
             let (browser, restarted) = ensure(&slot, &settings).await?;
             let mut out = browser.call_with(&tool, &args, &uploads).await?;
             if let Some(n) = slot.note.lock().unwrap().take() {
@@ -1194,7 +1641,7 @@ impl Browsers {
             _ = cancel.wait_for(|m| m.get(sid).copied() != before) => Err(anyhow!("Browser action was interrupted by the user; the outcome is unknown—run browser_snapshot to inspect the page first")),
             r = tokio::time::timeout(CALL_TIMEOUT, run) => r.unwrap_or_else(|_| Err(anyhow!("Browser action timed out; run browser_snapshot to inspect the page before continuing"))),
         };
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        slot.touch();
         // Nothing reported as done after the user stopped it
         let result = result.and_then(|r| self.check(sid, ticket, false).map(|_| r));
         let ms = start.elapsed().as_millis() as u64;
@@ -1309,7 +1756,7 @@ impl Browsers {
                 *slot.last_used.lock().unwrap() = Some(Instant::now());
                 r?;
                 slot.tick();
-                if has_shared {
+                if slot.needs_ai_note(has_shared) {
                     *slot.note.lock().unwrap() = Some(format!(
                         "The user opened and switched to a new tab ({}); run browser_snapshot before continuing",
                         b.current_url()
@@ -1342,9 +1789,9 @@ impl Browsers {
         };
         // Through the tool lock: a person's navigation waits for the AI's current step instead of racing it
         let r = b.call(tool, &args).await;
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        slot.touch();
         r?;
-        if slot.profile_id.is_none() || has_shared {
+        if slot.needs_ai_note(has_shared) {
             *slot.note.lock().unwrap() = Some(format!(
                 "The user navigated the AI browser to {}; the page and previous refs may have changed—run browser_snapshot before continuing",
                 b.current_url()
@@ -1354,58 +1801,215 @@ impl Browsers {
         Ok(())
     }
 
-    /// Cookie inspection and mutation for a `ToolKind::Browser` CDP session.
-    pub async fn session_cookies(&self, sid: &str, p: &Value, settings: &DaemonSettings) -> Result<Value> {
-        let slot = self.slot(sid)?;
-        let (b, _) = ensure(&slot, settings).await?;
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
-        let action = p["action"].as_str().unwrap_or("list");
+    async fn run_profile_tool(
+        &self,
+        hub: &crate::hub::Hub,
+        sid: &str,
+        slot: &Arc<Slot>,
+        args: &Value,
+        settings: &DaemonSettings,
+    ) -> Result<yi_browser::Outcome> {
+        let action = args["action"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("list");
+        let profiles = hub.store.list_browser_profiles()?;
+        let resolve_query = |q: &str| -> Option<yi_proto::BrowserProfile> {
+            let q = q.trim();
+            if q.is_empty() {
+                return None;
+            }
+            if let Some(exact_id) = profiles.iter().find(|p| p.id == q) {
+                return Some(exact_id.clone());
+            }
+            if let Some(exact_name) = profiles.iter().find(|p| p.name.eq_ignore_ascii_case(q)) {
+                return Some(exact_name.clone());
+            }
+            let partial: Vec<_> = profiles
+                .iter()
+                .filter(|p| p.name.to_lowercase().contains(&q.to_lowercase()))
+                .collect();
+            (partial.len() == 1).then(|| partial[0].clone())
+        };
+
         match action {
             "list" => {
-                let all = p["all"].as_bool().unwrap_or(true);
-                let url = p["url"].as_str();
-                let list: Vec<BrowserCookie> = b
-                    .cookies_list_raw(url, all)
-                    .await?
-                    .into_iter()
-                    .map(proto_cookie)
-                    .collect();
-                Ok(json!({ "cookies": list }))
+                let cur_pid = slot.profile_id();
+                let cur_line = match cur_pid.as_deref() {
+                    Some(pid) => match profiles.iter().find(|p| p.id == pid) {
+                        Some(p) => format!("Active profile: {} ({}){}", p.name, p.id, if p.is_default { " [default]" } else { "" }),
+                        None => format!("Active profile: {pid}"),
+                    },
+                    None => "Active profile: ephemeral (temporary isolated sandbox; wiped when AI browser turns off)".to_string(),
+                };
+                let mut lines = vec![cur_line];
+                if profiles.is_empty() {
+                    lines.push("Available named profiles: (none yet — use action=\"create\" name=\"...\" to create one)".to_string());
+                } else {
+                    lines.push("Available named profiles:".to_string());
+                    for p in &profiles {
+                        let active_mark = if cur_pid.as_deref() == Some(p.id.as_str()) { "* " } else { "  " };
+                        let def_mark = if p.is_default { " [default]" } else { "" };
+                        lines.push(format!("{active_mark}{} ({}) · color={}{def_mark}", p.name, p.id, p.color));
+                    }
+                    lines.push("  ephemeral · temporary isolated sandbox".to_string());
+                }
+                Ok(yi_browser::Outcome {
+                    summary: lines.join("\n"),
+                    ..Default::default()
+                })
             }
-            "set" => {
-                let c: BrowserCookie = serde_json::from_value(p["cookie"].clone())?;
-                b.cookie_set_raw(&raw_cookie(c), p["url"].as_str()).await?;
-                Ok(json!({ "ok": true }))
+            "use" | "switch" | "select" => {
+                let raw = args["profile"]
+                    .as_str()
+                    .or_else(|| args["id"].as_str())
+                    .or_else(|| args["name"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("Missing `profile` argument (pass a profile name, id like `bp-...`, or `\"ephemeral\"`)"))?;
+                let target = if matches!(raw.to_ascii_lowercase().as_str(), "ephemeral" | "sandbox" | "temp" | "temporary" | "none") {
+                    None
+                } else {
+                    let found = resolve_query(raw).ok_or_else(|| {
+                        let avail = if profiles.is_empty() {
+                            "none".to_string()
+                        } else {
+                            profiles.iter().map(|p| format!("{} ({})", p.name, p.id)).collect::<Vec<_>>().join(", ")
+                        };
+                        anyhow!("Browser profile `{raw}` not found. Available profiles: {avail} (or `ephemeral`)")
+                    })?;
+                    Some(found)
+                };
+                let pid = target.as_ref().map(|p| p.id.clone());
+                let pname = target.as_ref().map(|p| p.name.as_str());
+                self.switch_profile(sid, pid.as_deref(), pname, settings).await?;
+                hub.set_session_browser_profile(sid, pid.clone());
+                let mut summary = match &target {
+                    Some(p) => format!("Switched AI browser to profile \"{}\" ({})", p.name, p.id),
+                    None => "Switched AI browser to ephemeral temporary sandbox".to_string(),
+                };
+                let mut ended_url = String::new();
+                if let Some(url) = args["url"].as_str().map(str::trim).filter(|u| !u.is_empty()) {
+                    let _ = slot.note.lock().unwrap().take();
+                    let (b, _) = ensure(slot, settings).await?;
+                    let open_out = b.call("browser_open", &json!({ "url": url })).await?;
+                    ended_url = open_out.url;
+                    summary.push('\n');
+                    summary.push_str(&open_out.summary);
+                } else {
+                    let _ = slot.note.lock().unwrap().take();
+                }
+                Ok(yi_browser::Outcome {
+                    summary,
+                    url: ended_url,
+                    ..Default::default()
+                })
             }
-            "import" => {
-                let list: Vec<BrowserCookie> = serde_json::from_value(p["cookies"].clone())?;
+            "create" | "clone" => {
+                let mut create_req = serde_json::Map::new();
+                if let Some(n) = args["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    create_req.insert("name".into(), json!(n));
+                }
+                if let Some(c) = args["color"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    create_req.insert("color".into(), json!(c));
+                }
+                let clone_src_id = if let Some(src_raw) = args["cloneFrom"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let src = resolve_query(src_raw).ok_or_else(|| anyhow!("Source profile to clone `{src_raw}` not found"))?;
+                    create_req.insert("cloneFrom".into(), json!(src.id));
+                    Some(src.id)
+                } else {
+                    None
+                };
+                let created = hub.create_browser_profile(&Value::Object(create_req))?;
+                if let Some(src_id) = clone_src_id.as_deref() {
+                    self.snapshot_live_cookies_to_clone(src_id, &created.profile.id).await;
+                }
+                let use_now = args["use"].as_bool().unwrap_or(true);
+                let mut summary = format!(
+                    "Created browser profile \"{}\" ({})",
+                    created.profile.name, created.profile.id
+                );
+                let mut ended_url = String::new();
+                if use_now {
+                    self.switch_profile(
+                        sid,
+                        Some(&created.profile.id),
+                        Some(&created.profile.name),
+                        settings,
+                    )
+                    .await?;
+                    hub.set_session_browser_profile(sid, Some(created.profile.id.clone()));
+                    let _ = slot.note.lock().unwrap().take();
+                    summary.push_str(" and switched this session to it");
+                    if let Some(url) = args["url"].as_str().map(str::trim).filter(|u| !u.is_empty()) {
+                        let (b, _) = ensure(slot, settings).await?;
+                        let open_out = b.call("browser_open", &json!({ "url": url })).await?;
+                        ended_url = open_out.url;
+                        summary.push('\n');
+                        summary.push_str(&open_out.summary);
+                    }
+                }
+                Ok(yi_browser::Outcome {
+                    summary,
+                    url: ended_url,
+                    ..Default::default()
+                })
+            }
+            "delete" | "remove" => {
+                bail!("Deleting browser profiles via AI tools is prohibited to protect saved logins; ask the user to delete profiles in Yi Console's Profile Manager if needed")
+            }
+            other => bail!("Unknown browser_profile action `{other}`; expected `list`, `use`, or `create`"),
+        }
+    }
+
+    /// Direct cookie inspection and import for a persistent `profile_id` (avoids spawning Chrome on `import`/`clear` when idle).
+    pub async fn profile_cookies(&self, profile_id: &str, p: &Value, settings: &DaemonSettings) -> Result<Value> {
+        if !is_safe_profile_id(profile_id) {
+            return Err(err_invalid_profile_id().into());
+        }
+        let host = self.profile_host(profile_id);
+        let action = p["action"].as_str().unwrap_or("list");
+        if action == "import" {
+            let list: Vec<BrowserCookie> = serde_json::from_value(p["cookies"].clone())?;
+            let _pguard = host.lock.lock().await;
+            if let Some(b) = host.live_root() {
+                *host.last_used.lock().unwrap() = Some(Instant::now());
                 let raw: Vec<RawCookie> = list.into_iter().map(raw_cookie).collect();
                 let (imported, skipped) = b.cookies_import_raw(&raw).await?;
-                Ok(json!({ "imported": imported, "skipped": skipped }))
+                return Ok(json!({ "imported": imported, "skipped": skipped }));
             }
-            "delete" => {
-                let name = p["name"].as_str().unwrap_or("");
-                let domain = p["domain"].as_str();
-                let path = p["path"].as_str();
-                let url = p["url"].as_str();
-                let partition_key = p.get("partitionKey").filter(|v| !v.is_null());
-                b.cookie_delete_raw(name, domain, path, url, partition_key).await?;
-                Ok(json!({ "ok": true }))
+            // Chrome is not running yet: merge into on-disk cookie seed so startup imports them cleanly without spawning Chrome early.
+            let seed_path = host.profile_dir.join(COOKIE_SEED_FILE);
+            let mut merged: Vec<BrowserCookie> = std::fs::read(&seed_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            for c in &list {
+                merged.retain(|e| !(e.name == c.name && e.domain == c.domain && e.path == c.path && e.partition_key == c.partition_key));
+                merged.push(c.clone());
             }
-            "clear" => {
-                b.clear_data_raw(true, false).await?;
-                Ok(json!({ "ok": true }))
-            }
-            _ => {
-                return Err(AppError::coded(
-                    error_codes::INVALID_PARAMS,
-                    "browser.unknownCookieAction",
-                    format!("Unknown cookie action: {action}"),
-                )
-                .param("action", action)
-                .into());
+            let count = list.len();
+            write_cookie_seed(&host.profile_dir, &merged)?;
+            return Ok(json!({ "imported": count, "skipped": 0, "seeded": true }));
+        }
+        if action == "clear" {
+            self.session_clear_data("", profile_id, true, false).await?;
+            return Ok(json!({ "ok": true }));
+        }
+        let b = ensure_profile_root(&host, settings).await?;
+        *host.last_used.lock().unwrap() = Some(Instant::now());
+        run_cookie_op(&b, action, p).await
+    }
+
+    /// Cookie inspection and mutation for a `ToolKind::Browser` or File Panel CDP session.
+    pub async fn session_cookies(&self, sid: &str, p: &Value, settings: &DaemonSettings) -> Result<Value> {
+        let slot = self.slot(sid)?;
+        let action = p["action"].as_str().unwrap_or("list");
+        if matches!(action, "import" | "clear") {
+            if let Some(pid) = slot.profile_id() {
+                return self.profile_cookies(&pid, p, settings).await;
             }
         }
+        let (b, _) = ensure(&slot, settings).await?;
+        slot.touch();
+        run_cookie_op(&b, action, p).await
     }
 
     /// Clear cookies and/or cache for a persistent container (serialized per container id across live and disk state).
@@ -1419,29 +2023,11 @@ impl Browsers {
         if !is_safe_profile_id(profile_id) {
             return Err(err_invalid_profile_id().into());
         }
-        let plock = self.profile_lock(profile_id);
-        let _pguard = plock.lock().await;
-
-        let owner_slot = {
-            let grants = self.grants.lock().unwrap();
-            grants
-                .values()
-                .find(|g| {
-                    !g.shared
-                        && !g.slot.closed.load(Ordering::SeqCst)
-                        && g.slot.profile_id.as_deref() == Some(profile_id)
-                })
-                .map(|g| g.slot.clone())
-        };
-        if let Some(slot) = owner_slot {
-            let live_browser = {
-                let bguard = slot.browser.lock().await;
-                bguard.as_ref().filter(|b| b.alive()).cloned()
-            };
-            if let Some(b) = live_browser {
-                b.clear_data_raw(cookies, cache).await?;
-                return Ok(());
-            }
+        let host = self.profile_host(profile_id);
+        let _pguard = host.lock.lock().await;
+        if let Some(b) = host.live_root() {
+            b.clear_data_raw(cookies, cache).await?;
+            return Ok(());
         }
         let dir = container_dir(profile_id);
         if dir.exists() {
@@ -1457,7 +2043,7 @@ impl Browsers {
 
     /// List, delete, or clear per-container downloaded files on disk and in live CDP state.
     pub async fn session_downloads(&self, sid: &str, profile_id: Option<&str>, p: &Value) -> Result<Value> {
-        if !crate::hub::is_safe_ticket_sid(sid) {
+        if !sid.is_empty() && !crate::hub::is_safe_ticket_sid(sid) {
             return Err(err_invalid_sid().into());
         }
         let dir = match profile_id {
@@ -1467,21 +2053,26 @@ impl Browsers {
                 }
                 container_downloads_dir(pid)
             }
-            None => downloads_dir(sid),
+            None => {
+                if sid.is_empty() {
+                    return Err(err_invalid_sid().into());
+                }
+                downloads_dir(sid)
+            }
         };
         let live = {
-            let grants = self.grants.lock().unwrap();
-            grants
-                .get(sid)
-                .and_then(|g| g.slot.live())
-                .or_else(|| {
-                    profile_id.and_then(|pid| {
-                        grants
-                            .values()
-                            .find(|g| !g.shared && !g.slot.closed.load(Ordering::SeqCst) && g.slot.profile_id.as_deref() == Some(pid))
-                            .and_then(|g| g.slot.live())
-                    })
+            let from_grant = (!sid.is_empty())
+                .then(|| self.grants.lock().unwrap().get(sid).and_then(|g| g.slot.live()))
+                .flatten();
+            from_grant.or_else(|| {
+                profile_id.and_then(|pid| {
+                    self.profile_hosts
+                        .lock()
+                        .unwrap()
+                        .get(pid)
+                        .and_then(|h| h.live_root())
                 })
+            })
         };
         let action = p["action"].as_str().unwrap_or("list");
         match action {
@@ -1734,6 +2325,71 @@ impl Browsers {
             )
             .into());
         }
+        let mode = if headless { "headless mode (live view panel)" } else { "windowed mode (real window on host)" };
+        if let Some(host) = slot.profile_host() {
+            // Canonical lock hierarchy: `host.lock` -> `slot.browser` -> `host.root`
+            let _pguard = host.lock.lock().await;
+            let active_slots = host.active_slots();
+            for s in &active_slots {
+                let _ = s.browser.lock().await.take();
+                s.live.lock().unwrap().take();
+            }
+            let (old_root, all_tabs) = {
+                let mut rguard = host.root.lock().await;
+                let old = rguard.take().filter(|b| b.alive());
+                let tabs = old.as_ref().map(|b| b.all_scoped_tabs()).unwrap_or_default();
+                host.live.lock().unwrap().take();
+                (old, tabs)
+            };
+            if let Some(b) = old_root {
+                b.close().await;
+            }
+            let was = host.headless.swap(headless, Ordering::SeqCst);
+            let root = match launch_profile_host(&host, settings).await {
+                Ok(r) => r,
+                Err(e) => {
+                    host.headless.store(was, Ordering::SeqCst);
+                    for s in &active_slots {
+                        s.tick();
+                    }
+                    return Err(e);
+                }
+            };
+            {
+                let mut rguard = host.root.lock().await;
+                *rguard = Some(root.clone());
+                *host.live.lock().unwrap() = Some(root.clone());
+            }
+
+            for s in &active_slots {
+                if s.closed.load(Ordering::SeqCst) || s.profile_host().as_ref().is_none_or(|h| !Arc::ptr_eq(h, &host)) {
+                    continue;
+                }
+                if let Ok(scoped) = root.open_scope(&s.scope_id).await {
+                    let scoped = Arc::new(scoped);
+                    *s.browser.lock().await = Some(scoped.clone());
+                    *s.live.lock().unwrap() = Some(scoped.clone());
+                    s.started.store(true, Ordering::SeqCst);
+                    forward(s, &scoped);
+                    scoped.set_screencast(s.cast());
+                    let pages: Vec<(String, bool)> = all_tabs
+                        .iter()
+                        .filter(|(sc, u, _)| sc == &s.scope_id && (u.starts_with("http://") || u.starts_with("https://")))
+                        .map(|(_, u, cur)| (u.clone(), *cur))
+                        .collect();
+                    reopen_pages(&scoped, &pages).await;
+                    if s.needs_ai_note(true) {
+                        *s.note.lock().unwrap() = Some(format!(
+                            "The browser was restarted in {mode} and reopened its tabs: previous refs are invalid and unsent form input was lost—run browser_snapshot before continuing"
+                        ));
+                    }
+                    s.touch();
+                    s.tick();
+                }
+            }
+            return Ok(());
+        }
+
         let mut guard = slot.browser.lock().await;
         let old = guard.take().filter(|b| b.alive());
         let tabs: Vec<(String, bool)> = old.as_ref().map(|b| b.tab_list().into_iter().map(|(_, url, _, cur)| (url, cur)).collect()).unwrap_or_default();
@@ -1742,7 +2398,8 @@ impl Browsers {
             b.close().await;
         }
         let was = slot.headless.swap(headless, Ordering::SeqCst);
-        let browser = match launch(&slot, settings).await {
+        let (dir, dl, persistent) = (slot.profile_path(), slot.downloads_dir(), slot.is_persistent());
+        let browser = match launch_standalone(&slot, &dir, &dl, persistent, settings).await {
             Ok(b) => b,
             Err(e) => {
                 slot.headless.store(was, Ordering::SeqCst);
@@ -1753,21 +2410,13 @@ impl Browsers {
         *guard = Some(browser.clone());
         slot.started.store(true, Ordering::SeqCst);
         drop(guard);
-        // Reopen the pages: the first in the existing tab, the rest as new tabs, then select the one that was current
-        let pages: Vec<&(String, bool)> = tabs.iter().filter(|(u, _)| u.starts_with("http://") || u.starts_with("https://")).collect();
-        let mut current = None;
-        for (i, (url, cur)) in pages.iter().enumerate() {
-            let r = if i == 0 { browser.call("browser_open", &json!({"url": url})).await } else { browser.call("browser_tabs", &json!({"action": "new", "url": url})).await };
-            if r.is_ok() && *cur {
-                current = browser.tab_list().into_iter().find(|t| t.3).map(|t| t.0);
-            }
-        }
-        if let Some(id) = current {
-            let _ = browser.call("browser_tabs", &json!({"action": "select", "tab": id})).await;
-        }
-        let mode = if headless { "headless mode (live view panel)" } else { "windowed mode (real window on host)" };
+        let pages: Vec<(String, bool)> = tabs
+            .into_iter()
+            .filter(|(u, _)| u.starts_with("http://") || u.starts_with("https://"))
+            .collect();
+        reopen_pages(&browser, &pages).await;
         *slot.note.lock().unwrap() = Some(format!("The browser was restarted in {mode} and reopened its tabs: previous refs are invalid and unsent form input was lost—run browser_snapshot before continuing"));
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        slot.touch();
         slot.tick();
         Ok(())
     }
@@ -1824,13 +2473,38 @@ impl Browsers {
                 continue;
             }
             *slot.note.lock().unwrap() = Some("Host browser settings changed and the browser will restart with the new settings: previous tabs and refs are no longer valid".into());
+            if slot.profile_host().is_none() {
+                tokio::spawn(async move {
+                    let b = slot.browser.lock().await.take();
+                    slot.live.lock().unwrap().take();
+                    if let Some(b) = b {
+                        b.close().await;
+                    }
+                    slot.tick();
+                });
+            } else {
+                tokio::spawn(async move {
+                    let _ = slot.browser.lock().await.take();
+                    slot.live.lock().unwrap().take();
+                    slot.tick();
+                });
+            }
+        }
+        let hosts: Vec<Arc<ProfileHost>> = self.profile_hosts.lock().unwrap().values().cloned().collect();
+        for host in hosts {
+            if host.live_root().is_none() {
+                continue;
+            }
             tokio::spawn(async move {
-                let b = slot.browser.lock().await.take();
-                slot.live.lock().unwrap().take();
-                if let Some(b) = b {
+                let _pguard = host.lock.lock().await;
+                let root = host.root.lock().await.take();
+                host.live.lock().unwrap().take();
+                if let Some(b) = root {
                     b.close().await;
                 }
-                slot.tick();
+                for s in host.active_slots() {
+                    s.tick();
+                }
             });
         }
     }
@@ -1866,7 +2540,7 @@ impl Browsers {
                         tokio::time::sleep(Duration::from_millis(80)).await;
                         ticks.borrow_and_update();
                         let Some(slot) = weak.upgrade() else { break };
-                        let st = hub.browsers.view_status(&sid, &slot);
+                        let st = hub.browsers.view_status_with_hub(&hub, &sid, &slot);
                         let open = st["enabled"] == true;
                         if st != last_status {
                             let line = serde_json::to_string(&yi_proto::Notification {
@@ -1907,6 +2581,17 @@ impl Browsers {
         Ok(View { task, ack, slot: view_slot, id })
     }
 
+    fn view_status_with_hub(&self, hub: &crate::hub::Hub, sid: &str, slot: &Arc<Slot>) -> Value {
+        let mut v = self.view_status(sid, slot);
+        if let Some(pid) = slot.profile_id() {
+            if let Ok(Some(prof)) = hub.store.get_browser_profile(&pid) {
+                v["profileName"] = json!(prof.name);
+                v["profileColor"] = json!(prof.color);
+            }
+        }
+        v
+    }
+
     fn view_status(&self, sid: &str, slot: &Arc<Slot>) -> Value {
         let (enabled, paused) = {
             let grants = self.grants.lock().unwrap();
@@ -1917,12 +2602,14 @@ impl Browsers {
         };
         let b = slot.live();
         let v = b.as_ref().map(|b| b.view_state());
+        let dl_dir = slot.downloads_dir();
         json!({
             "sessionId": sid,
             "enabled": enabled,
             "paused": paused,
             "running": b.is_some(),
-            "headless": slot.headless.load(Ordering::SeqCst),
+            "headless": slot.is_headless(),
+            "profileId": slot.profile_id(),
             "url": v.as_ref().map(|v| v.url.clone()).unwrap_or_default(),
             "title": v.as_ref().map(|v| v.title.clone()).unwrap_or_default(),
             "loading": v.as_ref().is_some_and(|v| v.loading),
@@ -1935,7 +2622,7 @@ impl Browsers {
             "zoom": v.as_ref().map(|v| v.zoom).unwrap_or(1.0),
             "minZoom": v.as_ref().map(|v| v.min_zoom).unwrap_or(0.25),
             "maxZoom": v.as_ref().map(|v| v.max_zoom).unwrap_or(3.0),
-            "downloadsDir": slot.downloads.display().to_string(),
+            "downloadsDir": dl_dir.display().to_string(),
             "downloads": v.as_ref().map(|v| v.downloads.iter().map(|d| json!({
                 "id": d.guid,
                 "name": d.name,
@@ -1993,47 +2680,290 @@ impl Drop for View {
     }
 }
 
-/// The session's browser, started if needed. true: it was started again after an earlier one went away
-async fn ensure(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<(Arc<Browser>, bool)> {
-    let _pguard = match slot.profile_lock.as_ref() {
-        Some(l) => Some(l.lock().await),
-        None => None,
-    };
-    let mut guard = slot.browser.lock().await;
-    // A hung browser (socket open, no answers) or one whose process exited is replaced
-    if let Some(b) = guard.as_ref() {
-        if b.healthy().await {
-            return Ok((b.clone(), false));
+async fn run_cookie_op(b: &Browser, action: &str, p: &Value) -> Result<Value> {
+    match action {
+        "list" => {
+            let all = p["all"].as_bool().unwrap_or(true);
+            let url = p["url"].as_str();
+            let list: Vec<BrowserCookie> = b
+                .cookies_list_raw(url, all)
+                .await?
+                .into_iter()
+                .map(proto_cookie)
+                .collect();
+            Ok(json!({ "cookies": list }))
         }
+        "set" => {
+            let c: BrowserCookie = serde_json::from_value(p["cookie"].clone())?;
+            b.cookie_set_raw(&raw_cookie(c), p["url"].as_str()).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "import" => {
+            let list: Vec<BrowserCookie> = serde_json::from_value(p["cookies"].clone())?;
+            let raw: Vec<RawCookie> = list.into_iter().map(raw_cookie).collect();
+            let (imported, skipped) = b.cookies_import_raw(&raw).await?;
+            Ok(json!({ "imported": imported, "skipped": skipped }))
+        }
+        "delete" => {
+            let name = p["name"].as_str().unwrap_or("");
+            let domain = p["domain"].as_str();
+            let path = p["path"].as_str();
+            let url = p["url"].as_str();
+            let partition_key = p.get("partitionKey").filter(|v| !v.is_null());
+            b.cookie_delete_raw(name, domain, path, url, partition_key).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "clear" => {
+            b.clear_data_raw(true, false).await?;
+            Ok(json!({ "ok": true }))
+        }
+        _ => Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "browser.unknownCookieAction",
+            format!("Unknown cookie action: {action}"),
+        )
+        .param("action", action)
+        .into()),
     }
-    if let Some(dead) = guard.take() {
-        dead.close().await;
-    }
-    let browser = launch(slot, settings).await?;
-    *guard = Some(browser.clone());
-    let restarted = slot.started.swap(true, Ordering::SeqCst);
-    Ok((browser, restarted))
 }
 
-async fn launch(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<Arc<Browser>> {
+async fn reopen_pages(browser: &Browser, pages: &[(String, bool)]) {
+    let mut current = None;
+    for (i, (url, cur)) in pages.iter().enumerate() {
+        let r = if i == 0 {
+            browser.call("browser_open", &json!({"url": url})).await
+        } else {
+            browser.call("browser_tabs", &json!({"action": "new", "url": url})).await
+        };
+        if r.is_ok() && *cur {
+            current = browser.tab_list().into_iter().find(|t| t.3).map(|t| t.0);
+        }
+    }
+    if let Some(id) = current {
+        let _ = browser.call("browser_tabs", &json!({"action": "select", "tab": id})).await;
+    }
+}
+
+async fn ensure_profile_root(host: &Arc<ProfileHost>, settings: &DaemonSettings) -> Result<Arc<Browser>> {
+    let _pguard = host.lock.lock().await;
+    ensure_profile_root_locked(host, settings).await
+}
+
+/// Must be called with `host.lock` already held (`host.lock` -> `slot.browser` -> `host.root`).
+async fn ensure_profile_root_locked(host: &Arc<ProfileHost>, settings: &DaemonSettings) -> Result<Arc<Browser>> {
+    let mut rguard = host.root.lock().await;
+    if let Some(r) = rguard.as_ref() {
+        if r.healthy().await {
+            return Ok(r.clone());
+        }
+    }
+    if let Some(dead) = rguard.take() {
+        host.live.lock().unwrap().take();
+        dead.close().await;
+    }
+    let root = launch_profile_host(host, settings).await?;
+    *rguard = Some(root.clone());
+    *host.live.lock().unwrap() = Some(root.clone());
+    Ok(root)
+}
+
+async fn launch_profile_host(host: &Arc<ProfileHost>, settings: &DaemonSettings) -> Result<Arc<Browser>> {
     let exe = find(settings).ok_or_else(err_browser_missing)?;
-    let mut options = LaunchOptions::new(exe, slot.profile.clone(), slot.headless.load(Ordering::SeqCst));
+    let mut options = LaunchOptions::new(exe, host.profile_dir.clone(), host.headless.load(Ordering::SeqCst));
     options.allowed_domains = clean_domains(&settings.browser.allowed_domains);
     options.ignore_https_errors = settings.browser.ignore_https_errors;
     options.hi_dpi = settings.browser.hi_dpi;
-    options.download_dir = Some(slot.downloads.clone());
+    options.download_dir = Some(host.downloads_dir.clone());
+    let prepare = |cmd: &mut tokio::process::Command| crate::proctree::prepare(cmd);
+    let attach = |child: &tokio::process::Child| -> Box<dyn std::any::Any + Send + Sync> {
+        Box::new(crate::proctree::Tree::attach(child))
+    };
+    let root = Arc::new(
+        Browser::launch(options, Hooks { prepare: &prepare, attach: &attach })
+            .await
+            .map_err(|e| {
+                if e.to_string().contains("in use by another browser process") {
+                    err_profile_busy().into()
+                } else {
+                    e
+                }
+            })?,
+    );
+    *host.last_used.lock().unwrap() = Some(Instant::now());
+    let seed_path = host.profile_dir.join(COOKIE_SEED_FILE);
+    if let Ok(bytes) = std::fs::read(&seed_path) {
+        let _ = std::fs::remove_file(&seed_path);
+        if let Ok(list) = serde_json::from_slice::<Vec<BrowserCookie>>(&bytes) {
+            let raw: Vec<RawCookie> = list.into_iter().map(raw_cookie).collect();
+            if !raw.is_empty() {
+                let _ = root.cookies_import_raw(&raw).await;
+            }
+        }
+    }
+    root.park_initial_tab();
+
+    let weak_host = Arc::downgrade(host);
+    let mine = Arc::downgrade(&root);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let (Some(h), Some(b)) = (weak_host.upgrade(), mine.upgrade()) else { break };
+            if !b.alive() {
+                for s in h.active_slots() {
+                    s.tick();
+                }
+                break;
+            }
+            let idle_check = || {
+                b.headless()
+                    && !h.has_viewers()
+                    && h.last_used.lock().unwrap().is_some_and(|t| t.elapsed() > IDLE)
+            };
+            if idle_check() {
+                // Hold `h.lock` across slot detach + `b.close().await` (`host.lock` -> `slot.browser` -> `host.root`)
+                // so a concurrent `ensure` cannot launch a new Chrome before the old process releases `SingletonLock`.
+                let _pguard = h.lock.lock().await;
+                if !idle_check() {
+                    continue;
+                }
+                let is_current = {
+                    let mut rguard = h.root.lock().await;
+                    if rguard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &b)) {
+                        rguard.take();
+                        h.live.lock().unwrap().take();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_current {
+                    for s in h.active_slots() {
+                        let _ = s.browser.lock().await.take();
+                        s.live.lock().unwrap().take();
+                    }
+                    b.close().await;
+                    for s in h.active_slots() {
+                        s.tick();
+                    }
+                }
+                break;
+            }
+        }
+    });
+    Ok(root)
+}
+
+/// The session's browser, started if needed. true: it was started again after an earlier one went away
+async fn ensure(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<(Arc<Browser>, bool)> {
+    loop {
+        if slot.closed.load(Ordering::SeqCst) {
+            return Err(AppError::forbidden(
+                "browser.disabled",
+                "AI browser is turned off; ask the user to enable it again",
+            )
+            .into());
+        }
+        let mut guard = slot.browser.lock().await;
+        // Fast path: healthy browser without contending on `host.lock`
+        if let Some(b) = guard.as_ref() {
+            if b.healthy().await {
+                slot.touch();
+                return Ok((b.clone(), false));
+            }
+        }
+        let target = slot.target.lock().unwrap().clone();
+        match target {
+            SlotTarget::Profile { host } => {
+                // Canonical lock order: release `slot.browser`, acquire `host.lock` first, then re-lock `slot.browser`
+                drop(guard);
+                let _pguard = host.lock.lock().await;
+                let mut guard = slot.browser.lock().await;
+                if slot.closed.load(Ordering::SeqCst) {
+                    return Err(AppError::forbidden(
+                        "browser.disabled",
+                        "AI browser is turned off; ask the user to enable it again",
+                    )
+                    .into());
+                }
+                // Re-verify `slot.target` was not switched to another profile/ephemeral while waiting for `host.lock`
+                let still_same_host = matches!(
+                    &*slot.target.lock().unwrap(),
+                    SlotTarget::Profile { host: cur } if Arc::ptr_eq(cur, &host)
+                );
+                if !still_same_host {
+                    continue;
+                }
+                if let Some(b) = guard.as_ref() {
+                    if b.healthy().await {
+                        slot.touch();
+                        return Ok((b.clone(), false));
+                    }
+                }
+                let _ = guard.take();
+                slot.live.lock().unwrap().take();
+                let root = ensure_profile_root_locked(&host, settings).await?;
+                host.register_slot(slot);
+                let scoped = Arc::new(root.open_scope(&slot.scope_id).await?);
+                *guard = Some(scoped.clone());
+                *slot.live.lock().unwrap() = Some(scoped.clone());
+                slot.touch();
+                forward(slot, &scoped);
+                scoped.set_screencast(slot.cast());
+                slot.tick();
+                let restarted = slot.started.swap(true, Ordering::SeqCst);
+                return Ok((scoped, restarted));
+            }
+            SlotTarget::Ephemeral { dir, downloads } => {
+                let dead = guard.take();
+                slot.live.lock().unwrap().take();
+                if let Some(d) = dead {
+                    d.close().await;
+                }
+                let browser = launch_standalone(slot, &dir, &downloads, false, settings).await?;
+                *guard = Some(browser.clone());
+                let restarted = slot.started.swap(true, Ordering::SeqCst);
+                return Ok((browser, restarted));
+            }
+            SlotTarget::LegacyPersistent { dir, downloads } => {
+                let dead = guard.take();
+                slot.live.lock().unwrap().take();
+                if let Some(d) = dead {
+                    d.close().await;
+                }
+                let browser = launch_standalone(slot, &dir, &downloads, true, settings).await?;
+                *guard = Some(browser.clone());
+                let restarted = slot.started.swap(true, Ordering::SeqCst);
+                return Ok((browser, restarted));
+            }
+        }
+    }
+}
+
+async fn launch_standalone(
+    slot: &Arc<Slot>,
+    profile_dir: &Path,
+    downloads_dir: &Path,
+    persistent: bool,
+    settings: &DaemonSettings,
+) -> Result<Arc<Browser>> {
+    let exe = find(settings).ok_or_else(err_browser_missing)?;
+    let mut options = LaunchOptions::new(exe, profile_dir.to_path_buf(), slot.headless.load(Ordering::SeqCst));
+    options.allowed_domains = clean_domains(&settings.browser.allowed_domains);
+    options.ignore_https_errors = settings.browser.ignore_https_errors;
+    options.hi_dpi = settings.browser.hi_dpi;
+    options.download_dir = Some(downloads_dir.to_path_buf());
     let prepare = |cmd: &mut tokio::process::Command| crate::proctree::prepare(cmd);
     let attach = |child: &tokio::process::Child| -> Box<dyn std::any::Any + Send + Sync> { Box::new(crate::proctree::Tree::attach(child)) };
     let browser = Arc::new(Browser::launch(options, Hooks { prepare: &prepare, attach: &attach }).await.map_err(|e| {
-        if slot.persistent && e.to_string().contains("in use by another browser process") {
+        if persistent && e.to_string().contains("in use by another browser process") {
             err_profile_busy().into()
         } else {
             e
         }
     })?);
     *slot.live.lock().unwrap() = Some(browser.clone());
-    *slot.last_used.lock().unwrap() = Some(Instant::now());
-    let seed_path = slot.profile.join(COOKIE_SEED_FILE);
+    slot.touch();
+    let seed_path = profile_dir.join(COOKIE_SEED_FILE);
     if let Ok(bytes) = std::fs::read(&seed_path) {
         let _ = std::fs::remove_file(&seed_path);
         if let Ok(list) = serde_json::from_slice::<Vec<BrowserCookie>>(&bytes) {
@@ -2053,6 +2983,9 @@ async fn launch(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<Arc<Brows
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let (Some(slot), Some(b)) = (weak.upgrade(), mine.upgrade()) else { break };
+            if !slot.is_current_browser(&b) {
+                break;
+            }
             if !b.alive() {
                 slot.tick();
                 break;
@@ -2074,9 +3007,10 @@ async fn launch(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<Arc<Brows
     Ok(browser)
 }
 
-/// Frames and status changes of one browser, onto its slot
+/// Frames and status changes of one browser handle, onto its slot
 fn forward(slot: &Arc<Slot>, b: &Arc<Browser>) {
     let weak = Arc::downgrade(slot);
+    let weak_b = Arc::downgrade(b);
     let mut frames = b.frames();
     let mut changes = b.changes();
     tokio::spawn(async move {
@@ -2085,7 +3019,8 @@ fn forward(slot: &Arc<Slot>, b: &Arc<Browser>) {
                 r = frames.changed() => {
                     if r.is_err() { break }
                     let f = frames.borrow_and_update().clone();
-                    let Some(slot) = weak.upgrade() else { break };
+                    let (Some(slot), Some(cur_b)) = (weak.upgrade(), weak_b.upgrade()) else { break };
+                    if !slot.is_current_browser(&cur_b) { break }
                     if let Some(frame) = f {
                         let seq = slot.seq.fetch_add(1, Ordering::SeqCst) + 1;
                         slot.frames.send_replace(Some(Arc::new(ViewFrame { seq, frame })));
@@ -2094,7 +3029,8 @@ fn forward(slot: &Arc<Slot>, b: &Arc<Browser>) {
                 r = changes.changed() => {
                     if r.is_err() { break }
                     changes.borrow_and_update();
-                    let Some(slot) = weak.upgrade() else { break };
+                    let (Some(slot), Some(cur_b)) = (weak.upgrade(), weak_b.upgrade()) else { break };
+                    if !slot.is_current_browser(&cur_b) { break }
                     slot.tick();
                 }
             }
@@ -2105,26 +3041,58 @@ fn forward(slot: &Arc<Slot>, b: &Arc<Browser>) {
     });
 }
 
-/// Close a revoked grant's browser in the background, then delete its profile (unless a new grant of the same
-/// session reuses the directory, which then starts empty from `configure`)
-fn close_slot(slot: Arc<Slot>, delete_profile: bool) {
-    let close = async move {
-        let browser = slot.browser.lock().await.take();
-        slot.live.lock().unwrap().take();
-        if let Some(b) = browser {
-            b.close().await;
+async fn cleanup_detached_target(
+    slot: &Arc<Slot>,
+    target: SlotTarget,
+    browser: Option<Arc<Browser>>,
+    delete_ephemeral: bool,
+) {
+    match target {
+        SlotTarget::Profile { host } => {
+            host.unregister_slot(slot);
+            if let Some(b) = browser {
+                b.close_scope().await;
+            }
+            slot.tick();
         }
-        slot.tick();
-        if delete_profile && !slot.persistent {
-            // Chrome may hold files for a moment after exiting
-            for _ in 0..10 {
-                let dir = &slot.profile;
-                if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
-                    break;
+        SlotTarget::Ephemeral { dir, .. } => {
+            if let Some(b) = browser {
+                b.close().await;
+            }
+            slot.tick();
+            if delete_ephemeral {
+                for _ in 0..10 {
+                    if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(300)).await;
             }
         }
+        SlotTarget::LegacyPersistent { .. } => {
+            if let Some(b) = browser {
+                b.close().await;
+            }
+            slot.tick();
+        }
+    }
+}
+
+async fn release_slot_browser(slot: &Arc<Slot>, delete_ephemeral: bool) {
+    let (target, browser) = {
+        let mut bguard = slot.browser.lock().await;
+        let target = slot.target.lock().unwrap().clone();
+        let browser = bguard.take();
+        slot.live.lock().unwrap().take();
+        (target, browser)
+    };
+    cleanup_detached_target(slot, target, browser, delete_ephemeral).await;
+}
+
+/// Close a revoked grant's browser in the background, then delete its profile (unless persistent or shared)
+fn close_slot(slot: Arc<Slot>, delete_profile: bool) {
+    let close = async move {
+        release_slot_browser(&slot, delete_profile).await;
     };
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         rt.spawn(close);
@@ -2140,6 +3108,7 @@ fn label(tool: &str, a: &Value) -> String {
             _ => s("url"),
         },
         "browser_tabs" => [s("action"), s("tab"), s("url")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" "),
+        "browser_profile" => [s("action"), s("profile"), s("name"), s("url")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" "),
         "browser_press" => s("key"),
         "browser_get" => [s("what"), s("ref")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" "),
         "browser_wait" => ["load", "url", "text", "ref"].iter().map(|k| s(k)).find(|x| !x.is_empty()).or_else(|| a["ms"].as_u64().map(|m| format!("{m} ms"))).unwrap_or_default(),
@@ -2322,12 +3291,12 @@ mod tests {
         let b = Browsers::new();
         let (s1, s2) = (format!("p1-{}", uuid::Uuid::new_v4()), format!("p2-{}", uuid::Uuid::new_v4()));
         b.configure(&s1, &settings).unwrap();
-        assert!(b.grants.lock().unwrap()[&s1].slot.persistent);
+        assert!(b.grants.lock().unwrap()[&s1].slot.is_persistent());
         assert!(b.configure(&s2, &settings).unwrap_err().to_string().contains("another session"));
         // With an allowlist the shared profile is not used
         settings.browser.allowed_domains = vec!["a.test".into()];
         b.configure(&s2, &settings).unwrap();
-        assert!(!b.grants.lock().unwrap()[&s2].slot.persistent);
+        assert!(!b.grants.lock().unwrap()[&s2].slot.is_persistent());
         b.change(&s1, "stop").unwrap();
         b.change(&s2, "stop").unwrap();
     }
@@ -2380,7 +3349,7 @@ mod tests {
         assert!(gs["structuredContent"]["inputSchema"]["properties"].get("filter").is_some());
         let gall = hub.browsers.mcp(&hub, "s", &ticket, call("browser_guide", json!({"action": "all"}))).await.unwrap();
         assert_eq!(gall["isError"], false);
-        assert_eq!(gall["structuredContent"]["actions"].as_array().unwrap().len(), yi_browser::tool_names().count());
+        assert_eq!(gall["structuredContent"]["actions"].as_array().unwrap().len(), crate::guides::all_browser_action_schemas().len());
         let bad_guide_act = hub.browsers.mcp(&hub, "s", &ticket, call("browser_guide", json!({"action": "nope"}))).await.unwrap();
         assert_eq!(bad_guide_act["isError"], true);
         let bad = hub.browsers.mcp(&hub, "s", &ticket, call("browser_guide", json!({"topic": "nope"}))).await.unwrap();
@@ -2527,7 +3496,7 @@ mod tests {
         drop(view);
         assert_eq!(hub.browser_status(Some("s"))["viewers"], 0);
         // Stopping closes the browser and deletes its profile
-        let profile = hub.browsers.grants.lock().unwrap()["s"].slot.profile.clone();
+        let profile = hub.browsers.grants.lock().unwrap()["s"].slot.profile_path();
         assert!(profile.exists());
         hub.browsers.change("s", "stop").unwrap();
         for _ in 0..50 {
@@ -2553,8 +3522,24 @@ mod tests {
         b.configure_container(&p1, &pid, &settings).unwrap();
         // Idempotent for same owner & profile
         b.configure_container(&p1, &pid, &settings).unwrap();
-        // Exclusive among owner sessions
-        assert!(b.configure_container(&p2, &pid, &settings).unwrap_err().to_string().contains("another Chrome"));
+        // Multi-consumer sharing: a second session and a File Panel CDP view can share the same ProfileHost concurrently
+        b.configure_container(&p2, &pid, &settings).unwrap();
+        let fp = format!("fpweb-{}", uuid::Uuid::new_v4().simple());
+        b.configure_panel_view(&fp, &pid, &settings).unwrap();
+        {
+            let grants = b.grants.lock().unwrap();
+            assert!(!Arc::ptr_eq(&grants[&p1].slot, &grants[&p2].slot));
+            assert!(Arc::ptr_eq(
+                &grants[&p1].slot.profile_host().unwrap(),
+                &grants[&p2].slot.profile_host().unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &grants[&p1].slot.profile_host().unwrap(),
+                &grants[&fp].slot.profile_host().unwrap()
+            ));
+        }
+        b.close_container_slot(&fp).await;
+        assert!(!b.enabled(&fp) && b.enabled(&p1) && b.enabled(&p2));
         // Copilot / Ask AI side chat borrows the same Slot and keeps ticket/paused on idempotent re-config
         b.configure_shared(&side, &p1, &settings).unwrap();
         assert!(b.authorizes(&side, "mcp__yi_browser__browser_snapshot"));
@@ -2577,30 +3562,37 @@ mod tests {
         b.change(&side, "stop").unwrap();
         assert!(b.enabled(&p1));
         assert!(!b.grants.lock().unwrap()[&p1].slot.closed.load(Ordering::SeqCst));
-        // Closing container slot tears down owner and any shared grants without deleting container dir
+        // Closing container slot tears down owner and any shared grants without deleting container dir or breaking p2
         b.configure_shared(&side, &p1, &settings).unwrap();
         std::fs::create_dir_all(container_dir(&pid)).unwrap();
         std::fs::write(container_dir(&pid).join("marker"), b"keep").unwrap();
-        write_cookie_seed(
-            &container_dir(&pid),
-            &[BrowserCookie {
-                name: "sid".into(),
-                value: "v".into(),
-                domain: "127.0.0.1".into(),
-                path: "/".into(),
-                expires: None,
-                http_only: true,
-                secure: false,
-                same_site: Some("Lax".into()),
-                partition_key: Some(json!({ "topLevelSite": "https://site.test" })),
-            }],
+        b.profile_cookies(
+            &pid,
+            &json!({
+                "action": "import",
+                "cookies": [BrowserCookie {
+                    name: "sid".into(),
+                    value: "v".into(),
+                    domain: "127.0.0.1".into(),
+                    path: "/".into(),
+                    expires: None,
+                    http_only: true,
+                    secure: false,
+                    same_site: Some("Lax".into()),
+                    partition_key: Some(json!({ "topLevelSite": "https://site.test" })),
+                }]
+            }),
+            &settings,
         )
+        .await
         .unwrap();
         assert!(container_dir(&pid).join(COOKIE_SEED_FILE).exists());
         b.session_clear_data(&p2, &pid, true, true).await.unwrap();
         assert!(!container_dir(&pid).join(COOKIE_SEED_FILE).exists());
         b.close_container_slot(&p1).await;
-        assert!(!b.enabled(&p1) && !b.enabled(&side));
+        assert!(!b.enabled(&p1) && !b.enabled(&side) && b.enabled(&p2));
+        b.close_profile_slots(&pid).await;
+        assert!(!b.enabled(&p2));
         assert!(container_dir(&pid).join("marker").exists());
         remove_container_dir(&pid);
     }
@@ -2646,5 +3638,140 @@ mod tests {
         assert!(dir.join("partial.crdownload").exists());
         remove_container_dir(&pid);
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn mcp_browser_profile_list_create_switch_and_forbid_delete() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = settings_with_browser(home.path());
+        let (hub, _em, _rx) = crate::hub::test_emitter();
+        *hub.settings.write().unwrap() = settings.clone();
+        hub.browsers.configure_with_profile("s", None, &settings).unwrap();
+        let ticket = hub.browsers.grants.lock().unwrap()["s"].ticket.clone();
+        let call = |args: Value| {
+            json!({
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_call",
+                    "arguments": { "action": "profile", "args": args }
+                }
+            })
+        };
+
+        // Initial list shows ephemeral
+        let r1 = hub.browsers.mcp(&hub, "s", &ticket, call(json!({"action": "list"}))).await.unwrap();
+        assert_eq!(r1["isError"], Value::Null);
+        assert!(r1["content"][0]["text"].as_str().unwrap().contains("ephemeral"));
+
+        // Create a named profile via MCP (auto-switches by default while preserving ticket)
+        let r2 = hub
+            .browsers
+            .mcp(
+                &hub,
+                "s",
+                &ticket,
+                call(json!({"action": "create", "name": "Test Admin", "color": "purple"})),
+            )
+            .await
+            .unwrap();
+        assert!(r2["content"][0]["text"].as_str().unwrap().contains("Test Admin"));
+        let active_pid = hub.info("s").unwrap().browser_profile_id.unwrap();
+        assert!(active_pid.starts_with("bp-"));
+        assert_eq!(hub.browsers.session_profile_id("s").as_deref(), Some(active_pid.as_str()));
+
+        // Switch back to ephemeral, then switch by case-insensitive name in plan mode
+        let r3 = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "ephemeral"})))
+            .await
+            .unwrap();
+        assert!(r3["content"][0]["text"].as_str().unwrap().contains("ephemeral"));
+        assert!(hub.info("s").unwrap().browser_profile_id.is_none());
+
+        crate::hub::test_set_permission_mode(&hub, "s", "plan");
+        // Plan mode refuses create (`storage`), but allows list (`get`) and use (`navigate`)
+        let r_plan_create = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "create", "name": "Blocked"})))
+            .await
+            .unwrap();
+        assert_eq!(r_plan_create["isError"], true);
+
+        let r_plan_use = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "test admin"})))
+            .await
+            .unwrap();
+        assert!(r_plan_use["content"][0]["text"].as_str().unwrap().contains("Test Admin"));
+        assert_eq!(hub.info("s").unwrap().browser_profile_id.as_deref(), Some(active_pid.as_str()));
+
+        // Deleting profiles via MCP is strictly prohibited even in default mode
+        crate::hub::test_set_permission_mode(&hub, "s", "default");
+        let r_del = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "delete", "profile": "Test Admin"})))
+            .await
+            .unwrap();
+        assert_eq!(r_del["isError"], true);
+        assert!(r_del["content"][0]["text"].as_str().unwrap().contains("prohibited"));
+
+        hub.browsers.change("s", "stop").unwrap();
+        remove_container_dir(&active_pid);
+    }
+
+    #[tokio::test]
+    async fn slot_kind_tracks_ai_notes_for_named_profile_and_switch_profile_is_atomic() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = settings_with_browser(home.path());
+        let b = Browsers::new();
+        let pid_a = format!("bp-a-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let pid_b = format!("bp-b-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+
+        let ai_sid = format!("ai-{}", uuid::Uuid::new_v4());
+        let panel_sid = format!("fpweb-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let bs_sid = format!("bs-{}", uuid::Uuid::new_v4());
+
+        // Named-profile AI session still receives user-navigation sync notes (`needs_ai_note(false) == true`),
+        // whereas `fpweb-*` panel views never accumulate AI sync notes and standalone Browser sessions only do so when a Copilot exists.
+        b.configure_with_profile(&ai_sid, Some(&pid_a), &settings).unwrap();
+        b.configure_with_profile(&panel_sid, Some(&pid_a), &settings).unwrap();
+        b.configure_container(&bs_sid, &pid_a, &settings).unwrap();
+        {
+            let g = b.grants.lock().unwrap();
+            assert!(g[&ai_sid].slot.profile_id().is_some());
+            assert!(g[&ai_sid].slot.needs_ai_note(false));
+            assert!(!g[&panel_sid].slot.needs_ai_note(false));
+            assert!(!g[&panel_sid].slot.needs_ai_note(true));
+            assert!(!g[&bs_sid].slot.needs_ai_note(false));
+            assert!(g[&bs_sid].slot.needs_ai_note(true));
+        }
+
+        // Switching AI session from named profile -> ephemeral -> another named profile updates target atomically and cleans ephemeral dir
+        b.switch_profile(&ai_sid, None, None, &settings).await.unwrap();
+        let eph_dir = {
+            let g = b.grants.lock().unwrap();
+            let slot = &g[&ai_sid].slot;
+            assert!(slot.profile_id().is_none());
+            assert!(slot.note.lock().unwrap().as_deref().unwrap_or("").contains("ephemeral"));
+            let dir = match &*slot.target.lock().unwrap() {
+                SlotTarget::Ephemeral { dir, .. } => dir.clone(),
+                _ => panic!("expected ephemeral target"),
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        assert!(eph_dir.exists());
+
+        b.switch_profile(&ai_sid, Some(&pid_b), Some("Profile B"), &settings).await.unwrap();
+        assert_eq!(b.session_profile_id(&ai_sid).as_deref(), Some(pid_b.as_str()));
+        assert!(!eph_dir.exists(), "switching out of ephemeral mode must clean old ephemeral dir");
+
+        b.change(&ai_sid, "stop").unwrap();
+        b.change(&panel_sid, "stop").unwrap();
+        b.close_container_slot(&bs_sid).await;
+        b.close_profile_slots(&pid_a).await;
+        b.close_profile_slots(&pid_b).await;
+        remove_container_dir(&pid_a);
+        remove_container_dir(&pid_b);
     }
 }

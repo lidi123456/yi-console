@@ -16,6 +16,8 @@ import {
   nativeCookiesImport,
   nativeCookiesList,
   nativeCookiesSet,
+  nativeProfileCookiesImport,
+  nativeProfileCookiesList,
   nativeProfileSize,
   nativeProfileStorageId,
 } from './NativeWeb';
@@ -137,6 +139,25 @@ export function BrowserCookieDrawer({
   const refresh = useCallback(async () => {
     if (effectiveEngine === 'native') {
       if (!activeNativeLabel) {
+        if (nativeStorageId) {
+          setLoading(true);
+          try {
+            const allList = await nativeProfileCookiesList(nativeStorageId);
+            const siteHost = scope === 'site' && /^https?:/i.test(activeUrl) ? safeHost(activeUrl).toLowerCase() : '';
+            const list = siteHost
+              ? allList.filter((c) => {
+                  const d = c.domain.replace(/^\./, '').toLowerCase();
+                  return siteHost === d || siteHost.endsWith(`.${d}`);
+                })
+              : allList;
+            setCookies(list);
+          } catch (e) {
+            errorToast(e);
+          } finally {
+            setLoading(false);
+          }
+          return;
+        }
         setCookies([]);
         return;
       }
@@ -292,8 +313,13 @@ export function BrowserCookieDrawer({
         }));
       let res: { imported: number; skipped: number } = { imported: 0, skipped: 0 };
       if (effectiveEngine === 'native') {
-        if (!activeNativeLabel) throw new Error(t('nativeNoTabForCookies'));
-        res = await nativeCookiesImport(activeNativeLabel, list);
+        if (activeNativeLabel) {
+          res = await nativeCookiesImport(activeNativeLabel, list);
+        } else if (nativeStorageId) {
+          res = await nativeProfileCookiesImport(nativeStorageId, list);
+        } else {
+          throw new Error(t('nativeNoTabForCookies'));
+        }
       } else if (sessionId) {
         res = await rpc<{ imported: number; skipped: number }>(hostId, 'browser.session.cookies', {
           sessionId,

@@ -802,6 +802,7 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         limit_hits: 0,
         computer_use: false,
         browser_use: false,
+        browser_profile_id: None,
         pending: None,
         turn: None,
         bot: None,
@@ -2703,6 +2704,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         limit_hits: 0,
         computer_use: false,
         browser_use: false,
+        browser_profile_id: None,
         pending: None,
         turn: None,
         bot: None,
@@ -8224,4 +8226,202 @@ async fn generic_acp_history_import_rejected_and_console_session_actions_consist
     let copilot_row = all_rows.iter().find(|r| r["sessionId"] == "s-copilot").unwrap();
     assert_eq!(copilot_row["acpAgentId"], "copilot");
     assert_eq!(copilot_row["acpAgentName"], "GitHub Copilot");
+}
+
+#[tokio::test]
+async fn delete_browser_session_preserves_profile_when_referenced_by_ai_or_panel_view() {
+    let tmp = tempfile::tempdir().unwrap();
+    if std::env::var_os("YI_CONSOLE_HOME").is_none() {
+        std::env::set_var(
+            "YI_CONSOLE_HOME",
+            std::env::temp_dir().join(format!("yi-browser-test-{}", std::process::id())),
+        );
+    }
+    let mut settings = DaemonSettings::default();
+    let fake_exe = tmp.path().join(if cfg!(windows) { "chrome.exe" } else { "chrome" });
+    std::fs::write(&fake_exe, b"").unwrap();
+    settings.browser.executable_path = Some(fake_exe.to_string_lossy().into_owned());
+
+    let hub = Hub::new(Store::open_memory().unwrap(), settings.clone());
+    let created = hub
+        .create_browser_profile(&json!({
+            "name": "Shared Team",
+            "color": "blue",
+            "isDefault": true,
+        }))
+        .unwrap();
+    let pid = created.profile.id.clone();
+
+    let insert_browser_session = |sid: &str| {
+        std::fs::create_dir_all(crate::browser::container_dir(&pid)).unwrap();
+        let _rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 1);
+        let rt = hub.get(sid).unwrap();
+        {
+            let mut g = rt.info.lock().unwrap();
+            g.tool = ToolKind::Browser;
+            g.browser = Some(yi_proto::BrowserSessionMeta {
+                profile_id: pid.clone(),
+                profile_name: "Shared Team".into(),
+                color: "blue".into(),
+                persist: true,
+                engine: yi_proto::BrowserEngine::Cdp,
+                tabs: vec![],
+                active_tab: None,
+            });
+        }
+        hub.store.save_session(&hub.info(sid).unwrap()).unwrap();
+    };
+
+    // 1. Referenced by an AI session (`browser_profile_id`): deleting Browser session with delete_profile=true keeps container
+    insert_browser_session("bs-ref-ai");
+    let _rx_ai = live(&hub, "ai-bound", SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get("ai-bound").unwrap().info.lock().unwrap().browser_profile_id = Some(pid.clone());
+    hub.store.save_session(&hub.info("ai-bound").unwrap()).unwrap();
+
+    hub.prepare_session_delete("bs-ref-ai", true).await;
+    hub.delete_with_opts("bs-ref-ai", true).unwrap();
+    assert!(
+        hub.store.get_browser_profile(&pid).unwrap().is_some(),
+        "profile referenced by AI session must remain in DB"
+    );
+    assert!(
+        crate::browser::container_dir(&pid).exists(),
+        "profile dir referenced by AI session must remain on disk"
+    );
+
+    // 2. Unbind AI session, bind a File Panel CDP view (`fpweb-*`): deleting Browser session still preserves container
+    hub.get("ai-bound").unwrap().info.lock().unwrap().browser_profile_id = None;
+    hub.store.save_session(&hub.info("ai-bound").unwrap()).unwrap();
+    hub.browsers
+        .configure_with_profile("fpweb-panel-1", Some(&pid), &settings)
+        .unwrap();
+    insert_browser_session("bs-ref-panel");
+
+    hub.prepare_session_delete("bs-ref-panel", true).await;
+    hub.delete_with_opts("bs-ref-panel", true).unwrap();
+    assert!(
+        hub.store.get_browser_profile(&pid).unwrap().is_some(),
+        "profile referenced by active File Panel CDP view must remain in DB"
+    );
+    assert!(
+        crate::browser::container_dir(&pid).exists(),
+        "profile dir referenced by File Panel CDP view must remain on disk"
+    );
+
+    // 3. Release File Panel CDP view: deleting the last Browser session with delete_profile=true removes DB row and dir
+    hub.browsers.change("fpweb-panel-1", "stop").unwrap();
+    insert_browser_session("bs-unreferenced");
+
+    hub.prepare_session_delete("bs-unreferenced", true).await;
+    let dir_before = crate::browser::container_dir(&pid);
+    std::fs::create_dir_all(&dir_before).unwrap();
+    hub.delete_with_opts("bs-unreferenced", true).unwrap();
+    assert!(
+        hub.store.get_browser_profile(&pid).unwrap().is_none(),
+        "unreferenced profile must be deleted when delete_profile=true"
+    );
+    assert!(
+        !dir_before.exists(),
+        "unreferenced profile dir must be removed from disk"
+    );
+}
+
+#[tokio::test]
+async fn browser_session_copilot_syncs_profile_id_without_double_counting_consumers() {
+    let dir = tempfile::tempdir().unwrap();
+    if std::env::var_os("YI_CONSOLE_HOME").is_none() {
+        std::env::set_var(
+            "YI_CONSOLE_HOME",
+            std::env::temp_dir().join(format!("yi-browser-test-{}", std::process::id())),
+        );
+    }
+    let fake_chrome = dir.path().join(if cfg!(windows) { "chrome.exe" } else { "chrome" });
+    std::fs::write(&fake_chrome, b"").unwrap();
+    let fake_claude = dir.path().join("claude");
+    std::fs::write(&fake_claude, b"").unwrap();
+
+    let mut settings = DaemonSettings::default();
+    settings.browser.executable_path = Some(fake_chrome.to_string_lossy().into_owned());
+    settings.tools.insert(
+        "claude".into(),
+        yi_proto::ToolOverride {
+            command: fake_claude.display().to_string(),
+            ..Default::default()
+        },
+    );
+    let hub = Hub::new(Store::open_memory().unwrap(), settings);
+
+    let p1 = hub
+        .create_browser_profile(&json!({ "name": "Profile One", "color": "blue" }))
+        .unwrap()
+        .profile
+        .id;
+    let p2 = hub
+        .create_browser_profile(&json!({ "name": "Profile Two", "color": "green" }))
+        .unwrap()
+        .profile
+        .id;
+
+    let s1 = hub
+        .create(CreateParams {
+            tool: "browser".into(),
+            cwd: dir.path().display().to_string(),
+            browser_profile_id: Some(p1.clone()),
+            browser_engine: Some(BrowserEngine::Cdp),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let copilot = hub
+        .create(CreateParams {
+            tool: "claude".into(),
+            cwd: dir.path().display().to_string(),
+            parent_id: Some(s1.id.clone()),
+            side_chat: true,
+            browser_use: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(copilot.browser_profile_id.as_deref(), Some(p1.as_str()));
+
+    // Opening an Ask AI Copilot side chat must NOT double-count P1's session_count (remains 1, not 2)
+    let count_of = |pid: &str| -> u32 {
+        hub.list_browser_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|v| v.profile.id == pid)
+            .map(|v| v.session_count)
+            .unwrap_or(0)
+    };
+    assert_eq!(count_of(&p1), 1, "Browser session + its Copilot side chat must count as 1 consumer");
+    assert_eq!(count_of(&p2), 0);
+
+    // Deleting P1 while in use reports count=1 (not 2)
+    let err = hub.delete_browser_profile(&p1, false).await.unwrap_err();
+    assert!(err.to_string().contains("1 browser session"), "expected count=1, got: {err}");
+
+    // Switching parent Browser session from P1 -> P2 updates Copilot's `browser_profile_id` to P2 and drops P1 count to 0
+    hub.update_browser_session(&s1.id, &json!({ "profileId": p2 }))
+        .await
+        .unwrap();
+    let copilot_after_switch = hub.info(&copilot.id).unwrap();
+    assert!(copilot_after_switch.browser_use);
+    assert_eq!(copilot_after_switch.browser_profile_id.as_deref(), Some(p2.as_str()));
+    assert_eq!(count_of(&p1), 0, "P1 must have 0 consumers after parent Browser session switched to P2");
+    assert_eq!(count_of(&p2), 1);
+
+    // Deleting old profile P1 without force now succeeds cleanly (no stale 409 Conflict from Copilot)
+    hub.delete_browser_profile(&p1, false).await.unwrap();
+    assert!(hub.store.get_browser_profile(&p1).unwrap().is_none());
+
+    // Switching parent Browser session to Native clears both `browser_use` and `browser_profile_id` on Copilot
+    hub.update_browser_session(&s1.id, &json!({ "engine": "native" }))
+        .await
+        .unwrap();
+    let copilot_native = hub.info(&copilot.id).unwrap();
+    assert!(!copilot_native.browser_use);
+    assert!(copilot_native.browser_profile_id.is_none());
+    assert_eq!(count_of(&p2), 1);
+
+    hub.delete_browser_profile(&p2, true).await.unwrap();
 }

@@ -237,6 +237,7 @@
     "cloneSourceNotFound": "要克隆的源容器不存在：{{id}}",
     "containerInUse": "该容器正在另一个 Chrome (CDP) 浏览器会话中使用，请先关闭或切换那个会话",
     "containerNotStarted": "浏览器容器尚未启动",
+    "copilotFollowsParent": "问问AI 侧栏对话固定跟随父浏览器会话的容器，不支持单独切换容器",
     "devtoolsUnavailable": "无法获取当前标签页的调试地址",
     "disabled": "浏览器已关闭，请由用户重新开启",
     "downloadNotRegularFile": "目标不是普通文件",

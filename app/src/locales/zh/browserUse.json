@@ -55,7 +55,7 @@
   "remove": "移除",
   "running": "正在执行",
   "runningTabs_other": "{{version}}，{{count}} 个标签页",
-  "scope": "默认每个会话有自己的浏览器和独立的浏览器资料，关闭后资料会删除（主机设置里可以改成保留登录状态）。网页内容只作为数据交给 AI；只读规划模式下只能浏览和读取页面。停止回复会暂停操作，下一条消息自动恢复。",
+  "scope": "可选择命名浏览器容器与独立浏览器会话、文件面板网页实时共享持久化 Cookie 和登录态，或使用关闭即销毁的临时隔离沙箱。网页内容只作为数据交给 AI；只读规划模式下只能浏览和读取页面。停止回复会暂停操作，下一条消息自动恢复。",
   "sendDesignTrayToChat_other": "一并送入对话 ({{count}})",
   "settingsDenied": "始终禁止的浏览器操作",
   "settingsDesc": "AI 会话开启浏览器后，在这台主机上运行的 Chrome。这些设置对之后启动的浏览器生效；改动浏览器路径或允许域名会让正在运行的浏览器重新启动。",
@@ -110,5 +110,16 @@
   "viewStopHint": "停止 AI 的这次回复；浏览器操作会暂停，你发下一条消息后恢复",
   "viewTabs_other": "{{count}} 个标签页",
   "viewWaitingFrame": "等待画面…",
-  "waitForTurn": "请先停止当前回复，再开启 AI 浏览器。"
+  "waitForTurn": "请先停止当前回复，再开启 AI 浏览器。",
+  "defaultProfileReadyHint": "开启时将默认使用容器「{{name}}」",
+  "ephemeralProfileHint": "当前会话独享的临时隔离目录；关闭 AI 浏览器后自动清除所有 Cookie 与站点数据。",
+  "ephemeralProfileOption": "临时隔离沙箱（关闭即清空）",
+  "ephemeralProfileShort": "临时沙箱",
+  "namedProfileHint": "与绑定同一容器的独立浏览器会话、文件面板网页实时共享持久化 Cookie 与登录态；AI 也可在任务中通过 browser_profile 切换容器。",
+  "profileLabel": "浏览器 Profile / 容器",
+  "profilePickerTip": "切换 AI 浏览器使用的 Profile / 登录容器",
+  "settingsDefaultProfileBadge": "默认：{{name}}",
+  "settingsProfilesHint_other": "当前主机已保存 {{count}} 个容器 · 在独立浏览器会话、文件面板网页与 AI 浏览器之间共享",
+  "settingsProfilesLabel": "浏览器容器与登录态",
+  "settingsProfilesNoneDefault": "（默认使用临时隔离沙箱）"
 }

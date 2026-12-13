@@ -193,5 +193,13 @@
   "cancelDownload": "取消下载",
   "downloadCanceledToast": "已取消下载：{{name}}",
   "openExecutableConfirmTitle": "打开可执行或脚本文件？",
-  "openExecutableConfirmMsg": "「{{name}}」为可执行程序或脚本文件。确认仅在信任来源后打开它？"
+  "openExecutableConfirmMsg": "「{{name}}」为可执行程序或脚本文件。确认仅在信任来源后打开它？",
+  "defaultBadge": "默认",
+  "setAsDefault": "设为默认容器",
+  "unsetDefault": "取消默认容器",
+  "defaultProfileSet": "已将「{{name}}」设为默认浏览器容器",
+  "defaultProfileCleared": "已取消默认浏览器容器",
+  "manageContainersMenu": "管理浏览器容器…",
+  "profileOptionDefault": "{{name}}（默认）",
+  "engineCdpShort": "CDP"
 }

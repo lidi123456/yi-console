@@ -6,7 +6,8 @@ import { writeClipboard } from '../../clipboard';
 import { toast } from '../../store';
 import type { SessionInfo } from '../../types';
 import { aiTabSession, isAiTab } from '../AiBrowser';
-import { isWebTab, WEB_PREFIX, webTabTitle } from '../Browser';
+import { getCachedBrowserProfile, parseWebTab, useBrowserProfiles } from '../../browserProfiles';
+import { isWebTab, webTabTitle, webTabTooltip } from '../Browser';
 import { FileIcon, gitMark } from '../fileIcons';
 import { parseCommitTab } from '../GitHistory';
 import { Icon } from '../Icon';
@@ -100,6 +101,7 @@ export function TabBar({
   copyRef: (path: string, isDir: boolean) => void;
 }) {
   const copy = async (text: string, ok: string = tx('pathCopied')) => toast((await writeClipboard(text)) ? ok : tx('couldNotCopy'));
+  useBrowserProfiles(hostId, true);
   const activeCommit = combinedDiffOpen ? null : file.kind === 'commit' ? file.commit : null;
 
   return (
@@ -275,19 +277,27 @@ export function TabBar({
               </div>
             );
           }
-          if (isWebTab(t))
+          if (isWebTab(t)) {
+            const parsedWeb = !isAiTab(t) ? parseWebTab(t) : null;
+            const webProf = parsedWeb?.profileId ? getCachedBrowserProfile(hostId, parsedWeb.profileId) : undefined;
             return (
               <div
                 key={t}
                 role="tab"
                 aria-selected={cur}
                 className={`wp-ftab ${cur ? 'active' : ''}`}
-                title={isAiTab(t) ? webTabTitle(t) : t.slice(WEB_PREFIX.length) || tx('newTab')}
+                title={webTabTooltip(hostId, t, tx('newTab'))}
                 onClick={() => openFile(t)}
                 onAuxClick={(e) => e.button === 1 && closeTab(t)}
                 onContextMenu={(e) => openMenu(e, [{ label: tx('close'), icon: 'x', run: () => closeTab(t) }, ...closeItems(t)])}
               >
-                {isAiTab(t) ? <AiTabIcon hostId={hostId} sessionId={aiTabSession(t)} /> : <Icon name="globe" size={13} />}
+                {isAiTab(t) ? (
+                  <AiTabIcon hostId={hostId} sessionId={aiTabSession(t)} />
+                ) : parsedWeb?.profileId ? (
+                  <span className={`bs-dot bs-bg-${webProf?.color || 'blue'}`} />
+                ) : (
+                  <Icon name="globe" size={13} />
+                )}
                 <span className="truncate">{webTabTitle(t)}</span>
                 <button
                   className="wp-ftab-x"
@@ -301,6 +311,7 @@ export function TabBar({
                 </button>
               </div>
             );
+          }
           if (isDiffTab(t)) {
             const diskPath = stripDiffTabPrefix(t);
             const g = diffGitOf(diskPath) ?? gitOf(diskPath);

@@ -53,6 +53,17 @@ import { GrepPanel } from './GrepPanel';
 import { QuickOpen, type QuickMode } from './QuickOpen';
 import { OPEN_CHANGES, OPEN_FILE, takeOpenChanges, takeOpenFiles, takeOpenTurn } from './SessionActions';
 import { DRAG_REF, isOtherSessionUpload } from '../dropFiles';
+import {
+  buildUniqueWebTabKey,
+  cleanupClosedWebTab,
+  getCachedBrowserProfile,
+  getCachedBrowserProfiles,
+  parseWebTab,
+  refreshBrowserProfiles,
+  resolveBareWebTabKey,
+  resolveSessionWebProfileId,
+  useBrowserProfiles,
+} from '../browserProfiles';
 import { BrowserPane, isWebTab, previewFileUrl, supportsStreamingFilePreview, WEB_PREFIX, webTabFile, webTabTitle } from './Browser';
 import { isStreamingImageSrc } from '../previewSupport';
 import { AI_PREFIX, aiTabSession, AiBrowserPane, isAiTab } from './AiBrowser';
@@ -260,6 +271,8 @@ export function FilePanel({
   // Which side drives the scrolling in split view: follow the side the mouse / finger is on, so the two don't trigger each other
   const syncFrom = useRef<'editor' | 'preview'>('editor');
   const sessionKey = skey(hostId, sessionId);
+  const hostConnected = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
+  useBrowserProfiles(hostId, hostConnected);
   const treeOpenKey = `wp-tree-${sessionKey}`;
   const viewKey = `wp-view-${sessionKey}`;
   const tabsKey = standalone ? `wp-open-s-${hostId}/${sessionId}` : `wp-open-${hostId}/${cwd}`;
@@ -1690,6 +1703,8 @@ export function FilePanel({
   };
   const revealRef = useRef(revealDir);
   revealRef.current = revealDir;
+  const hostConnectedRef = useRef(hostConnected);
+  hostConnectedRef.current = hostConnected;
   const openQueueRef = useRef(Promise.resolve());
   useEffect(() => {
     let active = true;
@@ -1701,21 +1716,38 @@ export function FilePanel({
         .then(async () => {
           for (const r of reqs) {
             if (!active) return;
+            let targetPath = r.path;
+            if (isWebTab(targetPath) && !isAiTab(targetPath) && !openTabsRef.current.includes(targetPath)) {
+              const pw = parseWebTab(targetPath);
+              if (!pw.isAi && !pw.file && !pw.profileId && !pw.instance) {
+                const cached = getCachedBrowserProfiles(hostId);
+                const list =
+                  cached.length === 0 && hostConnectedRef.current
+                    ? await refreshBrowserProfiles(hostId).catch(() => [])
+                    : cached;
+                if (!active) return;
+                targetPath = resolveBareWebTabKey(
+                  targetPath,
+                  () => resolveSessionWebProfileId(hostId, skey(hostId, sessionId), list),
+                  openTabsRef.current,
+                );
+              }
+            }
             const isVirtual =
-              isWebTab(r.path) || isAiTab(r.path) || isSideTab(r.path) || isSubagentTab(r.path) || isReviewTab(r.path) || isUntitled(r.path) || isCommitTab(r.path);
-            const likelyFile = !/[\\/]$/.test(r.path) && hasFileExt(r.path);
-            if (!r.line && !r.diff && !isVirtual && !likelyFile && (await revealRef.current(r.path))) continue;
+              isWebTab(targetPath) || isAiTab(targetPath) || isSideTab(targetPath) || isSubagentTab(targetPath) || isReviewTab(targetPath) || isUntitled(targetPath) || isCommitTab(targetPath);
+            const likelyFile = !/[\\/]$/.test(targetPath) && hasFileExt(targetPath);
+            if (!r.line && !r.diff && !isVirtual && !likelyFile && (await revealRef.current(targetPath))) continue;
             const res = await openFileInternalRef.current(
-              r.path,
+              targetPath,
               !!r.diff,
               r.line ? { line: r.line, endLine: r.endLine } : undefined,
               likelyFile && !r.line && !r.diff && !isVirtual ? { quiet: true } : undefined,
             );
             if (res === 'cancelled') break;
             if (res === 'failed' && likelyFile && !r.line && !r.diff && !isVirtual) {
-              if (!(await revealRef.current(r.path))) {
+              if (!(await revealRef.current(targetPath))) {
                 // Re-run loudly once to surface actual permission / missing-file toast if neither worked
-                await openFileInternalRef.current(r.path, false);
+                await openFileInternalRef.current(targetPath, false);
                 break;
               }
             }
@@ -1806,11 +1838,15 @@ export function FilePanel({
                   : isCommitTab(t) || isDiffT
                     ? 'diff'
                     : 'file',
-          hint: isSideTab(t) || isSubagentTab(t) || isReviewTab(t) || isWebTab(t) || isCommitTab(t) || isUntitled(t)
+          hint: isSideTab(t) || isSubagentTab(t) || isReviewTab(t) || isCommitTab(t) || isUntitled(t)
             ? undefined
-            : isDiffT
-              ? (dirHint ? `${tx('diffTabBadge')} · ${dirHint}` : tx('diffTabBadge'))
-              : dirHint || undefined,
+            : isWebTab(t)
+              ? (!isAiTab(t) && parseWebTab(t).profileId
+                  ? (getCachedBrowserProfile(hostId, parseWebTab(t).profileId)?.name ?? parseWebTab(t).profileId)
+                  : undefined)
+              : isDiffT
+                ? (dirHint ? `${tx('diffTabBadge')} · ${dirHint}` : tx('diffTabBadge'))
+                : dirHint || undefined,
           active: t === file?.path,
           run: () => openFile(t),
         };
@@ -1819,7 +1855,24 @@ export function FilePanel({
   };
 
   /** Open a new browser tab; an empty url means a new tab page (lists ports on the host) */
-  const openWeb = (url = '') => openFile(WEB_PREFIX + url);
+  const openWeb = (url = '') => {
+    if (url.startsWith('file:')) {
+      openFile(WEB_PREFIX + url);
+      return;
+    }
+    const cached = getCachedBrowserProfiles(hostId);
+    if (cached.length === 0 && hostConnected) {
+      void refreshBrowserProfiles(hostId)
+        .catch(() => [])
+        .then((list) => {
+          const pid = resolveSessionWebProfileId(hostId, sessionKey, list);
+          openFile(buildUniqueWebTabKey({ url, profileId: pid }, openTabsRef.current));
+        });
+      return;
+    }
+    const pid = resolveSessionWebProfileId(hostId, sessionKey, cached);
+    openFile(buildUniqueWebTabKey({ url, profileId: pid }, openTabsRef.current));
+  };
   /** The browser tab changed its URL: replace the tab key in place */
   const navigateWeb = (from: string, to: string) => {
     if (from === to || !openTabsRef.current.includes(from)) return;
@@ -2056,6 +2109,7 @@ export function FilePanel({
       untitled.delete(path);
       cleanupReviewTab(path);
       cleanupSideTab(path);
+      cleanupClosedWebTab(hostId, path);
       if (!standalone && isSubagentTab(path)) {
         forgetDesktopSubagentTabs(hostId, sessionId, [path]);
       }
@@ -2080,6 +2134,7 @@ export function FilePanel({
       untitled.delete(x);
       cleanupReviewTab(x);
       cleanupSideTab(x);
+      cleanupClosedWebTab(hostId, x);
     });
     if (!standalone) {
       const closedSubPaths = actuallyClosed.filter(isSubagentTab);
@@ -5446,7 +5501,16 @@ export function FilePanel({
   ) : file.kind === 'web' && isAiTab(file.path) ? (
     <AiBrowserPane hostId={hostId} sessionId={aiTabSession(file.path)} />
   ) : file.kind === 'web' ? (
-    <BrowserPane hostId={hostId} root={root ?? cwd} tab={file.path} onNavigate={(t) => navigateWeb(file.path, t)} sessionId={canAttachToChat ? sessionId : undefined} onOpenTab={(t) => openFile(t)} />
+    <BrowserPane
+      hostId={hostId}
+      root={root ?? cwd}
+      tab={file.path}
+      sessionKey={sessionKey}
+      openTabs={tabs}
+      onNavigate={(t) => navigateWeb(file.path, t)}
+      sessionId={canAttachToChat ? sessionId : undefined}
+      onOpenTab={(t) => openFile(t)}
+    />
   ) : html && preview && viewing === 'file' ? (
     <BrowserPane hostId={hostId} root={root ?? cwd} tab={`${WEB_PREFIX}file:${file.path}`} reload={file.kind === 'text' ? file.modified : undefined} onNavigate={(t) => openFile(t)} />
   ) : viewing === 'compare' && full ? (

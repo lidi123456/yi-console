@@ -37,9 +37,41 @@ async fn serve() -> u16 {
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let path = req.split_whitespace().nth(1).unwrap_or("/");
+                if path == "/echo-hdr" {
+                    let token = req
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("x-scope-token").then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_else(|| "none".into());
+                    let body = format!("<!doctype html><html><body><div id=\"hdr\">{token}</div></body></html>");
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if path == "/auth" {
+                    let has_auth = req.lines().any(|line| {
+                        line.split_once(':')
+                            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("authorization") && v.contains("Basic "))
+                    });
+                    let (status, extra, body) = if has_auth {
+                        ("200 OK", "", "<!doctype html><html><body>authed-ok</body></html>")
+                    } else {
+                        (
+                            "401 Unauthorized",
+                            "WWW-Authenticate: Basic realm=\"test\"\r\n",
+                            "<!doctype html><html><body>need-auth</body></html>",
+                        )
+                    };
+                    let resp = format!("HTTP/1.1 {status}\r\n{extra}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    return;
+                }
                 let body = match path {
                     "/frame" => FRAME,
                     "/next" => NEXT,
+                    "/mocked" => "<!doctype html><html><body>REAL_SERVER_BODY</body></html>",
                     _ => INDEX,
                 };
                 let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -586,7 +618,7 @@ async fn e2e_borrowed_real_browser() {
 
     // The current tab closed by someone else: the next call says so instead of acting on another tab
     call("browser_tabs", json!({"action": "new", "url": format!("{base}/missing")})).await.unwrap();
-    let t2 = b.state().current.clone().unwrap();
+    let t2 = b.current_target_id().unwrap();
     b.cdp().call(None, "Target.closeTarget", json!({"targetId": t2})).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let e = call("browser_snapshot", json!({})).await.unwrap_err().to_string();
@@ -648,4 +680,127 @@ async fn frame_and_shot(b: &Browser) -> (u32, u32, u32) {
 async fn metrics(b: &Browser) -> serde_json::Value {
     let s = b.current().unwrap().session;
     b.eval(&s, "[innerWidth, innerHeight, navigator.maxTouchPoints, navigator.userAgent.includes('iPhone'), screen.width]").await.unwrap()
+}
+
+async fn open_body(b: &Browser, url: &str) -> String {
+    b.call("browser_open", &json!({"url": url})).await.unwrap();
+    b.call("browser_get", &json!({"what": "text", "selector": "body"}))
+        .await
+        .unwrap()
+        .page
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn e2e_multi_scope_isolation_and_parked_cleanup() {
+    if std::env::var("YI_BROWSER_E2E").is_err() {
+        eprintln!("skipped: set YI_BROWSER_E2E=1");
+        return;
+    }
+    let exe = find_browser(std::env::var_os("YI_BROWSER_EXE").map(std::path::PathBuf::from).as_deref()).expect("no Chrome / Edge found");
+    let profile = tempfile::tempdir().unwrap();
+    let opts = LaunchOptions::new(exe, profile.path().to_path_buf(), std::env::var("YI_BROWSER_HEADED").is_err());
+    let none = |_: &mut tokio::process::Command| {};
+    let attach = |_: &tokio::process::Child| -> Box<dyn std::any::Any + Send + Sync> { Box::new(()) };
+    let root = Browser::launch(opts, Hooks { prepare: &none, attach: &attach }).await.expect("launch");
+    root.park_initial_tab();
+    assert_eq!(root.active_scope_count(), 0);
+
+    let port = serve().await;
+    let base = format!("http://127.0.0.1:{port}");
+
+    let scope_a = root.open_scope("scope-a").await.unwrap();
+    let scope_b = root.open_scope("scope-b").await.unwrap();
+    assert_eq!(root.active_scope_count(), 2);
+
+    // Configure network route, origin-scoped headers, and HTTP Basic Auth credentials ONLY in scope-a
+    scope_a
+        .call(
+            "browser_network",
+            &json!({"action": "route", "url": "*/mocked", "contentType": "text/html", "body": "<!doctype html><html><body>MOCKED_BY_A</body></html>"}),
+        )
+        .await
+        .unwrap();
+    scope_a
+        .call(
+            "browser_set",
+            &json!({
+                "headersOrigin": base,
+                "headers": {"X-Scope-Token": "secret-a"},
+                "credentials": {"origin": base, "username": "alice", "password": "pw"}
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Also enable Fetch interception on scope-b with an unrelated route so both scopes actively run `on_paused` / `on_auth`
+    scope_b
+        .call(
+            "browser_network",
+            &json!({"action": "route", "url": "*/only-b", "contentType": "text/html", "body": "<!doctype html><html><body>MOCKED_BY_B</body></html>"}),
+        )
+        .await
+        .unwrap();
+
+    // Probe scope-b FIRST (before scope-a populates Chromium's profile-wide HttpAuthCache on /auth):
+    // scope-b on the SAME Chrome process must NOT see scope-a's route, scoped headers, or Basic Auth credentials
+    let ob_mock = open_body(&scope_b, &format!("{base}/mocked")).await;
+    assert!(ob_mock.contains("REAL_SERVER_BODY"), "{ob_mock}");
+    let ob_hdr = open_body(&scope_b, &format!("{base}/echo-hdr")).await;
+    assert!(ob_hdr.contains("none"), "{ob_hdr}");
+    let ob_auth = open_body(&scope_b, &format!("{base}/auth")).await;
+    assert!(ob_auth.contains("need-auth"), "{ob_auth}");
+
+    // scope-a sees its route, its scoped header, and its Basic Auth credentials (and does NOT see scope-b's route)
+    let oa_only_b = open_body(&scope_a, &format!("{base}/only-b")).await;
+    assert!(!oa_only_b.contains("MOCKED_BY_B"), "{oa_only_b}");
+    let oa_mock = open_body(&scope_a, &format!("{base}/mocked")).await;
+    assert!(oa_mock.contains("MOCKED_BY_A"), "{oa_mock}");
+    let oa_hdr = open_body(&scope_a, &format!("{base}/echo-hdr")).await;
+    assert!(oa_hdr.contains("secret-a"), "{oa_hdr}");
+    let oa_auth = open_body(&scope_a, &format!("{base}/auth")).await;
+    assert!(oa_auth.contains("authed-ok"), "{oa_auth}");
+
+    // Close scope-b first so scope-a becomes the very last active scope
+    scope_b.close_scope().await;
+    assert_eq!(root.active_scope_count(), 1);
+
+    // Populate navigation history, sessionStorage, and trigger an open confirm() dialog in scope-a, then close_scope()
+    scope_a.call("browser_open", &json!({"url": format!("{base}/next")})).await.unwrap();
+    scope_a.call("browser_open", &json!({"url": format!("{base}/")})).await.unwrap();
+    scope_a
+        .call("browser_eval", &json!({"expression": "sessionStorage.setItem('leak', 'from-scope-a')"}))
+        .await
+        .unwrap();
+    let snap = scope_a.call("browser_snapshot", &json!({})).await.unwrap().page.unwrap();
+    let login = find_ref(&snap, "button \"Login\"");
+    let dlg = scope_a.call("browser_click", &json!({"ref": login})).await.unwrap();
+    assert!(dlg.summary.contains("confirm"), "{}", dlg.summary);
+
+    // close_scope() on the last active scope must spawn a fresh parked tab and destroy the dialog-wedged tab promptly
+    tokio::time::timeout(std::time::Duration::from_secs(8), scope_a.close_scope())
+        .await
+        .expect("close_scope must not block on pending confirm dialog");
+    assert_eq!(root.active_scope_count(), 0);
+    assert!(root.alive(), "shared Chrome must stay warm with fresh PARKED_SCOPE tab");
+
+    // Next consumer claiming the parked tab starts completely clean (no dialog, no sessionStorage, no prior history/routes)
+    let scope_c = root.open_scope("scope-c").await.unwrap();
+    let oc = scope_c.call("browser_open", &json!({"url": format!("{base}/")})).await.unwrap();
+    assert!(oc.summary.contains("Fixture"), "{}", oc.summary);
+    let check = scope_c
+        .call("browser_eval", &json!({"expression": "[sessionStorage.getItem('leak'), history.length]"}))
+        .await
+        .unwrap()
+        .page
+        .unwrap_or_default();
+    assert!(
+        check.contains("null") && !check.contains("from-scope-a"),
+        "parked tab must not leak sessionStorage: {check}"
+    );
+    let oc_mock = open_body(&scope_c, &format!("{base}/mocked")).await;
+    assert!(oc_mock.contains("REAL_SERVER_BODY"), "{oc_mock}");
+
+    scope_c.close_scope().await;
+    root.close().await;
 }

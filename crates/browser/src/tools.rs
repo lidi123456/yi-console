@@ -353,13 +353,14 @@ impl Browser {
         if !self.alive() {
             bail!("Browser has exited; reopen the browser");
         }
-        self.state().busy = Some(tool.to_string());
+        self.state().scope_mut(&self.scope).busy = Some(tool.to_string());
         self.inner.bump();
         let r = self.run(tool, a, uploads).await;
         let human = {
             let mut st = self.state();
-            st.busy = None;
-            std::mem::take(&mut st.human)
+            let sc = st.scope_mut(&self.scope);
+            sc.busy = None;
+            std::mem::take(&mut sc.human)
         };
         self.inner.bump();
         let mut out = r?;

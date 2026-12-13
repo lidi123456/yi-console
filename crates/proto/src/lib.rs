@@ -482,6 +482,9 @@ pub struct SessionInfo {
     /// Optional AI browser (`yi_browser`); disabled again after daemon restart.
     #[serde(default)]
     pub browser_use: bool,
+    /// Active browser container profile (`bp-...`) bound to `yi_browser` while `browser_use` is enabled (`None` = ephemeral sandbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_profile_id: Option<String>,
     /// The oldest approval or question still waiting, so lists (the overview board) can show it without subscribing to
     /// the session. Cleared together with `pending_permissions`
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -571,6 +574,8 @@ pub struct BrowserProfile {
     pub id: String,
     pub name: String,
     pub color: String,
+    #[serde(default)]
+    pub is_default: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }

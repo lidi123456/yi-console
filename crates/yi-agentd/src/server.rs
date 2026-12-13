@@ -400,16 +400,43 @@ where
                 match req.method.as_str() {
                     methods::BROWSER_VIEW_ATTACH => match s(&req.params, "sessionId") {
                         Ok(sid) => {
-                            let prep = match hub.info(sid) {
-                                Ok(info) if info.tool == ToolKind::Browser => {
-                                    if let Some(meta) = info.browser.as_ref() {
-                                        let settings = hub.settings.read().unwrap().clone();
-                                        hub.browsers.configure_container(sid, &meta.profile_id, &settings)
-                                    } else {
-                                        Ok(())
+                            let prep = if crate::browser::is_panel_view_id(sid) {
+                                match req.params["profileId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    Some(pid) => {
+                                        if !crate::browser::is_safe_profile_id(pid) {
+                                            Err(AppError::coded(
+                                                error_codes::INVALID_PARAMS,
+                                                "browser.invalidProfileId",
+                                                "Invalid container ID",
+                                            )
+                                            .into())
+                                        } else if hub.store.get_browser_profile(pid).ok().flatten().is_none() {
+                                            Err(AppError::coded(
+                                                error_codes::NOT_FOUND,
+                                                "browser.profileNotFound",
+                                                format!("Browser container not found: {pid}"),
+                                            )
+                                            .param("id", pid)
+                                            .into())
+                                        } else {
+                                            let settings = hub.settings.read().unwrap().clone();
+                                            hub.browsers.configure_panel_view(sid, pid, &settings)
+                                        }
                                     }
+                                    None => Ok(()),
                                 }
-                                _ => Ok(()),
+                            } else {
+                                match hub.info(sid) {
+                                    Ok(info) if info.tool == ToolKind::Browser => {
+                                        if let Some(meta) = info.browser.as_ref() {
+                                            let settings = hub.settings.read().unwrap().clone();
+                                            hub.browsers.configure_container(sid, &meta.profile_id, &settings)
+                                        } else {
+                                            Ok(())
+                                        }
+                                    }
+                                    _ => Ok(()),
+                                }
                             };
                             match prep {
                                 Ok(()) => {
@@ -741,7 +768,27 @@ where
         });
     }
     forward.abort();
-    views.lock().unwrap().clear();
+    let orphan_panel_views: Vec<String> = {
+        let mut map = views.lock().unwrap();
+        let ids: Vec<String> = map
+            .keys()
+            .filter(|k| crate::browser::is_panel_view_id(k))
+            .cloned()
+            .collect();
+        map.clear();
+        ids
+    };
+    if !orphan_panel_views.is_empty() {
+        let hub_cleanup = hub.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            for vid in orphan_panel_views {
+                if !hub_cleanup.browsers.has_active_viewers(&vid) {
+                    hub_cleanup.browsers.close_container_slot(&vid).await;
+                }
+            }
+        });
+    }
     if hub.clients.disconnected(conn_id) {
         clients_changed(&hub);
     }
@@ -1115,15 +1162,27 @@ async fn dispatch_inner(
             hub.browser_session_tabs(&sid, &p).await?
         }
         BROWSER_SESSION_COOKIES => {
-            let sid = s(&p, "sessionId")?.to_string();
+            let sid = if p["profileId"].as_str().is_some_and(|x| !x.trim().is_empty()) {
+                p["sessionId"].as_str().unwrap_or("").to_string()
+            } else {
+                s(&p, "sessionId")?.to_string()
+            };
             hub.browser_session_cookies(&sid, &p).await?
         }
         BROWSER_SESSION_CLEAR_DATA => {
-            let sid = s(&p, "sessionId")?.to_string();
+            let sid = if p["profileId"].as_str().is_some_and(|x| !x.trim().is_empty()) {
+                p["sessionId"].as_str().unwrap_or("").to_string()
+            } else {
+                s(&p, "sessionId")?.to_string()
+            };
             hub.browser_session_clear_data(&sid, &p).await?
         }
         BROWSER_SESSION_DOWNLOADS => {
-            let sid = s(&p, "sessionId")?.to_string();
+            let sid = if p["profileId"].as_str().is_some_and(|x| !x.trim().is_empty()) {
+                p["sessionId"].as_str().unwrap_or("").to_string()
+            } else {
+                s(&p, "sessionId")?.to_string()
+            };
             hub.browser_session_downloads(&sid, &p).await?
         }
         BROWSER_SESSION_DEVTOOLS => {
@@ -2829,9 +2888,7 @@ async fn dispatch_inner(
         SESSION_DELETE => {
             let sid = s(&p, "sessionId")?.to_string();
             let delete_profile = p["deleteProfile"].as_bool().unwrap_or(false);
-            if delete_profile {
-                hub.browsers.close_container_slot(&sid).await;
-            }
+            hub.prepare_session_delete(&sid, delete_profile).await;
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || hub2.delete_with_opts(&sid, delete_profile)).await??;
             Value::Null

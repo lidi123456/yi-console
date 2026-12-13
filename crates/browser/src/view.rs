@@ -82,22 +82,29 @@ impl Inner {
     pub(crate) fn on_frame(&self, session: &str, p: &Value) {
         // Ack at once so Chrome keeps sending; slow viewers are the host's business (latest frame only)
         self.cdp.notify(Some(session), "Page.screencastFrameAck", json!({"sessionId": p["sessionId"]}));
-        let tab = {
-            let casting = self.casting.lock().unwrap();
-            if casting.as_ref().map(|(s, _)| s.as_str()) != Some(session) {
-                return;
-            }
-            self.state.lock().unwrap().session_tab.get(session).cloned().unwrap_or_default()
-        };
+        if !self.casting.lock().unwrap().contains_key(session) {
+            return;
+        }
         let data = p["data"].as_str().unwrap_or("").to_string();
         if data.is_empty() {
             return;
         }
-        self.frames.send_replace(Some(Arc::new(Frame { data, metadata: p["metadata"].clone(), tab })));
+        let st = self.state.lock().unwrap();
+        let Some(tab) = st.session_tab.get(session).cloned() else { return };
+        let frame = Arc::new(Frame {
+            data,
+            metadata: p["metadata"].clone(),
+            tab: tab.clone(),
+        });
+        for sc in st.scopes.values() {
+            if sc.cast.is_some() && sc.current.as_deref() == Some(tab.as_str()) {
+                sc.frames.send_replace(Some(frame.clone()));
+            }
+        }
     }
 }
 
-/// Keeps the screencast on the current tab while someone watches: restarts it when the tab changes
+/// Keeps independent `Page.startScreencast` streams active on every tab session watched by at least one scope
 pub(crate) fn spawn_caster(inner: Weak<Inner>) {
     let Some(i) = inner.upgrade() else { return };
     let mut rx = i.version.subscribe();
@@ -106,20 +113,37 @@ pub(crate) fn spawn_caster(inner: Weak<Inner>) {
         loop {
             let Some(i) = inner.upgrade() else { break };
             let want = {
-                let cfg = i.cast.lock().unwrap().clone();
                 let st = i.state.lock().unwrap();
                 if st.disconnected {
                     break;
                 }
-                cfg.and_then(|c| st.current_tab().map(|t| (t.session.clone(), c)))
+                let mut map: std::collections::HashMap<String, CastConfig> = std::collections::HashMap::new();
+                for (scope_id, sc) in &st.scopes {
+                    let Some(cfg) = &sc.cast else { continue };
+                    let Some(cur_tab) = st.current_tab_in(scope_id) else { continue };
+                    map.entry(cur_tab.session.clone())
+                        .and_modify(|e| {
+                            e.max_width = e.max_width.max(cfg.max_width);
+                            e.max_height = e.max_height.max(cfg.max_height);
+                            e.quality = e.quality.max(cfg.quality);
+                        })
+                        .or_insert_with(|| cfg.clone());
+                }
+                map
             };
             let have = i.casting.lock().unwrap().clone();
             if want != have {
-                if let Some((s, _)) = &have {
-                    let _ = i.cdp.call(Some(s), "Page.stopScreencast", json!({})).await;
+                for (s, old_cfg) in &have {
+                    if want.get(s) != Some(old_cfg) {
+                        let _ = i.cdp.call(Some(s), "Page.stopScreencast", json!({})).await;
+                    }
                 }
-                *i.casting.lock().unwrap() = want.clone();
-                if let Some((s, c)) = &want {
+                let mut active = have;
+                active.retain(|s, old_cfg| want.get(s) == Some(old_cfg));
+                for (s, c) in &want {
+                    if active.get(s) == Some(c) {
+                        continue;
+                    }
                     let r = i
                         .cdp
                         .call(
@@ -128,10 +152,11 @@ pub(crate) fn spawn_caster(inner: Weak<Inner>) {
                             json!({"format": "jpeg", "quality": c.quality.clamp(1, 100), "maxWidth": c.max_width, "maxHeight": c.max_height, "everyNthFrame": 1}),
                         )
                         .await;
-                    if r.is_err() {
-                        *i.casting.lock().unwrap() = None;
+                    if r.is_ok() {
+                        active.insert(s.clone(), c.clone());
                     }
                 }
+                *i.casting.lock().unwrap() = active;
             }
             drop(i);
             if rx.changed().await.is_err() {
@@ -146,17 +171,18 @@ fn num(v: &Value, k: &str) -> f64 {
 }
 
 impl Browser {
-    /// The latest screencast frame and every one after it
+    /// The latest screencast frame and every one after it for this scope
     pub fn frames(&self) -> tokio::sync::watch::Receiver<Option<Arc<Frame>>> {
-        self.inner.frames.subscribe()
+        self.state().scope_mut(&self.scope).frames.subscribe()
     }
 
-    /// Start, change or stop (None) the screencast
+    /// Start, change or stop (None) the screencast for this scope
     pub fn set_screencast(&self, cfg: Option<CastConfig>) {
         let changed = {
-            let mut c = self.inner.cast.lock().unwrap();
-            let changed = *c != cfg;
-            *c = cfg;
+            let mut st = self.state();
+            let sc = st.scope_mut(&self.scope);
+            let changed = sc.cast != cfg;
+            sc.cast = cfg;
             changed
         };
         if changed {
@@ -171,7 +197,12 @@ impl Browser {
 
     pub fn view_state(&self) -> ViewState {
         let st = self.state();
-        let cur = st.current_tab();
+        let cur = st.current_tab_in(&self.scope);
+        let sc = st.scope(&self.scope);
+        let cur_tid = sc.and_then(|s| s.current.as_deref());
+        let emu = sc.map(|s| &s.emulation);
+        let viewport = emu.and_then(|e| e.viewport);
+        let emu_zoom = emu.and_then(|e| e.zoom);
         let mut downloads: Vec<DownloadItem> = st
             .downloads
             .iter()
@@ -188,18 +219,23 @@ impl Browser {
             .collect();
         downloads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         downloads.truncate(50);
-        let (min_zoom, max_zoom) = crate::extra::effective_zoom_bounds(st.emulation.viewport);
+        let (min_zoom, max_zoom) = crate::extra::effective_zoom_bounds(viewport);
         ViewState {
             url: cur.map(|t| t.url.clone()).unwrap_or_default(),
             title: cur.map(|t| t.title.clone()).unwrap_or_default(),
             loading: cur.is_some_and(|t| !t.lifecycle.contains("load") && t.url != "about:blank"),
-            tabs: st.tabs.iter().map(|t| (t.id.clone(), t.url.clone(), t.title.clone(), st.current.as_deref() == Some(t.target_id.as_str()))).collect(),
-            dialog: st.dialog.clone(),
+            tabs: st
+                .tabs
+                .iter()
+                .filter(|t| t.scope == self.scope)
+                .map(|t| (t.id.clone(), t.url.clone(), t.title.clone(), cur_tid == Some(t.target_id.as_str())))
+                .collect(),
+            dialog: st.dialog_in(&self.scope),
             frame: cur.and_then(|t| t.frame.as_ref().map(|f| f.label.clone())),
-            busy: st.busy.clone(),
-            pointer: st.pointer.clone().filter(|p| st.current.as_deref() == Some(p.tab.as_str())),
-            device: st.emulation.device.clone(),
-            zoom: crate::extra::effective_zoom_for_viewport(st.emulation.viewport, st.emulation.zoom),
+            busy: sc.and_then(|s| s.busy.clone()),
+            pointer: sc.and_then(|s| s.pointer.clone()).filter(|p| cur_tid == Some(p.tab.as_str())),
+            device: emu.and_then(|e| e.device.clone()),
+            zoom: crate::extra::effective_zoom_for_viewport(viewport, emu_zoom),
             min_zoom,
             max_zoom,
             downloads,
@@ -218,7 +254,7 @@ impl Browser {
                 p["promptText"] = json!(t);
             }
             self.cdp().notify(Some(&d.session), "Page.handleJavaScriptDialog", p);
-            self.state().human = true;
+            self.state().scope_mut(&self.scope).human = true;
             return Ok(());
         }
         let tab = self.current()?;
@@ -292,7 +328,7 @@ impl Browser {
             }
             k => bail!("Unknown input type: {k}"),
         }
-        self.state().human = true;
+        self.state().scope_mut(&self.scope).human = true;
         Ok(())
     }
 }

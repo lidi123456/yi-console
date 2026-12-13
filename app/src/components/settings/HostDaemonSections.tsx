@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useBrowserProfiles } from '../../browserProfiles';
 import { getT, useLang } from '../../i18n';
 import {
   DEFAULT_SESSION_NAMING_PROMPT,
@@ -18,6 +19,7 @@ import {
   type WorktreeNamingMode,
 } from '../../types';
 import { Icon } from '../Icon';
+import { openBrowserProfileModal } from '../BrowserProfileModal';
 import { blankMcpServer, McpEditorModal } from '../McpSettingsCard';
 import { askConfirm } from '../Overlay';
 import { getStatusFields, TEMPLATE_VARS } from '../StatusLine';
@@ -28,6 +30,7 @@ const t = getT('settingsView');
 const ts = getT('settingsSpace');
 const tm = getT('memory');
 const tb = getT('browserUse');
+const tbs = getT('browserSession');
 const tmcp = getT('mcpSettings');
 
 function sampleStatusLineCmd() {
@@ -373,6 +376,10 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
   useLang();
   const { saved, draft, loading, dirty, saving, lastAutoSavedAt, setDraft, saveImmediate, commitDraft, discardDraft } = useHostSettings();
   const curHostId = host?.config.id ?? '';
+  const { profiles: browserProfiles, defaultProfile: defaultBrowserProfile } = useBrowserProfiles(
+    curHostId,
+    host?.status.status === 'connected',
+  );
   const [domainsText, setDomainsText] = useState(() => (draft?.browser?.allowedDomains ?? []).join('\n'));
   const hydratedHostRef = useRef<string | null>(draft ? curHostId : null);
   const [editingMcp, setEditingMcp] = useState<number | null>(null);
@@ -529,8 +536,22 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
               onChange={(e) => setBrowserDraft({ executablePath: e.target.value.trim() || undefined })}
             />
           </SettingRow>
-          <SettingRow title={tb('settingsPersistent')} desc={tb('settingsPersistentHint')}>
-            <Switch checked={!!browser.persistentProfile} onChange={(v) => setBrowserImmediate({ persistentProfile: v || undefined })} />
+          <SettingRow
+            title={
+              <>
+                <span>{tb('settingsProfilesLabel')}</span>
+                {defaultBrowserProfile ? (
+                  <StatusPill tone="info">{tb('settingsDefaultProfileBadge', { name: defaultBrowserProfile.name })}</StatusPill>
+                ) : (
+                  <span className="muted small">{tb('settingsProfilesNoneDefault')}</span>
+                )}
+              </>
+            }
+            desc={tb('settingsProfilesHint', { count: browserProfiles.length })}
+          >
+            <button type="button" className="btn small" onClick={() => openBrowserProfileModal(hostId)}>
+              <Icon name="layers" size={13} /> {tbs('manageContainersTitle')}
+            </button>
           </SettingRow>
           <SettingRow title={tb('settingsIgnoreCert')} desc={tb('settingsIgnoreCertHint')}>
             <Switch checked={!!browser.ignoreHttpsErrors} onChange={(v) => setBrowserImmediate({ ignoreHttpsErrors: v || undefined })} />

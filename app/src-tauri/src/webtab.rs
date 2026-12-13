@@ -2236,6 +2236,84 @@ pub async fn webtab_clear_profile_data(app: AppHandle, profile_id: String, scope
     res
 }
 
+fn open_temp_profile_webview(app: &AppHandle, dir: PathBuf) -> WtResult<tauri::Webview> {
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| wt_err("webtab.mainWindowNotFound", "Main window not found"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_label = format!("{PREFIX}pck-{ts:x}");
+    let blank = Url::parse("about:blank").map_err(|e| e.to_string())?;
+    let builder = WebviewBuilder::new(&tmp_label, WebviewUrl::External(blank)).data_directory(dir);
+    let w = window
+        .add_child(builder, LogicalPosition::new(-10000.0, -10000.0), LogicalSize::new(1.0, 1.0))
+        .map_err(|e| {
+            wt_err_detail(
+                ErrorDetail::new("webtab.openCleanupViewFailed").param("cause", e.to_string()),
+                format!("Failed to open temporary profile view: {e}"),
+            )
+        })?;
+    let _ = w.hide();
+    Ok(w)
+}
+
+#[tauri::command]
+pub async fn webtab_profile_cookies_list(app: AppHandle, profile_id: String) -> WtResult<Vec<NativeCookie>> {
+    let dir = profile_dir(&app, &profile_id)?;
+    let live_label = lock_or_recover(&PROFILES)
+        .iter()
+        .find_map(|(k, v)| (v == &profile_id).then(|| k.clone()));
+    if let Some(w) = live_label.and_then(|l| app.get_webview(&l)) {
+        let list = tauri::async_runtime::spawn_blocking(move || w.cookies().map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| e.to_string())??;
+        return Ok(list.into_iter().map(to_native_cookie).collect());
+    }
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let w = open_temp_profile_webview(&app, dir)?;
+    let w_read = w.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || w_read.cookies().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string());
+    let _ = w.close();
+    let list = res??;
+    Ok(list.into_iter().map(to_native_cookie).collect())
+}
+
+#[tauri::command]
+pub async fn webtab_profile_cookies_import(
+    app: AppHandle,
+    profile_id: String,
+    cookies: Vec<NativeCookie>,
+) -> WtResult<serde_json::Value> {
+    if cookies.is_empty() {
+        return Ok(serde_json::json!({ "imported": 0, "skipped": 0 }));
+    }
+    let dir = profile_dir(&app, &profile_id)?;
+    let live_label = lock_or_recover(&PROFILES)
+        .iter()
+        .find_map(|(k, v)| (v == &profile_id).then(|| k.clone()));
+    if let Some(w) = live_label.and_then(|l| app.get_webview(&l)) {
+        let (imported, skipped) = import_cookies_into_webview(w, cookies).await?;
+        return Ok(serde_json::json!({ "imported": imported, "skipped": skipped }));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        wt_err_detail(
+            ErrorDetail::new("webtab.createDataDirFailed").param("cause", e.to_string()),
+            format!("Failed to create web data directory: {e}"),
+        )
+    })?;
+    let w = open_temp_profile_webview(&app, dir)?;
+    let res = import_cookies_into_webview(w.clone(), cookies).await;
+    let _ = w.close();
+    let (imported, skipped) = res?;
+    Ok(serde_json::json!({ "imported": imported, "skipped": skipped }))
+}
+
 #[tauri::command]
 pub async fn webtab_profile_size(app: AppHandle, profile_id: String) -> WtResult<u64> {
     let dir = profile_dir(&app, &profile_id)?;

@@ -1640,6 +1640,7 @@ mod tests {
             limit_hits: 0,
             computer_use: false,
             browser_use: false,
+            browser_profile_id: None,
             pending: None,
             turn: None,
             bot: None,

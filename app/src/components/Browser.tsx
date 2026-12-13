@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import {
   cancelNativeDownload,
@@ -6,46 +6,79 @@ import {
   clearNativeUnread,
   getNativeDownloads,
   getNativeUnread,
+  mergeDownloads,
   removeNativeDownload,
   subscribeNativeDownloads,
 } from '../browserDownloadsStore';
+import { canUseNativeBrowser, resolveBrowserEngine } from '../browserEngine';
+import {
+  acquirePanelCdpViewSid,
+  buildUniqueWebTabKey,
+  getCachedBrowserProfile,
+  parseWebTab,
+  recordSessionWebProfileChoice,
+  releasePanelCdpViewByIdent,
+  syncCdpToNativeCookies,
+  syncNativeToCdpCookies,
+  updatePanelCdpTabKey,
+  useBrowserProfiles,
+  WEB_PREFIX,
+} from '../browserProfiles';
 import { canUseBrowser } from '../browserUse';
 import { clampZoom, isDefaultZoom } from '../browserZoom';
 import { writeClipboard } from '../clipboard';
-import { getT } from '../i18n';
+import { getT, useLang } from '../i18n';
 import { isHttpPreviewBase } from '../previewSupport';
 import { errorToast, hostStatus, sessionInfo, toast, useStore } from '../store';
 import { hubCall, isTauri, onHubEvent, rpc } from '../transport';
-import type { BrowserDownload } from '../types';
-import { AI_PREFIX, handToAiBrowser, isAiTab } from './AiBrowser';
+import type { BrowserDownload, BrowserEngine, BrowserSessionMeta, BrowserViewStatus } from '../types';
+import { AI_PREFIX, handToAiBrowser, isAiTab, ratioSize } from './AiBrowser';
 import { BookmarkStarPopover, BrowserBookmarksBar } from './BrowserBookmarksBar';
 import { BrowserDownloadsControl, useBrowserBookmarks, useDownloadsAutoPop } from './BrowserChrome';
 import { BrowserCookieDrawer } from './BrowserCookieDrawer';
+import { openBrowserProfileModal } from './BrowserProfileModal';
 import { BrowserZoomControl } from './BrowserZoomControl';
-import { Icon } from './Icon';
-import { NATIVE_WEB, NativeWeb, nativeCaptureElement, nativeOpenDevTools, nativeSetZoom, nativeToggleInspect, type WebEvent } from './NativeWeb';
+import { CdpViewportPane } from './CdpViewportPane';
 import { DesignModeOverlay, type DesignPickedElement, type DesignTrayItem } from './DesignModeOverlay';
-import { openMenu } from './Overlay';
+import { Icon } from './Icon';
+import {
+  NATIVE_WEB,
+  NativeWeb,
+  nativeCaptureElement,
+  nativeClearProfileData,
+  nativeOpenDevTools,
+  nativeProfileStorageId,
+  nativeSetZoom,
+  nativeToggleInspect,
+  type WebEvent,
+} from './NativeWeb';
+import { askText, openMenu } from './Overlay';
 import { forwardPort, isMobileApp, openUrl, openUrlExternal } from './PortsView';
+
+export { WEB_PREFIX };
 
 const tx = getT('browser');
 const ai = getT('browserUse');
 const tbs = getT('browserSession');
 
-// Browser tab in the file panel: a native child webview on Windows desktop (NativeWeb.tsx), an iframe elsewhere.
-// With the native webview, sites that forbid embedding work and the address bar follows navigation; the
-// notes below about the iframe apply to the other platforms and to HTML previews (always a sandboxed iframe).
-// - localhost addresses on a remote host are first port-forwarded to this machine, then opened in the iframe;
-// - HTML files on the host are fetched by directory via the ahfs protocol (/fsv/ in yi-web), so relative resources load too;
-// - addresses on the app's own origin are never loaded, and HTML previews go into a sandbox without allow-same-origin, so pages can't touch the app's APIs.
-// After navigating via a link in a cross-origin page we can't read the new URL, so the address bar doesn't follow; sites that forbid embedding show blank, and we offer "Open in system browser".
+const RATIOS: [number, number][] = [
+  [16, 9],
+  [4, 3],
+  [1, 1],
+  [9, 16],
+];
+const DEVICES = ['iPhone 15', 'iPhone SE', 'Pixel 8', 'Galaxy S23', 'iPad'];
+const MIN_SIZE = 200;
 
-/** Tab key: web:<url>, an empty url is a new tab; file:<absolute path> is an HTML file on the host; aiweb:<session> is
- *  that session's AI browser (AiBrowser.tsx), counted as a web tab so file operations leave it alone */
-export const WEB_PREFIX = 'web:';
+/** Tab key:
+ *  - `web:<url>` (lightweight default without a profile; empty url = new tab; `file:<abs>` = host HTML preview)
+ *  - `web:@<profileId>[+cdp][~<inst>]:<url>` (bound to a persistent Browser Profile container)
+ *  - `aiweb:<sessionId>` (that session's AI browser, `AiBrowser.tsx`)
+ */
 export const isWebTab = (t: string) => t.startsWith(WEB_PREFIX) || isAiTab(t);
-export const webTabUrl = (t: string) => (isAiTab(t) ? '' : t.slice(WEB_PREFIX.length));
-export const webTabFile = (t: string) => (webTabUrl(t).startsWith('file:') ? webTabUrl(t).slice(5) : null);
+export const webTabUrl = (t: string) => (isAiTab(t) ? '' : parseWebTab(t).url);
+export const webTabFile = (t: string) => (isAiTab(t) ? null : parseWebTab(t).file);
+export const webTabProfileId = (t: string) => (isAiTab(t) ? '' : parseWebTab(t).profileId);
 
 /** Name shown on the tab */
 export function webTabTitle(t: string): string {
@@ -60,6 +93,15 @@ export function webTabTitle(t: string): string {
   } catch {
     return u;
   }
+}
+
+export function webTabTooltip(hostId: string, t: string, fallbackNewTab: string): string {
+  if (isAiTab(t)) return webTabTitle(t);
+  const parsed = parseWebTab(t);
+  const label = parsed.url || fallbackNewTab;
+  if (!parsed.profileId) return label;
+  const prof = getCachedBrowserProfile(hostId, parsed.profileId);
+  return prof ? `[${prof.name}] ${label}` : `[${parsed.profileId}] ${label}`;
 }
 
 /** User input -> full URL: 3000, localhost:3000 and example.com all work */
@@ -98,13 +140,10 @@ async function previewBaseUrl(): Promise<string> {
   return cachedPreviewBase;
 }
 
-/** True when the preview base uses HTTP(S) (Windows/Android `http://ahfs.localhost/` or yi-web `/fsv/`),
- *  false on custom-scheme Tauri platforms (`ahfs://localhost/` on macOS/Linux) where WKWebView may block cross-scheme subresources. */
 export async function supportsStreamingFilePreview(): Promise<boolean> {
   return isHttpPreviewBase(await previewBaseUrl());
 }
 
-/** Preview URL for a file in a directory on the host */
 export async function previewUrl(hostId: string, root: string, abs: string): Promise<string> {
   const k = `${hostId}\n${root}`;
   let t = tokens.get(k);
@@ -126,7 +165,6 @@ export async function previewUrl(hostId: string, root: string, abs: string): Pro
   return `${base}${token}/${rel}`;
 }
 
-/** Streaming preview URL for a single file (images / PDFs), avoiding Base64/RPC overhead on local hosts */
 export async function previewFileUrl(
   hostId: string,
   path: string,
@@ -143,8 +181,6 @@ export async function previewFileUrl(
   return { ...r, url: `${base}${r.token}/${encodeURIComponent(name)}${q}` };
 }
 
-/** `back`: the original origin when `src` is a port forwarded to this machine, to map navigation back to it */
-/** `view`: the webview identity it was resolved for (a native view only shows a resolution of its own tab) */
 type Resolved =
   | { src: string; sandboxed: boolean; via?: string; back?: string; forwardOrigin?: string; view?: string; navSeq?: number }
   | { error: string };
@@ -165,26 +201,50 @@ export function BrowserPane({
   reload,
   onNavigate,
   sessionId,
+  sessionKey = '',
+  openTabs = [],
   onOpenTab,
 }: {
   hostId: string;
   root: string;
   /** The session of the file panel: "Hand to AI browser" opens the page in its AI browser */
   sessionId?: string;
+  /** Session storage key (`skey(hostId, sessionId)`) used to remember this session's last chosen Profile */
+  sessionKey?: string;
+  /** All currently open tab keys in FilePanel so navigating/switching profiles never clobbers another open tab */
+  openTabs?: readonly string[];
   onOpenTab?: (tab: string) => void;
-  /** Tab key (web:…) */
+  /** Tab key (`web:…`) */
   tab: string;
   /** Reload when this changes (e.g. after saving an HTML file) */
   reload?: number;
-  /** The address bar changed the URL: switch to the new tab key */
+  /** The address bar or profile pill changed the tab key: replace in place */
   onNavigate: (tab: string) => void;
 }) {
+  useLang();
   const host = useStore((s) => s.hosts.find((h) => h.config.id === hostId));
   const isLocal = host?.config.kind === 'local';
   const isConnected = host?.status.status === 'connected';
-  const url = webTabUrl(tab);
-  const file = webTabFile(tab);
-  const downloadKey = `wb:${hostId}`;
+  const { profiles } = useBrowserProfiles(hostId, isConnected);
+
+  const parsed = useMemo(() => parseWebTab(tab), [tab]);
+  const url = parsed.url;
+  const file = parsed.file;
+  const profileId = !file ? parsed.profileId : '';
+  const activeProfile = useMemo(
+    () => (profileId ? profiles.find((p) => p.id === profileId) : undefined),
+    [profiles, profileId],
+  );
+  const canUseNative = canUseNativeBrowser(NATIVE_WEB, isLocal);
+  // Lightweight unprofiled tabs keep existing behavior (NativeWeb on Windows, port-forward + iframe elsewhere).
+  // Profiled tabs match BrowserSessionView's dual-engine model: Native WebView2 (or user-toggled CDP) on local Windows,
+  // and Host Chrome CDP on remote hosts and non-Windows clients.
+  const effectiveEngine: BrowserEngine = profileId
+    ? resolveBrowserEngine(NATIVE_WEB, isLocal, parsed.engine)
+    : 'native';
+  const isCdpMode = !!profileId && !file && effectiveEngine === 'cdp';
+
+  const downloadKey = profileId ? `wb:${hostId}:${profileId}` : `wb:${hostId}`;
   const [input, setInput] = useState(file ?? url);
   const [res, setRes] = useState<Resolved | null>(null);
   const [n, setN] = useState(0);
@@ -197,9 +257,10 @@ export function BrowserPane({
     };
   }, []);
   const [loading, setLoading] = useState(false);
+  const [switchingEngine, setSwitchingEngine] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const addrWrapRef = useRef<HTMLDivElement>(null);
-  // Native webview: the page it shows now, and the tab key we switched to because of that (not a new address)
+
   const [shownInfo, setShownInfo] = useState<{ view: string; url: string }>({ view: '', url: '' });
   const [pageTitle, setPageTitle] = useState('');
   const [activeNativeLabel, setActiveNativeLabel] = useState('');
@@ -212,14 +273,21 @@ export function BrowserPane({
   const dlPopOpenRef = useRef(dlPopOpen);
   dlPopOpenRef.current = dlPopOpen;
   const [nativeDownloads, setNativeDownloads] = useState<BrowserDownload[]>(() => getNativeDownloads(downloadKey));
+  const [diskDownloads, setDiskDownloads] = useState<BrowserDownload[]>([]);
+  const [downloadsDir, setDownloadsDir] = useState('');
+  const [downloadsLoading, setDownloadsLoading] = useState(false);
   const [unreadDownloads, setUnreadDownloads] = useState(() => getNativeUnread(downloadKey));
+  const seenCdpCompletedRef = useRef<Set<string> | null>(null);
   const [nav, setNav] = useState<{ n: number; action: 'back' | 'forward' }>({ n: 0, action: 'back' });
+  const [cdpStatus, setCdpStatus] = useState<BrowserViewStatus | null>(null);
+  const [cdpQuality, setCdpQuality] = useState<string | null>(null);
+  const [cdpDims, setCdpDims] = useState<{ aw: number; ah: number; cw: number; ch: number }>({ aw: 0, ah: 0, cw: 0, ch: 0 });
+  const [hasDisplay, setHasDisplay] = useState(false);
+
   const selfNav = useRef<string | null>(null);
-  // The tab key we switched to from our own address bar: same webview, it just navigates
   const typedNav = useRef<string | null>(null);
   const pendingNavRef = useRef<{ view: string; tab: string; navSeq: number } | null>(null);
-  // Identity of the native webview: changes only when the panel switches to another tab, not when this tab's
-  // key follows the page or the address bar (worked out during render, so the key and the pool key change together)
+
   const ident = useRef({ tab, view: tab });
   if (ident.current.tab !== tab) {
     const same = selfNav.current === tab || typedNav.current === tab;
@@ -227,24 +295,70 @@ export function BrowserPane({
   }
   const view = ident.current.view;
   const shown = shownInfo.view === view ? shownInfo.url : '';
-  const zoom = zoomState.view === view ? zoomState.value : 1;
+  const cdpViewSid = useMemo(
+    () => (isCdpMode ? acquirePanelCdpViewSid(hostId, view, tab) : ''),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isCdpMode, hostId, view],
+  );
+  useEffect(() => {
+    if (isCdpMode) updatePanelCdpTabKey(hostId, view, tab);
+  }, [isCdpMode, hostId, view, tab]);
+
+  useEffect(() => {
+    if (!isCdpMode || !isConnected || !cdpViewSid) return;
+    rpc<{ hasDisplay?: boolean }>(hostId, 'browserUse.status', { sessionId: cdpViewSid })
+      .then((r) => setHasDisplay(!!r.hasDisplay))
+      .catch(() => {});
+  }, [isCdpMode, isConnected, hostId, cdpViewSid]);
+
+  const zoom = isCdpMode
+    ? clampZoom(cdpStatus?.zoom ?? 1)
+    : zoomState.view === view
+      ? zoomState.value
+      : 1;
 
   useEffect(() => setInput(file ?? url), [tab]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     setPageTitle('');
+    seenCdpCompletedRef.current = null;
   }, [view]);
   useEffect(() => {
     if (file) setCookieOpen(false);
   }, [file]);
 
+  const buildNextKey = useCallback(
+    (nextUrl: string, overrides?: { profileId?: string; engine?: BrowserEngine; keepInstance?: boolean }) => {
+      const targetPid = overrides?.profileId !== undefined ? overrides.profileId : profileId;
+      const targetEng = overrides?.engine !== undefined ? overrides.engine : parsed.engine;
+      const keepInst = overrides?.keepInstance ?? true;
+      return buildUniqueWebTabKey(
+        {
+          url: nextUrl,
+          profileId: targetPid,
+          engine: targetPid ? targetEng : undefined,
+          instance: keepInst ? parsed.instance : undefined,
+        },
+        openTabs,
+        tab,
+      );
+    },
+    [profileId, parsed.engine, parsed.instance, openTabs, tab],
+  );
+
+  // Resolution effect for Native WebView2 / iframe mode (skipped in CDP mode, where host Chrome opens the URL directly)
   useEffect(() => {
+    if (isCdpMode) {
+      setRes(null);
+      setLoading(false);
+      if (!url) inputRef.current?.focus();
+      return;
+    }
     if (selfNav.current === tab) {
       selfNav.current = null;
       return;
     }
     typedNav.current = null;
     let alive = true;
-    // A native webview stays and navigates to the new address once it's resolved
     setRes((r) => (NATIVE_WEB && r && 'src' in r && !r.sandboxed ? r : null));
     if (!url) {
       if (pendingNavRef.current?.view === view) pendingNavRef.current = null;
@@ -261,7 +375,6 @@ export function BrowserPane({
         return { error: tx('invalidAddress') };
       }
       if (!/^https?:$/.test(u.protocol)) return { error: tx('onlyHttpAndHttpsAddresses') };
-      // localhost on a remote host is that machine itself, so forward it to this machine first
       if (!isLocal && LOOPBACK.has(u.hostname)) {
         const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
         const f = await forwardPort(hostId, port);
@@ -271,7 +384,6 @@ export function BrowserPane({
         u.port = String(f.localPort);
         return { src: u.toString(), sandboxed: false, via: `${remote} → localhost:${f.localPort}`, back, forwardOrigin: u.origin };
       }
-      // Pages on the app's own origin could call the app's APIs directly; don't open them here
       if (u.origin === location.origin) return { error: tx('thisAddressIsYiConsole') };
       return { src: u.toString(), sandboxed: false };
     })()
@@ -298,16 +410,19 @@ export function BrowserPane({
     return () => {
       alive = false;
     };
-  }, [tab, hostId, root, isLocal, file ? tGen : 0, n]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tab, hostId, root, isLocal, isCdpMode, file ? tGen : 0, n]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (reload) setN((x) => x + 1);
   }, [reload]);
 
+  const currentNavSeq = fileTabNavSeq.get(`${hostId}|${tab}`) ?? 0;
+
   const go = () => {
     const v = input.trim();
     if (file && v === file) return setN((x) => x + 1);
-    const next = WEB_PREFIX + normalizeUrl(v);
+    const cleanUrl = normalizeUrl(v);
+    const next = buildNextKey(cleanUrl);
     typedNav.current = next;
     if (next === tab) {
       if (!(pendingNavRef.current && pendingNavRef.current.view === view && pendingNavRef.current.tab === next)) {
@@ -315,40 +430,60 @@ export function BrowserPane({
       }
     } else {
       const navSeq = bumpFileTabNavSeq(hostId, next);
-      if (NATIVE_WEB) {
+      if (NATIVE_WEB && !isCdpMode) {
         pendingNavRef.current = { view, tab: next, navSeq };
         setLoading(true);
       }
       onNavigate(next);
     }
   };
+
   const src = res && 'src' in res ? res.src : '';
-  const native = NATIVE_WEB && !!res && 'src' in res && !res.sandboxed;
+  const native = !isCdpMode && NATIVE_WEB && !!res && 'src' in res && !res.sandboxed;
   const nativeReady = native && 'view' in res && res.view === view;
+  const nativeStorageId = profileId && canUseNative ? nativeProfileStorageId(hostId, true, profileId) : undefined;
+
   const designModeRef = useRef(designMode);
   designModeRef.current = designMode;
   const activeNativeLabelRef = useRef(activeNativeLabel);
   activeNativeLabelRef.current = activeNativeLabel;
 
-  const exitDesignMode = useCallback(() => {
-    const lbl = activeNativeLabelRef.current;
-    setDesignMode(false);
-    setPicked(null);
-    if (lbl) void nativeToggleInspect(lbl, false).catch(() => {});
-  }, []);
+  const toggleDesignMode = useCallback(
+    async (forceNext?: boolean) => {
+      const next = forceNext ?? !designModeRef.current;
+      setDesignMode(next);
+      if (!next) setPicked(null);
+      try {
+        if (isCdpMode && cdpViewSid) {
+          await rpc(hostId, 'browser.inspect.toggle', { sessionId: cdpViewSid, enabled: next });
+        } else if (native && activeNativeLabelRef.current) {
+          await nativeToggleInspect(activeNativeLabelRef.current, next);
+        }
+      } catch (e) {
+        if (next) {
+          setDesignMode(false);
+          errorToast(e);
+        }
+      }
+    },
+    [isCdpMode, cdpViewSid, hostId, native],
+  );
 
-  useBack(designMode, exitDesignMode);
+  useBack(designMode, () => void toggleDesignMode(false));
 
-  // Cleanly tear down injected Design Mode overlay on label change, tab switch, or unmount so WebView2 never stays desynced.
   useEffect(() => {
     return () => {
-      if (designModeRef.current && activeNativeLabel) {
-        void nativeToggleInspect(activeNativeLabel, false).catch(() => {});
+      if (designModeRef.current) {
+        if (isCdpMode && cdpViewSid) {
+          void rpc(hostId, 'browser.inspect.toggle', { sessionId: cdpViewSid, enabled: false }).catch(() => {});
+        } else if (activeNativeLabel) {
+          void nativeToggleInspect(activeNativeLabel, false).catch(() => {});
+        }
       }
       setDesignMode(false);
       setPicked(null);
     };
-  }, [activeNativeLabel, view]);
+  }, [activeNativeLabel, view, isCdpMode, cdpViewSid, hostId]);
 
   useEffect(() => {
     if (!native || !activeNativeLabel || !isTauri) return;
@@ -383,29 +518,26 @@ export function BrowserPane({
     };
   }, [native, activeNativeLabel]);
 
+  const canInspect = !file && ((native && !!activeNativeLabel) || (isCdpMode && !!cdpStatus?.running));
+
   useEffect(() => {
-    if (!native || file || !activeNativeLabel) return;
+    if (!canInspect) return;
     const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
     const onKey = (e: KeyboardEvent) => {
       const mod = isMac ? e.metaKey : e.ctrlKey;
       if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
         if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim')) return;
         e.preventDefault();
-        const next = !designModeRef.current;
-        setDesignMode(next);
-        if (!next) setPicked(null);
-        void nativeToggleInspect(activeNativeLabel, next).catch((err) => {
-          setDesignMode(false);
-          errorToast(err);
-        });
+        void toggleDesignMode();
+      } else if (e.key === 'Escape' && designModeRef.current && isCdpMode) {
+        e.preventDefault();
+        void toggleDesignMode(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [native, file, activeNativeLabel]);
-  const external = res && 'src' in res && !res.sandboxed ? (native && shown) || res.src : '';
-  const remoteHint = !native && !file && url && !LOOPBACK.has(safeHost(url));
-  /** A page address in the webview -> the address as the user knows it (undoing the port forward) */
+  }, [canInspect, isCdpMode, toggleDesignMode]);
+
   const mapBack = useCallback(
     (u: string) => {
       if (!res || !('back' in res) || !res.back || !res.forwardOrigin) return u;
@@ -418,7 +550,23 @@ export function BrowserPane({
     },
     [res],
   );
-  const activeUrl = !file ? (native && shown ? mapBack(shown) : url) : '';
+
+  const activeUrl = !file
+    ? isCdpMode
+      ? (cdpStatus?.url && cdpStatus.url !== 'about:blank' ? cdpStatus.url : url)
+      : native && shown
+        ? mapBack(shown)
+        : url
+    : '';
+  const external = !file
+    ? isCdpMode
+      ? activeUrl
+      : res && 'src' in res && !res.sandboxed
+        ? (native && shown) || res.src
+        : ''
+    : '';
+  const remoteHint = !isCdpMode && !native && !file && url && !LOOPBACK.has(safeHost(url));
+  const effectiveTitle = isCdpMode ? (cdpStatus?.title ?? '') : pageTitle;
 
   const {
     showBookmarksBar,
@@ -430,7 +578,7 @@ export function BrowserPane({
     matchedBookmark,
     loadBookmarks,
     handleStarClick,
-  } = useBrowserBookmarks(hostId, isConnected, activeUrl, pageTitle);
+  } = useBrowserBookmarks(hostId, isConnected, activeUrl, effectiveTitle);
 
   const handleDlOpenChange = useCallback(
     (next: boolean) => {
@@ -448,6 +596,8 @@ export function BrowserPane({
   useEffect(() => {
     setNativeDownloads(getNativeDownloads(downloadKey));
     setUnreadDownloads(getNativeUnread(downloadKey));
+    setDiskDownloads([]);
+    setDownloadsDir('');
     cancelAutoPop();
     setDlPopOpen(false);
   }, [downloadKey, cancelAutoPop]);
@@ -470,10 +620,64 @@ export function BrowserPane({
     [downloadKey, triggerAutoPop],
   );
 
+  const fetchDiskDownloads = useCallback(async () => {
+    if (!isConnected || !isCdpMode || !profileId) return;
+    setDownloadsLoading(true);
+    try {
+      const r = await rpc<{ dir?: string; downloads?: BrowserDownload[] }>(hostId, 'browser.session.downloads', {
+        sessionId: cdpViewSid,
+        profileId,
+        action: 'list',
+      });
+      if (r.dir) setDownloadsDir(r.dir);
+      const list = Array.isArray(r.downloads) ? r.downloads : [];
+      if (seenCdpCompletedRef.current === null) {
+        seenCdpCompletedRef.current = new Set(list.filter((d) => d.state === 'completed').map((d) => d.id));
+      }
+      setDiskDownloads(list);
+    } catch {
+      // ignore background list failure
+    } finally {
+      setDownloadsLoading(false);
+    }
+  }, [isConnected, isCdpMode, profileId, hostId, cdpViewSid]);
+
+  useEffect(() => {
+    if (isCdpMode && isConnected) {
+      void fetchDiskDownloads();
+    }
+  }, [isCdpMode, isConnected, dlPopOpen, fetchDiskDownloads]);
+
+  useEffect(() => {
+    if (!isCdpMode || !cdpStatus) return;
+    if (cdpStatus.downloadsDir) setDownloadsDir(cdpStatus.downloadsDir);
+    const live = cdpStatus.downloads ?? [];
+    if (seenCdpCompletedRef.current === null) {
+      seenCdpCompletedRef.current = new Set(live.filter((d) => d.state === 'completed').map((d) => d.id));
+      return;
+    }
+    let newlyDone = 0;
+    for (const d of live) {
+      if (d.state === 'completed' && !seenCdpCompletedRef.current.has(d.id)) {
+        seenCdpCompletedRef.current.add(d.id);
+        newlyDone += 1;
+      }
+    }
+    if (newlyDone > 0) {
+      triggerAutoPop();
+      void fetchDiskDownloads();
+    }
+  }, [isCdpMode, cdpStatus, fetchDiskDownloads, triggerAutoPop]);
+
+  const effectiveDownloads = useMemo(
+    () => (isCdpMode ? mergeDownloads(cdpStatus?.downloads, diskDownloads) : nativeDownloads),
+    [isCdpMode, cdpStatus?.downloads, diskDownloads, nativeDownloads],
+  );
+
   const openUrlFromBar = (raw: string) => {
     const clean = normalizeUrl(raw);
     if (!clean) return;
-    const next = WEB_PREFIX + clean;
+    const next = buildNextKey(clean);
     typedNav.current = next;
     if (next === tab) {
       if (!(pendingNavRef.current && pendingNavRef.current.view === view && pendingNavRef.current.tab === next)) {
@@ -481,7 +685,7 @@ export function BrowserPane({
       }
     } else {
       const navSeq = bumpFileTabNavSeq(hostId, next);
-      if (NATIVE_WEB) {
+      if (NATIVE_WEB && !isCdpMode) {
         pendingNavRef.current = { view, tab: next, navSeq };
         setLoading(true);
       }
@@ -489,16 +693,79 @@ export function BrowserPane({
     }
   };
 
+  const switchProfile = (nextProfileId: string) => {
+    if (nextProfileId === profileId) return;
+    if (sessionKey) recordSessionWebProfileChoice(sessionKey, nextProfileId);
+    if (isCdpMode) releasePanelCdpViewByIdent(hostId, view);
+    const currentUrl = activeUrl || url;
+    const next = buildNextKey(currentUrl, {
+      profileId: nextProfileId,
+      engine: undefined,
+      keepInstance: false,
+    });
+    bumpFileTabNavSeq(hostId, next);
+    onNavigate(next);
+  };
+
+  const switchEngine = async (targetEngine: BrowserEngine) => {
+    if (!profileId || !canUseNative || targetEngine === effectiveEngine || switchingEngine) return;
+    setSwitchingEngine(true);
+    try {
+      if (targetEngine === 'cdp') {
+        await syncNativeToCdpCookies(hostId, isLocal, profileId, activeNativeLabel);
+      } else {
+        await syncCdpToNativeCookies(hostId, isLocal, profileId, activeNativeLabel);
+        releasePanelCdpViewByIdent(hostId, view);
+      }
+      const currentUrl = activeUrl || url;
+      const next = buildNextKey(currentUrl, {
+        profileId,
+        engine: targetEngine === 'cdp' ? 'cdp' : undefined,
+        keepInstance: false,
+      });
+      bumpFileTabNavSeq(hostId, next);
+      onNavigate(next);
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setSwitchingEngine(false);
+    }
+  };
+
   const applyZoom = (next: number) => {
     const clean = clampZoom(next);
     setZoomState({ view, value: clean });
-    if (native && activeNativeLabel) {
+    if (isCdpMode && cdpViewSid && profileId) {
+      void rpc(hostId, 'session.browserUse', {
+        sessionId: cdpViewSid,
+        profileId,
+        action: 'zoom',
+        zoom: clean,
+      }).catch(errorToast);
+    } else if (native && activeNativeLabel) {
       void nativeSetZoom(activeNativeLabel, clean).catch(errorToast);
     }
   };
 
   const openDevTools = useCallback(async () => {
     if (file) return;
+    if (isCdpMode) {
+      if (!isTauri) {
+        toast(tbs('devtoolsDesktopOnly'));
+        return;
+      }
+      if (!cdpViewSid || !cdpStatus?.running) {
+        toast(tbs('nativeNoTabForDevtools'));
+        return;
+      }
+      try {
+        const r = await hubCall<{ url: string }>('browser.devtools.open', { id: hostId, sessionId: cdpViewSid });
+        if (r?.url) openUrlExternal(r.url);
+      } catch (e) {
+        errorToast(e);
+      }
+      return;
+    }
     if (!NATIVE_WEB) {
       toast(tbs('devtoolsDesktopOnly'));
       return;
@@ -512,10 +779,11 @@ export function BrowserPane({
     } catch (e) {
       errorToast(e);
     }
-  }, [file, activeNativeLabel]);
+  }, [file, isCdpMode, cdpViewSid, cdpStatus?.running, hostId, activeNativeLabel]);
 
   useEffect(() => {
-    if (!native || file || !activeNativeLabel) return;
+    const enabled = !file && ((native && !!activeNativeLabel) || (isCdpMode && !!cdpStatus?.running));
+    if (!enabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const isDevtoolsHotkey =
         e.key === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'i');
@@ -526,18 +794,43 @@ export function BrowserPane({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [native, file, activeNativeLabel, openDevTools]);
+  }, [native, isCdpMode, cdpStatus?.running, file, activeNativeLabel, openDevTools]);
 
   const deleteDownloadItem = async (item: BrowserDownload) => {
+    if (isCdpMode && profileId) {
+      const baseName = item.state === 'completed' && item.path ? (item.path.split(/[\\/]/).pop() || '').trim() : '';
+      await rpc(hostId, 'browser.session.downloads', {
+        sessionId: cdpViewSid,
+        profileId,
+        action: 'delete',
+        id: item.id.startsWith('disk:') ? undefined : item.id,
+        name: baseName || undefined,
+      });
+      setDiskDownloads((prev) => prev.filter((x) => x.id !== item.id && x.path !== item.path));
+      await fetchDiskDownloads();
+      return;
+    }
     setNativeDownloads(removeNativeDownload(downloadKey, item.id));
   };
 
   const clearDownloads = async () => {
+    if (isCdpMode && profileId) {
+      await rpc(hostId, 'browser.session.downloads', {
+        sessionId: cdpViewSid,
+        profileId,
+        action: 'clear',
+      });
+      setDiskDownloads([]);
+      await fetchDiskDownloads();
+      return;
+    }
     setNativeDownloads(clearFinishedNativeDownloads(downloadKey));
   };
 
   const cancelDownloadItem = async (item: BrowserDownload) => {
-    setNativeDownloads(await cancelNativeDownload(downloadKey, item.id, activeNativeLabel));
+    if (!isCdpMode) {
+      setNativeDownloads(await cancelNativeDownload(downloadKey, item.id, activeNativeLabel));
+    }
   };
 
   const handleNavSettled = useCallback(
@@ -547,6 +840,22 @@ export function BrowserPane({
       }
     },
     [view],
+  );
+
+  const openChildTab = useCallback(
+    (childUrl: string) => {
+      if (!onOpenTab || !/^https?:/i.test(childUrl)) return;
+      const next = buildUniqueWebTabKey(
+        {
+          url: childUrl,
+          profileId,
+          engine: profileId ? parsed.engine : undefined,
+        },
+        openTabs,
+      );
+      onOpenTab(next);
+    },
+    [onOpenTab, profileId, parsed.engine, openTabs],
   );
 
   const onWeb = (e: WebEvent) => {
@@ -560,7 +869,8 @@ export function BrowserPane({
     if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.url && /^https?:/i.test(e.url)) {
       if (staleForPending) return;
       setShownInfo({ view, url: e.url });
-      const key = WEB_PREFIX + mapBack(e.url);
+      const mapped = mapBack(e.url);
+      const key = buildNextKey(mapped);
       if (key !== tab) {
         selfNav.current = key;
         onNavigate(key);
@@ -568,26 +878,175 @@ export function BrowserPane({
     } else if (e.kind === 'zoom' && typeof e.zoom === 'number') {
       setZoomState({ view, value: clampZoom(e.zoom) });
     } else if (e.kind === 'newWindow' && e.url) {
-      if (/^https?:/i.test(e.url)) onOpenTab?.(WEB_PREFIX + mapBack(e.url));
+      openChildTab(mapBack(e.url));
     } else if (e.kind === 'blocked') {
       toast(tx('blockedNavigation', { url: e.url ?? '' }));
     } else if (e.kind === 'error' && !staleForPending) {
       setRes({ error: e.title ?? '' });
     }
   };
+
+  const handleCdpPageUrlChange = useCallback(
+    (liveUrl: string) => {
+      if (!/^https?:/i.test(liveUrl)) return;
+      setInput(liveUrl);
+      const key = buildNextKey(liveUrl);
+      if (key !== tab) {
+        fileTabNavSeq.delete(`${hostId}|${key}`);
+        selfNav.current = key;
+        onNavigate(key);
+      }
+    },
+    [buildNextKey, tab, hostId, onNavigate],
+  );
+
+  const openProfileMenu = (e: React.MouseEvent<HTMLElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    openMenu({ clientX: Math.max(8, r.left), clientY: r.bottom + 4 }, [
+      {
+        label: tx('noProfileOption'),
+        icon: 'globe',
+        active: !profileId,
+        run: () => switchProfile(''),
+      },
+      ...(profiles.length > 0 ? ['-' as const] : []),
+      ...profiles.map((p) => ({
+        label: p.isDefault ? tbs('profileOptionDefault', { name: p.name }) : p.name,
+        icon: 'layers' as const,
+        active: p.id === profileId,
+        run: () => switchProfile(p.id),
+      })),
+      ...(profileId
+        ? [
+            '-' as const,
+            ...(canUseNative
+              ? [
+                  {
+                    label:
+                      effectiveEngine === 'native'
+                        ? tbs('switchToCdpWithMigrate')
+                        : tbs('switchToNativeWithMigrate'),
+                    icon: 'swap' as const,
+                    disabled: switchingEngine,
+                    run: () => void switchEngine(effectiveEngine === 'native' ? 'cdp' : 'native'),
+                  },
+                ]
+              : [
+                  {
+                    label: isLocal ? tbs('remoteCdpOnlyHint') : tbs('remoteHostCdpOnlyHint'),
+                    icon: 'globe' as const,
+                    disabled: true,
+                    run: () => {},
+                  },
+                ]),
+          ]
+        : []),
+      '-',
+      {
+        label: tbs('manageContainersTitle'),
+        icon: 'layers',
+        run: () => openBrowserProfileModal(hostId),
+      },
+    ]);
+  };
+
+  const openCdpSizeMenu = (r: DOMRect) => {
+    if (!isCdpMode || !cdpViewSid) return;
+    const aw = Math.max(MIN_SIZE, cdpDims.aw);
+    const ah = Math.max(MIN_SIZE, cdpDims.ah);
+    const { cw, ch } = cdpDims;
+    const device = cdpStatus?.device ?? null;
+    const near = (w: number, h: number) => !device && Math.abs(cw - w) <= 20 && Math.abs(ch - h) <= 2;
+    const setSize = (w: number, h: number) =>
+      void rpc(hostId, 'session.browserUse', { sessionId: cdpViewSid, profileId, action: 'size', width: w, height: h }).catch(errorToast);
+    openMenu({ clientX: r.right - 220, clientY: r.bottom + 4 }, [
+      { label: ai('sizeFit'), hint: `${aw}×${ah}`, icon: 'fit', active: near(aw, ah), run: () => setSize(aw, ah) },
+      ...RATIOS.map(([rw, rh]) => {
+        const [w, h] = ratioSize(rw, rh, aw, ah);
+        return { label: `${rw}:${rh}`, hint: `${w}×${h}`, active: near(w, h) && !near(aw, ah), run: () => setSize(w, h) };
+      }),
+      '-',
+      ...DEVICES.map((d) => ({
+        label: d,
+        active: device === d,
+        run: () => void rpc(hostId, 'session.browserUse', { sessionId: cdpViewSid, profileId, action: 'size', device: d }).catch(errorToast),
+      })),
+      '-',
+      {
+        label: ai('sizeCustom'),
+        hint: cw && ch ? `${cw}×${ch}` : undefined,
+        run: async () => {
+          const v = await askText({ title: ai('sizeCustomTitle'), value: cw && ch ? `${cw}x${ch}` : '1280x720', placeholder: '1280x720' });
+          const m = v?.trim().match(/^(\d+)\s*[x×*, ]\s*(\d+)$/i);
+          if (m) setSize(Number(m[1]), Number(m[2]));
+        },
+      },
+      {
+        label: ai('sizeDefault'),
+        run: () => void rpc(hostId, 'session.browserUse', { sessionId: cdpViewSid, profileId, action: 'size' }).catch(errorToast),
+      },
+    ]);
+  };
+
+  const openCdpQualityMenu = (r: DOMRect) => {
+    openMenu({ clientX: r.right - 200, clientY: r.bottom + 4 }, [
+      { label: ai('qualityAuto'), active: cdpQuality === null, run: () => setCdpQuality(null) },
+      { label: ai('qualityLow'), active: cdpQuality === 'low', run: () => setCdpQuality('low') },
+      { label: ai('qualityMedium'), active: cdpQuality === 'medium', run: () => setCdpQuality('medium') },
+      { label: ai('qualityHigh'), active: cdpQuality === 'high', run: () => setCdpQuality('high') },
+    ]);
+  };
+
+  const profileDrawerMeta: BrowserSessionMeta | undefined = profileId
+    ? {
+        profileId,
+        profileName: activeProfile?.name ?? profileId,
+        color: activeProfile?.color ?? 'blue',
+        engine: effectiveEngine,
+        persist: true,
+      }
+    : undefined;
+
+  const handleDataCleared = async (scope: 'cache' | 'cookies' | 'all') => {
+    if (!profileId) return;
+    try {
+      if (effectiveEngine === 'native' && canUseNative && nativeStorageId) {
+        await nativeClearProfileData(nativeStorageId, scope);
+      } else if (isCdpMode) {
+        await rpc(hostId, 'browser.session.clearData', {
+          sessionId: cdpViewSid,
+          profileId,
+          cookies: scope === 'cookies' || scope === 'all',
+          cache: scope === 'cache' || scope === 'all',
+        });
+      }
+      setN((x) => x + 1);
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
   const info = sessionId ? sessionInfo(hostId, sessionId) : undefined;
-  // The original address: on a remote host, localhost is that host, which is where the AI browser runs too
-  const aiOk = !!info && !!onOpenTab && canUseBrowser(hostStatus(hostId).hello, info) && /^https?:/i.test(url);
+  const handoffUrl = activeUrl || url;
+  const aiOk = !!info && !!onOpenTab && canUseBrowser(hostStatus(hostId).hello, info) && /^https?:/i.test(handoffUrl);
+  const canHistoryNav = native || (isCdpMode && !!cdpStatus?.running);
+  const canReload = isCdpMode ? /^https?:/i.test(url) : !!src;
+  const showAdvancedControls = !file && (native || isCdpMode);
+  const isBusyLoading = isCdpMode ? !!cdpStatus?.loading : loading;
 
   return (
     <div className="wb">
       <div className="wb-bar">
-        {native && (
+        {canHistoryNav && (
           <>
             <button
               className="icon-btn"
               title={tx('back')}
               onClick={() => {
+                if (isCdpMode && cdpViewSid) {
+                  void rpc(hostId, 'session.browserUse', { sessionId: cdpViewSid, profileId, action: 'back' }).catch(errorToast);
+                  return;
+                }
                 if (pendingNavRef.current?.view === view) pendingNavRef.current = null;
                 setNav((v) => ({ n: v.n + 1, action: 'back' }));
               }}
@@ -598,6 +1057,10 @@ export function BrowserPane({
               className="icon-btn"
               title={tx('forward')}
               onClick={() => {
+                if (isCdpMode && cdpViewSid) {
+                  void rpc(hostId, 'session.browserUse', { sessionId: cdpViewSid, profileId, action: 'forward' }).catch(errorToast);
+                  return;
+                }
                 if (pendingNavRef.current?.view === view) pendingNavRef.current = null;
                 setNav((v) => ({ n: v.n + 1, action: 'forward' }));
               }}
@@ -609,7 +1072,7 @@ export function BrowserPane({
         <button
           className="icon-btn"
           title={tx('reload')}
-          disabled={!src}
+          disabled={!canReload}
           onClick={() => {
             if (pendingNavRef.current?.view === view) pendingNavRef.current = null;
             setN((x) => x + 1);
@@ -617,6 +1080,28 @@ export function BrowserPane({
         >
           <Icon name="refresh" size={14} />
         </button>
+        {!file && (
+          <button
+            type="button"
+            className="bs-pill"
+            title={profileId ? tbs('containerEnginePillTip') : tx('profilePickerTip')}
+            onClick={openProfileMenu}
+          >
+            {profileId ? (
+              <>
+                <span className={`bs-dot bs-bg-${activeProfile?.color || 'blue'}`} />
+                <span className="truncate">{activeProfile?.name ?? profileId}</span>
+              </>
+            ) : (
+              <>
+                <Icon name="layers" size={12} />
+                <span className="truncate">{tx('noProfileShort')}</span>
+              </>
+            )}
+            {switchingEngine && <span className="spinner mini" />}
+            <Icon name="down" size={11} />
+          </button>
+        )}
         <div ref={addrWrapRef} className="bs-addr-wrap">
           <form
             className="wb-addr"
@@ -625,19 +1110,23 @@ export function BrowserPane({
               go();
             }}
           >
-            {loading && <span className="spinner" />}
+            {isBusyLoading && <span className="spinner" />}
             <input
               ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onFocus={(e) => e.target.select()}
-              placeholder={isLocal ? tx('addressOrPortEG') : tx('addressOrPortRemote', { name: host?.config.name ?? tx('theHostFallback') })}
+              placeholder={
+                isLocal
+                  ? tx('addressOrPortEG')
+                  : tx('addressOrPortRemote', { name: host?.config.name ?? tx('theHostFallback') })
+              }
               aria-label={tx('address')}
               spellCheck={false}
             />
             <BrowserZoomControl
               zoom={zoom}
-              disabled={!src || (native && !activeNativeLabel)}
+              disabled={isCdpMode ? !cdpStatus?.running : !src || (native && !activeNativeLabel)}
               onChange={applyZoom}
             />
             {!file && (
@@ -680,84 +1169,59 @@ export function BrowserPane({
             />
           )}
         </div>
-        {res && 'via' in res && res.via && res.forwardOrigin && safeOrigin(native && shown ? shown : src) === res.forwardOrigin && (
+        {!isCdpMode && res && 'via' in res && res.via && res.forwardOrigin && safeOrigin(native && shown ? shown : src) === res.forwardOrigin && (
           <span className="wb-via truncate" title={tx('forwarded', { via: res.via })}>
             <Icon name="forward" size={11} /> {tx('forwarded2')}
           </span>
         )}
-        <button className="icon-btn" title={tx('copyAddress')} disabled={!external} onClick={() => writeClipboard(external).then(() => toast(tx('copied')))}>
-          <Icon name="copy" size={14} />
-        </button>
-        {isMobileApp && (
-          <button className="icon-btn" title={tx('openInAppBrowser')} disabled={!external} onClick={() => openUrl(external)}>
-            <Icon name="maximize" size={14} />
-          </button>
-        )}
-        <button className="icon-btn" title={tx('openInSystemBrowser')} disabled={!external} onClick={() => openUrlExternal(external)}>
-          <Icon name="external" size={14} />
-        </button>
         {aiOk && (
           <button
             className="icon-btn"
             title={ai('handToAi')}
-            disabled={!url || !!file}
-            onClick={() =>
-              handToAiBrowser(hostId, sessionId!, url)
-                .then(() => onOpenTab?.(AI_PREFIX + sessionId))
-                .catch(errorToast)
-            }
+            disabled={!handoffUrl || !!file}
+            onClick={() => {
+              void (async () => {
+                if (profileId && effectiveEngine === 'native') {
+                  await syncNativeToCdpCookies(hostId, isLocal, profileId, activeNativeLabel);
+                }
+                await handToAiBrowser(hostId, sessionId!, handoffUrl, profileId || undefined);
+                onOpenTab?.(AI_PREFIX + sessionId);
+              })().catch(errorToast);
+            }}
           >
             <Icon name="bot" size={14} />
           </button>
         )}
-        {native && !file && activeNativeLabel && (
+        {canInspect && (
           <button
             type="button"
             className={`dm-toggle-pill ${designMode ? 'active' : ''}`}
             title={ai('designModeToggleHint')}
             aria-pressed={designMode}
-            onClick={() => {
-              const next = !designMode;
-              setDesignMode(next);
-              if (!next) setPicked(null);
-              void nativeToggleInspect(activeNativeLabel, next).catch((e) => {
-                setDesignMode(false);
-                errorToast(e);
-              });
-            }}
+            onClick={() => void toggleDesignMode()}
           >
             <Icon name="target" size={13} />
             <span className="dm-toggle-label">{ai('pickElementShort')}</span>
           </button>
         )}
-        {native && !file && (
+        {showAdvancedControls && (
           <>
             <button
               type="button"
-              className="icon-btn hide-mobile bs-devtools-btn"
-              title={tbs('openDevtoolsTooltip')}
-              disabled={!activeNativeLabel}
-              onClick={() => void openDevTools()}
-            >
-              <Icon name="code" size={14} />
-            </button>
-            <button
-              type="button"
-              className={`bs-drawer-btn ${cookieOpen ? 'active' : ''}`}
+              className={`icon-btn ${cookieOpen ? 'active' : ''}`}
               aria-pressed={cookieOpen}
               title={tbs('cookiesDrawerButton')}
               onClick={() => setCookieOpen((v) => !v)}
             >
               <Icon name="cookie" size={14} />
-              <span className="hide-mobile">{tbs('cookiesShort')}</span>
             </button>
             <BrowserDownloadsControl
               hostId={hostId}
-              effectiveEngine="native"
+              effectiveEngine={isCdpMode ? 'cdp' : 'native'}
               isLocalHost={isLocal}
-              downloads={nativeDownloads}
-              downloadsDir=""
-              loading={false}
+              downloads={effectiveDownloads}
+              downloadsDir={isCdpMode ? downloadsDir : ''}
+              loading={isCdpMode ? downloadsLoading : false}
               unreadCount={unreadDownloads}
               open={dlPopOpen}
               onOpenChange={handleDlOpenChange}
@@ -768,16 +1232,100 @@ export function BrowserPane({
             />
           </>
         )}
+        <button
+          type="button"
+          className="icon-btn"
+          title={ai('browserStatusSettings')}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            openMenu({ clientX: r.right - 220, clientY: r.bottom + 4 }, [
+              {
+                label: tx('copyAddress'),
+                icon: 'copy',
+                disabled: !external,
+                run: () => void writeClipboard(external).then(() => toast(tx('copied'))),
+              },
+              ...(isMobileApp && !isCdpMode
+                ? [
+                    {
+                      label: tx('openInAppBrowser'),
+                      icon: 'maximize' as const,
+                      disabled: !external,
+                      run: () => openUrl(external),
+                    },
+                  ]
+                : []),
+              {
+                label: tx('openInSystemBrowser'),
+                icon: 'external',
+                disabled: !external,
+                run: () => openUrlExternal(external),
+              },
+              ...(!file
+                ? [
+                    {
+                      label: showBookmarksBar ? tbs('hideBookmarksBar') : tbs('showBookmarksBar'),
+                      icon: 'star' as const,
+                      run: () => setShowBookmarksBar(!showBookmarksBar),
+                    },
+                  ]
+                : []),
+              ...(showAdvancedControls
+                ? [
+                    '-' as const,
+                    {
+                      label: tbs('openDevtoolsMenu'),
+                      icon: 'code' as const,
+                      disabled: isCdpMode ? !cdpStatus?.running : !activeNativeLabel,
+                      run: () => void openDevTools(),
+                    },
+                  ]
+                : []),
+              ...(isCdpMode
+                ? [
+                    '-' as const,
+                    {
+                      label: ai('sizeMenu'),
+                      icon: 'maximize' as const,
+                      disabled: !cdpStatus?.running,
+                      run: () => openCdpSizeMenu(r),
+                    },
+                    {
+                      label: ai('quality'),
+                      icon: 'settings' as const,
+                      run: () => openCdpQualityMenu(r),
+                    },
+                    ...(isLocal && hasDisplay && cdpStatus?.running
+                      ? [
+                          {
+                            label: cdpStatus.headless ? ai('viewHeadedButton') : ai('viewHeadlessButton'),
+                            icon: (cdpStatus.headless ? 'external' : 'minimize') as 'external' | 'minimize',
+                            run: () =>
+                              void rpc(hostId, 'session.browserUse', {
+                                sessionId: cdpViewSid,
+                                profileId,
+                                action: cdpStatus.headless ? 'headed' : 'headless',
+                              }).catch(errorToast),
+                          },
+                        ]
+                      : []),
+                  ]
+                : []),
+            ]);
+          }}
+        >
+          <Icon name="more" size={14} />
+        </button>
       </div>
       {!file && (
         <BrowserBookmarksBar
           bookmarks={bookmarks}
           visible={showBookmarksBar}
           activeUrl={activeUrl}
-          activeTitle={pageTitle}
+          activeTitle={effectiveTitle}
           hostId={hostId}
           onOpenUrl={openUrlFromBar}
-          onOpenNewTab={(u) => onOpenTab?.(WEB_PREFIX + u)}
+          onOpenNewTab={(u) => openChildTab(u)}
           onEditBookmark={(bm) => {
             cancelAutoPop();
             handleDlOpenChange(false);
@@ -805,8 +1353,27 @@ export function BrowserPane({
       )}
       <div className="wb-split">
         <div className="wb-body">
-          {!url ? (
-            <StartPage hostId={hostId} isLocal={isLocal} onOpen={(u) => onNavigate(WEB_PREFIX + u)} />
+          {isCdpMode ? (
+            <CdpViewportPane
+              key={cdpViewSid}
+              hostId={hostId}
+              viewSid={cdpViewSid}
+              profileId={profileId}
+              url={url}
+              navSeq={currentNavSeq}
+              reloadSeq={n}
+              quality={cdpQuality}
+              connected={isConnected}
+              designMode={designMode}
+              emptyView={<StartPage hostId={hostId} isLocal={isLocal} onOpen={(u) => openUrlFromBar(u)} />}
+              onStatus={setCdpStatus}
+              onPageUrlChange={handleCdpPageUrlChange}
+              onPopupUrl={openChildTab}
+              onElementPicked={(el) => setPicked(el)}
+              onFrameDim={setCdpDims}
+            />
+          ) : !url ? (
+            <StartPage hostId={hostId} isLocal={isLocal} onOpen={(u) => openUrlFromBar(u)} />
           ) : res && 'error' in res ? (
             <div className="wp-empty">
               <div className="wp-empty-title">{tx('cannotOpenThisAddress')}</div>
@@ -819,6 +1386,7 @@ export function BrowserPane({
                 src={src}
                 navSeq={res && 'navSeq' in res ? res.navSeq : undefined}
                 poolKey={`${hostId}|${tab}`}
+                profileId={nativeStorageId}
                 downloadKey={!file ? downloadKey : undefined}
                 reload={n}
                 nav={nav}
@@ -846,7 +1414,6 @@ export function BrowserPane({
                       }
                     : undefined
                 }
-                // Remote pages have their own origin and may use cookies and localStorage; HTML files on the host get no same-origin rights
                 sandbox={
                   res && 'sandboxed' in res && res.sandboxed
                     ? 'allow-scripts allow-forms allow-modals allow-popups allow-downloads'
@@ -859,14 +1426,21 @@ export function BrowserPane({
             </div>
           ) : null}
         </div>
-        {native && !file && cookieOpen && (
+        {showAdvancedControls && cookieOpen && (
           <aside className="wb-cookie-drawer">
             <BrowserCookieDrawer
               hostId={hostId}
-              effectiveEngine="native"
+              sessionId={isCdpMode ? cdpViewSid : undefined}
+              meta={profileDrawerMeta}
+              effectiveEngine={isCdpMode ? 'cdp' : 'native'}
+              cdpReady={isCdpMode ? !!cdpStatus?.running : true}
               isLocalHost={isLocal}
               activeUrl={activeUrl}
               activeNativeLabel={activeNativeLabel}
+              switching={switchingEngine}
+              onSwitchEngine={profileId && canUseNative ? switchEngine : undefined}
+              onOpenProfiles={profileId ? () => openBrowserProfileModal(hostId) : undefined}
+              onDataCleared={(sc) => void handleDataCleared(sc)}
             />
           </aside>
         )}
@@ -880,10 +1454,7 @@ export function BrowserPane({
         onAddToTray={(item) => setDesignTray((cur) => [...cur, item])}
         onRemoveFromTray={(id) => setDesignTray((cur) => cur.filter((x) => x.id !== id))}
         onClearTray={() => setDesignTray([])}
-        onSent={() => {
-          setDesignMode(false);
-          if (activeNativeLabel) void nativeToggleInspect(activeNativeLabel, false).catch(() => {});
-        }}
+        onSent={() => void toggleDesignMode(false)}
       />
     </div>
   );
@@ -937,4 +1508,3 @@ function StartPage({ hostId, isLocal, onOpen }: { hostId: string; isLocal: boole
     </div>
   );
 }
-

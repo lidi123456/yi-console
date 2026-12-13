@@ -97,6 +97,7 @@ impl Store {
                  id TEXT PRIMARY KEY,
                  name TEXT NOT NULL,
                  color TEXT NOT NULL,
+                 is_default INTEGER NOT NULL DEFAULT 0,
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL
              );
@@ -179,6 +180,17 @@ impl Store {
             if !usage_cols.contains(col) {
                 conn.execute(ddl, [])?;
             }
+        }
+        let bp_cols: std::collections::HashSet<String> = {
+            let mut st = conn.prepare("PRAGMA table_info(browser_profiles)")?;
+            let cols = st.query_map([], |r| r.get::<_, String>(1))?;
+            cols.filter_map(|r| r.ok()).collect()
+        };
+        if !bp_cols.contains("is_default") {
+            conn.execute(
+                "ALTER TABLE browser_profiles ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         // Backfill empty snapshot fields from still-existing sessions (never overwriting populated snapshots).
         conn.execute(
@@ -423,15 +435,16 @@ impl Store {
     pub fn list_browser_profiles(&self) -> Result<Vec<BrowserProfile>> {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(
-            "SELECT id, name, color, created_at, updated_at FROM browser_profiles ORDER BY updated_at DESC, created_at DESC",
+            "SELECT id, name, color, is_default, created_at, updated_at FROM browser_profiles ORDER BY is_default DESC, updated_at DESC, created_at DESC",
         )?;
         let rows = st.query_map([], |r| {
             Ok(BrowserProfile {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 color: r.get(2)?,
-                created_at: r.get(3)?,
-                updated_at: r.get(4)?,
+                is_default: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -443,15 +456,39 @@ impl Store {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT id, name, color, created_at, updated_at FROM browser_profiles WHERE id = ?1",
+                "SELECT id, name, color, is_default, created_at, updated_at FROM browser_profiles WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok(BrowserProfile {
                         id: r.get(0)?,
                         name: r.get(1)?,
                         color: r.get(2)?,
-                        created_at: r.get(3)?,
-                        updated_at: r.get(4)?,
+                        is_default: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                        created_at: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn default_browser_profile(&self) -> Result<Option<BrowserProfile>> {
+        let row = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, name, color, is_default, created_at, updated_at FROM browser_profiles WHERE is_default != 0 ORDER BY updated_at DESC LIMIT 1",
+                [],
+                |r| {
+                    Ok(BrowserProfile {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        color: r.get(2)?,
+                        is_default: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                        created_at: r.get(4)?,
+                        updated_at: r.get(5)?,
                     })
                 },
             )
@@ -460,15 +497,25 @@ impl Store {
     }
 
     pub fn save_browser_profile(&self, p: &BrowserProfile) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO browser_profiles(id, name, color, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        if p.is_default {
+            tx.execute(
+                "UPDATE browser_profiles SET is_default = 0 WHERE id != ?1 AND is_default != 0",
+                params![p.id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO browser_profiles(id, name, color, is_default, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                color = excluded.color,
+               is_default = excluded.is_default,
                updated_at = excluded.updated_at",
-            params![p.id, p.name, p.color, p.created_at, p.updated_at],
+            params![p.id, p.name, p.color, i64::from(p.is_default), p.created_at, p.updated_at],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1536,6 +1583,7 @@ mod tests {
             limit_hits: 0,
             computer_use: false,
             browser_use: false,
+            browser_profile_id: None,
             pending: None,
             turn: None,
             bot: None,
@@ -1857,18 +1905,33 @@ mod tests {
         assert!(s.list_browser_profiles().unwrap().is_empty());
         let p = BrowserProfile {
             id: "bp-a".into(),
-            name: "测试账号 A".into(),
+            name: "Account A".into(),
             color: "blue".into(),
+            is_default: true,
             created_at: 100,
             updated_at: 100,
         };
         s.save_browser_profile(&p).unwrap();
         assert_eq!(s.get_browser_profile("bp-a").unwrap(), Some(p.clone()));
-        let p2 = BrowserProfile { name: "生产".into(), color: "orange".into(), updated_at: 200, ..p };
+        assert_eq!(s.default_browser_profile().unwrap().map(|x| x.id), Some("bp-a".into()));
+        let p_other = BrowserProfile {
+            id: "bp-b".into(),
+            name: "Account B".into(),
+            color: "green".into(),
+            is_default: true,
+            created_at: 150,
+            updated_at: 150,
+        };
+        s.save_browser_profile(&p_other).unwrap();
+        assert_eq!(s.default_browser_profile().unwrap().map(|x| x.id), Some("bp-b".into()));
+        assert!(!s.get_browser_profile("bp-a").unwrap().unwrap().is_default);
+        s.delete_browser_profile("bp-b").unwrap();
+        assert!(s.default_browser_profile().unwrap().is_none());
+        let p2 = BrowserProfile { name: "Staging".into(), color: "orange".into(), is_default: false, updated_at: 200, ..p };
         s.save_browser_profile(&p2).unwrap();
         let list = s.list_browser_profiles().unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].name, "生产");
+        assert_eq!(list[0].name, "Staging");
         s.delete_browser_profile("bp-a").unwrap();
         assert!(s.get_browser_profile("bp-a").unwrap().is_none());
     }
