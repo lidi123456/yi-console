@@ -510,6 +510,7 @@ export interface AccountLoginUpdate {
   url?: string | null;
   code?: string | null;
   prompt?: string | null;
+  inputError?: string | null;
   needsInput: boolean;
   output: string[];
   error?: string | null;
@@ -801,10 +802,19 @@ export interface ProviderCredentialView {
   updatedAt: number;
 }
 
+export interface ProviderAuthField {
+  key: string;
+  label: string;
+  placeholder?: string | null;
+  defaultValue?: string | null;
+  required?: boolean;
+}
+
 export interface ProviderAuthMethod {
   id: string;
   kind: 'device' | 'oauth' | 'apiKey' | 'terminal' | string;
   label: string;
+  fields?: ProviderAuthField[];
 }
 
 export interface ProviderCatalogEntry {

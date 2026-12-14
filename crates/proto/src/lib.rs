@@ -1744,6 +1744,9 @@ pub struct AccountLoginUpdate {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Inline validation error for the current manual input prompt (e.g. OpenCode Clack `■` message)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_error: Option<String>,
     #[serde(default)]
     pub needs_input: bool,
     #[serde(default)]
@@ -1780,14 +1783,31 @@ pub struct ProviderCredentialView {
     pub updated_at: i64,
 }
 
+/// Optional form field collected in-app before launching a provider PTY login flow
+/// (e.g. GitHub Enterprise domain for Copilot, or self-hosted GitLab URL).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthField {
+    pub key: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+}
+
 /// One authentication method offered by a provider integration in the Add dialog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAuthMethod {
     pub id: String,
-    /// "device" | "apiKey" | "terminal"
+    /// "device" | "oauth" | "apiKey" | "terminal"
     pub kind: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<ProviderAuthField>,
 }
 
 /// Known provider integration catalog entry for a multi-provider tool (e.g. OpenCode).

@@ -10,7 +10,7 @@ use crate::keyring::KeyringEntry;
 use anyhow::{bail, Result};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -55,6 +55,12 @@ struct LoginJob {
     keyring_backup: Mutex<Option<Vec<KeyringEntry>>>,
     /// Processes the sign-in CLI started (a browser it opened), ended with the staging home on Windows
     spawned: Arc<Mutex<Vec<u32>>>,
+    /// One-shot automatic PTY prompt answers `(lowercase substring needle, answer line)` (e.g. Pi GitHub Enterprise domain).
+    auto_answers: Mutex<Vec<(String, String)>>,
+    /// Non-empty automatic PTY replies already sent, so their echo is skipped during URL extraction.
+    auto_sent_echoes: Mutex<Vec<String>>,
+    /// Non-empty sensitive user inputs submitted via `send_input` (e.g. OAuth `code#state`), withheld from output logs.
+    submitted_inputs: Mutex<Vec<String>>,
     state: Mutex<AccountLoginUpdate>,
     handles: Mutex<RunningHandles>,
 }
@@ -168,6 +174,7 @@ impl LoginManager {
             url: None,
             code: None,
             prompt: None,
+            input_error: None,
             needs_input: false,
             output: Vec::new(),
             error: None,
@@ -185,6 +192,9 @@ impl LoginManager {
             login_home,
             keyring_backup: Mutex::new(keyring_backup),
             spawned: Arc::new(Mutex::new(Vec::new())),
+            auto_answers: Mutex::new(Vec::new()),
+            auto_sent_echoes: Mutex::new(Vec::new()),
+            submitted_inputs: Mutex::new(Vec::new()),
             state: Mutex::new(init_state.clone()),
             handles: Mutex::new(RunningHandles {
                 cancel_fn: None,
@@ -205,12 +215,13 @@ impl LoginManager {
         Ok(init_state)
     }
 
-    /// Start an in-app device-code login flow for a multi-provider tool (e.g. OpenCode).
+    /// Start an in-app OAuth / device-code login flow for a multi-provider tool (OpenCode or Pi).
     pub fn start_provider_login(
         self: &Arc<Self>,
         tool: ToolKind,
         provider_id: &str,
         method: &str,
+        answers: BTreeMap<String, String>,
         settings: &DaemonSettings,
         emit: LoginEmitFn,
         on_changed: AccountsChangedFn,
@@ -224,6 +235,12 @@ impl LoginManager {
         }
         let pid = crate::provider_auth::validate_cli_token(provider_id, "providerId")?;
         let meth = crate::provider_auth::validate_cli_token(method, "method")?;
+        let mut clean_answers = BTreeMap::new();
+        for (k, v) in answers {
+            let ck = crate::provider_auth::validate_cli_token(&k, "answers")?;
+            let cv = crate::provider_auth::validate_provider_answer_value(&v, &ck)?;
+            clean_answers.insert(ck, cv);
+        }
         let program = crate::tools::resolve(tool, settings).ok_or_else(|| {
             AppError::coded(
                 error_codes::NOT_FOUND,
@@ -244,12 +261,19 @@ impl LoginManager {
             url: None,
             code: None,
             prompt: None,
+            input_error: None,
             needs_input: false,
             output: Vec::new(),
             error: None,
             error_detail: None,
             expires_at: None,
             provider_id: Some(pid.clone()),
+        };
+
+        let pi_auto = if tool == ToolKind::Pi {
+            build_pi_auto_answers(&pid, &clean_answers)
+        } else {
+            Vec::new()
         };
 
         let job = Arc::new(LoginJob {
@@ -261,6 +285,9 @@ impl LoginManager {
             login_home: None,
             keyring_backup: Mutex::new(None),
             spawned: Arc::new(Mutex::new(Vec::new())),
+            auto_answers: Mutex::new(pi_auto),
+            auto_sent_echoes: Mutex::new(Vec::new()),
+            submitted_inputs: Mutex::new(Vec::new()),
             state: Mutex::new(init_state.clone()),
             handles: Mutex::new(RunningHandles {
                 cancel_fn: None,
@@ -291,7 +318,7 @@ impl LoginManager {
 
         let mgr = self.clone();
         std::thread::spawn(move || {
-            mgr.run_provider_job(job, program, pid, meth, emit, on_changed);
+            mgr.run_provider_job(job, program, pid, meth, clean_answers, emit, on_changed);
         });
 
         Ok(init_state)
@@ -303,19 +330,16 @@ impl LoginManager {
         program: PathBuf,
         provider_id: String,
         method: String,
+        answers: BTreeMap<String, String>,
         emit: LoginEmitFn,
         on_changed: AccountsChangedFn,
     ) {
-        let res = match job.tool {
-            ToolKind::Opencode => {
-                let args = ["auth", "login", provider_id.as_str(), "--method", method.as_str()];
-                self.run_pty(&job, &program, &args, &emit)
+        let res = match build_provider_login_args(job.tool, &provider_id, &method, &answers) {
+            Some(arg_strings) => {
+                let arg_refs: Vec<&str> = arg_strings.iter().map(|s| s.as_str()).collect();
+                self.run_pty(&job, &program, &arg_refs, &emit)
             }
-            ToolKind::Pi => {
-                let args = ["auth", "login", provider_id.as_str(), "--no-browser"];
-                self.run_pty(&job, &program, &args, &emit)
-            }
-            _ => Err(anyhow::anyhow!("unsupported provider auth tool")),
+            None => Err(anyhow::anyhow!("unsupported provider auth tool")),
         };
 
         match res {
@@ -328,6 +352,7 @@ impl LoginManager {
                     st.running = false;
                     st.ok = Some(true);
                     st.needs_input = false;
+                    st.input_error = None;
                     st.error = None;
                     st.error_detail = None;
                     st.clone()
@@ -344,6 +369,7 @@ impl LoginManager {
                     st.running = false;
                     st.ok = Some(false);
                     st.needs_input = false;
+                    st.input_error = None;
                     st.error = Some(err.to_string());
                     st.error_detail = err_detail(&err);
                     st.clone()
@@ -381,18 +407,43 @@ impl LoginManager {
                     "This login job does not accept text input or is already closed",
                 )
             })?;
-        tx.send(input.to_string()).map_err(|_| {
-            AppError::disconnected(
-                "account.loginInputClosed",
-                "Login process closed its input stream",
-            )
-        })?;
-        let updated = {
+        // Record submitted sensitive text before writing to PTY so echoed codes (e.g. `code#state`)
+        // are never stored in `output` or broadcast over `EV_ACCOUNT_LOGIN`.
+        let trimmed = input.trim();
+        if !trimmed.is_empty() {
+            job.submitted_inputs.lock().unwrap().push(trimmed.to_string());
+        }
+        // Clear `needs_input` and emit BEFORE writing to PTY so a fast local validation error +
+        // re-prompt from `read_stream_chunks` can never be overwritten by this submission update.
+        let (prev_needs_input, prev_prompt, prev_input_error, updated) = {
             let mut st = job.state.lock().unwrap();
+            let prev = (st.needs_input, st.prompt.clone(), st.input_error.clone());
             st.needs_input = false;
-            st.clone()
+            st.prompt = None;
+            st.input_error = None;
+            (prev.0, prev.1, prev.2, st.clone())
         };
         emit(updated.clone());
+        if tx.send(input.to_string()).is_err() {
+            let restored = {
+                let mut st = job.state.lock().unwrap();
+                if st.running {
+                    st.needs_input = prev_needs_input;
+                    st.prompt = prev_prompt;
+                    st.input_error = prev_input_error;
+                    Some(st.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(r) = restored {
+                emit(r);
+            }
+            bail!(AppError::disconnected(
+                "account.loginInputClosed",
+                "Login process closed its input stream",
+            ));
+        }
         Ok(updated)
     }
 
@@ -418,6 +469,7 @@ impl LoginManager {
                 st.running = false;
                 st.ok = Some(false);
                 st.needs_input = false;
+                st.input_error = None;
                 st.error = Some("Login cancelled".to_string());
                 st.error_detail = Some(ErrorDetail::new("account.loginCancelled"));
             }
@@ -918,7 +970,7 @@ impl LoginManager {
         drop(job.handles.lock().unwrap().pty_master.take());
         let _ = t.join();
         if !status.success() {
-            if let Some(hint) = job.state.lock().unwrap().output.last().cloned() {
+            if let Some(hint) = extract_pty_failure_hint(&job.state.lock().unwrap()) {
                 bail!("{hint}");
             }
             let code = status.exit_code();
@@ -986,21 +1038,203 @@ fn read_stream_chunks<R: Read>(
     }
 }
 
+fn build_provider_login_args(
+    tool: ToolKind,
+    provider_id: &str,
+    method: &str,
+    answers: &BTreeMap<String, String>,
+) -> Option<Vec<String>> {
+    match tool {
+        ToolKind::Opencode => {
+            let mut args = vec![
+                "auth".into(),
+                "login".into(),
+                provider_id.into(),
+                "--method".into(),
+                method.into(),
+            ];
+            let mut consumed: Vec<&str> = Vec::new();
+            if provider_id == "github-copilot" && method == "device" {
+                consumed.push("enterpriseUrl");
+                consumed.push("deploymentType");
+                let ent = answers
+                    .get("enterpriseUrl")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                if let Some(url) = ent {
+                    args.push("--answer".into());
+                    args.push("deploymentType=enterprise".into());
+                    args.push("--answer".into());
+                    args.push(format!("enterpriseUrl={url}"));
+                } else {
+                    args.push("--answer".into());
+                    args.push("deploymentType=github.com".into());
+                }
+            } else if provider_id == "gitlab" && method == "pkce" {
+                consumed.push("instanceUrl");
+                let url = answers
+                    .get("instanceUrl")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("https://gitlab.com");
+                args.push("--answer".into());
+                args.push(format!("instanceUrl={url}"));
+            }
+            for (k, v) in answers {
+                if consumed.iter().any(|c| *c == k) {
+                    continue;
+                }
+                let val = v.trim();
+                if !val.is_empty() {
+                    args.push("--answer".into());
+                    args.push(format!("{k}={val}"));
+                }
+            }
+            Some(args)
+        }
+        ToolKind::Pi => Some(vec![
+            "auth".into(),
+            "login".into(),
+            provider_id.into(),
+            "--no-browser".into(),
+        ]),
+        _ => None,
+    }
+}
+
+fn normalize_pi_enterprise_domain(raw: &str) -> String {
+    let s = raw.trim();
+    let without_scheme = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s);
+    without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn build_pi_auto_answers(
+    provider_id: &str,
+    answers: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    if provider_id == "github-copilot" {
+        let domain = answers
+            .get("enterpriseUrl")
+            .map(|s| normalize_pi_enterprise_domain(s))
+            .unwrap_or_default();
+        return vec![("github enterprise url/domain".into(), domain)];
+    }
+    Vec::new()
+}
+
+fn extract_pty_failure_hint(st: &AccountLoginUpdate) -> Option<String> {
+    if let Some(err) = st.input_error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(err.to_string());
+    }
+    let is_clack_chrome = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        s.is_empty()
+            || matches!(
+                low.as_str(),
+                "failed"
+                    | "cancelled"
+                    | "canceled"
+                    | "connect an integration"
+                    | "authorization started"
+                    | "waiting for authorization..."
+            )
+    };
+    for line in st.output.iter().rev() {
+        let stripped = line
+            .trim_start_matches(|c: char| {
+                matches!(c, '│' | '└' | '┌' | '◇' | '◆' | '●' | '■' | '─' | ' ')
+            })
+            .trim();
+        if !is_clack_chrome(stripped) {
+            return Some(stripped.to_string());
+        }
+    }
+    st.output.last().cloned()
+}
+
 fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
     let clean = strip_ansi(raw_line).trim().to_string();
     if clean.is_empty() {
         return;
     }
+    // Skip interactive TUI keystroke cursor redraw echo lines (e.g. Clack `│  h█│  ht█...`)
+    // so pasted OAuth callback URLs/codes are neither spammed nor leaked in raw logs.
+    if clean.contains('█') {
+        return;
+    }
+    let low = clean.to_ascii_lowercase();
+
+    // Check one-shot automatic PTY prompt answers (e.g. Pi GitHub Copilot Enterprise domain)
+    // outside of job.state lock to avoid lock-ordering hazards with handles.
+    let auto_reply = {
+        let mut q = job.auto_answers.lock().unwrap();
+        q.iter()
+            .position(|(needle, _)| low.contains(needle.as_str()))
+            .map(|idx| q.remove(idx).1)
+    };
+    let did_auto_reply = auto_reply.is_some();
+    if let Some(reply) = auto_reply {
+        if !reply.trim().is_empty() {
+            job.auto_sent_echoes.lock().unwrap().push(reply.trim().to_string());
+        }
+        if let Some(tx) = job.handles.lock().unwrap().stdin_tx.clone() {
+            let _ = tx.send(reply);
+        }
+    }
+
+    // Check echoes of user-submitted sensitive inputs and auto-sent replies outside job.state lock.
+    let stripped_for_echo = clean.trim_start_matches(['│', ' ']).trim();
+    let is_submitted_secret_echo = {
+        let submitted = job.submitted_inputs.lock().unwrap();
+        submitted
+            .iter()
+            .any(|s| stripped_for_echo == s.as_str() || (s.len() >= 6 && clean.contains(s.as_str())))
+    };
+    let is_auto_reply_echo = {
+        let echoes = job.auto_sent_echoes.lock().unwrap();
+        echoes.iter().any(|e| {
+            stripped_for_echo == e.as_str()
+                || clean.ends_with(&format!(": {e}"))
+                || clean.ends_with(&format!(" {e}"))
+        })
+    };
+
     let updated = {
         let mut st = job.state.lock().unwrap();
-        if st.output.len() >= 100 {
-            st.output.remove(0);
+        // Avoid logging echoed local callback URLs or pasted authorization codes (e.g. `code#state`).
+        let is_pasted_secret_echo = extract_url(&clean)
+            .is_some_and(|u| is_local_url(&u) && (u.contains("code=") || u.contains("state=")));
+        let is_secret_echo = is_pasted_secret_echo || is_submitted_secret_echo;
+        if !is_secret_echo {
+            if st.output.len() >= 100 {
+                st.output.remove(0);
+            }
+            st.output.push(clean.clone());
         }
-        st.output.push(clean.clone());
-        // The first sign-in URL wins; local callback servers (http://localhost:1455) aren't one
-        if st.url.is_none() {
+        // Extract first non-local sign-in URL (skipping echoed submitted/auto-answered values),
+        // and allow upgrading it to a more specific URL on the same endpoint or origin
+        // (e.g. xAI `.../device` -> `.../device?user_code=...`, or `https://host` -> `https://host/login/device`).
+        if !is_secret_echo && !is_auto_reply_echo {
             if let Some(u) = extract_url(&clean).filter(|u| !is_local_url(u)) {
-                st.url = Some(u);
+                let should_set = match st.url.as_deref() {
+                    None => true,
+                    Some(existing) => {
+                        u.len() > existing.len()
+                            && u.starts_with(existing)
+                            && matches!(u.as_bytes().get(existing.len()), Some(b'?' | b'/'))
+                    }
+                };
+                if should_set {
+                    st.url = Some(u);
+                }
             }
         }
         if st.expires_at.is_none() {
@@ -1008,19 +1242,38 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
                 st.expires_at = Some(crate::util::now_ms() + mins as i64 * 60_000);
             }
         }
-        if let Some(c) = extract_device_code(&clean) {
-            st.code = Some(c);
+        if !is_secret_echo {
+            if let Some(c) = extract_device_code(&clean) {
+                st.code = Some(c);
+            }
         }
-        let low = clean.to_ascii_lowercase();
-        let needs_manual_input = if st.provider_id.is_none() {
+        // Surface Clack inline validation / fatal errors (`■ ...`) in the dedicated `input_error` field
+        // so the UI renders them reliably without fragile regexes (even if the message mentions "Paste").
+        if st.tool == ToolKind::Opencode && clean.starts_with('■') {
+            let msg = clean.trim_start_matches('■').trim();
+            if !msg.is_empty() {
+                st.input_error = Some(msg.to_string());
+            }
+        }
+        let needs_manual_input = if did_auto_reply || is_secret_echo {
+            false
+        } else if st.provider_id.is_none() {
             low.contains("paste")
                 || low.contains("enter code")
                 || low.contains("authorization code")
                 || low.contains("press enter")
         } else if st.tool == ToolKind::Pi && st.code.is_none() {
             // Pi device-code notices say "Open <url> and enter code: <code>" (not a stdin prompt);
-            // only genuine callback-URL paste prompts (e.g. openai / google-ai-ultra) request manual input.
+            // only genuine manual code / callback-URL paste prompts request stdin input.
             low.contains("paste") || low.contains("redirect url") || low.contains("callback url")
+        } else if st.tool == ToolKind::Opencode && st.code.is_none() && !clean.starts_with('◇') {
+            // OpenCode browser OAuth (Google AI Ultra, ChatGPT browser, GitLab, Poe) prints a Clack
+            // prompt `◆  If the browser can't reach this machine, paste the URL it was redirected to`.
+            // Skip completed `◇` echoes emitted right after the user submits input.
+            low.contains("paste")
+                || low.contains("redirect url")
+                || low.contains("callback url")
+                || low.contains("redirected to")
         } else {
             false
         };
@@ -1232,6 +1485,7 @@ mod tests {
             url: None,
             code: None,
             prompt: None,
+            input_error: None,
             needs_input: false,
             output: Vec::new(),
             error: None,
@@ -1248,6 +1502,9 @@ mod tests {
             login_home: None,
             keyring_backup: Mutex::new(None),
             spawned: Arc::new(Mutex::new(Vec::new())),
+            auto_answers: Mutex::new(Vec::new()),
+            auto_sent_echoes: Mutex::new(Vec::new()),
+            submitted_inputs: Mutex::new(Vec::new()),
             state: Mutex::new(init),
             handles: Mutex::new(RunningHandles {
                 cancel_fn: None,
@@ -1281,6 +1538,7 @@ mod tests {
                 url: None,
                 code: None,
                 prompt: None,
+                input_error: None,
                 needs_input: false,
                 output: Vec::new(),
                 error: None,
@@ -1297,6 +1555,9 @@ mod tests {
                 login_home: None,
                 keyring_backup: Mutex::new(None),
                 spawned: Arc::new(Mutex::new(Vec::new())),
+                auto_answers: Mutex::new(Vec::new()),
+                auto_sent_echoes: Mutex::new(Vec::new()),
+                submitted_inputs: Mutex::new(Vec::new()),
                 state: Mutex::new(init),
                 handles: Mutex::new(RunningHandles {
                     cancel_fn: None,
@@ -1404,5 +1665,358 @@ mod tests {
             assert!(st.code.is_none());
             assert!(st.needs_input);
         }
+    }
+
+    #[test]
+    fn provider_login_handles_copilot_anthropic_openrouter_xai_and_opencode_clack_paste() {
+        let emit: LoginEmitFn = Arc::new(|_| {});
+
+        // 1. OpenCode --answer args for GitHub Copilot (default github.com vs Enterprise) and GitLab
+        let empty = BTreeMap::new();
+        assert_eq!(
+            build_provider_login_args(ToolKind::Opencode, "github-copilot", "device", &empty).unwrap(),
+            vec![
+                "auth",
+                "login",
+                "github-copilot",
+                "--method",
+                "device",
+                "--answer",
+                "deploymentType=github.com",
+            ]
+        );
+        let mut ent = BTreeMap::new();
+        ent.insert("enterpriseUrl".into(), "company.ghe.com".into());
+        assert_eq!(
+            build_provider_login_args(ToolKind::Opencode, "github-copilot", "device", &ent).unwrap(),
+            vec![
+                "auth",
+                "login",
+                "github-copilot",
+                "--method",
+                "device",
+                "--answer",
+                "deploymentType=enterprise",
+                "--answer",
+                "enterpriseUrl=company.ghe.com",
+            ]
+        );
+        assert_eq!(
+            build_provider_login_args(ToolKind::Opencode, "gitlab", "pkce", &empty).unwrap(),
+            vec![
+                "auth",
+                "login",
+                "gitlab",
+                "--method",
+                "pkce",
+                "--answer",
+                "instanceUrl=https://gitlab.com",
+            ]
+        );
+
+        // 2. Pi GitHub Copilot normalizes full https:// Enterprise URL to bare domain,
+        //    auto-answers once, ignores echoed domain/URL, and locks onto /login/device.
+        let mut ent_https = BTreeMap::new();
+        ent_https.insert("enterpriseUrl".into(), "https://company.ghe.com/".into());
+        let (tx, rx) = mpsc::channel::<String>();
+        let pi_copilot = LoginJob {
+            tool: ToolKind::Pi,
+            target_account_id: None,
+            staging_id: "pi-gh".into(),
+            staging_dir: None,
+            cleanup_dir_on_abort: false,
+            login_home: None,
+            keyring_backup: Mutex::new(None),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            auto_answers: Mutex::new(build_pi_auto_answers("github-copilot", &ent_https)),
+            auto_sent_echoes: Mutex::new(Vec::new()),
+            submitted_inputs: Mutex::new(Vec::new()),
+            state: Mutex::new(AccountLoginUpdate {
+                job_id: "pi-gh".into(),
+                tool: ToolKind::Pi,
+                account_id: None,
+                mode: "no-browser".into(),
+                running: true,
+                ok: None,
+                url: None,
+                code: None,
+                prompt: None,
+                input_error: None,
+                needs_input: false,
+                output: Vec::new(),
+                error: None,
+                error_detail: None,
+                expires_at: None,
+                provider_id: Some("github-copilot".into()),
+            }),
+            handles: Mutex::new(RunningHandles {
+                cancel_fn: None,
+                stdin_tx: Some(tx),
+                pty_master: None,
+            }),
+        };
+        ingest_line(
+            &pi_copilot,
+            "GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com):",
+            &emit,
+        );
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("company.ghe.com"));
+        // One-shot: a second occurrence does not auto-reply again
+        ingest_line(
+            &pi_copilot,
+            "GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com):",
+            &emit,
+        );
+        assert!(rx.try_recv().is_err());
+        // Even if PTY echoes a bare origin URL, /login/device upgrades/replaces it cleanly
+        ingest_line(&pi_copilot, "https://company.ghe.com", &emit);
+        ingest_line(
+            &pi_copilot,
+            "Open https://company.ghe.com/login/device and enter code: CB4C-990C",
+            &emit,
+        );
+        {
+            let st = pi_copilot.state.lock().unwrap();
+            assert_eq!(st.url.as_deref(), Some("https://company.ghe.com/login/device"));
+            assert_eq!(st.code.as_deref(), Some("CB4C-990C"));
+            assert!(!st.needs_input);
+        }
+
+        // 3. Pi Anthropic (copy-code) and OpenRouter (skip local callback, request paste)
+        let make_provider_job = |tool: ToolKind, pid: &str, mode: &str| LoginJob {
+            tool,
+            target_account_id: None,
+            staging_id: format!("{pid}-job"),
+            staging_dir: None,
+            cleanup_dir_on_abort: false,
+            login_home: None,
+            keyring_backup: Mutex::new(None),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            auto_answers: Mutex::new(Vec::new()),
+            auto_sent_echoes: Mutex::new(Vec::new()),
+            submitted_inputs: Mutex::new(Vec::new()),
+            state: Mutex::new(AccountLoginUpdate {
+                job_id: format!("{pid}-job"),
+                tool,
+                account_id: None,
+                mode: mode.into(),
+                running: true,
+                ok: None,
+                url: None,
+                code: None,
+                prompt: None,
+                input_error: None,
+                needs_input: false,
+                output: Vec::new(),
+                error: None,
+                error_detail: None,
+                expires_at: None,
+                provider_id: Some(pid.into()),
+            }),
+            handles: Mutex::new(RunningHandles {
+                cancel_fn: None,
+                stdin_tx: None,
+                pty_master: None,
+            }),
+        };
+
+        let pi_ant = make_provider_job(ToolKind::Pi, "anthropic", "no-browser");
+        for line in [
+            "Select Anthropic login method: Copy code login (headless)",
+            "Open this URL to sign in:",
+            "  https://claude.ai/oauth/authorize?code=true&state=xyz",
+            "Paste the code Anthropic shows after you sign in: (code#state):",
+        ] {
+            ingest_line(&pi_ant, line, &emit);
+        }
+        // Non-URL submitted OAuth code#state echoed by PTY must be withheld from st.output
+        pi_ant
+            .submitted_inputs
+            .lock()
+            .unwrap()
+            .push("secret_ant_code#state_999".into());
+        ingest_line(&pi_ant, "secret_ant_code#state_999", &emit);
+        ingest_line(
+            &pi_ant,
+            "Paste the code Anthropic shows after you sign in: secret_ant_code#state_999",
+            &emit,
+        );
+        {
+            let st = pi_ant.state.lock().unwrap();
+            assert_eq!(
+                st.url.as_deref(),
+                Some("https://claude.ai/oauth/authorize?code=true&state=xyz")
+            );
+            assert!(st.code.is_none());
+            assert!(st.needs_input);
+            assert!(
+                st.output.iter().all(|l| !l.contains("secret_ant_code")),
+                "non-URL pasted OAuth codes must not leak into output log"
+            );
+        }
+
+        let pi_or = make_provider_job(ToolKind::Pi, "openrouter", "no-browser");
+        for line in [
+            "Listening for OpenRouter OAuth callback on http://127.0.0.1:42415/oauth/callback/id",
+            "Open this URL to sign in:",
+            "  https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A42415",
+            "Complete sign-in in your browser, or paste the authorization code / redirect URL here:",
+        ] {
+            ingest_line(&pi_or, line, &emit);
+        }
+        {
+            let st = pi_or.state.lock().unwrap();
+            assert_eq!(
+                st.url.as_deref(),
+                Some("https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A42415")
+            );
+            assert!(st.needs_input);
+        }
+
+        // 4. OpenCode xAI device flow upgrades bare device URL to pre-filled ?user_code URL
+        let oc_xai = make_provider_job(ToolKind::Opencode, "xai", "device");
+        for line in [
+            "●  Open https://accounts.x.ai/oauth2/device on any device and enter code: CF7H-WG3F",
+            "●  https://accounts.x.ai/oauth2/device?user_code=CF7H-WG3F",
+            "◇  Waiting for authorization...",
+        ] {
+            ingest_line(&oc_xai, line, &emit);
+        }
+        {
+            let st = oc_xai.state.lock().unwrap();
+            assert_eq!(st.code.as_deref(), Some("CF7H-WG3F"));
+            assert_eq!(
+                st.url.as_deref(),
+                Some("https://accounts.x.ai/oauth2/device?user_code=CF7H-WG3F")
+            );
+            assert!(!st.needs_input);
+        }
+
+        // 5. OpenCode Clack browser-paste flow: prompts on ◆, skips █ echo & ◇ completion,
+        //    redacts pasted local callback codes, and surfaces ■ validation errors on retry.
+        let oc_google = make_provider_job(ToolKind::Opencode, "google-ai-plan", "google");
+        for line in [
+            "●  Complete Google sign-in in your browser.",
+            "●  https://accounts.google.com/o/oauth2/v2/auth?client_id=test",
+            "◇  Waiting for authorization...",
+            "◆  If the browser can't reach this machine, paste the URL it was redirected to",
+        ] {
+            ingest_line(&oc_google, line, &emit);
+        }
+        {
+            let st = oc_google.state.lock().unwrap();
+            assert_eq!(
+                st.url.as_deref(),
+                Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=test")
+            );
+            assert!(st.needs_input);
+        }
+        // Simulate submit clearing needs_input + prompt + input_error, followed by Clack echo + error + re-prompt
+        {
+            let mut st = oc_google.state.lock().unwrap();
+            st.needs_input = false;
+            st.prompt = None;
+            st.input_error = None;
+        }
+        ingest_line(&oc_google, "│  h█│  ht█│  http://127.0.0.1:43283/oauth2callback?code=secret█", &emit);
+        ingest_line(
+            &oc_google,
+            "◇  If the browser can't reach this machine, paste the URL it was redirected to",
+            &emit,
+        );
+        assert!(
+            !oc_google.state.lock().unwrap().needs_input,
+            "completed ◇ echo must not re-open paste prompt"
+        );
+        ingest_line(
+            &oc_google,
+            "│  http://127.0.0.1:43283/oauth2callback?code=secret&state=bad",
+            &emit,
+        );
+        ingest_line(
+            &oc_google,
+            "■  Paste the full URL from the browser's address bar",
+            &emit,
+        );
+        ingest_line(
+            &oc_google,
+            "◆  If the browser can't reach this machine, paste the URL it was redirected to",
+            &emit,
+        );
+        {
+            let st = oc_google.state.lock().unwrap();
+            assert!(st.needs_input, "re-prompt after error must reopen paste input");
+            assert_eq!(
+                st.input_error.as_deref(),
+                Some("Paste the full URL from the browser's address bar")
+            );
+            assert!(
+                st.output.iter().all(|l| !l.contains("code=secret")),
+                "pasted callback secrets must not be stored in raw output log"
+            );
+        }
+
+        // 6. OpenCode fatal exit skips Clack "└  Failed" outro and prefers ■ error message
+        let oc_fatal = make_provider_job(ToolKind::Opencode, "gitlab", "pkce");
+        for line in [
+            "┌  Connect an integration",
+            "■  Missing GITLAB_OAUTH_CLIENT_ID",
+            "└  Failed",
+        ] {
+            ingest_line(&oc_fatal, line, &emit);
+        }
+        assert_eq!(
+            extract_pty_failure_hint(&oc_fatal.state.lock().unwrap()).as_deref(),
+            Some("Missing GITLAB_OAUTH_CLIENT_ID")
+        );
+        // Also skips generic "└  Failed" when no ■ line was emitted
+        let oc_fatal2 = make_provider_job(ToolKind::Opencode, "github-copilot", "device");
+        for line in [
+            "┌  Connect an integration",
+            "●  Enterprise URL is required",
+            "└  Failed",
+        ] {
+            ingest_line(&oc_fatal2, line, &emit);
+        }
+        assert_eq!(
+            extract_pty_failure_hint(&oc_fatal2.state.lock().unwrap()).as_deref(),
+            Some("Enterprise URL is required")
+        );
+
+        // 7. send_input clears needs_input and emits strictly BEFORE writing to PTY channel
+        let mgr = LoginManager::new(Arc::new(AccountManager::new()));
+        let (in_tx, in_rx) = mpsc::channel::<String>();
+        let order_job = Arc::new(make_provider_job(ToolKind::Opencode, "google-ai-plan", "google"));
+        {
+            let mut st = order_job.state.lock().unwrap();
+            st.needs_input = true;
+            st.prompt = Some("◆  paste".into());
+            st.input_error = Some("Old error".into());
+        }
+        order_job.handles.lock().unwrap().stdin_tx = Some(in_tx);
+        mgr.jobs.lock().unwrap().insert("j-order".into(), order_job.clone());
+        let seen_before_pty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_clone = seen_before_pty.clone();
+        let rx_ref = Arc::new(Mutex::new(in_rx));
+        let rx_clone = rx_ref.clone();
+        let ordered_emit: LoginEmitFn = Arc::new(move |upd| {
+            // At the moment send_input emits needs_input=false, PTY channel must still be empty.
+            if !upd.needs_input && rx_clone.lock().unwrap().try_recv().is_err() {
+                seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let after = mgr
+            .send_input("j-order", "my-secret-token-12345", ordered_emit)
+            .unwrap();
+        assert!(!after.needs_input);
+        assert!(after.input_error.is_none());
+        assert!(
+            seen_before_pty.load(std::sync::atomic::Ordering::SeqCst),
+            "send_input must emit needs_input=false before sending bytes to PTY"
+        );
+        assert_eq!(
+            rx_ref.lock().unwrap().try_recv().ok().as_deref(),
+            Some("my-secret-token-12345")
+        );
     }
 }

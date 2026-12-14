@@ -1,4 +1,4 @@
-// Multi-provider credential management panel inside AccountManagerModal (currently OpenCode).
+// Multi-provider credential management panel inside AccountManagerModal (OpenCode and Pi).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getT, trErr, useLang } from '../i18n';
 import { errorToast, onAccountLogin, onAccountsUpdated, toast } from '../store';
@@ -6,6 +6,8 @@ import { rpc } from '../transport';
 import {
   TOOL_LABEL,
   type AccountLoginUpdate,
+  type ProviderAuthField,
+  type ProviderAuthMethod,
   type ProviderAuthSummary,
   type ProviderCatalogEntry,
   type ProviderCredentialView,
@@ -27,7 +29,7 @@ function avatarColor(s: string) {
 
 type SubLayer =
   | { k: 'add'; presetProviderId?: string }
-  | { k: 'login'; providerId: string; providerName: string; method: string }
+  | { k: 'login'; providerId: string; providerName: string; method: string; answers?: Record<string, string> }
   | { k: 'import' }
   | { k: 'export'; text: string };
 
@@ -189,16 +191,22 @@ export function ProviderAuthPanel({
       setLayer({ k: 'export', text: r.bundle });
     });
 
-  const startDeviceLogin = async (providerId: string, providerName: string, method: string) => {
+  const startDeviceLogin = async (
+    providerId: string,
+    providerName: string,
+    method: string,
+    answers?: Record<string, string>,
+  ) => {
     const reqId = ++loginReqSeqRef.current;
     loginCancelledRef.current = false;
     setLoginJob(null);
-    setLayer({ k: 'login', providerId, providerName, method });
+    setLayer({ k: 'login', providerId, providerName, method, answers });
     try {
       const upd = await rpc<AccountLoginUpdate>(hostId, 'tools.accounts.providers.loginStart', {
         tool,
         providerId,
         method,
+        ...(answers && Object.keys(answers).length > 0 ? { answers } : {}),
       });
       if (!mountedRef.current || loginReqSeqRef.current !== reqId || loginCancelledRef.current) {
         if (loginReqSeqRef.current === reqId) loginCancelledRef.current = false;
@@ -343,7 +351,7 @@ export function ProviderAuthPanel({
             setLayer(null);
             refreshModelsBg();
           }}
-          onStartDevice={(pid, pname, method) => void startDeviceLogin(pid, pname, method)}
+          onStartDevice={(pid, pname, method, answers) => void startDeviceLogin(pid, pname, method, answers)}
           onOpenTerminal={() => {
             setLayer(null);
             onClose();
@@ -358,7 +366,7 @@ export function ProviderAuthPanel({
           hostId={hostId}
           providerName={layer.providerName}
           job={loginJob}
-          onRetry={() => void startDeviceLogin(layer.providerId, layer.providerName, layer.method)}
+          onRetry={() => void startDeviceLogin(layer.providerId, layer.providerName, layer.method, layer.answers)}
           onCancelPending={() => {
             loginCancelledRef.current = true;
           }}
@@ -406,7 +414,7 @@ function AddProviderDialog({
   presetProviderId?: string;
   onClose: () => void;
   onSaved: (summary: ProviderAuthSummary) => void;
-  onStartDevice: (providerId: string, providerName: string, method: string) => void;
+  onStartDevice: (providerId: string, providerName: string, method: string, answers?: Record<string, string>) => void;
   onOpenTerminal: () => void;
   onRefresh: () => void;
 }) {
@@ -424,6 +432,7 @@ function AddProviderDialog({
   const [label, setLabel] = useState('');
   const [active, setActive] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -434,9 +443,39 @@ function AddProviderDialog({
   const currentEntry = isCustom ? null : catalog.find((c) => c.id === selectedId) ?? catalog[0] ?? null;
   const effectiveId = isCustom ? customId.trim() : currentEntry?.id ?? '';
   const effectiveName = isCustom ? effectiveId || tx('providerCustom') : currentEntry?.name ?? effectiveId;
-  const oauthMethod = currentEntry?.methods.find((m) => m.kind === 'device' || m.kind === 'oauth');
+  const oauthMethods = isCustom
+    ? []
+    : (currentEntry?.methods ?? []).filter((m) => m.kind === 'device' || m.kind === 'oauth');
   const supportsKey = isCustom || !!currentEntry?.methods.some((m) => m.kind === 'apiKey');
   const supportsMultiPerProvider = tool === 'opencode';
+  const showTerminalFallback = isCustom || (oauthMethods.length === 0 && !supportsKey);
+  const oauthFields = useMemo(() => {
+    const seen = new Set<string>();
+    const out: ProviderAuthField[] = [];
+    for (const m of oauthMethods) {
+      for (const f of m.fields ?? []) {
+        if (!seen.has(f.key)) {
+          seen.add(f.key);
+          out.push(f);
+        }
+      }
+    }
+    return out;
+  }, [oauthMethods]);
+  const fieldLabel = (f: ProviderAuthField) => {
+    if (f.key === 'enterpriseUrl') return tx('providerFieldEnterpriseUrl');
+    if (f.key === 'instanceUrl') return tx('providerFieldInstanceUrl');
+    return f.label;
+  };
+  const collectAnswers = (m: ProviderAuthMethod): Record<string, string> | undefined => {
+    if (!m.fields?.length) return undefined;
+    const out: Record<string, string> = {};
+    for (const f of m.fields) {
+      const v = (fieldValues[f.key] ?? f.defaultValue ?? '').trim();
+      if (v) out[f.key] = v;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
   const cliCmd =
     tool === 'pi'
       ? effectiveId
@@ -494,6 +533,7 @@ function AddProviderDialog({
                 onClick={() => {
                   setIsCustom(false);
                   setSelectedId(c.id);
+                  setFieldValues({});
                 }}
               >
                 {c.name}
@@ -520,28 +560,42 @@ function AddProviderDialog({
           )}
         </div>
 
-        {oauthMethod && effectiveId && (
+        {oauthMethods.length > 0 && effectiveId && (
           <div className="acc-opts">
-            <button
-              type="button"
-              className="acc-opt rec"
-              onClick={() => onStartDevice(effectiveId, effectiveName, oauthMethod.id)}
-            >
-              <span className="acc-opt-ic">
-                <Icon name="link" size={16} />
-              </span>
-              <span className="acc-opt-text">
-                <b>
-                  {oauthMethod.kind === 'oauth'
-                    ? tx('providerOauthBtn', { provider: effectiveName })
-                    : tx('providerDeviceBtn', { provider: effectiveName })}
-                  <span className="acc-chip dark">{tx('recommended')}</span>
-                </b>
-                <span className="muted small">
-                  {oauthMethod.kind === 'oauth' ? tx('providerOauthDesc') : tx('providerDeviceDesc')}
+            {oauthFields.map((f) => (
+              <label key={f.key} className="prov-field">
+                <span className="small muted">{fieldLabel(f)}</span>
+                <input
+                  className="mono"
+                  value={fieldValues[f.key] ?? f.defaultValue ?? ''}
+                  onChange={(e) => setFieldValues((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                  placeholder={f.placeholder ?? ''}
+                />
+              </label>
+            ))}
+            {oauthMethods.map((m, idx) => (
+              <button
+                key={m.id}
+                type="button"
+                className={`acc-opt ${idx === 0 ? 'rec' : ''}`}
+                onClick={() => onStartDevice(effectiveId, effectiveName, m.id, collectAnswers(m))}
+              >
+                <span className="acc-opt-ic">
+                  <Icon name="link" size={16} />
                 </span>
-              </span>
-            </button>
+                <span className="acc-opt-text">
+                  <b>
+                    {m.kind === 'oauth'
+                      ? tx('providerOauthBtn', { provider: effectiveName })
+                      : tx('providerDeviceBtn', { provider: effectiveName })}
+                    {idx === 0 && <span className="acc-chip dark">{tx('recommended')}</span>}
+                  </b>
+                  <span className="muted small">
+                    {m.kind === 'oauth' ? tx('providerOauthDesc') : tx('providerDeviceDesc')}
+                  </span>
+                </span>
+              </button>
+            ))}
           </div>
         )}
 
@@ -597,30 +651,32 @@ function AddProviderDialog({
           </div>
         )}
 
-        <div className="prov-term-box">
-          <div className="small muted">{tx('providerTerminalHint', { tool: TOOL_LABEL[tool] })}</div>
-          <div className="acc-cmd">
-            <code>{cliCmd}</code>
-            <button type="button" className="icon-btn" title={tx('copy')} onClick={() => void copyText(cliCmd)}>
-              <Icon name="copy" size={14} />
-            </button>
+        {showTerminalFallback && (
+          <div className="prov-term-box">
+            <div className="small muted">{tx('providerTerminalHint', { tool: TOOL_LABEL[tool] })}</div>
+            <div className="acc-cmd">
+              <code>{cliCmd}</code>
+              <button type="button" className="icon-btn" title={tx('copy')} onClick={() => void copyText(cliCmd)}>
+                <Icon name="copy" size={14} />
+              </button>
+            </div>
+            <div className="acc-btn-row">
+              <button type="button" className="btn small" onClick={onOpenTerminal}>
+                <Icon name="terminal" size={13} /> {tx('openTerminal')}
+              </button>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => {
+                  onRefresh();
+                  onClose();
+                }}
+              >
+                <Icon name="refresh" size={13} /> {tx('providerDoneRefresh')}
+              </button>
+            </div>
           </div>
-          <div className="acc-btn-row">
-            <button type="button" className="btn small" onClick={onOpenTerminal}>
-              <Icon name="terminal" size={13} /> {tx('openTerminal')}
-            </button>
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => {
-                onRefresh();
-                onClose();
-              }}
-            >
-              <Icon name="refresh" size={13} /> {tx('providerDoneRefresh')}
-            </button>
-          </div>
-        </div>
+        )}
     </Layer>
   );
 }
@@ -726,6 +782,11 @@ function ProviderDeviceLoginDialog({
             </div>
             {job?.needsInput ? (
               <div className="prov-key-box">
+                {job.inputError && (
+                  <div className="acc-err-box">
+                    <span>{job.inputError}</span>
+                  </div>
+                )}
                 <div className="small muted">{tx('providerPasteHint')}</div>
                 <div className="acc-input-wrap">
                   <input

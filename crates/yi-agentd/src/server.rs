@@ -2819,6 +2819,17 @@ async fn dispatch_inner(
             let tool = parse_tool(s(&p, "tool")?)?;
             let provider_id = s(&p, "providerId")?.to_string();
             let method = s(&p, "method")?.to_string();
+            let answers: std::collections::BTreeMap<String, String> = match p.get("answers") {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|_| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.invalidProviderParam",
+                        "Invalid answers",
+                    )
+                    .param("field", "answers")
+                })?,
+                _ => std::collections::BTreeMap::new(),
+            };
             let settings = hub.settings.read().unwrap().clone();
             let emit_hub = hub.clone();
             let emit: crate::account_login::LoginEmitFn = Arc::new(move |upd| {
@@ -2830,8 +2841,15 @@ async fn dispatch_inner(
             });
             let hub2 = hub.clone();
             let upd = tokio::task::spawn_blocking(move || {
-                hub2.logins
-                    .start_provider_login(tool, &provider_id, &method, &settings, emit, on_changed)
+                hub2.logins.start_provider_login(
+                    tool,
+                    &provider_id,
+                    &method,
+                    answers,
+                    &settings,
+                    emit,
+                    on_changed,
+                )
             })
             .await??;
             serde_json::to_value(upd)?

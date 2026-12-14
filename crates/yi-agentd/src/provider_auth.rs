@@ -15,20 +15,54 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use yi_proto::{
-    error_codes, AccountLoginUpdate, AppError, DaemonSettings, ProviderAuthMethod,
-    ProviderAuthSummary, ProviderCatalogEntry, ProviderCredentialView, ToolKind,
+    error_codes, AccountLoginUpdate, AppError, DaemonSettings, ProviderAuthField,
+    ProviderAuthMethod, ProviderAuthSummary, ProviderCatalogEntry, ProviderCredentialView,
+    ToolKind,
 };
 
 const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 const OPENCODE_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 static PI_AUTH_LOCK: Mutex<()> = Mutex::new(());
 
-/// Curated catalog of popular OpenCode provider integrations and their supported auth methods.
+fn github_enterprise_field() -> ProviderAuthField {
+    ProviderAuthField {
+        key: "enterpriseUrl".into(),
+        label: "GitHub Enterprise domain (optional)".into(),
+        placeholder: Some("company.ghe.com".into()),
+        default_value: None,
+        required: false,
+    }
+}
+
+fn gitlab_instance_field() -> ProviderAuthField {
+    ProviderAuthField {
+        key: "instanceUrl".into(),
+        label: "GitLab instance URL".into(),
+        placeholder: Some("https://gitlab.com".into()),
+        default_value: Some("https://gitlab.com".into()),
+        required: false,
+    }
+}
+
+/// Curated catalog of popular OpenCode provider integrations and their verified v2.5+ in-app auth methods.
 pub fn opencode_catalog() -> Vec<ProviderCatalogEntry> {
     let key_method = || ProviderAuthMethod {
         id: "key".into(),
         kind: "apiKey".into(),
         label: "API Key".into(),
+        fields: vec![],
+    };
+    let device_method = |id: &str, label: &str, fields: Vec<ProviderAuthField>| ProviderAuthMethod {
+        id: id.into(),
+        kind: "device".into(),
+        label: label.into(),
+        fields,
+    };
+    let oauth_method = |id: &str, label: &str, fields: Vec<ProviderAuthField>| ProviderAuthMethod {
+        id: id.into(),
+        kind: "oauth".into(),
+        label: label.into(),
+        fields,
     };
     let entry = |id: &str, name: &str, methods: Vec<ProviderAuthMethod>, env_vars: &[&str]| {
         ProviderCatalogEntry {
@@ -42,33 +76,34 @@ pub fn opencode_catalog() -> Vec<ProviderCatalogEntry> {
         entry(
             "opencode",
             "OpenCode",
-            vec![
-                ProviderAuthMethod {
-                    id: "device".into(),
-                    kind: "device".into(),
-                    label: "Device Code Login".into(),
-                },
-                key_method(),
-            ],
+            vec![device_method("device", "OpenCode Device Login", vec![]), key_method()],
             &["OPENCODE_API_KEY"],
         ),
         entry(
             "openai",
             "OpenAI",
             vec![
-                ProviderAuthMethod {
-                    id: "chatgpt-headless".into(),
-                    kind: "device".into(),
-                    label: "ChatGPT Device Login".into(),
-                },
+                device_method("chatgpt-headless", "ChatGPT Device Login", vec![]),
+                oauth_method("chatgpt-token-sharing", "Sign in with ChatGPT", vec![]),
                 key_method(),
-                ProviderAuthMethod {
-                    id: "chatgpt-browser".into(),
-                    kind: "terminal".into(),
-                    label: "ChatGPT Browser / Terminal".into(),
-                },
             ],
             &["OPENAI_API_KEY"],
+        ),
+        entry(
+            "github-copilot",
+            "GitHub Copilot",
+            vec![device_method(
+                "device",
+                "GitHub Copilot Device Login",
+                vec![github_enterprise_field()],
+            )],
+            &[],
+        ),
+        entry(
+            "google-ai-plan",
+            "Google AI Ultra",
+            vec![oauth_method("google", "Sign in with Google (AI Ultra)", vec![])],
+            &[],
         ),
         entry("anthropic", "Anthropic", vec![key_method()], &["ANTHROPIC_API_KEY"]),
         entry(
@@ -78,18 +113,28 @@ pub fn opencode_catalog() -> Vec<ProviderCatalogEntry> {
             &["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
         ),
         entry(
-            "github-copilot",
-            "GitHub Copilot",
-            vec![ProviderAuthMethod {
-                id: "device".into(),
-                kind: "terminal".into(),
-                label: "Terminal Device Login".into(),
-            }],
-            &[],
+            "xai",
+            "xAI / SuperGrok",
+            vec![device_method("device", "SuperGrok Device Login", vec![]), key_method()],
+            &["XAI_API_KEY"],
+        ),
+        entry(
+            "gitlab",
+            "GitLab",
+            vec![
+                oauth_method("pkce", "GitLab OAuth Sign-in", vec![gitlab_instance_field()]),
+                key_method(),
+            ],
+            &["GITLAB_TOKEN"],
+        ),
+        entry(
+            "poe",
+            "Poe",
+            vec![oauth_method("browser", "Poe Browser Sign-in", vec![]), key_method()],
+            &["POE_API_KEY"],
         ),
         entry("openrouter", "OpenRouter", vec![key_method()], &["OPENROUTER_API_KEY"]),
         entry("deepseek", "DeepSeek", vec![key_method()], &["DEEPSEEK_API_KEY"]),
-        entry("xai", "xAI", vec![key_method()], &["XAI_API_KEY"]),
         entry("groq", "Groq", vec![key_method()], &["GROQ_API_KEY"]),
         entry("mistral", "Mistral", vec![key_method()], &["MISTRAL_API_KEY"]),
         entry("moonshotai", "Moonshot AI", vec![key_method()], &["MOONSHOT_API_KEY"]),
@@ -111,22 +156,25 @@ pub fn pi_auth_path() -> PathBuf {
     pi_agent_dir().join("auth.json")
 }
 
-/// Curated catalog of popular Pi provider integrations and their verified v1.9+ auth methods.
+/// Curated catalog of popular Pi provider integrations and their verified v1.9+ in-app auth methods.
 pub fn pi_catalog() -> Vec<ProviderCatalogEntry> {
     let key_method = || ProviderAuthMethod {
         id: "key".into(),
         kind: "apiKey".into(),
         label: "API Key".into(),
+        fields: vec![],
     };
     let device_method = |label: &str| ProviderAuthMethod {
         id: "no-browser".into(),
         kind: "device".into(),
         label: label.into(),
+        fields: vec![],
     };
     let oauth_method = |label: &str| ProviderAuthMethod {
         id: "no-browser".into(),
         kind: "oauth".into(),
         label: label.into(),
+        fields: vec![],
     };
     let entry = |id: &str, name: &str, methods: Vec<ProviderAuthMethod>, env_vars: &[&str]| {
         ProviderCatalogEntry {
@@ -152,27 +200,33 @@ pub fn pi_catalog() -> Vec<ProviderCatalogEntry> {
         entry(
             "anthropic",
             "Anthropic",
-            vec![key_method()],
+            vec![oauth_method("Claude Pro/Max Sign-in"), key_method()],
             &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"],
         ),
-        entry("google", "Google Gemini", vec![key_method()], &["GEMINI_API_KEY"]),
+        entry(
+            "github-copilot",
+            "GitHub Copilot",
+            vec![ProviderAuthMethod {
+                id: "no-browser".into(),
+                kind: "device".into(),
+                label: "GitHub Copilot Device Login".into(),
+                fields: vec![github_enterprise_field()],
+            }],
+            &["COPILOT_GITHUB_TOKEN"],
+        ),
         entry(
             "google-ai-ultra",
             "Google AI Ultra",
             vec![oauth_method("Google AI Ultra Sign-in")],
             &[],
         ),
+        entry("google", "Google Gemini", vec![key_method()], &["GEMINI_API_KEY"]),
         entry(
-            "github-copilot",
-            "GitHub Copilot",
-            vec![ProviderAuthMethod {
-                id: "login".into(),
-                kind: "terminal".into(),
-                label: "Terminal Sign-in".into(),
-            }],
-            &["COPILOT_GITHUB_TOKEN"],
+            "openrouter",
+            "OpenRouter",
+            vec![oauth_method("OpenRouter Sign-in"), key_method()],
+            &["OPENROUTER_API_KEY"],
         ),
-        entry("openrouter", "OpenRouter", vec![key_method()], &["OPENROUTER_API_KEY"]),
         entry("deepseek", "DeepSeek", vec![key_method()], &["DEEPSEEK_API_KEY"]),
         entry(
             "xai",
@@ -271,6 +325,26 @@ pub fn validate_cli_token(raw: &str, field: &str) -> Result<String> {
         c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | '@')
     };
     if s.is_empty() || s.len() > 128 || s.starts_with('-') || !s.chars().all(valid_char) {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.invalidProviderParam",
+            format!("Invalid {field}"),
+        )
+        .param("field", field));
+    }
+    Ok(s.to_string())
+}
+
+/// Validate an optional form answer value (such as a GitHub Enterprise domain or GitLab URL)
+/// passed to `opencode auth login --answer key=value` or Pi PTY stdin.
+/// Rejects whitespace, leading `-`, control characters, and Windows `cmd.exe` metacharacters.
+pub fn validate_provider_answer_value(raw: &str, field: &str) -> Result<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    let valid_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/');
+    if s.len() > 256 || s.starts_with('-') || !s.chars().all(valid_char) {
         bail!(AppError::coded(
             error_codes::INVALID_PARAMS,
             "account.invalidProviderParam",
@@ -1473,5 +1547,50 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalogs_cover_all_inapp_oauth_without_terminal_fallback_and_validate_answers() {
+        assert_eq!(validate_provider_answer_value("", "enterpriseUrl").unwrap(), "");
+        assert_eq!(
+            validate_provider_answer_value("company.ghe.com", "enterpriseUrl").unwrap(),
+            "company.ghe.com"
+        );
+        assert_eq!(
+            validate_provider_answer_value("https://gitlab.corp.internal:8443", "instanceUrl").unwrap(),
+            "https://gitlab.corp.internal:8443"
+        );
+        for bad in ["-evil", "a&calc", "a|b", "a b", "a\"b", "a%PATH%", "a\nb"] {
+            assert!(
+                validate_provider_answer_value(bad, "enterpriseUrl").is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let oc = opencode_catalog();
+        assert!(
+            oc.iter().all(|c| c.methods.iter().all(|m| m.kind != "terminal")),
+            "OpenCode built-in catalog should not require terminal-only login"
+        );
+        let oc_copilot = oc.iter().find(|c| c.id == "github-copilot").unwrap();
+        assert_eq!(oc_copilot.methods[0].kind, "device");
+        assert!(oc_copilot.methods[0].fields.iter().any(|f| f.key == "enterpriseUrl"));
+        let oc_oai = oc.iter().find(|c| c.id == "openai").unwrap();
+        assert!(oc_oai.methods.iter().any(|m| m.id == "chatgpt-headless" && m.kind == "device"));
+        assert!(oc_oai.methods.iter().any(|m| m.id == "chatgpt-token-sharing" && m.kind == "oauth"));
+        assert!(oc.iter().any(|c| c.id == "google-ai-plan" && c.methods.iter().any(|m| m.kind == "oauth")));
+        assert!(oc.iter().any(|c| c.id == "xai" && c.methods.iter().any(|m| m.kind == "device")));
+        assert!(oc.iter().any(|c| c.id == "gitlab" && c.methods.iter().any(|m| m.id == "pkce" && m.kind == "oauth")));
+
+        let pi = pi_catalog();
+        assert!(
+            pi.iter().all(|c| c.methods.iter().all(|m| m.kind != "terminal")),
+            "Pi built-in catalog should not require terminal-only login"
+        );
+        let pi_copilot = pi.iter().find(|c| c.id == "github-copilot").unwrap();
+        assert_eq!(pi_copilot.methods[0].kind, "device");
+        assert!(pi_copilot.methods[0].fields.iter().any(|f| f.key == "enterpriseUrl"));
+        assert!(pi.iter().any(|c| c.id == "anthropic" && c.methods.iter().any(|m| m.kind == "oauth")));
+        assert!(pi.iter().any(|c| c.id == "openrouter" && c.methods.iter().any(|m| m.kind == "oauth")));
     }
 }
