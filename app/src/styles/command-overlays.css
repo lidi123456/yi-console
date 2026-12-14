@@ -12,6 +12,13 @@
 .composer-tools > .model-menu-wrap {
   flex: 0 1 auto;
   min-width: 0;
+  /* Put the pixel cap on the flex item rather than min(..., 100%) on .model-btn:
+     a percentage in a child's max-width makes Chromium ignore the cap during
+     flex-basis: auto intrinsic sizing, inflating .model-menu-wrap to the untruncated
+     label width and leaving an empty gap before .send-btn. */
+  max-width: 280px;
+  display: flex;
+  align-items: center;
 }
 
 .composer-tools .send-btn {
@@ -24,8 +31,9 @@
   height: 26px;
   padding: 0 8px;
   border-radius: var(--r-sm);
-  max-width: min(220px, 100%);
+  max-width: 100%;
   min-width: 0;
+  overflow: hidden;
 }
 
 .composer-tools .model-btn > svg {

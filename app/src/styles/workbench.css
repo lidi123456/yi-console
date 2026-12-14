@@ -92,10 +92,7 @@
     display: none;
   }
   .composer-tools .model-btn {
-    max-width: 112px;
     padding: 0 6px;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
   .send-split {
     gap: 4px;
@@ -109,9 +106,6 @@
 @container (max-width: 460px) {
   .composer-tools {
     gap: 2px;
-  }
-  .composer-tools .model-btn {
-    max-width: 84px;
   }
 }
 

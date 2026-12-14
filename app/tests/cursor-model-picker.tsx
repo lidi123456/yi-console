@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { Icon } from '../src/components/Icon';
 import { ModelPicker } from '../src/components/ModelPicker';
 import { setLangPref, useLang } from '../src/i18n';
 import { handleBack } from '../src/back';
@@ -11,6 +12,7 @@ const reasoningId = query.get('reasoningId') ?? 'reasoning';
 const category = query.get('category');
 const tool = query.get('tool') ?? 'cursor';
 const capabilities = query.get('capabilities');
+const customModelName = query.get('modelName');
 const params = [
   { id: 'context', name: 'Context', description: '', currentValue: '256k', options: [{ value: '256k', name: '256K' }, { value: '500k', name: '500K' }] },
   { id: 'fast', name: 'Fast', description: '2.5x more expensive', currentValue: 'false', options: [{ value: 'false', name: 'Off' }, { value: 'true', name: 'Fast' }] },
@@ -18,11 +20,11 @@ const params = [
 ];
 if (capabilities === 'single') for (const option of params) option.options = option.options.slice(0, 1);
 const catalog = [
-  { id: 'model-a', name: 'Grok 4.7', ...(tool === 'codex' || tool === 'claude' ? { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' } : {}) },
+  { id: 'model-a', name: customModelName || 'Grok 4.7', ...(tool === 'codex' || tool === 'claude' || tool === 'opencode' ? { efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' } : {}) },
   { id: 'model-b', name: 'Auto' },
   ...['Grok 4.6', 'Composer 2.5', 'Gemini 4 Argon', 'GPT-5.6 Sol', 'GPT-5.5', 'Claude Opus 4.8', 'A model with a very long display name that wraps inside the menu'].map((name, i) => ({ id: `extra-${i}`, name })),
 ];
-let info = { id: 'fixture', tool, mode: 'structured', model: 'model-a', effort: tool === 'cursor' ? null : 'medium', modelConfigOptions: capabilities === 'none' ? [] : params } as SessionInfo;
+let info = { id: 'fixture', tool, mode: 'structured', model: 'model-a', effort: query.get('effort') ?? (tool === 'cursor' ? null : 'medium'), modelConfigOptions: capabilities === 'none' ? [] : params } as SessionInfo;
 let refresh = () => {};
 const calls: unknown[] = [];
 const paramsForModel = () => params;
@@ -70,6 +72,50 @@ function Fixture() {
   useLang();
   const [, render] = useState(0);
   refresh = () => render((n) => n + 1);
+  if (query.has('composer')) {
+    const width = Number(query.get('width') ?? 768);
+    const split = query.has('split');
+    return (
+      <div className="session-view" style={{ position: 'fixed', bottom: 32, left: width < 400 ? 12 : 32, width }}>
+        <div className="composer-wrap">
+          <div className="composer">
+            <textarea rows={1} readOnly placeholder="Continue typing..." />
+            <div className="composer-tools">
+              <button type="button" className="icon-btn add-btn" aria-label="Attach"><Icon name="plus" size={16} /></button>
+              <div className="menu-wrap">
+                <button type="button" className="perm-btn perm-bypass">
+                  <Icon name="shield" size={14} />
+                  <span className="perm-label">Allow all</span>
+                  <Icon name="down" size={11} />
+                </button>
+              </div>
+              <button type="button" className="tool-chip">/</button>
+              <button type="button" className="tool-chip">@</button>
+              <button type="button" className="icon-btn add-btn">D</button>
+              <button type="button" className="icon-btn add-btn">B</button>
+              <span className="composer-spacer" />
+              <ModelPicker hostId="fixture" info={info} />
+              {split ? (
+                <div className="send-split">
+                  <button type="button" className="btn small steer-btn">
+                    <Icon name="bolt" size={13} />
+                    <span>Steer</span>
+                    <kbd className="send-kbd">Ctrl↵</kbd>
+                  </button>
+                  <button type="button" className="btn primary small queue-action-btn">
+                    <span>Queue</span>
+                    <kbd className="send-kbd">↵</kbd>
+                  </button>
+                </div>
+              ) : (
+                <button type="button" className="send-btn stop" aria-label="Stop"><Icon name="stop" size={16} /></button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
   return <div style={{ position: 'fixed', bottom: 32, right: query.has('left') ? undefined : 32, left: query.has('left') ? 380 : undefined }}><ModelPicker hostId="fixture" info={info} /></div>;
 }
 createRoot(document.getElementById('root')!).render(<Fixture />);

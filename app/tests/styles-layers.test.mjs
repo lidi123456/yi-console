@@ -255,4 +255,38 @@ describe('CSS layer structure and cascade guardrails', () => {
     assert.equal(nestedCode['border-radius'], '0');
     assert.equal(nestedCode['line-height'], 'inherit');
   });
+
+  test('composer model picker caps width on .model-menu-wrap so long labels leave no gap before send-btn', () => {
+    const cmdRaw = fs.readFileSync(path.join(stylesDir, 'command-overlays.css'), 'utf8');
+    const cmdRules = parseRules(stripComments(cmdRaw), [], 'command-overlays.css');
+    const topBySel = new Map();
+    for (const r of cmdRules) {
+      if (r.ctx.length !== 0) continue;
+      for (const sel of splitTopSelectors(r.hdr)) {
+        topBySel.set(sel, { ...(topBySel.get(sel) ?? {}), ...r.decls });
+      }
+    }
+
+    const wrap = topBySel.get('.composer-tools > .model-menu-wrap');
+    assert.ok(wrap, 'command-overlays.css must define .composer-tools > .model-menu-wrap');
+    assert.equal(wrap.flex, '0 1 auto');
+    assert.equal(wrap['min-width'], '0');
+    assert.match(wrap['max-width'] ?? '', /^\d+px$/, 'wrapper max-width must be a definite px length');
+
+    const btn = topBySel.get('.composer-tools .model-btn');
+    assert.ok(btn, 'command-overlays.css must define .composer-tools .model-btn');
+    assert.equal(btn['max-width'], '100%', 'child button must use max-width: 100% instead of min(Npx, 100%)');
+    assert.equal(btn['min-width'], '0');
+    assert.equal(btn.overflow, 'hidden');
+
+    const wbRaw = fs.readFileSync(path.join(stylesDir, 'workbench.css'), 'utf8');
+    const wbRules = parseRules(stripComments(wbRaw), [], 'workbench.css');
+    for (const r of wbRules) {
+      for (const sel of splitTopSelectors(r.hdr)) {
+        if (sel === '.composer-tools .model-btn') {
+          assert.equal('max-width' in r.decls, false, 'workbench.css must not override .composer-tools .model-btn max-width');
+        }
+      }
+    }
+  });
 });
