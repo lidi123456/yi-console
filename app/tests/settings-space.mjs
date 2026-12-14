@@ -99,8 +99,8 @@ try {
     assert.ok((await page.locator('.ss-tool-hero h2').textContent()).includes('dev-server'), 'switching host in sidebar should exit add-host form');
     await shot(page, 'E2E-3-connect-ssh-dev');
 
-    // 3. AI Tools Split Studio (inline new-version hint + quick upgrade button + space-separated extraArgs)
-    await page.locator('.ss-nav-btn', { hasText: 'AI 工具' }).click();
+    // 3. Agents & Accounts Split Studio (inline new-version hint + quick upgrade button + space-separated extraArgs)
+    await page.locator('.ss-nav-btn', { hasText: 'Agent 与账号' }).click();
     await page.waitForSelector('.ss-tool-rail');
     await page.waitForSelector('.ss-tool-upd-btn');
     const railText = await page.locator('.ss-tool-rail').textContent();
