@@ -1,6 +1,7 @@
 //! Claude Code (`claude`) AI Agent implementation.
 
 pub(crate) mod accounts;
+pub(crate) mod history;
 pub mod adapter;
 pub(crate) mod probe;
 pub(crate) mod stats;
@@ -27,6 +28,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use yi_proto::*;
 
+pub(crate) const ID: &str = "claude";
+pub(crate) const BINARY_NAMES: &[&str] = &["claude"];
 const PERMS: &[&str] = &["default", "acceptEdits", "auto", "plan", "bypass"];
 const REPO_SKILL_DIRS: &[&str] = &[".claude/skills"];
 
@@ -38,9 +41,9 @@ pub struct ClaudeAgent {
 impl ClaudeAgent {
     pub fn new() -> Self {
         Self {
-            id: AgentId::builtin(agent_ids::CLAUDE),
+            id: AgentId::builtin(ID),
             model_policy: StandardModelPolicy {
-                agent: AgentId::builtin(agent_ids::CLAUDE),
+                agent: AgentId::builtin(ID),
                 effort: true,
             },
         }
@@ -119,32 +122,32 @@ impl AgentHistory for ClaudeAgent {
         ctx: &'a crate::history::HistoryListContext<'a>,
     ) -> BoxFuture<'a, crate::history::HistoryListContribution> {
         Box::pin(crate::history::list_indexed_files(
-            agent_ids::CLAUDE,
+            ID,
             ctx,
-            crate::history::scan_claude_indexed,
+            history::scan_claude_indexed,
         ))
     }
     fn session_exists(&self, external_id: &str, data_dir: Option<&Path>) -> bool {
         match data_dir {
             Some(dir) => crate::history::find_projects_file_in(&dir.join("projects"), external_id).is_some(),
-            None => crate::history::claude_session_exists(external_id),
+            None => history::claude_session_exists(external_id),
         }
     }
     fn read_offline(&self, external_id: &str, data_dir: Option<&Path>) -> Result<Vec<EventBody>> {
         let p = self
             .session_file(external_id, data_dir)
             .ok_or_else(|| crate::history::session_not_found("Claude", external_id))?;
-        crate::history::read_claude_limited(&p, None).map(|(evs, _)| evs)
+        history::read_claude_limited(&p, None).map(|(evs, _)| evs)
     }
     fn read_limited(
         &self,
         external_id: &str,
         max_events: Option<usize>,
     ) -> Result<(Vec<EventBody>, bool, Option<u64>)> {
-        let p = crate::history::find_claude_file(external_id)
+        let p = history::find_claude_file(external_id)
             .ok_or_else(|| crate::history::session_not_found("Claude", external_id))?;
         let size = std::fs::metadata(&p).ok().map(|m| m.len());
-        let (evs, truncated) = crate::history::read_claude_limited(&p, max_events)?;
+        let (evs, truncated) = history::read_claude_limited(&p, max_events)?;
         Ok((evs, truncated, size))
     }
     fn session_file(&self, external_id: &str, data_dir: Option<&Path>) -> Option<PathBuf> {
@@ -156,7 +159,7 @@ impl AgentHistory for ClaudeAgent {
                 return Some(p);
             }
         }
-        crate::history::find_claude_file(external_id)
+        history::find_claude_file(external_id)
     }
     fn has_user_messages(&self, external_id: &str, _file: Option<&Path>) -> bool {
         self.read_offline(external_id, None)
@@ -169,8 +172,9 @@ impl AgentHistory for ClaudeAgent {
         info: &SessionInfo,
         keep_user_turns: usize,
     ) -> Option<String> {
-        crate::agents::common::jsonl_rewind::clone_truncated_native_history_for_tool(
-            ToolKind::Claude,
+        crate::agents::common::jsonl_rewind::clone_truncated_native_history(
+            self,
+            crate::agents::common::jsonl_rewind::JsonlRewindFormat::ProjectMessages,
             hub,
             info,
             keep_user_turns,
@@ -392,7 +396,7 @@ impl AgentStatsSource for ClaudeAgent {
         &self,
         ctx: &crate::stats::LocalUsageContext<'_>,
     ) -> Option<crate::stats::LocalUsageBatch> {
-        crate::stats::collect_jsonl_roots(&crate::history::claude_roots(), stats::parse_claude, ctx)
+        crate::stats::collect_jsonl_roots(&history::claude_roots(), stats::parse_claude, ctx)
     }
 }
 
@@ -405,13 +409,13 @@ impl AgentSubagentLog for ClaudeAgent {
         output_file: Option<&str>,
         max_events: usize,
     ) -> Option<crate::history::SubagentDiskLog> {
-        let path = crate::history::find_claude_subagent_file(
+        let path = history::find_claude_subagent_file(
             data_dir,
             info.external_id.as_deref(),
             task_id,
             output_file,
         )?;
-        crate::history::read_claude_subagent_log(&path, max_events).ok()
+        history::read_claude_subagent_log(&path, max_events).ok()
     }
 }
 
@@ -480,7 +484,43 @@ impl AiAgent for ClaudeAgent {
     }
 
     fn binary_names(&self) -> &'static [&'static str] {
-        &["claude"]
+        BINARY_NAMES
+    }
+
+    fn native_memory_sources(
+        &self,
+        project_root: Option<&Path>,
+        home: &Path,
+    ) -> Vec<crate::agents::NativeMemorySource> {
+        let mut out = Vec::new();
+        if let Some(root) = project_root {
+            out.push(crate::agents::NativeMemorySource {
+                source: "claude-project",
+                path: root.join("CLAUDE.local.md"),
+                scope: MemoryScope::Project,
+                id_hint: Some("claude-local"),
+                is_dir: false,
+            });
+            let encoded: String = crate::memory::store::display_path(root)
+                .chars()
+                .map(|c| if c == '/' || c == '\\' || c == ':' { '-' } else { c })
+                .collect();
+            out.push(crate::agents::NativeMemorySource {
+                source: "claude-auto-memory",
+                path: home.join(".claude").join("projects").join(encoded).join("memory"),
+                scope: MemoryScope::Project,
+                id_hint: None,
+                is_dir: true,
+            });
+        }
+        out.push(crate::agents::NativeMemorySource {
+            source: "claude-global",
+            path: home.join(".claude").join("CLAUDE.md"),
+            scope: MemoryScope::Global,
+            id_hint: Some("claude-global"),
+            is_dir: false,
+        });
+        out
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {
@@ -538,7 +578,7 @@ impl AiAgent for ClaudeAgent {
 
     fn statusline_transcript_path(&self, info: &SessionInfo) -> Option<PathBuf> {
         let id = info.external_id.as_deref()?;
-        crate::history::find_claude_file(id)
+        history::find_claude_file(id)
     }
 
     fn oneshot_prompt_args(&self) -> Option<Vec<String>> {

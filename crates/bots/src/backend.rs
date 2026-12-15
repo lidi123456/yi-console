@@ -55,19 +55,14 @@ pub trait DaemonBackend: Send + Sync + 'static {
     /// and discovery instead of a hardcoded tool list).
     fn mcp_supported_agents(&self) -> Vec<String> {
         let info = self.host_info();
-        let from_agents: Vec<String> = info
-            .agents
+        info.agents
             .iter()
             .filter(|a| {
                 a["enabled"].as_bool().unwrap_or(true)
                     && a["capabilities"]["mcp"].as_bool().unwrap_or(false)
             })
             .filter_map(|a| a["id"].as_str().map(str::to_string))
-            .collect();
-        if !info.agents.is_empty() {
-            return from_agents;
-        }
-        crate::config::AI_TOOLS.iter().map(|s| (*s).to_string()).collect()
+            .collect()
     }
 
     /// Whether an owner-sent message starting with `/` should bypass Bot prompt injection
@@ -87,7 +82,7 @@ pub trait DaemonBackend: Send + Sync + 'static {
             .iter()
             .find(|a| a["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(agent_id)))
             .and_then(|a| a["capabilities"]["slashCommands"]["skillAtZero"].as_bool())
-            .unwrap_or_else(|| !agent_id.eq_ignore_ascii_case("codex"));
+            .unwrap_or(true);
         if skill_at_zero {
             true
         } else {
@@ -95,6 +90,64 @@ pub trait DaemonBackend: Send + Sync + 'static {
                 trimmed.split_whitespace().next(),
                 Some("/compact" | "/review" | "/init")
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bots_backend_contains_zero_concrete_agent_names() {
+        let full = include_str!("backend.rs").replace("\r\n", "\n");
+        let (prod, _) = full
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .expect("backend.rs has #[cfg(test)] mod tests");
+        let forbidden = [
+            "claude",
+            "codex",
+            "cursor",
+            "kiro",
+            "qoder",
+            "codebuddy",
+            "antigravity",
+            "opencode",
+            "pi",
+        ];
+        for (idx, line) in prod.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("").trim();
+            if code.is_empty() {
+                continue;
+            }
+            for chunk in code.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let mut words = vec![chunk.to_ascii_lowercase()];
+                let bytes = chunk.as_bytes();
+                let mut start = 0;
+                for i in 1..bytes.len() {
+                    let prev = bytes[i - 1];
+                    let cur = bytes[i];
+                    let next_lower = i + 1 < bytes.len() && bytes[i + 1].is_ascii_lowercase();
+                    let boundary = (cur.is_ascii_uppercase() && prev.is_ascii_lowercase())
+                        || (cur.is_ascii_uppercase() && prev.is_ascii_uppercase() && next_lower)
+                        || (cur.is_ascii_digit() != prev.is_ascii_digit());
+                    if boundary {
+                        words.push(chunk[start..i].to_ascii_lowercase());
+                        start = i;
+                    }
+                }
+                if start > 0 && start < bytes.len() {
+                    words.push(chunk[start..].to_ascii_lowercase());
+                }
+                for word in words {
+                    assert!(
+                        !forbidden.contains(&word.as_str()),
+                        "bots/backend.rs:{} must not reference concrete agent `{word}` in `{code}`",
+                        idx + 1
+                    );
+                }
+            }
         }
     }
 }

@@ -11,7 +11,7 @@ use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use yi_proto::{
-    agent_ids, AccountAuthKind, AccountIdentity, AccountIsolation, AgentId, AppError, ErrorDetail,
+    AccountAuthKind, AccountIdentity, AccountIsolation, AgentId, AppError, ErrorDetail,
     ToolNativeStatus,
 };
 
@@ -273,7 +273,7 @@ pub(crate) fn copy_session_history(
     to_acc: &StoredAccount,
     external_id: &str,
 ) -> Result<bool> {
-    let agent = AgentId::builtin(agent_ids::CLAUDE);
+    let agent = AgentId::builtin(crate::agents::claude::ID);
     mgr.copy_projects_jsonl_history(
         &agent,
         &mgr.home_dir().join(".claude"),
@@ -308,7 +308,7 @@ pub(crate) fn has_isolated_login_credentials(staging_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::accounts::{test_manager, SaveAccountRequest};
-    use yi_proto::{agent_ids, AccountAuthKind, AgentId, ApiKeyConfig};
+    use yi_proto::{AccountAuthKind, AgentId, ApiKeyConfig};
 
     #[test]
     fn isolated_claude_and_qoder_accounts_link_host_skills_and_unlink_safely_on_delete() {
@@ -327,8 +327,8 @@ mod tests {
         std::fs::write(&qoder_host_skill, "---\nname: q-skill\n---\n").unwrap();
 
         let mgr = test_manager(base, home);
-        let claude = AgentId::builtin(agent_ids::CLAUDE);
-        let qoder = AgentId::builtin(agent_ids::QODER);
+        let claude = AgentId::builtin(crate::agents::claude::ID);
+        let qoder = AgentId::builtin("qoder");
         let c_acc = mgr
             .save(SaveAccountRequest {
                 label: Some("Claude API".into()),

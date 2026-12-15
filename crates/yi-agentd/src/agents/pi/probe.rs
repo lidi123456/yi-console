@@ -14,12 +14,12 @@ use yi_proto::*;
 
 /// Pi: launch an ephemeral `pi --mode rpc --no-session` process to fetch available models without leaving a session file.
 pub(crate) async fn pi_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
-    let program = crate::tools::resolve(ToolKind::Pi, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::PI))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::pi::ID, crate::agents::pi::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::pi::ID))?;
     let mut out = Probe::default();
     let req = json!({"id": "probe-models", "type": "get_available_models"});
     converse_in_env(
-        agent_ids::PI,
+        crate::agents::pi::ID,
         &program,
         penv,
         &["--mode", "rpc", "--no-session"],
@@ -42,7 +42,7 @@ pub(crate) async fn pi_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Res
 }
 
 async fn refresh_pi_bearer_token(settings: &DaemonSettings, provider_id: &str) -> Option<String> {
-    let prog = crate::tools::resolve(ToolKind::Pi, settings)?;
+    let prog = crate::tools::resolve_agent_binary(crate::agents::pi::ID, crate::agents::pi::BINARY_NAMES, settings)?;
     let args = vec![
         "auth".to_string(),
         "print-bearer-token".to_string(),

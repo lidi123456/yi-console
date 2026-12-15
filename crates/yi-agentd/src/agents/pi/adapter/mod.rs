@@ -321,7 +321,7 @@ pub fn build_args(spec: &StartSpec, bridge_ext: Option<&std::path::Path>) -> Vec
         a.push("--approve".into());
     }
     if let Some(r) = &spec.resume {
-        let resolved = crate::history::session_file(ToolKind::Pi, r);
+        let resolved = super::history::find_pi_file(r);
         if spec.fork_session {
             a.push("--fork".into());
             a.push(
@@ -393,7 +393,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     };
 
     let local_skills: HashSet<String> = crate::skills::scan_tool_skills_with_home(
-        ToolKind::Pi,
+        &AgentId::builtin(crate::agents::pi::ID),
         &spec.cwd,
         spec.data_dir.as_deref(),
         &crate::paths::home(),
@@ -1008,7 +1008,12 @@ fn handle_response(
             if ok {
                 let (mut cmds, skills) = parse_commands(&data["commands"]);
                 st.skill_names = skills;
-                crate::skills::classify_commands(ToolKind::Pi, &mut cmds, &spec.cwd, spec.data_dir.as_deref());
+                crate::skills::classify_commands(
+                    &AgentId::builtin(crate::agents::pi::ID),
+                    &mut cmds,
+                    &spec.cwd,
+                    spec.data_dir.as_deref(),
+                );
                 for c in &cmds {
                     if c.kind.as_deref() == Some("skill") {
                         st.skill_names.insert(c.name.to_ascii_lowercase());
@@ -1490,7 +1495,7 @@ mod tests {
 
     fn test_spec() -> StartSpec {
         StartSpec {
-            agent: Some(AgentId::builtin(agent_ids::PI)),
+            agent: Some(AgentId::builtin(crate::agents::pi::ID)),
             tool: ToolKind::Pi,
             mode: SessionMode::Structured,
             cwd: std::path::PathBuf::from("/tmp/repo"),

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
@@ -12,7 +12,7 @@ import {
   useSessionSubagentUi,
 } from '../subagentTab';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type SessionInfo, type TaskEventsResponse } from '../types';
+import { resolveAgentDisplay, sessionAgentId, type SessionInfo, type TaskEventsResponse } from '../types';
 import { ChatView } from './ChatView';
 import { Icon } from './Icon';
 
@@ -52,8 +52,9 @@ export interface SubagentViewProps {
 
 /** Read-only live/historical subagent activity viewer reusing ChatView. */
 export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onClose }: SubagentViewProps) {
-  const lang = useLang();
+  const [, lang] = useLang();
   const parentInfo = useStore((st) => st.sessions[hostId]?.find((s) => s.id === sessionId));
+  const hostAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
   const ui = useSessionSubagentUi(hostId, sessionId);
   const meta = ui.metas[taskId];
   const liveBg = parentInfo?.backgroundTasks?.find((t) => t.id === taskId);
@@ -99,7 +100,7 @@ export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onCl
         upsertSubagentMeta(hostId, sessionId, {
           taskId,
           title: res.description || undefined,
-          tool: res.tool,
+          tool: res.agent ?? res.tool,
           status: res.status,
         });
       })
@@ -134,7 +135,7 @@ export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onCl
           upsertSubagentMeta(hostId, sessionId, {
             taskId,
             title: res.description || undefined,
-            tool: res.tool,
+            tool: res.agent ?? res.tool,
             status: res.status,
           });
         })
@@ -159,7 +160,7 @@ export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onCl
           upsertSubagentMeta(hostId, sessionId, {
             taskId,
             title: res.description || undefined,
-            tool: res.tool,
+            tool: res.agent ?? res.tool,
             status: res.status,
           });
         })
@@ -182,7 +183,7 @@ export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onCl
     }
   };
 
-  const tool = data?.tool ?? meta?.tool ?? parentInfo?.tool ?? 'claude';
+  const tool = data?.agent ?? data?.tool ?? sessionAgentId(parentInfo) ?? meta?.tool ?? parentInfo?.tool ?? '';
   const title = liveBg?.description || data?.description || meta?.title || taskId.slice(0, 12);
   const startedAt = liveBg?.startedAt ?? data?.startedAt;
   const endedAt = isRunning ? undefined : data?.endedAt;
@@ -220,7 +221,7 @@ export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onCl
     }
   }, [effectiveStatus, lang]);
 
-  const toolBadgeLabel = TOOL_LABEL[tool] ?? tool;
+  const { label: toolBadgeLabel, color: toolBadgeColor } = resolveAgentDisplay(tool, hostAgents);
   const shortId = taskId.length > 10 ? `#${taskId.slice(0, 8)}` : `#${taskId}`;
 
   return (
@@ -228,7 +229,14 @@ export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onCl
       <div className="sub-head">
         <div className="sub-head-top">
           {navBtns}
-          <span className={`sub-tool-badge tool-${tool}`}>{tx('toolSubagentBadge', { tool: toolBadgeLabel })}</span>
+          {toolBadgeLabel && (
+            <span
+              className="sub-tool-badge"
+              style={{ '--sub-tool-color': toolBadgeColor } as CSSProperties}
+            >
+              {tx('toolSubagentBadge', { tool: toolBadgeLabel })}
+            </span>
+          )}
           <span className="sub-title truncate" title={`${title}\n${taskId}`}>
             {title}
           </span>

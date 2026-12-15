@@ -600,9 +600,13 @@ fn handle_notification(
     match method {
         "session/update" => {
             if !dialect.on_session_update_pre(st, em, params) {
+                let agent = spec
+                    .agent
+                    .clone()
+                    .or_else(|| AgentId::from_tool_kind(spec.tool, spec.acp_agent_id.as_deref()));
                 update_with(
                     st,
-                    Some(spec.tool),
+                    agent.as_ref(),
                     &spec.cwd,
                     spec.data_dir.as_deref(),
                     em,
@@ -617,7 +621,7 @@ fn handle_notification(
 
 pub(super) fn update_with(
     st: &mut State,
-    tool: Option<ToolKind>,
+    agent: Option<&AgentId>,
     cwd: &std::path::Path,
     config_dir: Option<&std::path::Path>,
     em: &Emitter,
@@ -659,8 +663,8 @@ pub(super) fn update_with(
                     })
                 })
                 .collect();
-            if let Some(t) = tool {
-                crate::skills::classify_commands(t, &mut list, cwd, config_dir);
+            if let Some(a) = agent {
+                crate::skills::classify_commands(a, &mut list, cwd, config_dir);
             }
             em.commands(list);
         }

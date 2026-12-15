@@ -1,6 +1,7 @@
 //! Antigravity CLI ACP model probe, `/usage` quota probe, and Gemini API-key endpoint probe.
 
 use crate::adapters;
+use crate::adapters::acp::AcpDialect;
 use crate::probe::{
     converse_env, fetch_models_count, label_params_map, run_acp_probe, tool_not_found_err,
     AcpProbeDialect, Probe, ProbeEnv, QuotaInfo, QuotaWindow, Step, MODELS_TIMEOUT,
@@ -18,13 +19,13 @@ impl AcpProbeDialect for AntigravityAcpProbe {
 }
 
 pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
-    let program = crate::tools::resolve(ToolKind::Antigravity, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::ANTIGRAVITY))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::antigravity::ID, crate::agents::antigravity::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::antigravity::ID))?;
     run_acp_probe(
-        agent_ids::ANTIGRAVITY,
+        crate::agents::antigravity::ID,
         &program,
-        adapters::acp::acp_arg(ToolKind::Antigravity),
-        adapters::acp::client_capabilities(ToolKind::Antigravity),
+        crate::adapters::acp::AntigravityDialect::new().acp_arg(),
+        crate::adapters::acp::AntigravityDialect::new().client_capabilities(),
         penv,
         MODELS_TIMEOUT,
         AntigravityAcpProbe,
@@ -38,11 +39,11 @@ pub(crate) async fn antigravity_account(
     settings: &DaemonSettings,
     penv: &ProbeEnv,
 ) -> Result<Value> {
-    let program = crate::tools::resolve(ToolKind::Antigravity, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::ANTIGRAVITY))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::antigravity::ID, crate::agents::antigravity::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::antigravity::ID))?;
     let mut data = Value::Null;
     converse_env(
-        agent_ids::ANTIGRAVITY,
+        crate::agents::antigravity::ID,
         &program,
         penv,
         &["-p", "/usage", "--output-format", "json"],

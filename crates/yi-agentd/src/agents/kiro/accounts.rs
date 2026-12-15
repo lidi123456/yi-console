@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use yi_proto::{
-    error_codes, AccountAuthKind, AccountIdentity, AccountIsolation, AppError, ToolKind,
+    error_codes, AccountAuthKind, AccountIdentity, AccountIsolation, AppError,
 };
 
 /// `state` rows of Kiro's database that belong to the login (Identity Center start URL and region, selected profile).
@@ -51,7 +51,7 @@ fn kiro_cached_email(snap: &SnapshotBundle) -> Option<String> {
 /// Ask `kiro-cli whoami --format json` who is signed in, with HOME and the data dirs pointed at `home`
 /// (None: the host's own). Blocking, at most 15s.
 fn run_kiro_whoami(home: Option<&Path>) -> Option<String> {
-    let program = crate::tools::resolve(ToolKind::Kiro, &yi_proto::DaemonSettings::default())?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::kiro::ID, crate::agents::kiro::BINARY_NAMES, &yi_proto::DaemonSettings::default())?;
     let args = [
         "whoami".to_string(),
         "--format".to_string(),
@@ -341,7 +341,7 @@ pub(crate) fn login_command() -> LoginCommandSpec {
 mod tests {
     use super::*;
     use crate::accounts::test_manager;
-    use yi_proto::{agent_ids, AgentId};
+    use yi_proto::{AgentId};
 
     fn temp_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -356,7 +356,7 @@ mod tests {
     fn kiro_identity_uses_the_whoami_email_of_that_login() {
         let (_t, base, home) = temp_dirs();
         let mgr = test_manager(base, home);
-        let kiro = AgentId::builtin(agent_ids::KIRO);
+        let kiro = AgentId::builtin(crate::agents::kiro::ID);
         let row = |t: &str| DbRow {
             table: "auth_kv".into(),
             key: "kirocli:odic:token".into(),
@@ -438,7 +438,7 @@ mod tests {
     fn kiro_swaps_login_rows_in_sqlite() {
         let (_t, base, home) = temp_dirs();
         let mgr = test_manager(base, home);
-        let kiro = AgentId::builtin(agent_ids::KIRO);
+        let kiro = AgentId::builtin(crate::agents::kiro::ID);
         let c = kiro_db(&mgr);
         c.execute("INSERT INTO state VALUES ('telemetryClientId', 'keep-me')", [])
             .unwrap();

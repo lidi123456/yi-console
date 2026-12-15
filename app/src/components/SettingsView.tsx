@@ -12,7 +12,19 @@ import {
 import { Icon } from './Icon';
 import { errorToast, invalidateSnippets, navigate, redetectTools, toast, useStore } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type BrowserSettings, type ConsoleMcpSettings, type DaemonSettings, type MemorySettings, type Snippet, type StatusLineSettings, type ToolKind, type WorktreeCodenameStyle, type WorktreeNamingMode } from '../types';
+import {
+  TOOL_LABEL,
+  offlineBuiltinAgentIds,
+  resolveAgentDisplay,
+  type BrowserSettings,
+  type ConsoleMcpSettings,
+  type DaemonSettings,
+  type MemorySettings,
+  type Snippet,
+  type StatusLineSettings,
+  type WorktreeCodenameStyle,
+  type WorktreeNamingMode,
+} from '../types';
 import { DEFAULT_STATUS_LINE, getStatusFields, invalidateStatusLine, TEMPLATE_VARS } from './StatusLine';
 
 const t = getT('settingsView');
@@ -299,17 +311,17 @@ export function SettingsView({ hostId }: { hostId: string }) {
               ? helloAgents
                   .filter((a) => a.capabilities.authMode !== 'none')
                   .map((a) => ({
-                    id: a.id as ToolKind,
+                    id: a.id,
                     label: a.displayName,
                     available: a.available,
                     activeAccountLabel: a.activeAccountLabel,
                     accountCount: a.accountCount,
                   }))
-              : (['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'] as ToolKind[]).map((k) => {
+              : offlineBuiltinAgentIds((caps) => caps.authMode !== 'none').map((k) => {
                   const detected = host?.status.hello?.tools.find((x) => x.kind === k);
                   return {
                     id: k,
-                    label: TOOL_LABEL[k],
+                    label: resolveAgentDisplay(k, helloAgents).label,
                     available: detected?.available,
                     activeAccountLabel: detected?.activeAccountLabel,
                     accountCount: detected?.accountCount,
@@ -368,9 +380,9 @@ export function SettingsView({ hostId }: { hostId: string }) {
                 ? helloAgents
                     .filter((a) => !a.custom)
                     .map((a) => ({ id: a.id, label: a.displayName, path: a.path }))
-                : (['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'] as ToolKind[]).map((k) => ({
+                : offlineBuiltinAgentIds().map((k) => ({
                     id: k,
-                    label: TOOL_LABEL[k],
+                    label: resolveAgentDisplay(k, helloAgents).label,
                     path: host?.status.hello?.tools.find((t) => t.kind === k)?.path,
                   }))),
               {

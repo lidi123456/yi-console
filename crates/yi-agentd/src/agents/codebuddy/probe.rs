@@ -1,6 +1,6 @@
 //! CodeBuddy Code ACP model probe and billing meter quota probe.
 
-use crate::adapters;
+use crate::adapters::acp::AcpDialect;
 use crate::probe::{
     converse, err_detail, fmt_num, run_acp_probe, tool_not_found_err, DefaultAcpProbe, Probe,
     ProbeEnv, QuotaInfo, QuotaWindow, Step, MODELS_TIMEOUT,
@@ -11,13 +11,13 @@ use std::time::Duration;
 use yi_proto::*;
 
 pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
-    let program = crate::tools::resolve(ToolKind::Codebuddy, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::CODEBUDDY))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::codebuddy::ID, crate::agents::codebuddy::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::codebuddy::ID))?;
     run_acp_probe(
-        agent_ids::CODEBUDDY,
+        crate::agents::codebuddy::ID,
         &program,
-        adapters::acp::acp_arg(ToolKind::Codebuddy),
-        adapters::acp::client_capabilities(ToolKind::Codebuddy),
+        super::dialect::CodebuddyDialect::new().acp_arg(),
+        super::dialect::CodebuddyDialect::new().client_capabilities(),
         penv,
         MODELS_TIMEOUT,
         DefaultAcpProbe::default(),
@@ -27,13 +27,13 @@ pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> 
 
 /// CodeBuddy: get the login token from ACP's `_codebuddy.ai/getUserInfo`, then query the backend for credit and resource pack totals.
 pub(crate) async fn codebuddy_account(settings: &DaemonSettings) -> Result<Value> {
-    let program = crate::tools::resolve(ToolKind::Codebuddy, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::CODEBUDDY))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::codebuddy::ID, crate::agents::codebuddy::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::codebuddy::ID))?;
     let mut user = Value::Null;
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,
         "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
         "clientInfo":{"name":"yi-console","version":DAEMON_VERSION}}});
-    converse(agent_ids::CODEBUDDY, &program, &["--acp"], vec![init], |v| {
+    converse(crate::agents::codebuddy::ID, &program, &["--acp"], vec![init], |v| {
         let Some(id) = v["id"].as_u64().filter(|_| v.get("method").is_none()) else {
             return Step::Wait;
         };

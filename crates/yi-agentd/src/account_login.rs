@@ -1383,7 +1383,7 @@ fn extract_device_code(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yi_proto::{agent_ids, ToolKind};
+    use yi_proto::{ToolKind};
 
     fn test_registry() -> Arc<AgentRegistry> {
         Arc::new(AgentRegistry::new(false))
@@ -1399,32 +1399,23 @@ mod tests {
             prod.lines().count() > 1300,
             "account_login.rs guard must cover full production code"
         );
-        let forbidden = [
-            "ToolKind::",
-            "agents::claude",
-            "agents::codex",
-            "agents::cursor",
-            "agents::kiro",
-            "agents::qoder",
-            "agents::codebuddy",
-            "agents::antigravity",
-            "agents::opencode",
-            "agents::pi",
-            "CODEX_HOME",
-            "CLAUDE_CONFIG_DIR",
-            "QODER_CONFIG_DIR",
-            "CURSOR_API_KEY",
-            "CURSOR_CONFIG_DIR",
-            "GEMINI_API_KEY",
-            "github-copilot",
-            "gitlab",
-        ];
-        for needle in forbidden {
-            assert!(
-                !prod.contains(needle),
-                "account_login.rs production code must not contain concrete agent reference `{needle}`"
-            );
-        }
+        crate::agents::arch_guards::assert_zero_concrete_agents(
+            "account_login.rs",
+            prod,
+            &[
+                "ToolKind::",
+                "agent_ids::",
+                "CODEX_HOME",
+                "CLAUDE_CONFIG_DIR",
+                "QODER_CONFIG_DIR",
+                "CURSOR_API_KEY",
+                "CURSOR_CONFIG_DIR",
+                "GEMINI_API_KEY",
+                "github-copilot",
+                "gitlab",
+            ],
+            &["on_cursor_query"],
+        );
     }
 
     #[test]
@@ -1531,7 +1522,7 @@ mod tests {
         );
         let job = make_provider_job(
             &reg,
-            AgentId::builtin(agent_ids::OPENCODE),
+            AgentId::builtin("opencode"),
             "opencode",
             "device",
             vec![],
@@ -1554,7 +1545,7 @@ mod tests {
     #[test]
     fn extracts_pi_device_code_and_browser_paste_flows() {
         let reg = test_registry();
-        let pi = AgentId::builtin(agent_ids::PI);
+        let pi = AgentId::builtin("pi");
         let emit: LoginEmitFn = Arc::new(|_| {});
 
         // 1. Device code flow (openai-codex): extracts URL & code, must NOT prompt for stdin.
@@ -1659,8 +1650,8 @@ mod tests {
     #[test]
     fn provider_login_handles_copilot_anthropic_openrouter_xai_and_opencode_clack_paste() {
         let reg = test_registry();
-        let oc = AgentId::builtin(agent_ids::OPENCODE);
-        let pi = AgentId::builtin(agent_ids::PI);
+        let oc = AgentId::builtin("opencode");
+        let pi = AgentId::builtin("pi");
         let oc_pa = reg.builtin(&oc).unwrap().provider_auth().unwrap();
         let pi_pa = reg.builtin(&pi).unwrap().provider_auth().unwrap();
         let emit: LoginEmitFn = Arc::new(|_| {});

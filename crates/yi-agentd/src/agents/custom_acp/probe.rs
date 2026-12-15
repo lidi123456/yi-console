@@ -1,6 +1,7 @@
 //! Custom ACP agent handshake, diagnostics, and model probing.
 
 use crate::adapters::{self, JsonProc};
+use crate::adapters::acp::AcpDialect;
 use crate::probe::{probe_dir, rpc_error_message};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -52,7 +53,7 @@ pub(crate) async fn test_acp_agent(agent: &AcpAgentConfig) -> AcpTestResult {
         "method": "initialize",
         "params": {
             "protocolVersion": 1,
-            "clientCapabilities": adapters::acp::client_capabilities(ToolKind::Acp),
+            "clientCapabilities": crate::adapters::acp::GenericAcpDialect::new().client_capabilities(),
             "clientInfo": {"name": "yi-console", "version": DAEMON_VERSION}
         }
     });

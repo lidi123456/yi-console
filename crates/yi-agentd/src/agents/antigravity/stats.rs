@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use yi_proto::{agent_ids, Usage};
+use yi_proto::{Usage};
 
 fn parse_antigravity(text: &str, conv_id: &str) -> ParsedFile {
     let mut recs = vec![];
@@ -102,7 +102,7 @@ pub(crate) fn collect_usage(
     if !brain_root.is_dir() {
         return None;
     }
-    let files = crate::history::antigravity_transcript_files(brain_root, 0);
+    let files = super::history::antigravity_transcript_files(brain_root, 0);
     let mut parsed_agy: Vec<(String, Arc<ParsedFile>)> = Vec::with_capacity(files.len());
     let mut child_to_parent: HashMap<String, String> = HashMap::new();
     for (conv_id, path) in files {
@@ -116,7 +116,7 @@ pub(crate) fn collect_usage(
     }
     let mut items = vec![];
     let mut partial_first_ts: HashMap<String, i64> = HashMap::new();
-    let agy_cwds = ctx.store.tool_external_cwds(agent_ids::ANTIGRAVITY).unwrap_or_default();
+    let agy_cwds = ctx.store.tool_external_cwds(crate::agents::antigravity::ID).unwrap_or_default();
     for (conv_id, pf) in parsed_agy {
         if pf.recs.is_empty() {
             continue;

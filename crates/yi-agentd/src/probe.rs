@@ -589,6 +589,19 @@ pub(crate) async fn run_acp_probe<D: AcpProbeDialect>(
     timeout: Duration,
     dialect: D,
 ) -> Result<Probe> {
+    run_acp_probe_args(agent_id, program, &[acp_arg], client_caps, penv, timeout, dialect).await
+}
+
+/// Run an ephemeral ACP probe process with custom multi-argument CLI flags.
+pub(crate) async fn run_acp_probe_args<D: AcpProbeDialect>(
+    agent_id: &str,
+    program: &Path,
+    args: &[&str],
+    client_caps: Value,
+    penv: &ProbeEnv,
+    timeout: Duration,
+    dialect: D,
+) -> Result<Probe> {
     let dir = probe_dir();
     let cwd = dir.display().to_string();
     let init = json!({
@@ -606,7 +619,7 @@ pub(crate) async fn run_acp_probe<D: AcpProbeDialect>(
         agent_id,
         program,
         penv,
-        &[acp_arg],
+        args,
         &dir,
         timeout,
         vec![init],
@@ -1304,31 +1317,21 @@ mod tests {
             prod.lines().count() > 1200,
             "probe.rs guard must cover full production code"
         );
-        for forbidden in [
-            "ToolKind::",
-            "ToolKind",
-            "agent_ids::",
-            "\"claude\"",
-            "\"codex\"",
-            "\"cursor\"",
-            "\"kiro\"",
-            "\"qoder\"",
-            "\"codebuddy\"",
-            "\"antigravity\"",
-            "\"opencode\"",
-            "\"pi\"",
-            "cursor_fallback_auth",
-            "kiro_v3",
-            "opencode_sweep",
-            "antigravity_models",
-            "codex_skills",
-            "test_acp_agent",
-        ] {
-            assert!(
-                !prod.contains(forbidden),
-                "probe.rs production code must not contain concrete agent reference `{forbidden}`"
-            );
-        }
+        crate::agents::arch_guards::assert_zero_concrete_agents(
+            "probe.rs",
+            prod,
+            &[
+                "ToolKind",
+                "agent_ids::",
+                "cursor_fallback_auth",
+                "kiro_v3",
+                "opencode_sweep",
+                "antigravity_models",
+                "codex_skills",
+                "test_acp_agent",
+            ],
+            &[],
+        );
     }
 
     #[tokio::test]

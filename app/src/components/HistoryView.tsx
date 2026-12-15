@@ -9,23 +9,22 @@ import {
   formatFileSize,
   getHostHistoryCache,
   groupHistoryByProject,
-  HISTORY_TOOLS,
-  LOCAL_HISTORY_TOOLS,
   mergeHistoryWithLiveSessions,
   normDir,
+  resolveHistoryAgents,
   setHostHistoryCache,
   type HistoryRange,
 } from '../historyCache';
 import { errorToast, hostStatus, navigate, openNewSession, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import {
-  TOOL_LABEL,
+  resolveAgentDisplay,
+  type AgentId,
   type HistoryEntry,
   type HistoryImportItem,
   type HistoryImportResponse,
   type HistoryReadResponse,
   type HubEvent,
-  type ToolKind,
 } from '../types';
 import { shortPath, timeAgo } from '../util';
 import { ChatView } from './ChatView';
@@ -53,7 +52,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
   const [rawList, setRawList] = useState<HistoryEntry[] | null>(() => cachedInit?.entries ?? null);
   const [noiseCount, setNoiseCount] = useState<number>(() => cachedInit?.noiseCount ?? 0);
   const [elapsedMs, setElapsedMs] = useState<number | null>(() => (cachedInit ? cachedInit.elapsedMs : null));
-  const [tool, setTool] = useState<ToolKind | ''>('');
+  const [tool, setTool] = useState<AgentId | ''>('');
   const [q, setQ] = useState('');
   const [range, setRange] = useState<HistoryRange>('30d');
   const [layout, setLayout] = useState<'project' | 'time'>('project');
@@ -65,8 +64,8 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
   useBack(!!sel, () => setSel(null));
 
   const [preview, setPreview] = useState<PreviewState | null>(null);
-  const [pending, setPending] = useState<ToolKind[]>([]);
-  const [syncingTools, setSyncingTools] = useState<ToolKind[]>([]);
+  const [pending, setPending] = useState<AgentId[]>([]);
+  const [syncingTools, setSyncingTools] = useState<AgentId[]>([]);
   const [busyImport, setBusyImport] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [limit, setLimit] = useState(PAGE);
@@ -74,28 +73,15 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
   useEffect(() => setDir(cwd ?? ''), [cwd]);
 
   const loadGenRef = useRef(0);
-  const agentLabel = (tk: string) =>
-    hello?.agents?.find((a) => a.id === tk)?.displayName || TOOL_LABEL[tk as ToolKind] || tk;
-  const toolsList = useMemo(() => {
-    if (hello?.agents && hello.agents.length > 0) {
-      return hello.agents
-        .filter(
-          (a) =>
-            !a.custom &&
-            a.capabilities.history.supported &&
-            ((a.capabilities.history.localListable ?? a.capabilities.history.localReadable) || a.available),
-        )
-        .map((a) => a.id as ToolKind);
-    }
-    return HISTORY_TOOLS.filter(
-      (k) => LOCAL_HISTORY_TOOLS.includes(k) || !hello || hello.tools.some((x) => x.kind === k && x.available),
-    );
-  }, [hello]);
+  const agentDisplay = (tk: string) => resolveAgentDisplay(tk, hello?.agents);
+  const agentLabel = (tk: string) => agentDisplay(tk).label;
+  const toolsList = useMemo(() => resolveHistoryAgents(hello), [hello]);
+  const toolsKey = toolsList.join(',');
 
   const load = (forceRefresh = false, nextIncludeNoise = includeNoise) => {
     const gen = ++loadGenRef.current;
     const isAlive = () => loadGenRef.current === gen;
-    const noiseByTool = new Map<ToolKind, number>();
+    const noiseByTool = new Map<AgentId, number>();
     let maxElapsed = 0;
 
     if (forceRefresh) {
@@ -107,7 +93,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
     setPending(toolsList);
     setSyncingTools([]);
 
-    const finishPending = (tk: ToolKind) => {
+    const finishPending = (tk: AgentId) => {
       if (!isAlive()) return;
       setPending((p) => p.filter((x) => x !== tk));
       setRawList((old) => old ?? []);
@@ -163,7 +149,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
       loadGenRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostId, includeNoise]);
+  }, [hostId, includeNoise, toolsKey]);
 
   useEffect(() => setLimit(PAGE), [tool, q, dir, range, hideImported, layout]);
 
@@ -265,12 +251,12 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
   }, [list, inRange, hideImported]);
 
   const visibleTools = useMemo(() => {
-    const ordered: ToolKind[] = [];
+    const ordered: AgentId[] = [];
     const seen = new Set<string>();
     const add = (tk: string) => {
       if (!seen.has(tk)) {
         seen.add(tk);
-        ordered.push(tk as ToolKind);
+        ordered.push(tk);
       }
     };
     for (const tk of toolsList) add(tk);
@@ -292,7 +278,10 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
     );
   }, [toolsList, counts, pending, syncingTools, hello]);
 
-  const projectGroups = useMemo(() => groupHistoryByProject(filtered.slice(0, limit), home), [filtered, limit, home]);
+  const projectGroups = useMemo(
+    () => groupHistoryByProject(filtered.slice(0, limit), home, toolsList),
+    [filtered, limit, home, toolsList],
+  );
 
   const toImportItem = (h: HistoryEntry, mode?: 'structured' | 'terminal'): HistoryImportItem => ({
     agent: h.agent ?? h.tool,
@@ -304,7 +293,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
     mode,
   });
 
-  const markImportedLocally = (results: { agent?: string; tool: ToolKind; externalId: string; sessionId: string; error?: string | null }[]) => {
+  const markImportedLocally = (results: { agent?: string; tool: string; externalId: string; sessionId: string; error?: string | null }[]) => {
     const map = new Map<string, string>();
     for (const r of results) {
       if (!r.error && r.sessionId) map.set(`${r.agent ?? r.tool}::${r.externalId}`, r.sessionId);
@@ -360,7 +349,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
       setSelectedKeys((prev) => {
         const next = new Set(prev);
         for (const r of res.results) {
-          if (!r.error) next.delete(`${r.tool}::${r.externalId}`);
+          if (!r.error) next.delete(`${r.agent ?? r.tool}::${r.externalId}`);
         }
         return next;
       });
@@ -424,7 +413,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
       {
         label: t('moreLaunchOptions'),
         icon: 'settings',
-        run: () => openNewSession({ hostId, tool: h.tool, cwd: h.cwd || '~', resumeId: h.id, title: h.title }),
+        run: () => openNewSession({ hostId, tool: h.agent ?? h.tool, cwd: h.cwd || '~', resumeId: h.id, title: h.title }),
       },
     ]);
   };
@@ -433,7 +422,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
     const k = entryKey(h);
     const checked = selectedKeys.has(k);
     const imported = !!h.importedSessionId;
-    const isSel = sel?.tool === h.tool && sel?.id === h.id;
+    const isSel = !!sel && entryKey(sel) === k;
     const sizeText = formatFileSize(h.fileSize);
     const isRowBusy = busyKey === k;
     const showWt = h.projectRoot && h.cwd && normDir(h.cwd, home) !== normDir(h.projectRoot, home);
@@ -455,7 +444,12 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
         >
           {(checked || imported) && <Icon name="check" size={11} />}
         </button>
-        <ToolBadge tool={h.tool} size={20} />
+        <ToolBadge
+          tool={h.agent ?? h.tool}
+          size={20}
+          label={agentDisplay(h.agent ?? h.tool).label}
+          color={agentDisplay(h.agent ?? h.tool).color}
+        />
         <div className="hi-row-main">
           <div className="hi-row-title truncate">{h.title || getT('util')('untitledSession')}</div>
           <div className="hi-row-meta truncate">
@@ -630,7 +624,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
                 className={`hi-tpill ${tool === tk ? 'active' : ''}`}
                 onClick={() => setTool(tk)}
               >
-                <ToolBadge tool={tk} size={15} />
+                <ToolBadge tool={tk} size={15} label={agentDisplay(tk).label} color={agentDisplay(tk).color} />
                 <span>{agentLabel(tk)}</span>
                 <span className="cnt">{pending.includes(tk) ? '…' : (counts[tk] ?? 0)}</span>
               </button>
@@ -668,7 +662,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
                         {collapsed && (
                           <span className="hi-mini-badges">
                             {g.tools.map((tk) => (
-                              <ToolBadge key={tk} tool={tk} size={15} />
+                              <ToolBadge key={tk} tool={tk} size={15} label={agentDisplay(tk).label} color={agentDisplay(tk).color} />
                             ))}
                           </span>
                         )}
@@ -774,7 +768,12 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
                     <button type="button" className="icon-btn show-mobile" onClick={() => setSel(null)}>
                       <Icon name="x" />
                     </button>
-                    <ToolBadge tool={sel.tool} size={22} />
+                    <ToolBadge
+                      tool={sel.agent ?? sel.tool}
+                      size={22}
+                      label={agentDisplay(sel.agent ?? sel.tool).label}
+                      color={agentDisplay(sel.agent ?? sel.tool).color}
+                    />
                     <div className="hi-pv-title">{sel.title || getT('util')('untitledSession')}</div>
                   </div>
                   <div className="hi-pv-chips">
@@ -807,7 +806,12 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
                   )
                 ) : (
                   <div className="center-msg">
-                    <ToolBadge tool={sel.agent ?? sel.tool} size={32} />
+                    <ToolBadge
+                      tool={sel.agent ?? sel.tool}
+                      size={32}
+                      label={agentDisplay(sel.agent ?? sel.tool).label}
+                      color={agentDisplay(sel.agent ?? sel.tool).color}
+                    />
                     <p>{t('historyIsShownAfterYou', { v: agentLabel(sel.agent ?? sel.tool) })}</p>
                     {sel.importedSessionId ? (
                       <button

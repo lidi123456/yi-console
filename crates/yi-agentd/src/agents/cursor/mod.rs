@@ -1,6 +1,7 @@
 //! Cursor (`cursor-agent`) AI Agent implementation.
 
 pub(crate) mod accounts;
+pub(crate) mod history;
 pub(crate) mod probe;
 
 use crate::accounts::{
@@ -24,9 +25,25 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use yi_proto::*;
 
+pub(crate) const ID: &str = "cursor";
+pub(crate) const BINARY_NAMES: &[&str] = &["cursor-agent", "agent"];
 const PERMS_STRUCTURED: &[&str] = &["default", "acceptEdits", "plan", "bypass"];
 const PERMS_TERMINAL: &[&str] = &["default", "plan", "bypass"];
 const REPO_SKILL_DIRS: &[&str] = &[".cursor/skills", ".claude/skills", ".agents/skills"];
+
+pub(crate) fn cursor_skill_scope(desc: &str) -> Option<&'static str> {
+    let trimmed = desc.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("(project skill)") {
+        Some("repo")
+    } else if lower.ends_with("(user skill)") || lower.ends_with("(global skill)") {
+        Some("user")
+    } else if lower.ends_with("(builtin skill)") {
+        Some("system")
+    } else {
+        None
+    }
+}
 
 pub struct CursorAgent {
     id: AgentId,
@@ -36,9 +53,9 @@ pub struct CursorAgent {
 impl CursorAgent {
     pub fn new() -> Self {
         Self {
-            id: AgentId::builtin(agent_ids::CURSOR),
+            id: AgentId::builtin(ID),
             model_policy: CursorModelPolicy {
-                agent_id: AgentId::builtin(agent_ids::CURSOR),
+                agent_id: AgentId::builtin(ID),
                 config_checked: Mutex::new(HashSet::new()),
             },
         }
@@ -142,14 +159,14 @@ impl AgentModelPolicy for CursorModelPolicy {
                 .model
                 .as_deref()
                 .filter(|m| !m.is_empty())
-                .filter(|m| hub.cached_config_for(&info.agent_id().unwrap_or_else(|| AgentId::builtin(agent_ids::CURSOR)), m).is_none())
+                .filter(|m| hub.cached_config_for(&info.agent_id().unwrap_or_else(|| AgentId::builtin(ID)), m).is_none())
             {
                 let base = self.normalize_model_id(model).to_string();
                 hub.set_info_any(rt, |i| {
                     i.model_config_pending = true;
                     true
                 });
-                hub.discover_model_config(&AgentId::builtin(agent_ids::CURSOR), &base, &info.cwd, info.account_id.clone());
+                hub.discover_model_config(&AgentId::builtin(ID), &base, &info.cwd, info.account_id.clone());
             }
         }
     }
@@ -177,19 +194,19 @@ impl AgentHistory for CursorAgent {
         ctx: &'a crate::history::HistoryListContext<'a>,
     ) -> BoxFuture<'a, crate::history::HistoryListContribution> {
         Box::pin(async move {
-            let mut local_entries = tokio::task::spawn_blocking(crate::history::list_cursor_local)
+            let mut local_entries = tokio::task::spawn_blocking(history::list_cursor_local)
                 .await
                 .unwrap_or_default();
             let mut from_cache = false;
             let mut syncing = false;
-            let cursor_id = AgentId::builtin(agent_ids::CURSOR);
+            let cursor_id = AgentId::builtin(ID);
             let resolved = ctx.accounts.and_then(|a| a.resolve(&cursor_id, None));
             let account_key = resolved
                 .as_ref()
                 .map(|r| r.id.clone())
                 .unwrap_or_else(|| "default".to_string());
             let cached_acp = ctx.store.and_then(|s| {
-                s.load_history_acp_cache(agent_ids::CURSOR, &account_key)
+                s.load_history_acp_cache(ID, &account_key)
                     .ok()
                     .flatten()
             });
@@ -198,7 +215,7 @@ impl AgentHistory for CursorAgent {
                 .as_ref()
                 .is_some_and(|(ts, _)| now.saturating_sub(*ts) < crate::history::ACP_CACHE_TTL_MS);
             if let Some((_, acp_entries)) = cached_acp {
-                crate::history::merge_cursor_acp_metadata(&mut local_entries, &acp_entries);
+                history::merge_cursor_acp_metadata(&mut local_entries, &acp_entries);
                 from_cache = true;
             }
             if !ctx.opts.local_only {
@@ -211,10 +228,14 @@ impl AgentHistory for CursorAgent {
                         }
                         let env = resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default();
                         let unset = resolved.as_ref().map(|r| r.env_unset.clone()).unwrap_or_default();
+                        let probe_args = crate::adapters::acp::AcpDialect::probe_args(
+                            &crate::adapters::acp::CursorDialect::new(),
+                        );
                         if let Ok(acp_entries) = crate::history::list_acp_singleflight(
-                            ToolKind::Cursor,
+                            &self.id,
                             &account_key,
                             &p,
+                            &probe_args,
                             &env,
                             &unset,
                             None,
@@ -222,7 +243,7 @@ impl AgentHistory for CursorAgent {
                         )
                         .await
                         {
-                            crate::history::merge_cursor_acp_metadata(&mut local_entries, &acp_entries);
+                            history::merge_cursor_acp_metadata(&mut local_entries, &acp_entries);
                         }
                     } else if !cache_fresh {
                         syncing = true;
@@ -250,7 +271,7 @@ impl AgentHistory for CursorAgent {
         None
     }
     fn on_mode_switch(&self, external_id: &str, cwd: &str, to_terminal: bool) -> Result<()> {
-        crate::history::cursor_handoff(external_id, cwd, to_terminal)
+        history::cursor_handoff(external_id, cwd, to_terminal)
     }
 }
 
@@ -276,7 +297,7 @@ impl AgentSkills for CursorAgent {
     ) {
         for cmd in cmds.iter_mut() {
             if cmd.kind.is_none() {
-                if let Some(sc) = crate::skills::cursor_skill_scope(&cmd.description) {
+                if let Some(sc) = cursor_skill_scope(&cmd.description) {
                     cmd.kind = Some("skill".into());
                     cmd.scope = Some(sc.into());
                 }
@@ -549,7 +570,7 @@ impl AgentAccountDriver for CursorAgent {
         _to_acc: &StoredAccount,
         external_id: &str,
     ) -> bool {
-        crate::history::cursor_session_exists(external_id, cur.mode == SessionMode::Terminal)
+        history::cursor_session_exists(external_id, cur.mode == SessionMode::Terminal)
     }
 
     fn post_capture(
@@ -681,7 +702,24 @@ impl AiAgent for CursorAgent {
     }
 
     fn binary_names(&self) -> &'static [&'static str] {
-        &["cursor-agent", "agent"]
+        BINARY_NAMES
+    }
+
+    fn native_memory_sources(
+        &self,
+        project_root: Option<&Path>,
+        _home: &Path,
+    ) -> Vec<crate::agents::NativeMemorySource> {
+        let Some(root) = project_root else {
+            return vec![];
+        };
+        vec![crate::agents::NativeMemorySource {
+            source: "cursor-project",
+            path: root.join(".cursor").join("rules"),
+            scope: MemoryScope::Project,
+            id_hint: None,
+            is_dir: true,
+        }]
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {
@@ -704,10 +742,10 @@ impl AiAgent for CursorAgent {
         }
         if let Some(ext) = ctx.info.external_id.as_deref().filter(|s| !s.trim().is_empty()) {
             let to_terminal = ctx.info.mode == SessionMode::Terminal;
-            if !crate::history::cursor_session_exists(ext, to_terminal)
-                && crate::history::cursor_session_exists(ext, !to_terminal)
+            if !history::cursor_session_exists(ext, to_terminal)
+                && history::cursor_session_exists(ext, !to_terminal)
             {
-                crate::history::cursor_handoff(ext, &ctx.info.cwd, to_terminal).map_err(|e| {
+                history::cursor_handoff(ext, &ctx.info.cwd, to_terminal).map_err(|e| {
                     AppError::i18n(
                         if to_terminal {
                             "session.cursorMigrateToTerminalFailed"

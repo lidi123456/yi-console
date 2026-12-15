@@ -5,11 +5,11 @@ use crate::capabilities::{CallerContext, CancelToken};
 use crate::hub::Hub;
 use crate::mcp::{tool_error, tool_ok};
 use crate::mcp_domain::{fq_schema_error, ActionAccess, ActionDef, ActionRoles, DomainEntry, ExternalPolicy};
-use crate::review_service::{self, StartReviewInput};
+use crate::review_service::{self, ReviewTarget, StartReviewInput};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use yi_proto::{ExternalMcpTier, SessionInfo, SessionStatus, ToolKind};
+use yi_proto::{AgentId, ExternalMcpTier, SessionInfo, SessionStatus};
 
 pub const NAME: &str = "review";
 pub const SUMMARY: &str = "Orchestrate cross-tool AI code reviews, inspect findings, discuss follow-ups, and sync dispositions.";
@@ -320,7 +320,7 @@ async fn call_review_start(
         }
         Err(e) => return tool_error(&e.to_string()),
     };
-    if !parent.tool.has_process() || parent.tool == ToolKind::Shell {
+    if parent.agent_id().is_none() {
         return tool_error(&format!(
             "Target parent session `{}` is not an AI session; code reviews require an AI parent session",
             parent.id
@@ -334,15 +334,26 @@ async fn call_review_start(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let (tool, parsed_acp_id) = if has_agent_or_tool {
+    let review_target = if has_agent_or_tool {
         match super::session::resolve_target_agent(args) {
-            Ok(resolved) => (Some(resolved.tool), resolved.acp_agent_id),
+            Ok(resolved) => Some(match resolved.kind {
+                super::session::TargetKind::Agent(id) => ReviewTarget::Agent(id),
+                super::session::TargetKind::BareAcp => ReviewTarget::AnyCustomAcp,
+                super::session::TargetKind::NonAi(k) => {
+                    ReviewTarget::Unsupported(k.as_str().to_string())
+                }
+            }),
             Err(msg) => return fq_schema_error("review", act, &msg),
         }
     } else if let Some(acp) = raw_acp_id {
-        (Some(ToolKind::Acp), Some(acp))
+        match AgentId::custom_acp(&acp) {
+            Ok(id) => Some(ReviewTarget::Agent(id)),
+            Err(_) => {
+                return fq_schema_error("review", act, &format!("Unsupported custom ACP agent `{acp}`."));
+            }
+        }
     } else {
-        (None, None)
+        None
     };
     // Enforce the stricter of parent session's permission mode and external principal's delegation cap.
     let parent_perm = parent.permission_mode.as_deref().unwrap_or("default");
@@ -354,9 +365,14 @@ async fn call_review_start(
     } else {
         parent_perm
     };
+    let target_agent_id = match review_target.as_ref() {
+        Some(ReviewTarget::Agent(id)) => Some(id),
+        _ => None,
+    };
     let permission_mode = match super::session::validate_child_permission_mode(
+        hub,
         effective_ceiling,
-        tool,
+        target_agent_id,
         args["permissionMode"].as_str(),
     ) {
         Ok(m) => m,
@@ -378,14 +394,7 @@ async fn call_review_start(
         commits: str_vec("commits"),
         range: args["range"].as_str().map(str::to_string),
         excluded_files: str_vec("excludedFiles"),
-        tool,
-        acp_agent_id: parsed_acp_id.or_else(|| {
-            args["acpAgentId"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        }),
+        agent: review_target,
         model: args["model"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         effort: args["effort"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         account_id: args["accountId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),

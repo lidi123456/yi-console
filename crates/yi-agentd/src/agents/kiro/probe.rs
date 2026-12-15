@@ -1,6 +1,7 @@
 //! Kiro CLI ACP model/quota probe dialect (v3 `_kiro/account/getUsage` + v2 fallback) and `whoami` email lookup.
 
 use crate::adapters;
+use crate::adapters::acp::AcpDialect;
 use crate::probe::{
     fmt_num, rpc_error_message, run_acp_probe, tool_not_found_err, AcpProbeDialect, AcpProbeStep,
     Probe, ProbeEnv, QuotaInfo, QuotaWindow, MODELS_TIMEOUT, TIMEOUT,
@@ -160,14 +161,14 @@ pub(crate) async fn probe_acp(
     penv: &ProbeEnv,
     want_quota: bool,
 ) -> Result<Probe> {
-    let program = crate::tools::resolve(ToolKind::Kiro, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::KIRO))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::kiro::ID, crate::agents::kiro::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::kiro::ID))?;
     let timeout = if want_quota { TIMEOUT } else { MODELS_TIMEOUT };
     run_acp_probe(
-        agent_ids::KIRO,
+        crate::agents::kiro::ID,
         &program,
-        adapters::acp::acp_arg(ToolKind::Kiro),
-        adapters::acp::client_capabilities(ToolKind::Kiro),
+        crate::adapters::acp::KiroDialect::new().acp_arg(),
+        crate::adapters::acp::KiroDialect::new().client_capabilities(),
         penv,
         timeout,
         KiroAcpProbe::new(want_quota),
@@ -240,7 +241,7 @@ pub(crate) fn kiro_quota(r: &Value) -> Value {
 /// The signed-in email from `kiro-cli whoami --format json` (first line `{"accountType", "email", "region", "startUrl"}`,
 /// followed by the profile as plain text); Kiro's login rows don't hold it.
 pub(crate) async fn kiro_whoami_email(settings: &DaemonSettings, penv: &ProbeEnv) -> Option<String> {
-    let program = crate::tools::resolve(ToolKind::Kiro, settings)?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::kiro::ID, crate::agents::kiro::BINARY_NAMES, settings)?;
     let args = ["whoami".to_string(), "--format".to_string(), "json".to_string()];
     let mut cmd: tokio::process::Command = adapters::std_command(&program, &args).into();
     for k in &penv.env_unset {

@@ -1092,19 +1092,6 @@ fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
     })
 }
 
-fn parse_tool(name: &str) -> Result<ToolKind> {
-    ToolKind::parse(name).ok_or_else(|| {
-        AppError::coded(
-            error_codes::INVALID_PARAMS,
-            "session.unknownTool",
-            format!("Unknown tool: {name}"),
-        )
-        .param("tool", name)
-        .param("agent", name)
-        .into()
-    })
-}
-
 fn raw_agent_or_tool<'a>(p: &'a Value) -> Option<&'a str> {
     p["agent"]
         .as_str()
@@ -1154,34 +1141,33 @@ fn parse_optional_agent_param(p: &Value) -> Result<Option<AgentId>> {
     parse_agent_param(p).map(Some)
 }
 
-enum HistoryToolFilter {
+#[derive(Debug, PartialEq, Eq)]
+enum HistoryAgentFilter {
     All,
-    Tool(ToolKind),
+    Agent(AgentId),
     Empty,
 }
 
 /// Parse an optional `agent` / `tool` filter for `history.list`, distinguishing:
 /// - absent/empty -> `All` (list all supported agents)
-/// - known built-in `ToolKind` -> `Tool(kind)`
-/// - syntactically valid `AgentId` with no history provider on this daemon (e.g. a custom ACP
-///   agent or a newer built-in agent unknown to this daemon) -> `Empty` (never widen to `All`)
+/// - syntactically valid `AgentId` (built-in or `acp:<slug>`) -> `Agent(aid)`
+/// - legacy bare `"acp"` or non-AI workspace kind (`shell`/`files`/`browser`) -> `Empty`
 /// - malformed filter string -> `INVALID_PARAMS` (`session.unknownTool`)
-fn parse_history_list_filter(p: &Value) -> Result<HistoryToolFilter> {
+fn parse_history_list_filter(p: &Value) -> Result<HistoryAgentFilter> {
     let Some(raw) = raw_agent_or_tool(p) else {
-        return Ok(HistoryToolFilter::All);
+        return Ok(HistoryAgentFilter::All);
     };
+    if raw == "acp" {
+        return Ok(HistoryAgentFilter::Empty);
+    }
     if let Some(k) = ToolKind::parse(raw) {
-        return Ok(if k == ToolKind::Acp {
-            HistoryToolFilter::Empty
-        } else {
-            HistoryToolFilter::Tool(k)
+        return Ok(match AgentId::from_tool_kind(k, None) {
+            Some(aid) => HistoryAgentFilter::Agent(aid),
+            None => HistoryAgentFilter::Empty,
         });
     }
     if let Ok(aid) = AgentId::try_new(raw) {
-        return Ok(match aid.to_tool_kind() {
-            Some(k) if k != ToolKind::Acp => HistoryToolFilter::Tool(k),
-            _ => HistoryToolFilter::Empty,
-        });
+        return Ok(HistoryAgentFilter::Agent(aid));
     }
     Err(AppError::coded(
         error_codes::INVALID_PARAMS,
@@ -1193,37 +1179,21 @@ fn parse_history_list_filter(p: &Value) -> Result<HistoryToolFilter> {
     .into())
 }
 
-fn parse_tool_param(p: &Value) -> Result<ToolKind> {
-    let raw = raw_agent_or_tool(p)
-        .ok_or_else(|| {
-            AppError::coded(
-                error_codes::INVALID_PARAMS,
-                "common.missingParam",
-                "Missing parameter: tool",
-            )
-            .param("param", "tool")
-        })?;
-    if let Ok(id) = AgentId::try_new(raw) {
-        if let Some(k) = id.to_tool_kind() {
-            return Ok(k);
-        }
-    }
-    parse_tool(raw)
-}
-
-fn parse_review_target(p: &Value) -> Result<(Option<ToolKind>, Option<String>)> {
+fn parse_review_target(p: &Value) -> Result<Option<crate::review_service::ReviewTarget>> {
+    use crate::review_service::ReviewTarget;
     let raw_agent = p["agent"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let raw_tool = p["tool"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let raw_acp = p["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty());
 
-    let parse_one = |raw: &str| -> Result<(ToolKind, Option<String>)> {
-        if let Ok(aid) = AgentId::try_new(raw) {
-            if let Some(pair) = aid.to_tool_pair() {
-                return Ok(pair);
-            }
+    let parse_one = |raw: &str| -> Result<ReviewTarget> {
+        if raw == "acp" {
+            return Ok(ReviewTarget::AnyCustomAcp);
         }
-        if let Some(k) = ToolKind::parse(raw) {
-            return Ok((k, None));
+        if matches!(raw, "shell" | "files" | "browser") {
+            return Ok(ReviewTarget::Unsupported(raw.to_string()));
+        }
+        if let Ok(aid) = AgentId::try_new(raw) {
+            return Ok(ReviewTarget::Agent(aid));
         }
         Err(AppError::coded(
             error_codes::INVALID_PARAMS,
@@ -1235,57 +1205,72 @@ fn parse_review_target(p: &Value) -> Result<(Option<ToolKind>, Option<String>)> 
         .into())
     };
 
-    let (tool, slug) = match (raw_agent, raw_tool) {
+    let combined = match (raw_agent, raw_tool) {
         (Some(a), Some(t)) => {
-            let (ka, sa) = parse_one(a)?;
-            let (kt, st) = parse_one(t)?;
-            if ka != kt || (sa.is_some() && st.is_some() && sa != st) {
-                return Err(AppError::coded(
-                    error_codes::INVALID_PARAMS,
-                    "session.conflictingAgent",
-                    format!("Conflicting target fields: agent `{a}` does not match tool `{t}`"),
-                )
-                .into());
+            let ta = parse_one(a)?;
+            let tt = parse_one(t)?;
+            if ta == tt {
+                Some(ta)
+            } else {
+                match (ta, tt) {
+                    (ReviewTarget::Agent(id), ReviewTarget::AnyCustomAcp)
+                    | (ReviewTarget::AnyCustomAcp, ReviewTarget::Agent(id))
+                        if id.is_custom_acp() =>
+                    {
+                        Some(ReviewTarget::Agent(id))
+                    }
+                    _ => {
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "session.conflictingAgent",
+                            format!("Conflicting target fields: agent `{a}` does not match tool `{t}`"),
+                        )
+                        .into());
+                    }
+                }
             }
-            (Some(ka), sa.or(st))
         }
-        (Some(a), None) => {
-            let (k, s) = parse_one(a)?;
-            (Some(k), s)
-        }
-        (None, Some(t)) => {
-            let (k, s) = parse_one(t)?;
-            (Some(k), s)
-        }
-        (None, None) => (None, None),
+        (Some(a), None) => Some(parse_one(a)?),
+        (None, Some(t)) => Some(parse_one(t)?),
+        (None, None) => None,
     };
 
     if let Some(acp) = raw_acp {
-        if let Some(k) = tool {
-            if k != ToolKind::Acp {
-                return Err(AppError::coded(
+        let custom_id = AgentId::custom_acp(acp).map_err(|_| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.unknownTool",
+                format!("Unknown tool: {acp}"),
+            )
+            .param("tool", acp)
+            .param("agent", acp)
+        })?;
+        return match combined {
+            None | Some(ReviewTarget::AnyCustomAcp) => Ok(Some(ReviewTarget::Agent(custom_id))),
+            Some(ReviewTarget::Agent(id)) if id == custom_id => Ok(Some(ReviewTarget::Agent(id))),
+            Some(ReviewTarget::Agent(id)) => {
+                let msg = if let Some(s) = id.custom_acp_slug() {
+                    format!("Conflicting custom ACP agent IDs: `{s}` vs `{acp}`")
+                } else {
+                    format!("acpAgentId `{acp}` cannot be combined with `{}`", id.as_str())
+                };
+                Err(AppError::coded(
                     error_codes::INVALID_PARAMS,
                     "session.conflictingAgent",
-                    format!("acpAgentId `{acp}` cannot be combined with `{}`", k.as_str()),
+                    msg,
                 )
-                .into());
+                .into())
             }
-        }
-        if let Some(ref s) = slug {
-            if s != acp {
-                return Err(AppError::coded(
-                    error_codes::INVALID_PARAMS,
-                    "session.conflictingAgent",
-                    format!("Conflicting custom ACP agent IDs: `{s}` vs `{acp}`"),
-                )
-                .into());
-            }
-        }
+            Some(ReviewTarget::Unsupported(name)) => Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.conflictingAgent",
+                format!("acpAgentId `{acp}` cannot be combined with `{name}`"),
+            )
+            .into()),
+        };
     }
 
-    let final_acp = slug.or_else(|| raw_acp.map(str::to_string));
-    let final_tool = tool.or_else(|| final_acp.as_ref().map(|_| ToolKind::Acp));
-    Ok((final_tool, final_acp))
+    Ok(combined)
 }
 
 #[derive(serde::Serialize)]
@@ -1834,7 +1819,7 @@ async fn dispatch_inner(
         REVIEW_START => {
             let h = hub.clone();
             let parent_session_id = s(&p, "parentSessionId")?.trim().to_string();
-            let (tool, acp_agent_id) = parse_review_target(&p)?;
+            let agent = parse_review_target(&p)?;
             let str_vec = |k: &str| -> Vec<String> {
                 p[k].as_array()
                     .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
@@ -1850,8 +1835,7 @@ async fn dispatch_inner(
                 commits: str_vec("commits"),
                 range: p["range"].as_str().map(str::to_string),
                 excluded_files: str_vec("excludedFiles"),
-                tool,
-                acp_agent_id,
+                agent,
                 model: p["model"].as_str().map(str::to_string),
                 effort: p["effort"].as_str().map(str::to_string),
                 account_id: p["accountId"].as_str().map(str::to_string),
@@ -1867,7 +1851,10 @@ async fn dispatch_inner(
         MEMORY_SCAN_IMPORT => {
             let h = hub.clone();
             let cwd = p["cwd"].as_str().filter(|x| !x.trim().is_empty()).map(std::path::PathBuf::from);
-            let (candidates, project) = tokio::task::spawn_blocking(move || h.memories.store.scan_import(cwd.as_deref())).await?;
+            let (candidates, project) = tokio::task::spawn_blocking(move || {
+                h.memories.store.scan_import_with_agents(cwd.as_deref(), h.agents.builtins())
+            })
+            .await?;
             json!({ "candidates": candidates, "project": project })
         }
         MEMORY_IMPORT => {
@@ -2839,7 +2826,7 @@ async fn dispatch_inner(
                 parse_agent_param(&p)?
             } else {
                 // Legacy v1 `tools.modelConfig` callers omit `tool` because only Cursor supported it.
-                AgentId::builtin(agent_ids::CURSOR)
+                AgentId::builtin(ToolKind::Cursor.as_str())
             };
             let account_id = p["accountId"].as_str().filter(|s| !s.is_empty());
             serde_json::to_value(
@@ -3446,35 +3433,28 @@ async fn dispatch_inner(
         HISTORY_LIST => {
             let envelope = p["envelope"].as_bool().unwrap_or(false);
             let settings = hub.settings.read().unwrap().clone();
-            let (agent, tool) = match parse_history_list_filter(&p)? {
-                HistoryToolFilter::All => (None, None),
-                HistoryToolFilter::Tool(k) => (None, Some(k)),
-                HistoryToolFilter::Empty => {
-                    let open_agent = raw_agent_or_tool(&p)
-                        .and_then(|raw| AgentId::try_new(raw).ok())
-                        .filter(|aid| hub.agents.resolve(aid, &settings).is_some());
-                    match open_agent {
-                        Some(aid) => (Some(aid), None),
-                        None => {
-                            return Ok(if envelope {
-                                serde_json::to_value(HistoryListResponse {
-                                    entries: Vec::new(),
-                                    noise_count: 0,
-                                    from_cache: true,
-                                    syncing: false,
-                                    truncated: false,
-                                    elapsed_ms: 0,
-                                })?
-                            } else {
-                                Value::Array(Vec::new())
-                            });
-                        }
-                    }
+            let agent = match parse_history_list_filter(&p)? {
+                HistoryAgentFilter::All => None,
+                HistoryAgentFilter::Agent(aid) if hub.agents.resolve(&aid, &settings).is_some() => {
+                    Some(aid)
+                }
+                HistoryAgentFilter::Agent(_) | HistoryAgentFilter::Empty => {
+                    return Ok(if envelope {
+                        serde_json::to_value(HistoryListResponse {
+                            entries: Vec::new(),
+                            noise_count: 0,
+                            from_cache: true,
+                            syncing: false,
+                            truncated: false,
+                            elapsed_ms: 0,
+                        })?
+                    } else {
+                        Value::Array(Vec::new())
+                    });
                 }
             };
             let opts = crate::history::HistoryListOpts {
                 agent,
-                tool,
                 cwd: p["cwd"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty()),
                 since_ms: p["sinceMs"].as_i64().filter(|&v| v > 0),
                 limit: p["limit"].as_u64().map(|n| n as usize),
@@ -3823,7 +3803,7 @@ mod tests {
                     extra_env: [("CUSTOM_SECRET".into(), "sec-789".into())].into_iter().collect(),
                     ..Default::default()
                 }),
-                ..crate::accounts::SaveAccountRequest::for_agent(AgentId::builtin(agent_ids::CLAUDE))
+                ..crate::accounts::SaveAccountRequest::for_agent(AgentId::builtin("claude"))
             })
             .unwrap();
         assert_eq!(view.api_config.as_ref().unwrap().api_key, "********");
@@ -4872,18 +4852,26 @@ mod tests {
         let store = crate::store::Store::open_memory().unwrap();
         let hub = Hub::new(store, DaemonSettings::default());
 
-        assert!(matches!(
+        assert_eq!(
             parse_history_list_filter(&json!({})).unwrap(),
-            HistoryToolFilter::All
-        ));
-        assert!(matches!(
+            HistoryAgentFilter::All
+        );
+        assert_eq!(
             parse_history_list_filter(&json!({ "agent": "claude" })).unwrap(),
-            HistoryToolFilter::Tool(ToolKind::Claude)
-        ));
-        assert!(matches!(
-            parse_history_list_filter(&json!({ "agent": "claud" })).unwrap(),
-            HistoryToolFilter::Empty
-        ));
+            HistoryAgentFilter::Agent(AgentId::try_new("claude").unwrap())
+        );
+        assert_eq!(
+            parse_history_list_filter(&json!({ "agent": "acme-agent" })).unwrap(),
+            HistoryAgentFilter::Agent(AgentId::try_new("acme-agent").unwrap())
+        );
+        assert_eq!(
+            parse_history_list_filter(&json!({ "agent": "acp" })).unwrap(),
+            HistoryAgentFilter::Empty
+        );
+        assert_eq!(
+            parse_history_list_filter(&json!({ "agent": "shell" })).unwrap(),
+            HistoryAgentFilter::Empty
+        );
 
         // Valid future/unknown AgentId returns an empty result instead of widening to all agents
         let empty_env = dispatch_inner(

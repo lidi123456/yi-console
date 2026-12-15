@@ -7,22 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use yi_proto::{error_codes, AppError};
 
-/// Default built-in AI agents with MCP support (used as offline fallback when host `AgentRegistry` metadata is unavailable).
-pub const AI_TOOLS: [&str; 9] = [
-    "claude",
-    "codex",
-    "cursor",
-    "kiro",
-    "qoder",
-    "codebuddy",
-    "antigravity",
-    "opencode",
-    "pi",
-];
-
 /// Validate whether an AI agent identifier is eligible to run a Bot or Bot task.
 /// When `allowed` is provided (from `DaemonBackend::mcp_supported_agents`), membership in that
 /// runtime list is strictly required so disabled or `passMcpServers: false` custom ACP agents are rejected.
+/// When `allowed` is `None` (offline fallback or unchanged persisted field preservation), any
+/// syntactically valid `AgentId` is accepted (still rejecting `shell`/`files`/`browser`/bare `"acp"`).
 pub fn is_valid_bot_agent_for(id: &str, allowed: Option<&[String]>) -> bool {
     let Ok(aid) = yi_proto::AgentId::try_new(id) else {
         return false;
@@ -30,7 +19,7 @@ pub fn is_valid_bot_agent_for(id: &str, allowed: Option<&[String]>) -> bool {
     if let Some(list) = allowed {
         return list.iter().any(|a| a == aid.as_str());
     }
-    aid.is_custom_acp() || AI_TOOLS.contains(&aid.as_str())
+    true
 }
 
 /// Offline fallback validator when no `DaemonBackend` agent capability list is available.

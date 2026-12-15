@@ -1,6 +1,7 @@
 //! OpenCode ACP model + per-model effort sweep probe and Console/Go + ChatGPT Wham quota probe.
 
 use crate::adapters;
+use crate::adapters::acp::AcpDialect;
 use crate::agents::common::chatgpt_wham::{fetch_chatgpt_wham_usage, UsageSlice};
 use crate::probe::{
     err_detail, json_epoch_ms, label_params_map, round_pct, run_acp_probe, tool_not_found_err,
@@ -139,13 +140,13 @@ impl AcpProbeDialect for OpencodeAcpProbe {
 }
 
 pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
-    let program = crate::tools::resolve(ToolKind::Opencode, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::OPENCODE))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::opencode::ID, crate::agents::opencode::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::opencode::ID))?;
     run_acp_probe(
-        agent_ids::OPENCODE,
+        crate::agents::opencode::ID,
         &program,
-        adapters::acp::acp_arg(ToolKind::Opencode),
-        adapters::acp::client_capabilities(ToolKind::Opencode),
+        crate::adapters::acp::OpencodeDialect::new().acp_arg(),
+        crate::adapters::acp::OpencodeDialect::new().client_capabilities(),
         penv,
         MODELS_TIMEOUT,
         OpencodeAcpProbe::new(),
@@ -282,8 +283,8 @@ pub(crate) fn parse_opencode_usage_limits(data: &Value) -> UsageSlice {
 }
 
 async fn fetch_opencode_console_limits(settings: &DaemonSettings) -> Result<UsageSlice> {
-    let prog = crate::tools::resolve(ToolKind::Opencode, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::OPENCODE))?;
+    let prog = crate::tools::resolve_agent_binary(crate::agents::opencode::ID, crate::agents::opencode::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::opencode::ID))?;
     let args = vec![
         "api".to_string(),
         "--standalone".to_string(),
@@ -304,7 +305,7 @@ async fn fetch_opencode_console_limits(settings: &DaemonSettings) -> Result<Usag
         .await
         .map_err(|_| {
             AppError::i18n("quota.probeTimeout", "Timed out querying opencode")
-                .param("tool", agent_ids::OPENCODE)
+                .param("tool", crate::agents::opencode::ID)
         })??;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

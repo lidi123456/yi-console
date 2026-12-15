@@ -4,6 +4,7 @@
 //! `models_probing`, `probe_lock`) privately instead of leaking fields onto `Hub`.
 
 pub(crate) mod probe;
+pub(crate) mod history;
 pub(crate) mod provider_auth;
 pub(crate) mod stats;
 
@@ -24,6 +25,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use yi_proto::*;
 
+pub(crate) const ID: &str = "opencode";
+pub(crate) const BINARY_NAMES: &[&str] = &["opencode"];
 const PERMS_STRUCTURED: &[&str] = &["default", "acceptEdits", "plan", "bypass"];
 const PERMS_TERMINAL: &[&str] = &["default", "bypass"];
 const REPO_SKILL_DIRS: &[&str] = &[".opencode/skills", ".claude/skills", ".agents/skills"];
@@ -37,9 +40,9 @@ pub struct OpencodeAgent {
 impl OpencodeAgent {
     pub fn new(efforts_swept: bool) -> Self {
         Self {
-            id: AgentId::builtin(agent_ids::OPENCODE),
+            id: AgentId::builtin(ID),
             model_policy: Arc::new(OpencodeModelPolicy {
-                agent_id: AgentId::builtin(agent_ids::OPENCODE),
+                agent_id: AgentId::builtin(ID),
                 efforts_swept: AtomicBool::new(efforts_swept),
                 models_attempted: AtomicBool::new(false),
                 models_probing: Arc::new(AtomicBool::new(false)),
@@ -159,7 +162,7 @@ impl AgentModelPolicy for OpencodeModelPolicy {
         let probing_guard = ProbingGuard(self.models_probing.clone());
         let hub = hub.clone();
         let account = hub.model_account(ToolKind::Opencode, info.account_id.as_deref());
-        let agent_id = AgentId::builtin(agent_ids::OPENCODE);
+        let agent_id = AgentId::builtin(ID);
         handle.spawn(async move {
             let _guard = probing_guard;
             let settings = hub.settings.read().unwrap().clone();
@@ -202,17 +205,21 @@ impl AgentHistory for OpencodeAgent {
             let mut contrib = crate::history::HistoryListContribution::default();
             if let Some(db_path) = crate::adapters::acp::opencode::opencode_db_path() {
                 let since = ctx.opts.since_ms;
-                let entries = tokio::task::spawn_blocking(move || crate::history::list_opencode_db(&db_path, since))
+                let entries = tokio::task::spawn_blocking(move || history::list_opencode_db(&db_path, since))
                     .await
                     .unwrap_or_default();
                 contrib.entries = entries.into_iter().map(|e| (e, None)).collect();
             } else if !ctx.opts.local_only {
                 if let Ok(p) = self.resolve_program(ctx.settings) {
                     let account_key = "default".to_string();
+                    let probe_args = crate::adapters::acp::AcpDialect::probe_args(
+                        &crate::adapters::acp::OpencodeDialect::new(),
+                    );
                     if let Ok(entries) = crate::history::list_acp_singleflight(
-                        ToolKind::Opencode,
+                        &self.id,
                         &account_key,
                         &p,
+                        &probe_args,
                         &Default::default(),
                         &[],
                         None,
@@ -241,7 +248,7 @@ impl AgentHistory for OpencodeAgent {
         let db = crate::adapters::acp::opencode::opencode_db_path()
             .ok_or_else(|| crate::history::session_not_found("OpenCode", external_id))?;
         let size = std::fs::metadata(&db).ok().map(|m| m.len());
-        let (evs, truncated) = crate::history::read_opencode_db_limited(&db, external_id, max_events)?;
+        let (evs, truncated) = history::read_opencode_db_limited(&db, external_id, max_events)?;
         Ok((evs, truncated, size))
     }
     fn session_file(&self, _external_id: &str, _data_dir: Option<&Path>) -> Option<PathBuf> {
@@ -507,7 +514,7 @@ impl AiAgent for OpencodeAgent {
     }
 
     fn binary_names(&self) -> &'static [&'static str] {
-        &["opencode"]
+        BINARY_NAMES
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {

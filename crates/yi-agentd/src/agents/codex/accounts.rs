@@ -13,7 +13,7 @@ use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use yi_proto::{
-    agent_ids, error_codes, AccountAuthKind, AccountIdentity, AccountIsolation, AccountProfileView,
+    error_codes, AccountAuthKind, AccountIdentity, AccountIsolation, AccountProfileView,
     AccountState, ActualAuth, AgentId, ApiKeyConfig, AppError, ErrorDetail, ToolNativeStatus,
 };
 
@@ -54,7 +54,7 @@ pub(crate) fn convert_codex(
     account_id: &str,
     to: AccountAuthKind,
 ) -> Result<AccountProfileView> {
-    let codex = AgentId::builtin(agent_ids::CODEX);
+    let codex = AgentId::builtin(crate::agents::codex::ID);
     let home = mgr.profile_home(&codex, account_id);
     let backup = home.join("auth.json.oauth-bak");
     let (stored, active) = mgr.mutate_agent_accounts(&codex, |td| {
@@ -509,7 +509,7 @@ pub(crate) fn copy_session_history(
     to_acc: &StoredAccount,
     external_id: &str,
 ) -> Result<bool> {
-    let codex = AgentId::builtin(agent_ids::CODEX);
+    let codex = AgentId::builtin(crate::agents::codex::ID);
     let resolved_src = match src_file {
         Some(p) => p.to_path_buf(),
         None => {
@@ -745,7 +745,7 @@ fn find_jsonl_containing_id(dir: &Path, id: &str) -> Option<PathBuf> {
                 return Some(found);
             }
         } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl")
-            && crate::history::codex_stem_matches_id(&p, id)
+            && super::history::codex_stem_matches_id(&p, id)
         {
             return Some(p);
         }
@@ -983,7 +983,7 @@ fn find_codex_provider_account(
     actual: &ActualAuth,
     host_key: Option<&str>,
 ) -> Option<String> {
-    let codex = AgentId::builtin(agent_ids::CODEX);
+    let codex = AgentId::builtin(crate::agents::codex::ID);
     let by_key = host_key.filter(|k| !k.is_empty()).and_then(|k| {
         accounts.iter().find(|a| {
             a.auth_kind == AccountAuthKind::ApiKey
@@ -1387,7 +1387,7 @@ mod tests {
         .unwrap();
 
         let mgr = test_manager(base, home);
-        let codex = AgentId::builtin(agent_ids::CODEX);
+        let codex = AgentId::builtin(crate::agents::codex::ID);
         let a1 = mgr.capture(&codex, None).unwrap();
         assert_eq!(a1.label, "a@example.com");
         assert_eq!(a1.identity.plan.as_deref(), Some("plus"));
@@ -1474,7 +1474,7 @@ mod tests {
         write_codex_chatgpt_login(&native);
         std::fs::write(native.join("config.toml"), GATEWAY_CFG).unwrap();
         let mgr = test_manager(base, home);
-        let codex = AgentId::builtin(agent_ids::CODEX);
+        let codex = AgentId::builtin(crate::agents::codex::ID);
         mgr.set_test_env(&[("API_GATEWAY_KEY", "gw-secret")]);
         let st = mgr.probe_native_status(&codex, &[], None);
         assert!(st.logged_in);
@@ -1510,7 +1510,7 @@ mod tests {
         write_codex_chatgpt_login(&native);
         std::fs::write(native.join("config.toml"), GATEWAY_CFG).unwrap();
         let mgr = test_manager(base, home);
-        let codex = AgentId::builtin(agent_ids::CODEX);
+        let codex = AgentId::builtin(crate::agents::codex::ID);
         mgr.set_test_env(&[("API_GATEWAY_KEY", "gw-secret")]);
         let key = mgr.capture(&codex, None).unwrap();
         assert_eq!(key.auth_kind, AccountAuthKind::ApiKey);
@@ -1555,7 +1555,7 @@ mod tests {
         write_codex_chatgpt_login(&native);
         std::fs::write(native.join("config.toml"), "model = \"x\"\n").unwrap();
         let mgr = test_manager(base, home);
-        let codex = AgentId::builtin(agent_ids::CODEX);
+        let codex = AgentId::builtin(crate::agents::codex::ID);
         mgr.set_test_env(&[("API_GATEWAY_KEY", "gw-secret")]);
         let acc = mgr.capture(&codex, None).unwrap();
         let profile = mgr.profile_home(&codex, &acc.id);
@@ -1602,7 +1602,7 @@ mod tests {
     fn codex_api_key_custom_base_url_writes_provider_section_and_repairs_legacy_profiles() {
         let (_t, base, home) = temp_dirs();
         let mgr = test_manager(base, home);
-        let codex = AgentId::builtin(agent_ids::CODEX);
+        let codex = AgentId::builtin(crate::agents::codex::ID);
 
         let turing = mgr
             .save(SaveAccountRequest {
@@ -1716,7 +1716,7 @@ mod tests {
     fn codex_switch_to_custom_provider_rewrites_rollout_and_clears_sqlite() {
         let (_t, base, home) = temp_dirs();
         let mgr = test_manager(base.clone(), home);
-        let codex = AgentId::builtin(agent_ids::CODEX);
+        let codex = AgentId::builtin(crate::agents::codex::ID);
 
         let src_dir = base.join("seed-oauth");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -1867,7 +1867,7 @@ mod tests {
     fn atomic_codex_rollout_copy_and_provider_sync_breaks_hardlink_without_leaving_tmp() {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = test_manager(tmp.path().join("base"), tmp.path().join("home"));
-        let codex = AgentId::builtin(agent_ids::CODEX);
+        let codex = AgentId::builtin(crate::agents::codex::ID);
         let a1 = mgr
             .save(SaveAccountRequest {
                 label: Some("Alpha".into()),
@@ -1957,7 +1957,7 @@ mod tests {
         .unwrap();
 
         let mgr = test_manager(base, home);
-        let codex = AgentId::builtin(agent_ids::CODEX);
+        let codex = AgentId::builtin(crate::agents::codex::ID);
         let api_acc = mgr
             .save(SaveAccountRequest {
                 label: Some("Work API".into()),
@@ -1986,11 +1986,11 @@ mod tests {
             "{dst_text}"
         );
 
-        assert!(!crate::history::codex_stem_matches_id(
+        assert!(!crate::agents::codex::history::codex_stem_matches_id(
             &src_rollout,
             "ext-codex-999"
         ));
-        assert!(crate::history::codex_stem_matches_id(&src_rollout, ext_id));
+        assert!(crate::agents::codex::history::codex_stem_matches_id(&src_rollout, ext_id));
     }
 
     #[test]

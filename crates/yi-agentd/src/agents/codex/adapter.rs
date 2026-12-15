@@ -2124,7 +2124,7 @@ mod tests {
 
     fn spec() -> StartSpec {
         StartSpec {
-            agent: Some(AgentId::builtin(agent_ids::CODEX)),
+            agent: Some(AgentId::builtin(crate::agents::codex::ID)),
             tool: ToolKind::Codex,
             mode: SessionMode::Structured,
             cwd: "/tmp".into(),

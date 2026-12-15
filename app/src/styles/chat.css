@@ -898,33 +898,8 @@
   border-radius: var(--r-pill);
   font-size: 11px;
   font-weight: 600;
-  background: var(--surface-2);
-  color: var(--text-2);
-}
-
-.sub-tool-badge.tool-claude {
-  background: color-mix(in srgb, var(--c-claude) 14%, transparent);
-  color: var(--c-claude);
-}
-
-.sub-tool-badge.tool-codex {
-  background: color-mix(in srgb, var(--c-codex) 14%, transparent);
-  color: var(--c-codex);
-}
-
-.sub-tool-badge.tool-antigravity {
-  background: color-mix(in srgb, var(--c-antigravity) 14%, transparent);
-  color: var(--c-antigravity);
-}
-
-.sub-tool-badge.tool-opencode {
-  background: color-mix(in srgb, var(--c-opencode) 14%, transparent);
-  color: var(--c-opencode);
-}
-
-.sub-tool-badge.tool-pi {
-  background: color-mix(in srgb, var(--c-pi) 14%, transparent);
-  color: var(--c-pi);
+  background: color-mix(in srgb, var(--sub-tool-color, var(--text-2)) 14%, transparent);
+  color: var(--sub-tool-color, var(--text-2));
 }
 
 .sub-title {

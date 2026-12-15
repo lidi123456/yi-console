@@ -1,24 +1,8 @@
 //! Detect which AI coding tools are installed on this machine, and fix up the daemon's PATH.
 
-use yi_proto::{DaemonSettings, ToolKind};
+use yi_proto::{DaemonSettings, SessionKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// Default executable names for each tool (tried in order)
-fn binary_names(kind: ToolKind) -> &'static [&'static str] {
-    match kind {
-        ToolKind::Claude => &["claude"],
-        ToolKind::Codex => &["codex"],
-        ToolKind::Cursor => &["cursor-agent", "agent"],
-        ToolKind::Kiro => &["kiro-cli"],
-        ToolKind::Qoder => &["qodercli"],
-        ToolKind::Codebuddy => &["codebuddy", "cbc"],
-        ToolKind::Antigravity => &["agy"],
-        ToolKind::Opencode => &["opencode"],
-        ToolKind::Pi => &["pi"],
-        ToolKind::Acp | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => &[],
-    }
-}
 
 /// Processes started by systemd / launchd have a short PATH without directories like nvm or ~/.local/bin,
 /// and don't get API keys exported in rc files (e.g. CURSOR_API_KEY) either.
@@ -208,7 +192,7 @@ fn parse_env_block(s: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn run_with_timeout(cmd: &mut std::process::Command, t: Duration) -> Option<Vec<u8>> {
+pub(crate) fn run_with_timeout(cmd: &mut std::process::Command, t: Duration) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
@@ -261,28 +245,35 @@ pub fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the program a tool should run: the override in settings (`agents` / `tools`) first, then PATH
-pub fn resolve(kind: ToolKind, settings: &DaemonSettings) -> Option<PathBuf> {
-    if let Some(o) = settings.effective_agent_override(kind.as_str()) {
+/// Resolve a built-in AI agent's executable: settings override (`agents` / `tools`) first, then `binary_names` on PATH.
+pub fn resolve_agent_binary(
+    agent_id: &str,
+    binary_names: &[&str],
+    settings: &DaemonSettings,
+) -> Option<PathBuf> {
+    if let Some(o) = settings.effective_agent_override(agent_id) {
         if !o.command.is_empty() {
             return which(&o.command).or_else(|| Some(PathBuf::from(&o.command)));
         }
     }
-    if kind == ToolKind::Shell {
-        return Some(PathBuf::from(default_shell()));
+    binary_names.iter().find_map(|n| which(n))
+}
+
+/// Resolve the executable path for a non-AI session kind (`Shell`, `Files`, `Browser`).
+pub fn resolve_non_ai_program(kind: &SessionKind, settings: &DaemonSettings) -> Option<PathBuf> {
+    match kind {
+        SessionKind::Shell => {
+            if let Some(o) = settings.effective_agent_override("shell") {
+                if !o.command.is_empty() {
+                    return which(&o.command).or_else(|| Some(PathBuf::from(&o.command)));
+                }
+            }
+            Some(PathBuf::from(default_shell()))
+        }
+        // Files and Browser sessions have no CLI executable; return a placeholder so they appear available.
+        SessionKind::Files | SessionKind::Browser => Some(PathBuf::new()),
+        SessionKind::Agent(_) => None,
     }
-    // Files and Browser sessions have no coding-tool executable; report a placeholder so the tool shows as available
-    if matches!(kind, ToolKind::Files | ToolKind::Browser) {
-        return Some(PathBuf::new());
-    }
-    if kind == ToolKind::Acp {
-        return settings
-            .acp_agents
-            .iter()
-            .filter(|a| a.enabled)
-            .find_map(crate::acp_agents::resolve_program);
-    }
-    binary_names(kind).iter().find_map(|n| which(n))
 }
 
 pub fn default_shell() -> String {
@@ -302,38 +293,6 @@ pub fn extra_args_for_agent(agent_id: &str, settings: &DaemonSettings) -> Vec<St
         .effective_agent_override(agent_id)
         .map(|o| o.extra_args.clone())
         .unwrap_or_default()
-}
-
-static NO_DAEMON: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
-
-/// Drop what was learned from a tool's --help, after an upgrade may have changed it
-pub fn forget_probes() {
-    if let Some(c) = NO_DAEMON.get() {
-        c.lock().unwrap().clear();
-    }
-}
-
-/// Whether terminal-mode Codex needs --no-daemon. Newer Codex's interactive UI connects to a shared background service by default,
-/// which keeps holding the session after exit, so chat mode's app-server later fails to continue it with "already has an active writer".
-/// Older versions don't recognize the flag, so check --help first (cached by path)
-pub fn codex_no_daemon(p: &Path) -> bool {
-    let cache = NO_DAEMON.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(p) {
-        return *v;
-    }
-    let mut cmd = crate::adapters::std_command(p, &["--help".to_string()]);
-    cmd.stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let Some(out) = run_with_timeout(&mut cmd, Duration::from_secs(8)) else {
-        return false;
-    };
-    let v = String::from_utf8_lossy(&out).contains("--no-daemon");
-    cache.lock().unwrap().insert(p.to_path_buf(), v);
-    v
 }
 
 pub(crate) fn version_of(p: &Path) -> Option<String> {

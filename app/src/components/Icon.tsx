@@ -191,6 +191,15 @@ function acpMonogram(label?: string): string {
   return Array.from(s)[0]?.toUpperCase() || 'A';
 }
 
+/** Allow only exact 3/6-digit hex colors or high-contrast badge CSS tokens (`--c-*` / `--brand-accent`). */
+const SAFE_BADGE_COLOR_RE =
+  /^(#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})|var\(--(?:c-[a-z0-9_-]+|brand-accent)(?:\s*,\s*(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})|var\(--(?:c-[a-z0-9_-]+|brand-accent)\)))?\))$/;
+
+function safeBadgeColor(color?: string): string {
+  const trimmed = color?.trim() ?? '';
+  return SAFE_BADGE_COLOR_RE.test(trimmed) ? trimmed : '';
+}
+
 function toolLogo(tool: string, gid: string, label?: string, color?: string) {
   const key = tool.startsWith('acp:') ? 'acp' : tool;
   switch (key) {
@@ -277,7 +286,7 @@ function toolLogo(tool: string, gid: string, label?: string, color?: string) {
         </>
       );
     case 'acp': {
-      const fill = color && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(color.trim()) ? color.trim() : '#4f46e5';
+      const fill = safeBadgeColor(color) || '#4f46e5';
       const mono = label?.trim() ? acpMonogram(label) : null;
       return (
         <>
@@ -331,8 +340,9 @@ function toolLogo(tool: string, gid: string, label?: string, color?: string) {
         </>
       );
     default: {
-      // Unknown or future built-in AI agent id: render monogram tile instead of terminal icon
-      const fill = color && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(color.trim()) ? color.trim() : '#4f46e5';
+      // Unknown or future built-in AI agent id: render monogram tile consuming AgentInfo.color or --c-<id> token
+      const fallbackToken = /^[a-z0-9][a-z0-9_-]*$/.test(tool) ? `var(--c-${tool}, #4f46e5)` : '#4f46e5';
+      const fill = safeBadgeColor(color) || fallbackToken;
       const mono = acpMonogram(label || tool);
       return (
         <>

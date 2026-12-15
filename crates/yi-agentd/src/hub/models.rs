@@ -554,9 +554,7 @@ impl Hub {
         if let Some(slug) = agent_id.custom_acp_slug() {
             return Some(slug.to_string());
         }
-        agent_id
-            .to_tool_kind()
-            .and_then(|t| self.model_account(t, account_id))
+        self.accounts.resolve_id(agent_id, account_id)
     }
 
     /// The account a model list belongs to: `requested` (the active one when `None`); `None` = the system login.

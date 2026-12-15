@@ -9,7 +9,7 @@ import {
   subagentTabTaskId,
   type ParsedSubagentTab,
 } from './subagentTabPath';
-import type { ToolKind } from './types';
+import type { AgentId } from './types';
 import { isMobile } from './util';
 
 export {
@@ -25,7 +25,7 @@ export {
 export interface SubagentMeta {
   taskId: string;
   title: string;
-  tool?: ToolKind;
+  tool?: AgentId;
   status?: string;
   /** Parent tool call input carried as fallback when disk logs are missing or empty. */
   fallbackInput?: string;
@@ -257,7 +257,7 @@ export function openSubagentInspector(
   meta: {
     taskId: string;
     title?: string;
-    tool?: ToolKind;
+    tool?: AgentId;
     status?: string;
     fallbackInput?: string;
     fallbackOutput?: string;

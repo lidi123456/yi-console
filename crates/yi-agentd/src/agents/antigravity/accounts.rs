@@ -158,7 +158,7 @@ mod tests {
     use super::*;
     use crate::accounts::{test_manager, SaveAccountRequest};
     use crate::keyring::KeyringEntry;
-    use yi_proto::{agent_ids, AgentId, ApiKeyConfig};
+    use yi_proto::{AgentId, ApiKeyConfig};
 
     fn temp_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -173,7 +173,7 @@ mod tests {
     fn antigravity_api_key_resolves_isolated_with_gemini_method() {
         let (_t, base, home) = temp_dirs();
         let mgr = test_manager(base, home);
-        let agy = AgentId::builtin(agent_ids::ANTIGRAVITY);
+        let agy = AgentId::builtin(crate::agents::antigravity::ID);
         let view = mgr
             .save(SaveAccountRequest {
                 label: Some("AIza Key".into()),
@@ -203,7 +203,7 @@ mod tests {
         .unwrap();
 
         let mgr = test_manager(base, home);
-        let agy = AgentId::builtin(agent_ids::ANTIGRAVITY);
+        let agy = AgentId::builtin(crate::agents::antigravity::ID);
         let u1 = mgr.capture(&agy, None).unwrap();
         assert_eq!(u1.label, "u1@gmail.com");
 
@@ -235,7 +235,7 @@ mod tests {
     fn antigravity_parse_host_identity_handles_gemini_scoped_keyring() {
         let (_t, base, home) = temp_dirs();
         let mgr = test_manager(base, home);
-        let agy = AgentId::builtin(agent_ids::ANTIGRAVITY);
+        let agy = AgentId::builtin(crate::agents::antigravity::ID);
         let payload = serde_json::json!({
             "id_token_email": "alice@example.com",
             "auth_method": "consumer"

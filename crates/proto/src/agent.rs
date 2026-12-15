@@ -8,34 +8,8 @@ use std::fmt;
 /// Reserved non-AI session kind slugs that must never be constructed as an `AgentId`.
 pub const NON_AI_SESSION_SLUGS: [&str; 3] = ["shell", "files", "browser"];
 
-/// Well-known built-in AI agent ID constants.
-/// These are convenience constants only; `AgentId` itself is open so new agents can be registered
-/// without modifying `crates/proto`.
-pub mod agent_ids {
-    pub const CLAUDE: &str = "claude";
-    pub const CODEX: &str = "codex";
-    pub const CURSOR: &str = "cursor";
-    pub const KIRO: &str = "kiro";
-    pub const QODER: &str = "qoder";
-    pub const CODEBUDDY: &str = "codebuddy";
-    pub const ANTIGRAVITY: &str = "antigravity";
-    pub const OPENCODE: &str = "opencode";
-    pub const PI: &str = "pi";
-    pub const CUSTOM_ACP_PREFIX: &str = "acp:";
-
-    /// Ordered display list of built-in AI agents.
-    pub const BUILTIN_ALL: [&str; 9] = [
-        CLAUDE,
-        CODEX,
-        CURSOR,
-        KIRO,
-        QODER,
-        CODEBUDDY,
-        ANTIGRAVITY,
-        OPENCODE,
-        PI,
-    ];
-}
+/// Prefix for user-configured custom ACP agent identifiers (`"acp:<slug>"`).
+pub const CUSTOM_ACP_PREFIX: &str = "acp:";
 
 /// Validates a lowercase agent slug (`[a-z0-9_-]{1,64}`), matching `acp_agents::valid_id`.
 pub fn is_valid_agent_slug(slug: &str) -> bool {
@@ -62,7 +36,7 @@ impl AgentId {
         if s.is_empty() || s == "acp" || NON_AI_SESSION_SLUGS.contains(&s) {
             return Err("invalid agent id");
         }
-        if let Some(slug) = s.strip_prefix(agent_ids::CUSTOM_ACP_PREFIX) {
+        if let Some(slug) = s.strip_prefix(CUSTOM_ACP_PREFIX) {
             if !is_valid_agent_slug(slug) {
                 return Err("invalid custom ACP agent slug");
             }
@@ -80,7 +54,7 @@ impl AgentId {
         if !is_valid_agent_slug(slug) {
             return Err("invalid custom ACP agent slug");
         }
-        Ok(Self(format!("{}{slug}", agent_ids::CUSTOM_ACP_PREFIX)))
+        Ok(Self(format!("{CUSTOM_ACP_PREFIX}{slug}")))
     }
 
     /// Construct from a known-valid static built-in slug.
@@ -93,25 +67,28 @@ impl AgentId {
     }
 
     pub fn custom_acp_slug(&self) -> Option<&str> {
-        self.0.strip_prefix(agent_ids::CUSTOM_ACP_PREFIX)
+        self.0.strip_prefix(CUSTOM_ACP_PREFIX)
     }
 
     pub fn is_custom_acp(&self) -> bool {
         self.custom_acp_slug().is_some()
     }
 
-    /// Convert to legacy `(tool, acp_agent_id)` pair for v1 protocol and SQLite rollback compatibility.
+    /// Convert to legacy `(tool, acp_agent_id)` string pair for wire JSON and SQLite persistence.
+    ///
+    /// Contract:
+    /// - Known v1 built-in agents emit `(slug, None)`.
+    /// - Custom ACP agents emit `("acp", Some(slug))`.
+    /// - Newer open built-in agents not present in the frozen v1 `ToolKind` enum emit `(slug, None)`
+    ///   so v2.0+ daemons/clients and untyped v1 TypeScript UIs preserve the readable agent ID
+    ///   without corrupting it into bare `"acp"` (on rollback to a pre-v2 daemon, `store.rs` skips
+    ///   rows whose `"tool"` is absent from the old enum; legacy typed Rust v1 clients without
+    ///   `normalize_open_agent_object` do not support mixing newer open built-in agent sessions).
     pub fn to_legacy_pair(&self) -> (&str, Option<&str>) {
         match self.custom_acp_slug() {
             Some(slug) => ("acp", Some(slug)),
             None => (self.as_str(), None),
         }
-    }
-
-    /// Map back to a legacy `ToolKind`, falling back to `ToolKind::Acp` for open built-in IDs
-    /// that do not exist in the frozen v1 enum.
-    pub fn legacy_tool_kind_or_fallback(&self) -> ToolKind {
-        self.to_tool_kind().unwrap_or(ToolKind::Acp)
     }
 
     /// Parse from a legacy `(tool, acp_agent_id)` pair.
@@ -147,8 +124,10 @@ impl AgentId {
         }
     }
 
-    /// Map back to legacy `ToolKind`, falling back to `ToolKind::Acp` for future open built-in agents
-    /// not present in the closed v1 enum (for wire structs that still carry a legacy `tool` field).
+    /// Populate the in-memory legacy `tool: ToolKind` shadow field on `impl_agent_wire_compat!`
+    /// structs, falling back to `ToolKind::Acp` for open built-in agents not present in the frozen
+    /// v1 enum. On serialization, `overlay_open_agent_wire` always replaces wire JSON `"tool"` with
+    /// `to_legacy_pair().0`.
     pub fn legacy_tool_fallback(&self) -> ToolKind {
         self.to_tool_kind().unwrap_or(ToolKind::Acp)
     }
@@ -201,7 +180,7 @@ impl<'de> Deserialize<'de> for AgentId {
 }
 
 /// What a Yi Console session runs: either an AI Agent or a non-AI workspace utility.
-/// Serializes as a flat string (`"claude"`, `"acp:copilot"`, `"shell"`, `"files"`, `"browser"`).
+/// Serializes as a flat string (`"<agent>"`, `"acp:<slug>"`, `"shell"`, `"files"`, `"browser"`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SessionKind {
     Agent(AgentId),
@@ -334,9 +313,9 @@ pub struct PermissionModesSpec {
 pub enum BypassRestartPolicy {
     #[default]
     Never,
-    /// Restart only when entering `bypass` from a non-bypass launch (e.g. Claude).
+    /// Restart only when entering `bypass` from a non-bypass launch.
     OnEnter,
-    /// Restart whenever toggling into or out of `bypass` (e.g. Antigravity, OpenCode, custom ACP with bypass overrides).
+    /// Restart whenever toggling into or out of `bypass` (including custom ACP with bypass overrides).
     OnToggle,
 }
 
@@ -362,7 +341,7 @@ pub enum AgentAuthMode {
     None,
     /// Single-agent multi-account OAuth / API-key profiles (`agents.accounts.*`).
     Accounts,
-    /// Multi-provider credential store (`agents.accounts.providers.*`, e.g. OpenCode, Pi).
+    /// Multi-provider credential store (`agents.accounts.providers.*`).
     ProviderAuth,
 }
 
@@ -372,7 +351,7 @@ pub enum AgentAuthMode {
 pub struct HistoryCapability {
     #[serde(default)]
     pub supported: bool,
-    /// Can scan/list local history metadata from disk without the CLI installed (e.g. Cursor, Kiro).
+    /// Can scan/list local history metadata from disk without the CLI installed.
     #[serde(default)]
     pub local_listable: bool,
     /// Can read full conversation transcripts directly from local disk (used for offline preview & terminal handoff).
@@ -387,7 +366,7 @@ pub struct CompactCapability {
     /// Hide the raw `/compact` user message bubble when the agent emits structured `EventBody::Compact`.
     #[serde(default)]
     pub hide_user_bubble: bool,
-    /// Allow compacting indicator to remain active while session status transitions to `idle` (e.g. Kiro).
+    /// Allow compacting indicator to remain active while session status transitions to `idle`.
     #[serde(default)]
     pub allow_idle_active: bool,
 }
@@ -425,9 +404,9 @@ pub enum SessionUsageMode {
     /// Per-turn token breakdown (default).
     #[default]
     Tokens,
-    /// Billed in credits without per-turn token breakdown (e.g. Kiro, Qoder).
+    /// Billed in credits without per-turn token breakdown.
     Credits,
-    /// Agent does not report per-turn token or credit usage (e.g. Cursor).
+    /// Agent does not report per-turn token or credit usage.
     None,
 }
 
@@ -447,7 +426,7 @@ pub struct AgentCapabilities {
     pub mid_turn_steer: SteerCapability,
     #[serde(default)]
     pub effort: bool,
-    /// Supports dynamic per-model select options (e.g. Cursor Fast / Reasoning).
+    /// Supports dynamic per-model select options (e.g. Fast / Reasoning toggles).
     #[serde(default)]
     pub model_config: bool,
     /// Supports native session fork for side chats.
@@ -473,7 +452,7 @@ pub struct AgentCapabilities {
     pub slash_commands: SlashCommandCapability,
     #[serde(default)]
     pub update: UpdateCapability,
-    /// Template for "Continue in terminal" copy command, e.g. `"claude --resume {id}"`.
+    /// Template for "Continue in terminal" copy command, e.g. `"<cli> --resume {id}"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_cli_template: Option<String>,
     /// Optional i18n key / hint describing the native log format for cross-agent handoff.
@@ -482,7 +461,7 @@ pub struct AgentCapabilities {
     /// Supports `session.taskEvents` disk/subagent log replay.
     #[serde(default)]
     pub subagent_log_replay: bool,
-    /// Supports agent-native status line script lookup (e.g. Claude `~/.claude/settings.json`).
+    /// Supports agent-native status line script lookup from the agent's local settings file.
     #[serde(default)]
     pub native_statusline: bool,
 }
@@ -681,7 +660,7 @@ impl HandoffPayload {
         }
     }
 
-    /// Best-effort display string (`"claude"`, `"acp:copilot"`, or legacy `"acp"`).
+    /// Best-effort display string (`"<agent>"`, `"acp:<slug>"`, or legacy `"acp"`).
     pub fn agent_str(&self) -> &str {
         self.agent
             .as_ref()
@@ -860,5 +839,71 @@ pub(crate) fn canonical_session_kind_str(tool: ToolKind, acp_agent_id: Option<&s
     match SessionKind::from_tool_kind(tool, acp_agent_id) {
         Ok(k) => k.as_str().to_string(),
         Err(_) => tool.as_str().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Split source code into lowercase identifier/word tokens (handling snake_case and camelCase)
+    /// so short agent slugs such as `"pi"` match standalone words without false positives on
+    /// identifiers like `api`, `ApiKey`, `pick`, or `topic`.
+    fn identifier_words(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for chunk in src.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let lower_full = chunk.to_ascii_lowercase();
+            out.push(lower_full);
+            // Also split camelCase, acronym (`ACPClaude`, `PIAdapter`), and digit boundaries (`Claude2Dialect`).
+            let bytes = chunk.as_bytes();
+            let mut start = 0;
+            for i in 1..bytes.len() {
+                let prev = bytes[i - 1];
+                let cur = bytes[i];
+                let next_lower = i + 1 < bytes.len() && bytes[i + 1].is_ascii_lowercase();
+                let boundary = (cur.is_ascii_uppercase() && prev.is_ascii_lowercase())
+                    || (cur.is_ascii_uppercase() && prev.is_ascii_uppercase() && next_lower)
+                    || (cur.is_ascii_digit() != prev.is_ascii_digit());
+                if boundary {
+                    out.push(chunk[start..i].to_ascii_lowercase());
+                    start = i;
+                }
+            }
+            if start > 0 && start < bytes.len() {
+                out.push(chunk[start..].to_ascii_lowercase());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn agent_proto_contains_zero_concrete_agent_names() {
+        let src = include_str!("agent.rs").replace("\r\n", "\n");
+        let (prod, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .expect("agent.rs must have #[cfg(test)] mod tests");
+        assert!(prod.lines().count() > 600, "guard must cover full agent.rs production code");
+        assert!(
+            !prod.contains("agent_ids") && !prod.contains("BUILTIN_ALL"),
+            "agent.rs must not define hardcoded built-in agent ID lists"
+        );
+        let words = identifier_words(prod);
+        for forbidden in [
+            "claude",
+            "codex",
+            "cursor",
+            "kiro",
+            "qoder",
+            "codebuddy",
+            "antigravity",
+            "opencode",
+            "pi",
+        ] {
+            assert!(
+                !words.iter().any(|w| w == forbidden),
+                "crates/proto/src/agent.rs production code must not contain concrete agent name `{forbidden}`"
+            );
+        }
     }
 }

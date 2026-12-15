@@ -1,6 +1,7 @@
 //! Kiro CLI (`kiro-cli`) AI Agent implementation.
 
 pub(crate) mod accounts;
+pub(crate) mod history;
 pub(crate) mod probe;
 
 use crate::accounts::{
@@ -9,7 +10,7 @@ use crate::accounts::{
 };
 use crate::adapters::{AdapterCmd, StartSpec};
 use crate::agents::common::{
-    detect_builtin_info, inject_acp_mcp, is_safe_session_id, perm_spec, resolve_builtin_program,
+    detect_builtin_info, inject_acp_mcp, perm_spec, resolve_builtin_program,
     update_cap,
 };
 use crate::agents::{
@@ -25,6 +26,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use yi_proto::*;
 
+pub(crate) const ID: &str = "kiro";
+pub(crate) const BINARY_NAMES: &[&str] = &["kiro-cli"];
 const PERMS_STRUCTURED: &[&str] = &["default", "acceptEdits", "plan", "bypass"];
 const PERMS_TERMINAL: &[&str] = &["default", "bypass"];
 const REPO_SKILL_DIRS: &[&str] = &[".kiro/skills"];
@@ -37,9 +40,9 @@ pub struct KiroAgent {
 impl KiroAgent {
     pub fn new() -> Self {
         Self {
-            id: AgentId::builtin(agent_ids::KIRO),
+            id: AgentId::builtin(ID),
             model_policy: StandardModelPolicy {
-                agent: AgentId::builtin(agent_ids::KIRO),
+                agent: AgentId::builtin(ID),
                 effort: false,
             },
         }
@@ -112,19 +115,19 @@ impl AgentHistory for KiroAgent {
         ctx: &'a crate::history::HistoryListContext<'a>,
     ) -> BoxFuture<'a, crate::history::HistoryListContribution> {
         Box::pin(async move {
-            let has_local_dir = crate::history::kiro_cli_dir().is_dir();
+            let has_local_dir = history::kiro_cli_dir().is_dir();
             if has_local_dir {
                 let mut contrib = crate::history::list_indexed_files(
-                    agent_ids::KIRO,
+                    ID,
                     ctx,
-                    crate::history::scan_kiro_indexed,
+                    history::scan_kiro_indexed,
                 )
                 .await;
                 if !contrib.entries.is_empty() || ctx.opts.local_only || !ctx.opts.refresh {
                     return contrib;
                 }
                 if let Ok(p) = self.resolve_program(ctx.settings) {
-                    contrib.entries = crate::history::list_kiro(&p)
+                    contrib.entries = history::list_kiro(&p)
                         .await
                         .unwrap_or_default()
                         .into_iter()
@@ -135,7 +138,7 @@ impl AgentHistory for KiroAgent {
             } else if !ctx.opts.local_only {
                 let mut contrib = crate::history::HistoryListContribution::default();
                 if let Ok(p) = self.resolve_program(ctx.settings) {
-                    contrib.entries = crate::history::list_kiro(&p)
+                    contrib.entries = history::list_kiro(&p)
                         .await
                         .unwrap_or_default()
                         .into_iter()
@@ -159,11 +162,7 @@ impl AgentHistory for KiroAgent {
         .into())
     }
     fn session_file(&self, external_id: &str, _data_dir: Option<&Path>) -> Option<PathBuf> {
-        if !is_safe_session_id(external_id) {
-            return None;
-        }
-        let p = crate::history::kiro_cli_dir().join(format!("{external_id}.jsonl"));
-        p.is_file().then_some(p)
+        history::find_kiro_file(external_id)
     }
     fn has_user_messages(&self, _external_id: &str, file: Option<&Path>) -> bool {
         file.is_some_and(|p| crate::history::file_contains_needle(p, "\"kind\":\"Prompt\""))
@@ -341,7 +340,7 @@ impl AgentTerminal for KiroAgent {
                     run: run.clone(),
                 })
                 .collect();
-            let cands = tokio::task::spawn_blocking(move || crate::history::kiro_term_candidates(&pids))
+            let cands = tokio::task::spawn_blocking(move || history::kiro_term_candidates(&pids))
                 .await
                 .unwrap_or_default();
             crate::hub::terminal::match_runs_by_pid_lock(&mine, &cands)
@@ -422,7 +421,32 @@ impl AiAgent for KiroAgent {
     }
 
     fn binary_names(&self) -> &'static [&'static str] {
-        &["kiro-cli"]
+        BINARY_NAMES
+    }
+
+    fn native_memory_sources(
+        &self,
+        project_root: Option<&Path>,
+        home: &Path,
+    ) -> Vec<crate::agents::NativeMemorySource> {
+        let mut out = Vec::new();
+        if let Some(root) = project_root {
+            out.push(crate::agents::NativeMemorySource {
+                source: "kiro-project",
+                path: root.join(".kiro").join("steering"),
+                scope: MemoryScope::Project,
+                id_hint: None,
+                is_dir: true,
+            });
+        }
+        out.push(crate::agents::NativeMemorySource {
+            source: "kiro-global",
+            path: home.join(".kiro").join("steering"),
+            scope: MemoryScope::Global,
+            id_hint: None,
+            is_dir: true,
+        });
+        out
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {

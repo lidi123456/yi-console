@@ -1,7 +1,7 @@
 // Pure statistics, date-range, unit-formatting, multi-host merge, chart & heatmap helpers.
 // Kept free of DOM/React/i18n imports so Node unit tests can import it directly.
 
-import type { AcpAgentInfo, AgentInfo, Usage } from './types';
+import { offlineBuiltinAgentIds, type AcpAgentInfo, type AgentInfo, type Usage } from './types.ts';
 
 export type StatsRangePreset = 'today' | '7d' | '30d' | '90d' | '365d' | 'all' | 'custom';
 
@@ -119,15 +119,7 @@ export const ZERO_USAGE: Usage = {
 };
 
 export const TOOL_VAR: Record<string, string> = {
-  claude: 'var(--c-claude)',
-  codex: 'var(--c-codex)',
-  cursor: 'var(--c-cursor)',
-  kiro: 'var(--c-kiro)',
-  qoder: 'var(--c-qoder)',
-  codebuddy: 'var(--c-codebuddy)',
-  antigravity: 'var(--c-antigravity)',
-  opencode: 'var(--c-opencode)',
-  pi: 'var(--c-pi)',
+  ...Object.fromEntries(offlineBuiltinAgentIds().map((id) => [id, `var(--c-${id})`])),
   acp: 'var(--c-acp)',
   shell: 'var(--c-shell)',
 };
@@ -140,7 +132,8 @@ export function usageToolColor(key: string, acpAgents?: readonly AcpAgentInfo[],
     const agent = acpAgents?.find((a) => a.id === id);
     return agent?.color || 'var(--c-acp)';
   }
-  return TOOL_VAR[key] ?? 'var(--text-3)';
+  if (TOOL_VAR[key]) return TOOL_VAR[key];
+  return /^[a-z0-9][a-z0-9_-]*$/.test(key) ? `var(--c-${key}, var(--text-3))` : 'var(--text-3)';
 }
 
 export function tokensOf(u: Usage): number {

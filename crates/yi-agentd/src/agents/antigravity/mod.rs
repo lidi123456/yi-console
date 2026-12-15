@@ -1,6 +1,7 @@
 //! Google Antigravity CLI (`agy`) AI Agent implementation.
 
 pub(crate) mod accounts;
+pub(crate) mod history;
 pub(crate) mod probe;
 pub(crate) mod stats;
 
@@ -25,6 +26,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use yi_proto::*;
 
+pub(crate) const ID: &str = "antigravity";
+pub(crate) const BINARY_NAMES: &[&str] = &["agy"];
 const PERMS: &[&str] = &["default", "acceptEdits", "auto", "plan", "bypass"];
 const REPO_SKILL_DIRS: &[&str] = &[".agents/skills", ".agent/skills"];
 
@@ -36,9 +39,9 @@ pub struct AntigravityAgent {
 impl AntigravityAgent {
     pub fn new() -> Self {
         Self {
-            id: AgentId::builtin(agent_ids::ANTIGRAVITY),
+            id: AgentId::builtin(ID),
             model_policy: StandardModelPolicy {
-                agent: AgentId::builtin(agent_ids::ANTIGRAVITY),
+                agent: AgentId::builtin(ID),
                 effort: true,
             },
         }
@@ -112,14 +115,14 @@ impl AgentHistory for AntigravityAgent {
             let Ok(p) = self.resolve_program(ctx.settings) else {
                 return contrib;
             };
-            let agy_id = AgentId::builtin(agent_ids::ANTIGRAVITY);
+            let agy_id = AgentId::builtin(ID);
             let resolved = ctx.accounts.and_then(|a| a.resolve(&agy_id, None));
             let account_key = resolved
                 .as_ref()
                 .map(|r| r.id.clone())
                 .unwrap_or_else(|| "default".to_string());
             let cached_acp = ctx.store.and_then(|s| {
-                s.load_history_acp_cache(agent_ids::ANTIGRAVITY, &account_key)
+                s.load_history_acp_cache(ID, &account_key)
                     .ok()
                     .flatten()
             });
@@ -147,10 +150,14 @@ impl AgentHistory for AntigravityAgent {
                 let env = resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default();
                 let unset = resolved.as_ref().map(|r| r.env_unset.clone()).unwrap_or_default();
                 let auth_method = resolved.and_then(|r| r.auth_method);
+                let probe_args = crate::adapters::acp::AcpDialect::probe_args(
+                    &crate::adapters::acp::AntigravityDialect::new(),
+                );
                 if let Ok(entries) = crate::history::list_acp_singleflight(
-                    ToolKind::Antigravity,
+                    &self.id,
                     &account_key,
                     &p,
+                    &probe_args,
                     &env,
                     &unset,
                     auth_method.as_deref(),
@@ -372,7 +379,7 @@ impl AgentStatsSource for AntigravityAgent {
         &self,
         ctx: &crate::stats::LocalUsageContext<'_>,
     ) -> Option<crate::stats::LocalUsageBatch> {
-        stats::collect_usage(&crate::history::antigravity_brain_root(), ctx)
+        stats::collect_usage(&history::antigravity_brain_root(), ctx)
     }
 }
 
@@ -459,7 +466,39 @@ impl AiAgent for AntigravityAgent {
     }
 
     fn binary_names(&self) -> &'static [&'static str] {
-        &["agy"]
+        BINARY_NAMES
+    }
+
+    fn native_memory_sources(
+        &self,
+        project_root: Option<&Path>,
+        home: &Path,
+    ) -> Vec<crate::agents::NativeMemorySource> {
+        let mut out = Vec::new();
+        if let Some(root) = project_root {
+            out.push(crate::agents::NativeMemorySource {
+                source: "antigravity-project",
+                path: root.join(".agents").join("rules"),
+                scope: MemoryScope::Project,
+                id_hint: None,
+                is_dir: true,
+            });
+            out.push(crate::agents::NativeMemorySource {
+                source: "antigravity-project",
+                path: root.join("GEMINI.md"),
+                scope: MemoryScope::Project,
+                id_hint: Some("gemini-rules"),
+                is_dir: false,
+            });
+        }
+        out.push(crate::agents::NativeMemorySource {
+            source: "antigravity-global",
+            path: home.join(".gemini").join("GEMINI.md"),
+            scope: MemoryScope::Global,
+            id_hint: Some("gemini-global"),
+            is_dir: false,
+        });
+        out
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {

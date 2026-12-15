@@ -68,6 +68,7 @@ import {
   type AccountLoginUpdate,
   type AcpAgentInfo,
   type AgentCapabilities,
+  type AgentId,
   type AgentInfo,
   type BackgroundPrefs,
   type ClientSettings,
@@ -1653,11 +1654,11 @@ export function setHostAcpAgents(hostId: string, acpAgents: AcpAgentInfo[]) {
   }));
 }
 
-const accountListeners = new Set<(hostId: string, tool?: ToolKind) => void>();
+const accountListeners = new Set<(hostId: string, tool?: AgentId) => void>();
 const loginListeners = new Set<(hostId: string, upd: AccountLoginUpdate) => void>();
 const modelsUpdatedListeners = new Set<(hostId: string, agent?: string) => void>();
 
-export function onAccountsUpdated(fn: (hostId: string, tool?: ToolKind) => void): () => void {
+export function onAccountsUpdated(fn: (hostId: string, tool?: AgentId) => void): () => void {
   accountListeners.add(fn);
   return () => accountListeners.delete(fn);
 }
@@ -2762,7 +2763,7 @@ function onNotification(hostId: string, method: string, p: any) {
       break;
     case 'accounts.updated':
       redetectAgents(hostId).catch(() => {});
-      for (const fn of accountListeners) fn(hostId, (p?.agent ?? p?.tool) as ToolKind | undefined);
+      for (const fn of accountListeners) fn(hostId, (p?.agent ?? p?.tool) as AgentId | undefined);
       break;
     case 'browser.frame':
     case 'browser.status':

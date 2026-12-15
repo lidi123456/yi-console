@@ -667,19 +667,14 @@ impl Queued {
     }
 }
 
-/// Permission modes each AI agent supports (delegated to `AgentRegistry`, the single source of truth).
-pub fn permission_modes(tool: ToolKind, mode: SessionMode) -> &'static [&'static str] {
-    crate::agents::permission_modes_for_tool(tool, mode)
-}
-
-/// Resolve an inherited permission mode for a child session (review or side chat):
-/// keep the parent's mode when supported by the target tool, otherwise fall back to `"default"`.
-pub fn inherit_permission_mode(tool: ToolKind, mode: SessionMode, parent_mode: Option<&str>) -> String {
+/// Resolve an inherited permission mode for a child session (review, side chat, or worker):
+/// keep the parent's mode when supported by the target agent, otherwise fall back to `"default"`.
+pub fn inherit_permission_mode_from(supported: &[&str], parent_mode: Option<&str>) -> String {
     let want = parent_mode
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
-    if permission_modes(tool, mode).contains(&want) {
+    if supported.contains(&want) {
         want.to_string()
     } else {
         "default".to_string()
@@ -888,6 +883,22 @@ impl Hub {
         hub.collab.attach_hub(Arc::downgrade(&hub));
         hub.restore();
         hub
+    }
+
+    /// Permission modes supported by `agent_id` in `mode` (delegated to `self.agents`).
+    pub fn permission_modes_for(&self, agent_id: &AgentId, mode: SessionMode) -> &'static [&'static str] {
+        let settings = self.settings.read().unwrap().clone();
+        self.agents.permission_modes_for(agent_id, mode, &settings)
+    }
+
+    /// Resolve an inherited permission mode for `agent_id` from `parent_mode`.
+    pub fn inherit_permission_mode_for(
+        &self,
+        agent_id: &AgentId,
+        mode: SessionMode,
+        parent_mode: Option<&str>,
+    ) -> String {
+        inherit_permission_mode_from(self.permission_modes_for(agent_id, mode), parent_mode)
     }
 
     #[cfg(test)]
@@ -1695,7 +1706,7 @@ impl Hub {
             SessionKind::Files => (ToolKind::Files, None),
             SessionKind::Browser => (ToolKind::Browser, None),
             SessionKind::Agent(id) => (
-                id.legacy_tool_kind_or_fallback(),
+                id.legacy_tool_fallback(),
                 id.custom_acp_slug().map(str::to_string),
             ),
         };
@@ -2363,7 +2374,7 @@ impl Hub {
         let program = if let Some(ref a) = agent {
             a.resolve_program(&settings)?
         } else {
-            crate::tools::resolve(info.tool, &settings).ok_or_else(|| {
+            crate::tools::resolve_non_ai_program(&session_kind, &settings).ok_or_else(|| {
                 AppError::coded(
                     error_codes::NOT_FOUND,
                     "session.toolNotFound",
@@ -3244,7 +3255,7 @@ impl Hub {
                     .agents
                     .resolve_session(&i, &settings_now)
                     .map(|a| a.permission_modes(mode))
-                    .unwrap_or_else(|| permission_modes(cur.tool, mode));
+                    .unwrap_or(&[]);
                 i.external_id = next_external_id;
                 i.synced_users = synced_users;
                 i.mode = mode;
@@ -3428,7 +3439,7 @@ impl Hub {
                     .agents
                     .resolve_session(&i, &settings_now)
                     .map(|a| a.permission_modes(i.mode))
-                    .unwrap_or_else(|| permission_modes(i.tool, i.mode));
+                    .unwrap_or(&[]);
                 if !allowed_modes.contains(&mode) {
                     let label = i.session_kind_str();
                     return Err(AppError::unsupported(

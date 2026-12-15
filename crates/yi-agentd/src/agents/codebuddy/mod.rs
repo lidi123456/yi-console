@@ -1,6 +1,8 @@
 //! CodeBuddy Code (`codebuddy`) AI Agent implementation.
 
 pub(crate) mod accounts;
+pub(crate) mod history;
+pub(crate) mod dialect;
 pub(crate) mod probe;
 pub(crate) mod stats;
 
@@ -24,6 +26,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use yi_proto::*;
 
+pub(crate) const ID: &str = "codebuddy";
+pub(crate) const BINARY_NAMES: &[&str] = &["codebuddy", "cbc"];
 const PERMS: &[&str] = &["default", "acceptEdits", "plan", "bypass"];
 const REPO_SKILL_DIRS: &[&str] = &[".codebuddy/skills", ".agents/skills"];
 
@@ -35,9 +39,9 @@ pub struct CodebuddyAgent {
 impl CodebuddyAgent {
     pub fn new() -> Self {
         Self {
-            id: AgentId::builtin(agent_ids::CODEBUDDY),
+            id: AgentId::builtin(ID),
             model_policy: StandardModelPolicy {
-                agent: AgentId::builtin(agent_ids::CODEBUDDY),
+                agent: AgentId::builtin(ID),
                 effort: false,
             },
         }
@@ -117,9 +121,9 @@ impl AgentHistory for CodebuddyAgent {
                 return crate::history::HistoryListContribution::default();
             }
             crate::history::list_indexed_files(
-                agent_ids::CODEBUDDY,
+                ID,
                 ctx,
-                crate::history::scan_codebuddy_indexed,
+                history::scan_codebuddy_indexed,
             )
             .await
         })
@@ -128,7 +132,7 @@ impl AgentHistory for CodebuddyAgent {
         if !is_safe_session_id(external_id) {
             return false;
         }
-        let root = crate::history::codebuddy_root();
+        let root = history::codebuddy_root();
         let file = format!("{external_id}.jsonl");
         std::fs::read_dir(root)
             .into_iter()
@@ -147,7 +151,7 @@ impl AgentHistory for CodebuddyAgent {
         if !is_safe_session_id(external_id) {
             return None;
         }
-        crate::history::find_codebuddy_file(external_id)
+        history::find_codebuddy_file(external_id)
     }
     fn has_user_messages(&self, _external_id: &str, file: Option<&Path>) -> bool {
         file.is_some_and(|p| crate::history::file_contains_needle(p, "\"role\":\"user\""))
@@ -158,8 +162,9 @@ impl AgentHistory for CodebuddyAgent {
         info: &SessionInfo,
         keep_user_turns: usize,
     ) -> Option<String> {
-        crate::agents::common::jsonl_rewind::clone_truncated_native_history_for_tool(
-            ToolKind::Codebuddy,
+        crate::agents::common::jsonl_rewind::clone_truncated_native_history(
+            self,
+            crate::agents::common::jsonl_rewind::JsonlRewindFormat::FlatMessages,
             hub,
             info,
             keep_user_turns,
@@ -313,7 +318,7 @@ impl AgentStatsSource for CodebuddyAgent {
         ctx: &crate::stats::LocalUsageContext<'_>,
     ) -> Option<crate::stats::LocalUsageBatch> {
         crate::stats::collect_jsonl_roots(
-            &[crate::history::codebuddy_root()],
+            &[history::codebuddy_root()],
             stats::parse_codebuddy,
             ctx,
         )
@@ -377,7 +382,32 @@ impl AiAgent for CodebuddyAgent {
     }
 
     fn binary_names(&self) -> &'static [&'static str] {
-        &["codebuddy", "cbc"]
+        BINARY_NAMES
+    }
+
+    fn native_memory_sources(
+        &self,
+        project_root: Option<&Path>,
+        home: &Path,
+    ) -> Vec<crate::agents::NativeMemorySource> {
+        let mut out = Vec::new();
+        if let Some(root) = project_root {
+            out.push(crate::agents::NativeMemorySource {
+                source: "codebuddy-project",
+                path: root.join(".codebuddy").join("rules"),
+                scope: MemoryScope::Project,
+                id_hint: None,
+                is_dir: true,
+            });
+        }
+        out.push(crate::agents::NativeMemorySource {
+            source: "codebuddy-global",
+            path: home.join(".codebuddy").join("CODEBUDDY.md"),
+            scope: MemoryScope::Global,
+            id_hint: Some("codebuddy-global"),
+            is_dir: false,
+        });
+        out
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {
@@ -402,7 +432,7 @@ impl AiAgent for CodebuddyAgent {
             spec,
             em,
             rx,
-            Box::new(crate::adapters::acp::CodebuddyDialect::new()),
+            Box::new(dialect::CodebuddyDialect::new()),
         ));
     }
 

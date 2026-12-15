@@ -5,6 +5,22 @@ import type { ErrorDetail } from './rpcError';
 export type { ErrorDetail };
 
 export type ToolKind = 'claude' | 'codex' | 'cursor' | 'kiro' | 'qoder' | 'codebuddy' | 'antigravity' | 'opencode' | 'pi' | 'acp' | 'shell' | 'files' | 'browser';
+/**
+ * FROZEN v1 wire AI `ToolKind` values (mirrors `crates/proto::ToolKind` AI variants).
+ * Never add new built-in agents here: open v2 built-in agents travel exclusively via `AgentId`
+ * fields (`agents: [...]` / `agent: "<id>"`) and must NOT be projected into legacy `ToolKind[]`.
+ */
+export const LEGACY_V1_AI_TOOLS: readonly ToolKind[] = [
+  'claude',
+  'codex',
+  'cursor',
+  'kiro',
+  'qoder',
+  'codebuddy',
+  'antigravity',
+  'opencode',
+  'pi',
+];
 /** Canonical v2 AI Agent identifier (`"claude"`, `"codex"`, ..., or `"acp:<slug>"` for custom ACP agents). */
 export type AgentId = string;
 /** Canonical v2 session kind: either an AI `AgentId` or a non-AI workspace session (`shell` / `files` / `browser`). */
@@ -1838,6 +1854,60 @@ const OFFLINE_BUILTIN_CAPS: Record<string, AgentCapabilities> = {
 export function defaultCapabilitiesFor(id: string | null | undefined): AgentCapabilities {
   if (!id) return DEFAULT_AGENT_CAPS_EMPTY;
   return OFFLINE_BUILTIN_CAPS[id] ?? DEFAULT_AGENT_CAPS_EMPTY;
+}
+
+const NON_AI_KINDS = new Set<string>(['shell', 'files', 'browser']);
+
+/** Built-in AI agent IDs derived from `OFFLINE_BUILTIN_CAPS` (the single offline fallback table).
+ * Used only when a host is offline (`hello` absent) or a v1 daemon omits `hello.agents`. */
+export function offlineBuiltinAgentIds(
+  predicate?: (caps: AgentCapabilities, id: AgentId) => boolean,
+): AgentId[] {
+  const out: AgentId[] = [];
+  for (const [id, caps] of Object.entries(OFFLINE_BUILTIN_CAPS)) {
+    if (NON_AI_KINDS.has(id)) continue;
+    if (!predicate || predicate(caps, id)) out.push(id);
+  }
+  return out;
+}
+
+/** Resolve built-in AI agent IDs from live `hello.agents`, falling back to `OFFLINE_BUILTIN_CAPS`
+ * when disconnected or connected to a v1 daemon so offline remote cards never render blank. */
+export function resolveBuiltinAgentIds(
+  agents: readonly AgentInfo[] | undefined,
+  predicate?: (caps: AgentCapabilities, info?: AgentInfo) => boolean,
+): AgentId[] {
+  if (agents && agents.some((a) => !a.custom)) {
+    return agents
+      .filter((a) => !a.custom && (!predicate || predicate(a.capabilities, a)))
+      .map((a) => a.id);
+  }
+  return offlineBuiltinAgentIds((caps) => !predicate || predicate(caps, undefined));
+}
+
+/** Resolve human-readable label and accent color for any `AgentId` or session kind.
+ * Prefers live `AgentInfo.displayName` / `AgentInfo.color` from `hello.agents`, falling back
+ * to `TOOL_LABEL` and `var(--c-<id>, var(--c-acp))` (high-contrast in both light and dark modes)
+ * for offline or newly added built-in agents. */
+export function resolveAgentDisplay(
+  id: string,
+  agents?: readonly AgentInfo[],
+  acpAgents?: readonly Pick<AcpAgentInfo, 'id' | 'name' | 'color'>[],
+): { label: string; color: string } {
+  const live = agents?.find((a) => a.id === id);
+  if (id.startsWith('acp:')) {
+    const slug = id.slice(4);
+    const acp = acpAgents?.find((a) => a.id === slug);
+    return {
+      label: live?.displayName || acp?.name || slug || TOOL_LABEL.acp,
+      color: live?.color || acp?.color || 'var(--c-acp)',
+    };
+  }
+  const label = live?.displayName || (TOOL_LABEL as Record<string, string>)[id] || id;
+  const color =
+    live?.color ||
+    (id && /^[a-z0-9][a-z0-9_-]*$/.test(id) ? `var(--c-${id}, var(--c-acp))` : 'var(--c-acp)');
+  return { label, color };
 }
 
 /** Resolve live `AgentCapabilities` from `hello.agents` with safe offline fallback. */

@@ -11,13 +11,13 @@ pub(crate) async fn probe(
     penv: &ProbeEnv,
     want_quota: bool,
 ) -> Result<Probe> {
-    let program = crate::tools::resolve(ToolKind::Claude, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::CLAUDE))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::claude::ID, crate::agents::claude::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::claude::ID))?;
     let mut out = Probe::default();
     let mut account = Value::Null;
     let init = json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}});
     converse_env(
-        agent_ids::CLAUDE,
+        crate::agents::claude::ID,
         &program,
         penv,
         &["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],

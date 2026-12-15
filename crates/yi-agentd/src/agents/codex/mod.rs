@@ -1,6 +1,7 @@
 //! OpenAI Codex (`codex`) AI Agent implementation.
 
 pub(crate) mod accounts;
+pub(crate) mod history;
 pub mod adapter;
 pub(crate) mod probe;
 pub(crate) mod stats;
@@ -27,7 +28,38 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use yi_proto::*;
 
+pub(crate) const ID: &str = "codex";
+pub(crate) const BINARY_NAMES: &[&str] = &["codex"];
 const PERMS_STRUCTURED: &[&str] = &["default", "acceptEdits", "auto", "plan", "bypass"];
+
+static NO_DAEMON_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>,
+> = std::sync::OnceLock::new();
+
+/// Whether terminal-mode Codex needs `--no-daemon`. Newer Codex's interactive UI connects to a
+/// shared background service by default, which keeps holding the session after exit so chat mode
+/// later fails with "already has an active writer". Older versions don't recognize the flag, so
+/// probe `--help` once per executable path.
+fn codex_no_daemon(p: &Path) -> bool {
+    let cache = NO_DAEMON_CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap().get(p) {
+        return *v;
+    }
+    let mut cmd = crate::adapters::std_command(p, &["--help".to_string()]);
+    cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Some(out) = crate::tools::run_with_timeout(&mut cmd, std::time::Duration::from_secs(8))
+    else {
+        return false;
+    };
+    let v = String::from_utf8_lossy(&out).contains("--no-daemon");
+    cache.lock().unwrap().insert(p.to_path_buf(), v);
+    v
+}
 const PERMS_TERMINAL: &[&str] = &["default", "auto", "plan", "bypass"];
 
 pub struct CodexAgent {
@@ -38,9 +70,9 @@ pub struct CodexAgent {
 impl CodexAgent {
     pub fn new() -> Self {
         Self {
-            id: AgentId::builtin(agent_ids::CODEX),
+            id: AgentId::builtin(ID),
             model_policy: StandardModelPolicy {
-                agent: AgentId::builtin(agent_ids::CODEX),
+                agent: AgentId::builtin(ID),
                 effort: true,
             },
         }
@@ -128,32 +160,32 @@ impl AgentHistory for CodexAgent {
         ctx: &'a crate::history::HistoryListContext<'a>,
     ) -> BoxFuture<'a, crate::history::HistoryListContribution> {
         Box::pin(crate::history::list_indexed_files(
-            agent_ids::CODEX,
+            ID,
             ctx,
-            crate::history::scan_codex_indexed,
+            history::scan_codex_indexed,
         ))
     }
     fn session_exists(&self, external_id: &str, data_dir: Option<&Path>) -> bool {
         match data_dir {
-            Some(dir) => crate::history::find_codex_file_in(&dir.join("sessions"), external_id).is_some(),
-            None => crate::history::find_codex_file_in(&crate::history::codex_root(), external_id).is_some(),
+            Some(dir) => history::find_codex_file_in(&dir.join("sessions"), external_id).is_some(),
+            None => history::find_codex_file_in(&history::codex_root(), external_id).is_some(),
         }
     }
     fn read_offline(&self, external_id: &str, data_dir: Option<&Path>) -> Result<Vec<EventBody>> {
         let p = self
             .session_file(external_id, data_dir)
             .ok_or_else(|| crate::history::session_not_found("Codex", external_id))?;
-        crate::history::read_codex_limited(&p, None).map(|(evs, _)| evs)
+        history::read_codex_limited(&p, None).map(|(evs, _)| evs)
     }
     fn read_limited(
         &self,
         external_id: &str,
         max_events: Option<usize>,
     ) -> Result<(Vec<EventBody>, bool, Option<u64>)> {
-        let p = crate::history::find_codex_file(external_id)
+        let p = history::find_codex_file(external_id)
             .ok_or_else(|| crate::history::session_not_found("Codex", external_id))?;
         let size = std::fs::metadata(&p).ok().map(|m| m.len());
-        let (evs, truncated) = crate::history::read_codex_limited(&p, max_events)?;
+        let (evs, truncated) = history::read_codex_limited(&p, max_events)?;
         Ok((evs, truncated, size))
     }
     fn session_file(&self, external_id: &str, data_dir: Option<&Path>) -> Option<PathBuf> {
@@ -161,11 +193,11 @@ impl AgentHistory for CodexAgent {
             return None;
         }
         if let Some(dir) = data_dir {
-            if let Some(p) = crate::history::find_codex_file_in(&dir.join("sessions"), external_id) {
+            if let Some(p) = history::find_codex_file_in(&dir.join("sessions"), external_id) {
                 return Some(p);
             }
         }
-        crate::history::find_codex_file(external_id)
+        history::find_codex_file(external_id)
     }
     fn has_user_messages(&self, external_id: &str, _file: Option<&Path>) -> bool {
         self.read_offline(external_id, None)
@@ -178,8 +210,9 @@ impl AgentHistory for CodexAgent {
         info: &SessionInfo,
         keep_user_turns: usize,
     ) -> Option<String> {
-        crate::agents::common::jsonl_rewind::clone_truncated_native_history_for_tool(
-            ToolKind::Codex,
+        crate::agents::common::jsonl_rewind::clone_truncated_native_history(
+            self,
+            crate::agents::common::jsonl_rewind::JsonlRewindFormat::RolloutEvents,
             hub,
             info,
             keep_user_turns,
@@ -372,7 +405,7 @@ impl AgentTerminal for CodexAgent {
                 })
                 .collect();
             let since = ctx.own_runs.iter().map(|r| r.start).min().unwrap_or(0) - 60_000;
-            let cands = tokio::task::spawn_blocking(move || crate::history::codex_term_candidates(since))
+            let cands = tokio::task::spawn_blocking(move || history::codex_term_candidates(since))
                 .await
                 .unwrap_or_default();
             let all: Vec<RunRef> = mine.into_iter().chain(ctx.other_runs.iter().cloned()).collect();
@@ -471,7 +504,7 @@ impl AgentStatsSource for CodexAgent {
         &self,
         ctx: &crate::stats::LocalUsageContext<'_>,
     ) -> Option<crate::stats::LocalUsageBatch> {
-        crate::stats::collect_jsonl_roots(&crate::history::codex_roots(), stats::parse_codex, ctx)
+        crate::stats::collect_jsonl_roots(&history::codex_roots(), stats::parse_codex, ctx)
     }
 }
 
@@ -492,8 +525,8 @@ impl AgentSubagentLog for CodexAgent {
         _output_file: Option<&str>,
         max_events: usize,
     ) -> Option<crate::history::SubagentDiskLog> {
-        let path = crate::history::find_codex_subagent_file(data_dir, task_id)?;
-        crate::history::read_codex_subagent_log(&path, max_events).ok()
+        let path = history::find_codex_subagent_file(data_dir, task_id)?;
+        history::read_codex_subagent_log(&path, max_events).ok()
     }
 }
 
@@ -557,7 +590,21 @@ impl AiAgent for CodexAgent {
     }
 
     fn binary_names(&self) -> &'static [&'static str] {
-        &["codex"]
+        BINARY_NAMES
+    }
+
+    fn native_memory_sources(
+        &self,
+        _project_root: Option<&Path>,
+        home: &Path,
+    ) -> Vec<crate::agents::NativeMemorySource> {
+        vec![crate::agents::NativeMemorySource {
+            source: "codex-global",
+            path: home.join(".codex").join("AGENTS.md"),
+            scope: MemoryScope::Global,
+            id_hint: Some("codex-global"),
+            is_dir: false,
+        }]
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {
@@ -582,6 +629,12 @@ impl AiAgent for CodexAgent {
         vec![]
     }
 
+    fn forget_probes(&self) {
+        if let Some(c) = NO_DAEMON_CACHE.get() {
+            c.lock().unwrap().clear();
+        }
+    }
+
     fn prepare_launch(&self, ctx: &mut LaunchContext<'_>) -> Result<()> {
         if let Some(ext_id) = ctx.resume.as_deref() {
             if let Err(e) = accounts::sync_codex_rollout_provider(
@@ -592,7 +645,7 @@ impl AiAgent for CodexAgent {
                 crate::warn!("failed to sync Codex session provider {ext_id}: {e:#}");
             }
         }
-        if ctx.info.mode == SessionMode::Terminal && crate::tools::codex_no_daemon(ctx.program) {
+        if ctx.info.mode == SessionMode::Terminal && codex_no_daemon(ctx.program) {
             ctx.extra_args.push("--no-daemon".into());
         }
         Ok(())

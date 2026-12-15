@@ -1,4 +1,4 @@
-import { type HistoryEntry, type HistoryListResponse, type ToolKind } from './types';
+import { type AgentId, type HistoryEntry, type HistoryListResponse } from './types';
 import { rpc } from './transport';
 
 export {
@@ -6,10 +6,9 @@ export {
   filterHistoryEntries,
   formatFileSize,
   groupHistoryByProject,
-  HISTORY_TOOLS,
-  LOCAL_HISTORY_TOOLS,
   mergeHistoryWithLiveSessions,
   normDir,
+  resolveHistoryAgents,
   underDir,
   type FilterHistoryOpts,
   type HistoryRange,
@@ -39,7 +38,7 @@ export function clearHostHistoryCache(hostId: string) {
 
 export interface FetchHostHistoryOpts {
   hostId: string;
-  tools: ToolKind[];
+  tools: AgentId[];
   cwd?: string;
   sinceMs?: number;
   includeNoise?: boolean;
@@ -47,9 +46,9 @@ export interface FetchHostHistoryOpts {
   cachedFirst?: boolean;
   localOnly?: boolean;
   isAlive: () => boolean;
-  onToolDone: (tool: ToolKind, res: HistoryListResponse) => void;
-  onSyncChange: (tool: ToolKind, syncing: boolean) => void;
-  onToolError: (tool: ToolKind, err: unknown) => void;
+  onToolDone: (tool: AgentId, res: HistoryListResponse) => void;
+  onSyncChange: (tool: AgentId, syncing: boolean) => void;
+  onToolError: (tool: AgentId, err: unknown) => void;
 }
 
 function normalizeListResponse(raw: HistoryListResponse | HistoryEntry[]): HistoryListResponse {

@@ -74,7 +74,7 @@ impl CollabManager {
             .map_err(|msg| anyhow!(msg))?;
         let base_cwd = checked_cwd.to_string_lossy().into_owned();
 
-        let (agent_id, tool_kind, acp_agent_id, perm_mode) = resolve_worker_agent_and_perm(
+        let (agent_id, perm_mode) = resolve_worker_agent_and_perm(
             hub,
             caller,
             input.agent.as_deref(),
@@ -172,8 +172,7 @@ impl CollabManager {
             &task,
             &worker_meta,
             parent_for_worker,
-            tool_kind,
-            acp_agent_id,
+            &agent_id,
             perm_mode,
             input.workspace_mode == CollabWorkspaceMode::Worktree,
             effective_base,
@@ -291,7 +290,7 @@ impl CollabManager {
         let requested_agent = input.agent.as_deref().unwrap_or(initial_task.agent.as_str());
         // Preserve the task's original `permission_mode` across retries so down-scoped tasks
         // never silently elevate to the caller's maximum ceiling on retry.
-        let (agent_id, tool_kind, acp_agent_id, perm_mode) = resolve_worker_agent_and_perm(
+        let (agent_id, perm_mode) = resolve_worker_agent_and_perm(
             hub,
             caller,
             Some(requested_agent),
@@ -443,8 +442,7 @@ impl CollabManager {
             &launch_task,
             &worker_meta,
             parent_for_worker,
-            tool_kind,
-            acp_agent_id,
+            &agent_id,
             perm_mode,
             need_new_worktree,
             effective_base,
@@ -706,8 +704,7 @@ impl CollabManager {
         task: &CollabTask,
         worker_meta: &CollabWorkerMeta,
         parent_id: Option<String>,
-        tool_kind: ToolKind,
-        acp_agent_id: Option<String>,
+        agent_id: &AgentId,
         permission_mode: Option<String>,
         create_worktree: bool,
         worktree_base: Option<String>,
@@ -716,16 +713,14 @@ impl CollabManager {
         let system_prompt = build_worker_system_prompt(task, worker_meta);
         let account_id = caller
             .bound_session(hub)
-            .filter(|anchor| {
-                anchor.tool == tool_kind
-                    && (tool_kind != ToolKind::Acp || anchor.acp_agent_id == acp_agent_id)
-            })
+            .filter(|anchor| anchor.agent_id().as_ref() == Some(agent_id))
             .and_then(|anchor| anchor.account_id);
+        let (legacy_tool, legacy_acp) = agent_id.to_legacy_pair();
 
         hub.create(CreateParams {
-            agent: Some(task.agent.clone()),
-            tool: tool_kind.as_str().to_string(),
-            acp_agent_id,
+            agent: Some(agent_id.as_str().to_string()),
+            tool: legacy_tool.to_string(),
+            acp_agent_id: legacy_acp.map(str::to_string),
             mode: Some(SessionMode::Structured),
             cwd: task.base_cwd.clone(),
             title: Some(task.title.clone()),
@@ -775,7 +770,7 @@ fn resolve_worker_agent_and_perm(
     requested_agent: Option<&str>,
     requested_perm: Option<&str>,
     read_only: bool,
-) -> Result<(AgentId, ToolKind, Option<String>, Option<String>)> {
+) -> Result<(AgentId, Option<String>)> {
     let settings = hub.settings.read().unwrap().clone();
     let anchor = caller.bound_session(hub);
     let agent_id = if let Some(raw) = requested_agent.map(str::trim).filter(|s| !s.is_empty()) {
@@ -792,9 +787,6 @@ fn resolve_worker_agent_and_perm(
         .agents
         .resolve(&agent_id, &settings)
         .ok_or_else(|| anyhow!("Unknown or unconfigured AI agent: `{agent_id}`"))?;
-    let (tool_kind, acp_agent_id) = agent_id
-        .to_tool_pair()
-        .ok_or_else(|| anyhow!("Agent `{agent_id}` is not runnable on this host"))?;
     let supported_modes = agent.permission_modes(SessionMode::Structured);
 
     // Clamp delegation ceiling against both caller policy AND bound anchor session (when present).
@@ -834,12 +826,11 @@ fn resolve_worker_agent_and_perm(
         }
         Some(raw_mode.to_string())
     } else {
-        Some(crate::hub::inherit_permission_mode(
-            tool_kind,
-            SessionMode::Structured,
+        Some(crate::hub::inherit_permission_mode_from(
+            supported_modes,
             Some(effective_ceiling),
         ))
     };
 
-    Ok((agent_id, tool_kind, acp_agent_id, perm_mode))
+    Ok((agent_id, perm_mode))
 }

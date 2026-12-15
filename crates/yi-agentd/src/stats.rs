@@ -930,35 +930,12 @@ mod tests {
             prod.lines().count() > 850,
             "stats.rs guard must cover full production code past inline test helpers"
         );
-        for forbidden in [
-            "ToolKind::",
-            "agent_ids::",
-            "parse_claude",
-            "parse_codex",
-            "parse_qoder",
-            "parse_codebuddy",
-            "parse_antigravity",
-            "parse_pi",
-            "read_opencode",
-            "qoder_session_usage",
-            "codebuddy_session_usage",
-            "collect_antigravity_usage",
-            "collect_opencode_usage",
-            "\"claude\"",
-            "\"codex\"",
-            "\"cursor\"",
-            "\"kiro\"",
-            "\"qoder\"",
-            "\"codebuddy\"",
-            "\"antigravity\"",
-            "\"opencode\"",
-            "\"pi\"",
-        ] {
-            assert!(
-                !prod.contains(forbidden),
-                "stats.rs production code must not contain concrete agent reference `{forbidden}`"
-            );
-        }
+        crate::agents::arch_guards::assert_zero_concrete_agents(
+            "stats.rs",
+            prod,
+            &["ToolKind::", "agent_ids::"],
+            &[],
+        );
     }
 
     #[test]

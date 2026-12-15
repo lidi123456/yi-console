@@ -1,7 +1,8 @@
 #![allow(unused_imports)]
 use super::antigravity::*;
 use super::cursor::*;
-use super::dialect::{CodebuddyDialect, CodebuddyState, DefaultDialect};
+use super::dialect::DefaultDialect;
+use crate::agents::codebuddy::dialect::{CodebuddyDialect, CodebuddyState};
 use super::dispatch::*;
 use super::elicitation::*;
 use super::generic::*;
@@ -30,7 +31,8 @@ use harness::{
 mod harness {
     use super::super::antigravity::{self, AgyRefreshBatch, AgyRefreshRequest, AgyState, AntigravityDialect};
     use super::super::cursor::{self, CursorDialect, CursorState};
-    use super::super::dialect::{AcpDialect, CodebuddyDialect, CodebuddyState, DefaultDialect};
+    use super::super::dialect::{AcpDialect, DefaultDialect};
+    use crate::agents::codebuddy::dialect::{CodebuddyDialect, CodebuddyState};
     use super::super::dispatch;
     use super::super::elicitation::PendingElicit;
     use super::super::generic::{self, GenericAcpDialect, GenericState};
@@ -43,7 +45,7 @@ mod harness {
     use serde_json::Value;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
-    use yi_proto::{ToolKind, Usage};
+    use yi_proto::{AgentId, ToolKind, Usage};
 
     /// Test-only composite harness pairing pure generic `super::State` fields with concrete
     /// provider dialect states. Every dispatch helper (`handle`, `update`, `prompt`, `chunk`,
@@ -103,6 +105,7 @@ mod harness {
         pub(super) compacting: Option<i64>,
         pub(super) compact_manual: bool,
         pub(super) muted_tools: HashSet<String>,
+        pub(super) agent: Option<AgentId>,
         pub(super) tool: Option<ToolKind>,
         pub(super) cwd: PathBuf,
         pub(super) config_dir: Option<PathBuf>,
@@ -156,6 +159,7 @@ mod harness {
                 compacting: self.compacting,
                 compact_manual: self.compact_manual,
                 muted_tools: std::mem::take(&mut self.muted_tools),
+                agent: self.agent.take(),
                 tool: self.tool,
                 cwd: std::mem::take(&mut self.cwd),
                 config_dir: self.config_dir.take(),
@@ -208,6 +212,7 @@ mod harness {
             self.compacting = c.compacting;
             self.compact_manual = c.compact_manual;
             self.muted_tools = c.muted_tools;
+            self.agent = c.agent;
             self.tool = c.tool;
             self.cwd = c.cwd;
             self.config_dir = c.config_dir;
@@ -360,11 +365,14 @@ mod harness {
     }
 
     pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
-        let tool = st.tool;
+        let agent = st
+            .agent
+            .clone()
+            .or_else(|| st.tool.and_then(|t| AgentId::from_tool_kind(t, None)));
         let cwd = st.cwd.clone();
         let config_dir = st.config_dir.clone();
         st.with_dialect(None, |core, dialect| {
-            dispatch::update_with(core, tool, &cwd, config_dir.as_deref(), em, u, dialect);
+            dispatch::update_with(core, agent.as_ref(), &cwd, config_dir.as_deref(), em, u, dialect);
         });
     }
 
@@ -948,7 +956,7 @@ fn qoder_wakeup_reopens_and_settles() {
         };
     let spec = StartSpec {
         tool: ToolKind::Qoder,
-        agent: Some(yi_proto::AgentId::builtin(yi_proto::agent_ids::QODER)),
+        agent: Some(yi_proto::AgentId::builtin("qoder")),
         ..model_config_tests::agy_test_spec()
     };
     let note = |u: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":u}});
@@ -1010,7 +1018,7 @@ fn qoder_wakeup_ignores_stale_tools_late_terminals_and_new_user_turns() {
         };
     let spec = StartSpec {
         tool: ToolKind::Qoder,
-        agent: Some(yi_proto::AgentId::builtin(yi_proto::agent_ids::QODER)),
+        agent: Some(yi_proto::AgentId::builtin("qoder")),
         ..model_config_tests::agy_test_spec()
     };
     let note = |u: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":u}});
@@ -1061,7 +1069,7 @@ fn qoder_wakeup_approval_refreshes_quiet_window() {
         };
     let spec = StartSpec {
         tool: ToolKind::Qoder,
-        agent: Some(yi_proto::AgentId::builtin(yi_proto::agent_ids::QODER)),
+        agent: Some(yi_proto::AgentId::builtin("qoder")),
         ..model_config_tests::agy_test_spec()
     };
     let note = |u: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":u}});
@@ -1306,7 +1314,7 @@ mod model_config_tests {
     #[allow(unused_imports)]
     use super::super::qoder::*;
     #[allow(unused_imports)]
-    use super::super::dialect::CodebuddyState;
+    use crate::agents::codebuddy::dialect::CodebuddyState;
     #[allow(unused_imports)]
     use super::super::*;
     #[allow(unused_imports)]
@@ -1386,7 +1394,7 @@ mod model_config_tests {
 
     fn cursor_spec(model: &str) -> StartSpec {
         StartSpec {
-            agent: Some(AgentId::builtin(agent_ids::CURSOR)),
+            agent: Some(AgentId::builtin("cursor")),
             tool: ToolKind::Cursor, mode: SessionMode::Structured, cwd: "/tmp".into(), resume: None, replay: false,
             replay_skip: 0, model: Some(model.into()), effort: None, model_config_options: vec![],
             permission_mode: "default".into(), command: None, program: "cursor-agent".into(), extra_args: vec![],
@@ -1491,7 +1499,7 @@ mod model_config_tests {
     #[test]
     fn a_rejected_model_switch_puts_the_session_back_on_the_tools_model() {
         let (hub, em, _rx) = crate::hub::test_emitter();
-        let spec = StartSpec { agent: Some(AgentId::builtin(agent_ids::KIRO)), tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), display_name: "Kiro".into(), sample_process_tree: true, ..cursor_spec("") };
+        let spec = StartSpec { agent: Some(AgentId::builtin("kiro")), tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), display_name: "Kiro".into(), sample_process_tree: true, ..cursor_spec("") };
         let mut st = State { session_id: Some("ext".into()), model_current: Some("claude-old".into()), ..Default::default() };
         // The hub already recorded the user's pick before the process answers
         em.model("claude-new");
@@ -1578,7 +1586,7 @@ mod model_config_tests {
     }
 
     pub(super) fn kiro_spec() -> StartSpec {
-        StartSpec { agent: Some(AgentId::builtin(agent_ids::KIRO)), tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), display_name: "Kiro".into(), sample_process_tree: true, ..cursor_spec("") }
+        StartSpec { agent: Some(AgentId::builtin("kiro")), tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), display_name: "Kiro".into(), sample_process_tree: true, ..cursor_spec("") }
     }
 
     #[test]
@@ -1742,8 +1750,8 @@ mod model_config_tests {
         st.cursor.config_queue = vec![("fast".into(), "true".into()), ("reasoning".into(), "ultra".into())];
         assert!(next_config(&mut st).is_none());
         assert!(!config_pending(&st));
-        assert_eq!(client_capabilities(ToolKind::Cursor)["_meta"]["parameterizedModelPicker"], true);
-        assert!(client_capabilities(ToolKind::Kiro).get("_meta").is_none());
+        assert_eq!(CursorDialect::new().client_capabilities()["_meta"]["parameterizedModelPicker"], true);
+        assert!(KiroDialect::new().client_capabilities().get("_meta").is_none());
     }
 
     #[test]
@@ -1884,7 +1892,7 @@ mod model_config_tests {
             ..Default::default()
         };
         let mut sp = StartSpec {
-            agent: Some(AgentId::builtin(agent_ids::ANTIGRAVITY)),
+            agent: Some(AgentId::builtin("antigravity")),
             tool: ToolKind::Antigravity,
             mode: SessionMode::Structured,
             cwd: std::path::PathBuf::from("."),
@@ -2117,7 +2125,7 @@ mod model_config_tests {
 
     pub(super) fn agy_test_spec() -> StartSpec {
         StartSpec {
-            agent: Some(AgentId::builtin(agent_ids::ANTIGRAVITY)),
+            agent: Some(AgentId::builtin("antigravity")),
             tool: ToolKind::Antigravity,
             mode: SessionMode::Structured,
             cwd: "/tmp".into(),
@@ -2171,9 +2179,9 @@ mod model_config_tests {
     #[test]
     fn antigravity_bypass_skips_permissions() {
         let mut spec = agy_test_spec();
-        assert!(!build_args(&spec).contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!AntigravityDialect::new().build_args(&spec).contains(&"--dangerously-skip-permissions".to_string()));
         spec.permission_mode = "bypass".into();
-        assert_eq!(build_args(&spec), vec!["acp", "--dangerously-skip-permissions"]);
+        assert_eq!(AntigravityDialect::new().build_args(&spec), vec!["acp", "--dangerously-skip-permissions"]);
     }
 
     #[test]
@@ -2788,9 +2796,9 @@ mod model_config_tests {
 
     #[test]
     fn antigravity_elicitation_ask_question_and_answers() {
-        assert_eq!(client_capabilities(ToolKind::Antigravity)["elicitation"]["form"], json!({}));
-        assert!(client_capabilities(ToolKind::Cursor).get("elicitation").is_none());
-        assert!(client_capabilities(ToolKind::Kiro).get("elicitation").is_none());
+        assert_eq!(AntigravityDialect::new().client_capabilities()["elicitation"]["form"], json!({}));
+        assert!(CursorDialect::new().client_capabilities().get("elicitation").is_none());
+        assert!(KiroDialect::new().client_capabilities().get("elicitation").is_none());
 
         let (hub, em, _rx) = crate::hub::test_emitter();
         let spec = agy_test_spec();
@@ -6242,7 +6250,7 @@ mod model_config_tests {
     fn opencode_v2_config_options_models_modes_and_usage() {
         let (hub, em, _rx) = crate::hub::test_emitter();
         let spec = StartSpec {
-            agent: Some(AgentId::builtin(agent_ids::OPENCODE)),
+            agent: Some(AgentId::builtin("opencode")),
             tool: ToolKind::Opencode,
             mode: SessionMode::Structured,
             cwd: PathBuf::from("/tmp/repo"),
@@ -6520,7 +6528,7 @@ mod model_config_tests {
         hub.set_effort("s", "xhigh").unwrap();
 
         let spec = StartSpec {
-            agent: Some(AgentId::builtin(agent_ids::OPENCODE)),
+            agent: Some(AgentId::builtin("opencode")),
             tool: ToolKind::Opencode,
             mode: SessionMode::Structured,
             cwd: PathBuf::from("/tmp/repo"),
@@ -7751,28 +7759,27 @@ mod model_config_tests {
             "opencode_",
             "generic_",
         ];
-        for file in ["mod.rs", "dispatch.rs"] {
+        for file in ["mod.rs", "dispatch.rs", "dialect.rs"] {
             let raw = std::fs::read_to_string(dir.join(file)).expect("read acp core source");
+            let normalized = raw.replace("\r\n", "\n");
             // In mod.rs, skip the top module declarations and public re-export header (before `use super::`).
             let body = if file == "mod.rs" {
-                let idx = raw
+                let idx = normalized
                     .find("use super::{")
                     .expect("expected implementation imports in adapters/acp/mod.rs");
-                &raw[idx..]
+                &normalized[idx..]
             } else {
-                raw.as_str()
+                normalized
+                    .split_once("\n#[cfg(test)]\nmod tests")
+                    .map(|(p, _)| p)
+                    .unwrap_or(normalized.as_str())
             };
-            let code: String = body
-                .lines()
-                .map(|line| line.split("//").next().unwrap_or(""))
-                .collect::<Vec<_>>()
-                .join("\n");
-            for needle in forbidden {
-                assert!(
-                    !code.contains(needle),
-                    "adapters/acp/{file} must not reference concrete agent symbol `{needle}`; move it behind AcpDialect"
-                );
-            }
+            crate::agents::arch_guards::assert_zero_concrete_agents(
+                &format!("adapters/acp/{file}"),
+                body,
+                &forbidden,
+                &[],
+            );
         }
     }
 }

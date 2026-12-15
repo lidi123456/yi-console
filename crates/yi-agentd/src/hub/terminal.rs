@@ -107,7 +107,6 @@ impl Hub {
         let settings = self.settings.read().unwrap().clone();
         let list = crate::history::list_with_registry(
             info.agent_id(),
-            Some(info.tool),
             &self.agents,
             &settings,
             Some(&self.accounts),

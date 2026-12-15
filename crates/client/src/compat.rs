@@ -9,11 +9,10 @@
 
 use serde_json::{json, Value};
 use yi_proto::{
-    agent_ids, methods, AccountIsolation, AgentAuthMode, AgentAuthSchema, AgentCapabilities,
-    AgentId, AgentInfo, AgentLoginFlowSpec, ApiKeyFieldSpec, ApiKeyFormSpec, AppError,
-    BypassRestartPolicy, CompactCapability, HistoryCapability, LoginDialogKind,
-    PermissionModesSpec, SessionUsageMode, SlashCommandCapability, SteerCapability,
-    UpdateCapability,
+    methods, AccountIsolation, AgentAuthMode, AgentAuthSchema, AgentCapabilities, AgentId,
+    AgentInfo, AgentLoginFlowSpec, ApiKeyFieldSpec, ApiKeyFormSpec, AppError, BypassRestartPolicy,
+    CompactCapability, HistoryCapability, LoginDialogKind, PermissionModesSpec, SessionUsageMode,
+    SlashCommandCapability, SteerCapability, ToolKind, UpdateCapability,
 };
 
 fn perm_spec(structured: &[&str], terminal: &[&str]) -> PermissionModesSpec {
@@ -34,8 +33,8 @@ fn update_cap(command: &str, args: &[&str], npm_package: Option<&str>) -> Update
 
 /// Synthesize canonical `AgentCapabilities` for a built-in agent when talking to a v1 daemon.
 pub fn builtin_capabilities(id: &str) -> AgentCapabilities {
-    match id {
-        agent_ids::CLAUDE => AgentCapabilities {
+    match ToolKind::parse(id) {
+        Some(ToolKind::Claude) => AgentCapabilities {
             structured: true,
             terminal: true,
             permission_modes: perm_spec(
@@ -76,7 +75,7 @@ pub fn builtin_capabilities(id: &str) -> AgentCapabilities {
             resume_cli_template: Some("claude --resume {id}".into()),
             handoff_format_hint_key: Some("jsonlOneJsonObjectPer".into()),
         },
-        agent_ids::CODEX => AgentCapabilities {
+        Some(ToolKind::Codex) => AgentCapabilities {
             structured: true,
             terminal: true,
             permission_modes: perm_spec(
@@ -117,7 +116,7 @@ pub fn builtin_capabilities(id: &str) -> AgentCapabilities {
             resume_cli_template: Some("codex resume {id}".into()),
             handoff_format_hint_key: Some("jsonlOneJsonObjectPer2".into()),
         },
-        agent_ids::CURSOR => AgentCapabilities {
+        Some(ToolKind::Cursor) => AgentCapabilities {
             structured: true,
             terminal: true,
             permission_modes: perm_spec(
@@ -153,7 +152,7 @@ pub fn builtin_capabilities(id: &str) -> AgentCapabilities {
             resume_cli_template: Some("cursor-agent --resume {id}".into()),
             handoff_format_hint_key: None,
         },
-        agent_ids::KIRO => AgentCapabilities {
+        Some(ToolKind::Kiro) => AgentCapabilities {
             structured: true,
             terminal: true,
             permission_modes: perm_spec(
@@ -194,7 +193,7 @@ pub fn builtin_capabilities(id: &str) -> AgentCapabilities {
             resume_cli_template: Some("kiro-cli chat --resume-id {id}".into()),
             handoff_format_hint_key: Some("jsonlOneJsonObjectPer3".into()),
         },
-        agent_ids::QODER => AgentCapabilities {
+        Some(ToolKind::Qoder) => AgentCapabilities {
             structured: true,
             terminal: true,
             permission_modes: perm_spec(
@@ -235,7 +234,7 @@ pub fn builtin_capabilities(id: &str) -> AgentCapabilities {
             resume_cli_template: Some("qodercli --resume {id}".into()),
             handoff_format_hint_key: Some("jsonlOneJsonObjectPer".into()),
         },
-        agent_ids::CODEBUDDY => AgentCapabilities {
+        Some(ToolKind::Codebuddy) => AgentCapabilities {
             structured: true,
             terminal: true,
             permission_modes: perm_spec(
@@ -280,7 +279,7 @@ pub fn builtin_capabilities(id: &str) -> AgentCapabilities {
             resume_cli_template: Some("codebuddy --resume {id}".into()),
             handoff_format_hint_key: Some("jsonlOneJsonObjectPer4".into()),
         },
-        agent_ids::ANTIGRAVITY => AgentCapabilities {
+        Some(ToolKind::Antigravity) => AgentCapabilities {
             structured: true,
             terminal: true,
             permission_modes: perm_spec(
@@ -321,7 +320,7 @@ pub fn builtin_capabilities(id: &str) -> AgentCapabilities {
             resume_cli_template: Some("agy --conversation {id}".into()),
             handoff_format_hint_key: None,
         },
-        agent_ids::OPENCODE => AgentCapabilities {
+        Some(ToolKind::Opencode) => AgentCapabilities {
             structured: true,
             terminal: true,
             permission_modes: perm_spec(
@@ -357,7 +356,7 @@ pub fn builtin_capabilities(id: &str) -> AgentCapabilities {
             resume_cli_template: Some("opencode -s {id}".into()),
             handoff_format_hint_key: None,
         },
-        agent_ids::PI => AgentCapabilities {
+        Some(ToolKind::Pi) => AgentCapabilities {
             structured: true,
             terminal: true,
             permission_modes: perm_spec(
@@ -444,24 +443,24 @@ fn custom_acp_capabilities() -> AgentCapabilities {
 
 /// Built-in display name for synthesizing v1 `ToolInfo` entries into v2 `AgentInfo`.
 fn builtin_display_name(id: &str) -> String {
-    match id {
-        agent_ids::CLAUDE => "Claude Code".into(),
-        agent_ids::CODEX => "Codex".into(),
-        agent_ids::CURSOR => "Cursor".into(),
-        agent_ids::KIRO => "Kiro".into(),
-        agent_ids::QODER => "Qoder".into(),
-        agent_ids::CODEBUDDY => "CodeBuddy".into(),
-        agent_ids::ANTIGRAVITY => "Antigravity".into(),
-        agent_ids::OPENCODE => "OpenCode".into(),
-        agent_ids::PI => "Pi".into(),
-        other => other.to_string(),
+    match ToolKind::parse(id) {
+        Some(ToolKind::Claude) => "Claude Code".into(),
+        Some(ToolKind::Codex) => "Codex".into(),
+        Some(ToolKind::Cursor) => "Cursor".into(),
+        Some(ToolKind::Kiro) => "Kiro".into(),
+        Some(ToolKind::Qoder) => "Qoder".into(),
+        Some(ToolKind::Codebuddy) => "CodeBuddy".into(),
+        Some(ToolKind::Antigravity) => "Antigravity".into(),
+        Some(ToolKind::Opencode) => "OpenCode".into(),
+        Some(ToolKind::Pi) => "Pi".into(),
+        _ => id.to_string(),
     }
 }
 
 /// Synthesize canonical `AgentAuthSchema` for built-in multi-account agents when talking to a v1 daemon.
 pub fn builtin_auth_schema(id: &str) -> Option<AgentAuthSchema> {
-    let s = match id {
-        agent_ids::CLAUDE => AgentAuthSchema {
+    let s = match ToolKind::parse(id) {
+        Some(ToolKind::Claude) => AgentAuthSchema {
             oauth_label_key: "authOauth".into(),
             api_key_label_key: "authApiKey".into(),
             isolation_chip_key: None,
@@ -518,7 +517,7 @@ pub fn builtin_auth_schema(id: &str) -> Option<AgentAuthSchema> {
             supports_convert: false,
             supports_endpoint_test: true,
         },
-        agent_ids::CODEX => AgentAuthSchema {
+        Some(ToolKind::Codex) => AgentAuthSchema {
             oauth_label_key: "authChatgpt".into(),
             api_key_label_key: "authApiKey".into(),
             isolation_chip_key: None,
@@ -584,7 +583,7 @@ pub fn builtin_auth_schema(id: &str) -> Option<AgentAuthSchema> {
             supports_convert: true,
             supports_endpoint_test: true,
         },
-        agent_ids::CURSOR => AgentAuthSchema {
+        Some(ToolKind::Cursor) => AgentAuthSchema {
             oauth_label_key: "authOauth".into(),
             api_key_label_key: "CURSOR_API_KEY".into(),
             isolation_chip_key: None,
@@ -635,7 +634,7 @@ pub fn builtin_auth_schema(id: &str) -> Option<AgentAuthSchema> {
             supports_convert: false,
             supports_endpoint_test: false,
         },
-        agent_ids::KIRO => AgentAuthSchema {
+        Some(ToolKind::Kiro) => AgentAuthSchema {
             oauth_label_key: "authOauth".into(),
             api_key_label_key: "authApiKey".into(),
             isolation_chip_key: None,
@@ -689,7 +688,7 @@ pub fn builtin_auth_schema(id: &str) -> Option<AgentAuthSchema> {
             supports_convert: false,
             supports_endpoint_test: false,
         },
-        agent_ids::QODER => AgentAuthSchema {
+        Some(ToolKind::Qoder) => AgentAuthSchema {
             oauth_label_key: "authOauth".into(),
             api_key_label_key: "authApiKey".into(),
             isolation_chip_key: None,
@@ -728,7 +727,7 @@ pub fn builtin_auth_schema(id: &str) -> Option<AgentAuthSchema> {
             supports_convert: false,
             supports_endpoint_test: false,
         },
-        agent_ids::CODEBUDDY => AgentAuthSchema {
+        Some(ToolKind::Codebuddy) => AgentAuthSchema {
             oauth_label_key: "authOauth".into(),
             api_key_label_key: "authApiKey".into(),
             isolation_chip_key: Some("chipSharedIde".into()),
@@ -785,7 +784,7 @@ pub fn builtin_auth_schema(id: &str) -> Option<AgentAuthSchema> {
             supports_convert: false,
             supports_endpoint_test: false,
         },
-        agent_ids::ANTIGRAVITY => AgentAuthSchema {
+        Some(ToolKind::Antigravity) => AgentAuthSchema {
             oauth_label_key: "authGoogle".into(),
             api_key_label_key: "authApiKey".into(),
             isolation_chip_key: None,
@@ -859,8 +858,8 @@ pub fn synthesize_agents(tools: Option<&Value>, acp_agents: Option<&Value>) -> V
             let oauth_isolation = item
                 .get("oauthIsolation")
                 .and_then(|v| serde_json::from_value::<AccountIsolation>(v.clone()).ok())
-                .unwrap_or(match kind {
-                    agent_ids::CLAUDE | agent_ids::CODEX | agent_ids::QODER => AccountIsolation::Isolated,
+                .unwrap_or(match ToolKind::parse(kind) {
+                    Some(ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder) => AccountIsolation::Isolated,
                     _ => AccountIsolation::HostActive,
                 });
             out.push(AgentInfo {
@@ -1164,13 +1163,13 @@ fn fill_provider_ui_hints(v: &mut Value) {
         .and_then(Value::as_str)
         .or_else(|| obj.get("tool").and_then(Value::as_str))
         .unwrap_or("");
-    let hints = match agent {
-        agent_ids::OPENCODE => json!({
+    let hints = match ToolKind::parse(agent) {
+        Some(ToolKind::Opencode) => json!({
             "emptyDescKey": "providerEmptyDesc",
             "importPlaceholderKey": "providerImportPlaceholder",
             "cliLoginCommand": "opencode auth login",
         }),
-        agent_ids::PI => json!({
+        Some(ToolKind::Pi) => json!({
             "emptyDescKey": "providerEmptyDescPi",
             "importPlaceholderKey": "providerImportPlaceholderPi",
             "cliLoginCommand": "pi auth login",
@@ -1994,9 +1993,9 @@ mod tests {
         assert_eq!(norm_hist["entries"][1]["agent"], "codex");
 
         // [ri-19][ri1-1] v1 synthesized terminal perms match real Cursor & OpenCode capabilities
-        let cursor_caps = builtin_capabilities(agent_ids::CURSOR);
+        let cursor_caps = builtin_capabilities("cursor");
         assert_eq!(cursor_caps.permission_modes.terminal, vec!["default", "plan", "bypass"]);
-        let oc_caps = builtin_capabilities(agent_ids::OPENCODE);
+        let oc_caps = builtin_capabilities("opencode");
         assert_eq!(oc_caps.permission_modes.terminal, vec!["default", "bypass"]);
 
         // [ri-19] Provider login responses normalize `agent` inside nested `logins` arrays

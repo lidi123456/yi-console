@@ -2520,7 +2520,6 @@ pub(crate) fn test_manager(base: PathBuf, home: PathBuf) -> AccountManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yi_proto::agent_ids;
 
     fn temp_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -2541,31 +2540,22 @@ mod tests {
             prod.lines().count() > 2300,
             "accounts.rs guard must cover full production code past inline #[cfg(test)] helpers"
         );
-        let forbidden = [
-            "ToolKind::",
-            "agents::claude",
-            "agents::codex",
-            "agents::cursor",
-            "agents::kiro",
-            "agents::qoder",
-            "agents::codebuddy",
-            "agents::antigravity",
-            "agents::opencode",
-            "agents::pi",
-            "CLAUDE_CONFIG_DIR",
-            "CODEX_HOME",
-            "CURSOR_API_KEY",
-            "KIRO_API_KEY",
-            "QODER_CONFIG_DIR",
-            "CODEBUDDY_API_KEY",
-            "GEMINI_API_KEY",
-        ];
-        for needle in forbidden {
-            assert!(
-                !prod.contains(needle),
-                "accounts.rs production code must not contain concrete agent reference `{needle}`"
-            );
-        }
+        crate::agents::arch_guards::assert_zero_concrete_agents(
+            "accounts.rs",
+            prod,
+            &[
+                "ToolKind::",
+                "agent_ids::",
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                "CURSOR_API_KEY",
+                "KIRO_API_KEY",
+                "QODER_CONFIG_DIR",
+                "CODEBUDDY_API_KEY",
+                "GEMINI_API_KEY",
+            ],
+            &[],
+        );
     }
 
     #[test]
@@ -2603,7 +2593,7 @@ mod tests {
         .unwrap();
 
         let mgr = test_manager(base.clone(), home);
-        let claude = AgentId::builtin(agent_ids::CLAUDE);
+        let claude = AgentId::builtin("claude");
         let view = mgr
             .save(SaveAccountRequest {
                 label: Some("Primary Key".into()),
@@ -2658,7 +2648,7 @@ mod tests {
     fn api_key_save_redacts_secrets_and_defaults_no_failover() {
         let (_t, base, home) = temp_dirs();
         let mgr = test_manager(base, home);
-        let claude = AgentId::builtin(agent_ids::CLAUDE);
+        let claude = AgentId::builtin("claude");
         let view = mgr
             .save(SaveAccountRequest {
                 label: Some("OpenRouter Proxy".into()),
@@ -2708,8 +2698,8 @@ mod tests {
     fn writing_host_credentials_moves_the_epoch() {
         let (_t, base, home) = temp_dirs();
         let m = test_manager(base, home);
-        let agy = AgentId::builtin(agent_ids::ANTIGRAVITY);
-        let claude = AgentId::builtin(agent_ids::CLAUDE);
+        let agy = AgentId::builtin("antigravity");
+        let claude = AgentId::builtin("claude");
         let before = m.host_epoch(&agy);
         let _ = m.restore_host_snapshot(&agy, &SnapshotBundle::default());
         assert_ne!(m.host_epoch(&agy), before);

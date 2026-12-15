@@ -3,14 +3,15 @@ import { getT, trErr, useLang } from '../i18n';
 import { errorToast, onAccountLogin, onAccountsUpdated, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import {
-  TOOL_LABEL,
   agentCaps,
+  offlineBuiltinAgentIds,
+  resolveAgentDisplay,
   type AccountLoginUpdate,
   type AccountProfileView,
   type AccountQuotaEntry,
   type AccountState,
+  type AgentId,
   type ToolAccountsSummary,
-  type ToolKind,
   type ToolsQuotasResponse,
 } from '../types';
 import { useBack } from '../back';
@@ -38,8 +39,6 @@ import { ProviderAuthPanel } from './ProviderAuthPanel';
 
 const tx = getT('accounts');
 
-const ACCOUNT_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
-
 /** The provider replaces the account's ChatGPT login (an OAuth account that doesn't send that login anywhere) */
 function actualMismatch(acc: AccountProfileView) {
   return acc.authKind === 'oauth' && !!acc.actual && acc.actual.method !== 'providerOpenaiAuth';
@@ -58,7 +57,7 @@ function stateChip(state: AccountState): { cls: string; text: string } {
   }
 }
 
-function authChip(_tool: ToolKind, acc: AccountProfileView, summary?: ToolAccountsSummary) {
+function authChip(_tool: AgentId, acc: AccountProfileView, summary?: ToolAccountsSummary) {
   if (acc.actual) return actualMethodLabel(acc.actual);
   const schema = summary?.authSchema;
   if (acc.authKind === 'apiKey') {
@@ -90,7 +89,7 @@ function toolDot(s?: ToolAccountsSummary) {
 
 export interface OpenAccountManagerReq {
   hostId: string;
-  tool?: ToolKind;
+  tool?: AgentId;
   sessionId?: string;
   accountId?: string | null;
 }
@@ -145,39 +144,50 @@ export function AccountManagerModal({
   onClose,
 }: {
   hostId: string;
-  initialTool?: ToolKind;
+  initialTool?: AgentId;
   sessionId?: string;
   currentSessionAccountId?: string | null;
   onClose: () => void;
 }) {
-  const lang = useLang();
+  const [, lang] = useLang();
   const hosts = useStore((st) => st.hosts);
   const connectedHosts = useMemo(() => hosts.filter((h) => h.status.status === 'connected'), [hosts]);
   const [hostId, setHostId] = useState(initialHostId);
   const activeHost = hosts.find((h) => h.config.id === hostId);
   const hostAgents = activeHost?.status.hello?.agents;
-  const accountTools = useMemo<ToolKind[]>(() => {
+  const accountTools = useMemo<AgentId[]>(() => {
     const fromHello = (hostAgents ?? [])
       .filter((a) => a.capabilities.authMode !== 'none')
-      .map((a) => a.id as ToolKind);
-    return fromHello.length > 0 ? fromHello : ACCOUNT_TOOLS;
+      .map((a) => a.id);
+    return fromHello.length > 0 ? fromHello : offlineBuiltinAgentIds((caps) => caps.authMode !== 'none');
   }, [hostAgents]);
   const isProviderToolOf = useCallback(
-    (k: ToolKind) => agentCaps(k, hostAgents).authMode === 'providerAuth',
+    (k: AgentId) => agentCaps(k, hostAgents).authMode === 'providerAuth',
     [hostAgents],
   );
   const supportsQuotaOf = useCallback(
-    (k: ToolKind) => agentCaps(k, hostAgents).quota,
+    (k: AgentId) => agentCaps(k, hostAgents).quota,
     [hostAgents],
   );
   const isLocal = activeHost?.config.kind === 'local';
   const canSwitchHost = !sessionId && connectedHosts.some((h) => h.config.id !== hostId);
-  const [tool, setTool] = useState<ToolKind>(() =>
+  const [tool, setTool] = useState<AgentId>(() =>
     initialTool && agentCaps(initialTool, activeHost?.status.hello?.agents).authMode !== 'none'
       ? initialTool
-      : (accountTools[0] ?? 'claude'),
+      : (accountTools[0] ?? ''),
   );
-  const activeAgentName = hostAgents?.find((a) => a.id === tool)?.displayName || TOOL_LABEL[tool] || tool;
+  useEffect(() => {
+    if (accountTools.length > 0 && !accountTools.includes(tool)) {
+      setTool(accountTools[0]);
+      setLayer(null);
+      setProviderLayerOpen(false);
+      setLoginJob(null);
+      setDetails(false);
+      setOrder(null);
+    }
+  }, [accountTools, tool]);
+  const activeAgentDisplay = resolveAgentDisplay(tool, hostAgents);
+  const activeAgentName = activeAgentDisplay.label;
   const [summaries, setSummaries] = useState<Record<string, ToolAccountsSummary>>({});
   const [providerCounts, setProviderCounts] = useState<Record<string, number>>({});
   const [providerLayerOpen, setProviderLayerOpen] = useState(false);
@@ -220,7 +230,7 @@ export function AccountManagerModal({
   }, [onClose, layer, providerLayerOpen]);
 
   const loadToolQuotas = useCallback(
-    async (targetTool: ToolKind, refresh: boolean, refreshInactive: boolean): Promise<boolean> => {
+    async (targetTool: AgentId, refresh: boolean, refreshInactive: boolean): Promise<boolean> => {
       if (isProviderToolOf(targetTool) || !supportsQuotaOf(targetTool)) return false;
       if (hostIdRef.current !== hostId || !mountedRef.current) return false;
       const epoch = hostEpochRef.current;
@@ -255,7 +265,7 @@ export function AccountManagerModal({
   );
 
   const loadAccounts = useCallback(
-    async (targetTool?: ToolKind) => {
+    async (targetTool?: AgentId) => {
       if (targetTool && isProviderToolOf(targetTool)) return;
       if (hostIdRef.current !== hostId || !mountedRef.current) return;
       const epoch = hostEpochRef.current;
@@ -280,11 +290,11 @@ export function AccountManagerModal({
         setOrder(null);
         // A sign-in still running from before (the window was closed meanwhile): show it again
         const active = (r.logins ?? []).find((j) => {
-          const jAgent = (j.agent ?? j.tool) as ToolKind;
+          const jAgent = j.agent ?? j.tool;
           return !isProviderToolOf(jAgent) && jAgent === (targetTool ?? tool) && j.running;
         });
         if (active) {
-          const activeAgent = (active.agent ?? active.tool) as ToolKind;
+          const activeAgent = active.agent ?? active.tool;
           const matchedSum = list.find((s) => (s.agent ?? s.tool) === activeAgent);
           setLoginJob(active);
           setLayer((l) => l ?? { k: 'login', mode: active.mode, loginKind: loginKindOf(activeAgent, active.mode, matchedSum) });
@@ -320,7 +330,7 @@ export function AccountManagerModal({
       if (!updatedTool || updatedTool === tool) void loadToolQuotas(tool, false, false);
     });
     const offLogin = onAccountLogin((h, upd) => {
-      const updAgent = (upd.agent ?? upd.tool) as ToolKind;
+      const updAgent = upd.agent ?? upd.tool;
       if (h !== hostId || updAgent !== tool || isProviderToolOf(updAgent)) return;
       setLoginJob((cur) => (cur && cur.jobId !== upd.jobId && cur.running ? cur : upd));
       if (!upd.running) {
@@ -344,8 +354,8 @@ export function AccountManagerModal({
   }, [summary, order]);
   const options = useMemo(() => {
     void lang;
-    return addOptions(tool, summary, isLocal);
-  }, [tool, summary, isLocal, lang]);
+    return addOptions(tool, summary, isLocal, activeAgentName);
+  }, [tool, summary, isLocal, activeAgentName, lang]);
 
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
@@ -586,12 +596,19 @@ export function AccountManagerModal({
   const captureOpt = options.find((o) => o.kind === 'capture');
   const captureSource = captureOpt?.kind === 'capture' ? captureOpt.source : undefined;
 
-  const handleProviderCountChange = useCallback((t: ToolKind, cnt: number) => {
+  const handleProviderCountChange = useCallback((t: AgentId, cnt: number) => {
     setProviderCounts((prev) => (prev[t] === cnt ? prev : { ...prev, [t]: cnt }));
   }, []);
 
   const switchHost = (nextHostId: string) => {
     if (nextHostId === hostId || busy || loginJob?.running) return;
+    const nextAgents = hosts.find((h) => h.config.id === nextHostId)?.status.hello?.agents;
+    const fromNextHello = (nextAgents ?? []).filter((a) => a.capabilities.authMode !== 'none').map((a) => a.id);
+    const nextTools =
+      fromNextHello.length > 0 ? fromNextHello : offlineBuiltinAgentIds((caps) => caps.authMode !== 'none');
+    if (nextTools.length > 0 && !nextTools.includes(tool)) {
+      setTool(nextTools[0]);
+    }
     hostIdRef.current = nextHostId;
     hostEpochRef.current += 1;
     probeReqRef.current += 1;
@@ -609,7 +626,7 @@ export function AccountManagerModal({
     setDragId(null);
   };
 
-  const switchTool = (k: ToolKind) => {
+  const switchTool = (k: AgentId) => {
     if (k === tool) return;
     setTool(k);
     setLayer(null);
@@ -668,10 +685,11 @@ export function AccountManagerModal({
             const helloCnt = helloAgent?.accountCount ?? activeHost?.status.hello?.tools.find((t) => t.kind === k)?.accountCount ?? 0;
             const n = isProv ? (providerCounts[k] ?? helloCnt) : (s?.accounts.length ?? 0);
             const dot = isProv ? (n > 0 ? 'ok' : '') : toolDot(s);
+            const disp = resolveAgentDisplay(k, hostAgents);
             return (
               <button key={k} type="button" className={`acc2-ti ${tool === k ? 'on' : ''}`} onClick={() => switchTool(k)}>
-                <ToolBadge tool={k} size={18} />
-                <span className="acc2-ti-name">{helloAgent?.displayName || TOOL_LABEL[k]}</span>
+                <ToolBadge tool={k} size={18} label={disp.label} color={disp.color} />
+                <span className="acc2-ti-name">{disp.label}</span>
                 <span className="acc2-ti-n">
                   {dot && <span className={`acc-dot ${dot}`} />}
                   {n > 0 ? n : '—'}
@@ -698,7 +716,7 @@ export function AccountManagerModal({
         ) : (
         <div className="acc2-main">
           <div className="acc2-head">
-            <ToolBadge tool={tool} size={22} />
+            <ToolBadge tool={tool} size={22} label={activeAgentDisplay.label} color={activeAgentDisplay.color} />
             <h3>{activeAgentName}</h3>
             {isolation && (
               <span
@@ -969,6 +987,7 @@ export function AccountManagerModal({
           <AccountDrawer
             hostId={hostId}
             tool={tool}
+            agentLabel={activeAgentName}
             summary={summary}
             target={{ acc: layer.acc }}
             onClose={() => setLayer(null)}
@@ -984,7 +1003,7 @@ export function AccountManagerModal({
             hostId={hostId}
             onClose={() => setLayer(null)}
             onDone={(v) => {
-              const nextTool = (v.agent ?? v.tool) as ToolKind;
+              const nextTool = v.agent ?? v.tool;
               setLayer(null);
               setTool(nextTool);
               void loadAccounts(nextTool);

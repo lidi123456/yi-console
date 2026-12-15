@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use yi_proto::{
-    agent_ids, error_codes, AccountLoginUpdate, AgentId, AppError, DaemonSettings,
+    error_codes, AccountLoginUpdate, AgentId, AppError, DaemonSettings,
     ProviderAuthField, ProviderAuthMethod, ProviderAuthSummary, ProviderAuthUiHints,
     ProviderCatalogEntry, ProviderCredentialView, ToolKind,
 };
@@ -490,7 +490,7 @@ pub(crate) fn list(logins: Vec<AccountLoginUpdate>) -> Result<ProviderAuthSummar
     let detected_env_vars = detected_env_vars_from_catalog(&catalog);
     let credentials = read_pi_credentials(&pi_auth_path());
     Ok(ProviderAuthSummary {
-        agent: Some(AgentId::builtin(agent_ids::PI)),
+        agent: Some(AgentId::builtin(crate::agents::pi::ID)),
         tool: ToolKind::Pi,
         credentials,
         catalog,

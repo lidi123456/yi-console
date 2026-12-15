@@ -1,7 +1,34 @@
-import { isHostSession, sessionAgentId, type HistoryEntry, type SessionInfo, type ToolKind } from './types.ts';
+import {
+  isHostSession,
+  offlineBuiltinAgentIds,
+  sessionAgentId,
+  type AgentId,
+  type AgentInfo,
+  type HistoryEntry,
+  type SessionInfo,
+} from './types.ts';
 
-export const HISTORY_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
-export const LOCAL_HISTORY_TOOLS: ToolKind[] = ['claude', 'codex', 'kiro', 'cursor', 'opencode', 'pi'];
+/** Resolve queryable built-in history agent IDs from live `hello.agents` with offline/v1 fallback. */
+export function resolveHistoryAgents(
+  hello?: { agents?: readonly AgentInfo[]; tools?: readonly { kind: string; available?: boolean }[] } | null,
+): AgentId[] {
+  if (hello?.agents && hello.agents.length > 0) {
+    return hello.agents
+      .filter(
+        (a) =>
+          !a.custom &&
+          a.capabilities.history.supported &&
+          ((a.capabilities.history.localListable ?? a.capabilities.history.localReadable) || a.available),
+      )
+      .map((a) => a.id);
+  }
+  const avail = hello?.tools ? new Set(hello.tools.filter((x) => x.available).map((x) => x.kind)) : null;
+  return offlineBuiltinAgentIds(
+    (caps, id) =>
+      caps.history.supported &&
+      ((caps.history.localListable ?? caps.history.localReadable) || !avail || avail.has(id)),
+  );
+}
 
 export type HistoryRange = '7d' | '30d' | 'all';
 
@@ -12,7 +39,7 @@ export interface ProjectGroup {
   branch: string | null;
   worktreeCount: number;
   entries: HistoryEntry[];
-  tools: ToolKind[];
+  tools: AgentId[];
   latestUpdatedAt: number;
   importableCount: number;
   importedCount: number;
@@ -72,7 +99,7 @@ export function mergeHistoryWithLiveSessions(
 export interface FilterHistoryOpts {
   dir?: string;
   home?: string;
-  tool?: ToolKind | '';
+  tool?: AgentId | '';
   q?: string;
   hideImported?: boolean;
   range?: HistoryRange;
@@ -114,7 +141,12 @@ export function filterHistoryEntries(
 }
 
 /** Group entries by git repository root (or normalized cwd), rolling linked worktrees into one group. */
-export function groupHistoryByProject(entries: HistoryEntry[], home?: string): ProjectGroup[] {
+export function groupHistoryByProject(
+  entries: HistoryEntry[],
+  home?: string,
+  agentOrder?: readonly AgentId[],
+): ProjectGroup[] {
+  const order = agentOrder ?? offlineBuiltinAgentIds((c) => c.history.supported);
   const map = new Map<
     string,
     {
@@ -122,7 +154,7 @@ export function groupHistoryByProject(entries: HistoryEntry[], home?: string): P
       branch: string | null;
       worktreePaths: Set<string>;
       entries: HistoryEntry[];
-      tools: Set<ToolKind>;
+      tools: Set<AgentId>;
       latestUpdatedAt: number;
       importableCount: number;
       importedCount: number;
@@ -147,7 +179,7 @@ export function groupHistoryByProject(entries: HistoryEntry[], home?: string): P
       map.set(normKey, g);
     }
     g.entries.push(h);
-    g.tools.add((h.agent ?? h.tool) as ToolKind);
+    g.tools.add(h.agent ?? h.tool);
     if (h.updatedAt > g.latestUpdatedAt) g.latestUpdatedAt = h.updatedAt;
     if (h.importedSessionId) g.importedCount += 1;
     else g.importableCount += 1;
@@ -174,8 +206,8 @@ export function groupHistoryByProject(entries: HistoryEntry[], home?: string): P
       worktreeCount: g.worktreePaths.size,
       entries: g.entries,
       tools: [
-        ...HISTORY_TOOLS.filter((t) => g.tools.has(t)),
-        ...Array.from(g.tools).filter((t) => !HISTORY_TOOLS.includes(t)),
+        ...order.filter((t) => g.tools.has(t)),
+        ...Array.from(g.tools).filter((t) => !order.includes(t)),
       ],
       latestUpdatedAt: g.latestUpdatedAt,
       importableCount: g.importableCount,

@@ -2,6 +2,7 @@
 //! plus `--permission-prompt-tool stdio`, so permission requests come back over stdin/stdout as control_request(can_use_tool).
 
 use crate::adapters::{summarize_input, AdapterCmd, JsonProc, Prompt, StartSpec};
+use crate::agents::common::projects_jsonl::is_blank;
 use crate::hub::Emitter;
 use crate::util::now_ms;
 use yi_proto::*;
@@ -282,7 +283,7 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
                         tokio::task::spawn_blocking(move || {
                             let mut results = Vec::new();
                             for (id, out_file, prev_stamp) in targets {
-                                let Some(path) = crate::history::find_claude_subagent_file(
+                                let Some(path) = super::history::find_claude_subagent_file(
                                     config_dir.as_deref(),
                                     session_id.as_deref(),
                                     &id,
@@ -300,7 +301,7 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
                                 if prev_stamp == Some(stamp) {
                                     continue;
                                 }
-                                if let Ok(log) = crate::history::read_claude_subagent_log(&path, 80) {
+                                if let Ok(log) = super::history::read_claude_subagent_log(&path, 80) {
                                     results.push(SubPollResult {
                                         id,
                                         stamp,
@@ -769,7 +770,12 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                 st.ready = true;
                 em.models(parse_models(r));
                 let mut cmds = parse_commands(r);
-                crate::skills::classify_commands(ToolKind::Claude, &mut cmds, &st.cwd, st.config_dir.as_deref());
+                crate::skills::classify_commands(
+                    &AgentId::builtin(crate::agents::claude::ID),
+                    &mut cmds,
+                    &st.cwd,
+                    st.config_dir.as_deref(),
+                );
                 em.commands(cmds);
                 st.req_n += 1;
                 out.push(json!({"type":"control_request","request_id":format!("ctx{}", st.req_n),
@@ -1130,12 +1136,6 @@ fn strings(v: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|x| x.as_str().map(String::from))
         .collect()
-}
-
-/// Blank or only zero-width characters (models occasionally emit a long run, which shows as an empty message)
-fn is_blank(s: &str) -> bool {
-    s.chars()
-        .all(|c| c.is_whitespace() || matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'))
 }
 
 /// Claude Code's own notices: retrying after a reply was interrupted by safety mechanisms, retrying failed requests, etc.
@@ -1622,7 +1622,7 @@ mod tests {
     fn isolated_home_cwd_sets_setting_sources_user() {
         let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
         let mk = |cwd: std::path::PathBuf, data_dir: Option<std::path::PathBuf>| StartSpec {
-            agent: Some(AgentId::builtin(agent_ids::CLAUDE)),
+            agent: Some(AgentId::builtin(crate::agents::claude::ID)),
             tool: ToolKind::Claude,
             mode: SessionMode::Structured,
             cwd,

@@ -257,7 +257,7 @@ pub async fn start_agent(hub: &Arc<Hub>, agent_id: AgentId) -> Result<Value> {
         // Re-detect: the update may have moved the executable or changed its version
         let (agents, tools) = tokio::task::spawn_blocking(move || {
             crate::tools::fix_path();
-            crate::tools::forget_probes();
+            hub3.agents.forget_probes();
             let s = hub3.settings.read().unwrap().clone();
             let a = hub3.agents.detect(&s, &hub3.accounts, true);
             let t = hub3.agents.legacy_tools(&s, &hub3.accounts, false);

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use yi_proto::{
-    agent_ids, error_codes, AccountLoginUpdate, AgentId, AppError, DaemonSettings,
+    error_codes, AccountLoginUpdate, AgentId, AppError, DaemonSettings,
     ProviderAuthField, ProviderAuthMethod, ProviderAuthSummary, ProviderAuthUiHints,
     ProviderCatalogEntry, ProviderCredentialView, ToolKind,
 };
@@ -275,20 +275,20 @@ pub(crate) fn summary_counts() -> (usize, Option<String>) {
 }
 
 fn resolve_opencode(settings: &DaemonSettings) -> Result<PathBuf> {
-    crate::tools::resolve(ToolKind::Opencode, settings).ok_or_else(|| {
+    crate::tools::resolve_agent_binary(crate::agents::opencode::ID, crate::agents::opencode::BINARY_NAMES, settings).ok_or_else(|| {
         AppError::coded(
             error_codes::NOT_FOUND,
             "account.executableNotFound",
             "Executable for opencode not found",
         )
-        .param("tool", agent_ids::OPENCODE)
+        .param("tool", crate::agents::opencode::ID)
         .into()
     })
 }
 
 fn run_opencode_cli(program: &Path, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String> {
     run_provider_cli(
-        agent_ids::OPENCODE,
+        crate::agents::opencode::ID,
         program,
         args,
         stdin_data,
@@ -360,7 +360,7 @@ pub(crate) fn list(logins: Vec<AccountLoginUpdate>) -> Result<ProviderAuthSummar
         .map(|db| read_opencode_credentials(&db))
         .unwrap_or_default();
     Ok(ProviderAuthSummary {
-        agent: Some(AgentId::builtin(agent_ids::OPENCODE)),
+        agent: Some(AgentId::builtin(crate::agents::opencode::ID)),
         tool: ToolKind::Opencode,
         credentials,
         catalog,

@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use yi_proto::{
-    error_codes, methods, AppError, Event, EventBody, ReviewFinding, ReviewFindingDisposition,
-    ReviewMeta, SessionInfo, SessionMode, SessionStatus, ToolKind,
+    error_codes, methods, AgentId, AgentInfo, AppError, Event, EventBody, ReviewFinding,
+    ReviewFindingDisposition, ReviewMeta, SessionInfo, SessionMode, SessionStatus, ToolKind,
 };
 
 const PREFED_MAX_FILES: usize = 25;
@@ -51,6 +51,18 @@ pub struct ReviewSnapshot {
     pub meta: Option<ReviewMeta>,
 }
 
+/// Requested reviewer agent target for [`StartReviewInput`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewTarget {
+    /// Specific AI agent ID (built-in or `acp:<slug>`).
+    Agent(AgentId),
+    /// Legacy bare `"acp"` without a slug: auto-pick an available custom ACP agent.
+    AnyCustomAcp,
+    /// Explicitly passed non-AI session kind (e.g. `"shell"`, `"files"`, `"browser"`),
+    /// preserved so `start_review` emits the structured `review.toolUnsupported` error.
+    Unsupported(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StartReviewInput {
     pub parent_session_id: String,
@@ -64,8 +76,7 @@ pub struct StartReviewInput {
     pub commits: Vec<String>,
     pub range: Option<String>,
     pub excluded_files: Vec<String>,
-    pub tool: Option<ToolKind>,
-    pub acp_agent_id: Option<String>,
+    pub agent: Option<ReviewTarget>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub account_id: Option<String>,
@@ -819,91 +830,181 @@ pub fn broadcast_review_updated(hub: &Hub, review_sid: &str, parent_sid: Option<
     );
 }
 
-fn is_ai_review_tool(tool: ToolKind) -> bool {
-    tool.has_process() && tool != ToolKind::Shell
+fn is_review_capable(a: &AgentInfo) -> bool {
+    a.capabilities.structured && a.capabilities.mcp
 }
 
-/// Choose a default reviewer tool: prefer a different installed structured AI tool than the parent's,
-/// falling back to the parent's tool if it is the only available structured tool. When an explicit
-/// `permission_mode` is requested and no specific tool was given, prefer tools supporting that mode.
-fn pick_reviewer_tool(
+fn is_review_eligible(a: &AgentInfo) -> bool {
+    a.enabled && a.available && is_review_capable(a)
+}
+
+fn supports_structured_perm(a: &AgentInfo, mode: &str) -> bool {
+    a.capabilities
+        .permission_modes
+        .structured
+        .iter()
+        .any(|m| m == mode)
+}
+
+/// Choose a reviewer agent: prefer a different installed structured AI agent than the parent's,
+/// falling back to the parent's agent if it is the only available structured agent. When an explicit
+/// `permission_mode` is requested and no specific agent was given, prefer agents supporting that mode.
+fn pick_reviewer_agent(
     hub: &Hub,
-    parent_tool: ToolKind,
-    requested: Option<ToolKind>,
+    parent_agent: Option<&AgentId>,
+    requested: Option<&ReviewTarget>,
     explicit_perm: Option<&str>,
-) -> Result<ToolKind> {
-    let available: Vec<ToolKind> = crate::server::agents(hub, false)
-        .into_iter()
-        .filter(|a| {
-            a.enabled
-                && a.available
-                && a.capabilities.structured
-                && a.capabilities.mcp
-                && (!a.custom || requested == Some(ToolKind::Acp))
-        })
-        .filter_map(|a| a.id.to_tool_pair().map(|(k, _)| k))
-        .fold(Vec::new(), |mut acc, k| {
-            if !acc.contains(&k) {
-                acc.push(k);
-            }
-            acc
-        });
-    pick_reviewer_tool_from(&available, parent_tool, requested, explicit_perm)
+) -> Result<AgentInfo> {
+    let all_agents = crate::server::agents(hub, false);
+    pick_reviewer_agent_from(&all_agents, parent_agent, requested, explicit_perm)
 }
 
-fn pick_reviewer_tool_from(
-    available: &[ToolKind],
-    parent_tool: ToolKind,
-    requested: Option<ToolKind>,
+pub(crate) fn pick_reviewer_agent_from(
+    all_agents: &[AgentInfo],
+    parent_agent: Option<&AgentId>,
+    requested: Option<&ReviewTarget>,
     explicit_perm: Option<&str>,
-) -> Result<ToolKind> {
-    if let Some(req) = requested {
-        if !is_ai_review_tool(req) {
+) -> Result<AgentInfo> {
+    let avail_list = || -> String {
+        all_agents
+            .iter()
+            .filter(|a| is_review_eligible(a))
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match requested {
+        Some(ReviewTarget::Unsupported(name)) => {
             return Err(AppError::unsupported(
                 "review.toolUnsupported",
-                format!("Tool {} does not support structured code review", req.as_str()),
+                format!("Tool {name} does not support structured code review"),
             )
-            .param("tool", req.as_str())
+            .param("tool", name.as_str())
             .into());
         }
-        if !available.is_empty() && !available.contains(&req) {
-            let avail = available.iter().map(ToolKind::as_str).collect::<Vec<_>>().join(", ");
+        Some(ReviewTarget::Agent(req_id)) => {
+            let Some(target) = all_agents.iter().find(|a| &a.id == req_id) else {
+                if let Some(slug) = req_id.custom_acp_slug() {
+                    return Err(AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "acp.agentNotFound",
+                        format!("Custom ACP agent not found: {slug}"),
+                    )
+                    .param("name", slug)
+                    .into());
+                }
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "session.unknownTool",
+                    format!("Unknown tool: {}", req_id.as_str()),
+                )
+                .param("tool", req_id.as_str())
+                .param("agent", req_id.as_str())
+                .into());
+            };
+            if target.custom && !target.enabled {
+                return Err(AppError::coded(
+                    error_codes::UNSUPPORTED,
+                    "acp.agentDisabled",
+                    format!("Custom ACP agent is disabled: {}", target.display_name),
+                )
+                .param("name", target.display_name.as_str())
+                .into());
+            }
+            if !is_review_capable(target) {
+                return Err(AppError::unsupported(
+                    "review.toolUnsupported",
+                    format!(
+                        "Tool {} does not support structured code review",
+                        target.id.as_str()
+                    ),
+                )
+                .param("tool", target.id.as_str())
+                .into());
+            }
+            let any_builtin_eligible = all_agents.iter().any(|a| !a.custom && is_review_eligible(a));
+            if (!target.enabled || !target.available) && (target.custom || any_builtin_eligible) {
+                let avail = avail_list();
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "review.toolUnavailable",
+                    format!(
+                        "Tool {} is not installed or unavailable (available: {avail})",
+                        target.id.as_str()
+                    ),
+                )
+                .param("tool", target.id.as_str())
+                .param("available", avail)
+                .into());
+            }
+            return Ok(target.clone());
+        }
+        Some(ReviewTarget::AnyCustomAcp) => {
+            let custom: Vec<&AgentInfo> = all_agents
+                .iter()
+                .filter(|a| a.custom && is_review_eligible(a))
+                .collect();
+            if let Some(mode) = explicit_perm {
+                if let Some(a) = custom
+                    .iter()
+                    .find(|a| Some(&a.id) != parent_agent && supports_structured_perm(a, mode))
+                {
+                    return Ok((*a).clone());
+                }
+                if let Some(a) = custom.iter().find(|a| supports_structured_perm(a, mode)) {
+                    return Ok((*a).clone());
+                }
+            }
+            if let Some(a) = custom
+                .iter()
+                .find(|a| Some(&a.id) != parent_agent)
+                .or_else(|| custom.first())
+            {
+                return Ok((*a).clone());
+            }
             return Err(AppError::coded(
                 error_codes::NOT_FOUND,
-                "review.toolUnavailable",
-                format!(
-                    "Tool {} is not installed or unavailable (available: {avail})",
-                    req.as_str()
-                ),
+                "review.noAvailableTool",
+                "No available AI review tool found on this host",
             )
-            .param("tool", req.as_str())
-            .param("available", avail)
             .into());
         }
-        return Ok(req);
+        None => {}
     }
+
+    let eligible: Vec<&AgentInfo> = all_agents
+        .iter()
+        .filter(|a| !a.custom && is_review_eligible(a))
+        .collect();
+    let parent_info = parent_agent
+        .and_then(|pid| all_agents.iter().find(|a| &a.id == pid))
+        .filter(|a| !(a.custom && !a.enabled) && is_review_capable(a));
+
     if let Some(mode) = explicit_perm {
-        let supports = |t: ToolKind| crate::hub::permission_modes(t, SessionMode::Structured).contains(&mode);
-        if let Some(&diff) = available.iter().find(|&&t| t != parent_tool && supports(t)) {
-            return Ok(diff);
-        }
-        if (available.is_empty() || available.contains(&parent_tool))
-            && is_ai_review_tool(parent_tool)
-            && supports(parent_tool)
+        if let Some(diff) = eligible
+            .iter()
+            .find(|a| Some(&a.id) != parent_agent && supports_structured_perm(a, mode))
         {
-            return Ok(parent_tool);
+            return Ok((*diff).clone());
         }
-        if let Some(&any) = available.iter().find(|&&t| supports(t)) {
-            return Ok(any);
+        if let Some(par) = parent_info {
+            if (eligible.is_empty() || eligible.iter().any(|a| a.id == par.id))
+                && supports_structured_perm(par, mode)
+            {
+                return Ok(par.clone());
+            }
+        }
+        if let Some(any) = eligible.iter().find(|a| supports_structured_perm(a, mode)) {
+            return Ok((*any).clone());
         }
     }
-    if let Some(&diff) = available.iter().find(|&&t| t != parent_tool) {
-        return Ok(diff);
+    if let Some(diff) = eligible.iter().find(|a| Some(&a.id) != parent_agent) {
+        return Ok((*diff).clone());
     }
-    if is_ai_review_tool(parent_tool) {
-        return Ok(parent_tool);
+    if let Some(par) = parent_info {
+        return Ok(par.clone());
     }
-    available.iter().copied().next().ok_or_else(|| {
+    eligible.first().map(|a| (*a).clone()).ok_or_else(|| {
         AppError::coded(
             error_codes::NOT_FOUND,
             "review.noAvailableTool",
@@ -930,13 +1031,13 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         )
         .into());
     }
-    if !parent.tool.has_process() || parent.tool == ToolKind::Shell {
+    let Some(parent_agent_id) = parent.agent_id() else {
         return Err(AppError::unsupported(
             "review.aiSessionOnly",
             "Only AI tool sessions can start code review side chats",
         )
         .into());
-    }
+    };
     let _review_slot = match hub.console_mcp.spawn_quotas.try_acquire(
         format!("review:{}", parent.id),
         MAX_ACTIVE_REVIEWS_PER_PARENT,
@@ -975,105 +1076,34 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let requested_acp_id = input
-        .acp_agent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let requested_tool = input.tool.or_else(|| requested_acp_id.as_ref().map(|_| ToolKind::Acp));
-    let (reviewer_tool, reviewer_acp_agent_id) = if let Some(slug) = requested_acp_id.as_deref() {
-        let agents = crate::server::agents(hub, false);
-        let Some(target) = agents.iter().find(|a| a.custom && a.id.custom_acp_slug() == Some(slug)) else {
-            return Err(AppError::coded(
-                error_codes::NOT_FOUND,
-                "acp.agentNotFound",
-                format!("Custom ACP agent not found: {slug}"),
-            )
-            .param("name", slug)
-            .into());
-        };
-        if !target.enabled {
-            return Err(AppError::coded(
-                error_codes::UNSUPPORTED,
-                "acp.agentDisabled",
-                format!("Custom ACP agent is disabled: {}", target.display_name),
-            )
-            .param("name", target.display_name.as_str())
-            .into());
-        }
-        if !target.capabilities.structured || !target.capabilities.mcp {
-            return Err(AppError::unsupported(
-                "review.toolUnsupported",
-                format!("Tool {} does not support structured code review", target.id.as_str()),
-            )
-            .param("tool", target.id.as_str())
-            .into());
-        }
-        if !target.available {
-            let avail = agents
-                .iter()
-                .filter(|a| a.enabled && a.available && a.capabilities.structured && a.capabilities.mcp)
-                .map(|a| a.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(AppError::coded(
-                error_codes::NOT_FOUND,
-                "review.toolUnavailable",
-                format!(
-                    "Tool {} is not installed or unavailable (available: {avail})",
-                    target.id.as_str()
-                ),
-            )
-            .param("tool", target.id.as_str())
-            .param("available", avail)
-            .into());
-        }
-        (ToolKind::Acp, Some(slug.to_string()))
-    } else {
-        let reviewer_tool = pick_reviewer_tool(hub, parent.tool, requested_tool, explicit_perm)?;
-        let reviewer_acp_agent_id = if reviewer_tool == ToolKind::Acp {
-            let agents = crate::server::agents(hub, false);
-            let picked = agents
-                .iter()
-                .filter(|a| a.custom && a.enabled && a.available && a.capabilities.structured && a.capabilities.mcp)
-                .find(|a| parent.acp_agent_id.as_deref() != a.id.custom_acp_slug())
-                .or_else(|| {
-                    agents
-                        .iter()
-                        .find(|a| a.custom && a.enabled && a.available && a.capabilities.structured && a.capabilities.mcp)
-                })
-                .and_then(|a| a.id.custom_acp_slug().map(str::to_string));
-            let Some(slug) = picked else {
-                return Err(AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "review.noAvailableTool",
-                    "No available AI review tool found on this host",
-                )
-                .into());
-            };
-            Some(slug)
-        } else {
-            None
-        };
-        (reviewer_tool, reviewer_acp_agent_id)
-    };
+    let reviewer = pick_reviewer_agent(
+        hub,
+        Some(&parent_agent_id),
+        input.agent.as_ref(),
+        explicit_perm,
+    )?;
+    let supported_modes: Vec<&str> = reviewer
+        .capabilities
+        .permission_modes
+        .structured
+        .iter()
+        .map(String::as_str)
+        .collect();
     let permission_mode = match explicit_perm {
         Some(mode) => {
-            if !crate::hub::permission_modes(reviewer_tool, SessionMode::Structured).contains(&mode) {
+            if !supported_modes.contains(&mode) {
                 return Err(AppError::unsupported(
                     "perm.modeUnsupported",
-                    format!("{} does not support approval mode: {mode}", reviewer_tool.as_str()),
+                    format!("{} does not support approval mode: {mode}", reviewer.id.as_str()),
                 )
-                .param("tool", reviewer_tool.as_str())
+                .param("tool", reviewer.id.as_str())
                 .param("mode", mode)
                 .into());
             }
             mode.to_string()
         }
-        None => crate::hub::inherit_permission_mode(
-            reviewer_tool,
-            SessionMode::Structured,
+        None => crate::hub::inherit_permission_mode_from(
+            &supported_modes,
             parent.permission_mode.as_deref(),
         ),
     };
@@ -1279,9 +1309,11 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
     );
     let title = format!("AI Review · {scope_label}");
 
+    let (legacy_tool, legacy_acp) = reviewer.id.to_legacy_pair();
     let info = hub.create(CreateParams {
-        tool: reviewer_tool.as_str().to_string(),
-        acp_agent_id: reviewer_acp_agent_id,
+        agent: Some(reviewer.id.as_str().to_string()),
+        tool: legacy_tool.to_string(),
+        acp_agent_id: legacy_acp.map(str::to_string),
         mode: Some(SessionMode::Structured),
         cwd: parent.cwd.clone(),
         title: Some(title),
@@ -1629,59 +1661,114 @@ mod tests {
     }
 
     #[test]
-    fn pick_reviewer_tool_respects_explicit_permission_mode() {
-        // Skips Cursor (no `auto`) and selects another available tool supporting `auto`
+    fn pick_reviewer_agent_respects_explicit_permission_mode_and_open_agents() {
+        let mk = |id: &str, modes: &[&str]| -> AgentInfo {
+            let mut caps = yi_proto::AgentCapabilities::default();
+            caps.structured = true;
+            caps.mcp = true;
+            caps.permission_modes.structured = modes.iter().map(|s| s.to_string()).collect();
+            AgentInfo {
+                id: AgentId::try_new(id).unwrap(),
+                display_name: id.to_string(),
+                custom: false,
+                enabled: true,
+                available: true,
+                path: None,
+                version: None,
+                color: None,
+                login_hint: None,
+                oauth_isolation: yi_proto::AccountIsolation::Isolated,
+                account_count: 0,
+                active_account_id: None,
+                active_account_label: None,
+                capabilities: caps,
+            }
+        };
+        let a_alpha = mk("alpha", &["default", "acceptEdits", "plan", "auto", "bypass"]);
+        let a_beta = mk("beta", &["default", "plan", "bypass"]);
+        let a_gamma = mk("gamma", &["default", "plan", "auto", "bypass"]);
+        let a_delta = mk("delta", &["default", "acceptEdits", "bypass"]);
+        let a_acme = mk("acme-agent", &["default", "plan", "auto"]);
+
+        // Skips beta (no `auto`) and selects another available agent supporting `auto`
         assert_eq!(
-            pick_reviewer_tool_from(
-                &[ToolKind::Claude, ToolKind::Cursor, ToolKind::Antigravity],
-                ToolKind::Claude,
+            pick_reviewer_agent_from(
+                &[a_alpha.clone(), a_beta.clone(), a_gamma.clone()],
+                Some(&a_alpha.id),
                 None,
                 Some("auto"),
             )
-            .unwrap(),
-            ToolKind::Antigravity
+            .unwrap()
+            .id,
+            a_gamma.id
         );
-        // Falls back to parent tool when no other installed tool supports `auto`
+        // Falls back to parent agent when no other installed agent supports `auto`
         assert_eq!(
-            pick_reviewer_tool_from(
-                &[ToolKind::Claude, ToolKind::Cursor],
-                ToolKind::Claude,
+            pick_reviewer_agent_from(
+                &[a_alpha.clone(), a_beta.clone()],
+                Some(&a_alpha.id),
                 None,
                 Some("auto"),
             )
-            .unwrap(),
-            ToolKind::Claude
+            .unwrap()
+            .id,
+            a_alpha.id
         );
-        // Skips Qoder (no `plan`) and falls back to Antigravity parent when it supports `plan`
+        // Skips delta (no `plan`) and falls back to gamma parent when it supports `plan`
         assert_eq!(
-            pick_reviewer_tool_from(
-                &[ToolKind::Qoder, ToolKind::Antigravity],
-                ToolKind::Antigravity,
+            pick_reviewer_agent_from(
+                &[a_delta.clone(), a_gamma.clone()],
+                Some(&a_gamma.id),
                 None,
                 Some("plan"),
             )
-            .unwrap(),
-            ToolKind::Antigravity
+            .unwrap()
+            .id,
+            a_gamma.id
         );
-        // When no installed tool supports the explicit mode, falls back so start_review emits perm.modeUnsupported
-        let fallback = pick_reviewer_tool_from(
-            &[ToolKind::Cursor, ToolKind::Qoder],
-            ToolKind::Cursor,
+        // When no installed agent supports the explicit mode, falls back so start_review emits perm.modeUnsupported
+        let fallback = pick_reviewer_agent_from(
+            &[a_beta.clone(), a_delta.clone()],
+            Some(&a_beta.id),
             None,
             Some("auto"),
         )
         .unwrap();
-        assert!(!crate::hub::permission_modes(fallback, SessionMode::Structured).contains(&"auto"));
-        // Explicit requested tool is preserved (validated downstream by start_review)
+        assert!(!supports_structured_perm(&fallback, "auto"));
+        // Explicit requested agent is preserved (validated downstream by start_review)
         assert_eq!(
-            pick_reviewer_tool_from(
-                &[ToolKind::Claude, ToolKind::Cursor, ToolKind::Antigravity],
-                ToolKind::Claude,
-                Some(ToolKind::Cursor),
+            pick_reviewer_agent_from(
+                &[a_alpha.clone(), a_beta.clone(), a_gamma.clone()],
+                Some(&a_alpha.id),
+                Some(&ReviewTarget::Agent(a_beta.id.clone())),
                 Some("auto"),
             )
-            .unwrap(),
-            ToolKind::Cursor
+            .unwrap()
+            .id,
+            a_beta.id
+        );
+        // Open 10th built-in agent (`acme-agent`) works for both auto-pick and explicit targeting
+        assert_eq!(
+            pick_reviewer_agent_from(
+                &[a_alpha.clone(), a_acme.clone()],
+                Some(&a_alpha.id),
+                None,
+                Some("auto"),
+            )
+            .unwrap()
+            .id,
+            a_acme.id
+        );
+        assert_eq!(
+            pick_reviewer_agent_from(
+                &[a_alpha.clone(), a_acme.clone()],
+                Some(&a_alpha.id),
+                Some(&ReviewTarget::Agent(a_acme.id.clone())),
+                None,
+            )
+            .unwrap()
+            .id,
+            a_acme.id
         );
     }
 

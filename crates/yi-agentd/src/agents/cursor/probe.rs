@@ -1,6 +1,7 @@
 //! Cursor Agent ACP model, dynamic model config, DashboardService quota, and API-key verification probes.
 
 use crate::adapters;
+use crate::adapters::acp::AcpDialect;
 use crate::hub::Hub;
 use crate::probe::{
     converse_in_env, enrich_quota, err_detail, run_acp_probe, store_quota_cache,
@@ -16,13 +17,13 @@ use std::time::Duration;
 use yi_proto::*;
 
 pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
-    let program = crate::tools::resolve(ToolKind::Cursor, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::CURSOR))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::cursor::ID, crate::agents::cursor::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::cursor::ID))?;
     run_acp_probe(
-        agent_ids::CURSOR,
+        crate::agents::cursor::ID,
         &program,
-        adapters::acp::acp_arg(ToolKind::Cursor),
-        adapters::acp::client_capabilities(ToolKind::Cursor),
+        crate::adapters::acp::CursorDialect::new().acp_arg(),
+        crate::adapters::acp::CursorDialect::new().client_capabilities(),
         penv,
         MODELS_TIMEOUT,
         DefaultAcpProbe::default(),
@@ -40,18 +41,18 @@ pub(crate) async fn cursor_model_config(
     cwd: &Path,
     account_id: Option<&str>,
 ) -> Result<Vec<ModelConfigOption>> {
-    let cursor_id = AgentId::builtin(agent_ids::CURSOR);
+    let cursor_id = AgentId::builtin(crate::agents::cursor::ID);
     let resolved = hub.accounts.resolve(&cursor_id, account_id);
     if let Some(res) = &resolved {
         if res.auth_kind == AccountAuthKind::Oauth {
             super::accounts::ensure_cursor_oauth_host_clean(&hub.accounts, &res.id)?;
         }
     }
-    let program = crate::tools::resolve(ToolKind::Cursor, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::CURSOR))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::cursor::ID, crate::agents::cursor::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::cursor::ID))?;
     let penv = resolved.as_ref().map(ProbeEnv::from_resolved).unwrap_or_default();
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,
-        "clientCapabilities":adapters::acp::client_capabilities(ToolKind::Cursor),
+        "clientCapabilities":crate::adapters::acp::CursorDialect::new().client_capabilities(),
         "clientInfo":{"name":"yi-console","version":DAEMON_VERSION}}});
     let set = |id: u64, sid: &str, value: &str| {
         json!({"jsonrpc":"2.0","id":id,"method":"session/set_config_option",
@@ -65,7 +66,7 @@ pub(crate) async fn cursor_model_config(
     .into());
     let cwd_s = cwd.display().to_string();
     converse_in_env(
-        agent_ids::CURSOR,
+        crate::agents::cursor::ID,
         &program,
         &penv,
         &["acp"],
@@ -232,7 +233,7 @@ pub(crate) fn cache_verified_cursor_quota(
         account_label: Some(acc.label.clone()),
         ..Default::default()
     };
-    let cursor_id = AgentId::builtin(agent_ids::CURSOR);
+    let cursor_id = AgentId::builtin(crate::agents::cursor::ID);
     let enriched = enrich_quota(raw_quota, &cursor_id, &penv, now);
     store_quota_cache(base_dir, &cursor_id, Some(&acc.id), &enriched, now);
 }
@@ -376,8 +377,8 @@ pub(crate) async fn cursor_account(settings: &DaemonSettings, penv: &ProbeEnv) -
         }
     }
 
-    let program = crate::tools::resolve(ToolKind::Cursor, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::CURSOR))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::cursor::ID, crate::agents::cursor::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::cursor::ID))?;
     let mut cmd: tokio::process::Command =
         adapters::std_command(&program, &["about".to_string()]).into();
     for k in &penv.env_unset {
@@ -393,7 +394,7 @@ pub(crate) async fn cursor_account(settings: &DaemonSettings, penv: &ProbeEnv) -
         .await
         .map_err(|_| {
             AppError::timeout("quota.probeTimeout", "Timed out querying cursor")
-                .param("tool", agent_ids::CURSOR)
+                .param("tool", crate::agents::cursor::ID)
         })??;
     let text = String::from_utf8_lossy(&out.stdout);
     let field = |name: &str| {

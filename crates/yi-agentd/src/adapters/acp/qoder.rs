@@ -1,4 +1,4 @@
-use super::{flush_plain, Pending, Seg, State, ToolState};
+use super::{diff_session_usage, flush_plain, Pending, Seg, State, ToolState};
 use crate::hub::Emitter;
 use crate::util::now_ms;
 use serde_json::{json, Value};
@@ -242,7 +242,7 @@ pub(super) fn qoder_wake_settle(qs: &mut QoderState, st: &mut State, em: &Emitte
 }
 
 pub(super) fn qoder_context(sid: &str) -> Option<f64> {
-    let path = crate::history::find_qoder_file(sid)?;
+    let path = crate::agents::qoder::history::find_qoder_file(sid)?;
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines().rev() {
         if !line.contains("\"context_usage_ratio\"") {
@@ -259,43 +259,13 @@ pub(super) fn qoder_context(sid: &str) -> Option<f64> {
     None
 }
 
-pub(super) fn diff_session_usage(
-    seen: &mut HashMap<String, Usage>,
-    latest: HashMap<String, Usage>,
-) -> Option<Usage> {
-    let mut delta = Usage::default();
-    let mut any = false;
-    for (k, u) in latest {
-        let prev = seen.get(&k).cloned().unwrap_or_default();
-        let di = u.input_tokens.saturating_sub(prev.input_tokens);
-        let do_ = u.output_tokens.saturating_sub(prev.output_tokens);
-        let dcr = u.cache_read_tokens.saturating_sub(prev.cache_read_tokens);
-        let dcw = u.cache_write_tokens.saturating_sub(prev.cache_write_tokens);
-        let dc = if u.credits > prev.credits {
-            u.credits - prev.credits
-        } else {
-            0.0
-        };
-        if di > 0 || do_ > 0 || dcr > 0 || dcw > 0 || dc > 0.0 {
-            delta.input_tokens += di;
-            delta.output_tokens += do_;
-            delta.cache_read_tokens += dcr;
-            delta.cache_write_tokens += dcw;
-            delta.credits += dc;
-            any = true;
-        }
-        seen.insert(k, u);
-    }
-    any.then_some(delta)
-}
-
 fn find_qoder_session_file(config_dir: Option<&Path>, sid: &str) -> Option<PathBuf> {
     if let Some(dir) = config_dir {
         if let Some(p) = crate::history::find_jsonl_by_stem(&dir.join("projects"), sid) {
             return Some(p);
         }
     }
-    crate::history::find_qoder_file(sid)
+    crate::agents::qoder::history::find_qoder_file(sid)
 }
 
 pub(super) fn seed_qoder_usage(qs: &mut QoderState, st: &State) {

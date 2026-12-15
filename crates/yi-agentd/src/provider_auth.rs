@@ -307,20 +307,19 @@ mod tests {
             prod.lines().count() > 250,
             "provider_auth.rs guard must cover full production code"
         );
-        for forbidden in [
-            "ToolKind",
-            "agent_ids::",
-            "opencode",
-            "pi_catalog",
-            "pi_auth",
-            "read_pi_",
-            "PI_AUTH_LOCK",
-        ] {
-            assert!(
-                !prod.to_ascii_lowercase().contains(&forbidden.to_ascii_lowercase()),
-                "provider_auth.rs production code must not contain concrete agent reference `{forbidden}`"
-            );
-        }
+        crate::agents::arch_guards::assert_zero_concrete_agents(
+            "provider_auth.rs",
+            prod,
+            &[
+                "ToolKind",
+                "agent_ids::",
+                "pi_catalog",
+                "pi_auth",
+                "read_pi_",
+                "PI_AUTH_LOCK",
+            ],
+            &[],
+        );
     }
 
     #[test]

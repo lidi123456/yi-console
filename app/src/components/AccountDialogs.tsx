@@ -7,14 +7,14 @@ import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
 import { useBack } from '../back';
 import {
-  TOOL_LABEL,
+  resolveAgentDisplay,
   type AccountLoginUpdate,
   type AccountProfileView,
   type ActualAuth,
+  type AgentId,
   type ApiKeyConfig,
   type ApiKeyFieldSpec,
   type ToolAccountsSummary,
-  type ToolKind,
 } from '../types';
 import { Icon } from './Icon';
 
@@ -81,7 +81,7 @@ function resolveApiSpec(summary?: ToolAccountsSummary): ApiSpec {
 }
 
 /** The sign-in dialog kind an agent offers in the app, driven by `AgentAuthSchema.loginFlows`. */
-export function loginKindOf(_tool: ToolKind, mode?: string, summary?: ToolAccountsSummary): LoginKind {
+export function loginKindOf(_tool: AgentId, mode?: string, summary?: ToolAccountsSummary): LoginKind {
   const flows = summary?.authSchema?.loginFlows;
   if (flows && flows.length > 0) {
     const match =
@@ -93,7 +93,7 @@ export function loginKindOf(_tool: ToolKind, mode?: string, summary?: ToolAccoun
 }
 
 export function loginTitle(
-  tool: ToolKind,
+  tool: AgentId,
   mode?: string,
   summary?: ToolAccountsSummary,
   agentLabel?: string,
@@ -105,21 +105,27 @@ export function loginTitle(
       flows.find((f) => f.dialogKind !== 'terminal');
     if (match?.titleKey) return txDyn(match.titleKey);
   }
-  return tx('loginTitleAgent', { agent: agentLabel || TOOL_LABEL[tool] || tool });
+  return tx('loginTitleAgent', { agent: agentLabel || resolveAgentDisplay(tool).label });
 }
 
 export const nativeWho = (s?: ToolAccountsSummary) => s?.nativeStatus?.email || s?.nativeStatus?.plan || '';
 
 /** The add chooser's options for an agent, driven by `AgentAuthSchema` + live `nativeStatus`. */
-export function addOptions(tool: ToolKind, summary: ToolAccountsSummary | undefined, isLocal: boolean): AddOption[] {
+export function addOptions(
+  tool: AgentId,
+  summary: ToolAccountsSummary | undefined,
+  isLocal: boolean,
+  agentLabel?: string,
+): AddOption[] {
   const ns = summary?.nativeStatus;
   const schema = summary?.authSchema;
   const who = nativeWho(summary);
+  const label = agentLabel || resolveAgentDisplay(tool).label;
   const capture: AddOption = {
     kind: 'capture',
     source: ns?.authMethod === 'env_api_key' && ns?.hasLocalOauth ? 'oauth' : undefined,
     title: tx('optCapture'),
-    sub: who ? tx('optCaptureWho', { who }) : tx('optCaptureSub', { tool: TOOL_LABEL[tool] ?? tool }),
+    sub: who ? tx('optCaptureWho', { who }) : tx('optCaptureSub', { tool: label }),
     icon: 'download',
   };
   const importOpt: AddOption = { kind: 'import', title: tx('optImport'), sub: tx('optImportSub'), icon: 'upload' };
@@ -246,14 +252,14 @@ export function AddChooser({
   onPick,
   onClose,
 }: {
-  tool: ToolKind;
+  tool: AgentId;
   agentLabel?: string;
   options: AddOption[];
   onPick: (o: AddOption) => void;
   onClose: () => void;
 }) {
   useLang();
-  const label = agentLabel || TOOL_LABEL[tool] || tool;
+  const label = agentLabel || resolveAgentDisplay(tool).label;
   return (
     <Layer onClose={onClose}>
       <DlgHead title={tx('addTitle', { tool: label })} onClose={onClose} />
@@ -362,7 +368,7 @@ export function LoginDialog({
   onReload,
 }: {
   hostId: string;
-  tool: ToolKind;
+  tool: AgentId;
   agentLabel?: string;
   mode?: string;
   job: AccountLoginUpdate | null;
@@ -442,7 +448,7 @@ export function LoginDialog({
   };
 
   const title = relogin ? tx('loginTitleRelogin', { label: relogin.label }) : loginTitle(tool, mode, summary, agentLabel);
-  const label = agentLabel || TOOL_LABEL[tool] || tool;
+  const label = agentLabel || resolveAgentDisplay(tool).label;
   const steps = [tx('stepChoose'), tx('stepAuthorize'), tx('stepSave')];
   const step = job?.ok ? 2 : 1;
   const url = job?.url ?? undefined;
@@ -626,7 +632,7 @@ export function TerminalGuide({
   onClose,
   onOpenTerminal,
 }: {
-  tool: ToolKind;
+  tool: AgentId;
   agentLabel?: string;
   summary?: ToolAccountsSummary;
   onRecheck: () => Promise<void>;
@@ -636,7 +642,7 @@ export function TerminalGuide({
   onOpenTerminal: () => void;
 }) {
   useLang();
-  const label = agentLabel || TOOL_LABEL[tool] || tool;
+  const label = agentLabel || resolveAgentDisplay(tool).label;
   const [checking, setChecking] = useState(false);
   const ns = summary?.nativeStatus;
   const matched = ns?.matchedAccountId ? summary?.accounts.find((a) => a.id === ns.matchedAccountId) : undefined;
@@ -714,19 +720,22 @@ export interface DrawerTarget {
 export function AccountDrawer({
   hostId,
   tool,
+  agentLabel,
   summary,
   target,
   onClose,
   onSaved,
 }: {
   hostId: string;
-  tool: ToolKind;
+  tool: AgentId;
+  agentLabel?: string;
   summary?: ToolAccountsSummary;
   target: DrawerTarget;
   onClose: () => void;
   onSaved: () => void;
 }) {
   useLang();
+  const agentName = agentLabel || resolveAgentDisplay(tool).label;
   const acc = target.acc;
   const isApi = !acc || acc.authKind === 'apiKey';
   const spec = resolveApiSpec(summary);
@@ -921,7 +930,7 @@ export function AccountDrawer({
         {spec.model.titleKey ? txDyn(spec.model.titleKey) : tx('fieldModel')}
         {envTag(spec.model.env)}
       </span>
-      <input value={model} placeholder={tx('fieldModelPlaceholder', { tool: TOOL_LABEL[tool] ?? tool })} onChange={(e) => setModel(e.target.value)} />
+      <input value={model} placeholder={tx('fieldModelPlaceholder', { tool: agentName })} onChange={(e) => setModel(e.target.value)} />
     </label>
   );
 
@@ -1000,7 +1009,7 @@ export function AccountDrawer({
             />
             {!spec.supportsProvider && !spec.baseUrl?.advanced && urlField}
             {!spec.model?.advanced && modelField}
-            {spec.keyOnly && <div className="acc-hint">{tx('keyOnlyHint', { tool: TOOL_LABEL[tool] ?? tool })}</div>}
+            {spec.keyOnly && <div className="acc-hint">{tx('keyOnlyHint', { tool: agentName })}</div>}
             {spec.test && (
               <div className="acc-btn-row">
                 <button className="btn xs" disabled={test?.running || !apiKey.trim()} onClick={() => void runTest()}>

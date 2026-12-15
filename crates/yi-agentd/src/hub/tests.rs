@@ -336,7 +336,7 @@ fn model_choices_never_wait_for_cursor_and_only_switch_answers_fill_the_cache() 
     assert_eq!(hub.store.model_config("grok-4.7").unwrap().unwrap().len(), 2);
     // Old model strings carry their values into the cached parameters
     let legacy = hub
-        .cached_config_for(&AgentId::builtin(agent_ids::CURSOR), "grok-4.7[context=500k,fast=true]")
+        .cached_config_for(&AgentId::builtin("cursor"), "grok-4.7[context=500k,fast=true]")
         .unwrap();
     assert_eq!(legacy.iter().map(|o| o.current_value.as_str()).collect::<Vec<_>>(), ["true", "500k"]);
     // A failed switch stops the waiting and keeps the choice
@@ -455,7 +455,7 @@ fn opencode_effort_validation_sanitization_and_stale_cache_probe() {
     );
 
     // Partial/failed attempt suppresses repeat probes in this daemon run without persisting full sweep
-    let opencode_id = AgentId::builtin(agent_ids::OPENCODE);
+    let opencode_id = AgentId::builtin("opencode");
     hub.on_probe_result_for(&opencode_id, false);
     assert!(!hub.needs_models_probe(ToolKind::Opencode, None));
     assert_eq!(hub.store.meta_get(crate::agents::opencode::META_EFFORTS_SWEPT).unwrap(), None);
@@ -553,7 +553,7 @@ async fn opencode_stale_cache_probe_failure_marks_attempted_without_persisting_s
 
     // Concurrent calls share the single-flight lock, fall back to cached models, mark attempted for this run,
     // and leave the persistent `opencode_efforts_swept` flag unset so a future restart or refresh retries.
-    let opencode_id = AgentId::builtin(agent_ids::OPENCODE);
+    let opencode_id = AgentId::builtin("opencode");
     let (a, b) = tokio::join!(
         hub.probe_agent_models_once(&opencode_id, None, true),
         hub.probe_agent_models_once(&opencode_id, None, true),
@@ -586,7 +586,7 @@ fn model_lists_are_kept_per_account() {
     // A list saved before lists were per account (or by the system login) is what accounts start from
     hub.remember_models_for(ToolKind::Claude, None, &[opt("legacy")]);
     let key = |label: &str| accounts.save(crate::accounts::SaveAccountRequest {
-        agent: AgentId::builtin(agent_ids::CLAUDE), id: None, label: Some(label.into()), auth_kind: Some(AccountAuthKind::ApiKey),
+        agent: AgentId::builtin("claude"), id: None, label: Some(label.into()), auth_kind: Some(AccountAuthKind::ApiKey),
         allow_auto_failover: None, priority: None,
         api_config: Some(ApiKeyConfig { api_key: format!("sk-ant-{label}"), ..Default::default() }),
         verified_identity: None, activate: false,
@@ -627,7 +627,7 @@ fn claude_key_hub() -> (Arc<Hub>, Arc<crate::accounts::AccountManager>, tempfile
 
 fn claude_key(accounts: &crate::accounts::AccountManager, label: &str, activate: bool) -> String {
     accounts.save(crate::accounts::SaveAccountRequest {
-        agent: AgentId::builtin(agent_ids::CLAUDE), id: None, label: Some(label.into()), auth_kind: Some(AccountAuthKind::ApiKey),
+        agent: AgentId::builtin("claude"), id: None, label: Some(label.into()), auth_kind: Some(AccountAuthKind::ApiKey),
         allow_auto_failover: None, priority: None,
         api_config: Some(ApiKeyConfig { api_key: format!("sk-ant-{label}"), ..Default::default() }),
         verified_identity: None, activate,
@@ -718,11 +718,11 @@ async fn an_inactive_system_wide_account_is_not_probed_for_models() {
         files: [(".gemini/antigravity-cli/antigravity-oauth-token".into(), token.into())].into_iter().collect(),
         ..Default::default()
     };
-    let _a = accounts.save_oauth_from_dir(&AgentId::builtin(agent_ids::ANTIGRAVITY), None, Some("Google A"), None, Some(snap("eyJ0b2tlbiI6ImEifQ==")), true).unwrap();
-    let b = accounts.save_oauth_from_dir(&AgentId::builtin(agent_ids::ANTIGRAVITY), None, Some("Google B"), None, Some(snap("eyJ0b2tlbiI6ImIifQ==")), false).unwrap();
+    let _a = accounts.save_oauth_from_dir(&AgentId::builtin("antigravity"), None, Some("Google A"), None, Some(snap("eyJ0b2tlbiI6ImEifQ==")), true).unwrap();
+    let b = accounts.save_oauth_from_dir(&AgentId::builtin("antigravity"), None, Some("Google B"), None, Some(snap("eyJ0b2tlbiI6ImIifQ==")), false).unwrap();
     let agy = hub
         .agents
-        .builtin(&AgentId::builtin(agent_ids::ANTIGRAVITY))
+        .builtin(&AgentId::builtin("antigravity"))
         .unwrap()
         .clone();
     let err = agy
@@ -743,7 +743,7 @@ fn an_old_process_reports_models_for_the_account_it_started_on() {
     let accounts = Arc::new(crate::accounts::test_manager(base, home));
     let hub = Hub::with_accounts(Store::open_memory().unwrap(), Default::default(), accounts.clone());
     let key = |label: &str| accounts.save(crate::accounts::SaveAccountRequest {
-        agent: AgentId::builtin(agent_ids::CLAUDE), id: None, label: Some(label.into()), auth_kind: Some(AccountAuthKind::ApiKey),
+        agent: AgentId::builtin("claude"), id: None, label: Some(label.into()), auth_kind: Some(AccountAuthKind::ApiKey),
         allow_auto_failover: None, priority: None,
         api_config: Some(ApiKeyConfig { api_key: format!("sk-ant-{label}"), ..Default::default() }),
         verified_identity: None, activate: false,
@@ -1155,7 +1155,7 @@ fn cursor_cache_rechecks_no_parameters_and_old_model_strings_split() {
         options: values.iter().map(|v| yi_proto::ModelConfigValue { value: (*v).into(), name: (*v).into() }).collect(),
     };
     // "No parameters" left by an earlier daemon is asked again before it counts
-    let cursor_id = AgentId::builtin(agent_ids::CURSOR);
+    let cursor_id = AgentId::builtin("cursor");
     hub.store.save_model_config("grok-4.7", &[]).unwrap();
     assert!(hub.cached_config_for(&cursor_id, "grok-4.7").is_none());
     hub.save_config_for(&cursor_id, "composer-2.5", &[]);
@@ -1380,12 +1380,12 @@ async fn switch_account_keeps_same_session_and_prepares_handoff() {
     let dir_a = tmp.path().join("codex-a");
     std::fs::create_dir_all(&dir_a).unwrap();
     std::fs::write(&dir_a.join("auth.json"), r#"{"tokens":{"access_token":"tok-a"}}"#).unwrap();
-    let acc_a = accounts.save_oauth_from_dir(&AgentId::builtin(agent_ids::CODEX), None, Some("Codex A"), Some(&dir_a), None, true).unwrap();
+    let acc_a = accounts.save_oauth_from_dir(&AgentId::builtin("codex"), None, Some("Codex A"), Some(&dir_a), None, true).unwrap();
 
     let dir_b = tmp.path().join("codex-b");
     std::fs::create_dir_all(&dir_b).unwrap();
     std::fs::write(&dir_b.join("auth.json"), r#"{"tokens":{"access_token":"tok-b"}}"#).unwrap();
-    let acc_b = accounts.save_oauth_from_dir(&AgentId::builtin(agent_ids::CODEX), None, Some("Codex B"), Some(&dir_b), None, false).unwrap();
+    let acc_b = accounts.save_oauth_from_dir(&AgentId::builtin("codex"), None, Some("Codex B"), Some(&dir_b), None, false).unwrap();
 
     let mut rx_codex = live(&hub, "s-codex", SessionMode::Structured, SessionStatus::Idle, 0);
     {
@@ -1396,7 +1396,7 @@ async fn switch_account_keeps_same_session_and_prepares_handoff() {
         i.account_id = Some(acc_a.id.clone());
         i.account_label = Some(acc_a.label.clone());
     }
-    let rollout_src = accounts.profile_home(&AgentId::builtin(agent_ids::CODEX), &acc_a.id).join("sessions/2026/11/15/rollout-thread-123.jsonl");
+    let rollout_src = accounts.profile_home(&AgentId::builtin("codex"), &acc_a.id).join("sessions/2026/11/15/rollout-thread-123.jsonl");
     std::fs::create_dir_all(rollout_src.parent().unwrap()).unwrap();
     std::fs::write(&rollout_src, "{\"id\":\"thread-123\"}\n").unwrap();
 
@@ -1404,7 +1404,7 @@ async fn switch_account_keeps_same_session_and_prepares_handoff() {
     assert_eq!(updated.id, "s-codex");
     assert_eq!(updated.account_id.as_deref(), Some(acc_b.id.as_str()));
     assert_eq!(updated.external_id.as_deref(), Some("thread-123"));
-    assert!(accounts.profile_home(&AgentId::builtin(agent_ids::CODEX), &acc_b.id).join("sessions/2026/11/15/rollout-thread-123.jsonl").exists());
+    assert!(accounts.profile_home(&AgentId::builtin("codex"), &acc_b.id).join("sessions/2026/11/15/rollout-thread-123.jsonl").exists());
     assert!(matches!(rx_codex.try_recv(), Ok(AdapterCmd::Kill)));
     let evs = hub.backlog("s-codex", 0).unwrap();
     assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AccountSwitched { context_carried, to_label, .. } if context_carried == "native_resume" && to_label == "Codex B")));
@@ -1414,8 +1414,8 @@ async fn switch_account_keeps_same_session_and_prepares_handoff() {
         files: [(".gemini/antigravity-cli/antigravity-oauth-token".into(), "{\"token\":\"t1\"}".into())].into_iter().collect(),
         ..Default::default()
     };
-    let agy_oauth = accounts.save_oauth_from_dir(&AgentId::builtin(agent_ids::ANTIGRAVITY), None, Some("Google A"), None, Some(agy_snap_a), true).unwrap();
-    let agy_key = accounts.save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin(agent_ids::ANTIGRAVITY),
+    let agy_oauth = accounts.save_oauth_from_dir(&AgentId::builtin("antigravity"), None, Some("Google A"), None, Some(agy_snap_a), true).unwrap();
+    let agy_key = accounts.save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin("antigravity"),
 id: None,
         label: Some("Gemini Key".into()),
         auth_kind: Some(AccountAuthKind::ApiKey),
@@ -1448,7 +1448,7 @@ id: None,
     let (tx_new, mut rx_new) = mpsc::unbounded_channel();
     {
         let rt = hub.get("s-agy").unwrap();
-        let resolved = accounts.resolve(&AgentId::builtin(agent_ids::ANTIGRAVITY), Some(&agy_key.id));
+        let resolved = accounts.resolve(&AgentId::builtin("antigravity"), Some(&agy_key.id));
         let expected = hub.session_launch_fingerprint(&hub.settings.read().unwrap(), &updated_agy, false, resolved.as_ref());
         rt.proc.lock().unwrap().mcp_fingerprint = expected;
         rt.proc.lock().unwrap().cmd = Some(tx_new);
@@ -1483,7 +1483,7 @@ label: Some("Cursor Key".into()),
                 api_key: "crsr_test_key".into(),
                 ..Default::default()
             }),
-            ..crate::accounts::SaveAccountRequest::for_agent(AgentId::builtin(agent_ids::CURSOR))
+            ..crate::accounts::SaveAccountRequest::for_agent(AgentId::builtin("cursor"))
         })
         .unwrap();
     let switched_term = hub
@@ -1510,8 +1510,8 @@ async fn rate_limit_auto_failover_respects_policy_and_resets() {
     std::fs::create_dir_all(&dir2).unwrap();
     std::fs::write(&dir1.join(".credentials.json"), "{}").unwrap();
     std::fs::write(&dir2.join(".credentials.json"), "{}").unwrap();
-    let oauth_a = accounts.save_oauth_from_dir(&AgentId::builtin(agent_ids::CLAUDE), None, Some("Claude A"), Some(&dir1), None, true).unwrap();
-    let _api_no_failover = accounts.save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin(agent_ids::CLAUDE),
+    let oauth_a = accounts.save_oauth_from_dir(&AgentId::builtin("claude"), None, Some("Claude A"), Some(&dir1), None, true).unwrap();
+    let _api_no_failover = accounts.save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin("claude"),
 id: None,
         label: Some("Anthropic API Key".into()),
         auth_kind: Some(AccountAuthKind::ApiKey),
@@ -1521,7 +1521,7 @@ id: None,
         verified_identity: None,
         activate: false,
     }).unwrap();
-    let oauth_b = accounts.save_oauth_from_dir(&AgentId::builtin(agent_ids::CLAUDE), None, Some("Claude B"), Some(&dir2), None, false).unwrap();
+    let oauth_b = accounts.save_oauth_from_dir(&AgentId::builtin("claude"), None, Some("Claude B"), Some(&dir2), None, false).unwrap();
 
     let mut rx = live(&hub, "s-failover", SessionMode::Structured, SessionStatus::Running, 0);
     {
@@ -1545,16 +1545,16 @@ id: None,
     assert_eq!(hub.info("s-failover").unwrap().account_id.as_deref(), Some(oauth_b.id.as_str()));
     assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Kill)));
     // Original account should be marked Limited
-    let summary = accounts.list(Some(&AgentId::builtin(agent_ids::CLAUDE)), &HashMap::new(), &|_, _| None, false);
+    let summary = accounts.list(Some(&AgentId::builtin("claude")), &HashMap::new(), &|_, _| None, false);
     assert_eq!(summary[0].accounts.iter().find(|a| a.id == oauth_a.id).unwrap().state, AccountState::Limited);
 
     // A clean turn on oauth_b clears failover_tried and Limited state on current account
-    accounts.set_runtime_state(&AgentId::builtin(agent_ids::CLAUDE), &oauth_b.id, AccountState::Limited, Some("transient".into()));
+    accounts.set_runtime_state(&AgentId::builtin("claude"), &oauth_b.id, AccountState::Limited, Some("transient".into()));
     rt.turn.lock().unwrap().failover_tried.push(oauth_a.id.clone());
     hub.emit("s-failover", 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
     hub.after_turn("s-failover", 0, Some("end_turn"));
     assert!(rt.turn.lock().unwrap().failover_tried.is_empty());
-    let summary2 = accounts.list(Some(&AgentId::builtin(agent_ids::CLAUDE)), &HashMap::new(), &|_, _| None, false);
+    let summary2 = accounts.list(Some(&AgentId::builtin("claude")), &HashMap::new(), &|_, _| None, false);
     assert_eq!(summary2[0].accounts.iter().find(|a| a.id == oauth_b.id).unwrap().state, AccountState::Ready);
 }
 
@@ -1566,7 +1566,7 @@ async fn switch_account_auto_continue_and_cancel_reason() {
     std::fs::create_dir_all(&base).unwrap();
     std::fs::create_dir_all(&home).unwrap();
     let accounts = Arc::new(crate::accounts::test_manager(base, home));
-    accounts.set_policy(&AgentId::builtin(agent_ids::CLAUDE), false).unwrap();
+    accounts.set_policy(&AgentId::builtin("claude"), false).unwrap();
 
     let mut settings = DaemonSettings {
         ui_lang: Some("zh".into()),
@@ -1588,10 +1588,10 @@ async fn switch_account_auto_continue_and_cancel_reason() {
     std::fs::write(dir1.join(".credentials.json"), "{}").unwrap();
     std::fs::write(dir2.join(".credentials.json"), "{}").unwrap();
     let acc_a = accounts
-        .save_oauth_from_dir(&AgentId::builtin(agent_ids::CLAUDE), None, Some("Claude A"), Some(&dir1), None, true)
+        .save_oauth_from_dir(&AgentId::builtin("claude"), None, Some("Claude A"), Some(&dir1), None, true)
         .unwrap();
     let acc_b = accounts
-        .save_oauth_from_dir(&AgentId::builtin(agent_ids::CLAUDE), None, Some("Claude B"), Some(&dir2), None, false)
+        .save_oauth_from_dir(&AgentId::builtin("claude"), None, Some("Claude B"), Some(&dir2), None, false)
         .unwrap();
 
     let _rx1 = live(&hub, "s-switch-1", SessionMode::Structured, SessionStatus::Running, 0);
@@ -1694,7 +1694,7 @@ async fn watch_active_holds_deferred_restart_and_release_until_wakeup_settles() 
     assert!(rt.proc.lock().unwrap().restart_pending, "empty background_tasks must NOT restart while watch_active is true");
     assert!(rx.try_recv().is_err(), "adapter must survive to run its reactive wakeup turn");
     assert!(!Hub::releasable(&rt, &hub.info("s").unwrap(), false), "watch_active session must not be releasable");
-    assert!(hub.has_running_host_session(&AgentId::builtin(agent_ids::ANTIGRAVITY)), "watch_active session must block host account probes");
+    assert!(hub.has_running_host_session(&AgentId::builtin("antigravity")), "watch_active session must block host account probes");
 
     // Wakeup turn runs and emits fresh reply, then watch finishes and TurnEnd settles
     em.status(SessionStatus::Running, None);
@@ -1718,7 +1718,7 @@ fn account_switch_defers_while_idle_with_background_tasks_or_watch() {
     ));
     let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts.clone());
     let acc_b = accounts
-        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin(agent_ids::ANTIGRAVITY),
+        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin("antigravity"),
 id: None,
             label: Some("Backup".into()),
             auth_kind: Some(AccountAuthKind::ApiKey),
@@ -1729,7 +1729,7 @@ id: None,
             activate: false,
         })
         .unwrap();
-    let stored_b = accounts.get_stored(&AgentId::builtin(agent_ids::ANTIGRAVITY), &acc_b.id).unwrap();
+    let stored_b = accounts.get_stored(&AgentId::builtin("antigravity"), &acc_b.id).unwrap();
 
     let mut rx = live(&hub, "s-bg", SessionMode::Structured, SessionStatus::Idle, 0);
     let rt = hub.get("s-bg").unwrap();
@@ -1772,7 +1772,7 @@ fn launch_if_stopped_preserves_existing_process_when_resume_races_deliver() {
     let mut rx = live(&hub, "s-race", SessionMode::Structured, SessionStatus::Starting, 1);
     let rt = hub.get("s-race").unwrap();
     let spec = StartSpec {
-        agent: Some(AgentId::builtin(agent_ids::ANTIGRAVITY)),
+        agent: Some(AgentId::builtin("antigravity")),
         tool: ToolKind::Antigravity,
         mode: SessionMode::Structured,
         cwd: std::env::temp_dir(),
@@ -2520,8 +2520,8 @@ async fn account_switch_preserves_session_updated_at() {
     std::fs::create_dir_all(&dir_b).unwrap();
     std::fs::write(dir_a.join("auth.json"), r#"{"tokens":{"access_token":"tok-a"}}"#).unwrap();
     std::fs::write(dir_b.join("auth.json"), r#"{"tokens":{"access_token":"tok-b"}}"#).unwrap();
-    let acc_a = accounts.save_oauth_from_dir(&AgentId::builtin(agent_ids::CODEX), None, Some("Codex A"), Some(&dir_a), None, true).unwrap();
-    let acc_b = accounts.save_oauth_from_dir(&AgentId::builtin(agent_ids::CODEX), None, Some("Codex B"), Some(&dir_b), None, false).unwrap();
+    let acc_a = accounts.save_oauth_from_dir(&AgentId::builtin("codex"), None, Some("Codex A"), Some(&dir_a), None, true).unwrap();
+    let acc_b = accounts.save_oauth_from_dir(&AgentId::builtin("codex"), None, Some("Codex B"), Some(&dir_b), None, false).unwrap();
 
     let _rx = live(&hub, "s-upd", SessionMode::Structured, SessionStatus::Idle, 12345);
     {
@@ -2581,10 +2581,10 @@ async fn passive_host_sync_skips_exited_timeline_and_builds_handoff_lazily() {
         ..Default::default()
     };
     let acc_a = accounts
-        .save_oauth_from_dir(&AgentId::builtin(agent_ids::ANTIGRAVITY), None, Some("Google A"), None, Some(snap_a), true)
+        .save_oauth_from_dir(&AgentId::builtin("antigravity"), None, Some("Google A"), None, Some(snap_a), true)
         .unwrap();
     let acc_b = accounts
-        .save_oauth_from_dir(&AgentId::builtin(agent_ids::ANTIGRAVITY), None, Some("Google B"), None, Some(snap_b), false)
+        .save_oauth_from_dir(&AgentId::builtin("antigravity"), None, Some("Google B"), None, Some(snap_b), false)
         .unwrap();
 
     // Exited Antigravity session with prior conversation
@@ -2634,7 +2634,7 @@ async fn passive_host_sync_skips_exited_timeline_and_builds_handoff_lazily() {
     }
 
     // Trigger host-wide switch via on_host_account_activated (without touching host OS keyring in unit test)
-    hub.on_host_account_activated(&AgentId::builtin(agent_ids::ANTIGRAVITY), &acc_b.id, Some("host_active"));
+    hub.on_host_account_activated(&AgentId::builtin("antigravity"), &acc_b.id, Some("host_active"));
 
     let exited_info = hub.info("s-exited").unwrap();
     assert_eq!(exited_info.account_id.as_deref(), Some(acc_b.id.as_str()));
@@ -2656,8 +2656,8 @@ async fn passive_host_sync_skips_exited_timeline_and_builds_handoff_lazily() {
         .any(|e| matches!(&e.body, EventBody::AccountSwitched { reason, .. } if reason == "host_active")));
 
     // Deleting acc_b falls back to acc_a via on_account_deleted: still silent on exited session
-    accounts.delete(&AgentId::builtin(agent_ids::ANTIGRAVITY), &acc_b.id).unwrap();
-    hub.on_account_deleted(&AgentId::builtin(agent_ids::ANTIGRAVITY), &acc_b.id);
+    accounts.delete(&AgentId::builtin("antigravity"), &acc_b.id).unwrap();
+    hub.on_account_deleted(&AgentId::builtin("antigravity"), &acc_b.id);
     let exited_after_del = hub.info("s-exited").unwrap();
     assert_eq!(exited_after_del.account_id.as_deref(), Some(acc_a.id.as_str()));
     assert_eq!(exited_after_del.updated_at, 55555);
@@ -2869,30 +2869,32 @@ fn review_side_chat_skips_parent_context_allows_perm_switch_and_tags_notify() {
 
 #[tokio::test]
 async fn child_sessions_inherit_parent_permission_mode_and_block_elevation() {
-    // 1. Unified inheritance & cross-tool fallback
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let aid = |s: &str| AgentId::try_new(s).unwrap();
+
+    // 1. Unified inheritance & cross-agent fallback
     assert_eq!(
-        inherit_permission_mode(ToolKind::Antigravity, SessionMode::Structured, Some("bypass")),
+        hub.inherit_permission_mode_for(&aid("antigravity"), SessionMode::Structured, Some("bypass")),
         "bypass"
     );
     assert_eq!(
-        inherit_permission_mode(ToolKind::Codex, SessionMode::Structured, Some("auto")),
+        hub.inherit_permission_mode_for(&aid("codex"), SessionMode::Structured, Some("auto")),
         "auto"
     );
     assert_eq!(
-        inherit_permission_mode(ToolKind::Cursor, SessionMode::Structured, Some("auto")),
+        hub.inherit_permission_mode_for(&aid("cursor"), SessionMode::Structured, Some("auto")),
         "default"
     );
     assert_eq!(
-        inherit_permission_mode(ToolKind::Qoder, SessionMode::Structured, Some("plan")),
+        hub.inherit_permission_mode_for(&aid("qoder"), SessionMode::Structured, Some("plan")),
         "default"
     );
     assert_eq!(
-        inherit_permission_mode(ToolKind::Claude, SessionMode::Structured, None),
+        hub.inherit_permission_mode_for(&aid("claude"), SessionMode::Structured, None),
         "default"
     );
 
     // 2. AI child spawn permission validation: allows <= caller, rejects elevation / unsupported / unknown
-    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
     let _rx = live(&hub, "p-def", SessionMode::Structured, SessionStatus::Idle, 1);
     let _rx2 = live(&hub, "p-byp", SessionMode::Structured, SessionStatus::Idle, 2);
     {
@@ -2914,25 +2916,25 @@ async fn child_sessions_inherit_parent_permission_mode_and_block_elevation() {
     let byp_perm = byp_caller.permission_mode.as_deref().unwrap_or("default");
 
     assert_eq!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(def_perm, Some(ToolKind::Antigravity), None).unwrap(),
+        crate::console_mcp::domains::session::validate_child_permission_mode(&hub, def_perm, Some(&aid("antigravity")), None).unwrap(),
         None
     );
     assert_eq!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(def_perm, Some(ToolKind::Antigravity), Some("plan")).unwrap(),
+        crate::console_mcp::domains::session::validate_child_permission_mode(&hub, def_perm, Some(&aid("antigravity")), Some("plan")).unwrap(),
         Some("plan".into())
     );
     assert!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(def_perm, Some(ToolKind::Antigravity), Some("bypass")).is_err()
+        crate::console_mcp::domains::session::validate_child_permission_mode(&hub, def_perm, Some(&aid("antigravity")), Some("bypass")).is_err()
     );
     assert_eq!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(byp_perm, Some(ToolKind::Antigravity), Some("bypass")).unwrap(),
+        crate::console_mcp::domains::session::validate_child_permission_mode(&hub, byp_perm, Some(&aid("antigravity")), Some("bypass")).unwrap(),
         Some("bypass".into())
     );
     assert!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(byp_perm, Some(ToolKind::Cursor), Some("auto")).is_err()
+        crate::console_mcp::domains::session::validate_child_permission_mode(&hub, byp_perm, Some(&aid("cursor")), Some("auto")).is_err()
     );
     assert!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(byp_perm, Some(ToolKind::Claude), Some("unknown")).is_err()
+        crate::console_mcp::domains::session::validate_child_permission_mode(&hub, byp_perm, Some(&aid("claude")), Some("unknown")).is_err()
     );
 
     // 3. yi_console role boundary remains enforced for review side chats even in bypass mode
@@ -3827,7 +3829,7 @@ fn branch_slug_cli_target_is_strictly_same_tool_and_account() {
     ));
     let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts.clone());
     let claude_a = accounts
-        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin(agent_ids::CLAUDE),
+        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin("claude"),
 id: None,
             label: Some("Claude A".into()),
             auth_kind: Some(AccountAuthKind::ApiKey),
@@ -3839,7 +3841,7 @@ id: None,
         })
         .unwrap();
     let claude_b = accounts
-        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin(agent_ids::CLAUDE),
+        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin("claude"),
 id: None,
             label: Some("Claude B".into()),
             auth_kind: Some(AccountAuthKind::ApiKey),
@@ -3851,7 +3853,7 @@ id: None,
         })
         .unwrap();
     let codex_a = accounts
-        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin(agent_ids::CODEX),
+        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin("codex"),
 id: None,
             label: Some("Codex A".into()),
             auth_kind: Some(AccountAuthKind::ApiKey),
@@ -4084,7 +4086,7 @@ fn queue_dispatch_failure_requeues_before_commit_and_pauses_after_turn() {
         r#"{"authInfo":{"email":"oauth@example.com","authId":"auth0|u1"}}"#,
     )
     .unwrap();
-    let oauth_acc = accounts.capture(&AgentId::builtin(agent_ids::CURSOR), Some("Cursor OAuth")).unwrap();
+    let oauth_acc = accounts.capture(&AgentId::builtin("cursor"), Some("Cursor OAuth")).unwrap();
     std::fs::remove_file(
         dir.path()
             .join("base/accounts/cursor")
@@ -4567,7 +4569,7 @@ mod settings_tests {
 fn on_account_updated_releases_proc_lock_before_persisting_info() {
     let (hub, accounts, _tmp) = claude_key_hub();
     let view = accounts
-        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin(agent_ids::CLAUDE),
+        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin("claude"),
 id: None,
             label: Some("acc".into()),
             auth_kind: Some(AccountAuthKind::ApiKey),
@@ -4600,7 +4602,7 @@ id: None,
                 }
             });
             barrier.wait();
-            hub.on_account_updated(&AgentId::builtin(agent_ids::CLAUDE), &view);
+            hub.on_account_updated(&AgentId::builtin("claude"), &view);
         });
         assert_eq!(hub.get(&sid).unwrap().info.lock().unwrap().status, SessionStatus::Exited);
         assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Kill)));
@@ -4788,7 +4790,7 @@ async fn auto_resume_max_hits_setting_and_account_switch_reset() {
     // Switching accounts clears auto_resume_paused and resets limit_hits
     let (ahub, accounts, _tmp) = claude_key_hub();
     let acc_a = accounts
-        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin(agent_ids::CLAUDE),
+        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin("claude"),
 id: None,
             label: Some("Key A".into()),
             auth_kind: Some(AccountAuthKind::ApiKey),
@@ -4800,7 +4802,7 @@ id: None,
         })
         .unwrap();
     let acc_b = accounts
-        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin(agent_ids::CLAUDE),
+        .save(crate::accounts::SaveAccountRequest { agent: AgentId::builtin("claude"),
 id: None,
             label: Some("Key B".into()),
             auth_kind: Some(AccountAuthKind::ApiKey),
@@ -5186,7 +5188,7 @@ fn codex_session_commands_cached_per_cwd_and_account() {
     let mk_acc = |label: &str| {
         accounts
             .save(crate::accounts::SaveAccountRequest {
-                agent: AgentId::builtin(agent_ids::CODEX),
+                agent: AgentId::builtin("codex"),
                 id: None,
                 label: Some(label.into()),
                 auth_kind: Some(AccountAuthKind::ApiKey),
@@ -5320,7 +5322,7 @@ fn non_codex_command_cache_isolates_cwd_and_account_with_cold_skill_fallback() {
 label: Some(label.into()),
                 auth_kind: Some(AccountAuthKind::ApiKey),
                 api_config: Some(ApiKeyConfig { api_key: format!("sk-{label}"), ..Default::default() }),
-                ..crate::accounts::SaveAccountRequest::for_agent(AgentId::builtin(agent_ids::CLAUDE))
+                ..crate::accounts::SaveAccountRequest::for_agent(AgentId::builtin("claude"))
             })
             .unwrap()
             .id
@@ -5490,14 +5492,14 @@ fn session_commands_and_skill_check_invalidate_on_account_switch_and_worktree_cw
 label: Some(label.into()),
                 auth_kind: Some(AccountAuthKind::ApiKey),
                 api_config: Some(ApiKeyConfig { api_key: format!("sk-{label}"), ..Default::default() }),
-                ..crate::accounts::SaveAccountRequest::for_agent(AgentId::builtin(agent_ids::CLAUDE))
+                ..crate::accounts::SaveAccountRequest::for_agent(AgentId::builtin("claude"))
             })
             .unwrap()
             .id
     };
     let acc1 = mk_claude_acc("acc1");
     let acc2 = mk_claude_acc("acc2");
-    accounts.activate(&AgentId::builtin(agent_ids::CLAUDE), &acc1).unwrap();
+    accounts.activate(&AgentId::builtin("claude"), &acc1).unwrap();
 
     let _rx = live(&hub, "s-cmd", SessionMode::Structured, SessionStatus::Idle, 100);
     let rt = hub.get("s-cmd").unwrap();
@@ -5561,7 +5563,7 @@ label: Some(label.into()),
         scope: Some("user".into()),
     }]);
     rt2.proc.lock().unwrap().cmd = None;
-    accounts.activate(&AgentId::builtin(agent_ids::CLAUDE), &acc2).unwrap();
+    accounts.activate(&AgentId::builtin("claude"), &acc2).unwrap();
     let info_active2 = rt2.info.lock().unwrap().clone();
     assert!(hub.session_commands("s-active").unwrap().is_empty(), "old active account commands must not leak when default account switches");
     assert!(!hub.is_skill_invocation(&rt2, &info_active2, "/active-acc1-skill run"));
@@ -6180,7 +6182,7 @@ async fn console_mcp_session_create_auto_perm_rank_and_tool_validation() {
     let resolved_cursor = crate::console_mcp::domains::session::resolve_create_permission_mode(
         &hub,
         &auto_caller,
-        ToolKind::Cursor,
+        &AgentId::try_new("cursor").unwrap(),
         &json!({"tool": "cursor", "cwd": dir.path().to_string_lossy()}),
     )
     .unwrap();
@@ -6188,7 +6190,7 @@ async fn console_mcp_session_create_auto_perm_rank_and_tool_validation() {
     let resolved_codex = crate::console_mcp::domains::session::resolve_create_permission_mode(
         &hub,
         &auto_caller,
-        ToolKind::Codex,
+        &AgentId::try_new("codex").unwrap(),
         &json!({"tool": "codex", "cwd": dir.path().to_string_lossy()}),
     )
     .unwrap();
@@ -7794,7 +7796,12 @@ fn truncate_native_jsonl_handles_claude_codex_and_codebuddy_safely() {
         r#"{"type":"assistant","sessionId":"old-1","message":{"role":"assistant","content":[{"type":"text","text":"done 2"}]}}"#,
     ]
     .join("\n");
-    let trunc = crate::agents::common::jsonl_rewind::truncate_native_jsonl_content(ToolKind::Claude, &claude_ok, 1, "new-1")
+    let trunc = crate::agents::common::jsonl_rewind::truncate_native_jsonl_content(
+        crate::agents::common::jsonl_rewind::JsonlRewindFormat::ProjectMessages,
+        &claude_ok,
+        1,
+        "new-1",
+    )
         .expect("closed Claude turn 1 should truncate natively");
     assert!(trunc.contains("done 1"));
     assert!(trunc.contains("\"sessionId\":\"new-1\""));
@@ -7808,7 +7815,13 @@ fn truncate_native_jsonl_handles_claude_codex_and_codebuddy_safely() {
     ]
     .join("\n");
     assert!(
-        crate::agents::common::jsonl_rewind::truncate_native_jsonl_content(ToolKind::Claude, &claude_open_tool, 1, "new-2").is_none(),
+        crate::agents::common::jsonl_rewind::truncate_native_jsonl_content(
+            crate::agents::common::jsonl_rewind::JsonlRewindFormat::ProjectMessages,
+            &claude_open_tool,
+            1,
+            "new-2",
+        )
+        .is_none(),
         "unclosed Claude tool_use must refuse native JSONL truncation"
     );
 
@@ -7825,7 +7838,12 @@ fn truncate_native_jsonl_handles_claude_codex_and_codebuddy_safely() {
         r#"{"type":"event_msg","payload":{"type":"agent_message","message":"ans 2"}}"#,
     ]
     .join("\n");
-    let codex_trunc = crate::agents::common::jsonl_rewind::truncate_native_jsonl_content(ToolKind::Codex, &codex_new, 1, "codex-new")
+    let codex_trunc = crate::agents::common::jsonl_rewind::truncate_native_jsonl_content(
+        crate::agents::common::jsonl_rewind::JsonlRewindFormat::RolloutEvents,
+        &codex_new,
+        1,
+        "codex-new",
+    )
         .expect("Codex item_completed format should truncate cleanly");
     assert!(codex_trunc.contains("\"id\":\"codex-new\""));
     assert!(codex_trunc.contains("ans 1"));
@@ -7840,7 +7858,12 @@ fn truncate_native_jsonl_handles_claude_codex_and_codebuddy_safely() {
         r#"{"type":"message","role":"assistant","content":"cb ans 2"}"#,
     ]
     .join("\n");
-    let cb_trunc = crate::agents::common::jsonl_rewind::truncate_native_jsonl_content(ToolKind::Codebuddy, &cb, 1, "cb-new")
+    let cb_trunc = crate::agents::common::jsonl_rewind::truncate_native_jsonl_content(
+        crate::agents::common::jsonl_rewind::JsonlRewindFormat::FlatMessages,
+        &cb,
+        1,
+        "cb-new",
+    )
         .expect("CodeBuddy should truncate cleanly");
     assert!(cb_trunc.contains("cb ans 1"));
     assert!(!cb_trunc.contains("cb 2"));
@@ -8647,18 +8670,17 @@ fn hub_contains_zero_concrete_ai_agent_branches() {
                 "hub/mod.rs guard must scan full production code, only scanned {non_empty_lines} lines"
             );
         }
-        for (idx, line) in non_test.lines().enumerate() {
-            let code = line.split("//").next().unwrap_or("").trim();
-            if code.is_empty() {
-                continue;
-            }
-            for pat in forbidden {
-                assert!(
-                    !code.contains(pat),
-                    "Architecture violation in hub/{name}:{}: found `{pat}` in `{code}`",
-                    idx + 1
-                );
-            }
-        }
+        let allowed: &[&str] = if name == "models.rs" {
+            // Frozen bilingual i18n keys in app/src/locales/{en,zh}/errors.json kept for UI compatibility.
+            &["\"model.cursorQueryTimeout\"", "\"model.cursorIncompleteList\""]
+        } else {
+            &[]
+        };
+        crate::agents::arch_guards::assert_zero_concrete_agents(
+            &format!("hub/{name}"),
+            &non_test,
+            &forbidden,
+            allowed,
+        );
     }
 }

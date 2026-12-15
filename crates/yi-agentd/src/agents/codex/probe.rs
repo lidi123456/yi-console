@@ -21,8 +21,8 @@ pub(crate) async fn probe(
     penv: &ProbeEnv,
     want_quota: bool,
 ) -> Result<Probe> {
-    let program = crate::tools::resolve(ToolKind::Codex, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::CODEX))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::codex::ID, crate::agents::codex::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::codex::ID))?;
     let mut out = Probe::default();
     let (mut account, mut limits) = (Value::Null, Value::Null);
     let mut requires_auth = false;
@@ -32,7 +32,7 @@ pub(crate) async fn probe(
         "params":{"clientInfo":{"name":adapters::codex::CLIENT_NAME,"title":"Yi Console","version":DAEMON_VERSION}}});
     let timeout = if want_quota { TIMEOUT } else { MODELS_TIMEOUT };
     converse_in_env(
-        agent_ids::CODEX,
+        crate::agents::codex::ID,
         &program,
         penv,
         &["app-server"],
@@ -129,9 +129,9 @@ pub(crate) async fn codex_skills(
     account_id: Option<&str>,
 ) -> Result<Vec<adapters::codex::CodexSkill>> {
     let settings = hub.settings.read().unwrap().clone();
-    let program = crate::tools::resolve(ToolKind::Codex, &settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::CODEX))?;
-    let codex_id = AgentId::builtin(agent_ids::CODEX);
+    let program = crate::tools::resolve_agent_binary(crate::agents::codex::ID, crate::agents::codex::BINARY_NAMES, &settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::codex::ID))?;
+    let codex_id = AgentId::builtin(crate::agents::codex::ID);
     let resolved = account_id
         .and_then(|aid| hub.accounts.resolve_exact(&codex_id, aid))
         .or_else(|| hub.accounts.resolve(&codex_id, None));
@@ -152,7 +152,7 @@ pub(crate) async fn codex_skills(
     let mut skills_res: Option<Result<Vec<adapters::codex::CodexSkill>>> = None;
     let mut init_err = false;
     converse_in_env(
-        agent_ids::CODEX,
+        crate::agents::codex::ID,
         &program,
         &penv,
         &["app-server"],

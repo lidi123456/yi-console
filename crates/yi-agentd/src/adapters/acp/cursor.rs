@@ -1,4 +1,5 @@
-use super::{flush_plain, is_compact_command, login_hint, meta_error, new_session, Pending, Seg, State};
+use super::dialect::AcpDialect;
+use super::{flush_plain, is_compact_command, meta_error, new_session, Pending, Seg, State};
 use crate::adapters::StartSpec;
 use crate::hub::Emitter;
 use crate::util::now_ms;
@@ -218,7 +219,8 @@ pub(super) fn cursor_compact_summarized(
 ) -> Vec<Value> {
     let stop = r["stopReason"].as_str().unwrap_or("end_turn").to_string();
     if let Some(msg) = meta_error(r) {
-        cursor_compact_fail(cs, st, em, Some((login_hint(spec, &msg), None)), "error");
+        let hint = CursorDialect::new().format_auth_error(st, spec, &msg);
+        cursor_compact_fail(cs, st, em, Some((hint, None)), "error");
         return vec![];
     }
     if stop == "cancelled" {
@@ -914,6 +916,6 @@ impl super::dialect::AcpDialect for CursorDialect {
     }
 
     fn classify_skill_command(&self, raw_desc: &str) -> Option<&'static str> {
-        crate::skills::cursor_skill_scope(raw_desc)
+        crate::agents::cursor::cursor_skill_scope(raw_desc)
     }
 }

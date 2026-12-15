@@ -88,7 +88,10 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
 }
 
 fn call_memory_scan_import(hub: &Hub, cwd: &Path) -> Value {
-    let (candidates, project) = hub.memories.store.scan_import(Some(cwd));
+    let (candidates, project) = hub
+        .memories
+        .store
+        .scan_import_with_agents(Some(cwd), hub.agents.builtins());
     if candidates.is_empty() {
         return tool_ok(
             "No external rule/memory files found to import for this host/project.",

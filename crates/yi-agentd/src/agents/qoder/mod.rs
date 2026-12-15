@@ -1,6 +1,7 @@
 //! Qoder CLI (`qodercli`) AI Agent implementation.
 
 pub(crate) mod accounts;
+pub(crate) mod history;
 pub(crate) mod probe;
 pub(crate) mod stats;
 
@@ -25,6 +26,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use yi_proto::*;
 
+pub(crate) const ID: &str = "qoder";
+pub(crate) const BINARY_NAMES: &[&str] = &["qodercli"];
 const PERMS: &[&str] = &["default", "acceptEdits", "bypass"];
 const REPO_SKILL_DIRS: &[&str] = &[".qoder/skills", ".agents/skills"];
 
@@ -36,9 +39,9 @@ pub struct QoderAgent {
 impl QoderAgent {
     pub fn new() -> Self {
         Self {
-            id: AgentId::builtin(agent_ids::QODER),
+            id: AgentId::builtin(ID),
             model_policy: StandardModelPolicy {
-                agent: AgentId::builtin(agent_ids::QODER),
+                agent: AgentId::builtin(ID),
                 effort: false,
             },
         }
@@ -106,9 +109,9 @@ impl AgentHistory for QoderAgent {
                 return crate::history::HistoryListContribution::default();
             }
             crate::history::list_indexed_files(
-                agent_ids::QODER,
+                ID,
                 ctx,
-                crate::history::scan_qoder_indexed,
+                history::scan_qoder_indexed,
             )
             .await
         })
@@ -116,24 +119,24 @@ impl AgentHistory for QoderAgent {
     fn session_exists(&self, external_id: &str, data_dir: Option<&Path>) -> bool {
         match data_dir {
             Some(dir) => crate::history::find_projects_file_in(&dir.join("projects"), external_id).is_some(),
-            None => crate::history::find_qoder_file(external_id).is_some(),
+            None => history::find_qoder_file(external_id).is_some(),
         }
     }
     fn read_offline(&self, external_id: &str, data_dir: Option<&Path>) -> Result<Vec<EventBody>> {
         let p = self
             .session_file(external_id, data_dir)
             .ok_or_else(|| crate::history::session_not_found("Qoder", external_id))?;
-        crate::history::read_claude_limited(&p, None).map(|(evs, _)| evs)
+        history::read_qoder_limited(&p, None).map(|(evs, _)| evs)
     }
     fn read_limited(
         &self,
         external_id: &str,
         max_events: Option<usize>,
     ) -> Result<(Vec<EventBody>, bool, Option<u64>)> {
-        let p = crate::history::find_qoder_file(external_id)
+        let p = history::find_qoder_file(external_id)
             .ok_or_else(|| crate::history::session_not_found("Qoder", external_id))?;
         let size = std::fs::metadata(&p).ok().map(|m| m.len());
-        let (evs, truncated) = crate::history::read_claude_limited(&p, max_events)?;
+        let (evs, truncated) = history::read_qoder_limited(&p, max_events)?;
         Ok((evs, truncated, size))
     }
     fn session_file(&self, external_id: &str, data_dir: Option<&Path>) -> Option<PathBuf> {
@@ -145,7 +148,7 @@ impl AgentHistory for QoderAgent {
                 return Some(p);
             }
         }
-        crate::history::find_qoder_file(external_id)
+        history::find_qoder_file(external_id)
     }
     fn has_user_messages(&self, external_id: &str, _file: Option<&Path>) -> bool {
         self.read_offline(external_id, None)
@@ -158,8 +161,9 @@ impl AgentHistory for QoderAgent {
         info: &SessionInfo,
         keep_user_turns: usize,
     ) -> Option<String> {
-        crate::agents::common::jsonl_rewind::clone_truncated_native_history_for_tool(
-            ToolKind::Qoder,
+        crate::agents::common::jsonl_rewind::clone_truncated_native_history(
+            self,
+            crate::agents::common::jsonl_rewind::JsonlRewindFormat::ProjectMessages,
             hub,
             info,
             keep_user_turns,
@@ -359,7 +363,7 @@ impl AgentStatsSource for QoderAgent {
         &self,
         ctx: &crate::stats::LocalUsageContext<'_>,
     ) -> Option<crate::stats::LocalUsageBatch> {
-        crate::stats::collect_jsonl_roots(&crate::history::qoder_roots(), stats::parse_qoder, ctx)
+        crate::stats::collect_jsonl_roots(&history::qoder_roots(), stats::parse_qoder, ctx)
     }
 }
 
@@ -424,7 +428,7 @@ impl AiAgent for QoderAgent {
     }
 
     fn binary_names(&self) -> &'static [&'static str] {
-        &["qodercli"]
+        BINARY_NAMES
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {

@@ -1,24 +1,15 @@
 import { useState } from 'react';
 import { useBack } from '../back';
 import { getT } from '../i18n';
-import { TOOL_LABEL, type AgentInfo, type McpServerConfig, type ToolKind } from '../types';
+import { resolveAgentDisplay, resolveBuiltinAgentIds, type AgentInfo, type McpServerConfig } from '../types';
+import { buildMcpSelectionFields, effectiveMcpScopes } from '../mcpScope';
 import { Icon } from './Icon';
 import { askConfirm } from './Overlay';
 import { Segmented, Switch } from './settings/primitives';
 
+export { buildMcpSelectionFields, effectiveMcpScopes };
+
 const t = getT('mcpSettings');
-const BUILTIN_MCP_TOOLS: ToolKind[] = [
-  'claude',
-  'codex',
-  'cursor',
-  'kiro',
-  'qoder',
-  'codebuddy',
-  'antigravity',
-  'opencode',
-  'pi',
-];
-const BUILTIN_MCP_TOOL_SET = new Set<string>(BUILTIN_MCP_TOOLS);
 
 export interface McpAcpAgentRef {
   id: string;
@@ -38,47 +29,6 @@ export const blankMcpServer = (): McpServerConfig => ({
   tools: [],
 });
 
-/**
- * Effective scope IDs for display/editing: exact agent IDs (`"claude"`, `"acp:foo"`, ...)
- * plus `"acp"` only when the explicit all-custom-ACP wildcard is present in `tools`.
- */
-export function effectiveMcpScopes(server: McpServerConfig): string[] {
-  const out: string[] = [];
-  const push = (id: string) => {
-    if (id && !out.includes(id)) out.push(id);
-  };
-  const agents = server.agents ?? [];
-  if (agents.length > 0) {
-    for (const a of agents) push(a);
-    if (server.tools.includes('acp')) push('acp');
-    return out;
-  }
-  for (const tk of server.tools) push(tk);
-  return out;
-}
-
-/**
- * Build synchronized `(agents, tools)` fields from exact scope IDs without widening
- * specific custom ACP IDs (`"acp:<slug>"`) into the legacy all-ACP wildcard `"acp"`.
- */
-export function buildMcpSelectionFields(
-  all: boolean,
-  selected: string[],
-): { agents: string[]; tools: ToolKind[] } {
-  if (all || selected.length === 0) {
-    return { agents: [], tools: [] };
-  }
-  const uniq = Array.from(new Set(selected.filter(Boolean)));
-  const agents = uniq.filter((s) => s !== 'acp');
-  const tools: ToolKind[] = [];
-  for (const s of uniq) {
-    if (s === 'acp' || BUILTIN_MCP_TOOL_SET.has(s)) {
-      tools.push(s as ToolKind);
-    }
-  }
-  return { agents, tools };
-}
-
 /** Human-readable display label for an MCP scope ID (`"claude"`, `"acp"`, `"acp:<slug>"`, etc.). */
 export function mcpScopeLabel(
   scope: string,
@@ -86,13 +36,7 @@ export function mcpScopeLabel(
   agents?: readonly AgentInfo[],
 ): string {
   if (scope === 'acp') return t('allAcp');
-  const live = agents?.find((a) => a.id === scope);
-  if (live?.displayName) return live.displayName;
-  if (scope.startsWith('acp:')) {
-    const slug = scope.slice(4);
-    return acpAgents?.find((a) => a.id === slug)?.name || slug;
-  }
-  return TOOL_LABEL[scope as ToolKind] ?? scope;
+  return resolveAgentDisplay(scope, agents, acpAgents).label;
 }
 
 export function McpSettingsCard({
@@ -194,10 +138,7 @@ export function McpEditorModal({
   const [error, setError] = useState('');
   useBack(true, close);
 
-  const builtinOptions: string[] =
-    agents && agents.some((a) => !a.custom)
-      ? agents.filter((a) => !a.custom && a.capabilities.mcp).map((a) => a.id)
-      : [...BUILTIN_MCP_TOOLS];
+  const builtinOptions: string[] = resolveBuiltinAgentIds(agents, (caps) => caps.mcp);
   const scopeOptions: string[] = [...builtinOptions, 'acp'];
   if (supportsPerAcp && acpAgents) {
     for (const a of acpAgents) {

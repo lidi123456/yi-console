@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn codex_plan_args_use_on_request() {
         let spec = super::StartSpec {
-            agent: Some(yi_proto::AgentId::builtin(yi_proto::agent_ids::CODEX)),
+            agent: Some(yi_proto::AgentId::builtin("codex")),
             tool: super::ToolKind::Codex,
             mode: yi_proto::SessionMode::Terminal,
             cwd: "/tmp".into(),

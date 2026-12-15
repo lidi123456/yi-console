@@ -48,6 +48,16 @@ pub struct SlashDecision {
     pub allow_handoff_on_compact: bool,
 }
 
+/// One native rules / memory file or directory exposed by an agent for `memory.scan_import`.
+#[derive(Debug, Clone)]
+pub struct NativeMemorySource {
+    pub source: &'static str,
+    pub path: PathBuf,
+    pub scope: MemoryScope,
+    pub id_hint: Option<&'static str>,
+    pub is_dir: bool,
+}
+
 /// Native status-line command configuration reused from an agent's own settings.
 #[derive(Debug, Clone)]
 pub struct NativeStatusLineSpec {
@@ -814,6 +824,18 @@ pub trait AiAgent: Send + Sync {
         vec![]
     }
 
+    /// Clear any per-binary cached CLI flag probes (called after an agent CLI upgrade).
+    fn forget_probes(&self) {}
+
+    /// Native rules / memory files or directories for `memory.scan_import` discovery.
+    fn native_memory_sources(
+        &self,
+        _project_root: Option<&Path>,
+        _home: &Path,
+    ) -> Vec<NativeMemorySource> {
+        vec![]
+    }
+
     /// Default executable names searched on PATH in priority order.
     fn binary_names(&self) -> &'static [&'static str] {
         &[]
@@ -1256,7 +1278,9 @@ impl AgentRegistry {
                         active_account_label: None,
                     }
                 } else {
-                    let path = crate::tools::resolve(kind, settings);
+                    let path = SessionKind::from_tool_kind(kind, None)
+                        .ok()
+                        .and_then(|sk| crate::tools::resolve_non_ai_program(&sk, settings));
                     ToolInfo {
                         kind,
                         available: path.is_some(),
@@ -1299,6 +1323,25 @@ impl AgentRegistry {
             .collect()
     }
 
+    /// Clear cached per-binary CLI flag probes across all registered built-in agents.
+    pub fn forget_probes(&self) {
+        for agent in &self.builtins_ordered {
+            agent.forget_probes();
+        }
+    }
+
+    /// Permission modes supported by `agent_id` in `mode` (single source of truth).
+    pub fn permission_modes_for(
+        &self,
+        agent_id: &AgentId,
+        mode: SessionMode,
+        settings: &DaemonSettings,
+    ) -> &'static [&'static str] {
+        self.resolve(agent_id, settings)
+            .map(|a| a.permission_modes(mode))
+            .unwrap_or(&[])
+    }
+
     /// Return all built-in + enabled custom ACP agent IDs that support MCP (consumed by Bot config validation).
     #[allow(dead_code)]
     pub fn mcp_supported_ids(&self, settings: &DaemonSettings) -> Vec<String> {
@@ -1308,25 +1351,6 @@ impl AgentRegistry {
             .map(|a| a.id().as_str().to_string())
             .collect()
     }
-}
-
-/// Static permission-mode lookup backed by the registered `AiAgent` definitions (single source of truth).
-pub fn permission_modes_for_tool(tool: ToolKind, mode: SessionMode) -> &'static [&'static str] {
-    static STATIC_REGISTRY: std::sync::OnceLock<AgentRegistry> = std::sync::OnceLock::new();
-    let reg = STATIC_REGISTRY.get_or_init(|| AgentRegistry::new(false));
-    if tool == ToolKind::Acp {
-        return match mode {
-            SessionMode::Structured => &["default", "acceptEdits", "plan", "bypass"],
-            SessionMode::Terminal => &[],
-        };
-    }
-    let Some(id) = AgentId::from_tool_kind(tool, None) else {
-        return &[];
-    };
-    reg.builtins_by_id
-        .get(id.as_str())
-        .map(|a| a.permission_modes(mode))
-        .unwrap_or(&[])
 }
 
 #[cfg(test)]
@@ -1343,6 +1367,7 @@ mod tests {
     struct AcmeAgent {
         id: AgentId,
         quota_enabled: bool,
+        structured_modes: &'static [&'static str],
         policy: StandardModelPolicy,
     }
 
@@ -1360,7 +1385,14 @@ mod tests {
                 },
                 id,
                 quota_enabled,
+                structured_modes: &["default", "bypass"],
             }
+        }
+
+        fn terminal_only(raw: &'static str) -> Self {
+            let mut a = Self::with_id(raw, false);
+            a.structured_modes = &[];
+            a
         }
     }
 
@@ -1526,7 +1558,7 @@ mod tests {
         }
         fn permission_modes(&self, mode: SessionMode) -> &'static [&'static str] {
             match mode {
-                SessionMode::Structured => &["default", "bypass"],
+                SessionMode::Structured => self.structured_modes,
                 SessionMode::Terminal => &[],
             }
         }
@@ -1575,6 +1607,23 @@ mod tests {
         }
         fn history(&self) -> Option<&dyn AgentHistory> {
             Some(self)
+        }
+        fn native_memory_sources(
+            &self,
+            project_root: Option<&Path>,
+            _home: &Path,
+        ) -> Vec<NativeMemorySource> {
+            let mut out = Vec::new();
+            if let Some(root) = project_root {
+                out.push(NativeMemorySource {
+                    source: "acme-agent",
+                    path: root.join("ACME.md"),
+                    scope: yi_proto::MemoryScope::Project,
+                    id_hint: Some("acme-agent-rules"),
+                    is_dir: false,
+                });
+            }
+            out
         }
     }
 
@@ -1640,7 +1689,8 @@ mod tests {
         let registry = Arc::new(
             AgentRegistry::new(false)
                 .with_extra_builtin(Arc::new(AcmeAgent::new()))
-                .with_extra_builtin(Arc::new(AcmeAgent::with_id("acme-no-quota", false))),
+                .with_extra_builtin(Arc::new(AcmeAgent::with_id("acme-no-quota", false)))
+                .with_extra_builtin(Arc::new(AcmeAgent::terminal_only("acme-term-only"))),
         );
         let accounts = Arc::new(AccountManager::with_dirs(registry.clone(), base.clone(), home.clone()));
         let store = Store::open_memory().unwrap();
@@ -1784,7 +1834,7 @@ mod tests {
             .iter()
             .any(|row| row["agent"] == "acme-agent" && row["tool"] == "acme-agent"));
 
-        // 5. Account listing returns the cached quota for acme-agent
+        // 6. Account listing returns the cached quota for acme-agent
         let listed = accounts.list(
             Some(&acme_id),
             &HashMap::new(),
@@ -1795,7 +1845,266 @@ mod tests {
         assert_eq!(listed[0].agent.as_ref(), Some(&acme_id));
         assert!(listed[0].accounts.iter().all(|a| a.quota.is_some()));
 
+        // 7. Permission inheritance, child validation, and session.create validation work for acme-agent
+        assert_eq!(
+            hub.inherit_permission_mode_for(&acme_id, SessionMode::Structured, Some("bypass")),
+            "bypass"
+        );
+        assert_eq!(
+            hub.inherit_permission_mode_for(&acme_id, SessionMode::Structured, Some("auto")),
+            "default"
+        );
+        assert_eq!(
+            crate::console_mcp::domains::session::validate_child_permission_mode(
+                &hub,
+                "bypass",
+                Some(&acme_id),
+                Some("bypass"),
+            )
+            .unwrap(),
+            Some("bypass".into())
+        );
+        assert!(
+            crate::console_mcp::domains::session::validate_child_permission_mode(
+                &hub,
+                "bypass",
+                Some(&acme_id),
+                Some("auto"),
+            )
+            .is_err(),
+            "acme-agent only supports default/bypass and must reject auto"
+        );
+        // Known terminal-only agent (empty structured permission_modes) must reject structured modes
+        let term_only_id = AgentId::builtin("acme-term-only");
+        assert!(
+            crate::console_mcp::domains::session::validate_child_permission_mode(
+                &hub,
+                "bypass",
+                Some(&term_only_id),
+                Some("default"),
+            )
+            .is_err(),
+            "known terminal-only agent must reject structured permissionMode"
+        );
+        // Unregistered agent passes permission check so downstream emits unknownTool/agentNotFound
+        let unknown_id = AgentId::builtin("unregistered-agent");
+        assert_eq!(
+            crate::console_mcp::domains::session::validate_child_permission_mode(
+                &hub,
+                "bypass",
+                Some(&unknown_id),
+                Some("default"),
+            )
+            .unwrap(),
+            Some("default".into())
+        );
+
+        // 8. Code review reviewer auto-pick and explicit targeting support acme-agent
+        let picked_review = crate::review_service::pick_reviewer_agent_from(
+            &detected,
+            None,
+            Some(&crate::review_service::ReviewTarget::Agent(acme_id.clone())),
+            None,
+        )
+        .unwrap();
+        assert_eq!(picked_review.id, acme_id);
+
+        // 9. Native memory import discovers acme-agent rules via AiAgent::native_memory_sources
+        let project_dir = tmp.path().join("acme-proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("ACME.md"), "# Acme Rules\nAlways test OCP.\n").unwrap();
+        let mem_store = crate::memory::store::MemoryStore::new(Some(tmp.path().join("memories")));
+        let (candidates, _) =
+            mem_store.scan_import_with_agents(Some(&project_dir), registry.builtins());
+        assert!(
+            candidates.iter().any(|c| c.source == "acme-agent" && c.suggested_id == "acme-agent-rules"),
+            "expected acme-agent native memory candidate, got: {:?}",
+            candidates.iter().map(|c| (&c.source, &c.suggested_id)).collect::<Vec<_>>()
+        );
+
+        // 10. McpServerConfig with open built-in agent (`tools: []`, `agents: ["acme-agent"]`) round-trips
+        let mcp_cfg: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "name": "acme-mcp",
+            "enabled": true,
+            "transport": "stdio",
+            "command": "echo",
+            "agents": ["acme-agent"],
+            "tools": []
+        }))
+        .unwrap();
+        assert!(mcp_cfg.matches_agent(&acme_id));
+        assert!(!mcp_cfg.matches_agent(&AgentId::try_new("claude").unwrap()));
+
+        // 11. Bot config accepts open built-in agent IDs without hardcoded lists
+        assert!(yi_bots::config::is_valid_bot_agent("acme-agent"));
+
         crate::probe::clear_account_cache(&acme_id, &a1.id);
         crate::probe::clear_account_cache(&acme_id, &a2.id);
+    }
+
+    #[test]
+    fn core_subsystems_contain_zero_concrete_agent_names() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let cases: &[(&str, usize, &[&str], &[&str])] = &[
+            ("adapters/acp/dialect.rs", 350, &["ToolKind::", "agent_ids::"], &[]),
+            ("tools.rs", 150, &["ToolKind::", "agent_ids::"], &[]),
+            (
+                "history.rs",
+                700,
+                &["ToolKind::", "agent_ids::"],
+                &["\"cursor\":", "\"nextCursor\""],
+            ),
+            ("skills.rs", 350, &["ToolKind::", "agent_ids::"], &[]),
+            ("mcp.rs", 800, &["agent_ids::"], &[]),
+            (
+                "agents/common/jsonl_rewind.rs",
+                120,
+                &["ToolKind", "agent_ids::"],
+                &[],
+            ),
+            (
+                "agents/common/projects_jsonl.rs",
+                250,
+                &["ToolKind", "agent_ids::"],
+                &[],
+            ),
+            (
+                "memory/store.rs",
+                1500,
+                &["ToolKind::", "agent_ids::", "encode_claude_project_dir"],
+                &[],
+            ),
+            ("review_service.rs", 1200, &["ToolKind::", "agent_ids::"], &[]),
+        ];
+        for &(rel, min_lines, extra_forbidden, allowed_markers) in cases {
+            let full = std::fs::read_to_string(src_dir.join(rel))
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            let normalized = full.replace("\r\n", "\n");
+            let prod = normalized
+                .split_once("\n#[cfg(test)]")
+                .map(|(p, _)| p)
+                .unwrap_or(normalized.as_str());
+            assert!(
+                prod.lines().count() >= min_lines,
+                "{rel} guard must cover full production code (got {} lines, expected >= {min_lines})",
+                prod.lines().count()
+            );
+            super::arch_guards::assert_zero_concrete_agents(
+                rel,
+                prod,
+                extra_forbidden,
+                allowed_markers,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod arch_guards {
+    pub(crate) const BUILTIN_AGENT_NAMES: &[&str] = &[
+        "claude",
+        "codex",
+        "cursor",
+        "kiro",
+        "qoder",
+        "codebuddy",
+        "antigravity",
+        "opencode",
+        "pi",
+    ];
+
+    /// Split code text into lowercase alphanumeric word tokens (handling both `snake_case` and
+    /// `camelCase`/`PascalCase` boundaries) so short slugs like `"pi"` match standalone words
+    /// (`isPiSession`, `KiroDialect`, `CodebuddyState`) without false positives on `api`,
+    /// `ApiKey`, `pick`, `pipe`, or `topic`.
+    pub(crate) fn identifier_words(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for chunk in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if chunk.is_empty() {
+                continue;
+            }
+            out.push(chunk.to_ascii_lowercase());
+            let bytes = chunk.as_bytes();
+            let mut start = 0;
+            for i in 1..bytes.len() {
+                let prev = bytes[i - 1];
+                let cur = bytes[i];
+                let next_lower = i + 1 < bytes.len() && bytes[i + 1].is_ascii_lowercase();
+                let boundary = (cur.is_ascii_uppercase() && prev.is_ascii_lowercase())
+                    || (cur.is_ascii_uppercase() && prev.is_ascii_uppercase() && next_lower)
+                    || (cur.is_ascii_digit() != prev.is_ascii_digit());
+                if boundary {
+                    out.push(chunk[start..i].to_ascii_lowercase());
+                    start = i;
+                }
+            }
+            if start > 0 && start < bytes.len() {
+                out.push(chunk[start..].to_ascii_lowercase());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn identifier_words_catches_camel_case_without_false_positives() {
+        for bad in [
+            "KiroDialect",
+            "CodebuddyState",
+            "isPiSession",
+            "useClaudeMode",
+            "ACPClaude",
+            "PIAdapter",
+            "Claude2Dialect",
+            "getPi2",
+        ] {
+            let words = identifier_words(bad);
+            assert!(
+                words.iter().any(|w| BUILTIN_AGENT_NAMES.contains(&w.as_str())),
+                "expected `{bad}` to trigger concrete-agent word check, got {words:?}"
+            );
+        }
+        for safe in ["ApiKey", "HTTPAPI", "APIv2", "pickOne", "pipeLine", "topicName", "spinLock"] {
+            let words = identifier_words(safe);
+            assert!(
+                !words.iter().any(|w| BUILTIN_AGENT_NAMES.contains(&w.as_str())),
+                "expected `{safe}` not to false-match, got {words:?}"
+            );
+        }
+    }
+
+    /// Assert that `prod_source` (excluding `#[cfg(test)]` sections) contains none of the 9
+    /// built-in concrete agent names as standalone word tokens (ignoring `//` comments) and none
+    /// of `extra_forbidden`. Lines containing any marker in `allowed_line_markers` are skipped
+    /// (for genuine non-agent homonyms like JSON-RPC `"cursor":` pagination or VT100 `on_cursor_query`).
+    pub(crate) fn assert_zero_concrete_agents(
+        label: &str,
+        prod_source: &str,
+        extra_forbidden: &[&str],
+        allowed_line_markers: &[&str],
+    ) {
+        for (idx, line) in prod_source.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("").trim();
+            if code.is_empty() {
+                continue;
+            }
+            if allowed_line_markers.iter().any(|m| code.contains(m)) {
+                continue;
+            }
+            for pat in extra_forbidden {
+                assert!(
+                    !code.contains(pat),
+                    "Architecture violation in {label}:{}: found `{pat}` in `{code}`",
+                    idx + 1
+                );
+            }
+            for word in identifier_words(code) {
+                if BUILTIN_AGENT_NAMES.contains(&word.as_str()) {
+                    panic!(
+                        "Architecture violation in {label}:{}: found concrete agent word `{word}` in `{code}`",
+                        idx + 1
+                    );
+                }
+            }
+        }
     }
 }

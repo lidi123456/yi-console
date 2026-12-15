@@ -20,7 +20,7 @@ pub(crate) use antigravity::extract_created_subagent_ids as extract_agy_subagent
 pub(crate) use antigravity::read_agy_subagent_log;
 pub(crate) use cursor::config_params;
 pub use cursor::CursorDialect;
-pub use dialect::{AcpDialect, CodebuddyDialect};
+pub use dialect::AcpDialect;
 pub use generic::GenericAcpDialect;
 pub(crate) use generic::{config_effort_option, config_mode_option, config_model_option};
 pub use kiro::KiroDialect;
@@ -69,120 +69,122 @@ pub(crate) enum Seg {
 
 #[derive(Default, Clone)]
 pub(crate) struct ToolState {
-    pub(super) name: String,
-    pub(super) kind: String,
-    pub(super) title: String,
-    pub(super) input: Value,
-    pub(super) diffs: Vec<FileDiff>,
-    pub(super) done: bool,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) title: String,
+    pub(crate) input: Value,
+    pub(crate) diffs: Vec<FileDiff>,
+    pub(crate) done: bool,
     /// Outside an active prompt, a detached background watch publishes this call
-    pub(super) detached_watch: bool,
+    pub(crate) detached_watch: bool,
 }
 
 /// Pure generic per-process ACP state. All provider-specific state lives inside each `AcpDialect`.
 #[derive(Default)]
 pub(crate) struct State {
     /// The computer use notice still has to go out with the next prompt (once per launch)
-    pub(super) desktop_notice: bool,
+    pub(crate) desktop_notice: bool,
     /// The same for the AI browser (`yi_browser`)
-    pub(super) browser_notice: bool,
+    pub(crate) browser_notice: bool,
     /// The session's appended system prompt still has to go out with the next prompt (new session or changed)
-    pub(super) system_notice: Option<String>,
+    pub(crate) system_notice: Option<String>,
     /// Host personal memory L0 snapshot still to go out with the next prompt (new session or after compaction)
-    pub(super) memory_notice: Option<String>,
+    pub(crate) memory_notice: Option<String>,
     /// True when this launch carries `yi_memory` (so compaction / load fallback should re-arm `memory_notice`)
-    pub(super) memory_enabled: bool,
+    pub(crate) memory_enabled: bool,
     /// Compact cross-account / fallback handoff summary injected if `session/load` falls back to a fresh session
-    pub(super) account_handoff: Option<String>,
-    pub(super) next_id: u64,
-    pub(super) pending: HashMap<u64, Pending>,
-    pub(super) session_id: Option<String>,
-    pub(super) prompting: bool,
-    pub(super) queue: Vec<Prompt>,
+    pub(crate) account_handoff: Option<String>,
+    pub(crate) next_id: u64,
+    pub(crate) pending: HashMap<u64, Pending>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) prompting: bool,
+    pub(crate) queue: Vec<Prompt>,
     /// Monotonic send sequence assigned to each incoming `AdapterCmd::Send` so fallback steers,
     /// `deferred_steers`, and `queue` always preserve strict FIFO delivery order.
-    pub(super) send_seq: u64,
+    pub(crate) send_seq: u64,
     /// Parallel send sequence numbers for entries in `queue` (same indices as `queue`).
-    pub(super) queue_seqs: Vec<u64>,
+    pub(crate) queue_seqs: Vec<u64>,
     /// In-flight dedicated `session/steer` requests (`rpc_id -> (send_seq, Prompt)`) for turn-end fallback
-    pub(super) steers: HashMap<u64, (u64, Prompt)>,
+    pub(crate) steers: HashMap<u64, (u64, Prompt)>,
     /// In-flight mid-turn concurrent `session/prompt` requests for fallback on older CLIs
-    pub(super) concurrent_prompts: HashMap<u64, (u64, Prompt)>,
+    pub(crate) concurrent_prompts: HashMap<u64, (u64, Prompt)>,
     /// Mid-turn sends that arrived while an approval/question prompt was open; flushed once interactions settle
-    pub(super) deferred_steers: Vec<(u64, Prompt)>,
+    pub(crate) deferred_steers: Vec<(u64, Prompt)>,
     /// Held `TurnEnd` stop_reason while an in-flight `Pending::Steer` RPC settles at turn end
-    pub(super) deferred_turn_end: Option<Option<String>>,
+    pub(crate) deferred_turn_end: Option<Option<String>>,
     /// Latched when an older CLI rejects mid-turn steering (`-32601` or concurrent prompt error)
-    pub(super) steer_unsupported: bool,
+    pub(crate) steer_unsupported: bool,
     /// `initialize` declared support for image input
-    pub(super) image_ok: bool,
+    pub(crate) image_ok: bool,
     /// `initialize` declared support for `session/resume` (attach without history replay)
-    pub(super) can_resume: bool,
+    pub(crate) can_resume: bool,
     /// Model switch requested before the session was created
-    pub(super) want_model: Option<String>,
+    pub(crate) want_model: Option<String>,
     /// Target of the `session/set_model` in flight. One at a time, so answers cannot arrive out of order
-    pub(super) switching: Option<String>,
+    pub(crate) switching: Option<String>,
     /// The latest pick made while a switch was in flight; sent once that one answers
-    pub(super) queued_model: Option<String>,
+    pub(crate) queued_model: Option<String>,
     /// The model the agent confirmed it is on (`session/new`, then each successful `session/set_model`)
-    pub(super) model_current: Option<String>,
-    pub(super) seg: Option<(Seg, String, String)>,
-    pub(super) seg_n: u64,
-    pub(super) tools: HashMap<String, ToolState>,
-    pub(super) perms: HashMap<String, Value>,
+    pub(crate) model_current: Option<String>,
+    pub(crate) seg: Option<(Seg, String, String)>,
+    pub(crate) seg_n: u64,
+    pub(crate) tools: HashMap<String, ToolState>,
+    pub(crate) perms: HashMap<String, Value>,
     /// During `session/load` / `session/resume` replay
-    pub(super) loading: bool,
-    pub(super) record_replay: bool,
+    pub(crate) loading: bool,
+    pub(crate) record_replay: bool,
     /// During replay, skip this many leading user messages, and how far the replay has got
-    pub(super) replay_skip: usize,
-    pub(super) replay_users: usize,
-    pub(super) plan_mode: Option<String>,
+    pub(crate) replay_skip: usize,
+    pub(crate) replay_users: usize,
+    pub(crate) plan_mode: Option<String>,
     /// The agent's non-plan mode when the session was created; restored when leaving plan mode
-    pub(super) base_mode: Option<String>,
+    pub(crate) base_mode: Option<String>,
     /// Current permission mode; can change during the session
-    pub(super) perm: String,
+    pub(crate) perm: String,
     /// The agent exposes an ACP mode for every permission mode, so each one is set with `session/set_mode`
-    pub(super) native_modes: bool,
+    pub(crate) native_modes: bool,
     /// Current ACP mode id when `native_modes`
-    pub(super) native_mode: Option<String>,
+    pub(crate) native_mode: Option<String>,
     /// ACP `elicitation/create` form requests
     pub(super) elicits: HashMap<String, PendingElicit>,
-    pub(super) elicit_seq: u64,
+    pub(crate) elicit_seq: u64,
     /// Auth method from `initialize` or `StartSpec.auth_method`
-    pub(super) auth_method: Option<String>,
-    pub(super) auth_tried: bool,
+    pub(crate) auth_method: Option<String>,
+    pub(crate) auth_tried: bool,
     /// This run continues an existing session (`session/load` / `session/resume`) rather than a new one
-    pub(super) resumed: bool,
+    pub(crate) resumed: bool,
     /// Active background/emulated compaction start timestamp; holds queued prompts until compaction finishes
-    pub(super) compacting: Option<i64>,
+    pub(crate) compacting: Option<i64>,
     /// The last prompt we sent was `/compact`, so the next compaction is manual
-    pub(super) compact_manual: bool,
+    pub(crate) compact_manual: bool,
     /// Tool call ids suppressed during muted `session/load` replay
-    pub(super) muted_tools: HashSet<String>,
-    /// Legacy tool identity, working dir, and optional isolated config dir (for command/skill classification)
+    pub(crate) muted_tools: HashSet<String>,
+    /// Canonical agent identity, working dir, and optional isolated config dir (for command/skill classification)
     #[allow(dead_code)]
-    pub(super) tool: Option<ToolKind>,
+    pub(crate) agent: Option<AgentId>,
     #[allow(dead_code)]
-    pub(super) cwd: PathBuf,
+    pub(crate) tool: Option<ToolKind>,
     #[allow(dead_code)]
-    pub(super) config_dir: Option<PathBuf>,
+    pub(crate) cwd: PathBuf,
+    #[allow(dead_code)]
+    pub(crate) config_dir: Option<PathBuf>,
 }
 
 impl State {
-    pub(super) fn req(&mut self, kind: Pending, method: &str, params: Value) -> Value {
+    pub(crate) fn req(&mut self, kind: Pending, method: &str, params: Value) -> Value {
         self.next_id += 1;
         self.pending.insert(self.next_id, kind);
         json!({"jsonrpc":"2.0","id": self.next_id, "method": method, "params": params})
     }
 
-    pub(super) fn next_send_seq(&mut self) -> u64 {
+    pub(crate) fn next_send_seq(&mut self) -> u64 {
         self.send_seq += 1;
         self.send_seq
     }
 
     /// Insert a prompt into `queue` ordered by its original `send_seq`, preserving FIFO order
     /// across late-failing steers, `deferred_steers`, and newly queued prompts.
-    pub(super) fn insert_queued(&mut self, seq: u64, prompt: Prompt) {
+    pub(crate) fn insert_queued(&mut self, seq: u64, prompt: Prompt) {
         while self.queue_seqs.len() < self.queue.len() {
             self.queue_seqs.push(u64::MAX);
         }
@@ -196,7 +198,7 @@ impl State {
         self.queue_seqs.insert(pos, seq);
     }
 
-    pub(super) fn pop_queued(&mut self) -> Option<Prompt> {
+    pub(crate) fn pop_queued(&mut self) -> Option<Prompt> {
         if self.queue.is_empty() {
             return None;
         }
@@ -206,17 +208,17 @@ impl State {
         Some(self.queue.remove(0))
     }
 
-    pub(super) fn clear_queue(&mut self) {
+    pub(crate) fn clear_queue(&mut self) {
         self.queue.clear();
         self.queue_seqs.clear();
     }
 
     /// When replaying history that does not need recording, drop content events.
-    pub(super) fn muted(&self) -> bool {
+    pub(crate) fn muted(&self) -> bool {
         self.loading && (!self.record_replay || (self.replay_skip > 0 && self.replay_users <= self.replay_skip))
     }
 
-    pub(super) fn ready_to_prompt_with(&self, dialect: &dyn AcpDialect) -> bool {
+    pub(crate) fn ready_to_prompt_with(&self, dialect: &dyn AcpDialect) -> bool {
         self.session_id.is_some()
             && !self.prompting
             && !self.loading
@@ -245,18 +247,36 @@ pub fn is_compact_command(text: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
-/// Arguments for entering ACP mode: delegated to the agent's `AcpDialect`.
-pub fn acp_arg(tool: ToolKind) -> &'static str {
-    dialect::for_tool(tool).acp_arg()
-}
-
-pub fn build_args(spec: &StartSpec) -> Vec<String> {
-    dialect::for_tool(spec.tool).build_args(spec)
-}
-
-/// Client capabilities advertised during ACP `initialize`, delegated to the agent's `AcpDialect`.
-pub fn client_capabilities(tool: ToolKind) -> Value {
-    dialect::for_tool(tool).client_capabilities()
+/// Compute incremental token/credit deltas between a previously seen per-request usage map
+/// and a freshly parsed session log snapshot, updating `seen` in place.
+pub(crate) fn diff_session_usage(
+    seen: &mut HashMap<String, Usage>,
+    latest: HashMap<String, Usage>,
+) -> Option<Usage> {
+    let mut delta = Usage::default();
+    let mut any = false;
+    for (k, u) in latest {
+        let prev = seen.get(&k).cloned().unwrap_or_default();
+        let di = u.input_tokens.saturating_sub(prev.input_tokens);
+        let do_ = u.output_tokens.saturating_sub(prev.output_tokens);
+        let dcr = u.cache_read_tokens.saturating_sub(prev.cache_read_tokens);
+        let dcw = u.cache_write_tokens.saturating_sub(prev.cache_write_tokens);
+        let dc = if u.credits > prev.credits {
+            u.credits - prev.credits
+        } else {
+            0.0
+        };
+        if di > 0 || do_ > 0 || dcr > 0 || dcw > 0 || dc > 0.0 {
+            delta.input_tokens += di;
+            delta.output_tokens += do_;
+            delta.cache_read_tokens += dcr;
+            delta.cache_write_tokens += dcw;
+            delta.credits += dc;
+            any = true;
+        }
+        seen.insert(k, u);
+    }
+    any.then_some(delta)
 }
 
 /// Run the shared ACP JSON-RPC event loop with a provider-specific `AcpDialect`.
@@ -298,6 +318,10 @@ pub async fn run_with_dialect(
                 server["name"] == crate::mcp::MEMORY_SERVER
                     || server["name"] == crate::mcp::CONSOLE_SERVER
             }),
+        agent: spec
+            .agent
+            .clone()
+            .or_else(|| AgentId::from_tool_kind(spec.tool, spec.acp_agent_id.as_deref())),
         tool: Some(spec.tool),
         cwd: spec.cwd.clone(),
         config_dir: spec.data_dir.clone(),
@@ -582,7 +606,7 @@ pub(super) fn drain_deferred_steers_with_dialect(
     out
 }
 
-pub(super) fn build_prompt_blocks(
+pub(crate) fn build_prompt_blocks(
     st: &mut State,
     em: &Emitter,
     p: &Prompt,
@@ -687,7 +711,7 @@ pub(super) fn apply_mode_with_dialect(
     Some(dialect.build_mode_set(st, &sid, &target))
 }
 
-pub(super) fn set_model_with_dialect<D: AcpDialect + ?Sized>(
+pub(crate) fn set_model_with_dialect<D: AcpDialect + ?Sized>(
     st: &mut State,
     dialect: &mut D,
     model: &str,
@@ -699,7 +723,7 @@ pub(super) fn set_model_with_dialect<D: AcpDialect + ?Sized>(
 }
 
 /// A model picked by the user: sent now, or after the switch in flight answers (only the latest pick is kept).
-pub(super) fn request_model_with_dialect<D: AcpDialect + ?Sized>(
+pub(crate) fn request_model_with_dialect<D: AcpDialect + ?Sized>(
     st: &mut State,
     dialect: &mut D,
     model: String,
@@ -713,7 +737,7 @@ pub(super) fn request_model_with_dialect<D: AcpDialect + ?Sized>(
 }
 
 /// The pick that waited for the previous switch to answer.
-pub(super) fn next_model_with_dialect<D: AcpDialect + ?Sized>(
+pub(crate) fn next_model_with_dialect<D: AcpDialect + ?Sized>(
     st: &mut State,
     dialect: &mut D,
 ) -> Option<Value> {
@@ -725,7 +749,7 @@ pub(super) fn next_model_with_dialect<D: AcpDialect + ?Sized>(
 }
 
 /// Flush any buffered streaming segment without dialect filtering (used by dialects with no flush filter).
-pub(super) fn flush_plain(st: &mut State, em: &Emitter) {
+pub(crate) fn flush_plain(st: &mut State, em: &Emitter) {
     let Some((seg, id, text)) = st.seg.take() else {
         return;
     };
@@ -742,7 +766,7 @@ pub(super) fn flush_plain(st: &mut State, em: &Emitter) {
     });
 }
 
-pub(super) fn flush_with_dialect(st: &mut State, em: &Emitter, dialect: &mut dyn AcpDialect) {
+pub(crate) fn flush_with_dialect(st: &mut State, em: &Emitter, dialect: &mut dyn AcpDialect) {
     let Some((seg, id, mut text)) = st.seg.take() else {
         return;
     };
@@ -934,7 +958,7 @@ pub(super) fn resume_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<
     )
 }
 
-pub(super) fn load_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<Value>, sid: &str) -> Value {
+pub(crate) fn load_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<Value>, sid: &str) -> Value {
     let cwd = spec.cwd.display().to_string();
     st.loading = true;
     st.record_replay = spec.replay;
@@ -948,7 +972,7 @@ pub(super) fn load_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<Va
     )
 }
 
-pub(super) fn new_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<Value>) -> Value {
+pub(crate) fn new_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<Value>) -> Value {
     let cwd = spec.cwd.display().to_string();
     st.req(
         Pending::Session,
@@ -1021,7 +1045,7 @@ fn listed_models(r: &Value) -> Vec<ModelOption> {
 }
 
 /// Extract non-JSON-RPC turn failure messages carried in `_meta[".../errorMessage"]`.
-pub(super) fn meta_error(r: &Value) -> Option<String> {
+pub(crate) fn meta_error(r: &Value) -> Option<String> {
     let raw = r["_meta"]
         .as_object()?
         .iter()
@@ -1048,13 +1072,9 @@ pub(super) fn meta_tool_name(u: &Value) -> Option<&str> {
     })
 }
 
-pub(super) fn is_auth_error(msg: &str) -> bool {
+pub(crate) fn is_auth_error(msg: &str) -> bool {
     let lower = msg.to_lowercase();
     lower.contains("auth") || lower.contains("login") || msg.contains("401") || msg.contains("403")
-}
-
-pub(super) fn login_hint(spec: &StartSpec, msg: &str) -> String {
-    dialect::for_tool(spec.tool).format_auth_error(&State::default(), spec, msg)
 }
 
 /// Extract readable text from structured ACP `rawOutput` payloads, letting the active dialect

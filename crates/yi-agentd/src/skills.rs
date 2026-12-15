@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use yi_proto::{SlashCommand, ToolKind};
+use yi_proto::{AgentId, SlashCommand};
 
 /// Max bytes read from a single `SKILL.md` frontmatter file (prevents scanning huge files).
 const MAX_SKILL_READ_BYTES: u64 = 64 * 1024;
@@ -314,12 +314,12 @@ pub(crate) fn classify_commands_with_skills(
     }
 }
 
-fn resolve_skills_agent(tool: ToolKind) -> Option<std::sync::Arc<dyn crate::agents::AiAgent>> {
-    if tool == ToolKind::Acp {
+fn resolve_skills_agent(agent: &AgentId) -> Option<std::sync::Arc<dyn crate::agents::AiAgent>> {
+    if let Some(slug) = agent.custom_acp_slug() {
         return crate::agents::custom_acp::CustomAcpAgent::try_new(
             yi_proto::AcpAgentConfig {
-                id: "custom".into(),
-                name: "ACP".into(),
+                id: slug.to_string(),
+                name: slug.to_string(),
                 command: String::new(),
                 args: vec![],
                 env: Default::default(),
@@ -334,31 +334,33 @@ fn resolve_skills_agent(tool: ToolKind) -> Option<std::sync::Arc<dyn crate::agen
         )
         .map(|a| std::sync::Arc::new(a) as std::sync::Arc<dyn crate::agents::AiAgent>);
     }
-    let reg = crate::agents::AgentRegistry::new(false);
+    static BUILTIN_REG: std::sync::OnceLock<crate::agents::AgentRegistry> =
+        std::sync::OnceLock::new();
+    let reg = BUILTIN_REG.get_or_init(|| crate::agents::AgentRegistry::new(false));
     let settings = yi_proto::DaemonSettings::default();
-    reg.resolve_legacy(tool, None, &settings)
+    reg.resolve(agent, &settings)
 }
 
-/// Discover local `SKILL.md` skills for `tool` by delegating to the agent's `AgentSkills` driver.
+/// Discover local `SKILL.md` skills for `agent` by delegating to the agent's `AgentSkills` driver.
 pub(crate) fn scan_tool_skills_with_home(
-    tool: ToolKind,
+    agent: &AgentId,
     cwd: &Path,
     config_dir: Option<&Path>,
     host_home: &Path,
 ) -> Vec<LocalSkill> {
-    resolve_skills_agent(tool)
+    resolve_skills_agent(agent)
         .and_then(|a| a.skills().map(|s| s.scan_local_skills(cwd, config_dir, host_home)))
         .unwrap_or_default()
 }
 
-/// Resolve user-scope skill directories for `tool` by delegating to the agent's `AgentSkills` driver.
+/// Resolve user-scope skill directories for `agent` by delegating to the agent's `AgentSkills` driver.
 #[allow(dead_code)]
 pub(crate) fn user_skill_dirs_for(
-    tool: ToolKind,
+    agent: &AgentId,
     config_dir: Option<&Path>,
     host_home: &Path,
 ) -> Vec<PathBuf> {
-    resolve_skills_agent(tool)
+    resolve_skills_agent(agent)
         .and_then(|a| a.skills().map(|s| s.user_skill_dirs(config_dir, host_home)))
         .unwrap_or_default()
 }
@@ -378,33 +380,19 @@ pub fn to_slash_commands(skills: &[LocalSkill]) -> Vec<SlashCommand> {
         .collect()
 }
 
-pub(crate) fn cursor_skill_scope(desc: &str) -> Option<&'static str> {
-    let trimmed = desc.trim_end();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with("(project skill)") {
-        Some("repo")
-    } else if lower.ends_with("(user skill)") || lower.ends_with("(global skill)") {
-        Some("user")
-    } else if lower.ends_with("(builtin skill)") {
-        Some("system")
-    } else {
-        None
-    }
-}
-
 /// Classify protocol-reported `SlashCommand` entries, setting `kind: Some("skill")` and `scope`
 /// when matched by protocol tags or local `SKILL.md` discovery.
 pub fn classify_commands(
-    tool: ToolKind,
+    agent: &AgentId,
     cmds: &mut [SlashCommand],
     cwd: &Path,
     config_dir: Option<&Path>,
 ) {
-    classify_commands_with_home(tool, cmds, cwd, config_dir, &crate::paths::home());
+    classify_commands_with_home(agent, cmds, cwd, config_dir, &crate::paths::home());
 }
 
 pub(crate) fn classify_commands_with_home(
-    tool: ToolKind,
+    agent: &AgentId,
     cmds: &mut [SlashCommand],
     cwd: &Path,
     config_dir: Option<&Path>,
@@ -413,7 +401,7 @@ pub(crate) fn classify_commands_with_home(
     if cmds.is_empty() {
         return;
     }
-    if let Some(agent) = resolve_skills_agent(tool) {
+    if let Some(agent) = resolve_skills_agent(agent) {
         if let Some(skills) = agent.skills() {
             skills.classify_commands(cmds, cwd, config_dir, host_home);
         }
@@ -466,7 +454,7 @@ mod tests {
         mk_skill(&host, ".kiro/skills/user-only/SKILL.md", "---\nname: user-only\ndescription: User only\n---\n");
         mk_skill(&host, ".kiro/skills/.hidden/SKILL.md", "---\nname: hidden\ndescription: Ignored\n---\n");
 
-        let found = scan_tool_skills_with_home(ToolKind::Kiro, &sub, None, &host);
+        let found = scan_tool_skills_with_home(&AgentId::builtin("kiro"), &sub, None, &host);
         let names: Vec<(&str, &str, &str)> = found
             .iter()
             .map(|s| (s.name.as_str(), s.scope, s.description.as_str()))
@@ -496,7 +484,7 @@ mod tests {
             SlashCommand { name: "compact".into(), description: "Compact".into(), hint: "".into(), kind: None, display_name: None, scope: None },
             SlashCommand { name: "deploy".into(), description: "Deploy (project)".into(), hint: "".into(), kind: None, display_name: None, scope: None },
         ];
-        classify_commands_with_home(ToolKind::Claude, &mut claude_cmds, &repo, None, &host);
+        classify_commands_with_home(&AgentId::builtin("claude"), &mut claude_cmds, &repo, None, &host);
         assert_eq!(claude_cmds[0].kind, None);
         assert_eq!(claude_cmds[1].kind.as_deref(), Some("skill"));
         assert_eq!(claude_cmds[1].scope.as_deref(), Some("repo"));
@@ -507,7 +495,7 @@ mod tests {
             SlashCommand { name: "my-cur".into(), description: "Custom (project skill)".into(), hint: "".into(), kind: None, display_name: None, scope: None },
             SlashCommand { name: "u-cur".into(), description: "User (user skill)".into(), hint: "".into(), kind: None, display_name: None, scope: None },
         ];
-        classify_commands_with_home(ToolKind::Cursor, &mut cursor_cmds, &repo, None, &host);
+        classify_commands_with_home(&AgentId::builtin("cursor"), &mut cursor_cmds, &repo, None, &host);
         assert_eq!(cursor_cmds[0].kind, None);
         assert_eq!((cursor_cmds[1].kind.as_deref(), cursor_cmds[1].scope.as_deref()), (Some("skill"), Some("system")));
         assert_eq!((cursor_cmds[2].kind.as_deref(), cursor_cmds[2].scope.as_deref()), (Some("skill"), Some("repo")));
@@ -518,7 +506,7 @@ mod tests {
             SlashCommand { name: "swarm".into(), description: "Swarm".into(), hint: "".into(), kind: None, display_name: None, scope: None },
             SlashCommand { name: "windows-remote".into(), description: "Win".into(), hint: "".into(), kind: None, display_name: None, scope: None },
         ];
-        classify_commands_with_home(ToolKind::Antigravity, &mut agy_cmds, &repo, None, &host);
+        classify_commands_with_home(&AgentId::builtin("antigravity"), &mut agy_cmds, &repo, None, &host);
         assert_eq!(agy_cmds[0].kind, None);
         assert_eq!((agy_cmds[1].kind.as_deref(), agy_cmds[1].scope.as_deref()), (Some("skill"), Some("system")));
         assert_eq!((agy_cmds[2].kind.as_deref(), agy_cmds[2].scope.as_deref()), (Some("skill"), Some("user")));
@@ -526,7 +514,7 @@ mod tests {
         let mut qoder_cmds = vec![
             SlashCommand { name: "review-pr".into(), description: "Review".into(), hint: "".into(), kind: None, display_name: None, scope: None },
         ];
-        classify_commands_with_home(ToolKind::Qoder, &mut qoder_cmds, &repo, None, &host);
+        classify_commands_with_home(&AgentId::builtin("qoder"), &mut qoder_cmds, &repo, None, &host);
         assert_eq!((qoder_cmds[0].kind.as_deref(), qoder_cmds[0].scope.as_deref()), (Some("skill"), Some("user")));
     }
 }

@@ -2,6 +2,7 @@
 
 pub(crate) mod chatgpt_wham;
 pub mod jsonl_rewind;
+pub(crate) mod projects_jsonl;
 
 use crate::agents::{AgentHistory, AiAgent, LaunchContext};
 use anyhow::Result;
@@ -14,15 +15,7 @@ pub fn resolve_builtin_program(
     agent: &dyn AiAgent,
     settings: &DaemonSettings,
 ) -> Result<PathBuf> {
-    if let Some(o) = settings.effective_agent_override(agent.id().as_str()) {
-        if !o.command.is_empty() {
-            return Ok(crate::tools::which(&o.command).unwrap_or_else(|| PathBuf::from(&o.command)));
-        }
-    }
-    agent
-        .binary_names()
-        .iter()
-        .find_map(|n| crate::tools::which(n))
+    crate::tools::resolve_agent_binary(agent.id().as_str(), agent.binary_names(), settings)
         .ok_or_else(|| {
             AppError::coded(
                 error_codes::NOT_FOUND,

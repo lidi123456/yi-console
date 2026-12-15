@@ -320,7 +320,12 @@ pub(super) fn parse_kiro_commands_with_home(
             scope: None,
         });
     }
-    for skill in crate::skills::scan_tool_skills_with_home(ToolKind::Kiro, cwd, None, host_home) {
+    for skill in crate::skills::scan_tool_skills_with_home(
+        &AgentId::builtin(crate::agents::kiro::ID),
+        cwd,
+        None,
+        host_home,
+    ) {
         if !seen.insert(skill.name.to_ascii_lowercase()) {
             continue;
         }

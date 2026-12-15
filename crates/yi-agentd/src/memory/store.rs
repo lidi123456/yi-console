@@ -1627,6 +1627,15 @@ impl MemoryStore {
     // ---------- Read-only Import Scanner ----------
 
     pub fn scan_import(&self, cwd: Option<&Path>) -> (Vec<MemoryImportCandidate>, Option<MemoryProjectInfo>) {
+        let reg = crate::agents::AgentRegistry::new(false);
+        self.scan_import_with_agents(cwd, reg.builtins())
+    }
+
+    pub fn scan_import_with_agents(
+        &self,
+        cwd: Option<&Path>,
+        agents: &[std::sync::Arc<dyn crate::agents::AiAgent>],
+    ) -> (Vec<MemoryImportCandidate>, Option<MemoryProjectInfo>) {
         let project = cwd.and_then(|c| self.resolve_project(c));
         let existing_global: HashSet<String> = self
             .list_dir_metas(MemoryScope::Global, None)
@@ -1728,36 +1737,17 @@ impl MemoryStore {
         };
 
         let mut candidates_to_scan: Vec<(String, PathBuf, MemoryScope, Option<&'static str>)> = vec![];
-        // Project-local personal memory files (typically gitignored)
-        if let Some(p) = &project {
-            let root = PathBuf::from(&p.root_path);
-            collect_dir("kiro-project", root.join(".kiro").join("steering"), MemoryScope::Project, &mut candidates_to_scan);
-            collect_dir("antigravity-project", root.join(".agents").join("rules"), MemoryScope::Project, &mut candidates_to_scan);
-            candidates_to_scan.push(("antigravity-project".into(), root.join("GEMINI.md"), MemoryScope::Project, Some("gemini-rules")));
-            candidates_to_scan.push(("claude-project".into(), root.join("CLAUDE.local.md"), MemoryScope::Project, Some("claude-local")));
-            collect_dir("cursor-project", root.join(".cursor").join("rules"), MemoryScope::Project, &mut candidates_to_scan);
-            collect_dir("codebuddy-project", root.join(".codebuddy").join("rules"), MemoryScope::Project, &mut candidates_to_scan);
-            // Claude Code auto memory: ~/.claude/projects/<encoded-root>/memory/*.md
-            let encoded = encode_claude_project_dir(&root);
-            collect_dir(
-                "claude-auto-memory",
-                crate::paths::home()
-                    .join(".claude")
-                    .join("projects")
-                    .join(encoded)
-                    .join("memory"),
-                MemoryScope::Project,
-                &mut candidates_to_scan,
-            );
-        }
-
-        // Host global tool memory files
+        let project_root = project.as_ref().map(|p| PathBuf::from(&p.root_path));
         let home = crate::paths::home();
-        collect_dir("kiro-global", home.join(".kiro").join("steering"), MemoryScope::Global, &mut candidates_to_scan);
-        candidates_to_scan.push(("claude-global".into(), home.join(".claude").join("CLAUDE.md"), MemoryScope::Global, Some("claude-global")));
-        candidates_to_scan.push(("codex-global".into(), home.join(".codex").join("AGENTS.md"), MemoryScope::Global, Some("codex-global")));
-        candidates_to_scan.push(("antigravity-global".into(), home.join(".gemini").join("GEMINI.md"), MemoryScope::Global, Some("gemini-global")));
-        candidates_to_scan.push(("codebuddy-global".into(), home.join(".codebuddy").join("CODEBUDDY.md"), MemoryScope::Global, Some("codebuddy-global")));
+        for agent in agents {
+            for entry in agent.native_memory_sources(project_root.as_deref(), &home) {
+                if entry.is_dir {
+                    collect_dir(entry.source, entry.path, entry.scope, &mut candidates_to_scan);
+                } else {
+                    candidates_to_scan.push((entry.source.to_string(), entry.path, entry.scope, entry.id_hint));
+                }
+            }
+        }
 
         for (source, path, scope, id_hint) in candidates_to_scan {
             add_file(&source, path, scope, id_hint);
@@ -1914,7 +1904,7 @@ fn strip_verbatim(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-fn display_path(p: &Path) -> String {
+pub(crate) fn display_path(p: &Path) -> String {
     strip_verbatim(p).to_string_lossy().to_string()
 }
 
@@ -1997,13 +1987,6 @@ fn detect_git_repo(cwd: &Path) -> (Option<PathBuf>, PathBuf) {
         strip_verbatim(cwd)
     };
     (Some(common_path), root)
-}
-
-fn encode_claude_project_dir(root: &Path) -> String {
-    display_path(root)
-        .chars()
-        .map(|c| if c == '/' || c == '\\' || c == ':' { '-' } else { c })
-        .collect()
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

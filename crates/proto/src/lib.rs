@@ -3894,7 +3894,7 @@ mod tests {
             "sessionId": "s-3", "agent": "codex", "to": false
         });
         let back2: Event = serde_json::from_value(v2_only).unwrap();
-        assert_eq!(back2.body, EventBody::handoff("s-3", AgentId::builtin(agent_ids::CODEX), false));
+        assert_eq!(back2.body, EventBody::handoff("s-3", AgentId::builtin("codex"), false));
 
         // Legacy persisted bare "tool":"acp" (without acpAgentId) must remain readable!
         let legacy_bare_acp = serde_json::json!({
@@ -3967,7 +3967,7 @@ mod tests {
             EventBody::Compact { phase: "done".into(), trigger: None, pre_tokens: None, post_tokens: None, duration_ms: None },
             EventBody::RateLimit { phase: "hit".into(), resets_at: None, limit: None, resume_at: None, reason: None },
             EventBody::Interrupted { reason: "restart".into() },
-            EventBody::handoff("s1", AgentId::builtin(agent_ids::CLAUDE), true),
+            EventBody::handoff("s1", AgentId::builtin("claude"), true),
             EventBody::Cleared {},
             EventBody::Rewound { to_seq: 1, turn: 1, files_restored: false, undo_ref: None },
             EventBody::AccountSwitched { from_id: None, from_label: None, to_id: "a".into(), to_label: "A".into(), reason: "manual".into(), context_carried: "fresh".into() },
@@ -4005,7 +4005,7 @@ mod tests {
         }))
         .unwrap();
         assert!(mcp.matches_agent(&AgentId::custom_acp("copilot").unwrap()));
-        assert!(!mcp.matches_agent(&AgentId::builtin(agent_ids::CLAUDE)));
+        assert!(!mcp.matches_agent(&AgentId::builtin("claude")));
 
         assert_eq!(methods::canonical_agent_method(methods::TOOLS_MODELS), methods::AGENTS_MODELS);
         assert_eq!(methods::canonical_agent_method(methods::ACP_TEST), methods::AGENTS_CUSTOM_TEST);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { getT, trErr, useLang } from '../../i18n';
 import { isUnknownMethod } from '../../rpcError';
 import {
@@ -13,7 +13,20 @@ import {
   type HostEntry,
 } from '../../store';
 import { rpc } from '../../transport';
-import { TOOL_LABEL, agentCaps, type AcpAgentConfig, type AcpAgentInfo, type AcpTestResult, type AgentInfo, type ToolInfo, type ToolJob, type ToolKind, type ToolLatest } from '../../types';
+import {
+  agentCaps,
+  resolveAgentDisplay,
+  resolveBuiltinAgentIds,
+  type AcpAgentConfig,
+  type AcpAgentInfo,
+  type AcpTestResult,
+  type AgentId,
+  type AgentInfo,
+  type ToolInfo,
+  type ToolJob,
+  type ToolKind,
+  type ToolLatest,
+} from '../../types';
 import { openAccountManager } from '../AccountManagerModal';
 import { AcpAgentModal, AcpTestResultPanel, formatArgsInput } from '../AcpAgentModal';
 import { older, semver } from '../HostTools';
@@ -26,8 +39,6 @@ const tx = getT('hostTools');
 const tv = getT('settingsView');
 const ts = getT('settingsSpace');
 const ta = getT('acpSettings');
-
-const AI_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
 
 function HostOffline({ host }: { host?: HostEntry }) {
   return (
@@ -55,15 +66,12 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   const hostAgents = host?.status.hello?.agents;
   const tools = host?.status.hello?.tools ?? [];
   const acpInfos: AcpAgentInfo[] = host?.status.hello?.acpAgents ?? [];
-  const builtinAiIds: ToolKind[] =
-    hostAgents && hostAgents.length > 0
-      ? (hostAgents.filter((a) => !a.custom).map((a) => a.id as ToolKind))
-      : AI_TOOLS;
-  const railTools: ToolKind[] = [...builtinAiIds, 'shell'];
+  const builtinAiIds = useMemo<AgentId[]>(() => resolveBuiltinAgentIds(hostAgents), [hostAgents]);
+  const railTools = useMemo<AgentId[]>(() => [...builtinAiIds, 'shell'], [builtinAiIds]);
   const jobs = useStore((s) => s.toolJobs[hostId]) ?? {};
   const { saved, draft, dirty, saving, setDraft, saveImmediate, commitDraft, discardDraft } = useHostSettings();
 
-  const [selected, setSelected] = useState<ToolKind | `acp:${string}`>('claude');
+  const [selected, setSelected] = useState<AgentId>(() => builtinAiIds[0] ?? 'shell');
   const [acpModal, setAcpModal] = useState<{ mode: 'add' } | { mode: 'edit'; agent: AcpAgentConfig } | null>(null);
   const [acpTesting, setAcpTesting] = useState<string | null>(null);
   const [acpTests, setAcpTests] = useState<Record<string, AcpTestResult>>({});
@@ -72,12 +80,12 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   const [refreshingModels, setRefreshingModels] = useState<Set<string>>(() => new Set());
   const latestReqRef = useRef(0);
 
-  const selectedBuiltin: ToolKind | null = selected.startsWith('acp:') ? null : (selected as ToolKind);
+  const selectedBuiltin: AgentId | null = selected.startsWith('acp:') ? null : selected;
   const selectedAcpId: string | null = selected.startsWith('acp:') ? selected.slice(4) : null;
   const acpConfigs = draft?.acpAgents ?? saved?.acpAgents ?? [];
 
   const argsKey = `${hostId}:${selectedBuiltin ?? ''}`;
-  const overrideOf = (d: typeof draft, k: ToolKind) => d?.agents?.[k] ?? d?.tools[k];
+  const overrideOf = (d: typeof draft, k: AgentId) => d?.agents?.[k] ?? d?.tools[k];
   const [argsText, setArgsText] = useState(() => (selectedBuiltin ? overrideOf(draft, selectedBuiltin)?.extraArgs ?? [] : []).join(' '));
   const argsKeyRef = useRef<string | null>(draft && selectedBuiltin ? argsKey : null);
 
@@ -95,9 +103,11 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
 
   useEffect(() => {
     if (selectedAcpId && saved && !acpConfigs.some((a) => a.id === selectedAcpId)) {
-      setSelected('claude');
+      setSelected(builtinAiIds[0] ?? 'shell');
+    } else if (selectedBuiltin && !railTools.includes(selectedBuiltin)) {
+      setSelected(builtinAiIds[0] ?? 'shell');
     }
-  }, [acpConfigs, saved, selectedAcpId]);
+  }, [acpConfigs, builtinAiIds, railTools, saved, selectedAcpId, selectedBuiltin]);
 
   const loadLatest = async (refresh: boolean) => {
     if (!hostId || !connected) return;
@@ -157,7 +167,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
 
   if (!host || !connected) return <HostOffline host={host} />;
 
-  const runUpdate = async (kind: ToolKind) => {
+  const runUpdate = async (kind: AgentId) => {
     try {
       await rpc(hostId, 'agents.update', { agent: kind, tool: kind });
     } catch (e) {
@@ -165,7 +175,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
     }
   };
 
-  const refreshModels = async (kind: ToolKind, acpAgentId?: string, displayLabel?: string) => {
+  const refreshModels = async (kind: AgentId, acpAgentId?: string, displayLabel?: string) => {
     const targetHost = hostId;
     const key = acpAgentId ? `${targetHost}:acp:${acpAgentId}` : `${targetHost}:${kind}`;
     const agentId = acpAgentId ? `acp:${acpAgentId}` : kind;
@@ -246,7 +256,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
       }),
       { redetect: true },
     );
-    if (removed && selected === `acp:${agent.id}`) setSelected('claude');
+    if (removed && selected === `acp:${agent.id}`) setSelected(builtinAiIds[0] ?? 'shell');
   };
 
   const runAcpTest = async (agent: AcpAgentConfig) => {
@@ -261,7 +271,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
     }
   };
 
-  const setToolOverride = (k: ToolKind, p: Partial<{ command: string; extraArgs: string[] }>) => {
+  const setToolOverride = (k: AgentId, p: Partial<{ command: string; extraArgs: string[] }>) => {
     setDraft((cur) => {
       const nextEntry = {
         command: '',
@@ -287,13 +297,12 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
     });
   };
 
-  const displayNameOf = (k: ToolKind) =>
-    hostAgents?.find((a) => a.id === k)?.displayName || TOOL_LABEL[k] || k;
-  const infoOf = (k: ToolKind): ToolInfo | undefined => {
+  const displayNameOf = (k: AgentId) => resolveAgentDisplay(k, hostAgents).label;
+  const infoOf = (k: AgentId): ToolInfo | undefined => {
     const a = hostAgents?.find((x) => x.id === k);
     if (a) {
       return {
-        kind: k,
+        kind: k as ToolKind,
         available: a.available,
         path: a.path ?? null,
         version: a.version ?? null,
@@ -306,7 +315,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
     }
     return tools.find((x) => x.kind === k);
   };
-  const hasNewer = (k: ToolKind) => {
+  const hasNewer = (k: AgentId) => {
     const tInfo = infoOf(k);
     const l = latest?.[k]?.latest;
     const c = semver(tInfo?.version);
@@ -361,7 +370,12 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                     className="ss-tool-item-main"
                     onClick={() => setSelected(k)}
                   >
-                    <ToolBadge tool={k} size={22} />
+                    <ToolBadge
+                      tool={k}
+                      size={22}
+                      label={resolveAgentDisplay(k, hostAgents).label}
+                      color={resolveAgentDisplay(k, hostAgents).color}
+                    />
                     <div className="grow min0">
                       <div className="ss-tool-item-name truncate">{displayNameOf(k)}</div>
                       <div className="ss-tool-item-ver truncate">
@@ -563,7 +577,12 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
           ) : selectedBuiltin ? (
           <div className="ss-tool-insp-in">
             <div className="ss-tool-hero">
-              <ToolBadge tool={selectedBuiltin} size={38} />
+              <ToolBadge
+                tool={selectedBuiltin}
+                size={38}
+                label={resolveAgentDisplay(selectedBuiltin, hostAgents).label}
+                color={resolveAgentDisplay(selectedBuiltin, hostAgents).color}
+              />
               <div className="grow min0">
                 <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                   <h2 style={{ margin: 0, fontSize: 18 }}>{displayNameOf(selectedBuiltin)}</h2>

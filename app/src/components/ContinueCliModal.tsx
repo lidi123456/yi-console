@@ -7,19 +7,18 @@ import {
   filterHistoryEntries,
   formatFileSize,
   getHostHistoryCache,
-  HISTORY_TOOLS,
-  LOCAL_HISTORY_TOOLS,
   mergeHistoryWithLiveSessions,
   normDir,
+  resolveHistoryAgents,
   setHostHistoryCache,
 } from '../historyCache';
 import { closeCliImportModal, errorToast, navigate, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import {
-  TOOL_LABEL,
+  resolveAgentDisplay,
+  type AgentId,
   type HistoryEntry,
   type HistoryImportResponse,
-  type ToolKind,
 } from '../types';
 import { shortPath, timeAgo } from '../util';
 import { Icon, ToolBadge } from './Icon';
@@ -42,10 +41,10 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
   const cached = getHostHistoryCache(hostId);
   const [rawList, setRawList] = useState<HistoryEntry[] | null>(() => cached?.entries ?? null);
   const [elapsedMs, setElapsedMs] = useState<number | null>(() => (cached ? cached.elapsedMs : null));
-  const [pending, setPending] = useState<ToolKind[]>([]);
+  const [pending, setPending] = useState<AgentId[]>([]);
   const [dir, setDir] = useState(initialCwd ?? '');
   const [q, setQ] = useState('');
-  const [tool, setTool] = useState<ToolKind | ''>('');
+  const [tool, setTool] = useState<AgentId | ''>('');
   const [hideImported, setHideImported] = useState(true);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const [focusIdx, setFocusIdx] = useState(0);
@@ -54,24 +53,11 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
 
   const listRef = useRef<HTMLDivElement>(null);
   const loadGenRef = useRef(0);
-  const agentLabel = (tk: string) =>
-    hello?.agents?.find((a) => a.id === tk)?.displayName || TOOL_LABEL[tk as ToolKind] || tk;
+  const agentDisplay = (tk: string) => resolveAgentDisplay(tk, hello?.agents);
+  const agentLabel = (tk: string) => agentDisplay(tk).label;
 
-  const toolsList = useMemo(() => {
-    if (hello?.agents && hello.agents.length > 0) {
-      return hello.agents
-        .filter(
-          (a) =>
-            !a.custom &&
-            a.capabilities.history.supported &&
-            ((a.capabilities.history.localListable ?? a.capabilities.history.localReadable) || a.available),
-        )
-        .map((a) => a.id as ToolKind);
-    }
-    return HISTORY_TOOLS.filter(
-      (k) => LOCAL_HISTORY_TOOLS.includes(k) || !hello || hello.tools.some((x) => x.kind === k && x.available),
-    );
-  }, [hello]);
+  const toolsList = useMemo(() => resolveHistoryAgents(hello), [hello]);
+  const toolsKey = toolsList.join(',');
 
   useEffect(() => {
     const gen = ++loadGenRef.current;
@@ -79,7 +65,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
     let maxElapsed = 0;
     setPending(toolsList);
 
-    const finish = (tk: ToolKind) => {
+    const finish = (tk: AgentId) => {
       if (!isAlive()) return;
       setPending((p) => p.filter((x) => x !== tk));
       setRawList((old) => old ?? []);
@@ -122,7 +108,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
       loadGenRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostId]);
+  }, [hostId, toolsKey]);
 
   const list = useMemo(() => {
     if (!rawList) return null;
@@ -168,12 +154,12 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
   );
 
   const visibleTools = useMemo(() => {
-    const ordered: ToolKind[] = [];
+    const ordered: AgentId[] = [];
     const seen = new Set<string>();
     const add = (tk: string) => {
       if (!seen.has(tk)) {
         seen.add(tk);
-        ordered.push(tk as ToolKind);
+        ordered.push(tk);
       }
     };
     for (const tk of toolsList) add(tk);
@@ -381,7 +367,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
                 className={`qm-pill ${tool === tk ? 'active' : ''}`}
                 onClick={() => setTool(tk)}
               >
-                <ToolBadge tool={tk} size={14} />
+                <ToolBadge tool={tk} size={14} label={agentDisplay(tk).label} color={agentDisplay(tk).color} />
                 <span>{agentLabel(tk)}</span>
                 <span>{pending.includes(tk) ? '…' : (counts[tk] ?? 0)}</span>
               </button>
@@ -424,7 +410,12 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
                 >
                   {(checked || imported) && <Icon name="check" size={11} />}
                 </button>
-                <ToolBadge tool={h.tool} size={20} />
+                <ToolBadge
+                  tool={h.agent ?? h.tool}
+                  size={20}
+                  label={agentDisplay(h.agent ?? h.tool).label}
+                  color={agentDisplay(h.agent ?? h.tool).color}
+                />
                 <div className="qm-info">
                   <div className="qm-title truncate">{h.title || getT('util')('untitledSession')}</div>
                   <div className="qm-meta truncate">

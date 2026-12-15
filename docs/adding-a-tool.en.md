@@ -11,7 +11,7 @@ The engine is built around the **`AiAgent` trait + declarative capabilities (`Ag
 | What the agent offers | Approach | Reference |
 |---|---|---|
 | Any standard ACP CLI (no Rust code needed) | Configure directly in Host Settings → Custom ACP Agents (`acp:<slug>`) | `acpPresets.ts`, `agents/custom_acp/` |
-| Built-in ACP (Agent Client Protocol, `xxx acp` / `xxx --acp`) | **Preferred.** Implement `AiAgent` under `crates/yi-agentd/src/agents/<name>/` and `AcpDialect` under `adapters/acp/<name>.rs` (or `adapters/acp/dialect.rs`) to reuse `adapters/acp/{mod.rs,dispatch.rs}` | `cursor`, `kiro`, `qoder`, `codebuddy` (in `dialect.rs`), `antigravity`, `opencode` |
+| Built-in ACP (Agent Client Protocol, `xxx acp` / `xxx --acp`) | **Preferred.** Implement `AiAgent` under `crates/yi-agentd/src/agents/<name>/` and `AcpDialect` in `crates/yi-agentd/src/agents/<name>/dialect.rs` to reuse `adapters/acp/{mod.rs,dispatch.rs}` without touching `adapters/acp/` | `agents/codebuddy/dialect.rs` (and existing dialects in `adapters/acp/{cursor,kiro,qoder,antigravity,opencode}.rs`) |
 | Its own structured protocol (stream-json, a JSON-RPC app-server, etc.) | Write a standalone adapter under `crates/yi-agentd/src/agents/<name>/adapter.rs` and implement `AiAgent` | `agents/claude/`, `agents/codex/`, `agents/pi/` |
 | Only an interactive UI | Terminal mode only (implement `AgentTerminal`) | `adapters/pty.rs` |
 
@@ -21,16 +21,15 @@ A built-in agent usually needs both modes: **chat mode** (structured; Yi Console
 
 | What | Where |
 |---|---|
-| Vertical agent module: implement `AiAgent` (`id`, `display_name`, `capabilities()`, `detect_info()`, `start_structured()`, `pre_send_check()`, `native_statusline()`, etc.) plus any optional domain sub-traits (`AgentModelPolicy`, `AgentTerminal`, `AgentHistory`, `AgentProbe`, `AgentAccountDriver` (with `auth_schema()`), `AgentProviderAuth`, `AgentSkills`, `AgentStatsSource`, `AgentSubagentLog`), and register it in `AgentRegistry::new(...)` | `crates/yi-agentd/src/agents/<name>/mod.rs`, `crates/yi-agentd/src/agents/mod.rs` |
-| If v1 protocol compatibility is needed: add a `ToolKind` variant + `AgentId` mapping and add v1 capability/auth synthesis | `crates/proto/src/lib.rs`, `crates/proto/src/agent.rs`, `crates/client/src/compat.rs` |
-| Executable names (tried in order) and common install directories per platform (`%LOCALAPPDATA%` on Windows, the npm global directory, etc.) | `agents/<name>/mod.rs` and `crates/yi-agentd/src/tools.rs` |
-| ACP dialect (launch args, env overrides, startup timeout, background polling, steering, and JSON-RPC hooks) | `crates/yi-agentd/src/adapters/acp/<name>.rs` or `adapters/acp/dialect.rs` (`impl AcpDialect`) |
-| Frontend offline fallback capabilities and display label (overridden by `hello.agents` once connected to a v2 daemon) | `app/src/types.ts` (`TOOL_LABEL`, `defaultCapabilitiesFor`) |
+| Vertical agent module: define `pub(crate) const ID: &str` and `BINARY_NAMES: &[&str]`, implement `AiAgent` (`id`, `display_name`, `capabilities()`, `detect_info()`, `start_structured()`, `resolve_program()` via `tools::resolve_agent_binary`, `native_memory_sources()`, `forget_probes()`, `pre_send_check()`, `native_statusline()`, etc.) plus optional domain sub-traits (`AgentModelPolicy`, `AgentTerminal`, `AgentHistory` in `agents/<name>/history.rs`, `AgentProbe` in `probe.rs`, `AgentAccountDriver` (with `auth_schema()`) in `accounts.rs`, `AgentProviderAuth` in `provider_auth.rs`, `AgentSkills`, `AgentStatsSource` in `stats.rs`, `AgentSubagentLog`), and register one line in `AgentRegistry::new(...)` | `crates/yi-agentd/src/agents/<name>/`, `crates/yi-agentd/src/agents/mod.rs` |
+| **Do NOT touch frozen v1 protocol layers**: `ToolKind` (`crates/proto/src/lib.rs`), `crates/proto/src/agent.rs`, and `crates/client/src/compat.rs` are frozen for v1 compatibility only. New built-in agents use open `AgentId` strings (`legacy_tool_kind() -> None`) and work end-to-end with zero protocol changes | _(no edit required)_ |
+| ACP dialect (launch args, `probe_args()`, env overrides, startup timeout, background polling, steering, and JSON-RPC hooks) | `crates/yi-agentd/src/agents/<name>/dialect.rs` (`impl AcpDialect`; do **not** add concrete agents to `adapters/acp/`) |
+| Optional frontend offline fallback label / capabilities (live v2 hosts override via `hello.agents` + `AgentInfo.displayName`/`color`) | `app/src/types.ts` (`TOOL_LABEL`, `OFFLINE_BUILTIN_CAPS`) |
 | Agent badge (the official logo, inlined as code, with source and license noted) | `ToolBadge` in `app/src/components/Icon.tsx` |
-| Agent color `--c-<agent>` (paired light and dark tokens; verified by `styles-layers.test.mjs`) | `app/src/styles/tokens.css` |
-| Bilingual UI copy (keep existing `errors.json` keys and `{{tool}}` placeholders intact) | `app/src/locales/{zh,en}/*.json` (verified by `npm run i18n:check`) |
+| Agent color `--c-<agent>` (paired light and dark tokens; verified by `styles-layers.test.mjs`; `.sub-tool-badge` consumes `--sub-tool-color` dynamically with zero `chat.css` changes) | `app/src/styles/tokens.css` |
+| Bilingual UI copy if the agent introduces new agent-specific keys (keep existing `errors.json` keys and `{{tool}}` placeholders intact) | `app/src/locales/{zh,en}/*.json` (verified by `npm run i18n:check`) |
 
-> Permission modes, terminal/effort/offline-history/account/provider-auth/quota/usage-source/update capabilities are declared by `AiAgent::capabilities()` and `AgentAccountDriver::auth_schema()` and published via `hello.agents`. Do **not** add concrete agent branches to `hub/`, `server.rs`, `adapters/acp/{mod.rs,dispatch.rs}`, `SettingsView`, `HistoryView`, `StatsView`, or `perm.ts`.
+> Permission modes, terminal/effort/offline-history/account/provider-auth/quota/usage-source/update/native-memory capabilities are declared by `AiAgent` and published via `hello.agents`. Do **not** add concrete agent branches to `crates/proto/`, `crates/client/src/compat.rs`, `hub/`, `adapters/acp/{mod.rs,dispatch.rs,dialect.rs}`, `tools.rs`, `history.rs`, `skills.rs`, `mcp.rs`, `memory/store.rs`, `review_service.rs`, `crates/bots/src/backend.rs`, or frontend business components (`AccountManagerModal`, `McpSettingsCard`, `SettingsView`, `HostToolsSection`, `HistoryView`, `ContinueCliModal`, `SubagentTab`, `StatsView`, `perm.ts`, `chat.css`) — all are enforced by static word-boundary architecture guards.
 
 ## 2. Chat mode (the adapter)
 
@@ -142,7 +141,7 @@ Chat mode should tell the model "reference absolute paths on the host as Markdow
 
 | What | Where |
 |---|---|
-| List history sessions (title, directory, time, id): implement `AgentHistory::list_history` and declare `supported` / `local_listable` / `local_readable` in `capabilities().history` | `agents/<name>/mod.rs` (shared scan helpers in `history.rs`) |
+| List history sessions (title, directory, time, id): implement `AgentHistory::list_history` in `agents/<name>/history.rs` and declare `supported` / `local_listable` / `local_readable` in `capabilities().history` | `agents/<name>/history.rs` (format-level JSONL primitives in `agents/common/projects_jsonl.rs`; generic orchestration in `history.rs`) |
 | Read the full conversation (if readable offline), for import and viewing | `AgentHistory::read_offline` / `read_limited` (see Claude, Codex, OpenCode, Pi) |
 | Path of the session log file, needed by "Continue with another tool" | `AgentHistory::session_file` |
 | Notes on the log format, for the agent taking over | `capabilities().handoff_format_hint_key` (consumed by `app/src/handoff.ts`) |

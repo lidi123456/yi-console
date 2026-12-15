@@ -11,7 +11,7 @@ English: [Adding a new AI Agent](adding-a-tool.en.md)
 | Agent 提供的接口 | 做法 | 参考 |
 |---|---|---|
 | 任意标准 ACP CLI（无需写 Rust 代码） | 直接在「主机设置 → 自定义 ACP Agent」中通过 `acp:<slug>` 配置接入 | `acpPresets.ts`、`agents/custom_acp/` |
-| 内置 ACP（Agent Client Protocol，`xxx acp` / `xxx --acp`） | **首选**。在 `crates/yi-agentd/src/agents/<name>/` 实现 `AiAgent`，并在 `adapters/acp/<name>.rs`（或 `adapters/acp/dialect.rs`）实现 `AcpDialect` 复用 `adapters/acp/{mod.rs,dispatch.rs}` | `cursor`、`kiro`、`qoder`、`codebuddy`（在 `dialect.rs`）、`antigravity`、`opencode` |
+| 内置 ACP（Agent Client Protocol，`xxx acp` / `xxx --acp`） | **首选**。在 `crates/yi-agentd/src/agents/<name>/` 实现 `AiAgent`，并在 `crates/yi-agentd/src/agents/<name>/dialect.rs` 实现 `AcpDialect` 复用 `adapters/acp/{mod.rs,dispatch.rs}`（不要再往 `adapters/acp/` 加具体 Agent） | `agents/codebuddy/dialect.rs`（及既有的 `adapters/acp/{cursor,kiro,qoder,antigravity,opencode}.rs`） |
 | 自己的结构化协议（stream-json、JSON-RPC app-server 等） | 在 `crates/yi-agentd/src/agents/<name>/adapter.rs` 实现独立适配器并实现 `AiAgent` | `agents/claude/`、`agents/codex/`、`agents/pi/` |
 | 只有交互界面 | 仅声明支持终端模式（实现 `AgentTerminal`） | `adapters/pty.rs` |
 
@@ -21,16 +21,15 @@ English: [Adding a new AI Agent](adding-a-tool.en.md)
 
 | 内容 | 位置 |
 |---|---|
-| 垂直实现目录：实现 `AiAgent`（`id`、`display_name`、`capabilities()`、`detect_info()`、`start_structured()`、`pre_send_check()`、`native_statusline()` 等）及按需实现可选子 Trait（`AgentModelPolicy` / `AgentTerminal` / `AgentHistory` / `AgentProbe` / `AgentAccountDriver`（含 `auth_schema()`）/ `AgentProviderAuth` / `AgentSkills` / `AgentStatsSource` / `AgentSubagentLog`），并注册进 `AgentRegistry::new(...)` | `crates/yi-agentd/src/agents/<name>/mod.rs`、`crates/yi-agentd/src/agents/mod.rs` |
-| 若需兼容 v1 旧协议字段：在 `ToolKind` 增补变体及 `AgentId` 映射，并在 `crates/client/src/compat.rs` 补齐 v1 能力/鉴权合成表 | `crates/proto/src/lib.rs`、`crates/proto/src/agent.rs`、`crates/client/src/compat.rs` |
-| 可执行文件名（按顺序尝试）与各平台常见安装目录（Windows `%LOCALAPPDATA%`、npm 全局目录等） | `agents/<name>/mod.rs` 与 `crates/yi-agentd/src/tools.rs` |
-| ACP 方言（启动参数、环境变量、超时、后台轮询、插话与 JSON-RPC 钩子） | `crates/yi-agentd/src/adapters/acp/<name>.rs` 或 `adapters/acp/dialect.rs`（实现 `AcpDialect`） |
-| 前端离线默认能力与显示名回退（连上 v2 守护进程后会被 `hello.agents` 覆盖） | `app/src/types.ts`（`TOOL_LABEL`、`defaultCapabilitiesFor`） |
+| 垂直实现目录：声明 `pub(crate) const ID: &str` 与 `BINARY_NAMES: &[&str]`，实现 `AiAgent`（`id`、`display_name`、`capabilities()`、`detect_info()`、`start_structured()`、经 `tools::resolve_agent_binary` 实现 `resolve_program()`、`native_memory_sources()`、`forget_probes()`、`pre_send_check()`、`native_statusline()` 等）及按需实现可选子 Trait（`AgentModelPolicy` / `AgentTerminal` / `agents/<name>/history.rs` 中的 `AgentHistory` / `probe.rs` 中的 `AgentProbe` / `accounts.rs` 中的 `AgentAccountDriver`（含 `auth_schema()`）/ `provider_auth.rs` 中的 `AgentProviderAuth` / `AgentSkills` / `stats.rs` 中的 `AgentStatsSource` / `AgentSubagentLog`），并在 `AgentRegistry::new(...)` 中注册一行 | `crates/yi-agentd/src/agents/<name>/`、`crates/yi-agentd/src/agents/mod.rs` |
+| **严禁修改冻结的 v1 协议层**：`ToolKind`（`crates/proto/src/lib.rs`）、`crates/proto/src/agent.rs` 和 `crates/client/src/compat.rs` 仅用于冻结的 v1 历史兼容。新增内置 Agent 走开放 `AgentId` 字符串（`legacy_tool_kind() -> None`），零改动协议层即可端到端工作 | _（无需修改）_ |
+| ACP 方言（启动参数、`probe_args()`、环境变量、超时、后台轮询、插话与 JSON-RPC 钩子） | `crates/yi-agentd/src/agents/<name>/dialect.rs`（实现 `AcpDialect`，**不要**再往 `adapters/acp/` 加具体 Agent） |
+| 可选的前端离线回退显示名与能力（连上 v2 守护进程后会被 `hello.agents` 及 `AgentInfo.displayName`/`color` 自动覆盖） | `app/src/types.ts`（`TOOL_LABEL`、`OFFLINE_BUILTIN_CAPS`） |
 | Agent 徽标（用官方 logo，图形内联在代码里，注明来源和许可） | `app/src/components/Icon.tsx` 的 `ToolBadge` |
-| Agent 配色 `--c-<agent>`（亮色、暗色两套都要配对，`styles-layers.test.mjs` 会校验） | `app/src/styles/tokens.css` |
-| 中英文文案（若有新增提示/错误 key，需同步写入并保持既有 `errors.json` key 和 `{{tool}}` 占位符不变） | `app/src/locales/{zh,en}/*.json`（跑 `npm run i18n:check` 校验） |
+| Agent 配色 `--c-<agent>`（亮色、暗色两套都要配对，`styles-layers.test.mjs` 会校验；`.sub-tool-badge` 通过 `--sub-tool-color` 动态着色，无需改 `chat.css`） | `app/src/styles/tokens.css` |
+| 若有 Agent 专属文案则补充中英文 key（保持既有 `errors.json` key 和 `{{tool}}` 占位符不变） | `app/src/locales/{zh,en}/*.json`（跑 `npm run i18n:check` 校验） |
 
-> 权限模式、是否支持终端/思考等级/历史离线读取/账号/多 Provider 鉴权/额度/用量说明/版本升级等，均由 `AiAgent::capabilities()` 与 `AgentAccountDriver::auth_schema()` 声明并通过 `hello.agents` 下发，**无需**在 `hub/`、`server.rs`、`adapters/acp/{mod.rs,dispatch.rs}`、`SettingsView`、`HistoryView`、`StatsView` 或 `perm.ts` 里新增具体 Agent 的硬编码分支。
+> 权限模式、终端/思考等级/历史离线读取/账号/多 Provider 鉴权/额度/用量说明/版本升级/原生记忆路径等能力均由 `AiAgent` 声明并通过 `hello.agents` 下发，**无需**修改 `crates/proto/`、`crates/client/src/compat.rs`、`hub/`、`adapters/acp/{mod.rs,dispatch.rs,dialect.rs}`、`tools.rs`、`history.rs`、`skills.rs`、`mcp.rs`、`memory/store.rs`、`review_service.rs`、`crates/bots/src/backend.rs` 或前端业务组件（`AccountManagerModal`、`McpSettingsCard`、`SettingsView`、`HostToolsSection`、`HistoryView`、`ContinueCliModal`、`SubagentTab`、`StatsView`、`perm.ts`、`chat.css`）——上述全部受词边界静态架构守卫单测保护。
 
 ## 2. 对话模式（适配器）
 
@@ -142,7 +141,7 @@ English: [Adding a new AI Agent](adding-a-tool.en.md)
 
 | 内容 | 位置 |
 |---|---|
-| 列出历史会话（标题、目录、时间、id）：实现 `AgentHistory::list_history` 并在 `capabilities().history` 中声明 `supported` / `local_listable` / `local_readable` | `agents/<name>/mod.rs`（通用扫描原语在 `history.rs`） |
+| 列出历史会话（标题、目录、时间、id）：在 `agents/<name>/history.rs` 实现 `AgentHistory::list_history` 并在 `capabilities().history` 中声明 `supported` / `local_listable` / `local_readable` | `agents/<name>/history.rs`（格式级 JSONL 公共原语在 `agents/common/projects_jsonl.rs`，通用编排在 `history.rs`） |
 | 读出完整对话（能离线读的话），用于导入和查看 | `AgentHistory::read_offline` / `read_limited`（参考 Claude、Codex、OpenCode、Pi） |
 | 会话记录文件的路径，「换个工具继续」要用 | `AgentHistory::session_file` |
 | 会话记录格式说明，给接手的工具看 | `capabilities().handoff_format_hint_key`（由 `app/src/handoff.ts` 读取对应 i18n 文案） |

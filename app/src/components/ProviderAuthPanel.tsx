@@ -5,15 +5,15 @@ import { errorToast, notifyModelsUpdated, onAccountLogin, onAccountsUpdated, toa
 import { rpc } from '../transport';
 import {
   agentCaps,
-  TOOL_LABEL,
+  resolveAgentDisplay,
   type AccountLoginUpdate,
+  type AgentId,
   type ProviderAuthField,
   type ProviderAuthMethod,
   type ProviderAuthSummary,
   type ProviderAuthUiHints,
   type ProviderCatalogEntry,
   type ProviderCredentialView,
-  type ToolKind,
 } from '../types';
 import { Icon, ToolBadge } from './Icon';
 import { askConfirm } from './Overlay';
@@ -44,14 +44,15 @@ export function ProviderAuthPanel({
   onLayerChange,
 }: {
   hostId: string;
-  tool: ToolKind;
+  tool: AgentId;
   onClose: () => void;
-  onCountChange?: (tool: ToolKind, count: number) => void;
+  onCountChange?: (tool: AgentId, count: number) => void;
   onLayerChange?: (open: boolean) => void;
 }) {
-  const lang = useLang();
+  const [, lang] = useLang();
   const hostAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
-  const agentLabel = hostAgents?.find((a) => a.id === tool)?.displayName || TOOL_LABEL[tool] || tool;
+  const agentDisplay = resolveAgentDisplay(tool, hostAgents);
+  const agentLabel = agentDisplay.label;
   const caps = agentCaps(tool, hostAgents);
   const [summary, setSummary] = useState<ProviderAuthSummary | null>(null);
   const [loading, setLoading] = useState(true);
@@ -244,7 +245,7 @@ export function ProviderAuthPanel({
   return (
     <div className="acc2-main">
       <div className="acc2-head">
-        <ToolBadge tool={tool} size={22} />
+        <ToolBadge tool={tool} size={22} label={agentDisplay.label} color={agentDisplay.color} />
         <h3>{agentLabel}</h3>
         <span className="acc-chip" title={tx('chipMultiProviderTip')}>
           {tx('chipMultiProvider')}
@@ -430,7 +431,7 @@ function AddProviderDialog({
   onRefresh,
 }: {
   hostId: string;
-  tool: ToolKind;
+  tool: AgentId;
   agentLabel: string;
   supportsMultiPerProvider: boolean;
   uiHints?: ProviderAuthUiHints;
@@ -867,7 +868,7 @@ function ImportProviderDialog({
   onDone,
 }: {
   hostId: string;
-  tool: ToolKind;
+  tool: AgentId;
   agentLabel: string;
   uiHints?: ProviderAuthUiHints;
   onClose: () => void;

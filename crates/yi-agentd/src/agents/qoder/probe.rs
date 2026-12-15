@@ -1,6 +1,6 @@
 //! Qoder CLI ACP model probe and stream-json credit quota probe.
 
-use crate::adapters;
+use crate::adapters::acp::AcpDialect;
 use crate::probe::{
     converse_env, fmt_num, run_acp_probe, tool_not_found_err, DefaultAcpProbe, Probe, ProbeEnv,
     QuotaInfo, QuotaWindow, Step, MODELS_TIMEOUT,
@@ -10,13 +10,13 @@ use serde_json::{json, Value};
 use yi_proto::*;
 
 pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
-    let program = crate::tools::resolve(ToolKind::Qoder, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::QODER))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::qoder::ID, crate::agents::qoder::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::qoder::ID))?;
     run_acp_probe(
-        agent_ids::QODER,
+        crate::agents::qoder::ID,
         &program,
-        adapters::acp::acp_arg(ToolKind::Qoder),
-        adapters::acp::client_capabilities(ToolKind::Qoder),
+        crate::adapters::acp::QoderDialect::new().acp_arg(),
+        crate::adapters::acp::QoderDialect::new().client_capabilities(),
         penv,
         MODELS_TIMEOUT,
         DefaultAcpProbe {
@@ -28,13 +28,13 @@ pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> 
 
 /// Qoder: send `get_usage_info` over the stream-json control protocol (`--no-session-persistence` avoids leaving an empty session).
 pub(crate) async fn qoder_account(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Value> {
-    let program = crate::tools::resolve(ToolKind::Qoder, settings)
-        .ok_or_else(|| tool_not_found_err(agent_ids::QODER))?;
+    let program = crate::tools::resolve_agent_binary(crate::agents::qoder::ID, crate::agents::qoder::BINARY_NAMES, settings)
+        .ok_or_else(|| tool_not_found_err(crate::agents::qoder::ID))?;
     let mut account = Value::Null;
     let mut quota = Value::Null;
     let init = json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}});
     converse_env(
-        agent_ids::QODER,
+        crate::agents::qoder::ID,
         &program,
         penv,
         &["-p", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json"],

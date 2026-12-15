@@ -8,7 +8,7 @@ use crate::accounts::{
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use yi_proto::{agent_ids, AccountAuthKind, AccountIdentity, AccountIsolation, AgentId, AppError};
+use yi_proto::{AccountAuthKind, AccountIdentity, AccountIsolation, AgentId, AppError};
 
 /// What qodercli's login is made of, under `<config dir>/.auth/`. `user` is encrypted with a key tied to `machine_id`
 /// (checked on 1.1.80: a copy without `machine_id` is not logged in), so all three move together.
@@ -119,7 +119,7 @@ pub(crate) fn copy_session_history(
     to_acc: &StoredAccount,
     external_id: &str,
 ) -> Result<bool> {
-    let agent = AgentId::builtin(agent_ids::QODER);
+    let agent = AgentId::builtin(crate::agents::qoder::ID);
     mgr.copy_projects_jsonl_history(
         &agent,
         &mgr.home_dir().join(".qoder"),
@@ -153,7 +153,7 @@ pub(crate) fn has_isolated_login_credentials(staging_dir: &Path) -> bool {
 mod tests {
     use crate::accounts::{test_manager, SaveAccountRequest};
     use std::path::PathBuf;
-    use yi_proto::{agent_ids, AccountAuthKind, AccountIsolation, AgentId, ApiKeyConfig};
+    use yi_proto::{AccountAuthKind, AccountIsolation, AgentId, ApiKeyConfig};
 
     fn temp_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -175,7 +175,7 @@ mod tests {
         std::fs::write(home.join(".qoder/settings.json"), "{}").unwrap();
 
         let mgr = test_manager(base, home);
-        let qoder = AgentId::builtin(agent_ids::QODER);
+        let qoder = AgentId::builtin(crate::agents::qoder::ID);
         let u1 = mgr.capture(&qoder, None).unwrap();
         assert_eq!(
             (u1.label.as_str(), u1.isolation),
@@ -270,7 +270,7 @@ mod tests {
     fn qoder_api_key_uses_personal_access_token() {
         let (_t, base, home) = temp_dirs();
         let mgr = test_manager(base, home);
-        let qoder = AgentId::builtin(agent_ids::QODER);
+        let qoder = AgentId::builtin(crate::agents::qoder::ID);
         let v = mgr
             .save(SaveAccountRequest {
                 auth_kind: Some(AccountAuthKind::ApiKey),

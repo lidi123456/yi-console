@@ -88,7 +88,7 @@ pub(crate) fn parse_host_identity(snap: &SnapshotBundle) -> AccountIdentity {
 mod tests {
     use super::*;
     use crate::accounts::{test_manager, SaveAccountRequest};
-    use yi_proto::{agent_ids, AgentId, ApiKeyConfig};
+    use yi_proto::{AgentId, ApiKeyConfig};
 
     fn temp_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -109,7 +109,7 @@ mod tests {
         };
         std::fs::write(&file, login("u1", "alice")).unwrap();
         let mgr = test_manager(base, home);
-        let cb = AgentId::builtin(agent_ids::CODEBUDDY);
+        let cb = AgentId::builtin(crate::agents::codebuddy::ID);
         let a = mgr.capture(&cb, None).unwrap();
         assert_eq!(
             (
@@ -140,7 +140,7 @@ mod tests {
     fn codebuddy_api_key_uses_its_own_variables() {
         let (_t, base, home) = temp_dirs();
         let mgr = test_manager(base, home);
-        let cb = AgentId::builtin(agent_ids::CODEBUDDY);
+        let cb = AgentId::builtin(crate::agents::codebuddy::ID);
         let v = mgr
             .save(SaveAccountRequest {
                 auth_kind: Some(AccountAuthKind::ApiKey),

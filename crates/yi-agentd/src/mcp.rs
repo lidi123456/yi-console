@@ -1,7 +1,7 @@
 //! Provider-neutral MCP configuration. Never rewrites a CLI's global configuration files.
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use yi_proto::{error_codes, AppError, DaemonSettings, McpServerConfig, McpTransport, ToolKind};
@@ -898,16 +898,18 @@ pub fn fingerprint(servers: &[McpServerConfig]) -> String {
     )
 }
 
-pub(crate) fn cli_config_entry(server: &McpServerConfig, codex: bool) -> Value {
-    cli_config(server, codex)
+pub(crate) fn cli_config_entry(server: &McpServerConfig, snake_case_headers: bool) -> Value {
+    cli_config(server, snake_case_headers)
 }
 
-fn cli_config(server: &McpServerConfig, codex: bool) -> Value {
+fn cli_config(server: &McpServerConfig, snake_case_headers: bool) -> Value {
     match server.transport {
         McpTransport::Stdio => {
             json!({"command":server.command,"args":server.args,"env":server.env})
         }
-        McpTransport::Http if codex => json!({"url":server.url,"http_headers":server.headers}),
+        McpTransport::Http if snake_case_headers => {
+            json!({"url":server.url,"http_headers":server.headers})
+        }
         McpTransport::Http => json!({"type":"http","url":server.url,"headers":server.headers}),
     }
 }
@@ -933,38 +935,6 @@ fn toml(value: &Value) -> String {
     }
 }
 
-/// CLI adapters receive process arguments; all ACP adapters receive the same session definitions.
-pub fn inject(tool: ToolKind, servers: &[McpServerConfig], args: &mut Vec<String>) -> Vec<Value> {
-    if servers.is_empty() {
-        return vec![];
-    }
-    match tool {
-        ToolKind::Claude => {
-            let servers: BTreeMap<_, _> = servers.iter().map(|s| (&s.name, cli_config(s, false))).collect();
-            let config = json!({"mcpServers":servers}).to_string();
-            if let Some(index) = args.iter().rposition(|arg| arg == "--mcp-config") { args.insert(index + 1, config); }
-            else { args.extend(["--mcp-config".into(), config]); }
-            vec![]
-        }
-        ToolKind::Codex => {
-            for server in servers { args.extend(["-c".into(), format!("mcp_servers.{}={}", server.name, toml(&cli_config(server, true)))]); }
-            vec![]
-        }
-        ToolKind::Cursor
-        | ToolKind::Kiro
-        | ToolKind::Qoder
-        | ToolKind::Codebuddy
-        | ToolKind::Antigravity
-        | ToolKind::Opencode
-        | ToolKind::Pi
-        | ToolKind::Acp => servers.iter().map(|server| match server.transport {
-            McpTransport::Stdio => json!({"name":server.name,"command":server.command,"args":server.args,"env":server.env.iter().map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>()}),
-            McpTransport::Http => json!({"name":server.name,"type":"http","url":server.url,"headers":server.headers.iter().map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>()}),
-        }).collect(),
-        _ => vec![],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,23 +943,39 @@ mod tests {
     }
     #[test]
     fn all_providers_receive_the_same_server_and_existing_args_survive() {
-        for tool in [
-            ToolKind::Claude,
-            ToolKind::Codex,
-            ToolKind::Cursor,
-            ToolKind::Kiro,
-            ToolKind::Qoder,
-            ToolKind::Codebuddy,
-            ToolKind::Antigravity,
-            ToolKind::Opencode,
-            ToolKind::Pi,
-            ToolKind::Acp,
-        ] {
+        let reg = crate::agents::AgentRegistry::new(false);
+        let custom = crate::agents::custom_acp::CustomAcpAgent::try_new(yi_proto::AcpAgentConfig {
+            id: "sample".into(),
+            name: "Sample ACP".into(),
+            command: "sample-acp".into(),
+            args: vec![],
+            env: Default::default(),
+            auth_method: None,
+            login_hint: None,
+            color: None,
+            enabled: true,
+            pass_mcp_servers: true,
+            bypass_args: vec![],
+            bypass_env: Default::default(),
+        })
+        .unwrap();
+        let all_agents: Vec<&dyn crate::agents::AiAgent> = reg
+            .builtins()
+            .iter()
+            .map(|a| a.as_ref())
+            .chain(std::iter::once(&custom as &dyn crate::agents::AiAgent))
+            .collect();
+        assert!(all_agents.len() >= 10);
+        for agent in all_agents {
             let mut args = vec!["--existing".into()];
-            let servers = inject(tool, &[fixture()], &mut args);
+            let servers = agent.inject_mcp(&[fixture()], &mut args);
             assert_eq!(args[0], "--existing");
-            if matches!(tool, ToolKind::Claude | ToolKind::Codex) {
-                assert!(args.join(" ").contains("probe"));
+            if servers.is_empty() {
+                assert!(
+                    args.join(" ").contains("probe"),
+                    "CLI agent {} must inject MCP server into args",
+                    agent.id()
+                );
             } else {
                 assert_eq!(
                     servers[0]["env"][0],

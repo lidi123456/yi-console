@@ -13,7 +13,7 @@ use base64::Engine;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use yi_proto::{
-    agent_ids, AccountAuthKind, AccountIdentity, AccountIsolation, AccountProfileView,
+    AccountAuthKind, AccountIdentity, AccountIsolation, AccountProfileView,
     AccountState, AgentId, ApiKeyConfig, AppError, ErrorDetail, ToolNativeStatus,
 };
 
@@ -271,7 +271,7 @@ pub(crate) fn load_cursor_oauth_auth_bytes(
     mgr: &AccountManager,
     account_id: &str,
 ) -> Option<Vec<u8>> {
-    let cursor = AgentId::builtin(agent_ids::CURSOR);
+    let cursor = AgentId::builtin(crate::agents::cursor::ID);
     let snap = mgr.load_snapshot(&cursor, account_id)?;
     if cursor_snapshot_is_api_key(&snap) {
         return None;
@@ -284,7 +284,7 @@ pub(crate) fn load_cursor_oauth_auth_bytes(
 }
 
 pub(crate) fn has_clean_cursor_oauth_snapshot(mgr: &AccountManager, account_id: &str) -> bool {
-    let cursor = AgentId::builtin(agent_ids::CURSOR);
+    let cursor = AgentId::builtin(crate::agents::cursor::ID);
     mgr.load_snapshot(&cursor, account_id)
         .is_some_and(|s| !s.is_empty() && !cursor_snapshot_is_api_key(&s))
 }
@@ -296,7 +296,7 @@ pub(crate) fn ensure_cursor_oauth_host_clean(
     mgr: &AccountManager,
     account_id: &str,
 ) -> Result<()> {
-    let cursor = AgentId::builtin(agent_ids::CURSOR);
+    let cursor = AgentId::builtin(crate::agents::cursor::ID);
     let Some(driver) = mgr.driver(&cursor) else {
         return Ok(());
     };
@@ -714,7 +714,7 @@ mod tests {
         .unwrap();
 
         let mgr = test_manager(base, home);
-        let cursor = AgentId::builtin(agent_ids::CURSOR);
+        let cursor = AgentId::builtin(crate::agents::cursor::ID);
         mgr.set_test_env(&[]);
         let oauth_acc = mgr.capture_with_source(&cursor, None, None).unwrap();
         assert_eq!(oauth_acc.auth_kind, AccountAuthKind::Oauth);

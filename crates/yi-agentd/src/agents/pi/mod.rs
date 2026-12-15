@@ -1,6 +1,7 @@
 //! Pi coding agent (`pi`) AI Agent implementation.
 
 pub mod adapter;
+pub(crate) mod history;
 pub(crate) mod probe;
 pub(crate) mod provider_auth;
 pub(crate) mod stats;
@@ -22,6 +23,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use yi_proto::*;
 
+pub(crate) const ID: &str = "pi";
+pub(crate) const BINARY_NAMES: &[&str] = &["pi"];
 const PERMS_STRUCTURED: &[&str] = &["default", "acceptEdits", "plan", "bypass"];
 const PERMS_TERMINAL: &[&str] = &["default", "plan"];
 const REPO_SKILL_DIRS: &[&str] = &[".pi/skills", ".agents/skills"];
@@ -34,9 +37,9 @@ pub struct PiAgent {
 impl PiAgent {
     pub fn new() -> Self {
         Self {
-            id: AgentId::builtin(agent_ids::PI),
+            id: AgentId::builtin(ID),
             model_policy: StandardModelPolicy {
-                agent: AgentId::builtin(agent_ids::PI),
+                agent: AgentId::builtin(ID),
                 effort: true,
             },
         }
@@ -52,13 +55,13 @@ impl AgentHistory for PiAgent {
         ctx: &'a crate::history::HistoryListContext<'a>,
     ) -> BoxFuture<'a, crate::history::HistoryListContribution> {
         Box::pin(crate::history::list_indexed_files(
-            agent_ids::PI,
+            ID,
             ctx,
-            crate::history::scan_pi_indexed,
+            history::scan_pi_indexed,
         ))
     }
     fn session_exists(&self, external_id: &str, _data_dir: Option<&Path>) -> bool {
-        crate::history::find_pi_file(external_id).is_some()
+        history::find_pi_file(external_id).is_some()
     }
     fn read_offline(&self, external_id: &str, _data_dir: Option<&Path>) -> Result<Vec<EventBody>> {
         self.read_limited(external_id, None).map(|(evs, _, _)| evs)
@@ -68,17 +71,17 @@ impl AgentHistory for PiAgent {
         external_id: &str,
         max_events: Option<usize>,
     ) -> Result<(Vec<EventBody>, bool, Option<u64>)> {
-        let p = crate::history::find_pi_file(external_id)
+        let p = history::find_pi_file(external_id)
             .ok_or_else(|| crate::history::session_not_found("Pi", external_id))?;
         let size = std::fs::metadata(&p).ok().map(|m| m.len());
-        let (evs, truncated) = crate::history::read_pi_limited(&p, max_events)?;
+        let (evs, truncated) = history::read_pi_limited(&p, max_events)?;
         Ok((evs, truncated, size))
     }
     fn session_file(&self, external_id: &str, _data_dir: Option<&Path>) -> Option<PathBuf> {
         if !is_safe_session_id(external_id) {
             return None;
         }
-        crate::history::find_pi_file(external_id)
+        history::find_pi_file(external_id)
     }
     fn has_user_messages(&self, external_id: &str, _file: Option<&Path>) -> bool {
         self.read_offline(external_id, None)
@@ -163,7 +166,7 @@ impl AgentTerminal for PiAgent {
     fn interactive_args(&self, spec: &StartSpec) -> Vec<String> {
         let mut a = vec![];
         if let Some(r) = &spec.resume {
-            if let Some(path) = crate::history::session_file(ToolKind::Pi, r) {
+            if let Some(path) = history::find_pi_file(r) {
                 a.extend(["--session".into(), path.to_string_lossy().into_owned()]);
             } else {
                 a.extend(["--session".into(), r.clone()]);
@@ -274,7 +277,7 @@ impl AgentStatsSource for PiAgent {
         ctx: &crate::stats::LocalUsageContext<'_>,
     ) -> Option<crate::stats::LocalUsageBatch> {
         crate::stats::collect_jsonl_roots(
-            &[crate::history::pi_sessions_root()],
+            &[history::pi_sessions_root()],
             stats::parse_pi,
             ctx,
         )
@@ -355,7 +358,7 @@ impl AiAgent for PiAgent {
     }
 
     fn binary_names(&self) -> &'static [&'static str] {
-        &["pi"]
+        BINARY_NAMES
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {

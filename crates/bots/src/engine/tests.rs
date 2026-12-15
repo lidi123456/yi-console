@@ -248,7 +248,10 @@ impl DaemonBackend for MockBackend {
         if let Some(custom) = self.mcp_agents.lock().unwrap().clone() {
             return custom;
         }
-        crate::config::AI_TOOLS.iter().map(|s| (*s).to_string()).collect()
+        ["claude", "codex", "cursor", "kiro", "qoder", "codebuddy", "antigravity", "opencode", "pi"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     }
 }
 

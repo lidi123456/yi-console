@@ -693,23 +693,12 @@ mod tests {
             prod.lines().count() > 600,
             "keyring.rs guard must cover full production code"
         );
-        for forbidden in [
-            "ToolKind",
-            "agent_ids::",
-            "spec_for",
-            "antigravity",
-            "cursor",
-            "kiro",
-            "qoder",
-            "codebuddy",
-            "claude",
-            "codex",
-        ] {
-            assert!(
-                !prod.to_ascii_lowercase().contains(&forbidden.to_ascii_lowercase()),
-                "keyring.rs production code must not contain concrete agent reference `{forbidden}`"
-            );
-        }
+        crate::agents::arch_guards::assert_zero_concrete_agents(
+            "keyring.rs",
+            prod,
+            &["ToolKind", "agent_ids::", "spec_for"],
+            &[],
+        );
     }
 
     #[test]
