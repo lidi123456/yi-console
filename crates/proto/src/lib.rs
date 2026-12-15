@@ -2955,13 +2955,15 @@ pub mod methods {
     pub const GIT_CHECKOUT: &str = "git.checkout";
     /// {cwd, oldBranch?, newBranch} -> {oldBranch, branch, changed}: rename a local branch via `git branch -m`
     pub const GIT_RENAME_BRANCH: &str = "git.renameBranch";
-    /// {cwd, remote?, branch?, setUpstream?} -> {branch, remote, output}: push the current branch to a remote
+    /// {cwd, remote?, branch?, setUpstream?, forceWithLease?} -> {branch, remote, output, forceWithLease?}: push the current or specified local branch to its configured upstream or remote
     pub const GIT_PUSH: &str = "git.push";
     /// {cwd, remote?, prune?} -> {output}: fetch updates from remote(s)
     pub const GIT_FETCH: &str = "git.fetch";
     /// {cwd, rebase?} -> {branch, output}: pull remote changes into the current branch
     pub const GIT_PULL: &str = "git.pull";
-    /// {cwd, source, target?, squash?, message?} -> {source, target, output, alreadyUpToDate?}: merge source branch into target (or current) branch
+    /// {cwd, source, target?, mode?} -> {source, target, sameBranch, alreadyUpToDate, commitsAhead, commitsBehind, canFastForward, commitSubjects, sourceDirtyCount, sourceWorktreePath?, targetDirtyCount, targetWorktreePath?, fallbackMainDirty?, targetHasUpstream, targetUpstream?, hasRemote, conflictCheckSupported, hasConflicts, conflictFiles}: dry-run preview of a merge, squash, or rebase without mutating working trees
+    pub const GIT_MERGE_PREVIEW: &str = "git.mergePreview";
+    /// {cwd, source, target?, squash?, message?, keepConflicts?} -> {source, target, output, alreadyUpToDate?, fastForward?, worktreeless?, conflicts?, operation?, files?}: merge source branch into target (or current) branch
     pub const GIT_MERGE: &str = "git.merge";
     /// {cwd, onto} -> {branch, onto, output}: rebase the current branch onto another ref
     pub const GIT_REBASE: &str = "git.rebase";

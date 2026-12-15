@@ -1059,6 +1059,16 @@ fn supports_pathspec_from_file(cwd: &Path) -> bool {
     })
 }
 
+fn supports_merge_tree_write_tree(cwd: &Path) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        git_ok(cwd, &["--version"])
+            .ok()
+            .and_then(|s| parse_git_version(&s))
+            .is_some_and(|v| v >= (2, 38))
+    })
+}
+
 fn nul_pathspec_payload(lit_pathspecs: &[&str]) -> Vec<u8> {
     let cap: usize = lit_pathspecs.iter().map(|p| p.len() + 1).sum();
     let mut out = Vec::with_capacity(cap);
@@ -3448,7 +3458,51 @@ pub fn push(cwd: &str, remote: Option<&str>, branch: Option<&str>, set_upstream:
     push_with(cwd, remote, branch, set_upstream, false)
 }
 
-/// Push the current branch, optionally using `--force-with-lease`.
+/// Look up `(remote_name, remote_ref, short_upstream)` configured for a local branch.
+fn branch_upstream_info(root: &Path, branch: &str) -> Option<(String, String, String)> {
+    let fmt = format!("--format=%(upstream:remotename){FS}%(upstream:remoteref){FS}%(upstream:short)");
+    let full_ref = format!("refs/heads/{branch}");
+    let out = git_ok(root, &["for-each-ref", &fmt, &full_ref]).ok()?;
+    let line = out.lines().next()?.trim_end_matches('\r');
+    let parts: Vec<&str> = line.splitn(3, FS).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let remote = parts[0].trim();
+    let remote_ref = parts[1].trim();
+    let short = parts.get(2).map(|s| s.trim()).unwrap_or("");
+    // Ignore local-branch tracking (`branch.<name>.remote = "."`) so push/preview only treat real remotes as upstream.
+    if remote.is_empty() || remote == "." || remote_ref.is_empty() {
+        return None;
+    }
+    let short_name = if !short.is_empty() {
+        short.to_string()
+    } else {
+        let suffix = remote_ref.strip_prefix("refs/heads/").unwrap_or(remote_ref);
+        format!("{remote}/{suffix}")
+    };
+    Some((remote.to_string(), remote_ref.to_string(), short_name))
+}
+
+fn default_push_remote(root: &Path) -> Result<String> {
+    let remotes = git_ok(root, &["remote"])?;
+    let list: Vec<&str> = remotes.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    if list.is_empty() {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "git.noRemoteConfigured",
+            "No Git remote is configured",
+        )
+        .into());
+    }
+    if list.contains(&"origin") {
+        Ok("origin".to_string())
+    } else {
+        Ok(list[0].to_string())
+    }
+}
+
+/// Push the current or specified local branch, optionally using `--force-with-lease`.
 pub fn push_with(
     cwd: &str,
     remote: Option<&str>,
@@ -3458,7 +3512,8 @@ pub fn push_with(
 ) -> Result<Value> {
     let dir = crate::paths::expand(cwd);
     let root = repo_root(&dir).ok_or_else(not_git_repo)?;
-    let current_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+    let explicit_branch = branch.map(str::trim).filter(|s| !s.is_empty());
+    let current_branch = match explicit_branch {
         Some(b) => {
             if b.starts_with('-') || git_ok(&root, &["check-ref-format", "--branch", b]).is_err() {
                 return Err(invalid_branch_name(b));
@@ -3483,40 +3538,48 @@ pub fn push_with(
             return Err(invalid_remote_name(r));
         }
     }
-    let has_upstream = git(&root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-        .is_ok_and(|o| o.status.success());
+    let upstream_info = branch_upstream_info(&root, &current_branch);
 
-    let (chosen_remote, mut args): (String, Vec<String>) = if has_upstream && explicit_remote.is_none() && branch.is_none() {
-        let up = git_ok(&root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-            .unwrap_or_default();
-        let rem = up.trim().split('/').next().unwrap_or("origin").to_string();
-        (rem, vec!["push".into()])
-    } else {
-        let rem = if let Some(r) = explicit_remote {
-            r.to_string()
+    let (chosen_remote, mut args): (String, Vec<String>) = if explicit_remote.is_none() && explicit_branch.is_none() {
+        if let Some((up_remote, _, _)) = upstream_info {
+            (up_remote, vec!["push".into()])
         } else {
-            let remotes = git_ok(&root, &["remote"])?;
-            let list: Vec<&str> = remotes.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
-            if list.is_empty() {
-                return Err(AppError::coded(
-                    error_codes::INVALID_PARAMS,
-                    "git.noRemoteConfigured",
-                    "No Git remote is configured",
-                )
-                .into());
+            let rem = default_push_remote(&root)?;
+            let mut a = vec!["push".to_string()];
+            if set_upstream {
+                a.push("-u".into());
             }
-            if list.contains(&"origin") {
-                "origin".to_string()
-            } else {
-                list[0].to_string()
+            a.push(rem.clone());
+            a.push(current_branch.clone());
+            (rem, a)
+        }
+    } else if explicit_remote.is_none() {
+        // Explicit target branch: push to that branch's configured upstream remote & refspec when present.
+        if let Some((up_remote, up_ref, _)) = upstream_info {
+            let refspec = format!("refs/heads/{current_branch}:{up_ref}");
+            (up_remote.clone(), vec!["push".into(), up_remote, refspec])
+        } else {
+            let rem = default_push_remote(&root)?;
+            let mut a = vec!["push".to_string()];
+            if set_upstream {
+                a.push("-u".into());
             }
-        };
+            a.push(rem.clone());
+            a.push(format!("refs/heads/{current_branch}:refs/heads/{current_branch}"));
+            (rem, a)
+        }
+    } else {
+        let rem = explicit_remote.unwrap().to_string();
         let mut a = vec!["push".to_string()];
         if set_upstream {
             a.push("-u".into());
         }
         a.push(rem.clone());
-        a.push(current_branch.clone());
+        if explicit_branch.is_some() {
+            a.push(format!("refs/heads/{current_branch}:refs/heads/{current_branch}"));
+        } else {
+            a.push(current_branch.clone());
+        }
         (rem, a)
     };
     if force_with_lease {
@@ -3616,6 +3679,400 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
 }
 
 /// Merge `source` into `target`, optionally preserving conflict markers in the working tree when `keep_conflicts` is true.
+fn commit_gpgsign_enabled(root: &Path) -> bool {
+    git_ok(root, &["config", "--bool", "--get", "commit.gpgsign"])
+        .ok()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
+}
+
+fn worktree_dirty_count(dir: &Path) -> u64 {
+    if !dir.is_dir() {
+        return 0;
+    }
+    git_ok(dir, &["status", "--porcelain"])
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as u64)
+        .unwrap_or(0)
+}
+
+fn find_worktree_for_branch(listed: &Value, branch: &str) -> Option<std::path::PathBuf> {
+    listed["worktrees"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find(|w| {
+                !w["bare"].as_bool().unwrap_or(false)
+                    && !w["prunable"].as_bool().unwrap_or(false)
+                    && w["branch"].as_str() == Some(branch)
+            })
+        })
+        .and_then(|w| w["path"].as_str())
+        .map(std::path::PathBuf::from)
+}
+
+enum MergeTreeOutcome {
+    Clean { tree_oid: String },
+    Conflicts { files: Vec<String> },
+    Unsupported,
+}
+
+fn run_merge_tree(root: &Path, base_oid: &str, other_oid: &str) -> Result<MergeTreeOutcome> {
+    let out = git(
+        root,
+        &["merge-tree", "--write-tree", "--name-only", "-z", base_oid, other_oid],
+    )?;
+    if out.status.success() {
+        let first = out.stdout.split(|&b| b == 0).next().unwrap_or(&[]);
+        let tree_oid = String::from_utf8_lossy(first).trim().to_string();
+        if tree_oid.is_empty() {
+            return Ok(MergeTreeOutcome::Unsupported);
+        }
+        return Ok(MergeTreeOutcome::Clean { tree_oid });
+    }
+    if out.status.code() == Some(1) {
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        for part in out.stdout.split(|&b| b == 0).skip(1) {
+            if part.is_empty() {
+                break;
+            }
+            let path = String::from_utf8_lossy(part).to_string();
+            if seen.insert(path.clone()) {
+                files.push(path);
+            }
+        }
+        return Ok(MergeTreeOutcome::Conflicts { files });
+    }
+    Ok(MergeTreeOutcome::Unsupported)
+}
+
+fn merge_conflict_aborted_err(files: &[String]) -> anyhow::Error {
+    let mut err = AppError::coded(
+        error_codes::CONFLICT,
+        "git.mergeConflictAborted",
+        "Merge conflicts detected; merge was aborted automatically. Resolve conflicts in the terminal",
+    );
+    if !files.is_empty() {
+        err = err
+            .param("count", files.len().to_string())
+            .param("files", files.join(", "));
+    }
+    err.into()
+}
+
+/// Dry-run preview of merging/squashing `source` into `target` (or rebasing `target` onto `source`)
+/// without mutating any working directory or branch ref.
+pub fn merge_preview(cwd: &str, source: &str, target: Option<&str>, mode: &str) -> Result<Value> {
+    let source = source.trim();
+    if source.is_empty() || !is_safe_ref_token(source) {
+        return Err(invalid_branch_name(source));
+    }
+    let dir = crate::paths::expand(cwd);
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
+    let source_oid = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{source}^{{commit}}")])
+        .map_err(|_| ref_not_found(source))?
+        .trim()
+        .to_string();
+
+    let target_branch = match target.map(str::trim).filter(|s| !s.is_empty()) {
+        None => git_ok(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::CONFLICT,
+                    "git.detachedHeadMerge",
+                    "HEAD is detached; switch to a branch before merging",
+                )
+            })?,
+        Some(t) => {
+            if !is_safe_ref_token(t) {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "git.invalidTargetBranch",
+                    format!("Invalid target branch: {t}"),
+                )
+                .param("branch", t)
+                .into());
+            }
+            if !git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{t}")])
+                .is_ok_and(|o| o.status.success())
+            {
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "git.targetBranchNotFound",
+                    format!("Target branch not found: {t}"),
+                )
+                .param("branch", t)
+                .into());
+            }
+            t.to_string()
+        }
+    };
+    let target_oid = git_ok(
+        &root,
+        &["rev-parse", "--verify", "-q", &format!("refs/heads/{target_branch}^{{commit}}")],
+    )
+    .map_err(|_| ref_not_found(&target_branch))?
+    .trim()
+    .to_string();
+
+    let listed = worktrees_with(cwd, false)?;
+    let source_is_local = git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{source}")])
+        .is_ok_and(|o| o.status.success());
+    let source_wt = if source_is_local {
+        find_worktree_for_branch(&listed, source)
+    } else {
+        None
+    };
+    let target_wt = find_worktree_for_branch(&listed, &target_branch);
+    let source_dirty_count = source_wt.as_deref().map(worktree_dirty_count).unwrap_or(0);
+    let target_dirty_count = target_wt.as_deref().map(worktree_dirty_count).unwrap_or(0);
+
+    let target_up = branch_upstream_info(&root, &target_branch);
+    let target_has_upstream = target_up.is_some();
+    let target_upstream = target_up.map(|(_, _, short)| short);
+    let has_remote = git_ok(&root, &["remote"])
+        .ok()
+        .is_some_and(|s| s.lines().any(|l| !l.trim().is_empty()));
+
+    if source == target_branch {
+        return Ok(json!({
+            "source": source,
+            "target": target_branch,
+            "sameBranch": true,
+            "alreadyUpToDate": true,
+            "commitsAhead": 0,
+            "commitsBehind": 0,
+            "canFastForward": false,
+            "commitSubjects": [],
+            "sourceDirtyCount": source_dirty_count,
+            "sourceWorktreePath": source_wt.map(|p| native_worktree_path(&p.to_string_lossy())),
+            "targetDirtyCount": target_dirty_count,
+            "targetWorktreePath": target_wt.map(|p| native_worktree_path(&p.to_string_lossy())),
+            "fallbackMainDirty": false,
+            "targetHasUpstream": target_has_upstream,
+            "targetUpstream": target_upstream,
+            "hasRemote": has_remote,
+            "conflictCheckSupported": true,
+            "hasConflicts": false,
+            "conflictFiles": [],
+        }));
+    }
+
+    let commits_ahead: u64 = git_ok(&root, &["rev-list", "--count", &format!("{target_oid}..{source_oid}")])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let commits_behind: u64 = git_ok(&root, &["rev-list", "--count", &format!("{source_oid}..{target_oid}")])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let source_is_ancestor = git(&root, &["merge-base", "--is-ancestor", &source_oid, &target_oid])
+        .is_ok_and(|o| o.status.success());
+    let target_is_ancestor = git(&root, &["merge-base", "--is-ancestor", &target_oid, &source_oid])
+        .is_ok_and(|o| o.status.success());
+    let already_up_to_date = source_is_ancestor;
+    let can_fast_forward = !already_up_to_date && target_is_ancestor;
+
+    let commit_subjects: Vec<String> = if already_up_to_date {
+        Vec::new()
+    } else {
+        git_ok(
+            &root,
+            &[
+                "log",
+                "--reverse",
+                "--max-count=20",
+                "--format=%s",
+                &format!("{target_oid}..{source_oid}"),
+            ],
+        )
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+    };
+
+    let merge_tree_supported = supports_merge_tree_write_tree(&root);
+    let can_worktreeless = target_wt.is_none()
+        && ((can_fast_forward && mode != "squash")
+            || (merge_tree_supported && !commit_gpgsign_enabled(&root)));
+    let fallback_main_dirty = if target_wt.is_none() && !can_worktreeless && mode != "rebase" {
+        let main_dir = main_repo_root(&dir).unwrap_or_else(|| root.clone());
+        worktree_dirty_count(&main_dir) > 0
+    } else {
+        false
+    };
+
+    let mut already_up_to_date = already_up_to_date;
+    let (conflict_check_supported, has_conflicts, conflict_files) =
+        if already_up_to_date || can_fast_forward {
+            (true, false, Vec::new())
+        } else if merge_tree_supported {
+            match run_merge_tree(&root, &target_oid, &source_oid)? {
+                MergeTreeOutcome::Clean { tree_oid } => {
+                    // Detect squash-merged or cherry-picked branches whose 3-way merge yields the exact target tree.
+                    if mode != "rebase" {
+                        if let Ok(target_tree) = git_ok(&root, &["rev-parse", &format!("{target_oid}^{{tree}}")]) {
+                            if tree_oid == target_tree.trim() {
+                                already_up_to_date = true;
+                            }
+                        }
+                    }
+                    (true, false, Vec::new())
+                }
+                MergeTreeOutcome::Conflicts { files } => (true, true, files),
+                MergeTreeOutcome::Unsupported => (false, false, Vec::new()),
+            }
+        } else {
+            (false, false, Vec::new())
+        };
+    let commits_ahead = if already_up_to_date { 0 } else { commits_ahead };
+    let commit_subjects = if already_up_to_date { Vec::new() } else { commit_subjects };
+
+    Ok(json!({
+        "source": source,
+        "target": target_branch,
+        "sameBranch": false,
+        "alreadyUpToDate": already_up_to_date,
+        "commitsAhead": commits_ahead,
+        "commitsBehind": commits_behind,
+        "canFastForward": can_fast_forward,
+        "commitSubjects": commit_subjects,
+        "sourceDirtyCount": source_dirty_count,
+        "sourceWorktreePath": source_wt.map(|p| native_worktree_path(&p.to_string_lossy())),
+        "targetDirtyCount": target_dirty_count,
+        "targetWorktreePath": target_wt.map(|p| native_worktree_path(&p.to_string_lossy())),
+        "fallbackMainDirty": fallback_main_dirty,
+        "targetHasUpstream": target_has_upstream,
+        "targetUpstream": target_upstream,
+        "hasRemote": has_remote,
+        "conflictCheckSupported": conflict_check_supported,
+        "hasConflicts": has_conflicts,
+        "conflictFiles": conflict_files,
+    }))
+}
+
+fn abort_checked_out_merge(target_dir: &Path) {
+    if !git(target_dir, &["merge", "--abort"]).is_ok_and(|o| o.status.success()) {
+        let _ = git(target_dir, &["reset", "--merge"]);
+    }
+}
+
+fn run_checked_out_merge(
+    target_dir: &Path,
+    source: &str,
+    target_branch: &str,
+    squash: bool,
+    message: Option<&str>,
+    keep_conflicts: bool,
+) -> Result<Value> {
+    let st = git_ok(target_dir, &["status", "--porcelain"])?;
+    if !st.trim().is_empty() {
+        return Err(AppError::coded(
+            error_codes::CONFLICT,
+            "git.targetWorktreeDirty",
+            "Target branch directory has uncommitted changes; commit or clean them before merging",
+        )
+        .into());
+    }
+
+    if squash {
+        let out = git(target_dir, &["merge", "--squash", source])?;
+        let combined = combine_git_output(&out);
+        if !out.status.success() {
+            let files = conflicted_paths(target_dir);
+            if files.is_empty() {
+                abort_checked_out_merge(target_dir);
+                if combined.is_empty() {
+                    return Err(AppError::i18n("git.mergeCommitFailed", "Failed to commit merge result").into());
+                }
+                bail!("{combined}");
+            }
+            if keep_conflicts {
+                return Ok(json!({
+                    "source": source,
+                    "target": target_branch,
+                    "conflicts": true,
+                    "operation": "merge",
+                    "files": files,
+                    "output": combined,
+                }));
+            }
+            abort_checked_out_merge(target_dir);
+            return Err(merge_conflict_aborted_err(&files));
+        }
+        let staged = git(target_dir, &["diff", "--cached", "--quiet"])?;
+        if staged.status.success() {
+            return Ok(json!({
+                "source": source,
+                "target": target_branch,
+                "output": "Already up to date.",
+                "alreadyUpToDate": true,
+            }));
+        }
+        let msg = message
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("squash: merge {source} into {target_branch}"));
+        let commit_out = git(target_dir, &["commit", "-m", &msg])?;
+        let combined = combine_git_output(&commit_out);
+        if !commit_out.status.success() {
+            abort_checked_out_merge(target_dir);
+            if combined.is_empty() {
+                return Err(AppError::i18n("git.mergeCommitFailed", "Failed to commit merge result").into());
+            }
+            bail!("{combined}");
+        }
+        Ok(json!({
+            "source": source,
+            "target": target_branch,
+            "output": combined,
+        }))
+    } else {
+        let out = git(target_dir, &["merge", "--no-edit", source])?;
+        let combined = combine_git_output(&out);
+        if !out.status.success() {
+            let files = conflicted_paths(target_dir);
+            if files.is_empty() {
+                abort_checked_out_merge(target_dir);
+                if combined.is_empty() {
+                    return Err(AppError::i18n("git.mergeCommitFailed", "Failed to commit merge result").into());
+                }
+                bail!("{combined}");
+            }
+            if keep_conflicts {
+                return Ok(json!({
+                    "source": source,
+                    "target": target_branch,
+                    "conflicts": true,
+                    "operation": "merge",
+                    "files": files,
+                    "output": combined,
+                }));
+            }
+            abort_checked_out_merge(target_dir);
+            return Err(merge_conflict_aborted_err(&files));
+        }
+        let lower = combined.to_ascii_lowercase();
+        let already_up_to_date =
+            lower.contains("already up to date") || lower.contains("already up-to-date");
+        Ok(json!({
+            "source": source,
+            "target": target_branch,
+            "output": combined,
+            "alreadyUpToDate": already_up_to_date,
+        }))
+    }
+}
+
+/// Merge `source` into `target` (or current branch if `target` is None), optionally squashing,
+/// keeping conflicts when `keep_conflicts` is true.
+/// When `target` is an unchecked-out local branch, prefers a worktree-less fast-forward or
+/// `git merge-tree --write-tree` + CAS `git update-ref` update so the main repo checkout is never disturbed.
 pub fn merge_with(
     cwd: &str,
     source: &str,
@@ -3630,13 +4087,12 @@ pub fn merge_with(
     }
     let dir = crate::paths::expand(cwd);
     let root = repo_root(&dir).ok_or_else(not_git_repo)?;
-    if !git(&root, &["rev-parse", "--verify", "-q", &format!("{source}^{{commit}}")])
-        .is_ok_and(|o| o.status.success())
-    {
-        return Err(ref_not_found(source));
-    }
+    let source_oid = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{source}^{{commit}}")])
+        .map_err(|_| ref_not_found(source))?
+        .trim()
+        .to_string();
 
-    let (target_dir, target_branch) = match target.map(str::trim).filter(|s| !s.is_empty()) {
+    let (target_dir_opt, target_branch) = match target.map(str::trim).filter(|s| !s.is_empty()) {
         None => {
             let cur = git_ok(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
                 .ok()
@@ -3649,7 +4105,7 @@ pub fn merge_with(
                         "HEAD is detached; switch to a branch before merging",
                     )
                 })?;
-            (root.clone(), cur)
+            (Some(root.clone()), cur)
         }
         Some(t) => {
             if !is_safe_ref_token(t) {
@@ -3673,33 +4129,7 @@ pub fn merge_with(
                 .into());
             }
             let listed = worktrees_with(cwd, false)?;
-            let matched_wt = listed["worktrees"]
-                .as_array()
-                .and_then(|arr| {
-                    arr.iter().find(|w| {
-                        !w["bare"].as_bool().unwrap_or(false)
-                            && !w["prunable"].as_bool().unwrap_or(false)
-                            && w["branch"].as_str() == Some(t)
-                    })
-                })
-                .and_then(|w| w["path"].as_str())
-                .map(std::path::PathBuf::from);
-            if let Some(wt_dir) = matched_wt {
-                (wt_dir, t.to_string())
-            } else {
-                let main_dir = main_repo_root(&dir).unwrap_or_else(|| root.clone());
-                let st = git_ok(&main_dir, &["status", "--porcelain"])?;
-                if !st.trim().is_empty() {
-                    return Err(AppError::coded(
-                        error_codes::CONFLICT,
-                        "git.mainRepoDirtyForTarget",
-                        "Target branch is not checked out and the main repository has uncommitted changes; commit or clean them first",
-                    )
-                    .into());
-                }
-                git_ok(&main_dir, &["checkout", t])?;
-                (main_dir, t.to_string())
-            }
+            (find_worktree_for_branch(&listed, t), t.to_string())
         }
     };
 
@@ -3711,100 +4141,175 @@ pub fn merge_with(
         )
         .into());
     }
-    let st = git_ok(&target_dir, &["status", "--porcelain"])?;
+
+    if let Some(target_dir) = target_dir_opt {
+        return run_checked_out_merge(&target_dir, source, &target_branch, squash, message, keep_conflicts);
+    }
+
+    // Target branch is not checked out in any worktree: prefer worktree-less object-store merge with CAS ref update.
+    let target_full_ref = format!("refs/heads/{target_branch}");
+    let target_oid = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{target_full_ref}^{{commit}}")])
+        .map_err(|_| ref_not_found(&target_branch))?
+        .trim()
+        .to_string();
+
+    if git(&root, &["merge-base", "--is-ancestor", &source_oid, &target_oid])
+        .is_ok_and(|o| o.status.success())
+    {
+        return Ok(json!({
+            "source": source,
+            "target": target_branch,
+            "output": "Already up to date.",
+            "alreadyUpToDate": true,
+        }));
+    }
+
+    let target_is_ancestor = git(&root, &["merge-base", "--is-ancestor", &target_oid, &source_oid])
+        .is_ok_and(|o| o.status.success());
+
+    let ensure_still_unchecked_out = || -> Result<()> {
+        let fresh = worktrees_with(cwd, false)?;
+        if find_worktree_for_branch(&fresh, &target_branch).is_some() {
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "git.targetBranchCheckedOut",
+                format!("Target branch '{target_branch}' was checked out concurrently; please retry"),
+            )
+            .param("branch", target_branch.as_str())
+            .into());
+        }
+        Ok(())
+    };
+
+    let cas_update_ref = |new_oid: &str, reflog: &str| -> Result<()> {
+        ensure_still_unchecked_out()?;
+        let upd = git(&root, &["update-ref", "-m", reflog, &target_full_ref, new_oid, &target_oid])?;
+        if !upd.status.success() {
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "git.targetBranchMoved",
+                format!("Target branch '{target_branch}' changed concurrently; please retry"),
+            )
+            .param("branch", target_branch.as_str())
+            .into());
+        }
+        Ok(())
+    };
+
+    if !squash && target_is_ancestor {
+        let reflog = format!("merge {source}: Fast-forward");
+        cas_update_ref(&source_oid, &reflog)?;
+        return Ok(json!({
+            "source": source,
+            "target": target_branch,
+            "output": format!("Fast-forward {target_branch} to {source}"),
+            "alreadyUpToDate": false,
+            "fastForward": true,
+            "worktreeless": true,
+        }));
+    }
+
+    if supports_merge_tree_write_tree(&root) && !commit_gpgsign_enabled(&root) {
+        match run_merge_tree(&root, &target_oid, &source_oid)? {
+            MergeTreeOutcome::Conflicts { files } => {
+                return Err(merge_conflict_aborted_err(&files));
+            }
+            MergeTreeOutcome::Clean { tree_oid } => {
+                let (new_oid, reflog) = if squash {
+                    let target_tree = git_ok(&root, &["rev-parse", &format!("{target_oid}^{{tree}}")])?
+                        .trim()
+                        .to_string();
+                    if tree_oid == target_tree {
+                        return Ok(json!({
+                            "source": source,
+                            "target": target_branch,
+                            "output": "Already up to date.",
+                            "alreadyUpToDate": true,
+                        }));
+                    }
+                    let mut msg = message
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("squash: merge {source} into {target_branch}"));
+                    if !msg.ends_with('\n') {
+                        msg.push('\n');
+                    }
+                    let oid = git_stdin_ok(
+                        &root,
+                        &["commit-tree", &tree_oid, "-p", &target_oid, "-F", "-"],
+                        &[],
+                        msg.as_bytes(),
+                    )?
+                    .trim()
+                    .to_string();
+                    (oid, format!("squash: merge {source} into {target_branch}"))
+                } else {
+                    let msg = format!("Merge branch '{source}' into {target_branch}\n");
+                    let oid = git_stdin_ok(
+                        &root,
+                        &["commit-tree", &tree_oid, "-p", &target_oid, "-p", &source_oid, "-F", "-"],
+                        &[],
+                        msg.as_bytes(),
+                    )?
+                    .trim()
+                    .to_string();
+                    (oid, format!("merge {source}: Merge made by the 'ort' strategy."))
+                };
+                cas_update_ref(&new_oid, &reflog)?;
+                return Ok(json!({
+                    "source": source,
+                    "target": target_branch,
+                    "output": format!("Updated {target_branch} to {new_oid}"),
+                    "alreadyUpToDate": false,
+                    "worktreeless": true,
+                }));
+            }
+            MergeTreeOutcome::Unsupported => {
+                // Fall through to legacy checkout-and-restore path below.
+            }
+        }
+    }
+
+    // Legacy fallback (Git < 2.38, commit.gpgsign enabled, or merge-tree unsupported):
+    // temporarily check out target in main repo (when clean) and restore main repo's original HEAD afterward.
+    let main_dir = main_repo_root(&dir).unwrap_or_else(|| root.clone());
+    let st = git_ok(&main_dir, &["status", "--porcelain"])?;
     if !st.trim().is_empty() {
         return Err(AppError::coded(
             error_codes::CONFLICT,
-            "git.targetWorktreeDirty",
-            "Target branch directory has uncommitted changes; commit or clean them before merging",
+            "git.mainRepoDirtyForTarget",
+            "Target branch is not checked out and the main repository has uncommitted changes; commit or clean them first",
         )
         .into());
     }
-
-    if squash {
-        let out = git(&target_dir, &["merge", "--squash", source])?;
-        let combined = combine_git_output(&out);
-        if !out.status.success() {
-            if keep_conflicts {
-                let files = conflicted_paths(&target_dir);
-                return Ok(json!({
-                    "source": source,
-                    "target": target_branch,
-                    "conflicts": true,
-                    "operation": "merge",
-                    "files": files,
-                    "output": combined,
-                }));
-            }
-            let _ = git(&target_dir, &["reset", "--merge"]);
-            return Err(AppError::coded(
-                error_codes::CONFLICT,
-                "git.mergeConflictAborted",
-                "Merge conflicts detected; merge was aborted automatically. Resolve conflicts in the terminal",
-            )
-            .into());
-        }
-        let staged = git(&target_dir, &["diff", "--cached", "--quiet"])?;
-        if staged.status.success() {
-            return Ok(json!({
-                "source": source,
-                "target": target_branch,
-                "output": "Already up to date.",
-                "alreadyUpToDate": true,
-            }));
-        }
-        let msg = message
-            .map(str::trim)
+    let prev_branch = git_ok(&main_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let prev_oid = if prev_branch.is_none() {
+        git_ok(&main_dir, &["rev-parse", "--verify", "-q", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("squash: merge {source} into {target_branch}"));
-        let commit_out = git(&target_dir, &["commit", "-m", &msg])?;
-        let combined = combine_git_output(&commit_out);
-        if !commit_out.status.success() {
-            let _ = git(&target_dir, &["reset", "--merge"]);
-            if combined.is_empty() {
-                return Err(AppError::i18n("git.mergeCommitFailed", "Failed to commit merge result").into());
-            }
-            bail!("{combined}");
-        }
-        Ok(json!({
-            "source": source,
-            "target": target_branch,
-            "output": combined,
-        }))
     } else {
-        let out = git(&target_dir, &["merge", "--no-edit", source])?;
-        let combined = combine_git_output(&out);
-        if !out.status.success() {
-            if keep_conflicts {
-                let files = conflicted_paths(&target_dir);
-                return Ok(json!({
-                    "source": source,
-                    "target": target_branch,
-                    "conflicts": true,
-                    "operation": "merge",
-                    "files": files,
-                    "output": combined,
-                }));
-            }
-            let _ = git(&target_dir, &["merge", "--abort"]);
-            return Err(AppError::coded(
-                error_codes::CONFLICT,
-                "git.mergeConflictAborted",
-                "Merge conflicts detected; merge was aborted automatically. Resolve conflicts in the terminal",
-            )
-            .into());
+        None
+    };
+    git_ok(&main_dir, &["checkout", &target_branch])?;
+    let res = run_checked_out_merge(&main_dir, source, &target_branch, squash, message, keep_conflicts);
+    let kept_conflicts = res
+        .as_ref()
+        .ok()
+        .and_then(|v| v["conflicts"].as_bool())
+        .unwrap_or(false);
+    if !kept_conflicts {
+        if let Some(ref b) = prev_branch {
+            let _ = git(&main_dir, &["checkout", b]);
+        } else if let Some(ref oid) = prev_oid {
+            let _ = git(&main_dir, &["checkout", "--detach", oid]);
         }
-        let lower = combined.to_ascii_lowercase();
-        let already_up_to_date =
-            lower.contains("already up to date") || lower.contains("already up-to-date");
-        Ok(json!({
-            "source": source,
-            "target": target_branch,
-            "output": combined,
-            "alreadyUpToDate": already_up_to_date,
-        }))
     }
+    res
 }
 
 /// Rebase the current branch onto `onto`, aborting cleanly if conflicts occur
@@ -8211,5 +8716,326 @@ mod tests {
         let res = generate_commit_msg(&cwd, None).unwrap();
         let msg = res["message"].as_str().unwrap();
         assert!(msg.starts_with("docs(docs):"), "unexpected msg: {msg}");
+    }
+
+    #[test]
+    fn merge_preview_and_worktreeless_merge_do_not_disturb_dirty_main_checkout() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("base.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        // Create target branch `release` (unchecked out later), an FF branch `feat-ff`, and a divergent `feat` branch
+        run(&["checkout", "-qb", "release"]);
+        std::fs::write(repo.join("rel.txt"), "rel1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "release commit"]);
+
+        run(&["checkout", "-qb", "feat-ff", "release"]);
+        std::fs::write(repo.join("ff.txt"), "ff1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "feat: fast-forward"]);
+
+        run(&["checkout", "-qb", "feat", "main"]);
+        std::fs::write(repo.join("feat.txt"), "feat1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "feat: add feat.txt"]);
+
+        // Dirty the main checkout on `main`
+        run(&["checkout", "-q", "main"]);
+        std::fs::write(repo.join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let cwd = repo.to_string_lossy().to_string();
+
+        // Fast-forward worktree-less merge works on ALL Git versions even when `main` is dirty
+        let pv_ff = merge_preview(&cwd, "feat-ff", Some("release"), "merge").unwrap();
+        assert_eq!(pv_ff["canFastForward"], true);
+        assert_eq!(pv_ff["commitsAhead"], 1);
+        assert_eq!(pv_ff["hasConflicts"], false);
+        let m_ff = merge_with(&cwd, "feat-ff", Some("release"), false, None, false).unwrap();
+        assert_eq!(m_ff["fastForward"], true);
+        assert_eq!(m_ff["worktreeless"], true);
+        assert_eq!(git_ok(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "main");
+        assert_eq!(git_ok(&repo, &["show", "release:ff.txt"]).unwrap(), "ff1\n");
+
+        // Divergent preview & worktree-less 3-way merge (requires Git >= 2.38)
+        let pv = merge_preview(&cwd, "feat", Some("release"), "merge").unwrap();
+        assert_eq!(pv["sameBranch"], false);
+        assert_eq!(pv["alreadyUpToDate"], false);
+        assert_eq!(pv["commitsAhead"], 1);
+        assert_eq!(pv["commitsBehind"], 2);
+        assert_eq!(pv["canFastForward"], false);
+        assert_eq!(pv["commitSubjects"][0], "feat: add feat.txt");
+        assert_eq!(pv["hasConflicts"], false);
+        assert_eq!(pv["targetDirtyCount"], 0);
+
+        if supports_merge_tree_write_tree(&repo) {
+            let m = merge_with(&cwd, "feat", Some("release"), false, None, false).unwrap();
+            assert_eq!(m["alreadyUpToDate"], false);
+            assert_eq!(m["worktreeless"], true);
+            assert_eq!(git_ok(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "main");
+            assert_eq!(std::fs::read_to_string(repo.join("dirty.txt")).unwrap(), "uncommitted\n");
+            assert_eq!(git_ok(&repo, &["show", "release:feat.txt"]).unwrap(), "feat1\n");
+            assert_eq!(git_ok(&repo, &["show", "release:rel.txt"]).unwrap(), "rel1\n");
+
+            // Second merge is already up to date
+            let m2 = merge_with(&cwd, "feat", Some("release"), false, None, false).unwrap();
+            assert_eq!(m2["alreadyUpToDate"], true);
+        }
+    }
+
+    #[test]
+    fn worktreeless_squash_and_conflict_preview_behave_safely() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        run(&["checkout", "-qb", "release"]);
+        std::fs::write(repo.join("shared.txt"), "release-line\n").unwrap();
+        run(&["commit", "-qam", "release edit"]);
+
+        run(&["checkout", "-qb", "feat-conflict", "main"]);
+        std::fs::write(repo.join("shared.txt"), "feat-line\n").unwrap();
+        run(&["commit", "-qam", "feat conflict edit"]);
+
+        run(&["checkout", "-qb", "feat-clean", "release"]);
+        std::fs::write(repo.join("clean.txt"), "ok\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "feat: clean addition"]);
+
+        run(&["checkout", "-q", "main"]);
+        let cwd = repo.to_string_lossy().to_string();
+
+        // Conflict preview & safe abort without moving release
+        let rel_before = git_ok(&repo, &["rev-parse", "refs/heads/release"]).unwrap();
+        let pv = merge_preview(&cwd, "feat-conflict", Some("release"), "merge").unwrap();
+        if supports_merge_tree_write_tree(&repo) {
+            assert_eq!(pv["conflictCheckSupported"], true);
+            assert_eq!(pv["hasConflicts"], true);
+            assert_eq!(pv["conflictFiles"][0], "shared.txt");
+        }
+        let err = merge_with(&cwd, "feat-conflict", Some("release"), false, None, false).unwrap_err();
+        let app = err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(app.detail.as_ref().map(|d| d.key.as_str()), Some("git.mergeConflictAborted"));
+        assert_eq!(git_ok(&repo, &["rev-parse", "refs/heads/release"]).unwrap(), rel_before);
+
+        // Worktree-less squash into release creates 1-parent commit with custom message
+        let sq = merge_with(&cwd, "feat-clean", Some("release"), true, Some("feat: squashed clean"), false).unwrap();
+        assert_eq!(sq["alreadyUpToDate"], false);
+        assert_eq!(
+            git_ok(&repo, &["log", "-1", "--format=%s", "refs/heads/release"]).unwrap().trim(),
+            "feat: squashed clean"
+        );
+        // Repeating the identical squash produces same tree -> alreadyUpToDate (no empty commit)
+        let rel_after = git_ok(&repo, &["rev-parse", "refs/heads/release"]).unwrap();
+        if supports_merge_tree_write_tree(&repo) {
+            let pv_after = merge_preview(&cwd, "feat-clean", Some("release"), "merge").unwrap();
+            assert_eq!(pv_after["alreadyUpToDate"], true);
+            assert_eq!(pv_after["commitsAhead"], 0);
+        }
+        let sq2 = merge_with(&cwd, "feat-clean", Some("release"), true, Some("feat: empty"), false).unwrap();
+        assert_eq!(sq2["alreadyUpToDate"], true);
+        assert_eq!(git_ok(&repo, &["rev-parse", "refs/heads/release"]).unwrap(), rel_after);
+    }
+
+    #[test]
+    fn push_explicit_branch_uses_branch_specific_upstream_remote_and_ref() {
+        let d = tempfile::tempdir().unwrap();
+        let remote_bare = d.path().join("upstream.git");
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&remote_bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(git(&remote_bare, &["init", "--bare", "-q"]).unwrap().status.success());
+
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        let bare_str = remote_bare.to_string_lossy().to_string();
+        run(&["remote", "add", "upstream", &bare_str]);
+        run(&["checkout", "-qb", "local-rel"]);
+        std::fs::write(repo.join("rel.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "rel init"]);
+        run(&["push", "-u", "upstream", "refs/heads/local-rel:refs/heads/release-v2"]);
+
+        // Add another commit on local-rel, then switch back to main
+        std::fs::write(repo.join("rel.txt"), "v2\n").unwrap();
+        run(&["commit", "-qam", "rel v2"]);
+        let expected_oid = git_ok(&repo, &["rev-parse", "refs/heads/local-rel"]).unwrap();
+        run(&["checkout", "-q", "main"]);
+
+        let cwd = repo.to_string_lossy().to_string();
+        let res = push_with(&cwd, None, Some("local-rel"), false, false).unwrap();
+        assert_eq!(res["remote"], "upstream");
+        assert_eq!(res["branch"], "local-rel");
+        let pushed_oid = git_ok(&remote_bare, &["rev-parse", "refs/heads/release-v2"]).unwrap();
+        assert_eq!(pushed_oid, expected_oid);
+    }
+
+    #[test]
+    fn local_tracking_remote_dot_is_ignored_as_remote_upstream() {
+        let d = tempfile::tempdir().unwrap();
+        let remote_bare = d.path().join("origin.git");
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&remote_bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(git(&remote_bare, &["init", "--bare", "-q"]).unwrap().status.success());
+
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        // Track local branch `main` (`branch.rel-local.remote = "."`) with no real remote yet
+        run(&["checkout", "-qb", "rel-local", "--track", "main"]);
+        std::fs::write(repo.join("rel.txt"), "r1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "rel commit"]);
+        run(&["checkout", "-qb", "feat", "rel-local"]);
+        std::fs::write(repo.join("f.txt"), "f1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "feat commit"]);
+
+        let cwd = repo.to_string_lossy().to_string();
+        let pv = merge_preview(&cwd, "feat", Some("rel-local"), "merge").unwrap();
+        assert_eq!(pv["targetHasUpstream"], false);
+        assert!(pv["targetUpstream"].is_null());
+        assert_eq!(pv["hasRemote"], false);
+
+        // Once a real remote is added, pushing `rel-local` must push to `origin`, NOT `.` (which would overwrite `main`)
+        let main_before = git_ok(&repo, &["rev-parse", "refs/heads/main"]).unwrap();
+        let bare_str = remote_bare.to_string_lossy().to_string();
+        run(&["remote", "add", "origin", &bare_str]);
+        let pushed = push_with(&cwd, None, Some("rel-local"), false, false).unwrap();
+        assert_eq!(pushed["remote"], "origin");
+        assert_eq!(git_ok(&repo, &["rev-parse", "refs/heads/main"]).unwrap(), main_before);
+        let rel_oid = git_ok(&repo, &["rev-parse", "refs/heads/rel-local"]).unwrap();
+        assert_eq!(git_ok(&remote_bare, &["rev-parse", "refs/heads/rel-local"]).unwrap(), rel_oid);
+    }
+
+    #[test]
+    fn non_conflict_checked_out_merge_failure_surfaces_real_git_error() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        // Create an orphan branch with unrelated history
+        run(&["checkout", "--orphan", "orphan-br"]);
+        run(&["rm", "-rf", "."]);
+        std::fs::write(repo.join("orphan.txt"), "o1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "orphan init"]);
+        run(&["checkout", "-q", "main"]);
+
+        let cwd = repo.to_string_lossy().to_string();
+        for (squash, keep) in [(false, false), (false, true), (true, false), (true, true)] {
+            let err = merge_with(&cwd, "orphan-br", None, squash, None, keep).unwrap_err();
+            let app_key = err
+                .downcast_ref::<AppError>()
+                .and_then(|a| a.detail.as_ref())
+                .map(|d| d.key.as_str());
+            assert_ne!(app_key, Some("git.mergeConflictAborted"), "non-conflict failure must not be misclassified as conflict");
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("unrelated"),
+                "expected real git error, got: {err}"
+            );
+        }
+
+        // Non-conflict failure 2: pre-merge-commit hook rejects a clean non-FF merge after MERGE_HEAD is written
+        run(&["checkout", "-qb", "feat-clean"]);
+        std::fs::write(repo.join("feat.txt"), "f1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "feat commit"]);
+        run(&["checkout", "-qb", "release", "main"]);
+        std::fs::write(repo.join("rel.txt"), "r1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "rel commit"]);
+        run(&["checkout", "-q", "main"]);
+        std::fs::write(repo.join("main2.txt"), "m2\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "main commit"]);
+
+        let hook_path = repo.join(".git").join("hooks").join("pre-merge-commit");
+        std::fs::write(&hook_path, "#!/bin/sh\necho hook_rejected_merge >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms).unwrap();
+        }
+        for keep in [false, true] {
+            let err = merge_with(&cwd, "feat-clean", None, false, None, keep).unwrap_err();
+            let app_key = err
+                .downcast_ref::<AppError>()
+                .and_then(|a| a.detail.as_ref())
+                .map(|d| d.key.as_str());
+            assert_ne!(app_key, Some("git.mergeConflictAborted"), "hook rejection must not be misclassified as conflict");
+            assert!(
+                err.to_string().contains("hook_rejected_merge"),
+                "expected hook error output, got: {err}"
+            );
+            assert!(git_ok(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(), "working tree must stay clean after hook failure");
+            assert!(active_conflict_op(&repo).is_none(), "MERGE_HEAD must be cleared after hook failure");
+        }
+        let _ = std::fs::remove_file(&hook_path);
+
+        // Non-conflict failure 3: commit.gpgsign=true signing failure on unchecked-out target fallback path
+        // must surface the real error, leave the working tree clean, and restore main repo back to `main`.
+        run(&["config", "commit.gpgsign", "true"]);
+        run(&["config", "gpg.program", "nonexistent-gpg-binary-for-test"]);
+        for squash in [false, true] {
+            let err = merge_with(&cwd, "feat-clean", Some("release"), squash, Some("squash msg"), false).unwrap_err();
+            let app_key = err
+                .downcast_ref::<AppError>()
+                .and_then(|a| a.detail.as_ref())
+                .map(|d| d.key.as_str());
+            assert_ne!(app_key, Some("git.mergeConflictAborted"), "gpg failure must not be misclassified as conflict");
+            assert_eq!(
+                git_ok(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(),
+                "main",
+                "main repo must be restored back to original branch after fallback failure"
+            );
+            assert!(
+                git_ok(&repo, &["status", "--porcelain"]).unwrap().trim().is_empty(),
+                "main repo working tree must stay clean after fallback failure (squash={squash})"
+            );
+            assert!(active_conflict_op(&repo).is_none(), "no leftover merge/squash metadata after fallback failure");
+        }
     }
 }

@@ -78,6 +78,8 @@ import {
   worktreeSlug,
   type WorktreeEntry,
 } from './GitOpsDialogs';
+import { MergeBranchDialog, type MergeDialogPreset, type MergePreviewResult } from './MergeBranchDialog';
+import { pickDefaultMergeTarget, resolveWorktreeBaseBranch } from '../mergeDialogModel';
 import { CombinedDiffView } from './filepanel/CombinedDiffView';
 import { PrStatusBadge } from './PrDialogs';
 import { maybeApproveArchiveHook, openWorktreeSpaceModal, WorktreeHookBanner } from './WorktreeSpaceModal';
@@ -345,6 +347,9 @@ export function FilePanel({
   const [preferCommitPush, setPreferCommitPush] = useState(() => lsGet('wp-prefer-commit-push', true));
   const [newWtOpen, setNewWtOpen] = useState(false);
   const [newWtBase, setNewWtBase] = useState<string | null>(null);
+  const [mergePreset, setMergePreset] = useState<MergeDialogPreset | null>(null);
+  const [dockPreviewTick, setDockPreviewTick] = useState(0);
+  const [dockMergeAhead, setDockMergeAhead] = useState<{ key: string; ahead: number | null } | null>(null);
   const [combinedDiffOpen, setCombinedDiffOpenState] = useState(false);
   const setCombinedDiffOpen = useCallback((next: boolean | ((cur: boolean) => boolean)) => {
     const cur = combinedDiffOpenRef.current;
@@ -2962,6 +2967,7 @@ export function FilePanel({
     refreshTree();
     loadWorktrees(withDetails);
     void loadBranches();
+    setDockPreviewTick((n) => n + 1);
     if (diffScope === 'branch') loadBranchDiff();
   };
 
@@ -3007,6 +3013,7 @@ export function FilePanel({
       toast(tx('fetchedRemotesToast'));
       loadWorktrees(true);
       void loadBranches();
+      setDockPreviewTick((n) => n + 1);
     } catch (e) {
       errorToast(e);
     } finally {
@@ -3105,105 +3112,10 @@ export function FilePanel({
 
   const effDefaultBranch = branchesInfo?.defaultBranch || wtDefaultBranch || '';
 
-  const doMergeToDefault = async (sourceBranch: string, squash: boolean) => {
-    const target = effDefaultBranch;
-    if (!target || gitBusy) return;
-    let message: string | undefined;
-    if (squash) {
-      const m = (
-        await askText({
-          title: tx('squashCommitMsgTitle', { source: sourceBranch, target }),
-          label: tx('squashCommitMsgLabel'),
-          value: `feat: ${sourceBranch}`,
-        })
-      )?.trim();
-      if (!m) return;
-      message = m;
-    } else {
-      const ok = await askConfirm({
-        title: tx('mergeBackConfirmTitle', { source: sourceBranch, target }),
-        message: tx('mergeBackConfirmMsg', { target }),
-        okText: tx('mergeBackIntoShort', { target }),
-      });
-      if (!ok) return;
-    }
-    setGitBusy(true);
-    try {
-      const r = await rpc<{ alreadyUpToDate?: boolean }>(hostId, 'git.merge', {
-        cwd,
-        source: sourceBranch,
-        target,
-        squash,
-        ...(message ? { message } : {}),
-      });
-      toast(r?.alreadyUpToDate ? tx('mergeAlreadyUpToDateToast', { source: sourceBranch, target }) : tx('mergedBranchToast', { source: sourceBranch, target }));
-      refreshGitAll(true);
-    } catch (err) {
-      errorToast(err);
-    } finally {
-      setGitBusy(false);
-    }
-  };
-
-  const doMergeIntoCurrent = async (sourceBranch: string) => {
-    if (!git || gitBusy) return;
-    const ok = await askConfirm({
-      title: tx('mergeIntoCurrentConfirm', { source: sourceBranch, target: git.branch || 'HEAD' }),
-      okText: tx('mergeIntoCurrentBranch'),
-    });
-    if (!ok) return;
-    setGitBusy(true);
-    try {
-      const r = await rpc<{ alreadyUpToDate?: boolean; conflicts?: boolean; files?: string[] }>(hostId, 'git.merge', {
-        cwd,
-        source: sourceBranch,
-        keepConflicts: true,
-      });
-      if (r?.conflicts) {
-        toast(tx('gitConflictsDetectedToast', { count: r.files?.length ?? 0 }), 'error');
-        refreshConflictStatus();
-      } else {
-        toast(
-          r?.alreadyUpToDate
-            ? tx('mergeAlreadyUpToDateToast', { source: sourceBranch, target: git.branch || 'HEAD' })
-            : tx('mergedBranchToast', { source: sourceBranch, target: git.branch || 'HEAD' }),
-        );
-      }
-      refreshGitAll(true);
-    } catch (err) {
-      errorToast(err);
-    } finally {
-      setGitBusy(false);
-    }
-  };
-
-  const doRebaseOnto = async (onto: string) => {
-    if (!git || gitBusy) return;
-    const ok = await askConfirm({
-      title: tx('rebaseOntoConfirmTitle', { branch: git.branch || 'HEAD', onto }),
-      message: tx('rebaseOntoConfirmMsg', { onto }),
-      okText: tx('rebaseOntoBranch'),
-    });
-    if (!ok) return;
-    setGitBusy(true);
-    try {
-      const r = await rpc<{ conflicts?: boolean; files?: string[] }>(hostId, 'git.rebase', {
-        cwd,
-        onto,
-        keepConflicts: true,
-      });
-      if (r?.conflicts) {
-        toast(tx('gitConflictsDetectedToast', { count: r.files?.length ?? 0 }), 'error');
-        refreshConflictStatus();
-      } else {
-        toast(tx('rebasedBranchToast', { branch: git.branch || 'HEAD', onto }));
-      }
-      refreshGitAll(true);
-    } catch (err) {
-      errorToast(err);
-    } finally {
-      setGitBusy(false);
-    }
+  const openMergeDialog = (preset: MergeDialogPreset) => {
+    setMergePreset(preset);
+    loadWorktrees(true);
+    void loadBranches();
   };
 
   const doAbortConflict = async () => {
@@ -4583,6 +4495,63 @@ export function FilePanel({
         .map((f) => ({ rel: f.rel, oldPath: f.oldPath, status: f.status, added: f.added, deleted: f.deleted })),
     [uncommittedKeys, git],
   );
+  const currentBaseBranch = useMemo(
+    () => resolveWorktreeBaseBranch(currentWorktree?.path ?? cwd, hostSessions, sessInfo?.worktree?.baseBranch ?? null),
+    [currentWorktree?.path, cwd, hostSessions, sessInfo?.worktree?.baseBranch],
+  );
+  const smartMergeTarget = useMemo(() => {
+    const curBranch = git?.branch;
+    if (!curBranch || curBranch === 'HEAD') return '';
+    const locals = (branchesInfo?.branches ?? []).map((b) => b.name).filter(Boolean);
+    if (locals.length > 0) {
+      return pickDefaultMergeTarget(curBranch, locals, currentBaseBranch, effDefaultBranch);
+    }
+    if (currentBaseBranch && currentBaseBranch !== curBranch) return currentBaseBranch;
+    if (effDefaultBranch && effDefaultBranch !== curBranch) return effDefaultBranch;
+    return '';
+  }, [git?.branch, branchesInfo?.branches, currentBaseBranch, effDefaultBranch]);
+
+  const dockCurWt = currentWorktree ?? worktrees.find((w) => w.isCurrent || norm(w.path) === norm(cwd));
+  const dockCurBr = branchesInfo?.branches.find((b) => b.current || (!!git?.branch && b.name === git.branch));
+  const dockAheadCount = git ? (git.hasTrack ? (git.ahead ?? 0) : (dockCurBr?.ahead ?? dockCurWt?.ahead ?? 0)) : 0;
+  const dockBehindCount = git ? (git.hasTrack ? (git.behind ?? 0) : (dockCurBr?.behind ?? dockCurWt?.behind ?? 0)) : 0;
+  const isDefaultBranchSelf = !!effDefaultBranch && !!git?.branch && git.branch === effDefaultBranch;
+
+  const dockMergeKey =
+    visible &&
+    view === 'changes' &&
+    git?.branch &&
+    git.branch !== 'HEAD' &&
+    !isDefaultBranchSelf &&
+    commitFiles.length === 0 &&
+    dockAheadCount === 0 &&
+    dockBehindCount === 0 &&
+    smartMergeTarget
+      ? `${hostId}|${cwd}|${git.branch}|${git.head ?? ''}|${smartMergeTarget}|${dockPreviewTick}`
+      : '';
+
+  useEffect(() => {
+    if (!dockMergeKey || !git?.branch || !smartMergeTarget) return;
+    if (dockMergeAhead?.key === dockMergeKey) return;
+    let cancelled = false;
+    rpc<MergePreviewResult>(hostId, 'git.mergePreview', {
+      cwd,
+      source: git.branch,
+      target: smartMergeTarget,
+      mode: 'merge',
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setDockMergeAhead({ key: dockMergeKey, ahead: res.alreadyUpToDate ? 0 : res.commitsAhead });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setDockMergeAhead({ key: dockMergeKey, ahead: null });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dockMergeKey, dockMergeAhead?.key, hostId, cwd, git?.branch, smartMergeTarget]);
 
   const combinedRefreshSeqRef = useRef(0);
   const combinedRefreshRev = useMemo(
@@ -5150,11 +5119,20 @@ export function FilePanel({
             />
           )}
           {view === 'changes' && git && (() => {
-            const curWt = worktrees.find((w) => w.isCurrent || norm(w.path) === norm(cwd));
-            const curBr = branchesInfo?.branches.find((b) => b.current || (!!git.branch && b.name === git.branch));
-            const aheadCount = git.hasTrack ? (git.ahead ?? 0) : (curBr?.ahead ?? curWt?.ahead ?? 0);
-            const behindCount = git.hasTrack ? (git.behind ?? 0) : (curBr?.behind ?? curWt?.behind ?? 0);
-            const canMergeMain = !!effDefaultBranch && !!git.branch && git.branch !== effDefaultBranch && git.branch !== 'HEAD';
+            const curWt = dockCurWt;
+            const aheadCount = dockAheadCount;
+            const behindCount = dockBehindCount;
+            const canOpenMerge = !!git.branch && git.branch !== 'HEAD';
+            const mergeTargetForDock = smartMergeTarget;
+            const liveAheadForTarget = dockMergeAhead?.key === dockMergeKey ? dockMergeAhead.ahead : undefined;
+            const hasAheadForMerge =
+              liveAheadForTarget != null
+                ? liveAheadForTarget > 0
+                : curWt?.aheadBase != null
+                  ? curWt.aheadBase > 0
+                  : false;
+            const showAdaptiveMerge =
+              canOpenMerge && !!mergeTargetForDock && !isDefaultBranchSelf && hasAheadForMerge;
             const busyDock = pushing || fetching || gitBusy;
 
             let splitPrimary = false;
@@ -5185,12 +5163,18 @@ export function FilePanel({
               splitLabel = tx('pushAheadBtn', { n: aheadCount });
               splitTitle = tx('pushBranch');
               splitRun = () => void doPush();
-            } else if (canMergeMain) {
+            } else if (showAdaptiveMerge) {
               splitPrimary = false;
               splitIcon = 'git-merge';
-              splitLabel = tx('mergeBackIntoShort', { target: effDefaultBranch });
-              splitTitle = tx('mergeBackInto', { target: effDefaultBranch });
-              splitRun = () => void doMergeToDefault(git.branch, false);
+              splitLabel = tx('mergeSubmitMergeBtn', { target: mergeTargetForDock });
+              splitTitle = tx('mergeBranchMenuItem');
+              splitRun = () =>
+                openMergeDialog({
+                  anchorBranch: git.branch,
+                  anchorCwd: cwd,
+                  anchorWorktree: curWt ?? null,
+                  direction: 'into-target',
+                });
             }
 
             const openDockMenu = (e: React.MouseEvent<HTMLElement>) => {
@@ -5238,43 +5222,44 @@ export function FilePanel({
                     ]
                   : []),
                 {
-                  label: tx('worktreeSpaceMenuBtn'),
-                  icon: 'git-worktree',
-                  run: () => openWorktreeSpaceModal(hostId),
-                },
-                {
                   label: tx('pullSyncAction'),
                   icon: 'download',
                   hint: behindCount > 0 ? `↓${behindCount}` : undefined,
                   disabled: busyDock,
                   run: () => void doPull(),
                 },
-                ...(canMergeMain
-                  ? [
-                      '-' as const,
-                      {
-                        label: tx('mergeBackIntoItem', { target: effDefaultBranch }),
-                        icon: 'git-merge',
-                        disabled: busyDock,
-                        run: () => void doMergeToDefault(git.branch, false),
-                      },
-                      {
-                        label: tx('squashBackInto', { target: effDefaultBranch }),
-                        icon: 'git-commit',
-                        disabled: busyDock,
-                        run: () => void doMergeToDefault(git.branch, true),
-                      },
-                    ]
-                  : []),
-                '-',
                 {
                   label: tx('fetchRemotesAction'),
                   icon: 'refresh',
                   disabled: busyDock,
                   run: () => void doFetch(),
                 },
+                ...(canOpenMerge
+                  ? [
+                      '-' as const,
+                      {
+                        label: tx('mergeBranchMenuItem'),
+                        icon: 'git-merge',
+                        hint: mergeTargetForDock ? `→ ${mergeTargetForDock}` : undefined,
+                        disabled: busyDock,
+                        run: () =>
+                          openMergeDialog({
+                            anchorBranch: git.branch,
+                            anchorCwd: cwd,
+                            anchorWorktree: curWt ?? null,
+                            direction: 'into-target',
+                          }),
+                      },
+                    ]
+                  : []),
+                '-',
+                {
+                  label: tx('worktreeSpaceMenuBtn'),
+                  icon: 'git-worktree',
+                  run: () => openWorktreeSpaceModal(hostId),
+                },
               ];
-              openMenu({ clientX: r.left, clientY: Math.max(8, r.top - 220) }, items);
+              openMenu({ clientX: r.left, clientY: Math.max(8, r.top - 268) }, items);
             };
 
             return (
@@ -6093,13 +6078,41 @@ export function FilePanel({
           onClose={() => setReviewPreset(null)}
         />
       )}
+      {mergePreset && git && (
+        <MergeBranchDialog
+          hostId={hostId}
+          panelCwd={cwd}
+          preset={mergePreset}
+          branchesInfo={branchesInfo}
+          worktrees={worktrees}
+          defaultBranch={effDefaultBranch}
+          sessionBaseBranch={sessInfo?.worktree?.baseBranch ?? null}
+          hostSessions={hostSessions}
+          currentSessionId={sessionId}
+          onApproveArchiveHook={(repoCwd) => maybeApproveArchiveHook(hostId, repoCwd)}
+          onSwitchWorktree={onSwitchCwd ? (p) => void switchWorktree(p) : undefined}
+          onMerged={() => {
+            setPrRefreshTick((n) => n + 1);
+            setDockPreviewTick((n) => n + 1);
+            refreshGitAll(true);
+          }}
+          onConflictsKept={() => {
+            setDockPreviewTick((n) => n + 1);
+            refreshConflictStatus();
+            refreshGitAll(true);
+          }}
+          onClose={() => setMergePreset(null)}
+        />
+      )}
       {bwOpen && bwBtnRef.current && git && (
         <BranchWorktreePopover
           anchor={bwBtnRef.current}
           cwd={cwd}
           standalone={standalone}
           worktrees={worktrees}
+          currentBranch={git.branch}
           defaultBranch={wtDefaultBranch}
+          sessionBaseBranch={sessInfo?.worktree?.baseBranch ?? null}
           branchesInfo={branchesInfo}
           loadingBranches={branchesLoading}
           fetching={fetching}
@@ -6112,11 +6125,7 @@ export function FilePanel({
           onCreateBranch={(base) => void createBranch(base)}
           onCreateWorktree={(base) => openNewWorktree(base)}
           onOpenBranchInWorktree={(br) => void doOpenBranchInWorktree(br)}
-          onMergeWorktreeToDefault={(wt, squash) => {
-            if (wt.branch) void doMergeToDefault(wt.branch, squash);
-          }}
-          onMergeBranchIntoCurrent={(br) => void doMergeIntoCurrent(br)}
-          onRebaseOnto={(br) => void doRebaseOnto(br)}
+          onOpenMergeDialog={(preset) => openMergeDialog(preset)}
           onCompareBranch={doCompareBranch}
           onRenameBranch={(br) => void doRenameBranch(br)}
           onDeleteBranch={(br) => void doDeleteBranch(br)}

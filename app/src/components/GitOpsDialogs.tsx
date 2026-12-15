@@ -7,8 +7,10 @@ import { rpcErrorDetail, rpcErrorKey } from '../rpcError';
 import { errorToast, skey as sessionKey, toast } from '../store';
 import { rpc } from '../transport';
 import { isHostSession, normDirPath, type SessionInfo } from '../types';
+import { resolveWorktreeBaseBranch } from '../mergeDialogModel';
 import { isMobile } from '../util';
 import { Icon } from './Icon';
+import type { MergeDialogPreset } from './MergeBranchDialog';
 import { openMenu, type MenuItem } from './Overlay';
 
 const tx = getT('filePanel');
@@ -513,7 +515,9 @@ export function BranchWorktreePopover({
   cwd,
   standalone,
   worktrees,
+  currentBranch,
   defaultBranch,
+  sessionBaseBranch,
   branchesInfo,
   loadingBranches,
   fetching,
@@ -526,9 +530,7 @@ export function BranchWorktreePopover({
   onCreateBranch,
   onCreateWorktree,
   onOpenBranchInWorktree,
-  onMergeWorktreeToDefault,
-  onMergeBranchIntoCurrent,
-  onRebaseOnto,
+  onOpenMergeDialog,
   onCompareBranch,
   onRenameBranch,
   onDeleteBranch,
@@ -543,7 +545,9 @@ export function BranchWorktreePopover({
   cwd: string;
   standalone?: boolean;
   worktrees: WorktreeEntry[];
+  currentBranch?: string | null;
   defaultBranch?: string | null;
+  sessionBaseBranch?: string | null;
   branchesInfo: BranchesResult | null;
   loadingBranches?: boolean;
   fetching?: boolean;
@@ -556,9 +560,7 @@ export function BranchWorktreePopover({
   onCreateBranch: (base?: string) => void;
   onCreateWorktree: (base?: string) => void;
   onOpenBranchInWorktree: (branch: string) => void;
-  onMergeWorktreeToDefault: (wt: WorktreeEntry, squash: boolean) => void;
-  onMergeBranchIntoCurrent: (branch: string) => void;
-  onRebaseOnto: (branch: string) => void;
+  onOpenMergeDialog: (preset: MergeDialogPreset) => void;
   onCompareBranch: (branch: string) => void;
   onRenameBranch: (branch: string) => void;
   onDeleteBranch: (branch: string) => void;
@@ -644,7 +646,15 @@ export function BranchWorktreePopover({
 
   const curNorm = normPath(cwd);
   const effDefaultBranch = defaultBranch || branchesInfo?.defaultBranch || 'main';
+  const effCurrentBranch = currentBranch || branchesInfo?.current || '';
   const term = q.trim().toLowerCase();
+
+  const wtBaseOf = (w: WorktreeEntry) =>
+    resolveWorktreeBaseBranch(
+      w.path,
+      hostSessions,
+      normPath(w.path) === curNorm ? sessionBaseBranch : null,
+    ) || effDefaultBranch;
 
   // Map normalized directory path -> primary bound top-level session (running takes priority over most recent idle)
   const sessionByDir = useMemo(() => {
@@ -817,7 +827,8 @@ export function BranchWorktreePopover({
   const openWorktreeMenu = (e: React.MouseEvent<HTMLElement>, w: WorktreeEntry, active: boolean, sess?: BoundSession) => {
     e.stopPropagation();
     const r = e.currentTarget.getBoundingClientRect();
-    const canMergeMain = !w.isMain && !!w.branch && w.branch !== effDefaultBranch && !w.prunable;
+    const canMerge = !!w.branch && !w.detached && !w.prunable;
+    const wtBase = wtBaseOf(w);
     const items: (MenuItem | '-')[] = [
       ...(!active && onSwitchWorktree
         ? [
@@ -856,25 +867,29 @@ export function BranchWorktreePopover({
             },
           ]
         : []),
-      ...(canMergeMain
+      ...(canMerge
         ? [
             '-' as const,
             {
-              label: tx('mergeBackInto', { target: effDefaultBranch }),
+              label: tx('mergeBranchMenuItem'),
               icon: 'git-merge',
-              run: () => onMergeWorktreeToDefault(w, false),
-            },
-            {
-              label: tx('squashBackInto', { target: effDefaultBranch }),
-              icon: 'git-commit',
-              run: () => onMergeWorktreeToDefault(w, true),
+              hint: wtBase && wtBase !== w.branch ? `→ ${wtBase}` : undefined,
+              run: () => {
+                onClose();
+                onOpenMergeDialog({
+                  anchorBranch: w.branch!,
+                  anchorCwd: w.path,
+                  anchorWorktree: w,
+                  direction: 'into-target',
+                });
+              },
             },
           ]
         : []),
       ...((!active && onSwitchWorktree) ||
       (sess && onJumpToSession && sess.id !== currentSessionId) ||
       (!standalone && onNewSessionAt) ||
-      canMergeMain
+      canMerge
         ? ['-' as const]
         : []),
       ...(w.branch && !w.detached
@@ -910,6 +925,7 @@ export function BranchWorktreePopover({
     const r = e.currentTarget.getBoundingClientRect();
     const occupiedElsewhere = !!wt && normPath(wt.path) !== curNorm;
     const isDefault = b.name === branchesInfo?.defaultBranch || b.name === effDefaultBranch;
+    const hasCurBranch = !!effCurrentBranch && effCurrentBranch !== 'HEAD';
     const items: (MenuItem | '-')[] = [
       occupiedElsewhere && onSwitchWorktree
         ? {
@@ -950,16 +966,55 @@ export function BranchWorktreePopover({
       ...(!b.current
         ? [
             '-' as const,
-            {
-              label: tx('mergeIntoCurrentBranch'),
-              icon: 'git-merge',
-              run: () => onMergeBranchIntoCurrent(b.name),
-            },
-            {
-              label: tx('rebaseOntoBranch'),
-              icon: 'git-rebase',
-              run: () => onRebaseOnto(b.name),
-            },
+            ...(hasCurBranch
+              ? [
+                  {
+                    label: tx('mergeIntoOtherBranchAction'),
+                    icon: 'git-merge',
+                    run: () => {
+                      onClose();
+                      onOpenMergeDialog({
+                        anchorBranch: effCurrentBranch,
+                        anchorCwd: cwd,
+                        anchorWorktree: currentWt,
+                        direction: 'into-target',
+                        otherBranch: b.name,
+                        strategy: 'merge',
+                      });
+                    },
+                  },
+                  {
+                    label: tx('mergeIntoCurrentBranch'),
+                    icon: 'git-merge',
+                    run: () => {
+                      onClose();
+                      onOpenMergeDialog({
+                        anchorBranch: effCurrentBranch,
+                        anchorCwd: cwd,
+                        anchorWorktree: currentWt,
+                        direction: 'into-current',
+                        otherBranch: b.name,
+                        strategy: 'merge',
+                      });
+                    },
+                  },
+                  {
+                    label: tx('rebaseOntoBranch'),
+                    icon: 'git-rebase',
+                    run: () => {
+                      onClose();
+                      onOpenMergeDialog({
+                        anchorBranch: effCurrentBranch,
+                        anchorCwd: cwd,
+                        anchorWorktree: currentWt,
+                        direction: 'into-current',
+                        otherBranch: b.name,
+                        strategy: 'rebase',
+                      });
+                    },
+                  },
+                ]
+              : []),
             {
               label: tx('compareWithCurrent'),
               icon: 'compare',
@@ -991,6 +1046,7 @@ export function BranchWorktreePopover({
   const openRemoteBranchMenu = (e: React.MouseEvent<HTMLElement>, name: string) => {
     e.stopPropagation();
     const r = e.currentTarget.getBoundingClientRect();
+    const hasCurBranch = !!effCurrentBranch && effCurrentBranch !== 'HEAD';
     openMenu(
       { clientX: r.right - 210, clientY: r.bottom + 4 },
       [
@@ -1011,11 +1067,40 @@ export function BranchWorktreePopover({
           },
         },
         '-',
-        {
-          label: tx('mergeIntoCurrentBranch'),
-          icon: 'git-merge',
-          run: () => onMergeBranchIntoCurrent(name),
-        },
+        ...(hasCurBranch
+          ? [
+              {
+                label: tx('mergeIntoCurrentBranch'),
+                icon: 'git-merge',
+                run: () => {
+                  onClose();
+                  onOpenMergeDialog({
+                    anchorBranch: effCurrentBranch,
+                    anchorCwd: cwd,
+                    anchorWorktree: currentWt,
+                    direction: 'into-current',
+                    otherBranch: name,
+                    strategy: 'merge',
+                  });
+                },
+              },
+              {
+                label: tx('rebaseOntoBranch'),
+                icon: 'git-rebase',
+                run: () => {
+                  onClose();
+                  onOpenMergeDialog({
+                    anchorBranch: effCurrentBranch,
+                    anchorCwd: cwd,
+                    anchorWorktree: currentWt,
+                    direction: 'into-current',
+                    otherBranch: name,
+                    strategy: 'rebase',
+                  });
+                },
+              },
+            ]
+          : []),
         {
           label: tx('compareWithCurrent'),
           icon: 'compare',
@@ -1055,9 +1140,10 @@ export function BranchWorktreePopover({
     const showHoverBar = !w.prunable;
 
     if (isPinned) {
+      const wtBase = wtBaseOf(w);
       const subParts = [
         sess ? (sess.running ? tx('statusRunningShort') : sess.title || tx('statusIdleSession')) : null,
-        w.isMain ? baseName(w.path) : effDefaultBranch ? tx('basedOnBranch', { base: effDefaultBranch }) : baseName(w.path),
+        w.isMain ? baseName(w.path) : wtBase ? tx('basedOnBranch', { base: wtBase }) : baseName(w.path),
       ].filter(Boolean);
       return (
         <div
@@ -1184,12 +1270,20 @@ export function BranchWorktreePopover({
                 </button>
               )
             )}
-            {showHoverBar && !w.isMain && !!w.branch && w.branch !== effDefaultBranch && (
+            {showHoverBar && !w.isMain && !!w.branch && !w.detached && (
               <button
                 type="button"
                 className="wp-bw-act-btn"
-                title={tx('mergeBackInto', { target: effDefaultBranch })}
-                onClick={() => onMergeWorktreeToDefault(w, false)}
+                title={tx('mergeBranchMenuItem')}
+                onClick={() => {
+                  onClose();
+                  onOpenMergeDialog({
+                    anchorBranch: w.branch!,
+                    anchorCwd: w.path,
+                    anchorWorktree: w,
+                    direction: 'into-target',
+                  });
+                }}
               >
                 <Icon name="git-merge" size={12} />
               </button>

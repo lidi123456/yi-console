@@ -583,6 +583,8 @@
     "rebaseConflictAborted": "变基存在冲突，已自动中止，请在终端手动处理",
     "refNotFound": "找不到分支或提交：{{ref}}",
     "sameSourceAndTarget": "源分支与目标分支相同",
+    "targetBranchCheckedOut": "目标分支「{{branch}}」已被并发签出，请重试",
+    "targetBranchMoved": "目标分支「{{branch}}」已发生并发变更，请重试",
     "targetBranchNotFound": "找不到目标分支：{{branch}}",
     "targetWorktreeDirty": "目标分支目录有未提交改动，请先提交或清理后再合并",
     "tooManyFilesForCmdline": "选中文件过多，超出当前 Git 版本的命令行长度限制，请分批提交或升级 Git",

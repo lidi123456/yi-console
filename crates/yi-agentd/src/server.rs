@@ -2231,6 +2231,16 @@ async fn dispatch_inner(
             crate::statusline::invalidate_all();
             val
         }
+        GIT_MERGE_PREVIEW => {
+            let cwd = s(&p, "cwd")?.to_string();
+            let source = s(&p, "source")?.to_string();
+            let target = p["target"].as_str().map(str::to_string);
+            let mode = p["mode"].as_str().unwrap_or("merge").to_string();
+            tokio::task::spawn_blocking(move || {
+                crate::gitops::merge_preview(&cwd, &source, target.as_deref(), &mode)
+            })
+            .await??
+        }
         GIT_MERGE => {
             let cwd = s(&p, "cwd")?.to_string();
             let source = s(&p, "source")?.to_string();

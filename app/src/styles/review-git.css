@@ -469,6 +469,10 @@
   background: color-mix(in srgb, var(--ok) 11%, transparent);
   color: var(--ok);
 }
+.wp-bw-quiet-tag.accent {
+  background: color-mix(in srgb, var(--link) 12%, transparent);
+  color: var(--link);
+}
 .wp-bw-right {
   flex: none;
   display: inline-flex;
@@ -1014,6 +1018,335 @@
   background: var(--bg-2);
   color: var(--text);
   font-size: 12.5px;
+}
+
+/* Orca-style unified MergeBranchDialog */
+.wp-merge-modal {
+  width: min(492px, calc(100vw - 24px));
+  max-height: min(88vh, 720px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  outline: none;
+  overflow: visible;
+}
+.wp-merge-dir-card {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+}
+.wp-merge-slot {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wp-merge-slot-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+.wp-merge-slot-fixed,
+.wp-merge-slot-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  min-width: 0;
+  text-align: left;
+}
+.wp-merge-slot-btn {
+  border-color: var(--border-2);
+  cursor: pointer;
+  transition: border-color 0.12s, box-shadow 0.12s, background 0.12s;
+}
+.wp-merge-slot-btn:hover:not(:disabled) {
+  border-color: var(--link);
+  background: var(--elevated);
+}
+.wp-merge-slot-btn.open {
+  border-color: var(--link);
+  box-shadow: 0 0 0 2px var(--focus);
+}
+.wp-merge-slot-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.wp-merge-swap-btn {
+  flex: none;
+  width: 30px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.wp-merge-swap-btn:hover:not(:disabled) {
+  border-color: var(--link);
+  color: var(--link);
+  background: color-mix(in srgb, var(--link) 8%, var(--panel));
+}
+.wp-merge-swap-btn.active {
+  border-color: color-mix(in srgb, var(--link) 45%, var(--border));
+  color: var(--link);
+  background: color-mix(in srgb, var(--link) 11%, var(--panel));
+}
+.wp-merge-swap-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.wp-merge-picker-wrap {
+  position: relative;
+}
+.wp-merge-picker-pop {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  right: 0;
+  min-width: 220px;
+  z-index: 20;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-2);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.wp-merge-picker-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+}
+.wp-merge-picker-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+}
+.wp-merge-picker-list {
+  max-height: 210px;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.wp-merge-picker-group {
+  padding: 5px 7px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+.wp-merge-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 7px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.wp-merge-picker-item.sel,
+.wp-merge-picker-item:hover {
+  background: var(--bg-3);
+}
+.wp-merge-picker-item.active {
+  font-weight: 600;
+}
+.wp-merge-picker-chk {
+  flex: none;
+  width: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--link);
+}
+.wp-merge-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+}
+.wp-merge-seg-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+.wp-merge-seg-btn:hover:not(:disabled):not(.active) {
+  color: var(--text);
+  background: var(--bg-3);
+}
+.wp-merge-seg-btn.active {
+  background: var(--panel);
+  color: var(--text);
+  border-color: var(--hairline-strong);
+  box-shadow: var(--card-shadow);
+  font-weight: 600;
+}
+.wp-merge-seg-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.wp-merge-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.wp-merge-note .icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+.wp-merge-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: var(--r-md);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.wp-merge-callout.warn {
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+  color: var(--warn);
+}
+.wp-merge-callout-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.wp-merge-callout-head .icon {
+  flex: none;
+  margin-top: 2px;
+}
+.wp-merge-conflict-files {
+  padding-left: 20px;
+  word-break: break-all;
+  opacity: 0.9;
+}
+.wp-merge-callout-acts {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding-left: 20px;
+}
+.wp-merge-inline-hint {
+  font-size: 11.5px;
+  color: var(--warn);
+  opacity: 0.9;
+}
+.wp-merge-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wp-merge-checks .wp-commit-push-toggle {
+  align-items: flex-start;
+}
+.wp-merge-checks .wp-commit-push-toggle input[type='checkbox'] {
+  margin-top: 2px;
+}
+.wp-merge-squash-msg {
+  min-height: 84px;
+  line-height: 1.45;
+}
+.wp-commit-push-toggle.disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.wp-merge-check-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.wp-merge-check-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.35;
+}
+.wp-merge-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 2px;
+  flex-wrap: wrap;
+}
+.wp-merge-foot-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wp-merge-meta-sep {
+  opacity: 0.65;
+}
+.wp-merge-meta-ok {
+  color: var(--ok);
+  font-weight: 500;
+}
+@media (max-width: 540px) {
+  .wp-merge-dir-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .wp-merge-swap-btn {
+    align-self: center;
+    width: 34px;
+    height: 26px;
+  }
 }
 
 /* Commit & Cross-tool Review modals */

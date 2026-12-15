@@ -4,6 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyEventsToStream, createSessionStream } from '../src/sessionStream.ts';
+import {
+  buildDefaultSquashMessage,
+  pickDefaultMergeTarget,
+  resolveTargetOnDirectionSwap,
+} from '../src/mergeDialogModel.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const srcDir = path.resolve(__dirname, '../src');
@@ -216,5 +221,60 @@ describe('workbench regression guards', () => {
     assert.equal(prSrc.includes('createPrBtn'), false);
     assert.equal(prSrc.includes('pr-chip create'), false);
     assert.match(prSrc, /if\s*\(!status\?\.available \|\| !status\.authenticated \|\| !status\.pr\)\s*return null;/);
+  });
+
+  test('unified Orca-style MergeBranchDialog model and entry points stay consistent and safe', () => {
+    // 1. Smart default target resolution: anchorBaseBranch -> defaultBranch -> first other local branch
+    assert.equal(
+      pickDefaultMergeTarget('feat/a', ['main', 'release/v2', 'feat/a'], 'release/v2', 'main'),
+      'release/v2',
+    );
+    assert.equal(pickDefaultMergeTarget('feat/a', ['main', 'develop', 'feat/a'], null, 'main'), 'main');
+    assert.equal(pickDefaultMergeTarget('main', ['main', 'release/v2', 'develop'], null, 'main'), 'release/v2');
+    assert.equal(pickDefaultMergeTarget('main', ['main'], null, 'main'), '');
+
+    // 2. Swapping from reverse mode with a remote ref maps to matching local branch or smart default
+    assert.equal(
+      resolveTargetOnDirectionSwap('origin/release/v2', 'feat/a', ['main', 'release/v2', 'feat/a'], null, 'main'),
+      'release/v2',
+    );
+    assert.equal(
+      resolveTargetOnDirectionSwap('origin/untracked', 'feat/a', ['main', 'develop', 'feat/a'], 'develop', 'main'),
+      'develop',
+    );
+
+    // 3. Default squash commit message derives from target..source commit subjects
+    assert.equal(buildDefaultSquashMessage('feat/a', ['feat: single commit'], 1), 'feat: single commit');
+    assert.equal(
+      buildDefaultSquashMessage('feat/a', ['feat: one', 'fix: two'], 2),
+      'feat: one\n\n- feat: one\n- fix: two',
+    );
+    assert.equal(buildDefaultSquashMessage('feat/a', [], 0), 'feat: feat/a');
+
+    // 4. Structural invariants: single MergeBranchDialog entry point, LIFO useBack, dirty guard, and aheadBase gate
+    const mdSrc = fs.readFileSync(path.join(srcDir, 'components/MergeBranchDialog.tsx'), 'utf8');
+    const fpSrc = fs.readFileSync(path.join(srcDir, 'components/FilePanel.tsx'), 'utf8');
+    const gdSrc = fs.readFileSync(path.join(srcDir, 'components/GitOpsDialogs.tsx'), 'utf8');
+
+    assert.match(mdSrc, /useBack\(true,\s*handleClose\)/);
+    assert.match(mdSrc, /useBack\(pickerOpen,\s*\(\)\s*=>\s*setPickerOpen\(false\)\)/);
+    assert.match(mdSrc, /reverseResolveBlockedByDirty/);
+    assert.match(mdSrc, /git\.mergePreview/);
+    // Review fixes: preview key-matching & refresh tick, safe post-merge worktree+branch cleanup, errText i18n
+    assert.match(mdSrc, /previewState\s*&&\s*previewState\.fullKey === previewFullKey/);
+    assert.match(mdSrc, /previewReady/);
+    assert.match(mdSrc, /setPreviewTick\(\(n\) => n \+ 1\)/);
+    assert.match(mdSrc, /deleteBranch:\s*false/);
+    assert.match(mdSrc, /'git\.branchDelete'/);
+    assert.match(mdSrc, /!w\.bare/);
+    assert.match(mdSrc, /pushErr = errText\(err\)/);
+    assert.match(mdSrc, /cleanupErr = errText\(err\)/);
+    assert.equal(fpSrc.includes('doMergeToDefault'), false);
+    assert.match(fpSrc, /showAdaptiveMerge/);
+    assert.match(fpSrc, /!isDefaultBranchSelf &&[\s\S]*?dockAheadCount === 0 &&[\s\S]*?dockBehindCount === 0/);
+    assert.match(fpSrc, /const refreshGitAll =[\s\S]*?setDockPreviewTick\(\(n\) => n \+ 1\);/);
+    assert.match(fpSrc, /<MergeBranchDialog\b/);
+    assert.equal(gdSrc.includes('onMergeWorktreeToDefault'), false);
+    assert.match(gdSrc, /onOpenMergeDialog/);
   });
 });

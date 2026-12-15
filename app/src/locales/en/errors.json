@@ -583,6 +583,8 @@
     "rebaseConflictAborted": "Rebase conflicts detected; rebase was aborted automatically. Resolve conflicts in the terminal",
     "refNotFound": "Branch or commit not found: {{ref}}",
     "sameSourceAndTarget": "Source and target branches are the same",
+    "targetBranchCheckedOut": "Target branch '{{branch}}' was checked out concurrently; please retry",
+    "targetBranchMoved": "Target branch '{{branch}}' changed concurrently; please retry",
     "targetBranchNotFound": "Target branch not found: {{branch}}",
     "targetWorktreeDirty": "Target branch directory has uncommitted changes; commit or clean them before merging",
     "tooManyFilesForCmdline": "Too many files selected for this Git version's command-line length limit; commit in smaller batches or upgrade Git",
