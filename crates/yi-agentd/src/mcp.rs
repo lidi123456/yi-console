@@ -487,6 +487,409 @@ where
     Ok(())
 }
 
+/// Configuration for the concurrent, cancellable, persistent-IPC MCP stdio proxy
+/// used by both in-session `yi-agentd console-mcp` and standalone external `yi-agentd mcp`.
+#[derive(Debug, Clone)]
+pub struct AsyncStdioProxyConfig {
+    pub method: &'static str,
+    pub timeout_secs: u64,
+    pub auto_start: bool,
+    /// Fixed JSON object fields merged into every IPC `params` payload alongside `"packet"`.
+    pub base_params: Value,
+}
+
+/// Abstract async request/cancel backend for `run_async_stdio_proxy_io` (enables full unit testing).
+pub(crate) trait AsyncMcpBackend: Send + Sync + 'static {
+    fn request(
+        &self,
+        packet: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>;
+
+    fn cancel(
+        &self,
+        request_id: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
+}
+
+struct LiveDaemonIpc {
+    write_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    pending: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Result<Value>>>>>,
+    next_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LiveDaemonIpc {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        self.writer_task.abort();
+    }
+}
+
+/// Persistent multiplexed local-IPC client for MCP proxies.
+///
+/// All JSON-RPC requests share ONE persistent local IPC connection so:
+/// - slow waits (`wait: true`) never block concurrent `send`/`stop`/`host.info` requests,
+/// - `notifications/cancelled` routes `mcp.cancel` over the same connection (`connectionId`),
+/// - dropping this client on stdin EOF immediately tears down the IPC connection and cancels
+///   every pending wait belonging to it without killing background sessions.
+struct PersistentDaemonIpc {
+    cfg: AsyncStdioProxyConfig,
+    notify_out: tokio::sync::mpsc::UnboundedSender<String>,
+    conn: tokio::sync::Mutex<Option<LiveDaemonIpc>>,
+}
+
+impl PersistentDaemonIpc {
+    fn new(cfg: AsyncStdioProxyConfig, notify_out: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            cfg,
+            notify_out,
+            conn: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn connect_raw(auto_start: bool) -> Result<impl crate::transport::Duplex> {
+        let mut last_err = None;
+        let attempts = if auto_start { 50 } else { 3 };
+        for i in 0..attempts {
+            match crate::transport::connect().await {
+                Ok(c) => return Ok(c),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => bail!("{e}"),
+                Err(e) => {
+                    last_err = Some(e);
+                    if !auto_start {
+                        if i + 1 < attempts {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        continue;
+                    }
+                    if i == 0 {
+                        crate::paths::ensure_base()?;
+                        crate::spawn_detached()?;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+        Err(anyhow!(
+            "Cannot connect to yi-agentd daemon: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "connection refused".to_string())
+        ))
+    }
+
+    async fn ensure_connected(&self) -> Result<(tokio::sync::mpsc::UnboundedSender<String>, std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Result<Value>>>>>, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+        let mut guard = self.conn.lock().await;
+        if let Some(ref live) = *guard {
+            if live.alive.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok((live.write_tx.clone(), live.pending.clone(), live.next_id.clone()));
+            }
+        }
+        let stream = Self::connect_raw(self.cfg.auto_start).await?;
+        let (r, mut w) = tokio::io::split(stream);
+        let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let pending: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Result<Value>>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let next_id = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let alive_w = alive.clone();
+        let writer_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(line) = write_rx.recv().await {
+                if w.write_all(line.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                    break;
+                }
+            }
+            alive_w.store(false, std::sync::atomic::Ordering::Release);
+        });
+
+        let pending_r = pending.clone();
+        let alive_r = alive.clone();
+        let notify_out = self.notify_out.clone();
+        let reader_task = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                    if let Some(tx) = pending_r.lock().unwrap().remove(&id) {
+                        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                            let msg = err["message"].as_str().unwrap_or("Daemon error").to_string();
+                            let _ = tx.send(Err(anyhow!(msg)));
+                        } else {
+                            let _ = tx.send(Ok(v["result"].clone()));
+                        }
+                    }
+                } else if v.get("method").and_then(Value::as_str) == Some("mcp.notify") {
+                    if let Some(payload) = v.get("params") {
+                        if let Ok(mut s) = serde_json::to_string(payload) {
+                            s.push('\n');
+                            let _ = notify_out.send(s);
+                        }
+                    }
+                }
+            }
+            alive_r.store(false, std::sync::atomic::Ordering::Release);
+            let drained: Vec<_> = pending_r.lock().unwrap().drain().collect();
+            for (_, tx) in drained {
+                let _ = tx.send(Err(anyhow!("Daemon IPC connection closed")));
+            }
+        });
+
+        let ret = (write_tx.clone(), pending.clone(), next_id.clone());
+        *guard = Some(LiveDaemonIpc {
+            write_tx,
+            pending,
+            next_id,
+            alive,
+            reader_task,
+            writer_task,
+        });
+        Ok(ret)
+    }
+
+    async fn send_ipc(&self, method: &str, params: Value, timeout_secs: u64) -> Result<Value> {
+        let (write_tx, pending, next_id) = self.ensure_connected().await?;
+        let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending.lock().unwrap().insert(id, tx);
+        let mut frame = serde_json::to_string(&json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        }))?;
+        frame.push('\n');
+        if write_tx.send(frame).is_err() {
+            pending.lock().unwrap().remove(&id);
+            bail!("Failed to send request to daemon IPC");
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("Daemon closed connection before responding")),
+            Err(_) => {
+                pending.lock().unwrap().remove(&id);
+                Err(anyhow!("MCP request timed out after {timeout_secs}s"))
+            }
+        }
+    }
+}
+
+impl AsyncMcpBackend for PersistentDaemonIpc {
+    fn request(
+        &self,
+        packet: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> {
+        Box::pin(async move {
+            let mut params = self
+                .cfg
+                .base_params
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            params.insert("packet".into(), packet);
+            self.send_ipc(self.cfg.method, Value::Object(params), self.cfg.timeout_secs)
+                .await
+        })
+    }
+
+    fn cancel(
+        &self,
+        request_id: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let live = {
+                let guard = self.conn.lock().await;
+                guard.as_ref().and_then(|l| {
+                    l.alive
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .then(|| (l.write_tx.clone(), l.next_id.clone()))
+                })
+            };
+            if let Some((write_tx, next_id)) = live {
+                let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut frame) = serde_json::to_string(&json!({
+                    "id": id,
+                    "method": yi_proto::methods::MCP_CANCEL,
+                    "params": { "requestId": request_id },
+                })) {
+                    frame.push('\n');
+                    let _ = write_tx.send(frame);
+                }
+            }
+        })
+    }
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + pos > max_bytes {
+                reader.consume(take);
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "mcp.requestTooLarge",
+                    "MCP request is too large",
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        if buf.len() + avail.len() > max_bytes + 1 {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "mcp.requestTooLarge",
+                "MCP request is too large",
+            ));
+        }
+        let len = avail.len();
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    let trimmed_len = String::from_utf8_lossy(&buf)
+        .trim_end_matches(['\r', '\n'])
+        .len();
+    if trimmed_len > max_bytes {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "mcp.requestTooLarge",
+            "MCP request is too large",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+pub(crate) async fn run_async_stdio_proxy_io<R, W, B>(
+    reader: R,
+    mut writer: W,
+    backend: std::sync::Arc<B>,
+    out_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    mut out_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    drain_on_eof: bool,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    B: AsyncMcpBackend,
+{
+    let writer_handle = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Some(line) = out_rx.recv().await {
+            if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut buf_reader = tokio::io::BufReader::new(reader);
+    let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut read_err: Option<anyhow::Error> = None;
+
+    loop {
+        match read_bounded_line(&mut buf_reader, MAX_PROXY_LINE_BYTES).await {
+            Ok(Some(line)) => {
+                // Reap finished tasks opportunistically so long-lived proxies don't accumulate handles
+                while in_flight.try_join_next().is_some() {}
+
+                let Ok(packet) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if packet.get("id").is_none() {
+                    if packet["method"].as_str() == Some("notifications/cancelled") {
+                        if let Some(req_id) =
+                            crate::console_mcp::json_id_to_string(packet["params"].get("requestId"))
+                        {
+                            let b = backend.clone();
+                            in_flight.spawn(async move {
+                                b.cancel(req_id).await;
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if packet.get("method").is_none() {
+                    continue;
+                }
+                let id = packet["id"].clone();
+                let is_tool_call = packet["method"] == "tools/call";
+                let b = backend.clone();
+                let tx = out_tx.clone();
+                in_flight.spawn(async move {
+                    let result = b.request(packet).await;
+                    let response = match result {
+                        Ok(res) => json!({"jsonrpc": "2.0", "id": id, "result": res}),
+                        Err(e) if is_tool_call => {
+                            json!({"jsonrpc": "2.0", "id": id, "result": tool_error(&e.to_string())})
+                        }
+                        Err(e) => {
+                            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.to_string()}})
+                        }
+                    };
+                    if let Ok(mut s) = serde_json::to_string(&response) {
+                        s.push('\n');
+                        let _ = tx.send(s);
+                    }
+                });
+            }
+            Ok(None) => break,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    if read_err.is_none() && drain_on_eof {
+        while in_flight.join_next().await.is_some() {}
+    } else {
+        in_flight.abort_all();
+    }
+    drop(out_tx);
+    drop(backend);
+    let _ = writer_handle.await;
+
+    if let Some(e) = read_err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Run the concurrent, persistent-IPC MCP stdio proxy over process stdin/stdout.
+pub fn run_async_stdio_proxy(cfg: AsyncStdioProxyConfig) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let backend = std::sync::Arc::new(PersistentDaemonIpc::new(cfg, out_tx.clone()));
+        let stdin = tokio::io::stdin();
+        let stdout = tokio::io::stdout();
+        // Per MCP stdio transport spec, stdin EOF signals client disconnect: abort local waits
+        // and drop the persistent IPC socket immediately so the daemon cancels all waits for this connection.
+        run_async_stdio_proxy_io(stdin, stdout, backend, out_tx, out_rx, false).await
+    })
+}
+
 /// Cache identity only; the digest is not used as an authorization credential.
 pub fn fingerprint(servers: &[McpServerConfig]) -> String {
     format!(
@@ -701,5 +1104,128 @@ mod tests {
         let err = run_stdio_proxy_io(std::io::Cursor::new(huge.as_bytes()), &mut huge_out, |_| Ok(json!({})))
             .unwrap_err();
         assert!(err.to_string().contains("MCP request is too large"));
+    }
+
+    #[tokio::test]
+    async fn async_stdio_proxy_handles_concurrent_requests_and_selective_cancellation() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        struct MockBackend {
+            cancels: Arc<Mutex<HashMap<String, crate::capabilities::CancelToken>>>,
+            started_tx: tokio::sync::mpsc::UnboundedSender<String>,
+        }
+
+        impl AsyncMcpBackend for MockBackend {
+            fn request(
+                &self,
+                packet: Value,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> {
+                Box::pin(async move {
+                    let req_id = crate::console_mcp::json_id_to_string(packet.get("id")).unwrap_or_default();
+                    let name = packet["params"]["name"].as_str().unwrap_or("");
+                    if name == "fast" {
+                        return Ok(tool_ok("fast-ok", json!({"fast": true})));
+                    }
+                    let tok = crate::capabilities::CancelToken::new();
+                    self.cancels.lock().unwrap().insert(req_id.clone(), tok.clone());
+                    let _ = self.started_tx.send(req_id.clone());
+                    tok.cancelled().await;
+                    Ok(tool_ok("cancelled", json!({"cancelled": true, "reqId": req_id})))
+                })
+            }
+
+            fn cancel(
+                &self,
+                request_id: String,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+                Box::pin(async move {
+                    if let Some(tok) = self.cancels.lock().unwrap().get(&request_id).cloned() {
+                        tok.cancel();
+                    }
+                })
+            }
+        }
+
+        let (mut client_in, proxy_in) = tokio::io::duplex(16 * 1024);
+        let (proxy_out, client_out) = tokio::io::duplex(16 * 1024);
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let backend = Arc::new(MockBackend {
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            started_tx,
+        });
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy_task = tokio::spawn(async move {
+            run_async_stdio_proxy_io(proxy_in, proxy_out, backend, out_tx, out_rx, true).await
+        });
+
+        let mut reader = tokio::io::BufReader::new(client_out).lines();
+
+        // Fire two blocking waits (id=10, id=11)
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"wait\"}}\n")
+            .await
+            .unwrap();
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"wait\"}}\n")
+            .await
+            .unwrap();
+        let s1 = started_rx.recv().await.unwrap();
+        let s2 = started_rx.recv().await.unwrap();
+        assert!(matches!((s1.as_str(), s2.as_str()), ("10", "11") | ("11", "10")));
+
+        // Fire a fast request (id=12) while BOTH waits are blocked: it must respond immediately!
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"fast\"}}\n")
+            .await
+            .unwrap();
+        let fast_line = tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_line())
+            .await
+            .expect("fast request must not be blocked by pending waits")
+            .unwrap()
+            .unwrap();
+        let fast_resp: Value = serde_json::from_str(&fast_line).unwrap();
+        assert_eq!(fast_resp["id"], 12);
+        assert_eq!(fast_resp["result"]["structuredContent"]["fast"], true);
+
+        // Cancel ONLY id=10; id=11 must stay alive until explicitly cancelled
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":10}}\n")
+            .await
+            .unwrap();
+        let c10_line = tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_line())
+            .await
+            .expect("cancelled wait 10 must return promptly")
+            .unwrap()
+            .unwrap();
+        let c10_resp: Value = serde_json::from_str(&c10_line).unwrap();
+        assert_eq!(c10_resp["id"], 10);
+        assert_eq!(c10_resp["result"]["structuredContent"]["cancelled"], true);
+
+        // Confirm id=11 has NOT been spuriously cancelled
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), reader.next_line())
+                .await
+                .is_err(),
+            "wait 11 must remain active when only wait 10 was cancelled"
+        );
+
+        // Now cancel id=11 and close stdin
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":11}}\n")
+            .await
+            .unwrap();
+        let c11_line = tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_line())
+            .await
+            .expect("cancelled wait 11 must return promptly")
+            .unwrap()
+            .unwrap();
+        let c11_resp: Value = serde_json::from_str(&c11_line).unwrap();
+        assert_eq!(c11_resp["id"], 11);
+        assert_eq!(c11_resp["result"]["structuredContent"]["cancelled"], true);
+
+        drop(client_in);
+        proxy_task.await.unwrap().unwrap();
     }
 }

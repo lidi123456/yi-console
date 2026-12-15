@@ -288,6 +288,8 @@ export interface SessionInfo {
   checkpoints?: TurnCheckpoint[];
   /** Metadata for a read-only cross-tool AI code review side chat */
   review?: ReviewSessionMeta | null;
+  /** Metadata for a multi-agent collaboration Worker sidecar (`collab` domain) */
+  collab?: CollabWorkerMeta | null;
   /** Managed Git worktree bound to this session */
   worktree?: SessionWorktree | null;
   /** Isolated Web Browser session metadata */
@@ -314,6 +316,19 @@ export interface ReviewSessionMeta {
   includedFiles?: string[];
   excludedFiles?: string[];
   totalFilesCount?: number;
+}
+
+export type CollabReadScope = 'none' | 'parent' | 'siblings' | 'family';
+
+export interface CollabWorkerMeta {
+  runId: string;
+  taskId: string;
+  attemptId: string;
+  attemptNo: number;
+  coordinatorPrincipalId: string;
+  readOnly?: boolean;
+  readScope?: CollabReadScope;
+  snapshotCommit?: string | null;
 }
 
 export interface SessionWorktree {
@@ -1264,11 +1279,33 @@ export interface DaemonSettings {
   consoleMcp?: ConsoleMcpSettings;
 }
 
+export type ExternalMcpTier = 'readonly' | 'collaborator' | 'developer' | 'operator';
+
+export interface ExternalMcpPrincipal {
+  id: string;
+  name?: string;
+  enabled?: boolean;
+  maxTier?: ExternalMcpTier;
+  allowedRoots?: string[];
+  maxWorkerPermissionMode?: string | null;
+}
+
+export interface ExternalMcpSettings {
+  enabled?: boolean;
+  allowUnregisteredStdio?: boolean;
+  defaultTier?: ExternalMcpTier;
+  maxStdioTier?: ExternalMcpTier;
+  allowedRoots?: string[];
+  principals?: ExternalMcpPrincipal[];
+}
+
 export interface ConsoleMcpSettings {
   /** Auto-approve high-impact (L2 Confirm) `yi_console` actions without showing a confirmation card */
   autoApproveHighImpact?: boolean;
   /** Optional per-domain allowlist (e.g. ["session", "worktree"]) that runs L2 Confirm actions automatically */
   autonomousDomains?: string[];
+  /** Standalone external MCP (`yi-agentd mcp`) authorization and principal policy */
+  external?: ExternalMcpSettings;
 }
 
 export interface ReviewFinding {
@@ -1330,6 +1367,10 @@ export interface PendingConsoleConfirm {
   summary: string;
   args?: unknown;
   createdAt: number;
+  principalId?: string;
+  clientName?: string;
+  cwd?: string;
+  tier?: ExternalMcpTier;
 }
 
 export type WorktreeCodenameStyle = 'nature' | 'city' | 'short-id';

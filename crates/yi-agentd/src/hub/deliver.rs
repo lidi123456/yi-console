@@ -1161,6 +1161,19 @@ impl Hub {
                     .param_cause("cause", error_detail_of(&e), e.to_string());
                 self.emit(sid, 0, EventBody::error_coded(detail, format!("Failed to send queued message: {e}")));
             }
+            let (is_idle, has_bg) = {
+                let i = rt.info.lock().unwrap();
+                (i.status == SessionStatus::Idle, !i.background_tasks.is_empty())
+            };
+            if is_idle {
+                self.collab.on_turn_settled(
+                    self,
+                    sid,
+                    stop_reason,
+                    !rt.queue.lock().unwrap().is_empty(),
+                    has_bg || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
             return;
         } else if rt.turn.lock().unwrap().pending_enter_worktree.is_some()
             || rt.proc.lock().unwrap().restart_pending
@@ -1181,6 +1194,19 @@ impl Hub {
             let detail = ErrorDetail::new("session.sendQueuedFailed")
                 .param_cause("cause", error_detail_of(&e), e.to_string());
             self.emit(sid, 0, EventBody::error_coded(detail, format!("Failed to send queued message: {e}")));
+        }
+        let (is_idle, has_bg) = {
+            let i = rt.info.lock().unwrap();
+            (i.status == SessionStatus::Idle, !i.background_tasks.is_empty())
+        };
+        if is_idle {
+            self.collab.on_turn_settled(
+                self,
+                sid,
+                stop_reason,
+                !rt.queue.lock().unwrap().is_empty(),
+                has_bg || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed),
+            );
         }
     }
 
@@ -1350,9 +1376,10 @@ impl Hub {
 
     /// True when a side chat can safely use a provider-native fork (`claude --fork-session` / Codex `thread/fork` / `pi --fork`)
     /// from its parent session: same provider & account, strong native session id, and parent is currently idle.
-    pub(super) fn can_native_fork_side(&self, info: &SessionInfo) -> Option<(String, String)> {
+    pub(crate) fn can_native_fork_side(&self, info: &SessionInfo) -> Option<(String, String)> {
         if !info.side_chat
             || info.review.is_some()
+            || info.collab.is_some()
             || info.mode != SessionMode::Structured
             || info.external_id.is_some()
         {

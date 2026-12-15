@@ -4,11 +4,15 @@
 
 use crate::mcp::{tool_error, tool_ok};
 use serde_json::{json, Map, Value};
+use yi_proto::ExternalMcpTier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionAccess {
     /// L0: Allowed everywhere including read-only review and plan modes
     ReadOnly,
+    /// L0-collab: Worker-to-Coordinator collaboration signal (`collab.report` / `collab.ask`),
+    /// always allowed for Workers even in read-only / plan mode
+    CollabSignal,
     /// L1a: Mutates only the caller's own session metadata (allowed in plan mode, denied in read-only review)
     SelfMetaWrite,
     /// L1b: Scoped write within current session/project (denied in plan mode and read-only review)
@@ -21,11 +25,24 @@ impl ActionAccess {
     pub fn label(self) -> &'static str {
         match self {
             Self::ReadOnly => "read-only",
+            Self::CollabSignal => "collab-signal",
             Self::SelfMetaWrite => "self-meta",
             Self::ScopedWrite => "scoped-write",
             Self::Confirm => "confirm",
         }
     }
+}
+
+/// External standalone MCP (`yi-agentd mcp`) exposure policy declared per action.
+/// Keeps external tier and anchor requirements co-located with `ActionDef` as a single source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalPolicy {
+    /// Not exposed to standalone external MCP clients (e.g. review-sidecar-only actions)
+    InternalOnly,
+    /// Exposed to external MCP clients at or above `min_tier`
+    Allow(ExternalMcpTier),
+    /// Exposed to external MCP clients at or above `min_tier`, requiring a bound `--session` anchor
+    RequireAnchor(ExternalMcpTier),
 }
 
 /// Session roles permitted to discover and call an action.
@@ -42,10 +59,12 @@ impl ActionRoles {
     pub const REVIEW: Self = Self(1 << 2);
     /// Bot or Bot-task session (`bot.is_some()`)
     pub const BOT: Self = Self(1 << 3);
+    /// Multi-agent collaboration Worker sidecar (`collab.is_some()`)
+    pub const WORKER: Self = Self(1 << 4);
 
     pub const MAIN_AND_SIDE: Self = Self(Self::MAIN.0 | Self::SIDE.0);
-    pub const NON_BOT: Self = Self(Self::MAIN.0 | Self::SIDE.0 | Self::REVIEW.0);
-    pub const ALL: Self = Self(Self::MAIN.0 | Self::SIDE.0 | Self::REVIEW.0 | Self::BOT.0);
+    pub const NON_BOT: Self = Self(Self::MAIN.0 | Self::SIDE.0 | Self::REVIEW.0 | Self::WORKER.0);
+    pub const ALL: Self = Self(Self::MAIN.0 | Self::SIDE.0 | Self::REVIEW.0 | Self::BOT.0 | Self::WORKER.0);
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -57,6 +76,7 @@ pub struct ActionDef {
     pub name: &'static str,
     pub access: ActionAccess,
     pub roles: ActionRoles,
+    pub external: ExternalPolicy,
     pub summary: &'static str,
     pub notes: &'static str,
     pub input_schema: fn() -> Value,
@@ -354,6 +374,42 @@ impl MultiDomainSpec {
                 }
             }),
         ]
+    }
+
+    /// Returns the exact two-tool MCP surface (`yi_guide` + `yi_call`), plus optional flat tools
+    /// (`<domain>__<action>`) for external clients configured with `--flat-tools`.
+    pub fn flat_tool_schemas(&self, allow: impl Fn(&str, &ActionDef) -> bool) -> Vec<Value> {
+        let mut out = self.tool_schemas();
+        for dom in self.domains {
+            for act in dom.actions {
+                if !allow(dom.name, act) {
+                    continue;
+                }
+                let flat_name = format!("{}__{}", dom.name, act.name);
+                let ro = act.access == ActionAccess::ReadOnly;
+                let destructive = act.access == ActionAccess::Confirm
+                    && matches!(act.name, "remove" | "prune" | "delete");
+                out.push(json!({
+                    "name": flat_name,
+                    "description": format!("[{}.{} | {}] {}", dom.name, act.name, act.access.label(), act.summary),
+                    "annotations": {
+                        "readOnlyHint": ro,
+                        "destructiveHint": destructive,
+                        "idempotentHint": ro,
+                        "openWorldHint": false
+                    },
+                    "inputSchema": (act.input_schema)(),
+                }));
+            }
+        }
+        out
+    }
+
+    /// Resolve a flat tool name (`<domain>__<action>`) back to `"<domain>.<action>"`.
+    pub fn resolve_flat_tool(&self, tool: &str) -> Option<String> {
+        let (d, a) = tool.split_once("__")?;
+        let (dom, act) = self.find_action(Some(d), a)?;
+        Some(format!("{}.{}", dom.name, act.name))
     }
 
     /// Resolve a domain + action pair from `("domain.action")` or `(Some("domain"), "action")`.
@@ -708,6 +764,7 @@ mod tests {
             name: "inspect",
             access: ActionAccess::ReadOnly,
             roles: ActionRoles::ALL,
+            external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
             summary: "Inspect state",
             notes: "Read only",
             input_schema: || json!({"type": "object", "properties": {"id": {"type": "string"}}}),
@@ -717,6 +774,7 @@ mod tests {
             name: "mutate",
             access: ActionAccess::SelfMetaWrite,
             roles: ActionRoles::MAIN_AND_SIDE,
+            external: ExternalPolicy::InternalOnly,
             summary: "Mutate meta",
             notes: "Self meta only",
             input_schema: || json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
@@ -737,6 +795,7 @@ mod tests {
         name: "danger",
         access: ActionAccess::Confirm,
         roles: ActionRoles::MAIN,
+        external: ExternalPolicy::Allow(ExternalMcpTier::Operator),
         summary: "Dangerous action",
         notes: "Needs confirm",
         input_schema: || json!({"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]}),

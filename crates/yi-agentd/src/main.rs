@@ -27,7 +27,9 @@ mod install;
 mod log;
 mod bot_mcp;
 mod browser;
+mod capabilities;
 mod clientmcp;
+mod collab;
 mod computer_use;
 mod console_mcp;
 mod guides;
@@ -76,6 +78,7 @@ fn main() {
         "session-mcp" => session_mcp::proxy_main(&args[1..]),
         "review-mcp" => review_mcp::proxy_main(&args[1..]),
         "console-mcp" => console_mcp::proxy_main(&args[1..]),
+        "mcp" => console_mcp::external_proxy_main(&args[1..]),
         "bot-mcp" => bot_mcp::proxy_main(&args[1..]),
         "client-mcp" => clientmcp::proxy_main(&args[1..]),
         "serve" => serve(args.iter().any(|a| a == "-f" || a == "--foreground")),
@@ -98,7 +101,7 @@ fn main() {
         "relay" => relay_cmd(&args[1..]),
         _ => {
             println!(
-                "yi-agentd {}\n\nUsage:\n  yi-agentd serve [-f]\n  yi-agentd bridge\n  yi-agentd install | uninstall | status | stop | version\n  yi-agentd guide list | get <name> [--topic <t>] [--full] | stub <name>\n  yi-agentd relay setup <yiconsole://relay?... access-link>\n  yi-agentd relay setup <wss://relay-address> [--invite code] [--fp fingerprint]\n  yi-agentd relay pair | clients | revoke <id> | reset | disable",
+                "yi-agentd {}\n\nUsage:\n  yi-agentd serve [-f]\n  yi-agentd bridge\n  yi-agentd mcp [--principal <id>] [--client-name <name>] [--cwd <dir>] [--tier <t>] [--flat-tools]\n  yi-agentd install | uninstall | status | stop | version\n  yi-agentd guide list | get <name> [--topic <t>] [--full] | stub <name>\n  yi-agentd relay setup <yiconsole://relay?... access-link>\n  yi-agentd relay setup <wss://relay-address> [--invite code] [--fp fingerprint]\n  yi-agentd relay pair | clients | revoke <id> | reset | disable",
                 yi_proto::DAEMON_VERSION
             );
             Ok(())

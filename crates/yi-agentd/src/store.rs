@@ -1,7 +1,7 @@
 //! SQLite persistence: session metadata, event log, usage records, queued messages.
 
 use anyhow::Result;
-use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SessionInfo, Usage, UserMessageSummary};
+use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ExternalMcpTier, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SessionInfo, Usage, UserMessageSummary};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 #[cfg(test)]
 use serde_json::value::RawValue;
@@ -88,6 +88,12 @@ pub struct UsageRow {
     pub model: String,
     pub external_id: String,
     pub usage: Usage,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdempotencyRecord {
+    pub request_hash: String,
+    pub response_json: String,
 }
 
 pub struct Store {
@@ -379,9 +385,103 @@ impl Store {
                  action TEXT NOT NULL,
                  summary TEXT NOT NULL,
                  args_json TEXT NOT NULL,
-                 created_at INTEGER NOT NULL
+                 created_at INTEGER NOT NULL,
+                 principal_id TEXT NOT NULL DEFAULT '',
+                 client_name TEXT NOT NULL DEFAULT '',
+                 cwd TEXT NOT NULL DEFAULT '',
+                 tier TEXT NOT NULL DEFAULT ''
              );
-             CREATE INDEX IF NOT EXISTS idx_console_pending_confirms_session ON console_pending_confirms(session_id);",
+             CREATE INDEX IF NOT EXISTS idx_console_pending_confirms_session ON console_pending_confirms(session_id);
+             CREATE TABLE IF NOT EXISTS capability_idempotency (
+                 principal_id TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 idempotency_key TEXT NOT NULL,
+                 request_hash TEXT NOT NULL,
+                 response_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (principal_id, action, idempotency_key)
+             );
+             CREATE INDEX IF NOT EXISTS idx_capability_idempotency_updated ON capability_idempotency(updated_at);
+             CREATE TABLE IF NOT EXISTS external_principal_resources (
+                 principal_id TEXT NOT NULL,
+                 resource_kind TEXT NOT NULL,
+                 resource_id TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (principal_id, resource_kind, resource_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_ext_principal_res_lookup ON external_principal_resources(resource_kind, resource_id);
+             CREATE TABLE IF NOT EXISTS collab_runs (
+                 id TEXT PRIMARY KEY,
+                 principal_id TEXT NOT NULL,
+                 parent_session_id TEXT,
+                 hub_session_id TEXT,
+                 title TEXT NOT NULL,
+                 base_cwd TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 archived_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_collab_runs_principal ON collab_runs(principal_id, updated_at DESC);
+             CREATE TABLE IF NOT EXISTS collab_tasks (
+                 id TEXT PRIMARY KEY,
+                 run_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 prompt TEXT NOT NULL,
+                 agent TEXT NOT NULL,
+                 model TEXT,
+                 effort TEXT,
+                 permission_mode TEXT,
+                 read_only INTEGER NOT NULL DEFAULT 0,
+                 read_scope TEXT NOT NULL DEFAULT 'none',
+                 workspace_mode TEXT NOT NULL DEFAULT 'shared',
+                 workspace_source TEXT NOT NULL DEFAULT 'head',
+                 base_cwd TEXT NOT NULL,
+                 worktree_path TEXT,
+                 worktree_branch TEXT,
+                 base_commit TEXT,
+                 snapshot_commit TEXT,
+                 notify_parent INTEGER NOT NULL DEFAULT 0,
+                 status TEXT NOT NULL,
+                 outcome TEXT NOT NULL,
+                 latest_attempt_id TEXT,
+                 summary TEXT,
+                 artifacts_json TEXT NOT NULL DEFAULT '[]',
+                 last_error TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_collab_tasks_run ON collab_tasks(run_id, created_at ASC);
+             CREATE TABLE IF NOT EXISTS collab_attempts (
+                 id TEXT PRIMARY KEY,
+                 task_id TEXT NOT NULL,
+                 run_id TEXT NOT NULL,
+                 attempt_no INTEGER NOT NULL,
+                 session_id TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 outcome TEXT NOT NULL,
+                 report_done INTEGER NOT NULL DEFAULT 0,
+                 report_summary TEXT,
+                 last_error TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 ended_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_collab_attempts_task ON collab_attempts(task_id, attempt_no ASC);
+             CREATE INDEX IF NOT EXISTS idx_collab_attempts_session ON collab_attempts(session_id);
+             CREATE TABLE IF NOT EXISTS collab_questions (
+                 id TEXT PRIMARY KEY,
+                 run_id TEXT NOT NULL,
+                 task_id TEXT NOT NULL,
+                 attempt_id TEXT NOT NULL,
+                 question TEXT NOT NULL,
+                 options_json TEXT NOT NULL DEFAULT '[]',
+                 answer TEXT,
+                 status TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 answered_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_collab_questions_run ON collab_questions(run_id, status, created_at ASC);",
         )?;
         let usage_cols: std::collections::HashSet<String> = {
             let mut st = conn.prepare("PRAGMA table_info(usage_log)")?;
@@ -407,6 +507,35 @@ impl Store {
                 "ALTER TABLE browser_profiles ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        let collab_task_cols: std::collections::HashSet<String> = {
+            let mut st = conn.prepare("PRAGMA table_info(collab_tasks)")?;
+            let cols = st.query_map([], |r| r.get::<_, String>(1))?;
+            cols.filter_map(|r| r.ok()).collect()
+        };
+        for (col, ddl) in [
+            ("permission_mode", "ALTER TABLE collab_tasks ADD COLUMN permission_mode TEXT"),
+            ("base_commit", "ALTER TABLE collab_tasks ADD COLUMN base_commit TEXT"),
+            ("notify_parent", "ALTER TABLE collab_tasks ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !collab_task_cols.contains(col) {
+                conn.execute(ddl, [])?;
+            }
+        }
+        let confirm_cols: std::collections::HashSet<String> = {
+            let mut st = conn.prepare("PRAGMA table_info(console_pending_confirms)")?;
+            let cols = st.query_map([], |r| r.get::<_, String>(1))?;
+            cols.filter_map(|r| r.ok()).collect()
+        };
+        for (col, ddl) in [
+            ("principal_id", "ALTER TABLE console_pending_confirms ADD COLUMN principal_id TEXT NOT NULL DEFAULT ''"),
+            ("client_name", "ALTER TABLE console_pending_confirms ADD COLUMN client_name TEXT NOT NULL DEFAULT ''"),
+            ("cwd", "ALTER TABLE console_pending_confirms ADD COLUMN cwd TEXT NOT NULL DEFAULT ''"),
+            ("tier", "ALTER TABLE console_pending_confirms ADD COLUMN tier TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !confirm_cols.contains(col) {
+                conn.execute(ddl, [])?;
+            }
         }
         // Backfill empty snapshot fields from still-existing sessions (never overwriting populated snapshots).
         conn.execute(
@@ -728,6 +857,10 @@ impl Store {
         c.execute("DELETE FROM review_dispositions WHERE session_id = ?1", params![id])?;
         c.execute("DELETE FROM review_submitted_findings WHERE session_id = ?1", params![id])?;
         c.execute("DELETE FROM console_pending_confirms WHERE session_id = ?1", params![id])?;
+        c.execute(
+            "DELETE FROM external_principal_resources WHERE resource_kind = 'session' AND resource_id = ?1",
+            params![id],
+        )?;
         Ok(())
     }
 
@@ -961,7 +1094,7 @@ impl Store {
         })
     }
 
-    /// Delete all of a session's events (/clear); the session itself is kept
+    /// Delete all of a session's events (/clear); the session itself and its external principal ownership are kept.
     pub fn delete_events(&self, id: &str) -> Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM events WHERE session_id = ?1", params![id])?;
@@ -1011,15 +1144,21 @@ impl Store {
         Ok(out)
     }
 
-    /// Persist a pending `yi_console` L2 confirmation request so it survives daemon restarts.
+    /// Persist a pending `yi_console` / external MCP L2 confirmation request so it survives daemon restarts.
     pub fn save_console_pending_confirm(&self, item: &PendingConsoleConfirm) -> Result<()> {
         let args_json = serde_json::to_string(&item.args)?;
         self.conn.lock().unwrap().execute(
-            "INSERT INTO console_pending_confirms(confirm_id, session_id, domain, action, summary, args_json, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO console_pending_confirms(
+                confirm_id, session_id, domain, action, summary, args_json, created_at,
+                principal_id, client_name, cwd, tier
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(confirm_id) DO UPDATE SET
                summary = excluded.summary,
-               args_json = excluded.args_json",
+               args_json = excluded.args_json,
+               principal_id = excluded.principal_id,
+               client_name = excluded.client_name,
+               cwd = excluded.cwd,
+               tier = excluded.tier",
             params![
                 item.confirm_id,
                 item.session_id,
@@ -1028,12 +1167,16 @@ impl Store {
                 item.summary,
                 args_json,
                 item.created_at,
+                item.principal_id.as_deref().unwrap_or(""),
+                item.client_name.as_deref().unwrap_or(""),
+                item.cwd.as_deref().unwrap_or(""),
+                item.tier.map(|t| t.as_str()).unwrap_or(""),
             ],
         )?;
         Ok(())
     }
 
-    /// Remove a resolved `yi_console` L2 confirmation request.
+    /// Delete a resolved or orphaned confirmation request.
     pub fn delete_console_pending_confirm(&self, confirm_id: &str) -> Result<()> {
         self.conn.lock().unwrap().execute(
             "DELETE FROM console_pending_confirms WHERE confirm_id = ?1",
@@ -1042,11 +1185,13 @@ impl Store {
         Ok(())
     }
 
-    /// Load all persisted pending `yi_console` L2 confirmation requests in creation order.
+    /// Load all persisted `yi_console` L2 confirmation requests in creation order.
     pub fn load_console_pending_confirms(&self) -> Result<Vec<PendingConsoleConfirm>> {
-        let raw_rows: Vec<(String, String, String, String, String, String, i64)> = self.with_read_conn(|c| {
+        type Row = (String, String, String, String, String, String, i64, String, String, String, String);
+        let raw_rows: Vec<Row> = self.with_read_conn(|c| {
             let mut st = c.prepare(
-                "SELECT confirm_id, session_id, domain, action, summary, args_json, created_at
+                "SELECT confirm_id, session_id, domain, action, summary, args_json, created_at,
+                        principal_id, client_name, cwd, tier
                  FROM console_pending_confirms
                  ORDER BY created_at ASC",
             )?;
@@ -1059,26 +1204,455 @@ impl Store {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get::<_, String>(7).unwrap_or_default(),
+                    r.get::<_, String>(8).unwrap_or_default(),
+                    r.get::<_, String>(9).unwrap_or_default(),
+                    r.get::<_, String>(10).unwrap_or_default(),
                 ))
             })?;
             Ok(rows.filter_map(|r| r.ok()).collect())
         })?;
+        let non_empty = |s: String| (!s.trim().is_empty()).then_some(s);
         Ok(raw_rows
             .into_iter()
-            .map(|(confirm_id, session_id, domain, action, summary, args_raw, created_at)| {
-                let args: serde_json::Value =
-                    serde_json::from_str(&args_raw).unwrap_or_else(|_| serde_json::json!({}));
-                PendingConsoleConfirm {
+            .map(
+                |(
                     confirm_id,
                     session_id,
                     domain,
                     action,
                     summary,
-                    args,
+                    args_raw,
                     created_at,
-                }
-            })
+                    principal_id,
+                    client_name,
+                    cwd,
+                    tier_raw,
+                )| {
+                    let args: serde_json::Value =
+                        serde_json::from_str(&args_raw).unwrap_or_else(|_| serde_json::json!({}));
+                    PendingConsoleConfirm {
+                        confirm_id,
+                        session_id,
+                        domain,
+                        action,
+                        summary,
+                        args,
+                        created_at,
+                        principal_id: non_empty(principal_id),
+                        client_name: non_empty(client_name),
+                        cwd: non_empty(cwd),
+                        tier: ExternalMcpTier::parse(&tier_raw),
+                    }
+                },
+            )
             .collect())
+    }
+
+    /// Look up a cached completed idempotent capability result.
+    pub fn get_idempotency(
+        &self,
+        principal_id: &str,
+        action: &str,
+        key: &str,
+    ) -> Result<Option<IdempotencyRecord>> {
+        let c = self.conn.lock().unwrap();
+        let row = c
+            .query_row(
+                "SELECT request_hash, response_json
+                 FROM capability_idempotency
+                 WHERE principal_id = ?1 AND action = ?2 AND idempotency_key = ?3",
+                params![principal_id, action, key],
+                |r| {
+                    Ok(IdempotencyRecord {
+                        request_hash: r.get(0)?,
+                        response_json: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Cache a completed idempotent capability result.
+    pub fn put_idempotency(
+        &self,
+        principal_id: &str,
+        action: &str,
+        key: &str,
+        request_hash: &str,
+        response_json: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO capability_idempotency(
+                principal_id, action, idempotency_key, request_hash, response_json, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(principal_id, action, idempotency_key) DO UPDATE SET
+               request_hash = excluded.request_hash,
+               response_json = excluded.response_json,
+               updated_at = excluded.updated_at",
+            params![principal_id, action, key, request_hash, response_json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Prune expired cached idempotency results older than `cutoff_ms`.
+    pub fn prune_idempotency(&self, cutoff_ms: i64) -> Result<usize> {
+        let n = self.conn.lock().unwrap().execute(
+            "DELETE FROM capability_idempotency WHERE updated_at < ?1",
+            params![cutoff_ms],
+        )?;
+        Ok(n)
+    }
+
+    pub fn record_principal_resource(
+        &self,
+        principal_id: &str,
+        resource_kind: &str,
+        resource_id: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO external_principal_resources(principal_id, resource_kind, resource_id, created_at)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![principal_id, resource_kind, resource_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn resource_owner(&self, resource_kind: &str, resource_id: &str) -> Result<Option<String>> {
+        let owner: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT principal_id FROM external_principal_resources
+                 WHERE resource_kind = ?1 AND resource_id = ?2
+                 LIMIT 1",
+                params![resource_kind, resource_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(owner)
+    }
+
+    pub fn save_collab_run(&self, run: &crate::collab::types::CollabRun) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO collab_runs(
+                id, principal_id, parent_session_id, hub_session_id, title, base_cwd, status, created_at, updated_at, archived_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               hub_session_id = excluded.hub_session_id,
+               title = excluded.title,
+               status = excluded.status,
+               updated_at = excluded.updated_at,
+               archived_at = excluded.archived_at",
+            params![
+                run.id,
+                run.principal_id,
+                run.parent_session_id,
+                run.hub_session_id,
+                run.title,
+                run.base_cwd,
+                run.status.as_str(),
+                run.created_at,
+                run.updated_at,
+                run.archived_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_collab_run(&self, run_id: &str) -> Result<Option<crate::collab::types::CollabRun>> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, principal_id, parent_session_id, hub_session_id, title, base_cwd, status, created_at, updated_at, archived_at
+                 FROM collab_runs WHERE id = ?1",
+                params![run_id],
+                row_to_collab_run,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_collab_runs(
+        &self,
+        principal_id: Option<&str>,
+        include_archived: bool,
+        limit: usize,
+    ) -> Result<Vec<crate::collab::types::CollabRun>> {
+        let c = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let lim = limit.clamp(1, 200) as i64;
+        if let Some(pid) = principal_id {
+            let sql = if include_archived {
+                "SELECT id, principal_id, parent_session_id, hub_session_id, title, base_cwd, status, created_at, updated_at, archived_at
+                 FROM collab_runs WHERE principal_id = ?1 ORDER BY updated_at DESC LIMIT ?2"
+            } else {
+                "SELECT id, principal_id, parent_session_id, hub_session_id, title, base_cwd, status, created_at, updated_at, archived_at
+                 FROM collab_runs WHERE principal_id = ?1 AND status != 'archived' ORDER BY updated_at DESC LIMIT ?2"
+            };
+            let mut st = c.prepare(sql)?;
+            for row in st.query_map(params![pid, lim], row_to_collab_run)? {
+                out.push(row?);
+            }
+        } else {
+            let sql = if include_archived {
+                "SELECT id, principal_id, parent_session_id, hub_session_id, title, base_cwd, status, created_at, updated_at, archived_at
+                 FROM collab_runs ORDER BY updated_at DESC LIMIT ?1"
+            } else {
+                "SELECT id, principal_id, parent_session_id, hub_session_id, title, base_cwd, status, created_at, updated_at, archived_at
+                 FROM collab_runs WHERE status != 'archived' ORDER BY updated_at DESC LIMIT ?1"
+            };
+            let mut st = c.prepare(sql)?;
+            for row in st.query_map(params![lim], row_to_collab_run)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_collab_task(&self, task: &crate::collab::types::CollabTask) -> Result<()> {
+        let artifacts_json = serde_json::to_string(&task.artifacts)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO collab_tasks(
+                id, run_id, title, prompt, agent, model, effort, permission_mode, read_only, read_scope,
+                workspace_mode, workspace_source, base_cwd, worktree_path, worktree_branch,
+                base_commit, snapshot_commit, notify_parent, status, outcome, latest_attempt_id, summary, artifacts_json,
+                last_error, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               prompt = excluded.prompt,
+               agent = excluded.agent,
+               model = excluded.model,
+               effort = excluded.effort,
+               permission_mode = excluded.permission_mode,
+               worktree_path = excluded.worktree_path,
+               worktree_branch = excluded.worktree_branch,
+               base_commit = excluded.base_commit,
+               snapshot_commit = excluded.snapshot_commit,
+               notify_parent = excluded.notify_parent,
+               status = excluded.status,
+               outcome = excluded.outcome,
+               latest_attempt_id = excluded.latest_attempt_id,
+               summary = excluded.summary,
+               artifacts_json = excluded.artifacts_json,
+               last_error = excluded.last_error,
+               updated_at = excluded.updated_at",
+            params![
+                task.id,
+                task.run_id,
+                task.title,
+                task.prompt,
+                task.agent,
+                task.model,
+                task.effort,
+                task.permission_mode,
+                task.read_only as i64,
+                task.read_scope.as_str(),
+                task.workspace_mode.as_str(),
+                task.workspace_source.as_str(),
+                task.base_cwd,
+                task.worktree_path,
+                task.worktree_branch,
+                task.base_commit,
+                task.snapshot_commit,
+                task.notify_parent as i64,
+                task.status.as_str(),
+                task.outcome.as_str(),
+                task.latest_attempt_id,
+                task.summary,
+                artifacts_json,
+                task.last_error,
+                task.created_at,
+                task.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_collab_task(&self, task_id: &str) -> Result<Option<crate::collab::types::CollabTask>> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, run_id, title, prompt, agent, model, effort, permission_mode, read_only, read_scope,
+                        workspace_mode, workspace_source, base_cwd, worktree_path, worktree_branch,
+                        base_commit, snapshot_commit, notify_parent, status, outcome, latest_attempt_id, summary, artifacts_json,
+                        last_error, created_at, updated_at
+                 FROM collab_tasks WHERE id = ?1",
+                params![task_id],
+                row_to_collab_task,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_collab_tasks_for_run(&self, run_id: &str) -> Result<Vec<crate::collab::types::CollabTask>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, run_id, title, prompt, agent, model, effort, permission_mode, read_only, read_scope,
+                    workspace_mode, workspace_source, base_cwd, worktree_path, worktree_branch,
+                    base_commit, snapshot_commit, notify_parent, status, outcome, latest_attempt_id, summary, artifacts_json,
+                    last_error, created_at, updated_at
+             FROM collab_tasks WHERE run_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let mut out = Vec::new();
+        for row in st.query_map(params![run_id], row_to_collab_task)? {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_collab_attempt(&self, attempt: &crate::collab::types::CollabAttempt) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO collab_attempts(
+                id, task_id, run_id, attempt_no, session_id, status, outcome,
+                report_done, report_summary, last_error, created_at, updated_at, ended_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               outcome = excluded.outcome,
+               report_done = excluded.report_done,
+               report_summary = excluded.report_summary,
+               last_error = excluded.last_error,
+               updated_at = excluded.updated_at,
+               ended_at = excluded.ended_at",
+            params![
+                attempt.id,
+                attempt.task_id,
+                attempt.run_id,
+                attempt.attempt_no as i64,
+                attempt.session_id,
+                attempt.status.as_str(),
+                attempt.outcome.as_str(),
+                attempt.report_done as i64,
+                attempt.report_summary,
+                attempt.last_error,
+                attempt.created_at,
+                attempt.updated_at,
+                attempt.ended_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_collab_attempt(&self, attempt_id: &str) -> Result<Option<crate::collab::types::CollabAttempt>> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, task_id, run_id, attempt_no, session_id, status, outcome,
+                        report_done, report_summary, last_error, created_at, updated_at, ended_at
+                 FROM collab_attempts WHERE id = ?1",
+                params![attempt_id],
+                row_to_collab_attempt,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_collab_attempts_for_task(&self, task_id: &str) -> Result<Vec<crate::collab::types::CollabAttempt>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, task_id, run_id, attempt_no, session_id, status, outcome,
+                    report_done, report_summary, last_error, created_at, updated_at, ended_at
+             FROM collab_attempts WHERE task_id = ?1 ORDER BY attempt_no ASC",
+        )?;
+        let mut out = Vec::new();
+        for row in st.query_map(params![task_id], row_to_collab_attempt)? {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_non_terminal_collab_attempts(&self) -> Result<Vec<crate::collab::types::CollabAttempt>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, task_id, run_id, attempt_no, session_id, status, outcome,
+                    report_done, report_summary, last_error, created_at, updated_at, ended_at
+             FROM collab_attempts WHERE status NOT IN ('completed', 'failed', 'cancelled')
+             ORDER BY created_at ASC",
+        )?;
+        let mut out = Vec::new();
+        for row in st.query_map([], row_to_collab_attempt)? {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_collab_question(&self, q: &crate::collab::types::CollabQuestion) -> Result<()> {
+        let options_json = serde_json::to_string(&q.options)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO collab_questions(
+                id, run_id, task_id, attempt_id, question, options_json, answer, status, created_at, answered_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET
+               answer = excluded.answer,
+               status = excluded.status,
+               answered_at = excluded.answered_at",
+            params![
+                q.id,
+                q.run_id,
+                q.task_id,
+                q.attempt_id,
+                q.question,
+                options_json,
+                q.answer,
+                q.status,
+                q.created_at,
+                q.answered_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_collab_question(&self, question_id: &str) -> Result<Option<crate::collab::types::CollabQuestion>> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, run_id, task_id, attempt_id, question, options_json, answer, status, created_at, answered_at
+                 FROM collab_questions WHERE id = ?1",
+                params![question_id],
+                row_to_collab_question,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_collab_questions_for_run(
+        &self,
+        run_id: &str,
+        pending_only: bool,
+    ) -> Result<Vec<crate::collab::types::CollabQuestion>> {
+        let c = self.conn.lock().unwrap();
+        let sql = if pending_only {
+            "SELECT id, run_id, task_id, attempt_id, question, options_json, answer, status, created_at, answered_at
+             FROM collab_questions WHERE run_id = ?1 AND status = 'pending' ORDER BY created_at ASC"
+        } else {
+            "SELECT id, run_id, task_id, attempt_id, question, options_json, answer, status, created_at, answered_at
+             FROM collab_questions WHERE run_id = ?1 ORDER BY created_at ASC"
+        };
+        let mut st = c.prepare(sql)?;
+        let mut out = Vec::new();
+        for row in st.query_map(params![run_id], row_to_collab_question)? {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn cancel_pending_collab_questions_for_attempt(&self, attempt_id: &str, now_ms: i64) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE collab_questions SET status = 'cancelled', answered_at = ?2
+             WHERE attempt_id = ?1 AND status = 'pending'",
+            params![attempt_id, now_ms],
+        )?;
+        Ok(())
     }
 
     /// Persist a structured set of code-review findings submitted via `review.submit_findings`
@@ -2078,6 +2652,101 @@ impl Store {
     }
 }
 
+fn row_to_collab_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::collab::types::CollabRun> {
+    let status: String = r.get(6)?;
+    Ok(crate::collab::types::CollabRun {
+        id: r.get(0)?,
+        principal_id: r.get(1)?,
+        parent_session_id: r.get(2)?,
+        hub_session_id: r.get(3)?,
+        title: r.get(4)?,
+        base_cwd: r.get(5)?,
+        status: crate::collab::types::CollabRunStatus::parse(&status),
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        archived_at: r.get(9)?,
+    })
+}
+
+fn row_to_collab_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::collab::types::CollabTask> {
+    let read_only: i64 = r.get(8)?;
+    let read_scope: String = r.get(9)?;
+    let ws_mode: String = r.get(10)?;
+    let ws_src: String = r.get(11)?;
+    let notify_parent: i64 = r.get(17)?;
+    let status: String = r.get(18)?;
+    let outcome: String = r.get(19)?;
+    let artifacts_raw: String = r.get(22)?;
+    let artifacts: Vec<String> = serde_json::from_str(&artifacts_raw).unwrap_or_default();
+    Ok(crate::collab::types::CollabTask {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        title: r.get(2)?,
+        prompt: r.get(3)?,
+        agent: r.get(4)?,
+        model: r.get(5)?,
+        effort: r.get(6)?,
+        permission_mode: r.get(7)?,
+        read_only: read_only != 0,
+        read_scope: yi_proto::CollabReadScope::parse(&read_scope).unwrap_or_default(),
+        workspace_mode: crate::collab::types::CollabWorkspaceMode::parse(&ws_mode).unwrap_or_default(),
+        workspace_source: crate::collab::types::CollabWorkspaceSource::parse(&ws_src).unwrap_or_default(),
+        base_cwd: r.get(12)?,
+        worktree_path: r.get(13)?,
+        worktree_branch: r.get(14)?,
+        base_commit: r.get(15)?,
+        snapshot_commit: r.get(16)?,
+        notify_parent: notify_parent != 0,
+        status: crate::collab::types::CollabTaskStatus::parse(&status),
+        outcome: crate::collab::types::CollabOutcome::parse(&outcome),
+        latest_attempt_id: r.get(20)?,
+        summary: r.get(21)?,
+        artifacts,
+        last_error: r.get(23)?,
+        created_at: r.get(24)?,
+        updated_at: r.get(25)?,
+    })
+}
+
+fn row_to_collab_attempt(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::collab::types::CollabAttempt> {
+    let attempt_no: i64 = r.get(3)?;
+    let status: String = r.get(5)?;
+    let outcome: String = r.get(6)?;
+    let report_done: i64 = r.get(7)?;
+    Ok(crate::collab::types::CollabAttempt {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        run_id: r.get(2)?,
+        attempt_no: attempt_no.max(1) as u32,
+        session_id: r.get(4)?,
+        status: crate::collab::types::CollabTaskStatus::parse(&status),
+        outcome: crate::collab::types::CollabOutcome::parse(&outcome),
+        report_done: report_done != 0,
+        report_summary: r.get(8)?,
+        last_error: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+        ended_at: r.get(12)?,
+    })
+}
+
+fn row_to_collab_question(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::collab::types::CollabQuestion> {
+    let opts_raw: String = r.get(5)?;
+    let options: Vec<String> = serde_json::from_str(&opts_raw).unwrap_or_default();
+    Ok(crate::collab::types::CollabQuestion {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        task_id: r.get(2)?,
+        attempt_id: r.get(3)?,
+        question: r.get(4)?,
+        options,
+        answer: r.get(6)?,
+        status: r.get(7)?,
+        created_at: r.get(8)?,
+        answered_at: r.get(9)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2142,6 +2811,7 @@ mod tests {
             account_label: None,
             checkpoints: vec![],
             review: None,
+            collab: None,
             worktree: None,
             queued: vec![],
             queue_paused: None,

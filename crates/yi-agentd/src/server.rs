@@ -100,6 +100,7 @@ fn is_tool_allowed_method(method: &str) -> bool {
             | methods::SESSION_MCP
             | methods::REVIEW_MCP
             | methods::CONSOLE_MCP
+            | methods::MCP_CANCEL
             | methods::BOT_MCP
             | methods::CLIENT_MCP_PROXY
     )
@@ -173,9 +174,10 @@ where
     let mut sub_seq: u64 = 0;
     // Live views of AI browsers on this connection; dropping one stops its frames
     let views: Arc<Mutex<HashMap<String, crate::browser::View>>> = Arc::default();
-    // Identifies this connection to the client MCP bridge (`client.hello`)
+    // Identifies this connection to the client MCP bridge (`client.hello`) and in-flight MCP cancellation registry
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mcp_conn_id = Arc::new(format!("ipc-{conn_id}"));
 
     let resync_needed_w = resync_needed.clone();
     let resync_wake_w = resync_wake.clone();
@@ -566,6 +568,7 @@ where
         }
         let hub = hub.clone();
         let tx = resp_tx.clone();
+        let mcp_conn_id = mcp_conn_id.clone();
         tokio::spawn(async move {
             let id = req.id;
             // Host credentials can only be written by the desktop client on this machine, not by devices coming in through the relay or SSH
@@ -614,9 +617,61 @@ where
             } else if req.method == methods::CONSOLE_MCP {
                 let p = &req.params;
                 match (s(p, "sessionId"), s(p, "ticket")) {
-                    (Ok(sid), Ok(ticket)) => hub.console_mcp.proxy_call(&hub, sid, ticket, p["packet"].clone(), peer_pid).await,
+                    (Ok(sid), Ok(ticket)) => {
+                        hub.console_mcp
+                            .proxy_call(&hub, sid, ticket, p["packet"].clone(), peer_pid, &mcp_conn_id)
+                            .await
+                    }
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
+            } else if req.method == methods::EXTERNAL_MCP && (!local || is_tool) {
+                let (key, msg) = if is_tool {
+                    (
+                        "server.externalMcpForbidden",
+                        "Processes started by AI tools cannot connect to the external MCP entrypoint",
+                    )
+                } else {
+                    (
+                        "server.externalMcpLocalOnly",
+                        "External MCP entrypoint accepts local connections only",
+                    )
+                };
+                Err(AppError::forbidden(key, msg).into())
+            } else if req.method == methods::EXTERNAL_MCP {
+                let p = &req.params;
+                let requested_tier = p["tier"]
+                    .as_str()
+                    .and_then(yi_proto::ExternalMcpTier::parse);
+                let allowed_domains = p["domains"].as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
+                let hint = crate::capabilities::ExternalConnectHint {
+                    principal_slug: p["principal"].as_str().map(str::to_string),
+                    client_name: p["clientName"].as_str().map(str::to_string),
+                    connection_id: mcp_conn_id.as_ref().clone(),
+                    requested_tier,
+                    cwd: p["cwd"].as_str().map(str::to_string),
+                    anchor_session_id: p["sessionId"].as_str().map(str::to_string),
+                    allowed_domains,
+                    flat_tools: p["flatTools"].as_bool().unwrap_or(false),
+                };
+                hub.console_mcp
+                    .external_call(&hub, hint, p["packet"].clone())
+                    .await
+            } else if req.method == methods::MCP_CANCEL && !local {
+                Err(AppError::forbidden("server.mcpProxyLocalOnly", "MCP cancel accepts local connections only").into())
+            } else if req.method == methods::MCP_CANCEL {
+                let req_id = crate::console_mcp::json_id_to_string(req.params.get("requestId"))
+                    .unwrap_or_default();
+                let cancelled = if req_id.is_empty() {
+                    false
+                } else {
+                    hub.console_mcp.cancel_request(&mcp_conn_id, &req_id)
+                };
+                Ok(json!({ "cancelled": cancelled }))
             } else if is_tool
                 && (matches!(
                     req.method.as_str(),
@@ -838,6 +893,7 @@ where
             }
         });
     }
+    hub.console_mcp.cancel_connection(&mcp_conn_id);
     if hub.clients.disconnected(conn_id) {
         clients_changed(&hub);
     }
@@ -4814,7 +4870,7 @@ mod tests {
     #[tokio::test]
     async fn history_list_does_not_widen_unknown_agent_filter_to_all() {
         let store = crate::store::Store::open_memory().unwrap();
-        let hub = Arc::new(Hub::new(store, DaemonSettings::default()));
+        let hub = Hub::new(store, DaemonSettings::default());
 
         assert!(matches!(
             parse_history_list_filter(&json!({})).unwrap(),
@@ -4866,5 +4922,90 @@ mod tests {
             err.downcast_ref::<AppError>().map(|e| e.code),
             Some(error_codes::INVALID_PARAMS)
         );
+    }
+
+    #[tokio::test]
+    async fn external_mcp_rejects_tool_subprocesses_and_remote_peers() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        // 1. In-session AI tools (`is_tool == true`) MUST NOT be allowed to call `external.mcp`
+        assert!(
+            !is_tool_allowed_method(methods::EXTERNAL_MCP),
+            "external.mcp must never be in the tool subprocess allowlist"
+        );
+        assert!(
+            is_tool_allowed_method(methods::MCP_CANCEL),
+            "mcp.cancel is connection-scoped and allowed for local MCP proxies"
+        );
+
+        let store = crate::store::Store::open_memory().unwrap();
+        let mut settings = DaemonSettings::default();
+        settings.console_mcp.external.enabled = true;
+        settings.console_mcp.external.allow_unregistered_stdio = true;
+        settings.console_mcp.external.default_tier = yi_proto::ExternalMcpTier::Collaborator;
+        let hub = Hub::new(store, settings);
+
+        // 2. Remote peer ("ssh") calling `external.mcp` must be rejected with FORBIDDEN
+        let (mut client, server_side) = tokio::io::duplex(16 * 1024);
+        let (sr, sw) = tokio::io::split(server_side);
+        let task_remote = tokio::spawn(crate::transport::PEER_PID.scope(
+            Some(u32::MAX),
+            serve_conn(hub.clone(), sr, sw, "ssh"),
+        ));
+        let req_line = serde_json::to_string(&json!({
+            "id": 1,
+            "method": methods::EXTERNAL_MCP,
+            "params": {
+                "principal": "cursor",
+                "packet": {"id": 1, "method": "ping", "params": {}}
+            }
+        }))
+        .unwrap();
+        client.write_all(format!("{req_line}\n").as_bytes()).await.unwrap();
+        let mut lines = tokio::io::BufReader::new(&mut client).lines();
+        let resp_str = lines.next_line().await.unwrap().unwrap();
+        let resp: Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["error"]["code"], error_codes::FORBIDDEN, "{resp}");
+        drop(lines);
+        drop(client);
+        task_remote.await.unwrap();
+
+        // 3. Local non-tool peer calling `external.mcp` + `mcp.cancel` succeeds
+        let (client2, server_side2) = tokio::io::duplex(16 * 1024);
+        let (cr2, mut cw2) = tokio::io::split(client2);
+        let (sr2, sw2) = tokio::io::split(server_side2);
+        let task_local = tokio::spawn(crate::transport::PEER_PID.scope(
+            Some(u32::MAX),
+            serve_conn(hub.clone(), sr2, sw2, "local"),
+        ));
+        let req_ok = serde_json::to_string(&json!({
+            "id": 10,
+            "method": methods::EXTERNAL_MCP,
+            "params": {
+                "principal": "local-default",
+                "packet": {"id": 1, "method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "host.info", "args": {}}}}
+            }
+        }))
+        .unwrap();
+        cw2.write_all(format!("{req_ok}\n").as_bytes()).await.unwrap();
+        let mut lines2 = tokio::io::BufReader::new(cr2).lines();
+        let resp2: Value = serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(resp2["error"].is_null(), "{resp2}");
+        assert_eq!(resp2["result"]["isError"], false, "{resp2}");
+        assert_eq!(resp2["result"]["structuredContent"]["caller"]["kind"], "external");
+
+        let req_cancel = serde_json::to_string(&json!({
+            "id": 11,
+            "method": methods::MCP_CANCEL,
+            "params": {"requestId": "999"}
+        }))
+        .unwrap();
+        cw2.write_all(format!("{req_cancel}\n").as_bytes()).await.unwrap();
+        let resp3: Value = serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(resp3["result"]["cancelled"], false, "{resp3}");
+
+        drop(lines2);
+        drop(cw2);
+        task_local.await.unwrap();
     }
 }

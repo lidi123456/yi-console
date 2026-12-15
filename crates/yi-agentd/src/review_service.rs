@@ -937,29 +937,38 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         )
         .into());
     }
-    let active_reviews = hub
-        .list()
-        .into_iter()
-        .filter(|s| {
-            s.parent_id.as_deref() == Some(parent.id.as_str())
-                && s.review.is_some()
-                && matches!(
-                    s.status,
-                    SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingPermission
-                )
-        })
-        .count();
-    if active_reviews >= MAX_ACTIVE_REVIEWS_PER_PARENT {
-        return Err(AppError::busy(
-            "review.maxActiveReached",
-            format!(
-                "This session already has {active_reviews} active code review side chats (limit {MAX_ACTIVE_REVIEWS_PER_PARENT}); wait for one to finish first"
-            ),
-        )
-        .param("active", active_reviews as u64)
-        .param("max", MAX_ACTIVE_REVIEWS_PER_PARENT as u64)
-        .into());
-    }
+    let _review_slot = match hub.console_mcp.spawn_quotas.try_acquire(
+        format!("review:{}", parent.id),
+        MAX_ACTIVE_REVIEWS_PER_PARENT,
+        || {
+            hub.list()
+                .into_iter()
+                .filter(|s| {
+                    s.parent_id.as_deref() == Some(parent.id.as_str())
+                        && s.review.is_some()
+                        && matches!(
+                            s.status,
+                            SessionStatus::Starting
+                                | SessionStatus::Running
+                                | SessionStatus::WaitingPermission
+                        )
+                })
+                .count()
+        },
+    ) {
+        Ok(g) => g,
+        Err(active_reviews) => {
+            return Err(AppError::busy(
+                "review.maxActiveReached",
+                format!(
+                    "This session already has {active_reviews} active code review side chats (limit {MAX_ACTIVE_REVIEWS_PER_PARENT}); wait for one to finish first"
+                ),
+            )
+            .param("active", active_reviews as u64)
+            .param("max", MAX_ACTIVE_REVIEWS_PER_PARENT as u64)
+            .into());
+        }
+    };
 
     let explicit_perm = input
         .permission_mode
@@ -1509,6 +1518,22 @@ pub async fn wait_until_settled(
     after_seq: i64,
     timeout_secs: u64,
 ) -> bool {
+    let cancel = crate::capabilities::CancelToken::new();
+    wait_until_settled_cancellable(hub, sid, after_seq, timeout_secs, &cancel).await
+}
+
+/// Cancellable variant of [`wait_until_settled`] wired to per-request MCP `notifications/cancelled`.
+/// Returning `false` on cancellation does NOT interrupt or stop the target session.
+pub async fn wait_until_settled_cancellable(
+    hub: &Arc<Hub>,
+    sid: &str,
+    after_seq: i64,
+    timeout_secs: u64,
+    cancel: &crate::capabilities::CancelToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
     let mut rx = hub.bus.subscribe();
     match probe_settled(hub, sid, after_seq) {
         SettleProbe::Settled => return true,
@@ -1517,32 +1542,38 @@ pub async fn wait_until_settled(
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 300));
     loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return false;
         }
         let wait_step = (deadline - now).min(Duration::from_millis(500));
-        match tokio::time::timeout(wait_step, rx.recv()).await {
-            Ok(Ok(ob)) => {
-                let match_sid = ob.session_id.as_deref() == Some(sid)
-                    || ob.params["id"].as_str() == Some(sid)
-                    || ob.params["sessionId"].as_str() == Some(sid);
-                if match_sid {
+        tokio::select! {
+            _ = cancel.cancelled() => return false,
+            res = tokio::time::timeout(wait_step, rx.recv()) => match res {
+                Ok(Ok(ob)) => {
+                    let match_sid = ob.session_id.as_deref() == Some(sid)
+                        || ob.params["id"].as_str() == Some(sid)
+                        || ob.params["sessionId"].as_str() == Some(sid);
+                    if match_sid {
+                        match probe_settled(hub, sid, after_seq) {
+                            SettleProbe::Settled => return true,
+                            SettleProbe::Missing => return false,
+                            SettleProbe::Pending => {}
+                        }
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => {
                     match probe_settled(hub, sid, after_seq) {
                         SettleProbe::Settled => return true,
                         SettleProbe::Missing => return false,
                         SettleProbe::Pending => {}
                     }
                 }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return false,
             }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => {
-                match probe_settled(hub, sid, after_seq) {
-                    SettleProbe::Settled => return true,
-                    SettleProbe::Missing => return false,
-                    SettleProbe::Pending => {}
-                }
-            }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return false,
         }
     }
 }

@@ -841,6 +841,7 @@ mod tests {
             account_label: None,
             checkpoints: vec![],
             review,
+            collab: None,
             worktree: None,
             browser: None,
             acp_agent_id: None,

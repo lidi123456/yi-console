@@ -6246,6 +6246,553 @@ pub fn capture_checkpoint(cwd: &str, ref_name: &str) -> Result<Option<String>> {
     Ok(Some(tree))
 }
 
+/// Capture the current dirty working tree (staged, unstaged, and non-ignored untracked files)
+/// as a real parented commit (`-p HEAD`) suitable as a base ref for an isolated Worker worktree.
+/// Returns `Ok(None)` when the working tree matches `HEAD^{tree}` cleanly (no snapshot commit needed).
+pub fn capture_parented_snapshot_commit(cwd: &str, message: &str) -> Result<Option<String>> {
+    let dir = crate::paths::expand(cwd);
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
+    let head = git_ok(&root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+        .map(|s| s.trim().to_string())
+        .map_err(|_| anyhow::anyhow!("Repository has no HEAD commit yet; commit once before using `working_tree` snapshot"))?;
+    let head_tree = git_ok(&root, &["rev-parse", "--verify", "-q", "HEAD^{tree}"])?
+        .trim()
+        .to_string();
+    let Some(tree) = write_working_tree(&root)? else {
+        bail!(
+            "Working tree has too many or oversized untracked files to capture a `working_tree` snapshot; use `workspaceSource: \"head\"` or clean large untracked files"
+        );
+    };
+    if tree == head_tree {
+        return Ok(None);
+    }
+    let commit_env = [
+        ("GIT_AUTHOR_NAME", "Yi Console"),
+        ("GIT_AUTHOR_EMAIL", "collab-snapshot@yi-console.local"),
+        ("GIT_COMMITTER_NAME", "Yi Console"),
+        ("GIT_COMMITTER_EMAIL", "collab-snapshot@yi-console.local"),
+    ];
+    let commit = git_env_ok(
+        &root,
+        &["commit-tree", &tree, "-p", &head, "-m", message],
+        &commit_env,
+    )?
+    .trim()
+    .to_string();
+    Ok(Some(commit))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabDiffFile {
+    pub path: String,
+    pub status: String,
+    pub added: u64,
+    pub deleted: u64,
+    pub binary: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabDiffResult {
+    pub base_ref: String,
+    pub files: Vec<CollabDiffFile>,
+    pub files_changed: usize,
+    pub total_added: u64,
+    pub total_deleted: u64,
+    pub patch: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabApplyConflict {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabApplyResult {
+    pub applied: bool,
+    pub dry_run: bool,
+    pub base_ref: String,
+    pub files_applied: Vec<String>,
+    pub files_deleted: Vec<String>,
+    pub conflicts: Vec<CollabApplyConflict>,
+}
+
+struct RawDiffEntry {
+    old_mode: String,
+    new_mode: String,
+    old_oid: String,
+    new_oid: String,
+    status: String,
+    path: String,
+}
+
+fn parse_raw_diff_z(bytes: &[u8]) -> Vec<RawDiffEntry> {
+    let mut entries = Vec::new();
+    let mut parts = bytes.split(|&b| b == 0);
+    while let Some(meta) = parts.next() {
+        if meta.is_empty() {
+            continue;
+        }
+        let Some(path_bytes) = parts.next() else {
+            break;
+        };
+        let meta_str = String::from_utf8_lossy(meta);
+        let meta_str = meta_str.trim_start_matches(':');
+        let fields: Vec<&str> = meta_str.split_whitespace().collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        entries.push(RawDiffEntry {
+            old_mode: fields[0].to_string(),
+            new_mode: fields[1].to_string(),
+            old_oid: fields[2].to_string(),
+            new_oid: fields[3].to_string(),
+            status: fields[4].chars().next().map(|c| c.to_string()).unwrap_or_default(),
+            path: String::from_utf8_lossy(path_bytes).into_owned(),
+        });
+    }
+    entries
+}
+
+fn resolve_worker_delta_trees(wt_cwd: &str, base_ref: &str) -> Result<(std::path::PathBuf, String, String)> {
+    let wt_dir = crate::paths::expand(wt_cwd);
+    let wt_root = repo_root(&wt_dir).ok_or_else(not_git_repo)?;
+    let base_tree = git_ok(&wt_root, &["rev-parse", "--verify", "-q", &format!("{base_ref}^{{tree}}")])
+        .map(|s| s.trim().to_string())
+        .map_err(|_| anyhow::anyhow!("Cannot resolve base ref `{base_ref}` in worktree `{wt_cwd}`"))?;
+    let worker_tree = write_working_tree(&wt_root)?
+        .ok_or_else(|| anyhow::anyhow!("Worker worktree has too many or oversized untracked files to compute diff"))?;
+    Ok((wt_root, base_tree, worker_tree))
+}
+
+fn read_git_blob_bytes(repo: &Path, oid: &str) -> Result<Vec<u8>> {
+    let out = git(repo, &["cat-file", "blob", oid])?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
+/// Compute a Worker worktree's pure incremental diff against `base_ref` (including uncommitted edits
+/// and new untracked files in the Worker worktree, excluding parent pre-existing uncommitted files).
+pub fn collab_worker_diff(wt_cwd: &str, base_ref: &str, max_patch_chars: usize) -> Result<CollabDiffResult> {
+    let (wt_root, base_tree, worker_tree) = resolve_worker_delta_trees(wt_cwd, base_ref)?;
+    let raw_out = git(
+        &wt_root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--raw",
+            "-z",
+            "--no-renames",
+            &base_tree,
+            &worker_tree,
+        ],
+    )?;
+    if !raw_out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&raw_out.stderr).trim());
+    }
+    let raw_entries = parse_raw_diff_z(&raw_out.stdout);
+
+    let num_out = git(
+        &wt_root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            &base_tree,
+            &worker_tree,
+        ],
+    )?;
+    let mut stats_by_path: std::collections::HashMap<String, (u64, u64, bool)> = std::collections::HashMap::new();
+    if num_out.status.success() {
+        for rec in num_out.stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let s = String::from_utf8_lossy(rec);
+            let mut cols = s.splitn(3, '\t');
+            let (Some(a), Some(d), Some(p)) = (cols.next(), cols.next(), cols.next()) else {
+                continue;
+            };
+            if a == "-" || d == "-" {
+                stats_by_path.insert(p.to_string(), (0, 0, true));
+            } else {
+                stats_by_path.insert(
+                    p.to_string(),
+                    (a.parse().unwrap_or(0), d.parse().unwrap_or(0), false),
+                );
+            }
+        }
+    }
+
+    let mut files = Vec::with_capacity(raw_entries.len());
+    let mut total_added = 0u64;
+    let mut total_deleted = 0u64;
+    for e in raw_entries {
+        let (added, deleted, binary) = stats_by_path.remove(&e.path).unwrap_or((0, 0, false));
+        total_added += added;
+        total_deleted += deleted;
+        files.push(CollabDiffFile {
+            path: e.path,
+            status: e.status,
+            added,
+            deleted,
+            binary,
+        });
+    }
+
+    let patch_out = git(
+        &wt_root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--no-renames",
+            "--unified=3",
+            &base_tree,
+            &worker_tree,
+        ],
+    )?;
+    if !patch_out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&patch_out.stderr).trim());
+    }
+    let full_patch = String::from_utf8_lossy(&patch_out.stdout);
+    let cap = max_patch_chars.clamp(1_000, 200_000);
+    let mut patch = String::new();
+    let mut truncated = false;
+    for (i, ch) in full_patch.chars().enumerate() {
+        if i >= cap {
+            truncated = true;
+            break;
+        }
+        patch.push(ch);
+    }
+
+    let files_changed = files.len();
+    Ok(CollabDiffResult {
+        base_ref: base_ref.to_string(),
+        files,
+        files_changed,
+        total_added,
+        total_deleted,
+        patch,
+        truncated,
+    })
+}
+
+/// Apply a Worker worktree's pure incremental delta (`base_ref -> worker_tree`, including uncommitted
+/// new files) into `target_cwd` via atomic file-level 3-way merge (`git merge-file -p`):
+/// - NEVER touches `target_cwd`'s `.git/index` (user's staged changes stay 100% intact).
+/// - Preserves user's unstaged edits in `target_cwd` (3-way merging non-overlapping edits cleanly).
+/// - Atomic all-or-nothing on conflict: if any file conflicts, ZERO files are written to `target_cwd`.
+pub fn collab_apply_three_way(
+    target_cwd: &str,
+    wt_cwd: &str,
+    base_ref: &str,
+    dry_run: bool,
+) -> Result<CollabApplyResult> {
+    let target_dir = crate::paths::expand(target_cwd);
+    let target_root = repo_root(&target_dir).ok_or_else(not_git_repo)?;
+    let (wt_root, base_tree, worker_tree) = resolve_worker_delta_trees(wt_cwd, base_ref)?;
+
+    let raw_out = git(
+        &wt_root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--raw",
+            "-z",
+            "--no-renames",
+            &base_tree,
+            &worker_tree,
+        ],
+    )?;
+    if !raw_out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&raw_out.stderr).trim());
+    }
+    let entries = parse_raw_diff_z(&raw_out.stdout);
+    if entries.is_empty() {
+        return Ok(CollabApplyResult {
+            applied: false,
+            dry_run,
+            base_ref: base_ref.to_string(),
+            files_applied: vec![],
+            files_deleted: vec![],
+            conflicts: vec![],
+        });
+    }
+
+    enum PlannedOp {
+        Write { rel: String, bytes: Vec<u8>, executable: bool },
+        Delete { rel: String },
+    }
+
+    struct MergeScratchDir(std::path::PathBuf);
+    impl MergeScratchDir {
+        fn new() -> Result<Self> {
+            let dir = std::env::temp_dir().join(format!(
+                "yi-collab-merge-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for MergeScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let mut plan: Vec<PlannedOp> = Vec::new();
+    let mut conflicts: Vec<CollabApplyConflict> = Vec::new();
+    let tmp_dir = MergeScratchDir::new()?;
+    let canon_target_root = target_root
+        .canonicalize()
+        .unwrap_or_else(|_| target_root.clone());
+
+    let traverses_symlink_or_escapes = |rel: &str| -> bool {
+        let mut cur = target_root.clone();
+        let mut deepest_existing = target_root.clone();
+        for comp in Path::new(rel).components() {
+            cur.push(comp);
+            match cur.symlink_metadata() {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return true;
+                    }
+                    deepest_existing = cur.clone();
+                }
+                Err(_) => break,
+            }
+        }
+        match deepest_existing.canonicalize() {
+            Ok(canon) => !canon.starts_with(&canon_target_root),
+            Err(_) => false,
+        }
+    };
+
+    for e in entries {
+        if check_paths(&[e.path.clone()]).is_err() {
+            conflicts.push(CollabApplyConflict {
+                path: e.path,
+                reason: "Rejected unsafe relative path".into(),
+            });
+            continue;
+        }
+        if matches!(e.old_mode.as_str(), "120000" | "160000")
+            || matches!(e.new_mode.as_str(), "120000" | "160000")
+        {
+            conflicts.push(CollabApplyConflict {
+                path: e.path,
+                reason: "Symlink or submodule changes require manual merge".into(),
+            });
+            continue;
+        }
+
+        let target_path = target_root.join(&e.path);
+        if traverses_symlink_or_escapes(&e.path) {
+            conflicts.push(CollabApplyConflict {
+                path: e.path,
+                reason: "Target path or parent directory is a symlink outside target repository; refusing write".into(),
+            });
+            continue;
+        }
+        let target_bytes = match std::fs::read(&target_path) {
+            Ok(b) => Some(b),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                conflicts.push(CollabApplyConflict {
+                    path: e.path,
+                    reason: format!("Failed to read target file: {err}"),
+                });
+                continue;
+            }
+        };
+
+        let is_zero = |oid: &str| oid.bytes().all(|b| b == b'0');
+        let base_bytes = if is_zero(&e.old_oid) {
+            None
+        } else {
+            Some(read_git_blob_bytes(&wt_root, &e.old_oid)?)
+        };
+        let worker_bytes = if is_zero(&e.new_oid) {
+            None
+        } else {
+            Some(read_git_blob_bytes(&wt_root, &e.new_oid)?)
+        };
+        let executable = e.new_mode == "100755";
+        #[cfg(unix)]
+        let target_exec = std::fs::metadata(&target_path)
+            .map(|m| {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o111 != 0
+            })
+            .unwrap_or(false);
+        #[cfg(not(unix))]
+        let target_exec = executable;
+
+        match (base_bytes, worker_bytes, target_bytes) {
+            // Worker added file
+            (None, Some(w), None) => plan.push(PlannedOp::Write { rel: e.path, bytes: w, executable }),
+            (None, Some(w), Some(t)) => {
+                if t != w {
+                    conflicts.push(CollabApplyConflict {
+                        path: e.path,
+                        reason: "File was independently created in both target and Worker".into(),
+                    });
+                } else if target_exec != executable {
+                    plan.push(PlannedOp::Write { rel: e.path, bytes: w, executable });
+                }
+            }
+            // Worker deleted file
+            (Some(_), None, None) => {}
+            (Some(b), None, Some(t)) => {
+                if t == b {
+                    plan.push(PlannedOp::Delete { rel: e.path });
+                } else {
+                    conflicts.push(CollabApplyConflict {
+                        path: e.path,
+                        reason: "Target modified file that Worker deleted".into(),
+                    });
+                }
+            }
+            // Worker modified file
+            (Some(_), Some(_), None) => {
+                conflicts.push(CollabApplyConflict {
+                    path: e.path,
+                    reason: "Target deleted file that Worker modified".into(),
+                });
+            }
+            (Some(b), Some(w), Some(t)) => {
+                if t == w {
+                    if target_exec != executable {
+                        plan.push(PlannedOp::Write { rel: e.path, bytes: w, executable });
+                    }
+                } else if t == b {
+                    plan.push(PlannedOp::Write { rel: e.path, bytes: w, executable });
+                } else if b.contains(&0) || w.contains(&0) || t.contains(&0) {
+                    conflicts.push(CollabApplyConflict {
+                        path: e.path,
+                        reason: "Binary file modified in both target and Worker".into(),
+                    });
+                } else {
+                    let f_cur = tmp_dir.path().join("cur");
+                    let f_base = tmp_dir.path().join("base");
+                    let f_other = tmp_dir.path().join("other");
+                    std::fs::write(&f_cur, &t)?;
+                    std::fs::write(&f_base, &b)?;
+                    std::fs::write(&f_other, &w)?;
+                    let merged = git(
+                        &target_root,
+                        &[
+                            "merge-file",
+                            "-p",
+                            &f_cur.to_string_lossy(),
+                            &f_base.to_string_lossy(),
+                            &f_other.to_string_lossy(),
+                        ],
+                    )?;
+                    if merged.status.code() == Some(0) {
+                        plan.push(PlannedOp::Write {
+                            rel: e.path,
+                            bytes: merged.stdout,
+                            executable,
+                        });
+                    } else {
+                        conflicts.push(CollabApplyConflict {
+                            path: e.path,
+                            reason: "Overlapping 3-way merge conflict with target working tree".into(),
+                        });
+                    }
+                }
+            }
+            (None, None, _) => {}
+        }
+    }
+
+    if !conflicts.is_empty() || dry_run {
+        let mut would_write = Vec::new();
+        let mut would_delete = Vec::new();
+        for op in &plan {
+            match op {
+                PlannedOp::Write { rel, .. } => would_write.push(rel.clone()),
+                PlannedOp::Delete { rel } => would_delete.push(rel.clone()),
+            }
+        }
+        return Ok(CollabApplyResult {
+            applied: false,
+            dry_run,
+            base_ref: base_ref.to_string(),
+            files_applied: if conflicts.is_empty() { would_write } else { vec![] },
+            files_deleted: if conflicts.is_empty() { would_delete } else { vec![] },
+            conflicts,
+        });
+    }
+
+    // Commit phase: zero conflicts, write cleanly without touching `.git/index`!
+    let mut files_applied = Vec::new();
+    let mut files_deleted = Vec::new();
+    for op in plan {
+        match op {
+            PlannedOp::Write { rel, bytes, executable } => {
+                let dst = target_root.join(&rel);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&dst, &bytes)?;
+                #[cfg(unix)]
+                if let Ok(meta) = std::fs::metadata(&dst) {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = meta.permissions();
+                    let next_mode = if executable {
+                        perms.mode() | 0o111
+                    } else {
+                        perms.mode() & !0o111
+                    };
+                    if next_mode != perms.mode() {
+                        perms.set_mode(next_mode);
+                        let _ = std::fs::set_permissions(&dst, perms);
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = executable;
+                files_applied.push(rel);
+            }
+            PlannedOp::Delete { rel } => {
+                let dst = target_root.join(&rel);
+                if dst.exists() {
+                    std::fs::remove_file(&dst)?;
+                }
+                files_deleted.push(rel);
+            }
+        }
+    }
+
+    Ok(CollabApplyResult {
+        applied: true,
+        dry_run: false,
+        base_ref: base_ref.to_string(),
+        files_applied,
+        files_deleted,
+        conflicts: vec![],
+    })
+}
+
 /// Exact `(files_changed, added_lines, deleted_lines)` between two checkpoint refs, optionally restricted to `only` paths
 pub fn diff_stat_refs_filtered(cwd: &str, base_ref: &str, end_ref: &str, only: Option<&[String]>) -> Result<(u32, u64, u64)> {
     if let Some(o) = only {

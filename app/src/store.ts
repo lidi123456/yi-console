@@ -1699,9 +1699,35 @@ export function onReviewUpdated(fn: (hostId: string, reviewSessionId: string, pa
 }
 
 /** Pending L2 Confirm `yi_console` action changed (`console.confirmUpdated`) */
-const consoleConfirmListeners = new Set<(hostId: string, p: { confirmId?: string; sessionId?: string; status?: string }) => void>();
+const consoleConfirmListeners = new Set<
+  (
+    hostId: string,
+    p: {
+      confirmId?: string;
+      sessionId?: string;
+      principalId?: string;
+      clientName?: string;
+      domain?: string;
+      action?: string;
+      summary?: string;
+      status?: string;
+    },
+  ) => void
+>();
 export function onConsoleConfirmUpdated(
-  fn: (hostId: string, p: { confirmId?: string; sessionId?: string; status?: string }) => void,
+  fn: (
+    hostId: string,
+    p: {
+      confirmId?: string;
+      sessionId?: string;
+      principalId?: string;
+      clientName?: string;
+      domain?: string;
+      action?: string;
+      summary?: string;
+      status?: string;
+    },
+  ) => void,
 ): () => void {
   consoleConfirmListeners.add(fn);
   return () => consoleConfirmListeners.delete(fn);

@@ -887,6 +887,7 @@ pub(crate) fn test_session_info(
         account_label: None,
         checkpoints: vec![],
         review: None,
+        collab: None,
         worktree: repo_root.map(|r| yi_proto::SessionWorktree {
             repo_root: r.into(),
             branch: "feat/x".into(),

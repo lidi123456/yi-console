@@ -704,6 +704,8 @@ pub struct Hub {
     pub review_mcp: crate::review_mcp::ReviewMcp,
     /// Unified host control-plane MCP gateway (`yi_console`)
     pub console_mcp: crate::console_mcp::ConsoleMcp,
+    /// Multi-agent collaboration orchestration manager (`Run -> Task -> Attempt`)
+    pub collab: crate::collab::CollabManager,
     /// Daemon-hosted Bot/Task MCP gateway (`yi_bot` / `yi_task`)
     pub bot_mcp: crate::bot_mcp::BotMcp,
     /// Client MCP bridge (`yi_notes` and desktop remote control)
@@ -837,6 +839,9 @@ pub struct CreateParams {
     /// Optional initial engine for `ToolKind::Browser` (defaults to `Native` locally; remote peers enforce `Cdp`)
     #[serde(default)]
     pub browser_engine: Option<BrowserEngine>,
+    /// Multi-agent collaboration Worker metadata (`collab` domain, daemon-internal only)
+    #[serde(skip)]
+    pub collab: Option<yi_proto::CollabWorkerMeta>,
 }
 
 impl Hub {
@@ -858,6 +863,7 @@ impl Hub {
             session_mcp: crate::session_mcp::SessionMcp::default(),
             review_mcp: crate::review_mcp::ReviewMcp::default(),
             console_mcp: crate::console_mcp::ConsoleMcp::default(),
+            collab: crate::collab::CollabManager::default(),
             bot_mcp: crate::bot_mcp::BotMcp::default(),
             clients: crate::clientmcp::Clients::default(),
             bots: std::sync::OnceLock::new(),
@@ -879,6 +885,7 @@ impl Hub {
             #[cfg(test)]
             after_user_emit_hook: Mutex::new(None),
         });
+        hub.collab.attach_hub(Arc::downgrade(&hub));
         hub.restore();
         hub
     }
@@ -905,6 +912,7 @@ impl Hub {
             session_mcp: crate::session_mcp::SessionMcp::default(),
             review_mcp: crate::review_mcp::ReviewMcp::default(),
             console_mcp: crate::console_mcp::ConsoleMcp::default(),
+            collab: crate::collab::CollabManager::default(),
             bot_mcp: crate::bot_mcp::BotMcp::default(),
             clients: crate::clientmcp::Clients::default(),
             bots: std::sync::OnceLock::new(),
@@ -921,6 +929,7 @@ impl Hub {
             #[cfg(test)]
             after_user_emit_hook: Mutex::new(None),
         });
+        hub.collab.attach_hub(Arc::downgrade(&hub));
         hub.restore();
         hub
     }
@@ -1038,17 +1047,32 @@ impl Hub {
             let id = rt.info.lock().unwrap().id.clone();
             map.insert(id, Arc::new(rt));
         }
+        let mut orphaned_confirms = Vec::new();
         if let Ok(pending) = self.store.load_console_pending_confirms() {
-            let valid: Vec<PendingConsoleConfirm> = pending
-                .into_iter()
-                .filter(|p| map.contains_key(&p.session_id))
-                .collect();
+            let mut valid = Vec::new();
+            for p in pending {
+                if (p.session_id.is_empty() && p.principal_id.is_some())
+                    || map.contains_key(&p.session_id)
+                {
+                    valid.push(p);
+                } else {
+                    orphaned_confirms.push(p.confirm_id);
+                }
+            }
             self.console_mcp.load_pending_confirms(valid);
         }
+        let cutoff = crate::util::now_ms().saturating_sub(24 * 3600 * 1000);
+        let _ = self.store.prune_idempotency(cutoff);
         drop(map);
+        for cid in orphaned_confirms {
+            if let Err(e) = self.store.delete_console_pending_confirm(&cid) {
+                crate::warn!("failed to delete orphaned confirm {cid}: {e}");
+            }
+        }
         for id in interrupted {
             self.emit_inner(&id, 0, EventBody::Interrupted { reason: "restart".into() }, false, false);
         }
+        self.collab.hydrate_from_store(self);
     }
 
     fn get(&self, id: &str) -> Result<Arc<SessionRt>> {
@@ -1853,7 +1877,12 @@ impl Hub {
             }
         }
         if p.worktree {
-            if mode != SessionMode::Structured || agent.is_none() || side_chat || p.review.is_some() || p.parent_id.is_some() {
+            let allow_collab_wt = p.collab.is_some() && side_chat && p.review.is_none();
+            if mode != SessionMode::Structured
+                || agent.is_none()
+                || p.review.is_some()
+                || (!allow_collab_wt && (side_chat || p.parent_id.is_some()))
+            {
                 return Err(AppError::unsupported(
                     "worktree.topLevelChatOnly",
                     "Only top-level AI chat sessions can use an isolated worktree",
@@ -1897,7 +1926,12 @@ impl Hub {
             )?;
             (PathBuf::from(wt_path), Some(wt_meta))
         } else {
-            let detected = if mode == SessionMode::Structured && tool.has_process() && tool != ToolKind::Shell && !side_chat && p.review.is_none() && p.parent_id.is_none() {
+            let detected = if mode == SessionMode::Structured
+                && tool.has_process()
+                && tool != ToolKind::Shell
+                && p.review.is_none()
+                && ((!side_chat && p.parent_id.is_none()) || p.collab.is_some())
+            {
                 crate::gitops::detect_existing_worktree(&cwd.to_string_lossy())
             } else {
                 None
@@ -2131,6 +2165,7 @@ impl Hub {
             account_label,
             checkpoints: vec![],
             review: p.review.clone(),
+            collab: p.collab.clone(),
             worktree: session_worktree.clone(),
             browser: browser_meta,
             acp_agent_id,
@@ -2230,7 +2265,11 @@ impl Hub {
                 crate::warn!("failed to transfer session read access {fid} -> {}: {e}", info.id);
             }
         }
-        if info.side_chat && info.review.is_none() && info.parent_id.is_some() {
+        if info.side_chat
+            && info.review.is_none()
+            && info.parent_id.is_some()
+            && crate::capabilities::policy::allows_parent_context_injection(&info)
+        {
             rt.turn.lock().unwrap().side_context_pending = true;
         }
         let images = if mode == SessionMode::Structured { p.images } else { vec![] };
@@ -2398,16 +2437,16 @@ impl Hub {
             && agent.as_ref().is_some_and(|a| a.capabilities(&settings).mcp);
         let mut memory_prompt = None;
         if supports_mcp && settings.memory.enabled {
-            let readonly_session = info.bot.is_some();
+            let readonly_session = info.bot.is_some() || info.collab.is_some();
             memory_prompt = self
                 .memories
                 .build_l0_prompt(Path::new(&info.cwd), &settings, readonly_session);
         }
         // Unified host control-plane MCP (`yi_console`):
-        // - Non-Bot structured sessions always mount `yi_console` (memory + session + review + worktree).
+        // - Non-Bot structured sessions always mount `yi_console` (memory + session + review + worktree + collab).
         // - Bot structured sessions mount `yi_console` only when host memory is enabled (strictly read-only memory.*).
         if supports_mcp && (info.bot.is_none() || settings.memory.enabled) {
-            let readonly_memory = info.bot.is_some();
+            let readonly_memory = info.bot.is_some() || info.collab.is_some();
             if self
                 .console_mcp
                 .ensure_session(&info.id, Path::new(&info.cwd), readonly_memory)
@@ -2455,7 +2494,11 @@ impl Hub {
             .unwrap_or_default();
         let mut fork_session = false;
         let mut fork_fallback_handoff = None;
-        if info.side_chat && info.review.is_none() && info.mode == SessionMode::Structured {
+        if info.side_chat
+            && info.review.is_none()
+            && info.mode == SessionMode::Structured
+            && crate::capabilities::policy::allows_parent_context_injection(info)
+        {
             if let Some(pid) = info.parent_id.as_deref() {
                 if resume.is_none() {
                     if let Some((_, parent_ext)) = self.can_native_fork_side(info) {
@@ -3263,6 +3306,13 @@ impl Hub {
         if !settled {
             return;
         }
+        self.collab.on_turn_settled(
+            self,
+            sid,
+            None,
+            !rt.queue.lock().unwrap().is_empty(),
+            false,
+        );
         if let Some(req) = rt.turn.lock().unwrap().pending_enter_worktree.take() {
             self.run_deferred_enter_worktree(sid, &rt, req, false);
             return;
@@ -3949,9 +3999,16 @@ impl Hub {
         self.session_mcp.remove_session(id);
         self.review_mcp.remove_session(id);
         self.console_mcp.remove_session(id);
-        let (bot_link, session_cwd, session_wt, browser_meta) = {
+        self.collab.on_session_deleted(self, id);
+        let (bot_link, session_cwd, session_wt, session_collab, browser_meta) = {
             let i = rt.info.lock().unwrap();
-            (i.bot.clone(), i.cwd.clone(), i.worktree.clone(), i.browser.clone())
+            (
+                i.bot.clone(),
+                i.cwd.clone(),
+                i.worktree.clone(),
+                i.collab.clone(),
+                i.browser.clone(),
+            )
         };
         // First delete its terminals in the bottom terminal panel
         let snapshot: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
@@ -3979,47 +4036,51 @@ impl Hub {
             let _ = std::fs::remove_dir_all(uploads_dir(id));
             crate::gitops::delete_session_checkpoints(&session_cwd, id);
         }
-        if let Some(wt) = session_wt.filter(|w| !w.attached) {
-            let wt_root = crate::gitops::worktree_root(&self.settings.read().unwrap());
-            let wt_dir = crate::gitops::repo_root(Path::new(&session_cwd))
-                .unwrap_or_else(|| PathBuf::from(&session_cwd));
-            let wt_canon = wt_dir.canonicalize().ok();
-            let root_canon = wt_root.canonicalize().ok();
-            let under_root = wt_canon
-                .as_ref()
-                .zip(root_canon.as_ref())
-                .is_some_and(|(d, r)| d.starts_with(r) && d != r);
-            let others: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
-            // Hidden workspace-shared bottom terminals must NOT block managed worktree cleanup or stay leaked
-            // once the last real top-level session in that worktree is deleted.
-            let other_cwds: Vec<String> = others
-                .into_iter()
-                .filter_map(|other| {
-                    let oi = other.info.lock().unwrap();
-                    if oi.workspace_dir.is_some() || oi.parent_id.is_some() {
-                        None
-                    } else {
-                        Some(oi.cwd.clone())
-                    }
-                })
-                .collect();
-            let still_in_use = wt_canon.as_ref().is_some_and(|d| {
-                other_cwds.iter().any(|oc| {
-                    let op = crate::paths::expand(oc);
-                    let oc_canon = op.canonicalize().unwrap_or(op);
-                    oc_canon == *d || oc_canon.starts_with(d)
-                })
-            });
-            if under_root && !still_in_use {
-                let wt_remove_path = wt_dir.to_string_lossy().into_owned();
-                // Always clean up hidden shared terminals for this managed worktree once no chat/files session remains
-                self.delete_workspace_terminals(&wt_remove_path);
-                if crate::gitops::worktree_is_clean_and_merged(&session_cwd, &wt) {
-                    crate::worktree_config::run_trusted_archive_hook_if_any(&wt.repo_root, &wt_remove_path, None);
-                    if crate::gitops::worktree_remove(&wt_root, &wt_remove_path, true, true).is_err() {
-                        std::thread::spawn(move || {
-                            let _ = crate::gitops::worktree_remove_best_effort(&wt_root, &wt_remove_path, true, true);
-                        });
+        // Collaboration Worker worktrees are never auto-deleted on session/parent deletion;
+        // explicit cleanup happens via `collab.cleanup` / `collab.close(cleanupWorktree=true)`.
+        if session_collab.is_none() {
+            if let Some(wt) = session_wt.filter(|w| !w.attached) {
+                let wt_root = crate::gitops::worktree_root(&self.settings.read().unwrap());
+                let wt_dir = crate::gitops::repo_root(Path::new(&session_cwd))
+                    .unwrap_or_else(|| PathBuf::from(&session_cwd));
+                let wt_canon = wt_dir.canonicalize().ok();
+                let root_canon = wt_root.canonicalize().ok();
+                let under_root = wt_canon
+                    .as_ref()
+                    .zip(root_canon.as_ref())
+                    .is_some_and(|(d, r)| d.starts_with(r) && d != r);
+                let others: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+                // Hidden workspace-shared bottom terminals must NOT block managed worktree cleanup or stay leaked
+                // once the last real top-level or collab Worker session in that worktree is deleted.
+                let other_cwds: Vec<String> = others
+                    .into_iter()
+                    .filter_map(|other| {
+                        let oi = other.info.lock().unwrap();
+                        if oi.workspace_dir.is_some() || (oi.parent_id.is_some() && oi.collab.is_none()) {
+                            None
+                        } else {
+                            Some(oi.cwd.clone())
+                        }
+                    })
+                    .collect();
+                let still_in_use = wt_canon.as_ref().is_some_and(|d| {
+                    other_cwds.iter().any(|oc| {
+                        let op = crate::paths::expand(oc);
+                        let oc_canon = op.canonicalize().unwrap_or(op);
+                        oc_canon == *d || oc_canon.starts_with(d)
+                    })
+                });
+                if under_root && !still_in_use {
+                    let wt_remove_path = wt_dir.to_string_lossy().into_owned();
+                    // Always clean up hidden shared terminals for this managed worktree once no chat/files session remains
+                    self.delete_workspace_terminals(&wt_remove_path);
+                    if crate::gitops::worktree_is_clean_and_merged(&session_cwd, &wt) {
+                        crate::worktree_config::run_trusted_archive_hook_if_any(&wt.repo_root, &wt_remove_path, None);
+                        if crate::gitops::worktree_remove(&wt_root, &wt_remove_path, true, true).is_err() {
+                            std::thread::spawn(move || {
+                                let _ = crate::gitops::worktree_remove_best_effort(&wt_root, &wt_remove_path, true, true);
+                            });
+                        }
                     }
                 }
             }
@@ -4391,6 +4452,7 @@ impl Hub {
             account_label,
             checkpoints: vec![],
             review: None,
+            collab: None,
             worktree: session_worktree,
             browser: None,
             acp_agent_id: None,
@@ -4601,7 +4663,37 @@ impl Hub {
         }
         if p.get("consoleMcp").is_none() {
             new.console_mcp = old.console_mcp.clone();
+        } else if p["consoleMcp"].get("external").is_none() {
+            new.console_mcp.external = old.console_mcp.external.clone();
         }
+        // Normalize and validate registered external MCP principals
+        let mut seen_ext_ids = std::collections::HashSet::new();
+        for principal in &mut new.console_mcp.external.principals {
+            principal.id = principal.id.trim().to_ascii_lowercase();
+            if !crate::capabilities::policy::is_valid_principal_slug(&principal.id) {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "console.invalidExternalPrincipalId",
+                    format!(
+                        "Invalid external MCP principal ID `{}` (expected lowercase letters, digits, '_' or '-', 1..=64 chars)",
+                        principal.id
+                    ),
+                )
+                .param("id", principal.id.clone())
+                .into());
+            }
+            if !seen_ext_ids.insert(principal.id.clone()) {
+                return Err(AppError::coded(
+                    error_codes::ALREADY_EXISTS,
+                    "console.duplicateExternalPrincipalId",
+                    format!("Duplicate external MCP principal ID: {}", principal.id),
+                )
+                .param("id", principal.id.clone())
+                .into());
+            }
+            principal.allowed_roots.retain(|r| !r.trim().is_empty());
+        }
+        new.console_mcp.external.allowed_roots.retain(|r| !r.trim().is_empty());
         if p.get("uiLang").is_none() {
             new.ui_lang = old.ui_lang.clone();
         }
@@ -5609,6 +5701,34 @@ pub(crate) fn test_watch_active(hub: &Hub, id: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn test_set_open_turn(hub: &Hub, id: &str, started_at: i64) {
     hub.get(id).unwrap().info.lock().unwrap().turn = Some(TurnInfo { started_at, ..Default::default() });
+}
+
+#[cfg(test)]
+pub(crate) fn test_attach_mock_adapter(
+    hub: &Hub,
+    id: &str,
+    status: SessionStatus,
+) -> mpsc::UnboundedReceiver<AdapterCmd> {
+    let rt = hub.get(id).unwrap();
+    let info = {
+        let mut i = rt.info.lock().unwrap();
+        i.status = status;
+        i.clone()
+    };
+    let resolved = info
+        .agent_id()
+        .and_then(|aid| hub.accounts.resolve(&aid, info.account_id.as_deref()));
+    let expected = hub.session_launch_fingerprint(
+        &hub.settings.read().unwrap(),
+        &info,
+        false,
+        resolved.as_ref(),
+    );
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut proc = rt.proc.lock().unwrap();
+    proc.mcp_fingerprint = expected;
+    proc.cmd = Some(tx);
+    rx
 }
 
 /// An emitter for a running chat session "s" in a fresh in-memory hub, for adapter tests; keep the receiver alive

@@ -106,5 +106,8 @@
   "restoreAndContinue": "恢复并继续",
   "pausedResetsAtIn": "预计 {{v}} 恢复（还有 {{v2}}）",
   "pausedShouldBeReady": "原定 {{v}} 恢复，额度应已可用",
-  "quotaHostSelect": "选择主机"
+  "quotaHostSelect": "选择主机",
+  "extMcpConfirmBadge": "外部 MCP",
+  "extMcpApprove": "批准",
+  "extMcpReject": "拒绝"
 }

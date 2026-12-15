@@ -3,10 +3,10 @@
 use super::{blocking_val, CallCtx};
 use crate::hub::Hub;
 use crate::mcp::{tool_error, tool_ok};
-use crate::mcp_domain::{fq_schema_error, ActionAccess, ActionDef, ActionRoles, DomainEntry};
+use crate::mcp_domain::{fq_schema_error, ActionAccess, ActionDef, ActionRoles, DomainEntry, ExternalPolicy};
 use serde_json::{json, Value};
 use std::path::Path;
-use yi_proto::{DaemonSettings, EventBody, MemoryScope};
+use yi_proto::{DaemonSettings, EventBody, ExternalMcpTier, MemoryScope};
 
 pub const NAME: &str = "memory";
 pub const SUMMARY: &str = "Personal host/project long-term memories outside git (progressive disclosure, undo, scan import).";
@@ -19,32 +19,35 @@ pub const ENTRY: DomainEntry = DomainEntry {
 
 pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Value {
     let hub = ctx.hub;
-    let caller_sid = ctx.caller.id.as_str();
-    let cwd = ctx.cwd;
+    let caller_sid = ctx.caller.session_id_for_events().unwrap_or("");
+    let cwd = match ctx.caller.resolve_and_check_path(hub, args["cwd"].as_str()) {
+        Ok(p) => p,
+        Err(msg) => return tool_error(&msg),
+    };
     let readonly_memory = ctx.readonly_memory;
     let settings = ctx.settings;
     match act.name {
         "list" => {
-            let (h, p, a) = (hub.clone(), cwd.to_path_buf(), args);
+            let (h, p, a) = (hub.clone(), cwd, args);
             blocking_val(move || h.memories.call_list(&p, &a)).await
         }
         "read" => {
-            let (h, p, a) = (hub.clone(), cwd.to_path_buf(), args);
+            let (h, p, a) = (hub.clone(), cwd, args);
             blocking_val(move || h.memories.call_read(&p, &a)).await
         }
         "search" => {
-            let (h, p, a) = (hub.clone(), cwd.to_path_buf(), args);
+            let (h, p, a) = (hub.clone(), cwd, args);
             blocking_val(move || h.memories.call_search(&p, &a)).await
         }
         "scan_import" => {
-            let (h, p) = (hub.clone(), cwd.to_path_buf());
+            let (h, p) = (hub.clone(), cwd);
             blocking_val(move || call_memory_scan_import(&h, &p)).await
         }
         "save" => {
             let (h, sid, p, s, a) = (
                 hub.clone(),
                 caller_sid.to_string(),
-                cwd.to_path_buf(),
+                cwd,
                 settings.clone(),
                 args,
             );
@@ -54,7 +57,7 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
             let (h, sid, p, s, a) = (
                 hub.clone(),
                 caller_sid.to_string(),
-                cwd.to_path_buf(),
+                cwd,
                 settings.clone(),
                 args,
             );
@@ -64,7 +67,7 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
             let (h, sid, p, s, a) = (
                 hub.clone(),
                 caller_sid.to_string(),
-                cwd.to_path_buf(),
+                cwd,
                 settings.clone(),
                 args,
             );
@@ -74,7 +77,7 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
             let (h, sid, p, s, a) = (
                 hub.clone(),
                 caller_sid.to_string(),
-                cwd.to_path_buf(),
+                cwd,
                 settings.clone(),
                 args,
             );
@@ -156,21 +159,23 @@ fn call_memory_move(
         .move_entry(from_scope, from_key, id, to_scope, to_key, Some(cwd), new_id)
     {
         Ok(out) => {
-            hub.desktop_event(
-                sid,
-                EventBody::Memory {
-                    action: "saved".into(),
-                    scope: out.entry.meta.scope,
-                    project_key: out.entry.meta.project_key.clone(),
-                    project_name: out.project_name.clone(),
-                    id: out.entry.meta.id.clone(),
-                    title: out.entry.meta.title.clone(),
-                    description: out.entry.meta.description.clone(),
-                    mode: out.entry.meta.mode,
-                    undo_id: Some(out.undo_id.clone()),
-                    pending_id: None,
-                },
-            );
+            if !sid.is_empty() {
+                hub.desktop_event(
+                    sid,
+                    EventBody::Memory {
+                        action: "saved".into(),
+                        scope: out.entry.meta.scope,
+                        project_key: out.entry.meta.project_key.clone(),
+                        project_name: out.project_name.clone(),
+                        id: out.entry.meta.id.clone(),
+                        title: out.entry.meta.title.clone(),
+                        description: out.entry.meta.description.clone(),
+                        mode: out.entry.meta.mode,
+                        undo_id: Some(out.undo_id.clone()),
+                        pending_id: None,
+                    },
+                );
+            }
             hub.memory_changed();
             tool_ok(
                 &format!(
@@ -235,6 +240,7 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "list",
         access: ActionAccess::ReadOnly,
         roles: ActionRoles::ALL,
+        external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "List available personal environment memories (titles, descriptions, modes) for this host and current project.",
         notes: "Optional `scope`: \"all\" (default), \"global\", or \"project\".",
         input_schema: || json!({
@@ -249,6 +255,7 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "read",
         access: ActionAccess::ReadOnly,
         roles: ActionRoles::ALL,
+        external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Read full Markdown content of one or more personal memories by id.",
         notes: "Pass `id` (and optional `scope`) or `items: [{scope?, id}]` for batch reads. Project scope overrides global when scope is omitted.",
         input_schema: || json!({
@@ -275,6 +282,7 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "search",
         access: ActionAccess::ReadOnly,
         roles: ActionRoles::ALL,
+        external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Search global and current-project personal memories by keyword.",
         notes: "Supports Chinese and English keywords; matches id, title, tags, description, and body.",
         input_schema: || json!({
@@ -292,6 +300,7 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "scan_import",
         access: ActionAccess::ReadOnly,
         roles: ActionRoles::ALL,
+        external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Scan external tool rule/memory files (CLAUDE.md, .cursor/rules, GEMINI.md, etc.) available for import.",
         notes: "Strictly read-only scan; takes no required arguments.",
         input_schema: || json!({"type": "object", "properties": {}}),
@@ -301,6 +310,7 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "save",
         access: ActionAccess::ScopedWrite,
         roles: ActionRoles::MAIN_AND_SIDE,
+        external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Create or update a personal environment memory outside the git repo.",
         notes: "Check existing topics first and reuse `id` when updating. Never store passwords, API keys, tokens, or private keys. Respects host writePolicy (`direct` or `confirm`).",
         input_schema: || json!({
@@ -322,6 +332,7 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "delete",
         access: ActionAccess::ScopedWrite,
         roles: ActionRoles::MAIN_AND_SIDE,
+        external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Delete an obsolete or incorrect personal memory (soft-deleted with undo history).",
         notes: "Requires explicit `scope` (\"global\" or \"project\") and `id`.",
         input_schema: || json!({
@@ -338,6 +349,7 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "move",
         access: ActionAccess::ScopedWrite,
         roles: ActionRoles::MAIN_AND_SIDE,
+        external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Move a memory between global and project scope (or rename its id) with undo backup.",
         notes: "Requires `fromScope`, `toScope`, and `id`; optional `newId`.",
         input_schema: || json!({
@@ -356,6 +368,7 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "undo",
         access: ActionAccess::ScopedWrite,
         roles: ActionRoles::MAIN_AND_SIDE,
+        external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Undo a recent memory save, delete, or move using its `undoId`.",
         notes: "Verifies no conflicting external modification happened before restoring.",
         input_schema: || json!({

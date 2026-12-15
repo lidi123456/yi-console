@@ -14,6 +14,7 @@ function reconcileObjectLevel<T extends Record<string, unknown>>(
   prev: T | undefined,
   expected: T | undefined,
   actual: T | undefined,
+  nestedKeys?: ReadonlySet<string>,
 ): T | undefined {
   const out: Record<string, unknown> = { ...(cur ?? {}) };
   const keys = new Set([
@@ -26,6 +27,17 @@ function reconcileObjectLevel<T extends Record<string, unknown>>(
     const expV = expected?.[k];
     const actV = actual?.[k];
     if (sameJson(expV, prevV) && sameJson(actV, prevV)) continue;
+    if (nestedKeys?.has(k)) {
+      const nextNested = reconcileObjectLevel(
+        out[k] as Record<string, unknown> | undefined,
+        prevV as Record<string, unknown> | undefined,
+        expV as Record<string, unknown> | undefined,
+        actV as Record<string, unknown> | undefined,
+      );
+      if (nextNested === undefined) delete out[k];
+      else out[k] = nextNested;
+      continue;
+    }
     if (sameJson(out[k], expV)) {
       if (actV === undefined) delete out[k];
       else out[k] = actV;
@@ -36,6 +48,7 @@ function reconcileObjectLevel<T extends Record<string, unknown>>(
 }
 
 const NESTED_SECTIONS = new Set(['browser', 'statusLine', 'memory', 'consoleMcp']);
+const CONSOLE_MCP_NESTED = new Set(['external']);
 
 export function reconcileDraft(
   cur: DaemonSettings | null,
@@ -61,6 +74,7 @@ export function reconcileDraft(
         prevV as Record<string, unknown> | undefined,
         expV as Record<string, unknown> | undefined,
         actV as Record<string, unknown> | undefined,
+        k === 'consoleMcp' ? CONSOLE_MCP_NESTED : undefined,
       );
       if (nextSec === undefined) delete out[k];
       else out[k] = nextSec;

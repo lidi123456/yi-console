@@ -827,6 +827,7 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         account_label: None,
         checkpoints: vec![],
         review: None,
+        collab: None,
         worktree: None,
         browser: None,
         acp_agent_id: None,
@@ -2730,6 +2731,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         account_label: None,
         checkpoints: vec![],
         review: None,
+        collab: None,
         worktree: None,
         queued: vec![],
         queue_paused: None,
@@ -2908,26 +2910,29 @@ async fn child_sessions_inherit_parent_permission_mode_and_block_elevation() {
     let def_caller = hub.info("p-def").unwrap();
     let byp_caller = hub.info("p-byp").unwrap();
 
+    let def_perm = def_caller.permission_mode.as_deref().unwrap_or("default");
+    let byp_perm = byp_caller.permission_mode.as_deref().unwrap_or("default");
+
     assert_eq!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(&def_caller, Some(ToolKind::Antigravity), None).unwrap(),
+        crate::console_mcp::domains::session::validate_child_permission_mode(def_perm, Some(ToolKind::Antigravity), None).unwrap(),
         None
     );
     assert_eq!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(&def_caller, Some(ToolKind::Antigravity), Some("plan")).unwrap(),
+        crate::console_mcp::domains::session::validate_child_permission_mode(def_perm, Some(ToolKind::Antigravity), Some("plan")).unwrap(),
         Some("plan".into())
     );
     assert!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(&def_caller, Some(ToolKind::Antigravity), Some("bypass")).is_err()
+        crate::console_mcp::domains::session::validate_child_permission_mode(def_perm, Some(ToolKind::Antigravity), Some("bypass")).is_err()
     );
     assert_eq!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(&byp_caller, Some(ToolKind::Antigravity), Some("bypass")).unwrap(),
+        crate::console_mcp::domains::session::validate_child_permission_mode(byp_perm, Some(ToolKind::Antigravity), Some("bypass")).unwrap(),
         Some("bypass".into())
     );
     assert!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(&byp_caller, Some(ToolKind::Cursor), Some("auto")).is_err()
+        crate::console_mcp::domains::session::validate_child_permission_mode(byp_perm, Some(ToolKind::Cursor), Some("auto")).is_err()
     );
     assert!(
-        crate::console_mcp::domains::session::validate_child_permission_mode(&byp_caller, Some(ToolKind::Claude), Some("unknown")).is_err()
+        crate::console_mcp::domains::session::validate_child_permission_mode(byp_perm, Some(ToolKind::Claude), Some("unknown")).is_err()
     );
 
     // 3. yi_console role boundary remains enforced for review side chats even in bypass mode
@@ -2949,9 +2954,15 @@ async fn child_sessions_inherit_parent_permission_mode_and_block_elevation() {
     let (_, diff_act) = crate::console_mcp::CONSOLE_SPEC.find_action(None, "review.diff").unwrap();
     let (_, start_act) = crate::console_mcp::CONSOLE_SPEC.find_action(None, "review.start").unwrap();
     let (_, wt_act) = crate::console_mcp::CONSOLE_SPEC.find_action(None, "worktree.enter").unwrap();
-    assert!(crate::console_mcp::policy::action_allowed(&rev_caller, &settings, "review", diff_act).is_ok());
-    assert!(crate::console_mcp::policy::action_allowed(&rev_caller, &settings, "review", start_act).is_err());
-    assert!(crate::console_mcp::policy::action_allowed(&rev_caller, &settings, "worktree", wt_act).is_err());
+    let rev_ctx = crate::capabilities::CallerContext::from_session(
+        rev_caller.clone(),
+        std::path::PathBuf::from(&rev_caller.cwd),
+        false,
+        "test-rev".into(),
+    );
+    assert!(crate::capabilities::policy::action_allowed(&hub, &rev_ctx, &settings, "review", diff_act).is_ok());
+    assert!(crate::capabilities::policy::action_allowed(&hub, &rev_ctx, &settings, "review", start_act).is_err());
+    assert!(crate::capabilities::policy::action_allowed(&hub, &rev_ctx, &settings, "worktree", wt_act).is_err());
 
     // 4. yi_guide context reports `isReview: true` and actual `permissionMode` (never stale `readOnlyReview`)
     let td = tempfile::tempdir().unwrap();
@@ -6160,7 +6171,12 @@ async fn console_mcp_session_create_auto_perm_rank_and_tool_validation() {
     assert_eq!(esc_auto["isError"], true, "{esc_auto}");
 
     // Omitting `permissionMode` when `auto` caller creates a Cursor session must fall back to `default` (not pass unsupported `auto`)
-    let auto_caller = hub.info("m-auto").unwrap();
+    let auto_caller = crate::capabilities::CallerContext::from_session(
+        hub.info("m-auto").unwrap(),
+        dir.path().to_path_buf(),
+        false,
+        "test".into(),
+    );
     let resolved_cursor = crate::console_mcp::domains::session::resolve_create_permission_mode(
         &hub,
         &auto_caller,
@@ -7944,6 +7960,7 @@ async fn generic_acp_rejects_terminal_and_missing_or_disabled_agent() {
         browser_url: None,
         browser_persist: None,
         browser_engine: None,
+        collab: None,
         acp_agent_id: acp_agent_id.map(str::to_string),
     };
 
@@ -8130,7 +8147,12 @@ async fn generic_acp_history_import_rejected_and_console_session_actions_consist
         info.cwd = dir.path().display().to_string();
         hub.store.save_session(&info).unwrap();
     }
-    let caller = hub.info("s-copilot").unwrap();
+    let caller = crate::capabilities::CallerContext::from_session(
+        hub.info("s-copilot").unwrap(),
+        dir.path().to_path_buf(),
+        false,
+        "test".into(),
+    );
     let action = |name: &str| {
         crate::console_mcp::domains::session::ACTIONS
             .iter()
@@ -8299,12 +8321,14 @@ async fn generic_acp_history_import_rejected_and_console_session_actions_consist
     assert!(list_schema["properties"].get("acpAgentId").is_some());
 
     // session.list filters by acpAgentId and returns acpAgentId + acpAgentName
+    let cancel = crate::capabilities::CancelToken::new();
     let ctx = crate::console_mcp::domains::CallCtx {
         hub: &hub,
         caller: &caller,
         cwd: dir.path(),
         readonly_memory: false,
         settings: &settings,
+        cancel: &cancel,
     };
     let filtered = crate::console_mcp::domains::session::call(
         &ctx,

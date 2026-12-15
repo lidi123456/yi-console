@@ -567,6 +567,9 @@ pub struct SessionInfo {
     /// Metadata for a read-only cross-tool AI code review side chat
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewMeta>,
+    /// Metadata for a multi-agent collaboration Worker session (`collab` domain)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab: Option<CollabWorkerMeta>,
     /// Managed Git worktree bound to this session
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<SessionWorktree>,
@@ -792,11 +795,12 @@ pub struct ReviewFindingDisposition {
     pub updated_at: i64,
 }
 
-/// Pending high-impact (L2 Confirm) `yi_console` MCP action awaiting user approval
+/// Pending high-impact (L2 Confirm) `yi_console` / external MCP action awaiting user approval
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingConsoleConfirm {
     pub confirm_id: String,
+    /// Bound session ID for in-session confirms; empty string for unbound external MCP confirms
     pub session_id: String,
     pub domain: String,
     pub action: String,
@@ -804,6 +808,18 @@ pub struct PendingConsoleConfirm {
     #[serde(default)]
     pub args: Value,
     pub created_at: i64,
+    /// Stable principal identifier (`session:<sid>` or `ext:<id>`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    /// Display/audit name of the external MCP client (absent for in-session calls)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    /// Effective working directory associated with the pending action
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Effective external tier when the confirm was queued (re-validated against live settings on resolve)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ExternalMcpTier>,
 }
 
 /// Managed Git worktree bound to an ordinary session (`~/.yi-console/worktrees/<repo>-<hash>/<name>`)
@@ -853,6 +869,61 @@ pub struct TurnCheckpoint {
     /// When captured during concurrent activity in a shared directory, restricts diff viewing to tool-touched paths
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+}
+
+/// Context visibility scope granted to a multi-agent collaboration Worker session.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CollabReadScope {
+    /// Worker cannot read parent or sibling sessions (strict isolation)
+    #[default]
+    None,
+    /// Worker may read its coordinator/parent session context
+    Parent,
+    /// Worker may read sibling Worker sessions in the same collaboration family
+    Siblings,
+    /// Worker may read both its parent session and sibling Workers
+    Family,
+}
+
+impl CollabReadScope {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "parent" => Some(Self::Parent),
+            "siblings" => Some(Self::Siblings),
+            "family" => Some(Self::Family),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Parent => "parent",
+            Self::Siblings => "siblings",
+            Self::Family => "family",
+        }
+    }
+}
+
+/// Metadata attached to a multi-agent collaboration Worker session (`collab` domain).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabWorkerMeta {
+    pub run_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub attempt_no: u32,
+    /// Owner principal ID (`session:<sid>` or `ext:<slug>`)
+    pub coordinator_principal_id: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub read_scope: CollabReadScope,
+    /// Real parented snapshot commit OID when spawned with `workspaceSource: "working_tree"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_commit: Option<String>,
 }
 
 /// Which Bot a session belongs to. Bot state lives inside the daemon (`yi-agentd`).
@@ -2354,6 +2425,128 @@ impl DaemonSettings {
     }
 }
 
+/// Least-privilege capability tier granted to an external MCP client (`yi-agentd mcp`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ExternalMcpTier {
+    /// Inspect authorized host/project status, sessions, git, memory, and notes (no mutations)
+    Readonly = 0,
+    /// Readonly plus create/manage own sidecar workers & reviews within authorized roots
+    #[default]
+    Collaborator = 1,
+    /// Collaborator plus workspace, terminal, git write, worktree add, browser, and memory/notes writes
+    Developer = 2,
+    /// Explicitly opt-in host operator controls (approvals, session deletion, worktree removal, desktop, bots)
+    Operator = 3,
+}
+
+impl ExternalMcpTier {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "readonly" | "read-only" | "read" => Some(Self::Readonly),
+            "collaborator" | "collab" => Some(Self::Collaborator),
+            "developer" | "dev" => Some(Self::Developer),
+            "operator" | "full" => Some(Self::Operator),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Readonly => "readonly",
+            Self::Collaborator => "collaborator",
+            Self::Developer => "developer",
+            Self::Operator => "operator",
+        }
+    }
+}
+
+/// Host-configured external MCP principal override (`principalId = "ext:<id>"`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpPrincipal {
+    /// Stable lowercase slug `[a-z0-9_-]{1,64}`
+    pub id: String,
+    /// Human-readable label shown in UI and audit trails
+    #[serde(default)]
+    pub name: String,
+    /// Disabling immediately revokes live calls and pending external confirmations for this principal
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    /// Maximum tier this principal may ever receive on this host
+    #[serde(default)]
+    pub max_tier: ExternalMcpTier,
+    /// Optional workspace root allowlist overriding host `external.allowedRoots` when non-empty
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_roots: Vec<String>,
+    /// Maximum permission mode this principal may delegate to spawned sessions
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_worker_permission_mode: Option<String>,
+}
+
+impl Default for ExternalMcpPrincipal {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            max_tier: ExternalMcpTier::Collaborator,
+            allowed_roots: Vec::new(),
+            max_worker_permission_mode: None,
+        }
+    }
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Host configuration for the standalone external MCP entrypoint (`yi-agentd mcp`).
+/// Disabled until opted in; once enabled, local same-user stdio clients work out-of-the-box at
+/// `Collaborator` tier (L2 actions still require user confirmation in Overview unless autonomous),
+/// with optional `allowedRoots` and per-principal caps for stricter scoping.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpSettings {
+    /// Master switch for external local MCP connections (`yi-agentd mcp`; default false)
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allow unregistered local stdio clients to connect under `defaultTier` (default true)
+    #[serde(default = "default_true_bool")]
+    pub allow_unregistered_stdio: bool,
+    /// Default tier granted when a client omits `--tier` (default `collaborator`)
+    #[serde(default)]
+    pub default_tier: ExternalMcpTier,
+    /// Hard ceiling for unregistered local stdio clients regardless of requested `--tier`
+    #[serde(default)]
+    pub max_stdio_tier: ExternalMcpTier,
+    /// Optional workspace root allowlist; empty means any valid directory on this host
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_roots: Vec<String>,
+    /// Optional per-client overrides with custom tier or workspace root boundaries
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principals: Vec<ExternalMcpPrincipal>,
+}
+
+impl Default for ExternalMcpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_unregistered_stdio: true,
+            default_tier: ExternalMcpTier::Collaborator,
+            max_stdio_tier: ExternalMcpTier::Collaborator,
+            allowed_roots: Vec::new(),
+            principals: Vec::new(),
+        }
+    }
+}
+
+impl ExternalMcpSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleMcpSettings {
@@ -2363,11 +2556,14 @@ pub struct ConsoleMcpSettings {
     /// Optional per-domain allowlist (e.g. ["session", "worktree"]) that runs L2 Confirm actions automatically
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub autonomous_domains: Vec<String>,
+    /// External standalone MCP server (`yi-agentd mcp`) policy & registered principals
+    #[serde(default, skip_serializing_if = "ExternalMcpSettings::is_default")]
+    pub external: ExternalMcpSettings,
 }
 
 impl ConsoleMcpSettings {
     pub fn is_default(&self) -> bool {
-        !self.auto_approve_high_impact && self.autonomous_domains.is_empty()
+        !self.auto_approve_high_impact && self.autonomous_domains.is_empty() && self.external.is_default()
     }
 
     pub fn is_domain_autonomous(&self, domain: &str) -> bool {
@@ -3283,6 +3479,10 @@ pub mod methods {
     pub const REVIEW_MCP: &str = "review.mcp";
     /// Private, locally authenticated unified `yi_console` MCP proxy traffic; remote peers cannot invoke it.
     pub const CONSOLE_MCP: &str = "console.mcp";
+    /// Local-only standalone external MCP traffic (`yi-agentd mcp`); strictly refused from daemon-spawned AI tools (`from_tool`).
+    pub const EXTERNAL_MCP: &str = "external.mcp";
+    /// Cancel a specific in-flight MCP request `{connectionId, requestId}` on `console.mcp` or `external.mcp`.
+    pub const MCP_CANCEL: &str = "mcp.cancel";
     /// Resolve a pending L2 Confirm `yi_console` action: `{confirmId, approve}` -> `{ok, status, summary?, result?}`
     pub const CONSOLE_RESOLVE_CONFIRM: &str = "console.resolveConfirm";
     /// List pending L2 Confirm `yi_console` actions: `{sessionId?}` -> `[PendingConsoleConfirm]`

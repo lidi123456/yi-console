@@ -1,13 +1,13 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getT, trErr, useLang } from '../i18n';
 import { fmtAt, fmtLeft, limitName, limitResumeAt } from '../limit';
 import { findSideChatParent, markSeen, needsAttention, projKey, relPath, unseenTurn, useNow, useSeenVersion } from '../overview';
 import { permLabel } from '../perm';
 import { sideChatTitle } from '../sideChat';
-import { errorToast, navigate, openNewSession, useStore } from '../store';
+import { errorToast, navigate, onConsoleConfirmUpdated, openNewSession, useStore } from '../store';
 import { rpc } from '../transport';
 import type { HostEntry } from '../store';
-import { agentCaps, isHostSession, sessionAcpAgent, sessionProjectDir, TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
+import { agentCaps, isHostSession, sessionAcpAgent, sessionProjectDir, TOOL_LABEL, type PendingConsoleConfirm, type SessionInfo, type ToolKind } from '../types';
 import { basename, fmtTokens, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
@@ -15,6 +15,7 @@ import { FeedPanel, ProjectPanel, QuotaDialog, WeekPanel } from './OverviewPanel
 import { openMenu } from './Overlay';
 import { sessionMenu, showChanges, sideSessionMenu } from './SessionActions';
 import { BotBoard } from './BotBoard';
+import { mergeExternalConfirms, resolveExternalConfirmFlow, type ExtConfirmItem } from './extConfirmState';
 import { useBots } from '../bots';
 
 const t = getT('home');
@@ -419,41 +420,137 @@ const MiniRow = memo(function MiniRow({ x }: { x: Item }) {
   );
 });
 
+const ExtConfirmCard = memo(function ExtConfirmCard({
+  item,
+  multi,
+  onResolved,
+  onReload,
+}: {
+  item: ExtConfirmItem;
+  multi: boolean;
+  onResolved: (hostId: string, confirmId: string) => void;
+  onReload: () => Promise<void>;
+}) {
+  useLang();
+  const [busy, setBusy] = useState(false);
+  const { c } = item;
+  const label = c.clientName || c.principalId || t('extMcpConfirmBadge');
+  const resolve = async (approve: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await resolveExternalConfirmFlow({
+        hostId: item.hostId,
+        confirmId: c.confirmId,
+        approve,
+        sendResolve: (hostId, confirmId, ok) => rpc(hostId, 'console.resolveConfirm', { confirmId, approve: ok }),
+        onResolved,
+        onError: errorToast,
+        onReload,
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="ov-card ov-e-attn">
+      <div className="ov-card-top">
+        <span className="ov-side-tag">
+          <Icon name="plug" size={11} />
+          {t('extMcpConfirmBadge')}
+        </span>
+        <div className="min0 grow">
+          <div className="ov-card-title">{label}</div>
+          <div className="ov-meta">
+            <span>{`${c.domain}.${c.action}`}</span>
+            {multi && (
+              <>
+                <span className="ov-sep">·</span>
+                <span className="truncate">{item.hostName}</span>
+              </>
+            )}
+            {c.cwd && (
+              <>
+                <span className="ov-sep">·</span>
+                <span className="truncate" title={c.cwd}>
+                  {shortPath(c.cwd, item.home)}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+      <div className="ov-ask">
+        <span className="muted small">
+          {t('wantsApproval')}
+          {` · ${timeAgo(c.createdAt)}`}
+        </span>
+        <code>{c.summary}</code>
+      </div>
+      <div className="ov-acts">
+        <button type="button" className="btn small primary" disabled={busy} onClick={() => void resolve(true)}>
+          {t('extMcpApprove')}
+        </button>
+        <button type="button" className="btn small" disabled={busy} onClick={() => void resolve(false)}>
+          {t('extMcpReject')}
+        </button>
+      </div>
+    </div>
+  );
+});
+
 function Column({
   col,
   items,
+  extConfirms,
+  onResolvedExtConfirm,
+  onReloadExtConfirms,
   multi,
   now,
   shown,
 }: {
   col: Col;
   items: Item[];
+  extConfirms?: ExtConfirmItem[];
+  onResolvedExtConfirm?: (hostId: string, confirmId: string) => void;
+  onReloadExtConfirms?: () => Promise<void>;
   multi: boolean;
   now: number;
   shown: boolean;
 }) {
   const [all, setAll] = useState(false);
   const rest = col === 'rest';
+  const extList = col === 'attn' ? (extConfirms ?? []) : [];
+  const totalCount = items.length + extList.length;
   const list = rest && !all ? items.slice(0, REST_SHOWN) : items;
   return (
-    <section className={`ov-col ov-col-${col}${items.length > 0 ? ' has-items' : ''}${shown ? ' ov-show' : ''}`}>
+    <section className={`ov-col ov-col-${col}${totalCount > 0 ? ' has-items' : ''}${shown ? ' ov-show' : ''}`}>
       <div className="ov-col-h">
         {col === 'run' ? <StatusSpinner size={12} /> : <span className={`sdot sdot-${COL_DOT[col]}`} />}
         <span>{colTitle(col)}</span>
-        <span className="ov-n">{items.length}</span>
+        <span className="ov-n">{totalCount}</span>
         {col === 'review' && items.length > 0 && (
           <button className="ov-col-act" onClick={() => markSeen(items.map((x) => ({ hostId: x.hostId, sessionId: x.s.id, endedAt: x.s.turn?.endedAt })))}>
             {t('markAllRead')}
           </button>
         )}
       </div>
-      {items.length === 0 && (
+      {totalCount === 0 && (
         <div className="ov-empty">
           {col === 'attn' ? t('emptyAttn') : col === 'run' ? t('emptyRun') : col === 'review' ? t('emptyReview') : t('emptyRest')}
         </div>
       )}
-      {list.length > 0 && (
+      {totalCount > 0 && (
         <div className={`ov-col-list${rest && all ? ' ov-col-list-all' : ''}`}>
+          {extList.map((ec) => (
+            <ExtConfirmCard
+              key={`${ec.hostId}:${ec.c.confirmId}`}
+              item={ec}
+              multi={multi}
+              onResolved={onResolvedExtConfirm!}
+              onReload={onReloadExtConfirms!}
+            />
+          ))}
           {list.map((x) =>
             col === 'attn' ? (
               <AttnCard key={x.hostId + x.s.id} x={x} multi={multi} />
@@ -576,9 +673,53 @@ export function Home() {
   // Elapsed minutes on running cards and "x ago" texts: every 30 s while something runs, else every 5 minutes
   const now = useNow(cols.run.length ? 30_000 : 300_000);
   const connected = useMemo(() => hosts.filter((h) => h.status.status === 'connected'), [hosts]);
+  const [extConfirms, setExtConfirms] = useState<ExtConfirmItem[]>([]);
+  const extConfirmSeqRef = useRef(0);
+
+  const reloadExtConfirms = useCallback(async () => {
+    const reqSeq = ++extConfirmSeqRef.current;
+    const connectedIds = new Set(connected.map((h) => h.config.id));
+    const fetchedByHost = new Map<string, ExtConfirmItem[]>();
+    await Promise.all(
+      connected.map(async (h) => {
+        try {
+          const list = await rpc<PendingConsoleConfirm[]>(h.config.id, 'console.pendingConfirms', {});
+          const items: ExtConfirmItem[] = [];
+          for (const c of list ?? []) {
+            if (!c.sessionId && c.principalId?.startsWith('ext:')) {
+              items.push({ hostId: h.config.id, hostName: h.config.name, home: h.status.hello?.home, c });
+            }
+          }
+          fetchedByHost.set(h.config.id, items);
+        } catch {
+          // Transient RPC failure or older daemon: keep prior entries for this host until an authoritative response arrives
+        }
+      }),
+    );
+    if (reqSeq !== extConfirmSeqRef.current) return;
+    setExtConfirms((prev) => mergeExternalConfirms(prev, connectedIds, fetchedByHost));
+  }, [connected]);
+
+  useEffect(() => {
+    void reloadExtConfirms();
+    const unsub = onConsoleConfirmUpdated(() => {
+      void reloadExtConfirms();
+    });
+    return () => {
+      extConfirmSeqRef.current += 1;
+      unsub();
+    };
+  }, [reloadExtConfirms]);
+
+  const removeExtConfirm = useCallback((hostId: string, confirmId: string) => {
+    extConfirmSeqRef.current += 1;
+    setExtConfirms((prev) => prev.filter((x) => !(x.hostId === hostId && x.c.confirmId === confirmId)));
+  }, []);
+
+  const attnTotal = cols.attn.length + extConfirms.length;
   const multi = hosts.length > 1;
   const limited = all.some((x) => x.s.autoResume || x.s.autoResumePaused || (x.s.limitHits ?? 0) > 0);
-  const shownTab = tab ?? COLS.find((c) => cols[c].length > 0) ?? 'attn';
+  const shownTab = tab ?? (attnTotal > 0 ? 'attn' : COLS.find((c) => cols[c].length > 0) ?? 'attn');
   const accountStats = useMemo(() => {
     void lang;
     let total = 0;
@@ -664,11 +805,11 @@ export function Home() {
             <h1>{t('overview')}</h1>
           </div>
           <div className="ov-head-meta">
-            {(cols.run.length > 0 || cols.attn.length > 0) && (
+            {(cols.run.length > 0 || attnTotal > 0) && (
               <span className="ov-sub">
                 {cols.run.length > 0 && t('runningCount', { n: cols.run.length })}
-                {cols.run.length > 0 && cols.attn.length > 0 && ' · '}
-                {cols.attn.length > 0 && <b>{t('attnCount', { n: cols.attn.length })}</b>}
+                {cols.run.length > 0 && attnTotal > 0 && ' · '}
+                {attnTotal > 0 && <b>{t('attnCount', { n: attnTotal })}</b>}
               </span>
             )}
             {hosts.length > 0 && <HostLine hosts={hosts} counts={counts} />}
@@ -720,12 +861,15 @@ export function Home() {
       {!botView && (connected.length > 0 || all.length > 0) && (
       <>
       <div className="ov-tabs">
-        {COLS.map((c) => (
-          <button key={c} className={`${c === shownTab ? 'on' : ''}${c === 'attn' && cols.attn.length ? ' attn' : ''}`} onClick={() => setTab(c)}>
-            {c === 'rest' ? t('tabRest') : colTitle(c)}
-            <span className="ov-n">{cols[c].length}</span>
-          </button>
-        ))}
+        {COLS.map((c) => {
+          const n = c === 'attn' ? attnTotal : cols[c].length;
+          return (
+            <button key={c} className={`${c === shownTab ? 'on' : ''}${c === 'attn' && n ? ' attn' : ''}`} onClick={() => setTab(c)}>
+              {c === 'rest' ? t('tabRest') : colTitle(c)}
+              <span className="ov-n">{n}</span>
+            </button>
+          );
+        })}
       </div>
       {filter && (
         <div className="ov-filterbar">
@@ -737,7 +881,17 @@ export function Home() {
       )}
       <div className="ov-board">
         {COLS.map((c) => (
-          <Column key={c} col={c} items={cols[c]} multi={multi} now={now} shown={c === shownTab} />
+          <Column
+            key={c}
+            col={c}
+            items={cols[c]}
+            extConfirms={c === 'attn' ? extConfirms : undefined}
+            onResolvedExtConfirm={removeExtConfirm}
+            onReloadExtConfirms={reloadExtConfirms}
+            multi={multi}
+            now={now}
+            shown={c === shownTab}
+          />
         ))}
       </div>
       </>

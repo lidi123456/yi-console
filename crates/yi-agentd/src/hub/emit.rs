@@ -1295,6 +1295,7 @@ impl Hub {
         }
         drop(_persist);
         drop(_delivery);
+        self.collab.on_session_event(self, sid, &ev.body, &info);
         if !changed && activity {
             self.push_activity(&rt, ts);
         }

@@ -109,5 +109,8 @@
   "restoreAndContinue": "Restore & continue",
   "pausedResetsAtIn": "Resets around {{v}} (in {{v2}})",
   "pausedShouldBeReady": "Reset at {{v}} passed, quota should be ready",
-  "quotaHostSelect": "Select host"
+  "quotaHostSelect": "Select host",
+  "extMcpConfirmBadge": "External MCP",
+  "extMcpApprove": "Approve",
+  "extMcpReject": "Reject"
 }

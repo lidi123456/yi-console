@@ -22,6 +22,7 @@ import { openBrowserProfileModal } from '../BrowserProfileModal';
 import { blankMcpServer, effectiveMcpScopes, McpEditorModal, mcpScopeLabel } from '../McpSettingsCard';
 import { askConfirm } from '../Overlay';
 import { getStatusFields, TEMPLATE_VARS } from '../StatusLine';
+import { ExternalMcpSection } from './ExternalMcpSection';
 import { DirtySaveBar, Segmented, SettingPageHeader, SettingRow, SettingSection, StatusPill, Switch } from './primitives';
 import { useHostSettings } from './useHostSettings';
 
@@ -532,6 +533,8 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
             />
           </SettingRow>
         </SettingSection>
+
+        <ExternalMcpSection host={host} />
 
         <SettingSection title={tb('settingsTitle')} icon="globe">
           <SettingRow title={tb('settingsPath')} desc={tb('settingsDesc')}>

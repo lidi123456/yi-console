@@ -52,4 +52,41 @@ describe('reconcileDraft', () => {
     assert.equal(merged.worktreeNamingPrompt, 'feat/v2/<slug>');
     assert.deepEqual(merged.snippets, [{ name: 'a', text: 'hi' }]);
   });
+
+  test('reconciles nested consoleMcp.external auto-saves while keeping unsaved sibling allowedRoots and top-level edits', () => {
+    const prev = baseSettings({
+      worktreeNamingPrompt: 'old rule',
+      consoleMcp: {
+        external: {
+          enabled: false,
+          allowedRoots: ['/repo/a'],
+          principals: [{ id: 'cursor', name: 'Cursor', enabled: true, maxTier: 'collaborator' }],
+        },
+      },
+    });
+    const expected = baseSettings({
+      ...prev,
+      consoleMcp: {
+        external: {
+          ...prev.consoleMcp.external,
+          enabled: true,
+        },
+      },
+    });
+    const cur = baseSettings({
+      worktreeNamingPrompt: 'unsaved prompt',
+      consoleMcp: {
+        external: {
+          enabled: true,
+          allowedRoots: ['/repo/a', '/repo/b'],
+          principals: [{ id: 'cursor', name: 'Cursor', enabled: true, maxTier: 'collaborator' }],
+        },
+      },
+    });
+
+    const merged = reconcileDraft(cur, prev, expected, expected);
+    assert.equal(merged.consoleMcp.external.enabled, true);
+    assert.deepEqual(merged.consoleMcp.external.allowedRoots, ['/repo/a', '/repo/b']);
+    assert.equal(merged.worktreeNamingPrompt, 'unsaved prompt');
+  });
 });
