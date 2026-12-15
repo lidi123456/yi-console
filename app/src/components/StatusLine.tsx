@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { getT, trErr, trKey, useLang } from '../i18n';
 import { agentCapsOf, useStore } from '../store';
 import { rpc } from '../transport';
-import { sessionAgentId, sessionToolLabel, type AcpAgentInfo, type AgentInfo, type DaemonSettings, type ErrorDetail, type HubEvent, type Quota, type SessionInfo, type StatusLineSettings } from '../types';
+import { agentCaps, findAgentInfo, sessionAgentId, sessionToolLabel, type AcpAgentInfo, type AgentInfo, type DaemonSettings, type ErrorDetail, type HubEvent, type Quota, type SessionInfo, type StatusLineSettings } from '../types';
 import { basename, fmtTokens, shortPath, STATUS_LABEL } from '../util';
 
 const t = getT('statusLine');
@@ -205,7 +205,9 @@ function values(
     cwd: shortPath(info.cwd, home),
     status: STATUS_LABEL[info.status] ?? info.status,
     tool: sessionToolLabel(info, acpAgents, agents),
-    account: info.accountLabel ?? '',
+    account:
+      info.accountLabel ??
+      (agentCaps(info, agents).authMode === 'providerAuth' ? (findAgentInfo(agents, info)?.activeAccountLabel ?? '') : ''),
     title: info.title,
     quota: q ? `${qLabel} ${Math.round(q.usedPercent ?? 0)}%` : '',
     command: cmd,

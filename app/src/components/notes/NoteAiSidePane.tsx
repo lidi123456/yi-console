@@ -27,6 +27,7 @@ import {
   hydrateSessionFromCache,
   loadSession,
   onAccountsUpdated,
+  onModelsUpdated,
   openNewSession,
   registerVisibleChildSession,
   retrySessionSync,
@@ -52,7 +53,8 @@ import { lsGet, lsSet } from '../../util';
 import { extractDroppedEntries, hasExternalFiles, resolveDroppedLocalPaths, supportsLocalDropPaths } from '../../dropFiles';
 import { computeCaretInsertion } from '../../composerFocus';
 import { useComposerFocusGuard, useImeInsertQueue } from '../useComposerFocusGuard';
-import { openAccountManager } from '../AccountManagerModal';
+import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../../agentAuthMenu';
+import { cancelAgentAuthMenu, openAgentAuthMenu } from '../AgentAuthMenu';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from '../ChatView';
 import { BgTasks } from '../BgTasks';
 import { Composer, refOf, startReeditToComposer } from '../Composer';
@@ -186,6 +188,7 @@ export function NoteAiSidePane({
   // Pre-session & live session AI tool configuration: approval mode, model/effort, Cursor config, and account
   const [accountSummary, setAccountSummary] = useState<ToolAccountsSummary | null>(null);
   const [accountId, setAccountId] = useState<string>('');
+  const [modelsReloadTick, setModelsReloadTick] = useState(0);
   const [perm, setPerm] = useState<string>(() => (tool ? defaultSidePerm(tool, hostId ? hostAgents(hostId) : undefined) : 'default'));
   const [permOpen, setPermOpen] = useState(false);
   const [model, setModel] = useState<string>('');
@@ -306,9 +309,32 @@ export function NoteAiSidePane({
 
   const effectiveHostId = activeRef ? activeRef.hostId : hostId;
   const effectiveAgentsList = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.agents : undefined));
+  const effectiveToolsList = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.tools : undefined));
   const effectiveTool: ToolKind | '' = activeInfo ? ((sessionAgentId(activeInfo) ?? activeInfo.tool) as ToolKind) : tool;
+  const authCtxRef = useRef({
+    mounted: true,
+    hostId: effectiveHostId,
+    agentId: effectiveTool,
+    sessionId: activeInfo?.id ?? null,
+  });
+  authCtxRef.current = {
+    mounted: true,
+    hostId: effectiveHostId,
+    agentId: effectiveTool,
+    sessionId: activeInfo?.id ?? null,
+  };
+  useEffect(
+    () => () => {
+      authCtxRef.current.mounted = false;
+      cancelAgentAuthMenu();
+    },
+    [],
+  );
+  useEffect(() => {
+    cancelAgentAuthMenu();
+  }, [effectiveHostId, effectiveTool, activeInfo?.id]);
   const effectiveCaps = useMemo(() => agentCaps(activeInfo ?? (effectiveTool || null), effectiveAgentsList), [activeInfo, effectiveTool, effectiveAgentsList]);
-  const canPickAccount = !!effectiveHostId && !!effectiveTool && effectiveCaps.authMode === 'accounts';
+  const canPickAccount = !!effectiveHostId && !!effectiveTool && hasAgentAuth(effectiveCaps);
 
   // Load agent accounts (matches NewSession & SessionView) and stay synced on account manager changes
   useEffect(() => {
@@ -343,10 +369,35 @@ export function NoteAiSidePane({
     };
   }, [effectiveHostId, effectiveTool, effectiveCaps.authMode, connected]);
 
+  // Refresh pre-session available models after background model refreshes complete (provider auth)
+  // or when single-account profiles update.
+  useEffect(() => {
+    if (activeInfo || !effectiveHostId || !connected || !effectiveTool || !hasAgentAuth(effectiveCaps)) return;
+    const matches = (h: string, updated?: string) => h === effectiveHostId && (!updated || updated === effectiveTool);
+    const offModels = onModelsUpdated((h, updatedAgent) => {
+      if (matches(h, updatedAgent)) setModelsReloadTick((n) => n + 1);
+    });
+    const offAcc =
+      effectiveCaps.authMode === 'accounts'
+        ? onAccountsUpdated((h, updatedTool) => {
+            if (matches(h, updatedTool)) setModelsReloadTick((n) => n + 1);
+          })
+        : () => {};
+    return () => {
+      offModels();
+      offAcc();
+    };
+  }, [activeInfo, effectiveHostId, effectiveTool, effectiveCaps.authMode, connected]);
+
   // Pre-session available models for the chosen agent & account
   const modelAccount = accountId || undefined;
+  const modelsKeyRef = useRef('');
   useEffect(() => {
-    setModels(null);
+    const scopeKey = `${activeInfo ? 'live' : 'pre'}|${hostId}|${tool}|${modelAccount ?? ''}`;
+    if (modelsKeyRef.current !== scopeKey) {
+      modelsKeyRef.current = scopeKey;
+      setModels(null);
+    }
     if (activeInfo || !hostId || !tool || !connected) return;
     let alive = true;
     rpc<ModelOption[]>(hostId, 'agents.models', { agent: tool, tool, accountId: modelAccount })
@@ -355,7 +406,7 @@ export function NoteAiSidePane({
     return () => {
       alive = false;
     };
-  }, [activeInfo, hostId, tool, connected, modelAccount]);
+  }, [activeInfo, hostId, tool, connected, modelAccount, modelsReloadTick]);
 
   // Pre-session dynamic model parameters (e.g. Cursor, matches NewSession)
   const cwdRef = useRef(cwd);
@@ -702,52 +753,44 @@ export function NoteAiSidePane({
             disabled={!connected}
             title={activeInfo ? txSv('switchAccountTitle') : txNs('account')}
             onClick={(e) => {
-              const list = accountSummary?.accounts ?? [];
-              const curAccId = activeInfo ? activeInfo.accountId : accountId;
-              openMenu(e, [
-                ...list.map((acc) => ({
-                  label: acc.label,
-                  hint: [acc.authKind === 'apiKey' ? 'API' : 'OAuth', acc.identity.email].filter(Boolean).join(' · '),
-                  active: acc.id === curAccId,
-                  run: async () => {
-                    if (activeRef && activeInfo) {
-                      try {
-                        await rpc(activeRef.hostId, 'session.switchAccount', {
-                          sessionId: activeRef.sessionId,
-                          accountId: acc.id,
-                        });
-                        toast(txSv('switchedAccount', { label: acc.label }), 'info');
-                      } catch (err) {
-                        errorToast(err);
-                      }
-                    } else {
-                      setAccountId(acc.id);
-                    }
-                  },
-                })),
-                ...(list.length > 0 ? (['-'] as const) : []),
-                {
-                  label: txNs('manageAccounts'),
-                  icon: 'key',
-                  run: () =>
-                    openAccountManager({
-                      hostId: effectiveHostId,
-                      tool: effectiveTool,
-                      ...(activeRef && activeInfo
-                        ? { sessionId: activeRef.sessionId, accountId: activeInfo.accountId }
-                        : {}),
-                    }),
-                },
-              ]);
+              const r = e.currentTarget.getBoundingClientRect();
+              const snapHost = effectiveHostId;
+              const snapAgent = effectiveTool;
+              const snapSessionId = activeInfo?.id ?? null;
+              void openAgentAuthMenu({
+                hostId: snapHost,
+                agentId: snapAgent,
+                legacyTool: (activeInfo?.tool ?? effectiveTool) as ToolKind,
+                caps: effectiveCaps,
+                anchor: { clientX: r.left, clientY: r.bottom + 4 },
+                session: activeInfo,
+                preloadedAccounts: effectiveCaps.authMode === 'accounts' ? accountSummary?.accounts : undefined,
+                selectedAccountId: activeInfo ? activeInfo.accountId : accountId,
+                activeModel: activeInfo ? activeInfo.model : model || undefined,
+                onPickAccountId: setAccountId,
+                isValid: () =>
+                  authCtxRef.current.mounted &&
+                  authCtxRef.current.hostId === snapHost &&
+                  authCtxRef.current.agentId === snapAgent &&
+                  authCtxRef.current.sessionId === snapSessionId,
+                manageLabel: txNs('manageAccounts'),
+              });
             }}
           >
             <Icon name="key" size={11} />
             <span className="truncate">
-              {activeInfo
-                ? (activeInfo.accountLabel ??
-                  accountSummary?.accounts.find((a) => a.id === activeInfo.accountId)?.label ??
-                  txNs('defaultAccount'))
-                : (accountSummary?.accounts.find((a) => a.id === accountId)?.label ?? txNs('defaultAccount'))}
+              {resolveAgentActiveAuthLabel({
+                caps: effectiveCaps,
+                agents: effectiveAgentsList,
+                tools: effectiveToolsList,
+                agentId: effectiveTool,
+                legacyTool: (activeInfo?.tool ?? effectiveTool) as ToolKind,
+                sessionAccountLabel: activeInfo?.accountLabel,
+                selectedAccountLabel: activeInfo
+                  ? accountSummary?.accounts.find((a) => a.id === activeInfo.accountId)?.label
+                  : accountSummary?.accounts.find((a) => a.id === accountId)?.label,
+                defaultLabel: txNs('defaultAccount'),
+              })}
             </span>
             <Icon name="down" size={10} />
           </button>

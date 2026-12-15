@@ -10,9 +10,10 @@ import { getT, useLang } from '../i18n';
 import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
-import { agentCaps, isAiSession, normDirPath, sessionAcpAgent, sessionAgentId, sessionToolLabel, type QuestionAnswer, type ToolAccountsSummary, type ToolKind } from '../types';
+import { agentCaps, isAiSession, normDirPath, sessionAcpAgent, sessionAgentId, sessionToolLabel, type QuestionAnswer } from '../types';
+import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../agentAuthMenu';
 import { fmtUsage, isMobile, lsGet, lsSet, shortPath, STATUS_LABEL } from '../util';
-import { openAccountManager } from './AccountManagerModal';
+import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
 import { openMenu } from './Overlay';
 import { writeClipboard } from '../clipboard';
 import { exportSession, OPEN_CHANGES, OPEN_FILE, openFileInPanel, openFilesInPanel, renameSession, renameWorktreeBranch, sessionMenu, showChanges, showTurnDiff, takeOpenChangesCwd } from './SessionActions';
@@ -99,15 +100,26 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const everConnected = everConnectedKeyRef.current === key;
   const hostKind = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.config.kind);
   const agents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
+  const hostTools = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.tools);
   const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
   const acpAgent = info?.tool === 'acp' ? sessionAcpAgent(info, acpAgents) : undefined;
   const infoToolLabel = info ? sessionToolLabel(info, acpAgents, agents) : '';
   const [chatDrag, setChatDrag] = useState(false);
   const [wtMenuAnchor, setWtMenuAnchor] = useState<HTMLElement | null>(null);
+  const authCtxRef = useRef({ mounted: true, hostId, sessionId });
+  authCtxRef.current = { mounted: true, hostId, sessionId };
+  useEffect(
+    () => () => {
+      authCtxRef.current.mounted = false;
+      cancelAgentAuthMenu();
+    },
+    [],
+  );
   useBack(!!wtMenuAnchor, () => setWtMenuAnchor(null));
   useEffect(() => {
     setChatDrag(false);
     setWtMenuAnchor(null);
+    cancelAgentAuthMenu();
   }, [key, connected]);
   useEffect(() => {
     if (!info?.worktree) setWtMenuAnchor(null);
@@ -761,55 +773,42 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
           </div>
           <div className="muted small truncate">
             {infoToolLabel}
-            {infoCaps.authMode === 'accounts' && (
+            {hasAgentAuth(infoCaps) && (
               <>
                 {' · '}
                 <button
                   type="button"
                   className="link-btn small acc-session-btn"
+                  disabled={!connected}
                   title={t('switchAccountTitle')}
-                  onClick={async (e) => {
-                    const coords = { clientX: e.clientX, clientY: e.clientY };
-                    try {
-                      const res = await rpc<{ agents?: ToolAccountsSummary[]; tools: ToolAccountsSummary[] }>(hostId, 'agents.accounts.list', {
-                        agent: sessionAgentId(info) ?? info.tool,
-                        tool: info.tool,
-                        checkNative: false,
-                      });
-                      const accounts = (res.agents ?? res.tools)?.[0]?.accounts ?? [];
-                      openMenu(coords, [
-                        ...accounts.map((acc) => ({
-                          label: acc.label,
-                          hint: [acc.authKind === 'apiKey' ? 'API' : 'OAuth', acc.identity.email].filter(Boolean).join(' · '),
-                          active: acc.id === info.accountId,
-                          run: async () => {
-                            try {
-                              await rpc(hostId, 'session.switchAccount', { sessionId: info.id, accountId: acc.id });
-                              toast(t('switchedAccount', { label: acc.label }), 'info');
-                            } catch (err) {
-                              errorToast(err);
-                            }
-                          },
-                        })),
-                        ...(accounts.length ? (['-'] as const) : []),
-                        {
-                          label: t('manageAccounts'),
-                          icon: 'key',
-                          run: () =>
-                            openAccountManager({
-                              hostId,
-                              tool: (sessionAgentId(info) ?? info.tool) as ToolKind,
-                              sessionId: info.id,
-                              accountId: info.accountId,
-                            }),
-                        },
-                      ]);
-                    } catch (err) {
-                      errorToast(err);
-                    }
+                  onClick={(e) => {
+                    const agentId = sessionAgentId(info) ?? info.tool;
+                    const snapHost = hostId;
+                    const snapSession = sessionId;
+                    void openAgentAuthMenu({
+                      hostId: snapHost,
+                      agentId,
+                      legacyTool: info.tool,
+                      caps: infoCaps,
+                      anchor: { clientX: e.clientX, clientY: e.clientY },
+                      session: info,
+                      isValid: () =>
+                        authCtxRef.current.mounted &&
+                        authCtxRef.current.hostId === snapHost &&
+                        authCtxRef.current.sessionId === snapSession,
+                      manageLabel: t('manageAccounts'),
+                    });
                   }}
                 >
-                  {info.accountLabel ?? t('defaultAccount')}
+                  {resolveAgentActiveAuthLabel({
+                    caps: infoCaps,
+                    agents,
+                    tools: hostTools,
+                    agentId: sessionAgentId(info) ?? info.tool,
+                    legacyTool: info.tool,
+                    sessionAccountLabel: info.accountLabel,
+                    defaultLabel: t('defaultAccount'),
+                  })}
                 </button>
               </>
             )}

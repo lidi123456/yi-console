@@ -3,12 +3,13 @@ import { useBack } from '../back';
 import { canUseNativeBrowser, isLocalBrowserHost } from '../browserEngine';
 import { getT, useLang } from '../i18n';
 import { permModes } from '../perm';
-import { errorToast, getState, hostStatus, navigate, onAccountsUpdated, redetectTools, replaceView, useStore, type NewSessionParams } from '../store';
+import { errorToast, getState, hostStatus, navigate, onAccountsUpdated, onModelsUpdated, redetectTools, replaceView, useStore, type NewSessionParams } from '../store';
 import { setComposerText } from '../composerState';
 import { rpc } from '../transport';
 import { nextContextRefId, serializeContextMessage, type ContextRef } from '../contextRefs';
 import { getNotesClientMcpSpec, notesCall, unmapHost } from '../notes';
-import { openAccountManager } from './AccountManagerModal';
+import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../agentAuthMenu';
+import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
 import { agentCaps, isHostSession, sessionAgentId, sessionProjectDir, TOOL_LABEL, type AcpAgentInfo, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
@@ -330,6 +331,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [acpAgentId, setAcpAgentId] = useState<string>(() => initialAcpAgentId(ns));
   const [accountSummary, setAccountSummary] = useState<ToolAccountsSummary | null>(null);
   const [accountId, setAccountId] = useState<string>('');
+  const [modelsReloadTick, setModelsReloadTick] = useState(0);
   const [mode, setMode] = useState<'structured' | 'terminal'>('structured');
   const [perm, setPerm] = useState('default');
   const [model, setModel] = useState('');
@@ -378,6 +380,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   useEffect(() => {
     return () => {
       mountedRef.current = false;
+      cancelAgentAuthMenu();
     };
   }, []);
   const hostKindRef = useRef(host?.config.kind);
@@ -416,6 +419,11 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const isBrowserMode = !noUsableTool && !ns.handoff && tool === 'browser';
   const hostAgentsList = host?.status.hello?.agents;
   const selectedAgentId = isAcpTool && acpAgentId ? `acp:${acpAgentId}` : tool;
+  const authCtxRef = useRef({ hostId, agentId: selectedAgentId });
+  authCtxRef.current = { hostId, agentId: selectedAgentId };
+  useEffect(() => {
+    cancelAgentAuthMenu();
+  }, [hostId, selectedAgentId]);
   const selectedCaps = useMemo(() => agentCaps(selectedAgentId, hostAgentsList), [selectedAgentId, hostAgentsList]);
   const effectiveMode: SessionMode = isShellMode ? 'terminal' : isFilesMode || isBrowserMode || !selectedCaps.terminal ? 'structured' : mode;
   const prefKey = isAcpTool && acpAgentId ? `acp:${acpAgentId}` : tool;
@@ -478,12 +486,38 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     };
   }, [hostId, tool, selectedAgentId, selectedCaps.authMode, connected, toolReady]);
 
+  // Refresh available models after background model refreshes complete (provider auth changes)
+  // or when single-account profiles update.
+  useEffect(() => {
+    if (!hostId || !connected || !toolReady || !hasAgentAuth(selectedCaps)) return;
+    const matches = (h: string, updated?: string) =>
+      h === hostId && (!updated || updated === tool || updated === selectedAgentId);
+    const offModels = onModelsUpdated((h, updatedAgent) => {
+      if (matches(h, updatedAgent)) setModelsReloadTick((n) => n + 1);
+    });
+    const offAcc =
+      selectedCaps.authMode === 'accounts'
+        ? onAccountsUpdated((h, updatedTool) => {
+            if (matches(h, updatedTool)) setModelsReloadTick((n) => n + 1);
+          })
+        : () => {};
+    return () => {
+      offModels();
+      offAcc();
+    };
+  }, [hostId, tool, selectedAgentId, selectedCaps.authMode, connected, toolReady]);
+
   // The agent's available models on the chosen account: returned directly if yi-agentd has them saved, otherwise it
   // starts the agent once to ask (a few seconds)
   const modelAccount = accountId || undefined;
   const modelAcpAgent = isAcpTool ? acpAgentId || undefined : undefined;
+  const modelsKeyRef = useRef('');
   useEffect(() => {
-    setModels(null);
+    const scopeKey = `${hostId}|${selectedAgentId}|${modelAccount ?? ''}|${modelAcpAgent ?? ''}`;
+    if (modelsKeyRef.current !== scopeKey) {
+      modelsKeyRef.current = scopeKey;
+      setModels(null);
+    }
     if (!hostId || !aiTool || !connected || !toolReady) return;
     if (isAcpTool && !modelAcpAgent) return;
     let alive = true;
@@ -498,7 +532,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     return () => {
       alive = false;
     };
-  }, [hostId, tool, selectedAgentId, isAcpTool, aiTool, connected, toolReady, modelAccount, modelAcpAgent]);
+  }, [hostId, tool, selectedAgentId, isAcpTool, aiTool, connected, toolReady, modelAccount, modelAcpAgent, modelsReloadTick]);
 
   // Dynamic model parameters (e.g. Cursor): cached by the host, else read once (a few seconds).
   const cwdRef = useRef(cwd);
@@ -1316,33 +1350,45 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               <Icon name="down" size={11} />
             </button>
           )}
-          {aiTool && selectedCaps.authMode === 'accounts' && (
+          {aiTool && hasAgentAuth(selectedCaps) && (
             <button
               type="button"
               className="ns-chip"
               disabled={!hostId || !connected}
               title={tx('account')}
               onClick={(e) => {
-                const list = accountSummary?.accounts ?? [];
-                menuUnder(e, [
-                  ...list.map((acc) => ({
-                    label: acc.label,
-                    hint: [acc.authKind === 'apiKey' ? 'API' : 'OAuth', acc.identity.email].filter(Boolean).join(' · '),
-                    active: acc.id === accountId,
-                    run: () => setAccountId(acc.id),
-                  })),
-                  ...(list.length > 0 ? (['-'] as const) : []),
-                  {
-                    label: tx('manageAccounts'),
-                    icon: 'key',
-                    run: () => openAccountManager({ hostId, tool }),
-                  },
-                ]);
+                const r = e.currentTarget.getBoundingClientRect();
+                const snapHost = hostId;
+                const snapAgent = selectedAgentId;
+                void openAgentAuthMenu({
+                  hostId: snapHost,
+                  agentId: snapAgent,
+                  legacyTool: tool,
+                  caps: selectedCaps,
+                  anchor: { clientX: r.left, clientY: r.bottom + 4 },
+                  preloadedAccounts: selectedCaps.authMode === 'accounts' ? accountSummary?.accounts : undefined,
+                  selectedAccountId: accountId,
+                  activeModel: model || undefined,
+                  onPickAccountId: setAccountId,
+                  isValid: () =>
+                    mountedRef.current &&
+                    authCtxRef.current.hostId === snapHost &&
+                    authCtxRef.current.agentId === snapAgent,
+                  manageLabel: tx('manageAccounts'),
+                });
               }}
             >
               <Icon name="key" size={14} />
               <span className="truncate">
-                {accountSummary?.accounts.find((a) => a.id === accountId)?.label ?? tx('defaultAccount')}
+                {resolveAgentActiveAuthLabel({
+                  caps: selectedCaps,
+                  agents: hostAgentsList,
+                  tools,
+                  agentId: selectedAgentId,
+                  legacyTool: tool,
+                  selectedAccountLabel: accountSummary?.accounts.find((a) => a.id === accountId)?.label,
+                  defaultLabel: tx('defaultAccount'),
+                })}
               </span>
               <Icon name="down" size={11} />
             </button>

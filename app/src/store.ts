@@ -1654,6 +1654,7 @@ export function setHostAcpAgents(hostId: string, acpAgents: AcpAgentInfo[]) {
 
 const accountListeners = new Set<(hostId: string, tool?: ToolKind) => void>();
 const loginListeners = new Set<(hostId: string, upd: AccountLoginUpdate) => void>();
+const modelsUpdatedListeners = new Set<(hostId: string, agent?: string) => void>();
 
 export function onAccountsUpdated(fn: (hostId: string, tool?: ToolKind) => void): () => void {
   accountListeners.add(fn);
@@ -1663,6 +1664,16 @@ export function onAccountsUpdated(fn: (hostId: string, tool?: ToolKind) => void)
 export function onAccountLogin(fn: (hostId: string, upd: AccountLoginUpdate) => void): () => void {
   loginListeners.add(fn);
   return () => loginListeners.delete(fn);
+}
+
+export function onModelsUpdated(fn: (hostId: string, agent?: string) => void): () => void {
+  modelsUpdatedListeners.add(fn);
+  return () => modelsUpdatedListeners.delete(fn);
+}
+
+/** Notify mounted pre-session views after a background `agents.models({ refresh: true })` completes. */
+export function notifyModelsUpdated(hostId: string, agent?: string): void {
+  for (const fn of modelsUpdatedListeners) fn(hostId, agent);
 }
 
 /** Live views of AI browsers: `browser.frame` / `browser.status` arrive only on connections that attached */

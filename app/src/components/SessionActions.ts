@@ -11,6 +11,7 @@ import { markSeen, markUnread, unseenTurn } from '../overview';
 import { canToggleReadState } from '../sidebarStatus';
 import { canReferenceSessions, sessionDigest } from '../sessionRefs';
 import { writeClipboard } from '../clipboard';
+import { hasAgentAuth } from '../agentAuthMenu';
 import { openAccountManager } from './AccountManagerModal';
 import { openBrowserProfileModal } from './BrowserProfileModal';
 import { closeWebTabsMatching, NATIVE_WEB, nativeProfileDelete, nativeProfileStorageId } from './NativeWeb';
@@ -613,7 +614,7 @@ function botSessionMenu(
       run: () => renameSession(hostId, info),
     },
     { label: tx('clearConversation'), icon: 'trash', run: () => clearSession(hostId, info) },
-    ...(agentCapsOf(hostId, info).authMode === 'accounts'
+    ...(hasAgentAuth(agentCapsOf(hostId, info))
       ? [
           {
             label: tx('switchOrManageAccount'),
@@ -757,7 +758,7 @@ export function sessionMenu(
         ]
       : []),
     ...(isAiSession(info) && info.mode !== 'terminal' ? [{ label: tx('clearConversation'), icon: 'trash', run: () => clearSession(hostId, info) }] : []),
-    ...(agentCapsOf(hostId, info).authMode === 'accounts' && !info.parentId
+    ...(hasAgentAuth(agentCapsOf(hostId, info)) && !info.parentId
       ? [
           {
             label: tx('switchOrManageAccount'),

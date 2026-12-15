@@ -1,12 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { hasAgentAuth } from '../agentAuthMenu';
 import { getT, useLang } from '../i18n';
 import { fmtAt, fmtLeft, limitName, limitResumeAt } from '../limit';
 import { agentCapsOf, errorToast, toast } from '../store';
 import { rpc } from '../transport';
-import { sessionAgentId, type SessionInfo, type ToolAccountsSummary, type ToolKind } from '../types';
-import { openAccountManager } from './AccountManagerModal';
+import { sessionAgentId, type SessionInfo } from '../types';
+import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
 import { Icon } from './Icon';
-import { openMenu } from './Overlay';
 import { handoffSession } from './SessionActions';
 
 const t = getT('limitDock');
@@ -19,6 +19,18 @@ export function LimitDock({ hostId, info, connected }: { hostId: string; info: S
   const paused = !ar ? info.autoResumePaused : undefined;
   const [now, setNow] = useState(Date.now());
   const [busy, setBusy] = useState(false);
+  const authCtxRef = useRef({ mounted: true, hostId, sessionId: info.id, active: !!(ar || paused) });
+  authCtxRef.current = { mounted: true, hostId, sessionId: info.id, active: !!(ar || paused) };
+  useEffect(
+    () => () => {
+      authCtxRef.current.mounted = false;
+      cancelAgentAuthMenu();
+    },
+    [],
+  );
+  useEffect(() => {
+    cancelAgentAuthMenu();
+  }, [hostId, info.id]);
   useEffect(() => {
     if (!ar && !paused) return;
     setNow(Date.now());
@@ -39,61 +51,29 @@ export function LimitDock({ hostId, info, connected }: { hostId: string; info: S
     }
   };
 
-  const openBackupAccounts = async (e: React.MouseEvent<HTMLButtonElement>) => {
-    const coords = { clientX: e.clientX, clientY: e.clientY };
-    try {
-      const res = await rpc<{ agents?: ToolAccountsSummary[]; tools: ToolAccountsSummary[] }>(hostId, 'agents.accounts.list', {
-        agent: sessionAgentId(info) ?? info.tool,
-        tool: info.tool,
-        checkNative: false,
-      });
-      const accounts = (res.agents ?? res.tools)?.[0]?.accounts ?? [];
-      openMenu(coords, [
-        ...accounts.map((acc) => ({
-          label: acc.label,
-          hint: [acc.authKind === 'apiKey' ? 'API' : 'OAuth', acc.identity.email].filter(Boolean).join(' · '),
-          active: acc.id === info.accountId,
-          run: async () => {
-            setBusy(true);
-            try {
-              const switching = acc.id !== info.accountId;
-              const updated = await rpc<SessionInfo>(hostId, 'session.switchAccount', {
-                sessionId: info.id,
-                accountId: acc.id,
-                ...(switching ? { autoContinue: true } : {}),
-              });
-              toast(
-                switching && (updated.status === 'running' || updated.status === 'starting')
-                  ? t('switchedBackupAccountContinuing', { label: acc.label })
-                  : t('switchedBackupAccount', { label: acc.label }),
-                'info',
-              );
-            } catch (err) {
-              errorToast(err);
-            } finally {
-              setBusy(false);
-            }
-          },
-        })),
-        ...(accounts.length ? (['-'] as const) : []),
-        {
-          label: t('manageAccounts'),
-          icon: 'key',
-          run: () =>
-            openAccountManager({
-              hostId,
-              tool: (sessionAgentId(info) ?? info.tool) as ToolKind,
-              sessionId: info.id,
-              accountId: info.accountId,
-            }),
-        },
-      ]);
-    } catch (err) {
-      errorToast(err);
-    }
+  const infoCaps = agentCapsOf(hostId, info);
+  const openBackupAccounts = (e: React.MouseEvent<HTMLButtonElement>) => {
+    const snapHost = hostId;
+    const snapSession = info.id;
+    void openAgentAuthMenu({
+      hostId: snapHost,
+      agentId: sessionAgentId(info) ?? info.tool,
+      legacyTool: info.tool,
+      caps: infoCaps,
+      anchor: { clientX: e.clientX, clientY: e.clientY },
+      session: info,
+      autoContinue: true,
+      onBusy: setBusy,
+      isValid: () =>
+        authCtxRef.current.mounted &&
+        authCtxRef.current.active &&
+        authCtxRef.current.hostId === snapHost &&
+        authCtxRef.current.sessionId === snapSession,
+      manageLabel: t('manageAccounts'),
+    });
   };
 
-  const switchAccountBtn = agentCapsOf(hostId, info).authMode === 'accounts' && (
+  const switchAccountBtn = hasAgentAuth(infoCaps) && (
     <button
       className="btn small"
       disabled={!connected || busy}

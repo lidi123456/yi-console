@@ -1,7 +1,7 @@
 // Multi-provider credential management panel inside AccountManagerModal (OpenCode and Pi).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getT, trErr, useLang } from '../i18n';
-import { errorToast, onAccountLogin, onAccountsUpdated, toast, useStore } from '../store';
+import { errorToast, notifyModelsUpdated, onAccountLogin, onAccountsUpdated, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import {
   agentCaps,
@@ -80,7 +80,9 @@ export function ProviderAuthPanel({
   }, [layer]);
 
   const refreshModelsBg = useCallback(() => {
-    rpc(hostId, 'agents.models', { agent: tool, tool, refresh: true }).catch(() => {});
+    rpc(hostId, 'agents.models', { agent: tool, tool, refresh: true })
+      .then(() => notifyModelsUpdated(hostId, tool))
+      .catch(() => {});
   }, [hostId, tool]);
 
   const load = useCallback(async () => {

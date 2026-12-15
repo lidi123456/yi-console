@@ -1135,21 +1135,12 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
         }
     }
 
-    // Check echoes of user-submitted sensitive inputs and auto-sent replies outside job.state lock.
-    let stripped_for_echo = clean.trim_start_matches(['│', ' ']).trim();
-    let is_submitted_secret_echo = {
-        let submitted = job.submitted_inputs.lock().unwrap();
-        submitted
-            .iter()
-            .any(|s| stripped_for_echo == s.as_str() || (s.len() >= 6 && clean.contains(s.as_str())))
-    };
+    // Snapshot submitted inputs and auto-sent replies outside job.state lock.
+    let submitted: Vec<String> = job.submitted_inputs.lock().unwrap().clone();
+    let is_submitted_secret_echo = submitted.iter().any(|s| matches_echoed_input(&clean, s));
     let is_auto_reply_echo = {
         let echoes = job.auto_sent_echoes.lock().unwrap();
-        echoes.iter().any(|e| {
-            stripped_for_echo == e.as_str()
-                || clean.ends_with(&format!(": {e}"))
-                || clean.ends_with(&format!(" {e}"))
-        })
+        echoes.iter().any(|e| matches_echoed_input(&clean, e))
     };
 
     let updated = {
@@ -1162,7 +1153,7 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
             if st.output.len() >= 100 {
                 st.output.remove(0);
             }
-            st.output.push(clean.clone());
+            st.output.push(redact_submitted_secrets(&clean, &submitted));
         }
         // Extract first non-local sign-in URL (skipping echoed submitted/auto-answered values),
         // and allow upgrading it to a more specific URL on the same endpoint or origin.
@@ -1197,7 +1188,7 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
             .provider_auth()
             .map(|pa| pa.inspect_login_line(&clean, &low, st.code.is_some()));
         if let Some(err) = provider_action.as_ref().and_then(|a| a.input_error.clone()) {
-            st.input_error = Some(err);
+            st.input_error = Some(redact_submitted_secrets(&err, &submitted));
         }
         let needs_manual_input = if did_auto_reply || is_secret_echo {
             false
@@ -1218,6 +1209,44 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
         st.clone()
     };
     emit(updated);
+}
+
+/// Detect whether a PTY line is an echo of a previously submitted or auto-answered value.
+/// Requires either a full-line match (ignoring Clack `│` rail prefix) or a suffix directly
+/// following an explicit prompt/border delimiter (`:`, `?`, `>`, `│`), never an arbitrary space.
+fn matches_echoed_input(clean: &str, needle: &str) -> bool {
+    if needle.is_empty() || clean.starts_with(['◆', '■']) {
+        return false;
+    }
+    let stripped = clean.trim_start_matches(['│', ' ']).trim();
+    if stripped == needle {
+        return true;
+    }
+    clean.strip_suffix(needle).is_some_and(|prefix| {
+        let p = prefix.trim_end_matches(' ');
+        p.ends_with(':') || p.ends_with('?') || p.ends_with('>') || p.ends_with('│')
+    })
+}
+
+fn is_token_like_secret(s: &str) -> bool {
+    if s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    s.len() >= 16
+        || (s.len() >= 6 && !s.chars().all(|c| c.is_ascii_alphabetic()))
+        || s.contains('#')
+}
+
+/// Mask any previously submitted token-like value embedded inside an error or status log line
+/// without dropping the line, interfering with prompt detection, or garbling ordinary English prose.
+fn redact_submitted_secrets(line: &str, submitted: &[String]) -> String {
+    let mut out = line.to_string();
+    for s in submitted {
+        if is_token_like_secret(s) && out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), "[redacted]");
+        }
+    }
+    out
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -1855,6 +1884,84 @@ mod tests {
                 "pasted callback secrets must not be stored in raw output log"
             );
         }
+
+        // Submitting common words that appear in prompts or errors must not suppress ◆ / non-◆
+        // retry prompts or drop ■ errors, while actual echoes and embedded tokens stay redacted.
+        {
+            let mut st = oc_google.state.lock().unwrap();
+            st.needs_input = false;
+            st.prompt = None;
+            st.input_error = None;
+        }
+        {
+            let mut submitted = oc_google.submitted_inputs.lock().unwrap();
+            submitted.push("browser".into());
+            submitted.push("redirected to".into());
+            submitted.push("address bar".into());
+            submitted.push("bare_secret_token_42".into());
+        }
+        // Non-cursor Clack echo, no-space colon echo, and embedded token in an error message:
+        ingest_line(&oc_google, "│  bare_secret_token_42", &emit);
+        ingest_line(&oc_google, "Enter code:bare_secret_token_42", &emit);
+        ingest_line(
+            &oc_google,
+            "Invalid code \"bare_secret_token_42\": 400",
+            &emit,
+        );
+        ingest_line(
+            &oc_google,
+            "■  Paste the full URL from the browser's address bar",
+            &emit,
+        );
+        ingest_line(
+            &oc_google,
+            "◆  If the browser can't reach this machine, paste the URL it was redirected to",
+            &emit,
+        );
+        {
+            let st = oc_google.state.lock().unwrap();
+            assert!(
+                st.needs_input,
+                "common words submitted earlier must not suppress ◆ retry prompt"
+            );
+            assert_eq!(
+                st.input_error.as_deref(),
+                Some("Paste the full URL from the browser's address bar"),
+                "multi-word accidental input must not drop or garble ■ error text"
+            );
+            assert!(
+                st.output.iter().all(|l| !l.contains("bare_secret_token_42")),
+                "echoed and embedded bare secret tokens must never leak into output log"
+            );
+            assert!(
+                st.output
+                    .iter()
+                    .any(|l| l.contains("Invalid code \"[redacted]\": 400")),
+                "error lines embedding submitted tokens should remain logged with [redacted]"
+            );
+            assert!(
+                st.output.iter().any(|l| l.contains("address bar")),
+                "■ error line must not be dropped when user previously typed 'address bar'"
+            );
+        }
+
+        // Non-◆ CLI (e.g. Pi) retry prompt ending with a previously submitted word ("here:")
+        // must still trigger needs_input because arbitrary space is not a prompt delimiter.
+        let pi_retry = make_provider_job(&reg, pi_or.agent_ref.id().clone(), "openrouter", "no-browser", vec![], None);
+        {
+            let mut submitted = pi_retry.submitted_inputs.lock().unwrap();
+            submitted.push("here:".into());
+            submitted.push("browser".into());
+        }
+        ingest_line(
+            &pi_retry,
+            "Complete sign-in in your browser, or paste the authorization code / redirect URL here:",
+            &emit,
+        );
+        assert!(
+            pi_retry.state.lock().unwrap().needs_input,
+            "non-◆ retry prompt must not be suppressed by previously submitted trailing word"
+        );
 
         // 6. OpenCode fatal exit skips Clack "└  Failed" outro and prefers ■ error message.
         let oc_fatal = make_provider_job(&reg, oc.clone(), "gitlab", "pkce", vec![], None);
