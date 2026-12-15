@@ -85,6 +85,7 @@ export function fetchHostHistory(opts: FetchHostHistoryOpts) {
 
   for (const tool of tools) {
     rpc<HistoryListResponse | HistoryEntry[]>(hostId, 'history.list', {
+      agent: tool,
       tool,
       cwd: cwd || undefined,
       sinceMs: sinceMs && sinceMs > 0 ? sinceMs : undefined,
@@ -101,6 +102,7 @@ export function fetchHostHistory(opts: FetchHostHistoryOpts) {
         if (res.syncing && !refresh && !localOnly) {
           onSyncChange(tool, true);
           rpc<HistoryListResponse | HistoryEntry[]>(hostId, 'history.list', {
+            agent: tool,
             tool,
             cwd: cwd || undefined,
             sinceMs: sinceMs && sinceMs > 0 ? sinceMs : undefined,

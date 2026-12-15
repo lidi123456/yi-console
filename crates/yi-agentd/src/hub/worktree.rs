@@ -1070,18 +1070,17 @@ fn canonical_cwd_key(cwd: &str) -> String {
     norm_cwd(&canon.to_string_lossy())
 }
 
-/// Resolve the sole CLI target allowed for background branch naming: strictly the session's own tool
-/// (Claude or Codex only) and its own bound account. Returns `None` for other tools or when an explicit
-/// `account_id` cannot be resolved, so prompts are never sent to a different tool or account.
+/// Resolve the sole CLI target allowed for background branch naming: strictly the session's own agent
+/// (when it supports one-shot prompts) and its own bound account.
 pub(super) fn resolve_branch_slug_cli_target(
     hub: &Hub,
     session_tool: ToolKind,
     account_id: Option<&str>,
 ) -> Option<(ToolKind, Option<crate::accounts::ResolvedAccount>)> {
-    if !matches!(session_tool, ToolKind::Claude | ToolKind::Codex) {
-        return None;
-    }
-    let resolved = hub.accounts.resolve(session_tool, account_id);
+    let settings = hub.settings.read().unwrap().clone();
+    let agent = hub.agents.resolve_legacy(session_tool, None, &settings)?;
+    agent.oneshot_prompt_args()?;
+    let resolved = hub.accounts.resolve(agent.id(), account_id);
     if account_id.is_some() && resolved.is_none() {
         return None;
     }
@@ -1109,7 +1108,8 @@ async fn generate_branch_name_via_cli(
 
     let (kind, resolved) = resolve_branch_slug_cli_target(hub, session_tool, account_id)?;
     let settings = hub.settings.read().unwrap().clone();
-    let program = crate::tools::resolve(kind, &settings)?;
+    let agent = hub.agents.resolve_legacy(kind, None, &settings)?;
+    let program = agent.resolve_program(&settings).ok()?;
     let snippet: String = source_text.chars().take(600).collect();
     let rules = crate::gitops::effective_worktree_naming_prompt(&settings);
     let prompt = format!(
@@ -1117,31 +1117,7 @@ async fn generate_branch_name_via_cli(
          Rules: {rules}\n\
          Output ONLY the single Git branch name and nothing else (no explanation, no code fences).\n\nTask:\n{snippet}"
     );
-    let args: Vec<String> = match kind {
-        ToolKind::Claude => [
-            "-p",
-            "--output-format",
-            "text",
-            "--no-session-persistence",
-            "--tools",
-            "",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
-        ToolKind::Codex => [
-            "exec",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
-            "--ephemeral",
-            "-",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
-        _ => return None,
-    };
+    let args = agent.oneshot_prompt_args()?;
     let mut cmd: tokio::process::Command = adapters::std_command(&program, &args).into();
     if let Some(res) = &resolved {
         for k in &res.env_unset {

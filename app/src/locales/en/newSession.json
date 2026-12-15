@@ -21,7 +21,7 @@
   "leaveEmptyForToolDefault": "Leave empty for tool default model",
   "initialPrompt": "Initial Prompt",
   "noOtherToolIsInstalled": "No other tool is installed on this host.",
-  "noAiToolIsInstalled": "No AI tool is installed on this host.",
+  "noAiToolIsInstalled": "No AI Agent is installed on this host.",
   "noAvailableTool": "No available tool",
   "starting": "Starting…",
   "creating": "Creating…",

@@ -1655,11 +1655,18 @@ impl Browsers {
                 hub.desktop_event(sid, event("completed", ms, out.url.clone(), images.clone()));
                 let mut content = vec![json!({"type": "text", "text": out.text(&nonce)})];
                 if let Some(png) = &out.image {
-                    if info.tool == ToolKind::Kiro {
-                        // Kiro CLI v2 shows MCP images to the model as base64 text; its own file reader works
+                    let settings = hub.settings.read().unwrap().clone();
+                    let agent = hub.agents.resolve_session(&info, &settings);
+                    if agent
+                        .as_ref()
+                        .is_some_and(|a| a.mcp_image_fallback_hint(std::path::Path::new(""), false).is_some())
+                    {
+                        let agent = agent.unwrap();
                         for image in &images {
                             let path = crate::paths::base_dir().join("uploads").join(sid).join(&image.id);
-                            content.push(json!({"type": "text", "text": format!("Screenshot saved to {}. Kiro CLI cannot view MCP image blocks: open this exact file with your built-in image reading tool before judging pixels.", path.display())}));
+                            if let Some(text) = agent.mcp_image_fallback_hint(&path, false) {
+                                content.push(json!({"type": "text", "text": text}));
+                            }
                         }
                     } else {
                         content.push(json!({"type": "image", "mimeType": mime, "data": base64::engine::general_purpose::STANDARD.encode(png)}));

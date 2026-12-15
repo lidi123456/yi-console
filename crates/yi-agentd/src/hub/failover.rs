@@ -9,14 +9,14 @@ impl Hub {
             return;
         };
         rt.turn.lock().unwrap().limited = true;
-        let (tool, mode, account_id) = {
+        let (agent_id, mode, account_id) = {
             let mut i = rt.info.lock().unwrap();
             i.limit_hits += 1;
-            (i.tool, i.mode, i.account_id.clone())
+            (i.agent_id(), i.mode, i.account_id.clone())
         };
-        if let Some(aid) = &account_id {
+        if let (Some(ref agent_id), Some(aid)) = (&agent_id, &account_id) {
             self.accounts.set_runtime_state(
-                tool,
+                agent_id,
                 aid,
                 AccountState::Limited,
                 limit.clone().or_else(|| Some("rate_limit".into())),
@@ -27,28 +27,30 @@ impl Hub {
                     turn_rt.failover_tried.push(aid.clone());
                 }
             }
-            self.publish_accounts_updated(tool, None);
+            self.publish_accounts_updated(agent_id, None);
         }
-        if mode == SessionMode::Structured && tool.supports_accounts() {
-            let mut tried = rt.turn.lock().unwrap().failover_tried.clone();
-            loop {
-                let Some(cand) = self
-                    .accounts
-                    .next_failover_candidate(tool, account_id.as_deref(), &tried)
-                else {
-                    break;
-                };
-                if crate::accounts::AccountManager::effective_isolation(tool, cand.auth_kind)
-                    == AccountIsolation::HostActive
-                    && self.has_busy_other_host_session(tool, sid)
-                {
-                    tried.push(cand.id.clone());
-                    continue;
+        if mode == SessionMode::Structured {
+            if let Some(ref agent_id) = agent_id.filter(|a| self.accounts.supports_accounts(a)) {
+                let mut tried = rt.turn.lock().unwrap().failover_tried.clone();
+                loop {
+                    let Some(cand) = self
+                        .accounts
+                        .next_failover_candidate(agent_id, account_id.as_deref(), &tried)
+                    else {
+                        break;
+                    };
+                    if self.accounts.effective_isolation(agent_id, cand.auth_kind)
+                        == AccountIsolation::HostActive
+                        && self.has_busy_other_host_session(agent_id, sid)
+                    {
+                        tried.push(cand.id.clone());
+                        continue;
+                    }
+                    let mut turn_rt = rt.turn.lock().unwrap();
+                    turn_rt.failover_tried.push(cand.id.clone());
+                    turn_rt.pending_failover = Some((cand.id, resets_at, limit));
+                    return;
                 }
-                let mut turn_rt = rt.turn.lock().unwrap();
-                turn_rt.failover_tried.push(cand.id.clone());
-                turn_rt.pending_failover = Some((cand.id, resets_at, limit));
-                return;
             }
         }
         self.fallback_plan_resume(sid, resets_at, limit);
@@ -58,23 +60,35 @@ impl Hub {
         let Ok(rt) = self.get(sid) else {
             return;
         };
-        let (tool, account_id) = {
+        let (agent_id, account_id) = {
             let i = rt.info.lock().unwrap();
-            (i.tool, i.account_id.clone())
+            (i.agent_id(), i.account_id.clone())
         };
         if let Some(r) = resets_at {
             return self.plan_resume(sid, r, limit, false);
         }
-        // The tool didn't say when it resets: ask the quota probe for the exhausted window
+        let Some(agent_id) = agent_id else {
+            return self.emit(sid, 0, limit_event("skipped", None, limit, None, Some("unknown")));
+        };
+        // The agent didn't say when it resets: ask the quota probe for the exhausted window
         rt.turn.lock().unwrap().limit_probing = true;
         let hub = self.clone();
         let sid = sid.to_string();
         tokio::spawn(async move {
             let settings = hub.settings.read().unwrap().clone();
-            let reset = crate::probe::quota(&hub, tool, &settings, account_id.as_deref(), true)
+            let reset = match hub.agents.resolve(&agent_id, &settings) {
+                Some(agent) => crate::probe::quota_for_agent(
+                    &hub,
+                    agent,
+                    &settings,
+                    account_id.as_deref(),
+                    true,
+                )
                 .await
                 .ok()
-                .and_then(|q| exhausted_reset(&q, now_ms()));
+                .and_then(|q| exhausted_reset(&q, now_ms())),
+                None => None,
+            };
             rt.turn.lock().unwrap().limit_probing = false;
             match reset {
                 Some(r) => hub.plan_resume(&sid, r, limit, true),
@@ -508,14 +522,14 @@ impl Hub {
         }
     }
 
-    pub fn has_running_host_session(&self, tool: ToolKind) -> bool {
+    pub fn has_running_host_session(&self, agent: &AgentId) -> bool {
         let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
         for rt in list {
             if self.running_tx(&rt).is_none() {
                 continue;
             }
             let info = rt.info.lock().unwrap().clone();
-            if info.tool != tool || !self.session_uses_host_isolation(&info) {
+            if info.agent_id().as_ref() != Some(agent) || !self.session_uses_host_isolation(&info) {
                 continue;
             }
             if info.mode == SessionMode::Terminal
@@ -529,11 +543,11 @@ impl Hub {
         false
     }
 
-    fn has_busy_other_host_session(&self, tool: ToolKind, exclude_sid: &str) -> bool {
+    fn has_busy_other_host_session(&self, agent: &AgentId, exclude_sid: &str) -> bool {
         let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
         for rt in list {
             let info = rt.info.lock().unwrap().clone();
-            if info.tool != tool || info.id == exclude_sid || self.running_tx(&rt).is_none() {
+            if info.agent_id().as_ref() != Some(agent) || info.id == exclude_sid || self.running_tx(&rt).is_none() {
                 continue;
             }
             if !self.session_uses_host_isolation(&info) {
@@ -551,16 +565,19 @@ impl Hub {
     }
 
     fn session_uses_host_isolation(&self, info: &SessionInfo) -> bool {
+        let Some(agent_id) = info.agent_id() else {
+            return false;
+        };
         match info.account_id.as_deref() {
             Some(aid) => self
                 .accounts
-                .get_stored(info.tool, aid)
-                .is_some_and(|a| crate::accounts::AccountManager::effective_isolation(info.tool, a.auth_kind) == AccountIsolation::HostActive),
-            None => crate::accounts::AccountManager::capability(info.tool).oauth_isolation == AccountIsolation::HostActive,
+                .get_stored(&agent_id, aid)
+                .is_some_and(|a| self.accounts.effective_isolation(&agent_id, a.auth_kind) == AccountIsolation::HostActive),
+            None => self.accounts.driver_capabilities(&agent_id).oauth_isolation == AccountIsolation::HostActive,
         }
     }
 
-    pub fn account_in_use_counts(&self) -> HashMap<(ToolKind, String), usize> {
+    pub fn account_in_use_counts(&self) -> HashMap<(AgentId, String), usize> {
         let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
         let mut counts = HashMap::new();
         for rt in list {
@@ -569,33 +586,34 @@ impl Hub {
             if !live && !matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting) {
                 continue;
             }
-            if let Some(aid) = &i.account_id {
-                *counts.entry((i.tool, aid.clone())).or_insert(0) += 1;
+            if let (Some(agent_id), Some(aid)) = (i.agent_id(), &i.account_id) {
+                *counts.entry((agent_id, aid.clone())).or_insert(0) += 1;
             }
         }
         counts
     }
 
-    pub fn publish_accounts_updated(&self, tool: ToolKind, active_account_id: Option<String>) {
-        if tool.supports_provider_auth() {
-            crate::probe::clear_tool_cache(tool);
+    pub fn publish_accounts_updated(&self, agent: &AgentId, active_account_id: Option<String>) {
+        if self.agents.builtin(agent).is_some_and(|a| a.provider_auth().is_some()) {
+            crate::probe::clear_agent_cache(agent);
         }
-        let active = active_account_id.or_else(|| self.accounts.active_account_id(tool));
+        let active = active_account_id.or_else(|| self.accounts.active_account_id(agent));
         self.publish(
             None,
             methods::EV_ACCOUNTS_UPDATED,
             json!({
-                "tool": tool,
+                "agent": agent.as_str(),
+                "tool": agent.to_legacy_pair().0,
                 "activeAccountId": active,
             }),
         );
     }
 
-    pub fn on_account_deleted(&self, tool: ToolKind, account_id: &str) {
-        let next_active = if crate::accounts::AccountManager::capability(tool).oauth_isolation == AccountIsolation::HostActive {
+    pub fn on_account_deleted(&self, agent: &AgentId, account_id: &str) {
+        let next_active = if self.accounts.driver_capabilities(agent).oauth_isolation == AccountIsolation::HostActive {
             self.accounts
-                .active_account_id(tool)
-                .and_then(|aid| self.accounts.get_stored(tool, &aid))
+                .active_account_id(agent)
+                .and_then(|aid| self.accounts.get_stored(agent, &aid))
         } else {
             None
         };
@@ -603,7 +621,7 @@ impl Hub {
         for rt in list {
             let matches_deleted = {
                 let i = rt.info.lock().unwrap();
-                i.tool == tool && i.account_id.as_deref() == Some(account_id)
+                i.agent_id().as_ref() == Some(agent) && i.account_id.as_deref() == Some(account_id)
             };
             if !matches_deleted {
                 continue;
@@ -644,15 +662,15 @@ impl Hub {
                 });
             }
         }
-        self.publish_accounts_updated(tool, next_active.map(|a| a.id));
+        self.publish_accounts_updated(agent, next_active.map(|a| a.id));
     }
 
-    pub fn on_account_updated(&self, tool: ToolKind, acc: &AccountProfileView) {
+    pub fn on_account_updated(&self, agent: &AgentId, acc: &AccountProfileView) {
         let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
         for rt in list {
             let matches_acc = {
                 let i = rt.info.lock().unwrap();
-                i.tool == tool && i.account_id.as_deref() == Some(acc.id.as_str())
+                i.agent_id().as_ref() == Some(agent) && i.account_id.as_deref() == Some(acc.id.as_str())
             };
             if !matches_acc {
                 continue;
@@ -667,7 +685,7 @@ impl Hub {
             let info = rt.info.lock().unwrap().clone();
             if self.running_tx(&rt).is_some() {
                 let desktop = info.computer_use && self.desktop.mcp_config(&info.id).is_some();
-                let resolved = self.accounts.resolve(info.tool, info.account_id.as_deref());
+                let resolved = self.accounts.resolve(agent, info.account_id.as_deref());
                 let expected = self.session_launch_fingerprint(&self.settings.read().unwrap(), &info, desktop, resolved.as_ref());
                 let fingerprint_changed = rt.proc.lock().unwrap().mcp_fingerprint != expected;
                 if fingerprint_changed {
@@ -694,16 +712,16 @@ impl Hub {
         }
     }
 
-    pub fn on_host_account_activated(&self, tool: ToolKind, account_id: &str, reason: Option<&str>) {
-        if let Some(stored) = self.accounts.get_stored(tool, account_id) {
-            self.sync_other_host_sessions(tool, None, &stored, reason.unwrap_or("host_switched"));
+    pub fn on_host_account_activated(&self, agent: &AgentId, account_id: &str, reason: Option<&str>) {
+        if let Some(stored) = self.accounts.get_stored(agent, account_id) {
+            self.sync_other_host_sessions(agent, None, &stored, reason.unwrap_or("host_switched"));
         }
-        self.publish_accounts_updated(tool, Some(account_id.to_string()));
+        self.publish_accounts_updated(agent, Some(account_id.to_string()));
     }
 
     pub(super) fn sync_other_host_sessions(
         &self,
-        tool: ToolKind,
+        agent: &AgentId,
         exclude_sid: Option<&str>,
         to_acc: &crate::accounts::StoredAccount,
         reason: &str,
@@ -711,7 +729,7 @@ impl Hub {
         let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
         for rt in list {
             let info = rt.info.lock().unwrap().clone();
-            if info.tool != tool || exclude_sid == Some(info.id.as_str()) {
+            if info.agent_id().as_ref() != Some(agent) || exclude_sid == Some(info.id.as_str()) {
                 continue;
             }
             if !self.session_uses_host_isolation(&info) {
@@ -737,19 +755,20 @@ impl Hub {
         auto_continue: bool,
     ) -> Result<SessionInfo> {
         let rt = self.get(sid)?;
-        let (tool, mode, cur_account_id) = {
+        let (agent_id, tool_name, mode, cur_account_id) = {
             let i = rt.info.lock().unwrap();
-            (i.tool, i.mode, i.account_id.clone())
+            (i.agent_id(), i.session_kind_str().to_string(), i.mode, i.account_id.clone())
         };
-        if !tool.supports_accounts() {
+        let Some(agent_id) = agent_id.filter(|a| self.accounts.supports_accounts(a)) else {
             return Err(AppError::unsupported(
                 "account.multiAccountUnsupported",
-                format!("{} does not support multi-account switching", tool.as_str()),
+                format!("{tool_name} does not support multi-account switching"),
             )
-            .param("tool", tool.as_str())
+            .param("tool", tool_name.as_str())
+            .param("agent", tool_name.as_str())
             .into());
-        }
-        let target = self.accounts.get_stored(tool, account_id).ok_or_else(|| {
+        };
+        let target = self.accounts.get_stored(&agent_id, account_id).ok_or_else(|| {
             AppError::coded(
                 error_codes::NOT_FOUND,
                 "account.targetNotFound",
@@ -757,15 +776,8 @@ impl Hub {
             )
             .param("id", account_id)
         })?;
-        if target.tool == ToolKind::Cursor
-            && target.auth_kind == AccountAuthKind::Oauth
-            && !self.accounts.has_clean_cursor_oauth_snapshot(&target.id)
-        {
-            return Err(AppError::unauthorized(
-                "account.cursorOauthHasApiKey",
-                "Saved credentials for this Cursor OAuth account are actually an API key rather than web OAuth login; click Re-login in Account Management to re-authorize",
-            )
-            .into());
+        if let Some(acc_driver) = self.accounts.driver(&target.agent) {
+            acc_driver.validate_before_switch(&self.accounts, &target)?;
         }
 
         let switched = cur_account_id.as_deref() != Some(account_id);
@@ -821,21 +833,22 @@ impl Hub {
     ) -> Result<SessionInfo> {
         let rt = self.get(sid)?;
         let info = rt.info.lock().unwrap().clone();
-        if !info.tool.supports_accounts() {
+        let Some(agent_id) = info.agent_id().filter(|a| self.accounts.supports_accounts(a)) else {
             return Err(AppError::unsupported(
                 "account.multiAccountUnsupported",
-                format!("{} does not support multi-account switching", info.tool.as_str()),
+                format!("{} does not support multi-account switching", info.session_kind_str()),
             )
-            .param("tool", info.tool.as_str())
+            .param("tool", info.session_kind_str())
+            .param("agent", info.session_kind_str())
             .into());
-        }
+        };
         if info.mode == SessionMode::Structured
             && !is_failover
             && matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
         {
             return Err(AppError::busy("account.stopReplyBeforeSwitch", "Stop the current reply before switching accounts").into());
         }
-        let to_acc = self.accounts.get_stored(info.tool, account_id).ok_or_else(|| {
+        let to_acc = self.accounts.get_stored(&agent_id, account_id).ok_or_else(|| {
             AppError::coded(
                 error_codes::NOT_FOUND,
                 "account.targetNotFound",
@@ -843,15 +856,15 @@ impl Hub {
             )
             .param("id", account_id)
         })?;
-        let iso = crate::accounts::AccountManager::effective_isolation(info.tool, to_acc.auth_kind);
+        let iso = self.accounts.effective_isolation(&agent_id, to_acc.auth_kind);
 
         if info.account_id.as_deref() == Some(account_id) {
             if iso == AccountIsolation::HostActive {
-                let outcome = self.accounts.activate(info.tool, &to_acc.id)?;
+                let outcome = self.accounts.activate(&agent_id, &to_acc.id)?;
                 if outcome.host_switched {
-                    self.sync_other_host_sessions(info.tool, Some(sid), &to_acc, "host_switched");
+                    self.sync_other_host_sessions(&agent_id, Some(sid), &to_acc, "host_switched");
                 }
-                self.publish_accounts_updated(info.tool, Some(to_acc.id.clone()));
+                self.publish_accounts_updated(&agent_id, Some(to_acc.id.clone()));
             }
             return Ok(rt.info.lock().unwrap().clone());
         }
@@ -864,7 +877,7 @@ impl Hub {
         self.cancel_resume(sid, cancel_reason);
 
         if iso == AccountIsolation::HostActive {
-            let outcome = self.accounts.activate(info.tool, &to_acc.id)?;
+            let outcome = self.accounts.activate(&agent_id, &to_acc.id)?;
             let updated = self.apply_account_switch(
                 &rt,
                 &to_acc,
@@ -873,9 +886,9 @@ impl Hub {
                 false,
             );
             if outcome.host_switched {
-                self.sync_other_host_sessions(info.tool, Some(sid), &to_acc, "host_switched");
+                self.sync_other_host_sessions(&agent_id, Some(sid), &to_acc, "host_switched");
             }
-            self.publish_accounts_updated(info.tool, Some(to_acc.id.clone()));
+            self.publish_accounts_updated(&agent_id, Some(to_acc.id.clone()));
             return Ok(updated);
         }
 
@@ -886,7 +899,7 @@ impl Hub {
             true,
             false,
         );
-        self.publish_accounts_updated(info.tool, None);
+        self.publish_accounts_updated(&agent_id, None);
         Ok(updated)
     }
 
@@ -899,23 +912,12 @@ impl Hub {
         silent_if_inactive: bool,
     ) -> SessionInfo {
         let cur = rt.info.lock().unwrap().clone();
+        let settings = self.settings.read().unwrap().clone();
         let copied = if let Some(ext) = cur.external_id.as_deref() {
-            if matches!(cur.tool, ToolKind::Codex | ToolKind::Claude | ToolKind::Qoder) {
-                match self
-                    .accounts
-                    .copy_session_history_for_switch(cur.tool, cur.account_id.as_deref(), &to_acc.id, ext)
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        crate::warn!("failed to copy history for session {} during account switch: {e:#}", cur.id);
-                        false
-                    }
-                }
-            } else if cur.tool == ToolKind::Cursor {
-                crate::history::cursor_session_exists(ext, cur.mode == SessionMode::Terminal)
-            } else {
-                false
-            }
+            self.agents
+                .resolve_session(&cur, &settings)
+                .and_then(|a| a.accounts().map(|d| d.preserve_history_on_switch(&self.accounts, &cur, to_acc, ext)))
+                .unwrap_or(false)
         } else {
             false
         };

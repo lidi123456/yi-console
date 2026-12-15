@@ -53,156 +53,55 @@ fn scan_bracketed(data: &[u8], cur: bool) -> bool {
     }
 }
 
-/// Launch arguments for each tool's interactive mode (including resume)
-pub fn interactive_args(spec: &StartSpec) -> Vec<String> {
-    let mut a: Vec<String> = vec![];
-    let model = spec.model.as_ref().filter(|m| !m.is_empty());
-    match spec.tool {
-        ToolKind::Claude => {
-            if let Some(r) = &spec.resume {
-                a.extend(["--resume".into(), r.clone()]);
-            } else if let Some(id) = &spec.session_id {
-                a.extend(["--session-id".into(), id.clone()]);
+/// Launch arguments for interactive terminal mode (delegated to each agent's `AgentTerminal` impl).
+pub fn interactive_args_with_registry(
+    registry: &crate::agents::AgentRegistry,
+    settings: &yi_proto::DaemonSettings,
+    spec: &StartSpec,
+) -> Vec<String> {
+    let mut a: Vec<String> = if spec.tool == ToolKind::Shell && spec.agent.is_none() {
+        let mut s = vec![];
+        if let Some(c) = spec.command.as_ref().filter(|c| !c.trim().is_empty()) {
+            if cfg!(windows) {
+                s.extend(["-NoLogo".into(), "-Command".into(), c.clone()]);
+            } else {
+                s.extend(["-lc".into(), c.clone()]);
             }
-            if let Some(m) = model {
-                a.extend(["--model".into(), m.clone()]);
-            }
-            if let Some(e) = spec.effort.as_ref().filter(|e| !e.is_empty()) {
-                a.extend(["--effort".into(), e.clone()]);
-            }
-            match spec.permission_mode.as_str() {
-                "" | "default" => {}
-                "bypass" => a.push("--dangerously-skip-permissions".into()),
-                m => a.extend(["--permission-mode".into(), m.into()]),
-            }
+        } else if !cfg!(windows) {
+            s.push("-l".into());
         }
-        ToolKind::Codex => {
-            if let Some(r) = &spec.resume {
-                a.extend(["resume".into(), r.clone()]);
-            }
-            if let Some(m) = model {
-                a.extend(["--model".into(), m.clone()]);
-            }
-            match spec.permission_mode.as_str() {
-                "bypass" => a.push("--dangerously-bypass-approvals-and-sandbox".into()),
-                "auto" => a.push("--approve-for-me".into()),
-                "plan" => a.extend(["--sandbox".into(), "read-only".into(), "--ask-for-approval".into(), "on-request".into()]),
-                _ => {}
-            }
-            if let Some(e) = spec.effort.as_ref().filter(|e| !e.is_empty()) {
-                a.extend(["-c".into(), format!("model_reasoning_effort={e}")]);
-            }
-        }
-        ToolKind::Cursor => {
-            if let Some(r) = &spec.resume {
-                a.extend(["--resume".into(), r.clone()]);
-            }
-            // Don't pass --model: chat-mode (ACP) model ids carry parameters (grok-4.7[reasoning_effort=high,fast=true]),
-            // and the interactive UI often reports "Cannot use this model" on Windows. Without it, Cursor uses its own last choice
-            // (selectedModel in ~/.cursor/cli-config.json, shared with ACP), and /model still works in the terminal
-            if spec.permission_mode == "bypass" {
-                a.push("--force".into());
-            }
-            if spec.permission_mode == "plan" {
-                a.push("--plan".into());
-            }
-        }
-        ToolKind::Kiro => {
-            a.push("chat".into());
-            if let Some(r) = &spec.resume {
-                a.extend(["--resume-id".into(), r.clone()]);
-            }
-            if let Some(m) = model {
-                a.extend(["--model".into(), m.clone()]);
-            }
-            if spec.permission_mode == "bypass" {
-                a.push("--trust-all-tools".into());
-            }
-        }
-        ToolKind::Qoder | ToolKind::Codebuddy => {
-            if let Some(r) = &spec.resume {
-                a.extend(["--resume".into(), r.clone()]);
-            } else if let Some(id) = &spec.session_id {
-                a.extend(["--session-id".into(), id.clone()]);
-            }
-            if let Some(m) = model {
-                a.extend(["--model".into(), m.clone()]);
-            }
-            let qoder = spec.tool == ToolKind::Qoder;
-            match spec.permission_mode.as_str() {
-                "bypass" if qoder => a.push("--dangerously-skip-permissions".into()),
-                "bypass" => a.extend(["--permission-mode".into(), "bypassPermissions".into()]),
-                "acceptEdits" if qoder => a.extend(["--permission-mode".into(), "accept_edits".into()]),
-                m @ ("acceptEdits" | "plan") => a.extend(["--permission-mode".into(), m.into()]),
-                _ => {}
-            }
-        }
-        ToolKind::Antigravity => {
-            // No way to pin a conversation id on a new session; Hub::guess_terminal_session finds it afterwards
-            if let Some(r) = &spec.resume {
-                a.extend(["--conversation".into(), r.clone()]);
-            }
-            if let Some(m) = model {
-                a.extend(["--model".into(), m.clone()]);
-            }
-            if let Some(e) = spec.effort.as_ref().filter(|e| !e.is_empty()) {
-                a.extend(["--effort".into(), e.clone()]);
-            }
-            match spec.permission_mode.as_str() {
-                "bypass" => a.push("--dangerously-skip-permissions".into()),
-                "acceptEdits" => a.extend(["--mode".into(), "accept-edits".into()]),
-                m @ ("auto" | "plan") => a.extend(["--mode".into(), m.into()]),
-                _ => {}
-            }
-        }
-        ToolKind::Opencode => {
-            // OpenCode v2 interactive TUI takes --session and --auto; model/agent switches happen inside the TUI
-            if let Some(r) = &spec.resume {
-                a.extend(["--session".into(), r.clone()]);
-            }
-            if spec.permission_mode == "bypass" {
-                a.push("--auto".into());
-            }
-        }
-        ToolKind::Pi => {
-            if let Some(r) = &spec.resume {
-                if let Some(path) = crate::history::session_file(ToolKind::Pi, r) {
-                    a.extend(["--session".into(), path.to_string_lossy().into_owned()]);
-                } else {
-                    a.extend(["--session".into(), r.clone()]);
-                }
-            } else if let Some(id) = &spec.session_id {
-                a.extend(["--session-id".into(), id.clone()]);
-            }
-            if let Some(m) = model {
-                a.extend(["--model".into(), m.clone()]);
-            }
-            if let Some(e) = spec.effort.as_ref().filter(|e| !e.is_empty()) {
-                a.extend(["--thinking".into(), e.clone()]);
-            }
-            if spec.permission_mode == "plan" {
-                a.extend(["--tools".into(), "read,grep,find,ls".into()]);
-            }
-        }
-        ToolKind::Shell => {
-            if let Some(c) = spec.command.as_ref().filter(|c| !c.trim().is_empty()) {
-                if cfg!(windows) {
-                    a.extend(["-NoLogo".into(), "-Command".into(), c.clone()]);
-                } else {
-                    a.extend(["-lc".into(), c.clone()]);
-                }
-            } else if !cfg!(windows) {
-                a.push("-l".into());
-            }
-        }
-        // Never launched in terminal mode (Hub refuses); here only to keep the match exhaustive
-        ToolKind::Acp | ToolKind::Files | ToolKind::Browser => {}
-    }
+        s
+    } else if let Some(agent_id) = spec
+        .agent
+        .clone()
+        .or_else(|| yi_proto::AgentId::from_tool_kind(spec.tool, spec.acp_agent_id.as_deref()))
+    {
+        registry
+            .resolve(&agent_id, settings)
+            .and_then(|agent| agent.terminal().map(|t| t.interactive_args(spec)))
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
     a.extend(spec.extra_args.iter().cloned());
     a
 }
 
-pub fn start(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<AdapterCmd>) {
+/// Launch arguments for interactive terminal mode using a default built-in registry (convenience helper for tests).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn interactive_args(spec: &StartSpec) -> Vec<String> {
+    let reg = crate::agents::AgentRegistry::new(false);
+    let settings = yi_proto::DaemonSettings::default();
+    interactive_args_with_registry(&reg, &settings, spec)
+}
+
+pub fn start_with_registry(
+    registry: &crate::agents::AgentRegistry,
+    settings: &yi_proto::DaemonSettings,
+    spec: StartSpec,
+    em: Emitter,
+    mut rx: mpsc::UnboundedReceiver<AdapterCmd>,
+) {
     let pty = native_pty_system();
     let pair = match pty.openpty(PtySize {
         rows: spec.rows.max(5),
@@ -217,7 +116,7 @@ pub fn start(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<Adapt
         ),
     };
 
-    let args = interactive_args(&spec);
+    let args = interactive_args_with_registry(registry, settings, &spec);
     let program = spec.program.clone();
     let is_script = program
         .extension()
@@ -291,9 +190,9 @@ pub fn start(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<Adapt
     let mut killer = child.clone_killer();
     em.status(SessionStatus::Running, None);
 
-    // Kiro writes the pid of its `kiro-cli acp` process (a grandchild: kiro-cli chat -> bun tui.js -> kiro-cli acp) into
-    // ~/.kiro/sessions/cli/<id>.lock; sampling the process tree lets the hub tell which Kiro session this process owns
-    let sampling = Arc::new(AtomicBool::new(spec.tool == ToolKind::Kiro));
+    // Agents whose interactive terminal wrapper spawns nested child processes tracked by PID lock
+    // files opt into periodic process-tree sampling via `AgentTerminal::sample_process_tree`.
+    let sampling = Arc::new(AtomicBool::new(spec.sample_process_tree));
     if sampling.load(Ordering::Relaxed) {
         let (em_p, on) = (em.clone(), sampling.clone());
         let root = child.process_id();
@@ -484,6 +383,7 @@ mod tests {
     #[test]
     fn codex_plan_args_use_on_request() {
         let spec = super::StartSpec {
+            agent: Some(yi_proto::AgentId::builtin(yi_proto::agent_ids::CODEX)),
             tool: super::ToolKind::Codex,
             mode: yi_proto::SessionMode::Terminal,
             cwd: "/tmp".into(),
@@ -522,6 +422,8 @@ mod tests {
             acp_pass_mcp: true,
             acp_bypass_args: vec![],
             acp_bypass_env: Default::default(),
+            display_name: "Codex".into(),
+            sample_process_tree: false,
         };
         assert_eq!(
             super::interactive_args(&spec),

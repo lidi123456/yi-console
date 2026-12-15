@@ -74,13 +74,23 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
   useEffect(() => setDir(cwd ?? ''), [cwd]);
 
   const loadGenRef = useRef(0);
-  const toolsList = useMemo(
-    () =>
-      HISTORY_TOOLS.filter(
-        (k) => LOCAL_HISTORY_TOOLS.includes(k) || !hello || hello.tools.some((x) => x.kind === k && x.available),
-      ),
-    [hello],
-  );
+  const agentLabel = (tk: string) =>
+    hello?.agents?.find((a) => a.id === tk)?.displayName || TOOL_LABEL[tk as ToolKind] || tk;
+  const toolsList = useMemo(() => {
+    if (hello?.agents && hello.agents.length > 0) {
+      return hello.agents
+        .filter(
+          (a) =>
+            !a.custom &&
+            a.capabilities.history.supported &&
+            ((a.capabilities.history.localListable ?? a.capabilities.history.localReadable) || a.available),
+        )
+        .map((a) => a.id as ToolKind);
+    }
+    return HISTORY_TOOLS.filter(
+      (k) => LOCAL_HISTORY_TOOLS.includes(k) || !hello || hello.tools.some((x) => x.kind === k && x.available),
+    );
+  }, [hello]);
 
   const load = (forceRefresh = false, nextIncludeNoise = includeNoise) => {
     const gen = ++loadGenRef.current;
@@ -120,7 +130,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
           setElapsedMs(maxElapsed);
         }
         setRawList((old) => {
-          const next = [...(old ?? []).filter((h) => h.tool !== tk), ...res.entries].sort(
+          const next = [...(old ?? []).filter((h) => (h.agent ?? h.tool) !== tk), ...res.entries].sort(
             (a, b) => b.updatedAt - a.updatedAt,
           );
           if (!nextIncludeNoise) {
@@ -162,6 +172,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
     if (!sel?.readable) return;
     let alive = true;
     rpc<HistoryReadResponse | HubEvent[]>(hostId, 'history.read', {
+      agent: sel.agent ?? sel.tool,
       tool: sel.tool,
       id: sel.id,
       limit: 30,
@@ -206,7 +217,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
   // Sync currently selected item metadata when list updates
   useEffect(() => {
     if (!sel || !list) return;
-    const updated = list.find((x) => x.tool === sel.tool && x.id === sel.id);
+    const updated = list.find((x) => (x.agent ?? x.tool) === (sel.agent ?? sel.tool) && x.id === sel.id);
     if (updated && updated.importedSessionId !== sel.importedSessionId) {
       setSel(updated);
     }
@@ -242,7 +253,8 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
     const c: Record<string, number> = {};
     for (const h of inRange) {
       if (hideImported && h.importedSessionId) continue;
-      c[h.tool] = (c[h.tool] ?? 0) + 1;
+      const k = h.agent ?? h.tool;
+      c[k] = (c[k] ?? 0) + 1;
     }
     return c;
   }, [inRange, hideImported]);
@@ -252,22 +264,38 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
     return inRange.filter((h) => !(hideImported && h.importedSessionId)).length;
   }, [list, inRange, hideImported]);
 
-  const visibleTools = useMemo(
-    () =>
-      HISTORY_TOOLS.filter(
-        (tk) =>
-          (counts[tk] ?? 0) > 0 ||
-          pending.includes(tk) ||
-          syncingTools.includes(tk) ||
-          !hello ||
-          hello.tools.some((x) => x.kind === tk && x.available),
-      ),
-    [counts, pending, syncingTools, hello],
-  );
+  const visibleTools = useMemo(() => {
+    const ordered: ToolKind[] = [];
+    const seen = new Set<string>();
+    const add = (tk: string) => {
+      if (!seen.has(tk)) {
+        seen.add(tk);
+        ordered.push(tk as ToolKind);
+      }
+    };
+    for (const tk of toolsList) add(tk);
+    for (const tk of Object.keys(counts)) add(tk);
+    for (const tk of pending) add(tk);
+    for (const tk of syncingTools) add(tk);
+    const availSet = new Set<string>(
+      hello?.agents?.length
+        ? hello.agents.filter((a) => !a.custom && a.available).map((a) => a.id)
+        : (hello?.tools ?? []).filter((x) => x.available).map((x) => x.kind),
+    );
+    return ordered.filter(
+      (tk) =>
+        (counts[tk] ?? 0) > 0 ||
+        pending.includes(tk) ||
+        syncingTools.includes(tk) ||
+        !hello ||
+        availSet.has(tk),
+    );
+  }, [toolsList, counts, pending, syncingTools, hello]);
 
   const projectGroups = useMemo(() => groupHistoryByProject(filtered.slice(0, limit), home), [filtered, limit, home]);
 
   const toImportItem = (h: HistoryEntry, mode?: 'structured' | 'terminal'): HistoryImportItem => ({
+    agent: h.agent ?? h.tool,
     tool: h.tool,
     id: h.id,
     cwd: h.cwd || '~',
@@ -276,10 +304,10 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
     mode,
   });
 
-  const markImportedLocally = (results: { tool: ToolKind; externalId: string; sessionId: string; error?: string | null }[]) => {
+  const markImportedLocally = (results: { agent?: string; tool: ToolKind; externalId: string; sessionId: string; error?: string | null }[]) => {
     const map = new Map<string, string>();
     for (const r of results) {
-      if (!r.error && r.sessionId) map.set(`${r.tool}::${r.externalId}`, r.sessionId);
+      if (!r.error && r.sessionId) map.set(`${r.agent ?? r.tool}::${r.externalId}`, r.sessionId);
     }
     if (!map.size) return;
     setRawList((old) =>
@@ -508,13 +536,13 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
             {pending.length > 0 && (
               <span className="hi-status-pill sync">
                 <span className="spinner mini" />
-                {t('reading')} {pending.map((tk) => TOOL_LABEL[tk]).join(getT('util')('listSep'))}…
+                {t('reading')} {pending.map((tk) => agentLabel(tk)).join(getT('util')('listSep'))}…
               </span>
             )}
             {syncingTools.length > 0 && (
               <span className="hi-status-pill sync">
                 <span className="spinner mini" />
-                {t('bgSyncing', { tools: syncingTools.map((tk) => TOOL_LABEL[tk]).join(getT('util')('listSep')) })}
+                {t('bgSyncing', { tools: syncingTools.map((tk) => agentLabel(tk)).join(getT('util')('listSep')) })}
               </span>
             )}
             <div className="hi-head-right">
@@ -603,7 +631,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
                 onClick={() => setTool(tk)}
               >
                 <ToolBadge tool={tk} size={15} />
-                <span>{TOOL_LABEL[tk]}</span>
+                <span>{agentLabel(tk)}</span>
                 <span className="cnt">{pending.includes(tk) ? '…' : (counts[tk] ?? 0)}</span>
               </button>
             ))}
@@ -751,7 +779,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
                   </div>
                   <div className="hi-pv-chips">
                     {sel.cwd && <span className="hi-pv-chip">{shortPath(sel.cwd, home)}</span>}
-                    <span className="hi-pv-chip">{TOOL_LABEL[sel.tool]}</span>
+                    <span className="hi-pv-chip">{agentLabel(sel.agent ?? sel.tool)}</span>
                     <span className="hi-pv-chip">{timeAgo(sel.updatedAt)}</span>
                     <span className="hi-pv-chip">{sel.id.slice(0, 8)}</span>
                     {sel.fileSize ? <span className="hi-pv-chip">{formatFileSize(sel.fileSize)}</span> : null}
@@ -779,8 +807,8 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
                   )
                 ) : (
                   <div className="center-msg">
-                    <ToolBadge tool={sel.tool} size={32} />
-                    <p>{t('historyIsShownAfterYou', { v: TOOL_LABEL[sel.tool] })}</p>
+                    <ToolBadge tool={sel.agent ?? sel.tool} size={32} />
+                    <p>{t('historyIsShownAfterYou', { v: agentLabel(sel.agent ?? sel.tool) })}</p>
                     {sel.importedSessionId ? (
                       <button
                         type="button"

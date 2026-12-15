@@ -23,9 +23,11 @@ import {
 import { onAccountsUpdated, useStore } from '../store';
 import { rpc } from '../transport';
 import {
+  agentCaps,
   parseUsageToolKey,
   TOOL_LABEL,
   type AccountQuotaEntry,
+  type AgentInfo,
   type Quota,
   type QuotaWindow,
   type ToolInfo,
@@ -45,12 +47,31 @@ export const errText = quotaErrText;
 const tx = getT('statsView');
 const tw = getT('statsWidgets');
 
-const QUOTA_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
+function quotaCanonicalToolsFor(
+  tools: readonly ToolInfo[] | undefined,
+  agents?: readonly AgentInfo[] | undefined,
+): ToolKind[] {
+  if (agents && agents.length > 0) {
+    return agents
+      .filter((a) => a.capabilities.quota && (a.available || (a.accountCount ?? 0) > 0))
+      .map((a) => a.id as ToolKind);
+  }
+  return (tools ?? [])
+    .filter((t) => agentCaps(t.kind).quota && (t.available || (t.accountCount ?? 0) > 0))
+    .map((t) => t.kind);
+}
 
-export function quotaToolsFor(tools: readonly ToolInfo[] | undefined): ToolKind[] {
-  const present = QUOTA_TOOLS.filter((tool) => tools?.some((t) => t.kind === tool && (t.available || (t.accountCount ?? 0) > 0)));
-  // Deterministically put tools with managed accounts ahead of unconfigured ones without shifting during async loads
-  const configured = new Set(tools?.filter((t) => (t.accountCount ?? 0) > 0).map((t) => t.kind) ?? []);
+export function quotaToolsFor(
+  tools: readonly ToolInfo[] | undefined,
+  agents?: readonly AgentInfo[] | undefined,
+): ToolKind[] {
+  const present = quotaCanonicalToolsFor(tools, agents);
+  // Deterministically put agents with managed accounts ahead of unconfigured ones without shifting during async loads
+  const configured = new Set<string>(
+    agents && agents.length > 0
+      ? agents.filter((a) => (a.accountCount ?? 0) > 0).map((a) => a.id)
+      : (tools ?? []).filter((t) => (t.accountCount ?? 0) > 0).map((t) => t.kind),
+  );
   return [...present.filter((t) => configured.has(t)), ...present.filter((t) => !configured.has(t))];
 }
 
@@ -74,13 +95,15 @@ export interface HostQuotasHandle {
 export function useHostQuotas(hostId: string | undefined): HostQuotasHandle {
   useLang();
   // Display order floats configured tools first; fetch tracking uses canonical order so reordering never re-fetches all tools
-  const displayNames = useStore((s) =>
-    hostId ? quotaToolsFor(s.hosts.find((h) => h.config.id === hostId)?.status.hello?.tools).join(',') : '',
-  );
+  const displayNames = useStore((s) => {
+    if (!hostId) return '';
+    const hello = s.hosts.find((h) => h.config.id === hostId)?.status.hello;
+    return quotaToolsFor(hello?.tools, hello?.agents).join(',');
+  });
   const canonicalNames = useStore((s) => {
     if (!hostId) return '';
-    const hostTools = s.hosts.find((h) => h.config.id === hostId)?.status.hello?.tools;
-    return QUOTA_TOOLS.filter((tool) => hostTools?.some((t) => t.kind === tool && (t.available || (t.accountCount ?? 0) > 0))).join(',');
+    const hello = s.hosts.find((h) => h.config.id === hostId)?.status.hello;
+    return quotaCanonicalToolsFor(hello?.tools, hello?.agents).join(',');
   });
   const tools = useMemo(() => (displayNames ? (displayNames.split(',') as ToolKind[]) : []), [displayNames]);
   const canonicalTools = useMemo(() => (canonicalNames ? (canonicalNames.split(',') as ToolKind[]) : []), [canonicalNames]);
@@ -106,8 +129,8 @@ export function useHostQuotas(hostId: string | undefined): HostQuotasHandle {
       let group: ToolQuotasGroup | undefined;
       let error: unknown;
       try {
-        const result = await rpc<ToolsQuotasResponse>(hostId, 'tools.quotas', { tool, refresh, refreshInactive });
-        group = result.tools?.find((g) => g.tool === tool);
+        const result = await rpc<ToolsQuotasResponse>(hostId, 'agents.quotas', { agent: tool, tool, refresh, refreshInactive });
+        group = (result.agents ?? result.tools)?.find((g) => g.tool === tool || g.agent === tool);
       } catch (e) {
         error = e;
       }
@@ -350,6 +373,7 @@ export function QuotaAccordion({
   expand?: QuotaExpandHandle;
 }) {
   useLang();
+  const hostAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
   const internalExpand = useQuotaExpandState({ hostId, tools, byTool, currentTool, defaultExpand });
   const { orderedTools, isToolOpen, toggleTool } = expand ?? internalExpand;
 
@@ -384,7 +408,7 @@ export function QuotaAccordion({
                   <Icon name="chevron" size={12} />
                 </span>
                 <ToolBadge tool={tool} size={16} />
-                <span className="qd-tname">{TOOL_LABEL[tool]}</span>
+                <span className="qd-tname">{hostAgents?.find((a) => a.id === tool)?.displayName || TOOL_LABEL[tool] || tool}</span>
                 {isSelected && <span className="qd-pill qd-pill-info">{tx('currentTool')}</span>}
                 {accounts.length > 1 && (
                   <span className="qd-tcnt">{tx('accountCount', { count: accounts.length })}</span>
@@ -547,6 +571,7 @@ export function QuotaCard({
 export function StatsView({ hostId }: { hostId: string }) {
   const [, lang] = useLang();
   const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
+  const agents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
   const [range, setRange] = useState<StatsRange>({ preset: '30d' });
   const [metric, setMetric] = useState<'tokens' | 'credits' | 'cost'>('tokens');
   const [chartView, setChartView] = useState<'bars' | 'heatmap'>('bars');
@@ -729,11 +754,11 @@ export function StatsView({ hostId }: { hostId: string }) {
         {tools.map((t) => {
           const u = data!.totals[t];
           const tok = tokensOf(u);
-          const parsed = parseUsageToolKey(t, acpAgents);
+          const parsed = parseUsageToolKey(t, acpAgents, agents);
           return (
             <div key={t} className="tile">
               <div className="row">
-                <ToolBadge tool={parsed.tool} size={18} label={parsed.acpAgent?.name || parsed.label} color={parsed.acpAgent?.color} /> {parsed.label}
+                <ToolBadge tool={parsed.tool} size={18} label={parsed.acpAgent?.name || parsed.label} color={parsed.color} /> {parsed.label}
               </div>
               {tok > 0 || u.credits <= 0 ? (
                 <>
@@ -787,7 +812,7 @@ export function StatsView({ hostId }: { hostId: string }) {
             loading && !data ? (
               <div className="muted small">{tx('calculatingTheFirstReadOf')}</div>
             ) : tools.length > 0 && chart ? (
-              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={tools} metric={metric} acpAgents={acpAgents} />
+              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={tools} metric={metric} acpAgents={acpAgents} agents={agents} />
             ) : (
               <div className="muted small">{tx('noUsageInThisRange')}</div>
             )
@@ -803,7 +828,7 @@ export function StatsView({ hostId }: { hostId: string }) {
               </button>
             </div>
           ) : heatGrid && (heatBusy || (heatSource && heatSource.tools.length > 0)) ? (
-            <UsageHeatmap grid={heatGrid} useCost={metric === 'cost'} acpAgents={acpAgents} />
+            <UsageHeatmap grid={heatGrid} useCost={metric === 'cost'} acpAgents={acpAgents} agents={agents} />
           ) : heatBusy ? (
             <div className="muted small">{tx('calculatingTheFirstReadOf')}</div>
           ) : (

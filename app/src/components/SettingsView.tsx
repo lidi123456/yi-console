@@ -24,33 +24,59 @@ export function SettingsView({ hostId }: { hostId: string }) {
 
   useEffect(() => {
     rpc<DaemonSettings>(hostId, 'settings.get')
-      .then((v) =>
+      .then((v) => {
         // Include every field first (idle release, tmux, etc.), otherwise saving resets them to defaults
+        const mergedOverrides = { ...(v.tools ?? {}), ...(v.agents ?? {}) };
         setS({
           ...v,
-          tools: v.tools ?? {},
+          tools: mergedOverrides,
+          agents: { ...mergedOverrides },
           statusLine: { ...DEFAULT_STATUS_LINE, ...(v.statusLine ?? {}) },
           snippets: v.snippets ?? [],
-        }),
-      )
+        });
+      })
       .catch(errorToast);
   }, [hostId]);
 
   if (!s) return <div className="page muted">{t('loading')}</div>;
 
-  const setTool = (k: string, p: Partial<{ command: string; extraArgs: string[] }>) =>
-    setS({ ...s, tools: { ...s.tools, [k]: { command: '', extraArgs: [], ...(s.tools[k] as object | undefined), ...p } } });
+  const setTool = (k: string, p: Partial<{ command: string; extraArgs: string[] }>) => {
+    const nextEntry = {
+      command: '',
+      extraArgs: [],
+      ...((s.agents?.[k] ?? s.tools[k]) as { command: string; extraArgs: string[] } | undefined),
+      ...p,
+    };
+    const isEmpty = !nextEntry.command.trim() && nextEntry.extraArgs.length === 0;
+    const nextTools = { ...s.tools };
+    const nextAgents = { ...(s.agents ?? s.tools) };
+    if (isEmpty) {
+      delete nextTools[k];
+      delete nextAgents[k];
+    } else {
+      nextTools[k] = nextEntry;
+      nextAgents[k] = nextEntry;
+    }
+    setS({ ...s, tools: nextTools, agents: nextAgents });
+  };
 
   const save = async () => {
     setSaving(true);
     try {
-      // Drop empty tool overrides
+      // Drop empty tool/agent overrides from both synchronized maps
       const tools = Object.fromEntries(
         Object.entries(s.tools).filter(([, v]) => v.command.trim() || v.extraArgs.length),
       );
+      const agents = Object.fromEntries(
+        Object.entries(s.agents ?? s.tools).filter(([, v]) => v.command.trim() || v.extraArgs.length),
+      );
       const snippets = s.snippets.filter((x) => x.name.trim() && x.text.trim()).map((x) => ({ name: x.name.trim(), text: x.text }));
-      const saved = await rpc<DaemonSettings>(hostId, 'settings.set', { ...s, tools, snippets });
-      setS({ ...s, ...saved });
+      const saved = await rpc<DaemonSettings>(hostId, 'settings.set', { ...s, tools, agents, snippets });
+      // Explicitly replace tools & agents from response so cleared overrides cannot survive via `{ ...s, ...saved }`
+      const savedTools = saved.tools ?? {};
+      const savedAgents = saved.agents ?? savedTools;
+      const mergedSavedOverrides = { ...savedTools, ...savedAgents };
+      setS({ ...s, ...saved, tools: mergedSavedOverrides, agents: { ...mergedSavedOverrides } });
       invalidateSnippets(hostId);
       await redetectTools(hostId);
       invalidateStatusLine(hostId);
@@ -267,30 +293,50 @@ export function SettingsView({ hostId }: { hostId: string }) {
         <div className="card-title">{t('toolAccounts')}</div>
         <p className="muted small">{t('toolAccountsDesc')}</p>
         <div className="settings-acc-list">
-          {(['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode'] as ToolKind[]).map((k) => {
-            const detected = host?.status.hello?.tools.find((x) => x.kind === k);
-            return (
-              <div key={k} className="settings-acc-row">
+          {(() => {
+            const helloAgents = host?.status.hello?.agents;
+            const rows = helloAgents?.length
+              ? helloAgents
+                  .filter((a) => a.capabilities.authMode !== 'none')
+                  .map((a) => ({
+                    id: a.id as ToolKind,
+                    label: a.displayName,
+                    available: a.available,
+                    activeAccountLabel: a.activeAccountLabel,
+                    accountCount: a.accountCount,
+                  }))
+              : (['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'] as ToolKind[]).map((k) => {
+                  const detected = host?.status.hello?.tools.find((x) => x.kind === k);
+                  return {
+                    id: k,
+                    label: TOOL_LABEL[k],
+                    available: detected?.available,
+                    activeAccountLabel: detected?.activeAccountLabel,
+                    accountCount: detected?.accountCount,
+                  };
+                });
+            return rows.map((row) => (
+              <div key={row.id} className="settings-acc-row">
                 <div className="grow">
                   <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                    <strong className="small">{TOOL_LABEL[k]}</strong>
-                    {!detected?.available && <span className="muted small">({t('notFound')})</span>}
-                    {detected?.activeAccountLabel && (
-                      <span className="acc-badge acc-badge-accent">{detected.activeAccountLabel}</span>
+                    <strong className="small">{row.label}</strong>
+                    {!row.available && <span className="muted small">({t('notFound')})</span>}
+                    {row.activeAccountLabel && (
+                      <span className="acc-badge acc-badge-accent">{row.activeAccountLabel}</span>
                     )}
                   </div>
                   <div className="muted small">
-                    {detected?.accountCount
-                      ? t('configuredAccounts', { n: detected.accountCount })
+                    {row.accountCount
+                      ? t('configuredAccounts', { n: row.accountCount })
                       : t('noConfiguredAccounts')}
                   </div>
                 </div>
-                <button className="btn small" onClick={() => openAccountManager({ hostId, tool: k })}>
+                <button className="btn small" onClick={() => openAccountManager({ hostId, tool: row.id })}>
                   <Icon name="key" size={14} /> {t('manageAccounts')}
                 </button>
               </div>
-            );
-          })}
+            ));
+          })()}
         </div>
       </div>
       <BrowserCard
@@ -302,31 +348,56 @@ export function SettingsView({ hostId }: { hostId: string }) {
       />
       <MemoryCard hostId={hostId} v={s.memory ?? { enabled: true, writePolicy: 'direct' }} onChange={(memory) => setS({ ...s, memory })} />
       <ConsoleMcpCard v={s.consoleMcp ?? {}} onChange={(consoleMcp) => setS({ ...s, consoleMcp })} />
-      <McpSettingsCard servers={s.mcpServers ?? []} onChange={(mcpServers) => setS({ ...s, mcpServers })} />
+      <McpSettingsCard
+        servers={s.mcpServers ?? []}
+        agents={host?.status.hello?.agents}
+        acpAgents={s.acpAgents ?? host?.status.hello?.acpAgents}
+        supportsPerAcp={(host?.status.hello?.protocol ?? 2) >= 2}
+        onChange={(mcpServers) => setS({ ...s, mcpServers })}
+      />
       <SnippetsCard list={s.snippets} onChange={(snippets) => setS({ ...s, snippets })} />
       <StatusLineCard v={s.statusLine} onChange={(statusLine) => setS({ ...s, statusLine })} />
       <div className="card">
         <div className="card-title">{t('toolPaths')}</div>
         <p className="muted small">{t('lookedUpOnPathAnd')}</p>
         <div className="form">
-          {(['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi', 'shell'] as ToolKind[]).map((k) => {
-            const detected = host?.status.hello?.tools.find((t) => t.kind === k);
-            return (
-              <label key={k}>
-                {TOOL_LABEL[k]}
-                <input
-                  value={s.tools[k]?.command ?? ''}
-                  onChange={(e) => setTool(k, { command: e.target.value })}
-                  placeholder={detected?.path ?? t('notFound')}
-                />
-                <input
-                  value={(s.tools[k]?.extraArgs ?? []).join(' ')}
-                  onChange={(e) => setTool(k, { extraArgs: e.target.value.split(' ').filter(Boolean) })}
-                  placeholder={t('extraArgsSpaceSeparatedOptional')}
-                />
-              </label>
-            );
-          })}
+          {(() => {
+            const helloAgents = host?.status.hello?.agents;
+            const pathRows = [
+              ...(helloAgents?.length
+                ? helloAgents
+                    .filter((a) => !a.custom)
+                    .map((a) => ({ id: a.id, label: a.displayName, path: a.path }))
+                : (['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'] as ToolKind[]).map((k) => ({
+                    id: k,
+                    label: TOOL_LABEL[k],
+                    path: host?.status.hello?.tools.find((t) => t.kind === k)?.path,
+                  }))),
+              {
+                id: 'shell',
+                label: TOOL_LABEL.shell,
+                path: host?.status.hello?.tools.find((t) => t.kind === 'shell')?.path,
+              },
+            ];
+            return pathRows.map((row) => {
+              const cur = s.agents?.[row.id] ?? s.tools[row.id];
+              return (
+                <label key={row.id}>
+                  {row.label}
+                  <input
+                    value={cur?.command ?? ''}
+                    onChange={(e) => setTool(row.id, { command: e.target.value })}
+                    placeholder={row.path ?? t('notFound')}
+                  />
+                  <input
+                    value={(cur?.extraArgs ?? []).join(' ')}
+                    onChange={(e) => setTool(row.id, { extraArgs: e.target.value.split(' ').filter(Boolean) })}
+                    placeholder={t('extraArgsSpaceSeparatedOptional')}
+                  />
+                </label>
+              );
+            });
+          })()}
         </div>
       </div>
     </div>

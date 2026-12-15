@@ -7,8 +7,36 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use yi_proto::{error_codes, AppError};
 
-/// Tools a Bot or task may use: the AI tools with MCP support, chat mode only.
-pub const AI_TOOLS: [&str; 7] = ["claude", "codex", "cursor", "kiro", "qoder", "codebuddy", "antigravity"];
+/// Default built-in AI agents with MCP support (used as offline fallback when host `AgentRegistry` metadata is unavailable).
+pub const AI_TOOLS: [&str; 9] = [
+    "claude",
+    "codex",
+    "cursor",
+    "kiro",
+    "qoder",
+    "codebuddy",
+    "antigravity",
+    "opencode",
+    "pi",
+];
+
+/// Validate whether an AI agent identifier is eligible to run a Bot or Bot task.
+/// When `allowed` is provided (from `DaemonBackend::mcp_supported_agents`), membership in that
+/// runtime list is strictly required so disabled or `passMcpServers: false` custom ACP agents are rejected.
+pub fn is_valid_bot_agent_for(id: &str, allowed: Option<&[String]>) -> bool {
+    let Ok(aid) = yi_proto::AgentId::try_new(id) else {
+        return false;
+    };
+    if let Some(list) = allowed {
+        return list.iter().any(|a| a == aid.as_str());
+    }
+    aid.is_custom_acp() || AI_TOOLS.contains(&aid.as_str())
+}
+
+/// Offline fallback validator when no `DaemonBackend` agent capability list is available.
+pub fn is_valid_bot_agent(id: &str) -> bool {
+    is_valid_bot_agent_for(id, None)
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -269,6 +297,7 @@ pub struct SessionSpec {
     /// Empty: `~/.yi-console/bots/<bot id>`
     #[serde(default)]
     pub cwd: String,
+    #[serde(alias = "agent")]
     pub tool: String,
     #[serde(default)]
     pub model: Option<String>,
@@ -283,9 +312,9 @@ pub struct SessionSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskDefaults {
-    #[serde(default = "default_task_tool")]
+    #[serde(default = "default_task_tool", alias = "agent")]
     pub tool: String,
-    #[serde(default)]
+    #[serde(default, alias = "agents")]
     pub tools: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -566,6 +595,15 @@ impl BotConfig {
             w.about = w.about.trim().to_string();
         }
         self.bot.cwd = self.bot.cwd.trim().to_string();
+        self.bot.tool = self.bot.tool.trim().to_string();
+        self.task.tool = self.task.tool.trim().to_string();
+        self.task.tools = self
+            .task
+            .tools
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
         // Normalize rules
         let mut used_rules = std::collections::HashSet::new();
         for rule in &mut self.rules {
@@ -690,6 +728,22 @@ impl BotConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_allowed(None)
+    }
+
+    pub fn validate_with_allowed(&self, allowed: Option<&[String]>) -> Result<()> {
+        self.validate_with_allowed_diff(None, allowed)
+    }
+
+    /// Validate Bot configuration syntax unconditionally, while enforcing dynamic host MCP
+    /// capability checks (`allowed`) only for newly created Bots, re-enabled Bots, or newly
+    /// changed/added agent selections (so disabling or updating metadata on a Bot whose custom
+    /// ACP agent was later disabled/removed is never blocked).
+    pub fn validate_with_allowed_diff(
+        &self,
+        old: Option<&BotConfig>,
+        allowed: Option<&[String]>,
+    ) -> Result<()> {
         if self.name.is_empty() || self.name.chars().count() > 40 {
             return Err(AppError::coded(
                 error_codes::INVALID_PARAMS,
@@ -698,32 +752,59 @@ impl BotConfig {
             )
             .into());
         }
-        if !AI_TOOLS.contains(&self.bot.tool.as_str()) {
+        let enforce_all = match old {
+            None => true,
+            Some(prev) => self.enabled && !prev.enabled,
+        };
+        let bot_changed = old.is_none_or(|p| p.bot.tool.trim() != self.bot.tool.trim());
+        let bot_ok = if enforce_all || bot_changed {
+            is_valid_bot_agent_for(&self.bot.tool, allowed)
+        } else {
+            is_valid_bot_agent_for(&self.bot.tool, allowed) || is_valid_bot_agent(&self.bot.tool)
+        };
+        if !bot_ok {
             return Err(AppError::coded(
                 error_codes::INVALID_PARAMS,
                 "bots.toolUnsupported",
-                format!("Bots can only use AI tools that support MCP: {}", self.bot.tool),
+                format!("Bots can only use AI agents that support MCP: {}", self.bot.tool),
             )
             .param("tool", self.bot.tool.as_str())
+            .param("agent", self.bot.tool.as_str())
             .into());
         }
-        if !AI_TOOLS.contains(&self.task.tool.as_str()) {
+        let task_changed = old.is_none_or(|p| p.task.tool.trim() != self.task.tool.trim());
+        let task_ok = if enforce_all || task_changed {
+            is_valid_bot_agent_for(&self.task.tool, allowed)
+        } else {
+            is_valid_bot_agent_for(&self.task.tool, allowed) || is_valid_bot_agent(&self.task.tool)
+        };
+        if !task_ok {
             return Err(AppError::coded(
                 error_codes::INVALID_PARAMS,
                 "bots.taskToolUnsupported",
-                format!("Tasks can only use AI tools that support MCP: {}", self.task.tool),
+                format!("Tasks can only use AI agents that support MCP: {}", self.task.tool),
             )
             .param("tool", self.task.tool.as_str())
+            .param("agent", self.task.tool.as_str())
             .into());
         }
-        if let Some(t) = self.task.tools.iter().find(|t| !AI_TOOLS.contains(&t.as_str())) {
-            return Err(AppError::coded(
-                error_codes::INVALID_PARAMS,
-                "bots.taskToolUnsupported",
-                format!("Tasks can only use AI tools that support MCP: {t}"),
-            )
-            .param("tool", t.as_str())
-            .into());
+        for t in &self.task.tools {
+            let item_changed = old.is_none_or(|p| !p.task.tools.iter().any(|x| x.trim() == t.trim()));
+            let item_ok = if enforce_all || item_changed {
+                is_valid_bot_agent_for(t, allowed)
+            } else {
+                is_valid_bot_agent_for(t, allowed) || is_valid_bot_agent(t)
+            };
+            if !item_ok {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "bots.taskToolUnsupported",
+                    format!("Tasks can only use AI agents that support MCP: {t}"),
+                )
+                .param("tool", t.as_str())
+                .param("agent", t.as_str())
+                .into());
+            }
         }
         for w in &self.workspaces {
             if w.cwd.is_empty() {
@@ -918,5 +999,28 @@ impl BotConfig {
     pub fn bump_sop_versions(&mut self, prev: &[Sop]) {
         let mut history = SopHistory::default();
         self.bump_sop_versions_with_history(prev, &mut history);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_runtime_allowed_list_rejects_all_agents_without_offline_fallback() {
+        let empty: Vec<String> = Vec::new();
+        assert!(!is_valid_bot_agent_for("claude", Some(&empty)));
+        assert!(!is_valid_bot_agent_for("acp:foo", Some(&empty)));
+
+        let subset = vec!["codex".to_string(), "acp:ok".to_string()];
+        assert!(is_valid_bot_agent_for("codex", Some(&subset)));
+        assert!(is_valid_bot_agent_for("acp:ok", Some(&subset)));
+        assert!(!is_valid_bot_agent_for("claude", Some(&subset)));
+        assert!(!is_valid_bot_agent_for("acp:disabled", Some(&subset)));
+
+        // Offline fallback (allowed == None) remains available when host metadata is absent.
+        assert!(is_valid_bot_agent_for("claude", None));
+        assert!(is_valid_bot_agent_for("acp:foo", None));
+        assert!(!is_valid_bot_agent_for("shell", None));
     }
 }

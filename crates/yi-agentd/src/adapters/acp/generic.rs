@@ -1,6 +1,9 @@
-//! Helpers for user-configured generic ACP agents (`ToolKind::Acp`).
+//! Helpers for user-configured generic ACP agents (`"acp:<slug>"` / legacy `ToolKind::Acp`).
 
-use super::{is_auth_error, prompt_usage, Pending, State};
+use super::{
+    fallback_to_new_session, is_auth_error, load_session, new_session, prompt_usage,
+    resume_session, set_model_with_dialect, Pending, State,
+};
 use crate::adapters::StartSpec;
 use crate::hub::Emitter;
 use serde_json::{json, Value};
@@ -104,7 +107,6 @@ fn find_config_option<'a>(v: &'a Value, category: &str, fallback_ids: &[&str]) -
         })
 }
 
-/// Extract `(actual_config_id, current_value)` for a model configOption (`category == "model"` first, then `id == "model"`).
 pub(crate) fn config_model_option(v: &Value) -> Option<(String, Option<String>)> {
     let opt = find_config_option(v, "model", &["model"])?;
     let cid = opt["id"]
@@ -119,7 +121,6 @@ pub(crate) fn config_model_option(v: &Value) -> Option<(String, Option<String>)>
     Some((cid, current))
 }
 
-/// Extract thinking effort option from `configOptions` (`category == "thought_level"` first, then common fallback IDs).
 pub(crate) fn config_effort_option(v: &Value) -> Option<GenericEffortOption> {
     let opt = find_config_option(
         v,
@@ -157,7 +158,6 @@ pub(crate) fn config_effort_option(v: &Value) -> Option<GenericEffortOption> {
     })
 }
 
-/// Extract `(actual_config_id, plan_mode_value, base_mode_value)` from `configOptions` (`category == "mode"` or `id == "mode"`).
 pub(crate) fn config_mode_option(v: &Value) -> Option<(String, Option<String>, Option<String>)> {
     let opt = find_config_option(v, "mode", &["mode"])?;
     let config_id = opt["id"]
@@ -203,23 +203,23 @@ fn raw_to_hub_effort(raw: Option<&str>, default_val: Option<&str>) -> Option<Str
     }
 }
 
-pub(super) fn read_generic_effort(st: &mut State, v: &Value) -> bool {
+pub(super) fn read_generic_effort(gs: &mut GenericState, v: &Value) -> bool {
     if !v["configOptions"].is_array() {
         return false;
     }
     if let Some(opt) = config_effort_option(v) {
-        st.generic.effort_config_id = opt.config_id;
-        st.generic.effort_levels = opt.levels;
-        st.generic.effort_default = opt.default_value;
-        st.generic.effort_current = opt.current;
+        gs.effort_config_id = opt.config_id;
+        gs.effort_levels = opt.levels;
+        gs.effort_default = opt.default_value;
+        gs.effort_current = opt.current;
     } else {
-        st.generic.clear_effort_options();
+        gs.clear_effort_options();
     }
     true
 }
 
-pub(super) fn next_generic_effort(st: &mut State) -> Option<Value> {
-    if !st.generic.enabled
+pub(super) fn next_generic_effort(gs: &mut GenericState, st: &mut State) -> Option<Value> {
+    if !gs.enabled
         || st.loading
         || st.session_id.is_none()
         || st.switching.is_some()
@@ -230,37 +230,37 @@ pub(super) fn next_generic_effort(st: &mut State) -> Option<Value> {
     {
         return None;
     }
-    let config_id = if st.generic.effort_config_id.is_empty() {
+    let config_id = if gs.effort_config_id.is_empty() {
         return None;
     } else {
-        st.generic.effort_config_id.as_str()
+        gs.effort_config_id.as_str()
     };
     let sid = st.session_id.clone()?;
-    if let Some(want) = st.generic.effort.clone() {
-        if !st.generic.effort_levels.iter().any(|l| l == &want) {
+    if let Some(want) = gs.effort.clone() {
+        if !gs.effort_levels.iter().any(|l| l == &want) {
             return None;
         }
-        if st.generic.effort_current.as_deref() == Some(want.as_str()) {
+        if gs.effort_current.as_deref() == Some(want.as_str()) {
             return None;
         }
-        let prev_raw = st.generic.effort_current.clone();
-        st.generic.effort_current = Some(want.clone());
-        st.generic.effort_inflight = Some((Some(want.clone()), prev_raw));
+        let prev_raw = gs.effort_current.clone();
+        gs.effort_current = Some(want.clone());
+        gs.effort_inflight = Some((Some(want.clone()), prev_raw));
         return Some(st.req(
             Pending::SetEffort,
             "session/set_config_option",
             json!({"sessionId": sid, "configId": config_id, "value": want}),
         ));
     }
-    if st.generic.reset_effort {
-        st.generic.reset_effort = false;
-        let def = st.generic.effort_default.clone()?;
-        if st.generic.effort_current.as_deref() == Some(def.as_str()) {
+    if gs.reset_effort {
+        gs.reset_effort = false;
+        let def = gs.effort_default.clone()?;
+        if gs.effort_current.as_deref() == Some(def.as_str()) {
             return None;
         }
-        let prev_raw = st.generic.effort_current.clone();
-        st.generic.effort_current = Some(def.clone());
-        st.generic.effort_inflight = Some((None, prev_raw));
+        let prev_raw = gs.effort_current.clone();
+        gs.effort_current = Some(def.clone());
+        gs.effort_inflight = Some((None, prev_raw));
         return Some(st.req(
             Pending::SetEffort,
             "session/set_config_option",
@@ -270,33 +270,35 @@ pub(super) fn next_generic_effort(st: &mut State) -> Option<Value> {
     None
 }
 
-pub(super) fn apply_generic_config_update(st: &mut State, em: &Emitter, u: &Value) {
+pub(super) fn apply_generic_config_update(
+    gs: &mut GenericState,
+    st: &mut State,
+    em: &Emitter,
+    u: &Value,
+) {
     if st.loading || st.session_id.is_none() {
         return;
     }
     let switching = st.switching.is_some() || st.queued_model.is_some();
     let model_opt = config_model_option(u);
     if let Some((cid, _)) = &model_opt {
-        st.generic.config_model = true;
-        st.generic.model_config_id = cid.clone();
+        gs.config_model = true;
+        gs.model_config_id = cid.clone();
     }
-    // Publish effort options BEFORE `em.model` so switching to a model whose efforts were not yet
-    // cached does not prematurely clear `info.effort`; skip while a model or effort switch is in flight.
-    if !switching && st.generic.effort_inflight.is_none() && read_generic_effort(st, u) {
+    if !switching && gs.effort_inflight.is_none() && read_generic_effort(gs, u) {
         if let Some(cur_model) = model_opt
             .as_ref()
             .and_then(|(_, cur)| cur.clone())
             .or_else(|| st.model_current.clone())
         {
-            em.model_efforts(&cur_model, st.generic.effort_levels.clone());
+            em.model_efforts(&cur_model, gs.effort_levels.clone());
         }
-        if st
-            .generic
+        if gs
             .effort
             .as_deref()
-            .is_some_and(|e| !st.generic.effort_levels.iter().any(|l| l == e))
+            .is_some_and(|e| !gs.effort_levels.iter().any(|l| l == e))
         {
-            st.generic.effort = None;
+            gs.effort = None;
         }
     }
     if let Some((_, Some(cur))) = &model_opt {
@@ -306,7 +308,7 @@ pub(super) fn apply_generic_config_update(st: &mut State, em: &Emitter, u: &Valu
         }
     }
     if let Some((cid, plan, base)) = config_mode_option(u) {
-        st.generic.mode_config_id = Some(cid);
+        gs.mode_config_id = Some(cid);
         if plan.is_some() {
             st.plan_mode = plan;
         }
@@ -323,18 +325,18 @@ pub(super) fn apply_generic_config_update(st: &mut State, em: &Emitter, u: &Valu
     }
 }
 
-pub(super) fn handle_generic_effort_error(st: &mut State, em: &Emitter, msg: String) {
-    let inflight = st.generic.effort_inflight.take();
+pub(super) fn handle_generic_effort_error(gs: &mut GenericState, em: &Emitter, msg: String) {
+    let inflight = gs.effort_inflight.take();
     let (failed_target, prev_raw) = match inflight {
         Some((target, prev)) => (target, prev),
-        None => (st.generic.effort.clone(), None),
+        None => (gs.effort.clone(), None),
     };
-    let still_active = st.generic.effort == failed_target;
+    let still_active = gs.effort == failed_target;
     if still_active {
-        let restored = raw_to_hub_effort(prev_raw.as_deref(), st.generic.effort_default.as_deref());
-        st.generic.effort = restored.clone();
-        st.generic.effort_current = prev_raw;
-        st.generic.reset_effort = false;
+        let restored = raw_to_hub_effort(prev_raw.as_deref(), gs.effort_default.as_deref());
+        gs.effort = restored.clone();
+        gs.effort_current = prev_raw;
+        gs.reset_effort = false;
         em.effort_replaced(failed_target.as_deref(), restored.as_deref());
     }
     em.event(EventBody::error_coded(
@@ -343,38 +345,38 @@ pub(super) fn handle_generic_effort_error(st: &mut State, em: &Emitter, msg: Str
     ));
 }
 
-pub(super) fn generic_usage_update(st: &mut State, u: &Value) {
+pub(super) fn generic_usage_update(gs: &mut GenericState, st: &State, u: &Value) {
     let Some(amount) = u["cost"]["amount"].as_f64().filter(|c| *c > 0.0) else {
         return;
     };
     let currency = u["cost"]["currency"].as_str().unwrap_or("").trim();
     if st.loading {
         if currency.eq_ignore_ascii_case("usd") {
-            st.generic.seen_cost_usd = st.generic.seen_cost_usd.max(amount);
+            gs.seen_cost_usd = gs.seen_cost_usd.max(amount);
         }
         return;
     }
     if currency.eq_ignore_ascii_case("usd") {
-        let delta = if amount >= st.generic.seen_cost_usd {
-            amount - st.generic.seen_cost_usd
+        let delta = if amount >= gs.seen_cost_usd {
+            amount - gs.seen_cost_usd
         } else {
             amount
         };
-        st.generic.seen_cost_usd = amount;
+        gs.seen_cost_usd = amount;
         if delta > 0.0 {
-            st.generic.turn_cost_usd += delta;
+            gs.turn_cost_usd += delta;
         }
     } else if currency.is_empty()
         || currency.eq_ignore_ascii_case("credit")
         || currency.eq_ignore_ascii_case("credits")
     {
-        st.generic.turn_credits += amount;
+        gs.turn_credits += amount;
     }
 }
 
-pub(super) fn take_generic_prompt_usage(st: &mut State, r: &Value) -> Option<Usage> {
-    let cost_usd = std::mem::take(&mut st.generic.turn_cost_usd);
-    let credits = std::mem::take(&mut st.generic.turn_credits);
+pub(super) fn take_generic_prompt_usage(gs: &mut GenericState, r: &Value) -> Option<Usage> {
+    let cost_usd = std::mem::take(&mut gs.turn_cost_usd);
+    let credits = std::mem::take(&mut gs.turn_credits);
     let mut usage = prompt_usage(&r["usage"]).unwrap_or_default();
     if cost_usd > 0.0 {
         usage.cost_usd += cost_usd;
@@ -392,12 +394,11 @@ pub(super) fn take_generic_prompt_usage(st: &mut State, r: &Value) -> Option<Usa
     any.then_some(usage)
 }
 
-/// Filter `spec.mcp_servers` for generic ACP servers according to `pass_mcp_servers` and `mcpCapabilities.http`.
-pub(super) fn filter_mcp_servers(st: &mut State, spec: &StartSpec, em: &Emitter) -> Vec<Value> {
+pub(super) fn filter_mcp_servers(gs: &mut GenericState, spec: &StartSpec, em: &Emitter) -> Vec<Value> {
     if !spec.acp_pass_mcp {
         return vec![];
     }
-    if st.generic.http_mcp_ok {
+    if gs.http_mcp_ok {
         return spec.mcp_servers.clone();
     }
     let mut kept = Vec::with_capacity(spec.mcp_servers.len());
@@ -411,8 +412,8 @@ pub(super) fn filter_mcp_servers(st: &mut State, spec: &StartSpec, em: &Emitter)
             kept.push(srv.clone());
         }
     }
-    if !skipped_names.is_empty() && !st.generic.http_mcp_warned {
-        st.generic.http_mcp_warned = true;
+    if !skipped_names.is_empty() && !gs.http_mcp_warned {
+        gs.http_mcp_warned = true;
         let agent = spec
             .acp_agent_name
             .as_deref()
@@ -431,7 +432,6 @@ pub(super) fn filter_mcp_servers(st: &mut State, spec: &StartSpec, em: &Emitter)
     kept
 }
 
-/// Format redacted stderr + non-JSON stdout tail for startup failures and timeouts.
 pub(super) fn format_startup_diagnostics(
     stderr: &[String],
     stdout: &VecDeque<String>,
@@ -466,10 +466,447 @@ pub(super) fn format_auth_error(spec: &StartSpec, auth_methods: &[String], msg: 
     {
         out.push_str(&format!("\nRun `{hint}` on this machine to sign in first"));
     } else {
-        out.push_str("\nSign in with this agent's CLI on this machine first, or configure its environment variables");
+        out.push_str(
+            "\nSign in with this agent's CLI on this machine first, or configure its environment variables",
+        );
     }
     if !auth_methods.is_empty() {
         out.push_str(&format!(" (auth methods: {})", auth_methods.join(", ")));
     }
     out
+}
+
+/// Custom user-configured ACP agent dialect (`"acp:<slug>"`) owning all generic ACP state.
+pub struct GenericAcpDialect {
+    pub(super) state: GenericState,
+}
+
+impl Default for GenericAcpDialect {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GenericAcpDialect {
+    pub fn new() -> Self {
+        Self {
+            state: GenericState {
+                enabled: true,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl super::dialect::AcpDialect for GenericAcpDialect {
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    #[cfg(test)]
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn build_args(&self, spec: &StartSpec) -> Vec<String> {
+        let mut a = spec.extra_args.clone();
+        if spec.permission_mode == "bypass" {
+            a.extend(spec.acp_bypass_args.iter().cloned());
+        }
+        a
+    }
+
+    fn launch_env(&self, spec: &StartSpec, env: &mut BTreeMap<String, String>) {
+        if spec.permission_mode == "bypass" {
+            for (k, v) in &spec.acp_bypass_env {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    fn display_name<'a>(&self, spec: &'a StartSpec) -> &'a str {
+        spec.acp_agent_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| spec.acp_agent_id.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("ACP")
+    }
+
+    fn init_state(&mut self, _st: &mut State, spec: &StartSpec) {
+        self.state.enabled = true;
+        self.state.effort = spec.effort.clone().filter(|e| !e.is_empty());
+        self.state.reset_effort =
+            spec.resume.is_some() && spec.effort.as_deref().map_or(true, str::is_empty);
+    }
+
+    fn client_capabilities(&self) -> Value {
+        json!({
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            "elicitation": {"form": {}}
+        })
+    }
+
+    fn startup_timeout(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(60))
+    }
+
+    fn on_startup_timeout(
+        &self,
+        _st: &State,
+        _spec: &StartSpec,
+        stderr: &[String],
+        env: &BTreeMap<String, String>,
+        display_name: &str,
+    ) -> (String, Option<ErrorDetail>) {
+        let diag = format_startup_diagnostics(stderr, &self.state.startup_stdout_tail, env);
+        match diag {
+            Some(d) => (
+                format!("{display_name} did not complete ACP handshake within 60 seconds.\n{d}"),
+                Some(
+                    ErrorDetail::new("acp.startupTimeoutDiag")
+                        .param("name", display_name)
+                        .param("diagnostics", d),
+                ),
+            ),
+            None => (
+                format!("{display_name} did not complete ACP handshake within 60 seconds. Check command, arguments, sign-in, and network."),
+                Some(ErrorDetail::new("acp.startupTimeout").param("name", display_name)),
+            ),
+        }
+    }
+
+    fn on_non_json_stdout(&mut self, st: &mut State, line: &str) {
+        if st.session_id.is_none() {
+            self.state.push_startup_stdout(line);
+        }
+    }
+
+    fn filter_mcp_servers(&mut self, _st: &mut State, spec: &StartSpec, em: &Emitter) -> Vec<Value> {
+        filter_mcp_servers(&mut self.state, spec, em)
+    }
+
+    fn open_session_request(&mut self, st: &mut State, spec: &StartSpec, em: &Emitter) -> Value {
+        let mcp = filter_mcp_servers(&mut self.state, spec, em);
+        match &spec.resume {
+            Some(sid) => {
+                if !spec.replay && st.can_resume {
+                    resume_session(st, spec, mcp, sid)
+                } else if self.state.can_load {
+                    load_session(st, spec, mcp, sid)
+                } else {
+                    fallback_to_new_session(st, spec, em, mcp, true)
+                }
+            }
+            None => new_session(st, spec, mcp),
+        }
+    }
+
+    fn on_resume_error(
+        &mut self,
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        _msg: &str,
+    ) -> Result<Vec<Value>, String> {
+        let mcp = filter_mcp_servers(&mut self.state, spec, em);
+        if self.state.can_load {
+            if let Some(sid) = spec.resume.as_deref() {
+                return Ok(vec![load_session(st, spec, mcp, sid)]);
+            }
+        }
+        Ok(vec![fallback_to_new_session(st, spec, em, mcp, false)])
+    }
+
+    fn build_mode_set(&self, st: &mut State, sid: &str, target: &str) -> Value {
+        if let Some(cid) = self.state.mode_config_id.as_deref() {
+            return st.req(
+                Pending::Other,
+                "session/set_config_option",
+                json!({"sessionId": sid, "configId": cid, "value": target}),
+            );
+        }
+        st.req(
+            Pending::Other,
+            "session/set_mode",
+            json!({"sessionId": sid, "modeId": target}),
+        )
+    }
+
+    fn build_model_set(&self, st: &mut State, sid: &str, model: &str) -> Value {
+        if self.state.config_model {
+            let cid = if self.state.model_config_id.is_empty() {
+                "model"
+            } else {
+                self.state.model_config_id.as_str()
+            };
+            st.req(
+                Pending::SetModel,
+                "session/set_config_option",
+                json!({"sessionId": sid, "configId": cid, "value": model}),
+            )
+        } else {
+            st.req(
+                Pending::SetModel,
+                "session/set_model",
+                json!({"sessionId": sid, "modelId": model}),
+            )
+        }
+    }
+
+    fn on_set_model_error_fallback(
+        &mut self,
+        st: &mut State,
+        code: Option<i64>,
+        target: &str,
+    ) -> Option<Value> {
+        if !self.state.config_model
+            && !self.state.model_fallback_tried
+            && code == Some(-32601)
+            && !target.is_empty()
+        {
+            self.state.config_model = true;
+            self.state.model_fallback_tried = true;
+            if self.state.model_config_id.is_empty() {
+                self.state.model_config_id = "model".into();
+            }
+            return Some(set_model_with_dialect(st, self, target));
+        }
+        None
+    }
+
+    fn drain_outbound(&mut self, st: &mut State) -> Vec<Value> {
+        next_generic_effort(&mut self.state, st).into_iter().collect()
+    }
+
+    fn on_set_effort(&mut self, st: &mut State, effort: String) -> Option<Value> {
+        if effort.is_empty() {
+            self.state.effort = None;
+            self.state.reset_effort = true;
+        } else {
+            self.state.effort = Some(effort);
+            self.state.reset_effort = false;
+        }
+        next_generic_effort(&mut self.state, st)
+    }
+
+    fn on_set_effort_error(&mut self, _st: &mut State, em: &Emitter, msg: String) {
+        handle_generic_effort_error(&mut self.state, em, msg);
+    }
+
+    fn on_set_effort_result(&mut self, _st: &mut State, r: &Value) {
+        self.state.effort_inflight = None;
+        read_generic_effort(&mut self.state, r);
+    }
+
+    fn on_session_modes_reset(&mut self) {
+        self.state.mode_config_id = None;
+    }
+
+    fn on_model_switch_pre_replace(&mut self, st: &mut State, em: &Emitter, m: &str, r: &Value) {
+        if let Some((cid, _)) = config_model_option(r) {
+            self.state.config_model = true;
+            self.state.model_config_id = cid;
+        }
+        if read_generic_effort(&mut self.state, r) {
+            let ret_model = config_model_option(r).and_then(|(_, cur)| cur);
+            let target = ret_model.as_deref().unwrap_or(m);
+            em.model_efforts(target, self.state.effort_levels.clone());
+            if st.queued_model.is_none()
+                && ret_model.as_deref().map_or(true, |ret| ret == m)
+                && self
+                    .state
+                    .effort
+                    .as_deref()
+                    .is_some_and(|e| !self.state.effort_levels.iter().any(|l| l == e))
+            {
+                self.state.effort = None;
+            }
+        } else {
+            self.state.clear_effort_options();
+        }
+    }
+
+    fn on_config_option_update(&mut self, st: &mut State, em: &Emitter, u: &Value) {
+        apply_generic_config_update(&mut self.state, st, em, u);
+    }
+
+    fn on_usage_update(&mut self, st: &State, u: &Value, _used: Option<f64>) {
+        generic_usage_update(&mut self.state, st, u);
+    }
+
+    fn capture_pre_exit_stderr(&self, st: &State, killed: bool, fatal_present: bool) -> bool {
+        !killed && !fatal_present && st.session_id.is_none()
+    }
+
+    fn format_exit_message(
+        &self,
+        st: &State,
+        killed: bool,
+        fatal_present: bool,
+        pre_exit_stderr: &[String],
+        env: &BTreeMap<String, String>,
+        display_name: &str,
+        mut msg: Option<String>,
+    ) -> Option<String> {
+        if let Some(m) = msg.as_mut() {
+            *m = crate::acp_agents::scrub_secrets(m, env);
+        }
+        if !killed && !fatal_present && st.session_id.is_none() {
+            let stdout_diag = format_startup_diagnostics(
+                if msg.is_some() { &[] } else { pre_exit_stderr },
+                &self.state.startup_stdout_tail,
+                env,
+            );
+            if let Some(diag) = stdout_diag {
+                msg = Some(match msg {
+                    Some(m) => format!("{m}\n{diag}"),
+                    None => format!("{display_name} exited before completing ACP handshake.\n{diag}"),
+                });
+            }
+        }
+        msg
+    }
+
+    fn format_auth_error(&self, _st: &State, spec: &StartSpec, msg: &str) -> String {
+        format_auth_error(spec, &self.state.auth_methods, msg)
+    }
+
+    fn allow_auto_authenticate_on_error(&self, spec: &StartSpec) -> bool {
+        spec.auth_method.is_some()
+    }
+
+    fn strict_http_mcp(&self) -> bool {
+        false
+    }
+
+    fn allow_implicit_auth_method(&self) -> bool {
+        false
+    }
+
+    fn on_init_result(&mut self, _st: &mut State, r: &Value, http_mcp_ok: bool) {
+        self.state.http_mcp_ok = http_mcp_ok;
+        self.state.can_load = r["agentCapabilities"]["loadSession"]
+            .as_bool()
+            .unwrap_or(false);
+        self.state.auth_methods = r["authMethods"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                m["id"]
+                    .as_str()
+                    .or_else(|| m["name"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
+    }
+
+    fn on_session_ready_usage(&mut self, _st: &mut State, em: &Emitter, is_new: bool) {
+        if is_new {
+            self.state.seen_cost_usd = 0.0;
+        } else {
+            self.state.seen_cost_usd = self.state.seen_cost_usd.max(em.session_cost_usd());
+        }
+        self.state.turn_cost_usd = 0.0;
+        self.state.turn_credits = 0.0;
+    }
+
+    fn on_session_models(
+        &mut self,
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        r: &Value,
+        is_new: bool,
+        out: &mut Vec<Value>,
+    ) {
+        let mut models = super::parse_models(r);
+        let mut config_current: Option<String> = None;
+        if let Some((cid, cur)) = config_model_option(r) {
+            self.state.config_model = true;
+            self.state.model_config_id = cid;
+            config_current = cur;
+        }
+        let has_config = read_generic_effort(&mut self.state, r);
+        let mut active_model: Option<String> = None;
+        if has_config {
+            let cur_model = config_current
+                .clone()
+                .or_else(|| r["models"]["currentModelId"].as_str().map(str::to_string));
+            if let Some(cur_id) = cur_model.as_deref() {
+                if let Some(pos) = models.iter().position(|m| m.id == cur_id) {
+                    models[pos].efforts = self.state.effort_levels.clone();
+                    if is_new && pos > 0 {
+                        let active = models.remove(pos);
+                        models.insert(0, active);
+                    }
+                }
+            }
+            active_model = cur_model;
+        }
+        let current = config_current
+            .or_else(|| r["models"]["currentModelId"].as_str().map(str::to_string));
+        let want = st
+            .want_model
+            .take()
+            .or_else(|| spec.model.clone())
+            .filter(|m| !m.is_empty());
+        let listed = |m: &str| models.len() <= 1 || models.iter().any(|o| o.id == m);
+        let wanted = want.filter(|w| listed(w));
+        if has_config {
+            em.merge_models_with_cached_efforts(models, active_model.as_deref(), !is_new);
+        } else {
+            em.models(models);
+        }
+        st.model_current = current.clone();
+        match (wanted, &current) {
+            (Some(w), c) if c.as_deref() != Some(w.as_str()) => {
+                out.push(set_model_with_dialect(st, self, &w))
+            }
+            (_, Some(c)) => {
+                if has_config
+                    && self
+                        .state
+                        .effort
+                        .as_deref()
+                        .is_some_and(|e| !self.state.effort_levels.iter().any(|l| l == e))
+                {
+                    self.state.effort = None;
+                }
+                em.model(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_session_modes_fallback(&mut self, st: &mut State, r: &Value) -> bool {
+        if let Some((cid, plan, base)) = config_mode_option(r) {
+            self.state.mode_config_id = Some(cid);
+            st.plan_mode = plan;
+            st.base_mode = base;
+        }
+        true
+    }
+
+    fn on_concurrent_prompt_done(&mut self, _st: &mut State, em: &Emitter, r: &Value) {
+        if let Some(usage) = take_generic_prompt_usage(&mut self.state, r) {
+            em.event(EventBody::Usage { usage });
+        }
+    }
+
+    fn on_prompt_done_usage(
+        &mut self,
+        _st: &mut State,
+        _spec: &StartSpec,
+        em: &Emitter,
+        r: &Value,
+    ) {
+        if let Some(usage) = take_generic_prompt_usage(&mut self.state, r) {
+            em.event(EventBody::Usage { usage });
+        }
+    }
 }

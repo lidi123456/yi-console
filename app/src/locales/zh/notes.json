@@ -284,7 +284,7 @@
   "aiSideEmptyTitle": "和 AI 一起打磨这篇笔记",
   "aiSideEmptyDesc": "支持润色精简、拆解验收清单，还能直接读关联项目代码核对需求文档是否过时。",
   "aiSidePlaceholder": "让 AI 改写、扩写或对照代码检查本笔记…",
-  "aiSideNoHost": "请先连接一台装有 AI 工具的主机以启用 AI 旁路。",
+  "aiSideNoHost": "请先连接一台装有 AI Agent 的主机以启用 AI 旁路。",
   "aiSideNoTool": "暂无可用工具",
   "aiSideSend": "发送",
   "aiSideApplyDiff": "应用变更",

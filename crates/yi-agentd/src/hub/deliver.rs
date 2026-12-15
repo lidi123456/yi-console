@@ -8,7 +8,7 @@ pub(crate) fn leading_slash_token(text: &str) -> Option<&str> {
 }
 
 /// Session lifecycle / context reset slash commands that never start a normal work turn.
-fn is_always_control_slash(name: &str) -> bool {
+pub(crate) fn is_always_control_slash(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "compact" | "clear" | "reset" | "new" | "exit" | "quit"
@@ -16,7 +16,7 @@ fn is_always_control_slash(name: &str) -> bool {
 }
 
 /// Built-in CLI meta / configuration / inspection slash commands (skipped for naming & checkpoints unless registered as a skill).
-fn is_meta_control_slash(name: &str) -> bool {
+pub(crate) fn is_meta_control_slash(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "help"
@@ -84,33 +84,15 @@ pub(super) fn is_control_slash_text(text: &str) -> bool {
 /// Whether a message sent while the session is busy can be delivered immediately to the running
 /// adapter (mid-turn steer, read at the next tool call / model step) instead of waiting in the hub queue.
 pub(super) fn supports_mid_turn_steer(
-    tool: ToolKind,
-    status: SessionStatus,
+    hub: &Hub,
+    info: &SessionInfo,
     text: &str,
     has_images: bool,
 ) -> bool {
-    match tool {
-        ToolKind::Claude | ToolKind::Codex => true,
-        ToolKind::Antigravity | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Kiro | ToolKind::Pi => {
-            // While an approval or question prompt is open, hold follow-ups in the hub queue
-            // so steering cannot race or dismiss the open prompt (e.g. Antigravity closes open prompts
-            // when a new `session/prompt` supersedes the turn).
-            if status == SessionStatus::WaitingPermission {
-                return false;
-            }
-            // Control and leading slash commands wait for the current turn to end (Pi's `steer` also
-            // rejects extension slash commands, which must go through `prompt`).
-            if text.trim_start().starts_with('/') {
-                return false;
-            }
-            // Kiro's `_session/steer` accepts plain text (`message: string`) only, not image blocks.
-            if tool == ToolKind::Kiro && (has_images || text.trim().is_empty()) {
-                return false;
-            }
-            true
-        }
-        ToolKind::Cursor | ToolKind::Opencode | ToolKind::Acp | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => false,
-    }
+    let settings = hub.settings.read().unwrap().clone();
+    hub.agents
+        .resolve_session(info, &settings)
+        .is_some_and(|agent| agent.supports_mid_turn_steer(info.status, text, has_images))
 }
 
 impl Hub {
@@ -191,20 +173,38 @@ impl Hub {
         let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
             || (info.status == SessionStatus::Starting
                 && info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()));
-        if info.tool == ToolKind::Cursor {
-            if let Some(res) = self.accounts.resolve(ToolKind::Cursor, info.account_id.as_deref()) {
-                if res.auth_kind == AccountAuthKind::Oauth {
-                    if let Err(e) = self.accounts.ensure_cursor_oauth_host_clean(&res.id) {
-                        self.remove_images(id, &refs);
-                        return Err(e);
-                    }
-                }
+        let settings_snap = self.settings.read().unwrap().clone();
+        if let Some(agent) = self.agents.resolve_session(&info, &settings_snap) {
+            if let Err(e) = agent.pre_send_check(self, &info) {
+                self.remove_images(id, &refs);
+                return Err(e);
             }
+        } else if let Some(aid) = info.agent_id() {
+            self.remove_images(id, &refs);
+            if let Some(slug) = aid.custom_acp_slug() {
+                let display = info.acp_agent_name.as_deref().unwrap_or(slug);
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "acp.agentNotFound",
+                    format!("Custom ACP agent not found: {display}"),
+                )
+                .param("name", display)
+                .into());
+            }
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "session.unknownTool",
+                format!("AI agent is not registered or was removed: {}", aid.as_str()),
+            )
+            .param("tool", aid.as_str())
+            .into());
         }
         if !busy && info.mode == SessionMode::Structured && self.running_tx(&rt).is_some() {
             // Turning computer use off reloads the tool here without its MCP entry.
             let desktop = info.computer_use && self.desktop.mcp_config(id).is_some();
-            let resolved = self.accounts.resolve(info.tool, info.account_id.as_deref());
+            let resolved = info
+                .agent_id()
+                .and_then(|aid| self.accounts.resolve(&aid, info.account_id.as_deref()));
             let expected = self.session_launch_fingerprint(&self.settings.read().unwrap(), &info, desktop, resolved.as_ref());
             if rt.proc.lock().unwrap().mcp_fingerprint != expected {
                 if let Err(e) = self.relaunch(&rt) {
@@ -217,7 +217,7 @@ impl Hub {
         let queue_empty = rt.queue.lock().unwrap().is_empty();
         let restart_pending = rt.proc.lock().unwrap().restart_pending;
         let pending_worktree = rt.turn.lock().unwrap().pending_enter_worktree.is_some();
-        let can_steer = supports_mid_turn_steer(info.tool, info.status, text, !refs.is_empty())
+        let can_steer = supports_mid_turn_steer(self, &info, text, !refs.is_empty())
             && !restart_pending
             && !pending_worktree;
         let steer = match delivery {
@@ -364,18 +364,19 @@ impl Hub {
         origin: Option<String>,
     ) -> std::result::Result<(), DeliverError> {
         let id = info.id.as_str();
-        let (is_control_slash, defer_handoff) = if info.tool == ToolKind::Codex {
-            let s = crate::adapters::codex::is_slash_command(text);
-            (s, s)
+        let settings_snap = self.settings.read().unwrap().clone();
+        let slash = if let Some(agent) = self.agents.resolve_session(info, &settings_snap) {
+            let is_skill = self.is_skill_invocation(rt, info, text);
+            agent.classify_slash_input(text, is_skill)
         } else {
-            let slash_cmd = leading_slash_token(text);
-            let leading_slash = slash_cmd.is_some();
-            let control = slash_cmd.is_some_and(|name| {
-                is_always_control_slash(name)
-                    || (is_meta_control_slash(name) && !self.is_skill_invocation(rt, info, text))
-            });
-            (control, leading_slash)
+            crate::agents::SlashDecision {
+                is_control_slash: false,
+                defer_handoff: false,
+                allow_handoff_on_compact: false,
+            }
         };
+        let is_control_slash = slash.is_control_slash;
+        let defer_handoff = slash.defer_handoff;
         let will_start_turn = info.mode == SessionMode::Structured
             && rt.info.lock().unwrap().turn.as_ref().map_or(true, |t| t.ended_at.is_some());
 
@@ -468,7 +469,7 @@ impl Hub {
                 }
             }
         }
-        let handoff = if defer_handoff && !(info.tool == ToolKind::Cursor && crate::adapters::acp::is_compact_command(text)) {
+        let handoff = if defer_handoff && !slash.allow_handoff_on_compact {
             None
         } else {
             rt.turn.lock().unwrap().pending_handoff.take()
@@ -492,7 +493,7 @@ impl Hub {
             && (info.parent_id.is_none() || info.side_chat)
             && info.bot.is_none()
             && info.review.is_none()
-            && crate::mcp::supported(info.tool)
+            && self.session_supports_mcp(&info)
         {
             let settings = self.settings.read().unwrap().clone();
             let (live_wt, title_empty) = {
@@ -939,7 +940,7 @@ impl Hub {
                         && info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()));
                 let restart_pending = rt.proc.lock().unwrap().restart_pending;
                 let pending_worktree = rt.turn.lock().unwrap().pending_enter_worktree.is_some();
-                let can_steer = supports_mid_turn_steer(info.tool, info.status, &item.text, !item.images.is_empty())
+                let can_steer = supports_mid_turn_steer(self, &info, &item.text, !item.images.is_empty())
                     && !restart_pending
                     && !pending_worktree;
                 if busy && self.running_tx(&rt).is_some() && !can_steer {
@@ -1068,13 +1069,13 @@ impl Hub {
                 h || p
             });
             rt.turn.lock().unwrap().failover_tried.clear();
-            let (tool, aid) = {
+            let (agent_id, aid) = {
                 let i = rt.info.lock().unwrap();
-                (i.tool, i.account_id.clone())
+                (i.agent_id(), i.account_id.clone())
             };
-            if let Some(aid) = aid {
-                if self.accounts.clear_limited_state(tool, &aid) {
-                    self.publish_accounts_updated(tool, None);
+            if let (Some(agent_id), Some(aid)) = (agent_id, aid) {
+                if self.accounts.clear_limited_state(&agent_id, &aid) {
+                    self.publish_accounts_updated(&agent_id, None);
                 }
             }
         }
@@ -1281,17 +1282,22 @@ impl Hub {
         let Some(rt) = self.alive(sid, gen) else {
             return;
         };
-        let tool = {
-            let mut tool = ToolKind::Claude;
+        let info_snap = {
+            let mut snap = None;
             self.persist_info_best_effort(&rt, |i| {
-                tool = i.tool;
+                snap = Some(i.clone());
                 let a = i.external_id.take().is_some();
                 let b = i.synced_users.take().is_some();
                 a || b
             });
-            tool
+            snap
         };
-        if matches!(tool, ToolKind::Claude | ToolKind::Codex) {
+        let settings_snap = self.settings.read().unwrap().clone();
+        if info_snap
+            .as_ref()
+            .and_then(|i| self.agents.resolve_session(i, &settings_snap))
+            .is_some_and(|a| a.needs_resume_fallback_digest())
+        {
             if rt.turn.lock().unwrap().pending_handoff.is_none() {
                 if let Some(digest) = self.handoff_digest(sid) {
                     let mut turn_rt = rt.turn.lock().unwrap();
@@ -1352,7 +1358,12 @@ impl Hub {
         {
             return None;
         }
-        if !matches!(info.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Pi) {
+        let settings_snap = self.settings.read().unwrap().clone();
+        if !self
+            .agents
+            .resolve_session(info, &settings_snap)
+            .is_some_and(|a| a.capabilities(&settings_snap).native_fork)
+        {
             return None;
         }
         let pid = info.parent_id.as_deref()?;

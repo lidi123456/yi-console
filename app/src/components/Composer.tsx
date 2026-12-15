@@ -1,7 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, hostSnippets, hostStatus, navigate, openNewSession, peekSession, sessionInfo, toast, useStore } from '../store';
+import { agentCapsOf, errorToast, hostAgents, hostSnippets, hostStatus, navigate, openNewSession, peekSession, sessionInfo, toast, useStore } from '../store';
 import {
   addComposerUpload,
   appendComposerText,
@@ -33,7 +33,7 @@ import {
 } from '../composerState';
 import { clearSession, openFilesInPanel, showChanges } from './SessionActions';
 import { isTauri, rpc } from '../transport';
-import { sessionToolLabel, type ImageRef, type SendDelivery, type SessionInfo, type SlashCommand, type Snippet } from '../types';
+import { agentCaps, isAiSession, sessionAgentId, sessionToolLabel, type ImageRef, type SendDelivery, type SessionInfo, type SlashCommand, type Snippet } from '../types';
 import { fuzzyScore, isMobile, toB64 as toB64Str } from '../util';
 import { DRAG_REF, extractDroppedEntries, isMobilePlatform, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
 import { computeCaretInsertion, type FocusIntent } from '../composerFocus';
@@ -279,11 +279,18 @@ async function setPermMode(hostId: string, info: SessionInfo, mode: string) {
   try {
     await rpc(hostId, 'session.setPermissionMode', { sessionId: info.id, mode });
     const busy = info.status === 'running' || info.status === 'waiting-permission';
-    if (mode === 'bypass' && info.tool === 'claude' && info.status !== 'exited' && info.status !== 'error') {
+    const restartPolicy = agentCapsOf(hostId, info).bypassRestart;
+    const prevBypass = (info.permissionMode || 'default') === 'bypass';
+    const willRestart =
+      (restartPolicy === 'onEnter' && mode === 'bypass' && !prevBypass) ||
+      (restartPolicy === 'onToggle' && (mode === 'bypass') !== prevBypass);
+    if (willRestart && info.status !== 'exited' && info.status !== 'error') {
+      const label = sessionToolLabel(info, hostStatus(hostId).hello?.acpAgents, hostAgents(hostId)) || info.tool;
+      const modeLabel = permLabel(mode);
       toast(
         busy
-          ? t('switchedToBypassAllClaude')
-          : t('switchedToBypassAllClaude2'),
+          ? t('switchedPermRestartAfterTurn', { mode: modeLabel, tool: label })
+          : t('switchedPermRestarted', { mode: modeLabel, tool: label }),
       );
     } else toast(t('permissionMode', { v: permLabel(mode) }));
   } catch (e) {
@@ -364,24 +371,17 @@ export function Composer({
   // On mobile, "+" first asks image or file: with accept=image/* the system opens the photo picker; only without accept does it open the file manager
   const imageInput = useRef<HTMLInputElement>(null);
 
+  const agentsList = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
+  const caps = useMemo(() => agentCaps(info, agentsList), [info, agentsList]);
   const running = info.status === 'running' || info.status === 'starting' || info.status === 'waiting-permission';
   const busy = info.status === 'running' || info.status === 'waiting-permission';
   const queued = info.queued ?? [];
-  // Claude / Codex steer mid-turn directly; ACP tools (Antigravity, Qoder, CodeBuddy, Kiro) steer while running
-  // (holding in the hub queue during waiting-permission, leading slash commands, or Kiro images); Cursor queues.
-  const acpSteerTool =
-    info.tool === 'antigravity' ||
-    info.tool === 'qoder' ||
-    info.tool === 'codebuddy' ||
-    info.tool === 'kiro' ||
-    info.tool === 'pi';
+  const sc = caps.midTurnSteer;
   const canSteer =
-    info.tool === 'claude' ||
-    info.tool === 'codex' ||
-    (acpSteerTool &&
-      info.status === 'running' &&
-      !text.trimStart().startsWith('/') &&
-      (info.tool !== 'kiro' || imgs.length === 0));
+    sc.supported &&
+    (info.status === 'running' || (info.status === 'waiting-permission' && sc.allowWhileWaitingPerm)) &&
+    (sc.allowSlash || !text.trimStart().startsWith('/')) &&
+    (sc.allowImages || imgs.length === 0);
   const steer = queued.length === 0 && canSteer;
   const histIdxRef = useRef(-1);
   const histDraftRef = useRef('');
@@ -561,7 +561,7 @@ export function Composer({
   const clearSlash = () => replaceTrigger('');
 
   const isBotMain = info.bot?.role === 'bot';
-  const canSideChat = info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && info.tool !== 'browser' && !info.sideChat && !isBotMain;
+  const canSideChat = info.mode === 'structured' && isAiSession(info) && !info.sideChat && !isBotMain;
   const hostSessions = useStore((s) => s.sessions[hostId]);
   const sideChats = useMemo(
     () => (hostSessions ? hostSessions.filter((x) => x.parentId === info.id && x.sideChat) : []),
@@ -647,6 +647,7 @@ export function Composer({
                 sessionId: info.id,
                 role: 'ref',
                 title: info.title,
+                agent: sessionAgentId(info) ?? info.tool,
                 tool: info.tool,
               }).catch(() => {});
             } catch (err) {
@@ -688,7 +689,7 @@ export function Composer({
         : []),
       { key: 'b-model', label: 'model', desc: t('switchModel'), group: 'Yi Console', icon: 'chat', apply: () => (clearSlash(), window.dispatchEvent(new CustomEvent(OPEN_MODEL, { detail: { sessionId: info.id } }))) },
       { key: 'b-mode', label: 'mode', desc: t('permissionModeCurrent', { v: permLabel(info.permissionMode) }), group: 'Yi Console', icon: 'shield', apply: () => (clearSlash(), setPermOpen(true)) },
-      ...permModes(info.tool, info.mode).map(([id, label, desc]) => ({
+      ...permModes(info, info.mode, agentsList).map(([id, label, desc]) => ({
         key: `b-mode-${id}`,
         label: `mode ${id}`,
         desc: `${label}${tUtil('colonSep')}${desc}`,
@@ -696,7 +697,7 @@ export function Composer({
         icon: 'shield',
         apply: () => (clearSlash(), setPermMode(hostId, info, id)),
       })),
-      ...(!compact && !isBotMain && info.tool === 'codex'
+      ...(!compact && !isBotMain && caps.slashCommands.supportsBuiltinReview
         ? [{ key: 'b-diff', label: 'diff', desc: t('viewWorkspaceChangesSameAs'), group: 'Yi Console', icon: 'edit' as const, apply: () => (clearSlash(), showChanges(hostId, info.id)) }]
         : []),
       ...(!compact && !isBotMain
@@ -720,7 +721,7 @@ export function Composer({
           ]
         : []),
     ];
-    const insertIdx = Math.max(0, builtin.findIndex((b) => b.key === 'b-model') + 2 + permModes(info.tool, info.mode).length);
+    const insertIdx = Math.max(0, builtin.findIndex((b) => b.key === 'b-model') + 2 + permModes(info, info.mode, agentsList).length);
     if (info.mode !== 'terminal')
       builtin.splice(insertIdx, 0, {
         key: 'b-compact',
@@ -768,7 +769,7 @@ export function Composer({
       .sort((a, b) => b.s - a.s)
       .map((x) => x.it);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [popOpen, trigger, files, noteHits, commands, snippets, info.permissionMode, running, lang, canSideChat, sideChats, refSessions]);
+  }, [popOpen, trigger, files, noteHits, commands, snippets, info.permissionMode, info.mode, agentsList, running, lang, canSideChat, sideChats, refSessions]);
 
   useEffect(() => {
     popNavMode.current = 'key';
@@ -1022,7 +1023,8 @@ export function Composer({
     flushPendingImeToStore(from);
     const curSnap = getComposerSnapshot(from);
     const curInfo = sessionInfo(hId, sid) ?? fallbackInfo;
-    const canSide = curInfo.mode === 'structured' && curInfo.tool !== 'shell' && curInfo.tool !== 'files' && curInfo.tool !== 'browser' && !curInfo.sideChat;
+    const curCaps = agentCapsOf(hId, curInfo);
+    const canSide = curInfo.mode === 'structured' && isAiSession(curInfo) && !curInfo.sideChat;
     const trimmed = curSnap.text.trim();
     const curImgs = curSnap.imgs;
     let curRefs = curSnap.refs;
@@ -1099,10 +1101,9 @@ export function Composer({
       // sync blocks cleanly; non-Codex tools keep leading `/` at byte 0 by deferring sync blocks to the next message).
       const firstTok = trimmed.split(/\s+/, 1)[0] ?? '';
       const isContextResetSlash = firstTok === '/compact' || firstTok === '/clear';
-      const isSlash =
-        curInfo.tool === 'codex'
-          ? /^\/(?:compact|review|init)$/.test(firstTok)
-          : trimmed.startsWith('/');
+      const isSlash = !curCaps.slashCommands.skillAtZero
+        ? /^\/(?:compact|review|init)$/.test(firstTok)
+        : trimmed.startsWith('/');
       const isBotChat =
         curInfo.bot?.role === 'bot' &&
         !!curInfo.bot.botId &&
@@ -1185,7 +1186,7 @@ export function Composer({
   };
 
   const cyclePerm = () => {
-    setPermMode(hostId, info, nextPerm(info.tool, info.mode, info.permissionMode));
+    setPermMode(hostId, info, nextPerm(sessionAgentId(info) ?? info.tool, info.mode, info.permissionMode, agentsList));
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1594,7 +1595,8 @@ export function Composer({
             }}
           />
           <PermPicker
-            tool={info.tool}
+            tool={sessionAgentId(info) ?? info.tool}
+            agents={agentsList}
             mode={info.mode}
             value={info.permissionMode}
             onChange={(m) => setPermMode(hostId, info, m)}

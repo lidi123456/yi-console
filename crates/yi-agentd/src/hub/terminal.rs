@@ -31,7 +31,9 @@ pub(super) async fn start_when_sized(mut spec: StartSpec, em: Emitter, mut rx: m
             }
         }
     });
-    adapters::start(spec, em, rx2);
+    let agents = em.hub.agents.clone();
+    let settings = em.hub.settings.read().unwrap().clone();
+    adapters::start_with_registry(&agents, &settings, spec, em, rx2);
 }
 
 impl Hub {
@@ -45,12 +47,18 @@ impl Hub {
     pub async fn guess_terminal_session(&self, id: &str) {
         let Ok(rt) = self.get(id) else { return };
         let info = rt.info.lock().unwrap().clone();
-        if info.mode != SessionMode::Terminal
-            || !matches!(
-                info.tool,
-                ToolKind::Codex | ToolKind::Cursor | ToolKind::Kiro | ToolKind::Antigravity | ToolKind::Opencode
-            )
-        {
+        if info.mode != SessionMode::Terminal {
+            return;
+        }
+        let settings = self.settings.read().unwrap().clone();
+        let Some(agent) = self.agents.resolve_session(&info, &settings) else {
+            return;
+        };
+        let Some(term) = agent.terminal() else {
+            return;
+        };
+        let strategy = term.tracking_strategy();
+        if strategy == crate::agents::TerminalTrackingStrategy::None {
             return;
         }
         let own_runs = rt.proc.lock().unwrap().runs.clone();
@@ -66,7 +74,7 @@ impl Hub {
             if let Some(e) = &i.external_id {
                 taken.insert(e.clone());
             }
-            if i.tool == info.tool && i.mode == SessionMode::Terminal {
+            if i.agent_id() == info.agent_id() && i.mode == SessionMode::Terminal {
                 others.extend(r.proc.lock().unwrap().runs.iter().map(|run| RunRef {
                     sid: i.id.clone(),
                     cwd: norm_cwd(&i.cwd),
@@ -74,37 +82,22 @@ impl Hub {
                 }));
             }
         }
-        let pick = if matches!(info.tool, ToolKind::Cursor | ToolKind::Antigravity | ToolKind::Opencode) || own_runs.is_empty() {
+        let pick = if strategy == crate::agents::TerminalTrackingStrategy::NewestInDir || own_runs.is_empty() {
             if info.external_id.is_some() {
                 return;
             }
             self.newest_in_dir(&info, &taken).await
         } else {
-            let cwd = norm_cwd(&info.cwd);
-            let mine: Vec<RunRef> =
-                own_runs.iter().map(|run| RunRef { sid: info.id.clone(), cwd: cwd.clone(), run: run.clone() }).collect();
-            let owned: Vec<crate::history::TermCandidate> = if info.tool == ToolKind::Codex {
-                let since = own_runs.iter().map(|r| r.start).min().unwrap_or(0) - 60_000;
-                let cands = tokio::task::spawn_blocking(move || crate::history::codex_term_candidates(since))
-                    .await
-                    .unwrap_or_default();
-                let all: Vec<RunRef> = mine.into_iter().chain(others).collect();
-                let owners = codex_owners(&all, &cands);
-                cands.into_iter().filter(|c| owners.get(&c.id) == Some(&info.id)).collect()
-            } else {
-                let pids: HashSet<u32> = own_runs.iter().flat_map(|r| r.pids.iter().copied()).collect();
-                if pids.is_empty() {
-                    return;
-                }
-                let cands = tokio::task::spawn_blocking(move || crate::history::kiro_term_candidates(&pids))
-                    .await
-                    .unwrap_or_default();
-                kiro_owned(&mine, &cands)
+            let ctx = crate::agents::TerminalMatchContext {
+                info: &info,
+                own_runs: &own_runs,
+                other_runs: &others,
+                taken: &taken,
             };
-            owned.into_iter().filter(|c| !taken.contains(&c.id)).max_by_key(|c| c.updated).map(|c| c.id)
+            term.match_terminal_session(ctx).await
         };
         if let Some(ext) = pick.filter(|e| info.external_id.as_deref() != Some(e.as_str())) {
-            crate::info!("terminal session {id} matched {} session {ext} (was {:?})", info.tool.as_str(), info.external_id);
+            crate::info!("terminal session {id} matched {} session {ext} (was {:?})", info.session_kind_str(), info.external_id);
             self.set_external_id(id, &ext);
         }
     }
@@ -112,7 +105,14 @@ impl Hub {
     /// The old rule: newest tool session in the same directory, used since this session was created and not claimed elsewhere
     async fn newest_in_dir(&self, info: &SessionInfo, taken: &HashSet<String>) -> Option<String> {
         let settings = self.settings.read().unwrap().clone();
-        let list = crate::history::list(Some(info.tool), &settings, Some(&self.accounts)).await;
+        let list = crate::history::list_with_registry(
+            info.agent_id(),
+            Some(info.tool),
+            &self.agents,
+            &settings,
+            Some(&self.accounts),
+        )
+        .await;
         let cwd = norm_cwd(&info.cwd);
         list.into_iter()
             .filter(|h| norm_cwd(&h.cwd) == cwd && h.updated_at >= info.created_at - 10_000 && !taken.contains(&h.id))
@@ -120,8 +120,9 @@ impl Hub {
             .map(|h| h.id)
     }
 
-    /// Every minute: keep the tool session id of running Codex / Kiro terminal sessions current
+    /// Every minute: keep the external session id of running process-tracked terminal sessions current.
     pub async fn track_terminal_sessions(&self) {
+        let settings = self.settings.read().unwrap().clone();
         let ids: Vec<String> = self
             .sessions
             .lock()
@@ -130,7 +131,13 @@ impl Hub {
             .filter(|rt| self.running_tx(rt).is_some())
             .filter_map(|rt| {
                 let i = rt.info.lock().unwrap();
-                (i.mode == SessionMode::Terminal && matches!(i.tool, ToolKind::Codex | ToolKind::Kiro)).then(|| i.id.clone())
+                let tracked = i.mode == SessionMode::Terminal
+                    && self
+                        .agents
+                        .resolve_session(&i, &settings)
+                        .and_then(|a| a.terminal().map(|t| t.tracking_strategy()))
+                        == Some(crate::agents::TerminalTrackingStrategy::ProcessOwned);
+                tracked.then(|| i.id.clone())
             })
             .collect();
         for id in ids {
@@ -149,26 +156,25 @@ impl Hub {
 }
 
 /// Directory key for matching: separators unified, no trailing slash, case-insensitive
-pub(super) fn norm_cwd(p: &str) -> String {
+pub(crate) fn norm_cwd(p: &str) -> String {
     p.trim_start_matches(r"\\?\").replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
 /// A terminal run with the session it belongs to
 #[derive(Debug, Clone)]
 pub(crate) struct RunRef {
-    pub(super) sid: String,
-    pub(super) cwd: String,
-    pub(super) run: TermRun,
+    pub(crate) sid: String,
+    pub(crate) cwd: String,
+    pub(crate) run: TermRun,
 }
 
-/// How long after our launch the Codex TUI writes its session_meta (measured 2-4 s on Windows, plus the wait for the first resize)
-const CODEX_START_WINDOW: i64 = 30_000;
+/// Window after launch within which a fresh terminal session creates its initial external log file.
+const START_WINDOW_MS: i64 = 30_000;
 
-/// Codex: which Yi session created each rollout (candidate id -> session id). A rollout's creation time falls inside a
-/// run of exactly one process in that directory, or right after the start of exactly one run that hasn't been given its
-/// startup session yet (each fresh TUI creates one at startup; `codex resume` runs create none). Anything ambiguous,
-/// such as two sessions launched in the same directory within the window, stays unassigned
-pub(crate) fn codex_owners(runs: &[RunRef], cands: &[crate::history::TermCandidate]) -> HashMap<String, String> {
+/// Match candidate external sessions to owning Yi sessions by process run start/end window.
+/// A candidate's creation time falls inside a run of exactly one process in that directory, or right after
+/// the start of exactly one fresh run that hasn't claimed its startup session yet. Ambiguous candidates stay unassigned.
+pub(crate) fn match_runs_by_start_window(runs: &[RunRef], cands: &[crate::history::TermCandidate]) -> HashMap<String, String> {
     let mut cands: Vec<&crate::history::TermCandidate> = cands.iter().collect();
     cands.sort_by_key(|c| c.started);
     let mut started: HashSet<usize> = (0..runs.len()).filter(|&i| runs[i].run.resumed).collect();
@@ -184,7 +190,7 @@ pub(crate) fn codex_owners(runs: &[RunRef], cands: &[crate::history::TermCandida
         let fresh: Vec<usize> = running
             .iter()
             .copied()
-            .filter(|&i| !started.contains(&i) && c.started - runs[i].run.start <= CODEX_START_WINDOW)
+            .filter(|&i| !started.contains(&i) && c.started - runs[i].run.start <= START_WINDOW_MS)
             .collect();
         let owner = match fresh.as_slice() {
             [i] => {
@@ -204,8 +210,8 @@ pub(crate) fn codex_owners(runs: &[RunRef], cands: &[crate::history::TermCandida
     out
 }
 
-/// Kiro: sessions whose .lock pid was in one of these runs' process trees while the run was alive
-pub(crate) fn kiro_owned(runs: &[RunRef], cands: &[crate::history::TermCandidate]) -> Vec<crate::history::TermCandidate> {
+/// Match candidate external sessions whose lock PID was observed in one of these runs' process trees while alive.
+pub(crate) fn match_runs_by_pid_lock(runs: &[RunRef], cands: &[crate::history::TermCandidate]) -> Vec<crate::history::TermCandidate> {
     cands
         .iter()
         .filter(|c| {

@@ -1,35 +1,36 @@
-# Adding a new AI coding tool
+# Adding a new AI Agent
 
-中文：[接入新的 AI 编码工具](adding-a-tool.md)
+中文：[接入新的 AI Agent](adding-a-tool.md)
 
-This document lists what it takes to integrate a new tool (say Gemini CLI or OpenCode) so that it works the same way as the existing Claude Code, Codex, Cursor, Kiro, Qoder and CodeBuddy integrations.
+This document lists what it takes to integrate a new AI Agent (say Gemini CLI, OpenCode, or a custom ACP agent) so that it works the same way as the existing Claude Code, Codex, Cursor, Kiro, Qoder, CodeBuddy, Antigravity, OpenCode, and Pi integrations.
 
-Each item says **what to do**, **where to change it** and **which tool to use as a reference**. Capabilities the tool itself lacks don't have to be forced, but the UI must reflect that: either don't offer the entry point, or show a clear message. Nothing should silently do nothing or fail with an incomprehensible error. Go through the acceptance checklist at the end item by item.
+The engine is built around the **`AiAgent` trait + declarative capabilities (`AgentCapabilities` / `AgentAuthSchema`) + `AgentRegistry`**: neither `hub/`, `server.rs`, nor the shared ACP loop (`adapters/acp/{mod.rs,dispatch.rs}`) branches on concrete agents, and the frontend reads `HelloResult.agents` dynamically. Capabilities the agent lacks simply stay `false`/omitted in `capabilities()` so the UI omits entry points or shows clear guidance. Go through the acceptance checklist at the end item by item.
 
 ## 0. Choose the integration method
 
-| What the tool offers | Approach | Reference |
+| What the agent offers | Approach | Reference |
 |---|---|---|
-| ACP (Agent Client Protocol, `xxx acp` / `xxx --acp`) | **Preferred.** Reuse `crates/yi-agentd/src/adapters/acp.rs` and add only the tool-specific parts | Kiro, Qoder, CodeBuddy, Cursor |
-| Its own structured protocol (stream-json, a JSON-RPC app-server, etc.) | Write a new adapter under `adapters/` | `claude.rs` (stream-json), `codex.rs` (app-server) |
-| Only an interactive UI | Terminal mode only, via `adapters/pty.rs` | `shell` |
+| Any standard ACP CLI (no Rust code needed) | Configure directly in Host Settings → Custom ACP Agents (`acp:<slug>`) | `acpPresets.ts`, `agents/custom_acp/` |
+| Built-in ACP (Agent Client Protocol, `xxx acp` / `xxx --acp`) | **Preferred.** Implement `AiAgent` under `crates/yi-agentd/src/agents/<name>/` and `AcpDialect` under `adapters/acp/<name>.rs` (or `adapters/acp/dialect.rs`) to reuse `adapters/acp/{mod.rs,dispatch.rs}` | `cursor`, `kiro`, `qoder`, `codebuddy` (in `dialect.rs`), `antigravity`, `opencode` |
+| Its own structured protocol (stream-json, a JSON-RPC app-server, etc.) | Write a standalone adapter under `crates/yi-agentd/src/agents/<name>/adapter.rs` and implement `AiAgent` | `agents/claude/`, `agents/codex/`, `agents/pi/` |
+| Only an interactive UI | Terminal mode only (implement `AgentTerminal`) | `adapters/pty.rs` |
 
-A tool usually needs both modes: **chat mode** (structured; Yi Console draws the UI) and **terminal mode** (the tool's own UI running in tmux / a pseudo-terminal). Switching between the two must **continue the same tool session**.
+A built-in agent usually needs both modes: **chat mode** (structured; Yi Console draws the UI) and **terminal mode** (the agent's own UI running in tmux / a pseudo-terminal). Switching between the two must **continue the same session**.
 
 ## 1. Basic registration (required)
 
 | What | Where |
 |---|---|
-| Tool enum: add a `ToolKind` variant and update `ALL` and `as_str()` | `crates/proto/src/lib.rs` |
-| Frontend type and display name: the `ToolKind` union type and `TOOL_LABEL` | `app/src/types.ts` |
-| Display name in daemon messages | the match in `crates/yi-agentd/src/hub.rs` that returns "Claude Code", "Kiro", etc. |
-| Executable names (tried in order) and common install directories per platform (`%LOCALAPPDATA%` on Windows, the npm global directory, etc.) | `binary_names`, `resolve` and `detect` in `crates/yi-agentd/src/tools.rs` |
-| Arguments for entering ACP (subcommand or flag) | `acp_arg` in `acp.rs` |
-| Tool badge (the official logo, inlined as code, with source and license noted) | `ToolBadge` in `app/src/components/Icon.tsx` |
-| Tool color `--c-<tool>` (check both light and dark) | `app/src/styles/tokens.css` |
-| Tool list in system settings (path, extra arguments) | `app/src/components/SettingsView.tsx` |
-| Tool lists on the history and usage pages | `HISTORY_TOOLS` in `HistoryView.tsx`; colors and `QUOTA_TOOLS` in `StatsView.tsx` |
-| Display names correct in both the Chinese and English UI | add the strings to `app/src/locales/zh/*.json` and `en/*.json`, use them with `getT()` |
+| Vertical agent module: implement `AiAgent` (`id`, `display_name`, `capabilities()`, `detect_info()`, `start_structured()`, `pre_send_check()`, `native_statusline()`, etc.) plus any optional domain sub-traits (`AgentModelPolicy`, `AgentTerminal`, `AgentHistory`, `AgentProbe`, `AgentAccountDriver` (with `auth_schema()`), `AgentProviderAuth`, `AgentSkills`, `AgentStatsSource`, `AgentSubagentLog`), and register it in `AgentRegistry::new(...)` | `crates/yi-agentd/src/agents/<name>/mod.rs`, `crates/yi-agentd/src/agents/mod.rs` |
+| If v1 protocol compatibility is needed: add a `ToolKind` variant + `AgentId` mapping and add v1 capability/auth synthesis | `crates/proto/src/lib.rs`, `crates/proto/src/agent.rs`, `crates/client/src/compat.rs` |
+| Executable names (tried in order) and common install directories per platform (`%LOCALAPPDATA%` on Windows, the npm global directory, etc.) | `agents/<name>/mod.rs` and `crates/yi-agentd/src/tools.rs` |
+| ACP dialect (launch args, env overrides, startup timeout, background polling, steering, and JSON-RPC hooks) | `crates/yi-agentd/src/adapters/acp/<name>.rs` or `adapters/acp/dialect.rs` (`impl AcpDialect`) |
+| Frontend offline fallback capabilities and display label (overridden by `hello.agents` once connected to a v2 daemon) | `app/src/types.ts` (`TOOL_LABEL`, `defaultCapabilitiesFor`) |
+| Agent badge (the official logo, inlined as code, with source and license noted) | `ToolBadge` in `app/src/components/Icon.tsx` |
+| Agent color `--c-<agent>` (paired light and dark tokens; verified by `styles-layers.test.mjs`) | `app/src/styles/tokens.css` |
+| Bilingual UI copy (keep existing `errors.json` keys and `{{tool}}` placeholders intact) | `app/src/locales/{zh,en}/*.json` (verified by `npm run i18n:check`) |
+
+> Permission modes, terminal/effort/offline-history/account/provider-auth/quota/usage-source/update capabilities are declared by `AiAgent::capabilities()` and `AgentAccountDriver::auth_schema()` and published via `hello.agents`. Do **not** add concrete agent branches to `hub/`, `server.rs`, `adapters/acp/{mod.rs,dispatch.rs}`, `SettingsView`, `HistoryView`, `StatsView`, or `perm.ts`.
 
 ## 2. Chat mode (the adapter)
 
@@ -42,13 +43,13 @@ An adapter is a tokio task that owns the tool's child process: it receives `Adap
 | `Send(Prompt)` | Send one turn of user input. With images: inline them if the tool supports it (for ACP, check `promptCapabilities.image`); otherwise return a clear error |
 | `Interrupt` | Interrupt the current turn (`session/cancel` in ACP); a `TurnEnd` must follow |
 | `SetModel` | Switch model, effective next turn (`session/set_model` in ACP). On failure emit an `Error`, so the UI isn't stuck on "switching" |
-| `SetPermissionMode` | Switch while running if possible (`session/set_mode` in ACP). If that's impossible, have the hub restart the process (see Claude switching to allow-all) |
-| `SetEffort` | Thinking level. Only Claude and Codex support it today; if the new tool does, also lift the restriction in `Hub::set_effort` |
+| `SetPermissionMode` | Switch while running if possible (`session/set_mode` in ACP). If a restart is required, declare `capabilities().bypass_restart` (`OnEnter` / `OnToggle`) so the hub restarts the process automatically |
+| `SetEffort` | Thinking level. Declare `capabilities().effort = true` and `Hub::set_effort` enables it automatically—no hub branch needed |
 | `Permission` | Answer an approval or a question (see 2.4) |
 | `StopTask` | Stop a background task (only if the tool has background tasks) |
 | `Kill` | End the process; emit nothing afterwards |
 
-### 2.2 Events and state to emit (`Emitter`, defined in `hub.rs`)
+### 2.2 Events and state to emit (`Emitter`, defined in `hub/emit.rs`)
 
 | Method / event | When |
 |---|---|
@@ -74,22 +75,22 @@ An adapter is a tokio task that owns the tool's child process: it receives `Adap
 
 - **When `StartSpec.resume` is set, continue the existing session** (`session/load` in ACP).
 - **When `StartSpec.replay` is true, record the history the tool replays into the event log** (sessions imported from tool history); when false, drop everything replayed, or it would be duplicated.
-- **`replay_skip`**: when switching from terminal back to chat mode, only record what comes after the first N user messages. See the `replay_users` counter in `acp.rs`.
+- **`replay_skip`**: when switching from terminal back to chat mode, only record what comes after the first N user messages. See the `replay_users` counter in `adapters/acp/mod.rs` and `dispatch.rs`.
 - **When the tool can't find the session** (created and exited without anything said, so the tool never saved it), start a new one instead of getting stuck on an error. See `is_missing_session`.
 - **When the session is held by another process**, say who holds it. See Kiro's `kiro_lock_holder`.
-- **If the tool's session files can be read offline** (Claude, Codex), import them directly when the session is created instead of relying on replay. In that case, add the new tool everywhere `hub.rs` checks `offline`.
+- **If the agent's session files can be read offline** (Claude, Codex, Qoder, OpenCode, Pi), set `capabilities().history.local_readable = true` and implement `AgentHistory::read_offline` (plus `read_limited` if needed); the hub imports them directly on session creation without any concrete agent branch in `hub/`.
 
 ### 2.4 Approvals and questions
 
-- Permission modes are normalized to `default / acceptEdits / auto / plan / bypass`; only expose the ones the tool really supports. **Two places must stay in sync**: `permission_modes(tool, mode)` in `hub.rs` and `permModes` in `app/src/perm.ts`, each written for both modes.
+- Permission modes are normalized to `default / acceptEdits / auto / plan / bypass`; only expose the ones the agent really supports by declaring `permission_modes` (for both chat and terminal) in `AiAgent::capabilities()`. `app/src/perm.ts` renders directly from `AgentCapabilities.permissionModes` (keep offline fallbacks in `app/src/types.ts` and v1 synthesis in `crates/client/src/compat.rs` in sync).
 - Approval requests become `PermissionRequest`, keeping the option ids the tool provides. When auto-approving, prefer "allow once" and avoid options that change the tool's own mode (Qoder's "allow for this session" switches it to acceptEdits).
 - Questions from the tool to the user go the same way: `PermissionRequest` carries `questions`, with options fixed to `answer` / `skip`. See Claude's AskUserQuestion and Cursor's `cursor/ask_question`. Tools without a question mechanism that just ask in their reply text (Kiro) can be recognized in the frontend and given a clickable card (`ChatView.tsx`).
 
 ### 2.5 Sending while the AI is replying
 
 `session.send` with `queue: true`:
-- If the tool supports injecting messages mid-turn (Claude via stdin, Codex via `turn/steer`), hand it over directly and add the new tool to the `steer` check in `hub.rs`.
-- If not, do nothing: the hub queues the message and sends it after the turn ends.
+- If the agent supports injecting messages mid-turn (Claude via stdin, Codex via `turn/steer`, or `AcpDialect::supports_mid_turn_steer` / `send_mid_turn_steer`), declare `capabilities().mid_turn_steer` (`SteerCapability`, including `allow_slash`, `allow_images`, `allow_while_waiting_perm`) and the hub + UI enable it automatically without any `hub/` branch.
+- Otherwise leave `SteerCapability::default()`: the hub queues the message and sends it after the turn ends.
 
 ### 2.6 Task lists
 
@@ -102,61 +103,62 @@ If the tool has todos / plans:
 - **Unified `/` UX**: All tools surface built-in, project, and user skills inside the composer's `/` menu under a dedicated "Skills" group (`kind: "skill"`), inserting `/<skill-name> ` so users never need tool-specific prefixes (`$`, `@`, etc.).
 - **Reporting & classification**:
   - Prefer reading commands and skills directly from the tool's protocol (`available_commands_update` in ACP; parse `_meta.type == "skill"` and `_meta.source` as CodeBuddy does, description suffix tags as Cursor does, or dedicated RPCs like Codex `skills/list` / `skills/changed`).
-  - When a tool omits skills from its ACP notification (e.g. Kiro's `_kiro.dev/commands/available`) or when a session is still cold (process not started), register the tool's repo and user `SKILL.md` locations in `crates/yi-agentd/src/skills.rs`: this powers zero-latency cold-session skill listing and lets `classify_commands` separate skills from commands when the protocol provides no metadata.
-- **Per-repo and per-account command cache**: `Hub::tool_commands` (`command_cache_key`) caches command lists per `(tool, cwd, account_id)` so one repository or account never leaks skills into another; tools with a dedicated discovery RPC can also probe cold sessions on demand via `session_commands_async` (see Codex).
-- **Host skills under isolated accounts**: If a tool isolates multi-account runs with its own config directory env var (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QODER_CONFIG_DIR`), keep host user skills accessible—either through a protocol extra-root API (`skills/extraRoots/set` in Codex) or by safely linking host `skills` / `commands` directories (Unix symlink / Windows junction) and unlinking them before deleting the account profile (`sync_host_skill_links` / `unlink_dir_link` in `accounts.rs`).
+  - When an agent omits skills from its ACP notification (e.g. Kiro's `_kiro.dev/commands/available`) or when a session is still cold (process not started), implement `AgentSkills` in `agents/<name>/mod.rs` (reusing scanning/classification helpers in `crates/yi-agentd/src/skills.rs`): this powers zero-latency cold-session skill listing and lets `classify_commands` separate skills from commands when the protocol provides no metadata.
+- **Per-repo and per-account command cache**: `Hub::tool_commands` (`command_cache_key`) caches command lists per `(agent_id, cwd, scope)` so one repository, account, or custom ACP instance never leaks skills into another; agents with a dedicated discovery RPC can also implement `AgentProbe::has_cold_commands_probe` / `probe_cold_commands` for on-demand cold-session probing (see Codex).
+- **Host skills under isolated accounts**: If an agent isolates multi-account runs with its own config directory env var (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QODER_CONFIG_DIR`), keep host user skills accessible—either through a protocol extra-root API (`skills/extraRoots/set` in Codex) or in `agents/<name>/accounts.rs` by safely linking host `skills` / `commands` directories via `sync_host_skill_links` / `unlink_dir_link` in `accounts.rs`.
 - **Turn semantics (control slash commands vs. skills)**:
   - Control commands (`/clear`, `/compact`, `/review`, `/init`, etc.) skip Git checkpoints, temporary worktree auto-rename, and Bot routing (`bots.send`).
-  - `/<skill>` prompts are work turns: once recognized by `deliver.rs` (`is_skill_invocation`), they keep Git checkpoints and worktree auto-rename. Tools that natively require `/` at character 0 (Claude, ACP tools) defer both `pending_handoff` and Bot sync blocks (`Composer.tsx`, `bots::send_owner_message`) until the next ordinary message so `/` stays at index 0; tools with another trigger syntax (Codex) route `/<skill>` through `bots.send`, skip wrapper blocks in `handoff_body_start`, and rewrite it to `$<skill>` + `UserInput::Skill`.
+  - `/<skill>` prompts are work turns: once recognized by `deliver.rs` (`is_skill_invocation`), they keep Git checkpoints and worktree auto-rename. Agents that natively require `/` at character 0 declare `capabilities().slash_commands.skill_at_zero = true` so `pending_handoff` and Bot sync blocks (`Composer.tsx`, `bots::send_owner_message`) defer until the next ordinary message; agents with another trigger syntax (Codex) set it to `false`, route `/<skill>` through `bots.send`, skip wrapper blocks in `handoff_body_start`, and rewrite it to `$<skill>` + `UserInput::Skill`.
 - `/clear` is handled by the hub (events cleared, `external_id` reset, a new session next time); adapters don't need to do anything.
-- `/compact` is equivalent to sending a `/compact` message. If the tool doesn't understand `/` commands, translate it to the matching API in the adapter (see `start_turn` in `codex.rs`). If the tool reports compaction events, convert them to `EventBody::Compact`; if not, keep the user bubble and note it in `docs/internals/tools.md`.
+- `/compact` is equivalent to sending a `/compact` message. If the agent doesn't understand `/` commands, translate it to the matching API in the adapter (see `start_turn` in `agents/codex/adapter.rs`). Emit `EventBody::Compact` when compaction events are available; declare bubble-hiding and idle-compact support via `capabilities().compact` and note any quirks in `docs/internals/tools.md`.
 
 ### 2.8 Error messages
 
-- Not logged in: show the login command to run on that machine. See `login_hint` in `acp.rs` and add the new tool's command.
-- Tools that don't report failures as JSON-RPC errors (CodeBuddy uses `stopReason: refusal` + `_meta`) need the error extracted explicitly. See `meta_error`.
-- When the tool only says something like "Internal error", try to find the real cause (session held elsewhere, session not found, version too old).
-- Daemon error messages are written in Chinese and translated for the English UI in `app/src/i18n.ts`.
+- Not logged in: provide the login command to run on that machine via `AcpDialect::login_command` / `format_auth_error` (or `AgentInfo.login_hint`).
+- Agents that don't report failures as JSON-RPC errors (CodeBuddy uses `stopReason: refusal` + `_meta`) extract the error explicitly inside their `AcpDialect` (see `CodebuddyDialect`'s `meta_error`).
+- When the agent only says something like "Internal error", try to find the real cause (session held elsewhere, session not found, version too old).
+- Daemon runtime logs and fallback messages are in English; user-facing errors and system notices carry structured `key` + `params` (`ErrorDetail` / `EventBody`) mapped to bilingual UI copy via `app/src/locales/{en,zh}/errors.json`.
 
 ### 2.9 Images in replies
 
 Chat mode should tell the model "reference absolute paths on the host as Markdown images in replies and the client will display them":
 - The content is `adapters::IMAGE_HINT`.
-- If the tool has a system prompt entry point, pass it there: Claude uses `--append-system-prompt`, Codex uses `developerInstructions`.
+- If the agent has a system prompt entry point, pass it there: Claude uses `--append-system-prompt`, Codex uses `developerInstructions`.
 - If it has none, skip it for now and note that in `docs/internals/tools.md`.
 
 ## 3. Terminal mode
 
 | What | Where / notes |
 |---|---|
-| Launch arguments for the interactive UI: resuming (`--resume` and the like), pinning a session id, model, flags for each permission mode | `interactive_args` in `adapters/pty.rs` |
-| Whether a session id can be pinned on first launch (`--session-id` for Claude, Qoder, CodeBuddy). If so, add the tool to `history::pins_session_id` and implement `tool_session_exists` | `crates/yi-agentd/src/history.rs` |
-| If the id can't be pinned, `Hub::guess_terminal_session` looks in the tool's history for the newest session in the same directory, used after this session was created and not claimed by another session | `hub.rs` (currently Codex, Cursor, Kiro) |
-| If chat and terminal mode store sessions separately, copy them across on switch (Cursor's `cursor_handoff`) | `history.rs` |
-| If the session stays held by the tool's background service after exit so chat mode can't continue it, add the matching flag (Codex's `--no-daemon`) | `tools.rs`, `spec_for` in `hub.rs` |
-| The command copied by "Continue in terminal" | `app/src/components/SessionActions.ts` |
-| Permission modes in terminal mode | same as 2.4, keep both places in sync |
+| Launch arguments and permission flags for the interactive UI: implement `AgentTerminal` (`interactive_args`, `pins_session_id`, etc.) in `agents/<name>/mod.rs` and set `capabilities().terminal = true` | `agents/<name>/mod.rs`, `adapters/pty.rs` |
+| Whether a session id can be pinned on first launch (`--session-id` for Claude, Qoder, CodeBuddy): return `true` from `AgentTerminal::pins_session_id()` and implement `AgentHistory::session_exists` | `agents/<name>/mod.rs` |
+| If the id can't be pinned, `Hub::guess_terminal_session` uses `AgentHistory::list_history` automatically to pick the newest unclaimed session in the same directory created after this session | `hub/terminal.rs` (no per-agent branch needed) |
+| If chat and terminal mode store sessions separately, migrate them in `AgentHistory::on_mode_switch` (see Cursor's `cursor_handoff`) | `agents/<name>/mod.rs` |
+| If the session stays held by a background service after exit so chat mode can't continue it, pass the flag via `AiAgent::prepare_launch` (see Codex's `--no-daemon`) | `agents/<name>/mod.rs` |
+| The command copied by "Continue in terminal" | `capabilities().resume_cli_template` (e.g. `"claude --resume {id}"`) |
+| Permission modes in terminal mode | same as 2.4 (`capabilities().permission_modes.terminal`) |
 
 ## 4. History sessions
 
 | What | Where |
 |---|---|
-| List the tool's history sessions (title, directory, time, id). Read files if possible, otherwise call the tool's command (Kiro's `--list-sessions`); slow ones must be able to run in parallel | `list` in `history.rs` |
-| Read the full conversation (if readable offline), for import and viewing | `read` in `history.rs` (see `read_claude`, `read_codex`) |
-| Path of the session log file, needed by "Continue with another tool" | `session_file` in `history.rs` |
-| Notes on the log format, for the tool taking over | `formatHint` in `app/src/handoff.ts` |
-| If an imported session fails to load the first time (held elsewhere, not logged in), it must still be able to replay on resume | the tool check in `Hub::history_missing` |
+| List history sessions (title, directory, time, id): implement `AgentHistory::list_history` and declare `supported` / `local_listable` / `local_readable` in `capabilities().history` | `agents/<name>/mod.rs` (shared scan helpers in `history.rs`) |
+| Read the full conversation (if readable offline), for import and viewing | `AgentHistory::read_offline` / `read_limited` (see Claude, Codex, OpenCode, Pi) |
+| Path of the session log file, needed by "Continue with another tool" | `AgentHistory::session_file` |
+| Notes on the log format, for the agent taking over | `capabilities().handoff_format_hint_key` (consumed by `app/src/handoff.ts`) |
+| Replaying on resume after a failed first load of an imported session (held elsewhere, not logged in) | `Hub::needs_history_replay` checks `AgentHistory::needs_replay_when_empty` automatically—no hub branch needed |
 
-## 5. Models and quotas (`crates/yi-agentd/src/probe.rs`)
+## 5. Models, accounts, and quotas
 
-- **Model list**: start the tool once, ask, exit; the working directory is `<base>/probe`. ACP takes `models` from the `session/new` result (`parse_models`). If the empty session created while probing ends up in the tool's history, delete it afterwards (Qoder uses `session/delete`).
-- **Account quota**: if the tool has a query API, hook it up (Kiro `/usage`, Qoder `get_usage_info`, CodeBuddy `getUserInfo`), return the unified format, and add the tool to `QUOTA_TOOLS` in `StatsView.tsx`.
+- **Model list (`agents/<name>/probe.rs` + `crates/yi-agentd/src/probe.rs`)**: implement `AgentProbe` (ACP agents can implement `AcpProbeDialect`). Start the CLI once (working directory `<base>/probe`), read the models, and clean up any empty probe session if it would pollute history (e.g. `session/delete` for Qoder / OpenCode, `_kiro/session/delete` for Kiro). Implement `AgentModelPolicy` if the agent needs custom model-list normalization or effort merging.
+- **Multi-account & provider auth (`agents/<name>/accounts.rs` / `provider_auth.rs`)**: implement `AgentAccountDriver` (`auth_schema()`, `keyring_spec()`, `host_auth_paths()`, `resolve_launch()`, `login_command()`, etc.) or `AgentProviderAuth` and declare `capabilities().auth_mode` (`accounts` / `providerAuth`); the shared `accounts.rs`, `account_login.rs`, `provider_auth.rs`, `keyring.rs` engines and frontend dialogs adapt automatically.
+- **Account quota**: implement `AgentProbe::probe_quota_raw` in `agents/<name>/probe.rs` and set `capabilities().quota = true` (reuse `agents/common/chatgpt_wham.rs` for ChatGPT OAuth Wham endpoints). `probe::quotas_for_registry`, `StatsView.tsx`, `UsageDialog.tsx`, `StatusLine.tsx`, and `AccountManagerModal.tsx` all enable quota UI purely from `capabilities.quota`—no hardcoded tool list.
 
-## 6. Usage statistics (`crates/yi-agentd/src/stats.rs`)
+## 6. Usage statistics (`agents/<name>/stats.rs` + `crates/yi-agentd/src/stats.rs`)
 
-- If the tool logs tokens / cost per request locally (Claude, Codex, Qoder, CodeBuddy), **read the logs**, cached by file mtime and size. That way direct terminal use counts too. For such a tool, take only what the logs lack from usage_log to avoid double counting.
-- If there are no logs, use the `Usage` events the adapter reports (only sessions inside Yi Console are counted), and say so in the usage page's explanatory text (`StatsView.tsx`, in both Chinese and English).
-- Context ratio: ACP's standard `usage_update`, or wherever the tool keeps it privately (Qoder's `context_usage_ratio`, Cursor's store.db).
+- If the agent logs tokens / cost per request locally (Claude, Codex, Antigravity, Qoder, CodeBuddy, OpenCode, Pi), implement `AgentStatsSource` in `agents/<name>/stats.rs` to plug into the shared file-mtime cache and aggregator in `stats.rs`, and declare `capabilities().session_usage_mode` (`tokens` / `credits` / `none`). Direct terminal use is counted too, while `usage_log` only supplies fields missing from local logs to avoid double counting.
+- If there are no local logs, rely on the `Usage` events reported by the adapter (only sessions inside Yi Console are counted), and document the accounting rules in `docs/internals/tools.md`.
+- Context ratio: ACP's standard `usage_update`, or wherever the agent keeps it privately (Qoder's `context_usage_ratio`, Cursor's `store.db`).
 
 ## 7. Chat display compatibility (`app/src/components/ChatView.tsx`)
 
@@ -168,7 +170,7 @@ Chat mode should tell the model "reference absolute paths on the host as Markdow
 ## 8. Documentation and tests
 
 - `docs/internals/tools.md`: add an entry on what's special about the tool (integration method, session file location, how it differs from the others) and which features it doesn't support.
-- Unit tests: protocol parsing, error detection and history file parsing, using samples cut from real output (see the tests at the end of `acp.rs`).
+- Unit tests: protocol parsing, error detection and history file parsing, using samples cut from real output (see `adapters/acp/tests.rs`).
 - Do end-to-end tests in an isolated environment (`YI_CONSOLE_HOME=<temp dir>`); leave `~/.yi-console` alone.
 
 ## 9. Acceptance checklist

@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT } from '../i18n';
 import { permLabel, permModes } from '../perm';
-import type { SessionMode, ToolKind } from '../types';
+import type { AgentInfo, SessionMode } from '../types';
 import { Icon } from './Icon';
 
 const t = getT('composer');
@@ -11,6 +11,7 @@ const t = getT('composer');
 /** Permission mode button and menu; used by the session input box, new session page, and review launch dialog */
 export function PermPicker({
   tool,
+  agents,
   mode,
   value,
   onChange,
@@ -18,7 +19,8 @@ export function PermPicker({
   setOpen,
   portal = false,
 }: {
-  tool: ToolKind;
+  tool: string;
+  agents?: readonly AgentInfo[];
   mode: SessionMode;
   value: string | null | undefined;
   onChange: (mode: string) => void;
@@ -76,7 +78,7 @@ export function PermPicker({
     };
   }, [open, portal]);
 
-  const items = permModes(tool, mode).map(([id, label, desc]) => (
+  const items = permModes(tool, mode, agents).map(([id, label, desc]) => (
     <button
       key={id}
       type="button"
@@ -131,8 +133,8 @@ export function PermPicker({
 }
 
 /** The next permission mode for Shift+Tab */
-export function nextPerm(tool: ToolKind, mode: SessionMode, cur: string | null | undefined) {
-  const ids = permModes(tool, mode).map((m) => m[0]);
+export function nextPerm(tool: string, mode: SessionMode, cur: string | null | undefined, agents?: readonly AgentInfo[]) {
+  const ids = permModes(tool, mode, agents).map((m) => m[0]);
   if (!ids.length) return cur || 'default';
   return ids[(ids.indexOf(cur || 'default') + 1) % ids.length];
 }

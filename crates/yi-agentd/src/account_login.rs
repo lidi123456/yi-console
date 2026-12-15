@@ -1,11 +1,14 @@
 //! In-app OAuth / device-code / interactive CLI login orchestrator.
 //!
-//! Spawns tool native login flows (`codex login --device-auth`, `agy acp --login`,
-//! `claude auth login`, etc.), strips ANSI sequences, extracts OAuth URLs and device
-//! codes for headless/remote users, accepts pasted callback URLs or codes via RPC,
-//! and rolls back HostActive snapshots automatically on failure or cancellation.
+//! Spawns native CLI login flows provided by `AgentAccountDriver` or `AgentProviderAuth`,
+//! strips ANSI sequences, extracts OAuth URLs and device codes for headless/remote users,
+//! accepts pasted callback URLs or codes via RPC, and rolls back `HostActive` snapshots /
+//! global OS keyring entries automatically on failure or cancellation.
+//!
+//! Architecture invariant: this core module contains zero concrete agent branches or names.
 
-use crate::accounts::{ensure_codex_profile_files, AccountManager};
+use crate::accounts::{AccountManager, LoginTransport};
+use crate::agents::{AgentRegistry, AiAgent};
 use crate::keyring::KeyringEntry;
 use anyhow::{bail, Result};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
@@ -17,7 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use yi_proto::{
     error_codes, AccountAuthKind, AccountIsolation, AccountLoginUpdate, AccountProfileView,
-    AppError, DaemonSettings, ErrorDetail, ToolKind,
+    AgentId, AppError, DaemonSettings, ErrorDetail,
 };
 
 fn err_detail(e: &anyhow::Error) -> Option<ErrorDetail> {
@@ -27,14 +30,14 @@ fn err_detail(e: &anyhow::Error) -> Option<ErrorDetail> {
 }
 
 pub struct StartLoginRequest {
-    pub tool: ToolKind,
+    pub agent: AgentId,
     pub mode: Option<String>,
     pub account_id: Option<String>,
     pub label: Option<String>,
 }
 
 pub type LoginEmitFn = Arc<dyn Fn(AccountLoginUpdate) + Send + Sync>;
-pub type AccountsChangedFn = Arc<dyn Fn(ToolKind, Option<String>, bool) + Send + Sync>;
+pub type AccountsChangedFn = Arc<dyn Fn(&AgentId, Option<String>, bool) + Send + Sync>;
 
 struct RunningHandles {
     cancel_fn: Option<Box<dyn FnOnce() + Send>>,
@@ -43,19 +46,20 @@ struct RunningHandles {
 }
 
 struct LoginJob {
-    tool: ToolKind,
+    agent: AgentId,
+    agent_ref: Arc<dyn AiAgent>,
     target_account_id: Option<String>,
     staging_id: String,
     staging_dir: Option<PathBuf>,
     cleanup_dir_on_abort: bool,
-    /// HostActive tools: the home the CLI signs in under (HOME / USERPROFILE / APPDATA... point here), so the
-    /// host's own login is never touched while the user signs in
+    /// HostActive agents: the home the CLI signs in under (HOME / USERPROFILE / APPDATA... point here), so the
+    /// host's own login is never touched while the user signs in.
     login_home: Option<PathBuf>,
-    /// Antigravity: the host's keyring entries before the sign-in (its CLI always writes the global keyring)
+    /// Global keyring backup captured before sign-in when `driver.login_writes_global_keyring()` is true.
     keyring_backup: Mutex<Option<Vec<KeyringEntry>>>,
-    /// Processes the sign-in CLI started (a browser it opened), ended with the staging home on Windows
+    /// Processes the sign-in CLI started (e.g. a browser it opened), ended with the staging home on Windows.
     spawned: Arc<Mutex<Vec<u32>>>,
-    /// One-shot automatic PTY prompt answers `(lowercase substring needle, answer line)` (e.g. Pi GitHub Enterprise domain).
+    /// One-shot automatic PTY prompt answers `(lowercase substring needle, answer line)`.
     auto_answers: Mutex<Vec<(String, String)>>,
     /// Non-empty automatic PTY replies already sent, so their echo is skipped during URL extraction.
     auto_sent_echoes: Mutex<Vec<String>>,
@@ -67,21 +71,23 @@ struct LoginJob {
 
 pub struct LoginManager {
     accounts: Arc<AccountManager>,
+    agents: Arc<AgentRegistry>,
     jobs: Mutex<HashMap<String, Arc<LoginJob>>>,
 }
 
 impl LoginManager {
-    pub fn new(accounts: Arc<AccountManager>) -> Self {
+    pub fn new(accounts: Arc<AccountManager>, agents: Arc<AgentRegistry>) -> Self {
         Self {
             accounts,
+            agents,
             jobs: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn active_jobs(&self, tool_filter: Option<ToolKind>) -> Vec<AccountLoginUpdate> {
+    pub fn active_jobs(&self, agent_filter: Option<&AgentId>) -> Vec<AccountLoginUpdate> {
         let g = self.jobs.lock().unwrap();
         g.values()
-            .filter(|j| tool_filter.map_or(true, |t| t == j.tool))
+            .filter(|j| agent_filter.map_or(true, |a| a == &j.agent))
             .map(|j| j.state.lock().unwrap().clone())
             .collect()
     }
@@ -93,81 +99,87 @@ impl LoginManager {
         emit: LoginEmitFn,
         on_changed: AccountsChangedFn,
     ) -> Result<AccountLoginUpdate> {
-        if !req.tool.supports_accounts() {
+        let Some(agent_ref) = self.agents.builtin(&req.agent).cloned() else {
             bail!(AppError::unsupported(
                 "account.loginUnsupported",
                 "This tool does not support account login",
             ));
-        }
-        let cap = AccountManager::capability(req.tool);
+        };
+        let Some(driver) = agent_ref.accounts() else {
+            bail!(AppError::unsupported(
+                "account.loginUnsupported",
+                "This tool does not support account login",
+            ));
+        };
+        let cap = driver.driver_capabilities();
         if !cap.supports_interactive_login && !cap.supports_device_auth {
             bail!(AppError::unsupported(
                 "account.noStandaloneLoginCommand",
                 format!(
                     "{} has no standalone login command; sign in via terminal and use Capture Current Login to add the account",
-                    req.tool.as_str()
+                    req.agent.as_str()
                 ),
             )
-            .param("tool", req.tool.as_str()));
+            .param("tool", req.agent.as_str())
+            .param("agent", req.agent.as_str()));
         }
-        let program = crate::tools::resolve(req.tool, settings).ok_or_else(|| {
+        let program = agent_ref.resolve_program(settings).map_err(|_| {
             AppError::coded(
                 error_codes::NOT_FOUND,
                 "account.executableNotFound",
-                format!("Executable for {} not found", req.tool.as_str()),
+                format!("Executable for {} not found", req.agent.as_str()),
             )
-            .param("tool", req.tool.as_str())
+            .param("tool", req.agent.as_str())
+            .param("agent", req.agent.as_str())
         })?;
-        let isolation = AccountManager::effective_isolation(req.tool, AccountAuthKind::Oauth);
+        let isolation = driver.effective_isolation(AccountAuthKind::Oauth);
 
-        // HostActive tools swap live host credentials, so disallow overlapping logins per tool.
-        if isolation == AccountIsolation::HostActive {
-            let g = self.jobs.lock().unwrap();
-            if g.values()
-                .any(|j| j.tool == req.tool && j.state.lock().unwrap().running)
-            {
-                bail!(AppError::busy(
-                    "account.loginAlreadyRunning",
-                    format!(
-                        "A login flow for {} is already in progress; finish or cancel it first",
-                        req.tool.as_str()
-                    ),
-                )
-                .param("tool", req.tool.as_str()));
+        let target_account_id = match req.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let valid = crate::accounts::validate_account_id(raw)?;
+                if self.accounts.get_stored(&req.agent, valid).is_none() {
+                    bail!(AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "account.notFound",
+                        format!("Account not found: {valid}"),
+                    )
+                    .param("id", valid));
+                }
+                Some(valid.to_string())
             }
-        }
+            None => None,
+        };
 
-        let mode = default_mode(req.tool, req.mode.as_deref());
-        let job_id = format!("login_{}", AccountManager::new_account_id());
-        let staging_id = req
-            .account_id
-            .clone()
+        let mode = req
+            .mode
+            .as_deref()
             .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| driver.default_login_mode().to_string());
+        let job_id = format!("login_{}", AccountManager::new_account_id());
+        let staging_id = target_account_id
+            .clone()
             .unwrap_or_else(AccountManager::new_account_id);
-        let cleanup_dir_on_abort = req.account_id.is_none();
+        let cleanup_dir_on_abort = target_account_id.is_none();
 
-        let (staging_dir, login_home, keyring_backup) = if isolation == AccountIsolation::Isolated {
-            let dir = self.accounts.profile_home(req.tool, &staging_id);
-            std::fs::create_dir_all(&dir)?;
-            if req.tool == ToolKind::Codex {
-                ensure_codex_profile_files(&dir, None)?;
-            }
-            (Some(dir), None, None)
+        let (staging_dir, login_home) = if isolation == AccountIsolation::Isolated {
+            (Some(self.accounts.profile_home(&req.agent, &staging_id)), None)
         } else {
-            let home = self.accounts.account_dir(req.tool, &staging_id).join("login-home");
-            let _ = std::fs::remove_dir_all(&home);
-            for sub in ["AppData/Roaming", "AppData/Local", ".local/share", ".config"] {
-                std::fs::create_dir_all(home.join(sub))?;
-            }
-            let backup = (req.tool == ToolKind::Antigravity && crate::accounts::keyring_managed(req.tool))
-                .then(|| crate::keyring::snapshot_tool(req.tool).unwrap_or_default());
-            (None, Some(home), backup)
+            (
+                None,
+                Some(
+                    self.accounts
+                        .account_dir(&req.agent, &staging_id)
+                        .join("login-home"),
+                ),
+            )
         };
 
         let init_state = AccountLoginUpdate {
             job_id: job_id.clone(),
-            tool: req.tool,
-            account_id: req.account_id.clone(),
+            agent: Some(req.agent.clone()),
+            tool: req.agent.legacy_tool_fallback(),
+            account_id: target_account_id.clone(),
             mode: mode.clone(),
             running: true,
             ok: None,
@@ -184,13 +196,14 @@ impl LoginManager {
         };
 
         let job = Arc::new(LoginJob {
-            tool: req.tool,
-            target_account_id: req.account_id.clone(),
+            agent: req.agent.clone(),
+            agent_ref: agent_ref.clone(),
+            target_account_id,
             staging_id,
-            staging_dir,
+            staging_dir: staging_dir.clone(),
             cleanup_dir_on_abort,
-            login_home,
-            keyring_backup: Mutex::new(keyring_backup),
+            login_home: login_home.clone(),
+            keyring_backup: Mutex::new(None),
             spawned: Arc::new(Mutex::new(Vec::new())),
             auto_answers: Mutex::new(Vec::new()),
             auto_sent_echoes: Mutex::new(Vec::new()),
@@ -203,11 +216,55 @@ impl LoginManager {
             }),
         });
 
-        self.jobs.lock().unwrap().insert(job_id.clone(), job.clone());
+        // Atomically check HostActive exclusivity and reserve the job slot before touching
+        // login-home or capturing the global keyring backup (prevents TOCTOU races).
+        {
+            let mut g = self.jobs.lock().unwrap();
+            if isolation == AccountIsolation::HostActive
+                && g.values()
+                    .any(|j| j.agent == req.agent && j.state.lock().unwrap().running)
+            {
+                bail!(AppError::busy(
+                    "account.loginAlreadyRunning",
+                    format!(
+                        "A login flow for {} is already in progress; finish or cancel it first",
+                        req.agent.as_str()
+                    ),
+                )
+                .param("tool", req.agent.as_str())
+                .param("agent", req.agent.as_str()));
+            }
+            g.insert(job_id.clone(), job.clone());
+        }
+
+        let setup_res: Result<()> = (|| {
+            if let Some(ref dir) = staging_dir {
+                std::fs::create_dir_all(dir)?;
+                driver.prepare_login_staging(dir)?;
+            } else if let Some(ref home) = login_home {
+                let _ = std::fs::remove_dir_all(home);
+                for sub in ["AppData/Roaming", "AppData/Local", ".local/share", ".config"] {
+                    std::fs::create_dir_all(home.join(sub))?;
+                }
+                if driver.login_writes_global_keyring() {
+                    let backup = driver
+                        .keyring_spec()
+                        .map(|s| crate::keyring::snapshot(s).unwrap_or_default());
+                    *job.keyring_backup.lock().unwrap() = backup;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = setup_res {
+            job.state.lock().unwrap().running = false;
+            self.jobs.lock().unwrap().remove(&job_id);
+            return Err(err);
+        }
+
         emit(init_state.clone());
 
         let mgr = self.clone();
-        let label = req.label.clone();
+        let label = req.label;
         std::thread::spawn(move || {
             mgr.run_job(job, program, mode, label, emit, on_changed);
         });
@@ -215,10 +272,10 @@ impl LoginManager {
         Ok(init_state)
     }
 
-    /// Start an in-app OAuth / device-code login flow for a multi-provider tool (OpenCode or Pi).
+    /// Start an in-app OAuth / device-code login flow for a multi-provider agent (`AgentProviderAuth`).
     pub fn start_provider_login(
         self: &Arc<Self>,
-        tool: ToolKind,
+        agent: &AgentId,
         provider_id: &str,
         method: &str,
         answers: BTreeMap<String, String>,
@@ -226,13 +283,16 @@ impl LoginManager {
         emit: LoginEmitFn,
         on_changed: AccountsChangedFn,
     ) -> Result<AccountLoginUpdate> {
-        if !tool.supports_provider_auth() {
-            bail!(AppError::unsupported(
-                "account.providerAuthUnsupported",
-                format!("Provider login is not supported for {}", tool.as_str()),
-            )
-            .param("tool", tool.as_str()));
-        }
+        let Some(agent_ref) = self.agents.builtin(agent).cloned() else {
+            bail!(crate::provider_auth::err_provider_auth_unsupported(
+                agent.as_str()
+            ));
+        };
+        let Some(pa) = agent_ref.provider_auth() else {
+            bail!(crate::provider_auth::err_provider_auth_unsupported(
+                agent.as_str()
+            ));
+        };
         let pid = crate::provider_auth::validate_cli_token(provider_id, "providerId")?;
         let meth = crate::provider_auth::validate_cli_token(method, "method")?;
         let mut clean_answers = BTreeMap::new();
@@ -241,21 +301,24 @@ impl LoginManager {
             let cv = crate::provider_auth::validate_provider_answer_value(&v, &ck)?;
             clean_answers.insert(ck, cv);
         }
-        let program = crate::tools::resolve(tool, settings).ok_or_else(|| {
+        let launch = pa.prepare_login(&pid, &meth, &clean_answers)?;
+        let program = agent_ref.resolve_program(settings).map_err(|_| {
             AppError::coded(
                 error_codes::NOT_FOUND,
                 "account.executableNotFound",
-                format!("Executable for {} not found", tool.as_str()),
+                format!("Executable for {} not found", agent.as_str()),
             )
-            .param("tool", tool.as_str())
+            .param("tool", agent.as_str())
+            .param("agent", agent.as_str())
         })?;
 
         let job_id = uuid::Uuid::new_v4().to_string();
         let init_state = AccountLoginUpdate {
             job_id: job_id.clone(),
-            tool,
+            agent: Some(agent.clone()),
+            tool: agent.legacy_tool_fallback(),
             account_id: None,
-            mode: meth.clone(),
+            mode: meth,
             running: true,
             ok: None,
             url: None,
@@ -267,17 +330,12 @@ impl LoginManager {
             error: None,
             error_detail: None,
             expires_at: None,
-            provider_id: Some(pid.clone()),
-        };
-
-        let pi_auto = if tool == ToolKind::Pi {
-            build_pi_auto_answers(&pid, &clean_answers)
-        } else {
-            Vec::new()
+            provider_id: Some(pid),
         };
 
         let job = Arc::new(LoginJob {
-            tool,
+            agent: agent.clone(),
+            agent_ref,
             target_account_id: None,
             staging_id: job_id.clone(),
             staging_dir: None,
@@ -285,7 +343,7 @@ impl LoginManager {
             login_home: None,
             keyring_backup: Mutex::new(None),
             spawned: Arc::new(Mutex::new(Vec::new())),
-            auto_answers: Mutex::new(pi_auto),
+            auto_answers: Mutex::new(launch.auto_answers),
             auto_sent_echoes: Mutex::new(Vec::new()),
             submitted_inputs: Mutex::new(Vec::new()),
             state: Mutex::new(init_state.clone()),
@@ -300,25 +358,27 @@ impl LoginManager {
         {
             let mut g = self.jobs.lock().unwrap();
             if g.values()
-                .any(|j| j.tool == tool && j.state.lock().unwrap().running)
+                .any(|j| j.agent == *agent && j.state.lock().unwrap().running)
             {
                 bail!(AppError::coded(
                     error_codes::CONFLICT,
                     "account.loginAlreadyRunning",
                     format!(
                         "A login flow is already running for {}; finish or cancel it first",
-                        tool.as_str()
+                        agent.as_str()
                     ),
                 )
-                .param("tool", tool.as_str()));
+                .param("tool", agent.as_str())
+                .param("agent", agent.as_str()));
             }
-            g.insert(job_id.clone(), job.clone());
+            g.insert(job_id, job.clone());
         }
         emit(init_state.clone());
 
         let mgr = self.clone();
+        let args = launch.args;
         std::thread::spawn(move || {
-            mgr.run_provider_job(job, program, pid, meth, clean_answers, emit, on_changed);
+            mgr.run_provider_job(job, program, args, emit, on_changed);
         });
 
         Ok(init_state)
@@ -328,20 +388,11 @@ impl LoginManager {
         &self,
         job: Arc<LoginJob>,
         program: PathBuf,
-        provider_id: String,
-        method: String,
-        answers: BTreeMap<String, String>,
+        args: Vec<String>,
         emit: LoginEmitFn,
         on_changed: AccountsChangedFn,
     ) {
-        let res = match build_provider_login_args(job.tool, &provider_id, &method, &answers) {
-            Some(arg_strings) => {
-                let arg_refs: Vec<&str> = arg_strings.iter().map(|s| s.as_str()).collect();
-                self.run_pty(&job, &program, &arg_refs, &emit)
-            }
-            None => Err(anyhow::anyhow!("unsupported provider auth tool")),
-        };
-
+        let res = self.run_pty(&job, &program, &args, &[], &[], &emit);
         match res {
             Ok(()) => {
                 let updated = {
@@ -358,7 +409,7 @@ impl LoginManager {
                     st.clone()
                 };
                 emit(updated);
-                on_changed(job.tool, None, false);
+                on_changed(&job.agent, None, false);
             }
             Err(err) => {
                 let updated = {
@@ -379,7 +430,12 @@ impl LoginManager {
         }
     }
 
-    pub fn send_input(&self, job_id: &str, input: &str, emit: LoginEmitFn) -> Result<AccountLoginUpdate> {
+    pub fn send_input(
+        &self,
+        job_id: &str,
+        input: &str,
+        emit: LoginEmitFn,
+    ) -> Result<AccountLoginUpdate> {
         let job = self
             .jobs
             .lock()
@@ -411,7 +467,10 @@ impl LoginManager {
         // are never stored in `output` or broadcast over `EV_ACCOUNT_LOGIN`.
         let trimmed = input.trim();
         if !trimmed.is_empty() {
-            job.submitted_inputs.lock().unwrap().push(trimmed.to_string());
+            job.submitted_inputs
+                .lock()
+                .unwrap()
+                .push(trimmed.to_string());
         }
         // Clear `needs_input` and emit BEFORE writing to PTY so a fast local validation error +
         // re-prompt from `read_stream_chunks` can never be overwritten by this submission update.
@@ -491,7 +550,7 @@ impl LoginManager {
             remove_login_home(home, &job.spawned, url.as_deref());
         }
         if job.cleanup_dir_on_abort {
-            let dir = self.accounts.account_dir(job.tool, &job.staging_id);
+            let dir = self.accounts.account_dir(&job.agent, &job.staging_id);
             if dir.exists() {
                 let _ = std::fs::remove_dir_all(&dir);
             }
@@ -507,26 +566,30 @@ impl LoginManager {
         emit: LoginEmitFn,
         on_changed: AccountsChangedFn,
     ) {
-        let res = match (job.tool, mode.as_str()) {
-            (ToolKind::Codex, "device_auth") => self.run_piped(
+        let cmd_spec = match job.agent_ref.accounts() {
+            Some(driver) => driver.login_command(&mode, job.staging_dir.as_deref()),
+            None => {
+                self.restore_on_abort(&job);
+                return;
+            }
+        };
+        let res = match cmd_spec.transport {
+            LoginTransport::Piped => self.run_piped(
                 &job,
                 &program,
-                &["login", "--device-auth"],
+                &cmd_spec.args,
+                &cmd_spec.env_set,
+                &cmd_spec.env_unset,
                 &emit,
             ),
-            (ToolKind::Antigravity, _) => self.run_piped(
+            LoginTransport::Pty => self.run_pty(
                 &job,
                 &program,
-                &["acp", "--login"],
+                &cmd_spec.args,
+                &cmd_spec.env_set,
+                &cmd_spec.env_unset,
                 &emit,
             ),
-            (ToolKind::Cursor, _) => self.run_piped(&job, &program, &["login"], &emit),
-            // qodercli login with NO_BROWSER prints the sign-in URL and polls; it needs no input
-            (ToolKind::Qoder, _) => self.run_piped(&job, &program, &["login"], &emit),
-            (ToolKind::Kiro, _) => self.run_pty(&job, &program, &["login", "--license", "free", "--use-device-flow"], &emit),
-            (ToolKind::Codex, _) => self.run_pty(&job, &program, &["login"], &emit),
-            (ToolKind::Claude, _) => self.run_pty(&job, &program, &["auth", "login"], &emit),
-            _ => self.run_pty(&job, &program, &["login"], &emit),
         };
 
         // Ignore post-cancel completion races cleanly.
@@ -535,38 +598,36 @@ impl LoginManager {
         }
 
         match res {
-            Ok(()) => {
-                match self.finalize_success(&job, label.as_deref()) {
-                    Ok((view, host_switched)) => {
-                        let acc_id = view.id.clone();
-                        let updated = {
-                            let mut st = job.state.lock().unwrap();
-                            st.running = false;
-                            st.ok = Some(true);
-                            st.needs_input = false;
-                            st.error = None;
-                            st.error_detail = None;
-                            st.account_id = Some(acc_id.clone());
-                            st.clone()
-                        };
-                        emit(updated);
-                        on_changed(job.tool, Some(acc_id), host_switched);
-                    }
-                    Err(err) => {
-                        self.restore_on_abort(&job);
-                        let updated = {
-                            let mut st = job.state.lock().unwrap();
-                            st.running = false;
-                            st.ok = Some(false);
-                            st.needs_input = false;
-                            st.error = Some(err.to_string());
-                            st.error_detail = err_detail(&err);
-                            st.clone()
-                        };
-                        emit(updated);
-                    }
+            Ok(()) => match self.finalize_success(&job, label.as_deref()) {
+                Ok((view, host_switched)) => {
+                    let acc_id = view.id.clone();
+                    let updated = {
+                        let mut st = job.state.lock().unwrap();
+                        st.running = false;
+                        st.ok = Some(true);
+                        st.needs_input = false;
+                        st.error = None;
+                        st.error_detail = None;
+                        st.account_id = Some(acc_id.clone());
+                        st.clone()
+                    };
+                    emit(updated);
+                    on_changed(&job.agent, Some(acc_id), host_switched);
                 }
-            }
+                Err(err) => {
+                    self.restore_on_abort(&job);
+                    let updated = {
+                        let mut st = job.state.lock().unwrap();
+                        st.running = false;
+                        st.ok = Some(false);
+                        st.needs_input = false;
+                        st.error = Some(err.to_string());
+                        st.error_detail = err_detail(&err);
+                        st.clone()
+                    };
+                    emit(updated);
+                }
+            },
             Err(err) => {
                 self.restore_on_abort(&job);
                 let updated = {
@@ -590,7 +651,10 @@ impl LoginManager {
         job: &LoginJob,
         label: Option<&str>,
     ) -> Result<(AccountProfileView, bool)> {
-        let isolation = AccountManager::effective_isolation(job.tool, AccountAuthKind::Oauth);
+        let Some(driver) = job.agent_ref.accounts() else {
+            bail!(crate::accounts::err_tool_unsupported());
+        };
+        let isolation = driver.effective_isolation(AccountAuthKind::Oauth);
         if isolation == AccountIsolation::Isolated {
             let dir = job.staging_dir.as_ref().ok_or_else(|| {
                 AppError::i18n(
@@ -598,13 +662,7 @@ impl LoginManager {
                     "Missing account credentials directory",
                 )
             })?;
-            let has_creds = match job.tool {
-                ToolKind::Codex => dir.join("auth.json").is_file(),
-                ToolKind::Claude => dir.join(".credentials.json").is_file(),
-                ToolKind::Qoder => dir.join(".auth/user").is_file(),
-                _ => true,
-            };
-            if !has_creds {
+            if !driver.has_isolated_login_credentials(dir) {
                 bail!(AppError::i18n(
                     "account.loginNoCredentialsFile",
                     "Login process exited without creating a credentials file",
@@ -615,7 +673,7 @@ impl LoginManager {
                 .as_deref()
                 .unwrap_or(job.staging_id.as_str());
             let view = self.accounts.save_oauth_from_dir(
-                job.tool,
+                &job.agent,
                 Some(target_id),
                 label,
                 Some(dir),
@@ -627,12 +685,11 @@ impl LoginManager {
             let home = job.login_home.as_ref().ok_or_else(|| {
                 AppError::i18n("account.missingLoginDir", "Missing login staging directory")
             })?;
-            let snap = self.accounts.take_snapshot_in_home(job.tool, home);
+            let snap = self.accounts.take_snapshot_in_home(&job.agent, home);
             if let Ok(snap) = &snap {
-                // While the login home still exists: Kiro's email comes from `kiro-cli whoami` in it
-                self.accounts.learn_kiro_email(job.tool, snap, Some(home));
+                driver.on_snapshot_captured(&self.accounts, snap, Some(home));
             }
-            // Put the host's keyring back first, whatever happens next
+            // Put the host's keyring back first, whatever happens next.
             self.restore_host_keyring(job);
             let url = job.state.lock().unwrap().url.clone();
             remove_login_home(home, &job.spawned, url.as_deref());
@@ -643,20 +700,15 @@ impl LoginManager {
                     "Login process exited, but no new login credentials were found",
                 ));
             }
-            if job.tool == ToolKind::Cursor && crate::accounts::cursor_snapshot_is_api_key(&snap) {
-                bail!(AppError::unauthorized(
-                    "account.loginNoWebOauthCredentials",
-                    "Login process did not produce web OAuth credentials; please try again",
-                ));
-            }
-            // Signing in again to the host's current account refreshes the host too; any other account is only saved
+            driver.validate_login_snapshot(&snap)?;
+            // Signing in again to the host's current account refreshes the host too; any other account is only saved.
             let refresh_host = job
                 .target_account_id
                 .as_deref()
-                .is_some_and(|id| self.accounts.active_account_id(job.tool).as_deref() == Some(id));
+                .is_some_and(|id| self.accounts.active_account_id(&job.agent).as_deref() == Some(id));
             let host_snap = refresh_host.then(|| snap.clone());
             let view = self.accounts.save_oauth_from_dir(
-                job.tool,
+                &job.agent,
                 job.target_account_id.as_deref(),
                 label,
                 None,
@@ -664,7 +716,7 @@ impl LoginManager {
                 false,
             )?;
             if let Some(snap) = host_snap {
-                self.accounts.restore_host_snapshot(job.tool, &snap)?;
+                self.accounts.restore_host_snapshot(&job.agent, &snap)?;
             }
             Ok((view, refresh_host))
         }
@@ -672,61 +724,43 @@ impl LoginManager {
 
     fn restore_host_keyring(&self, job: &LoginJob) {
         if let Some(entries) = job.keyring_backup.lock().unwrap().take() {
-            self.accounts.bump_host_epoch(job.tool);
-            let _ = crate::keyring::restore_tool(job.tool, &entries);
-            self.accounts.bump_host_epoch(job.tool);
+            self.accounts.bump_host_epoch(&job.agent);
+            if let Some(spec) = job.agent_ref.accounts().and_then(|d| d.keyring_spec()) {
+                let _ = crate::keyring::restore(spec, &entries);
+            }
+            self.accounts.bump_host_epoch(&job.agent);
         }
     }
 
-    /// A sign-in of `tool` is running: for a system-wide tool its CLI may be writing the host's credentials
-    pub fn login_running(&self, tool: ToolKind) -> bool {
-        self.jobs.lock().unwrap().values().any(|j| j.tool == tool && j.state.lock().unwrap().running)
+    /// A sign-in of `agent` is running: for a host-active agent its CLI may be writing the host's credentials.
+    pub fn login_running(&self, agent: &AgentId) -> bool {
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .any(|j| j.agent == *agent && j.state.lock().unwrap().running)
     }
 
-    fn resolve_env(&self, job: &LoginJob) -> (Vec<(&'static str, String)>, Vec<&'static str>) {
-        let mut sets = Vec::new();
-        let mut unsets = Vec::new();
+    fn resolve_env(
+        &self,
+        job: &LoginJob,
+        extra_sets: &[(String, String)],
+        extra_unsets: &[String],
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        let mut sets: Vec<(String, String)> = Vec::new();
+        let mut unsets: Vec<String> = Vec::new();
         if let Some(home) = &job.login_home {
             let h = |sub: &str| home.join(sub).display().to_string();
-            sets.push(("HOME", home.display().to_string()));
-            sets.push(("USERPROFILE", home.display().to_string()));
-            sets.push(("APPDATA", h("AppData/Roaming")));
-            sets.push(("LOCALAPPDATA", h("AppData/Local")));
-            sets.push(("XDG_DATA_HOME", h(".local/share")));
-            sets.push(("XDG_CONFIG_HOME", h(".config")));
-            unsets.extend(["HOMEDRIVE", "HOMEPATH", "CURSOR_CONFIG_DIR"]);
+            sets.push(("HOME".into(), home.display().to_string()));
+            sets.push(("USERPROFILE".into(), home.display().to_string()));
+            sets.push(("APPDATA".into(), h("AppData/Roaming")));
+            sets.push(("LOCALAPPDATA".into(), h("AppData/Local")));
+            sets.push(("XDG_DATA_HOME".into(), h(".local/share")));
+            sets.push(("XDG_CONFIG_HOME".into(), h(".config")));
+            unsets.extend(["HOMEDRIVE".into(), "HOMEPATH".into()]);
         }
-        match job.tool {
-            ToolKind::Codex => {
-                if let Some(dir) = &job.staging_dir {
-                    sets.push(("CODEX_HOME", dir.display().to_string()));
-                }
-                unsets.extend(["OPENAI_API_KEY", "OPENAI_BASE_URL"]);
-            }
-            ToolKind::Claude => {
-                if let Some(dir) = &job.staging_dir {
-                    sets.push(("CLAUDE_CONFIG_DIR", dir.display().to_string()));
-                }
-                unsets.extend(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]);
-            }
-            ToolKind::Antigravity => {
-                unsets.extend(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
-            }
-            ToolKind::Qoder => {
-                if let Some(dir) = &job.staging_dir {
-                    sets.push(("QODER_CONFIG_DIR", dir.display().to_string()));
-                }
-                sets.push(("NO_BROWSER", "true".into()));
-                unsets.push("QODER_PERSONAL_ACCESS_TOKEN");
-            }
-            ToolKind::Cursor => {
-                sets.push(("NO_OPEN_BROWSER", "1".into()));
-                // Files under the login home, never the system keychain
-                sets.push(("AGENT_CLI_CREDENTIAL_STORE", "file".into()));
-                unsets.extend(["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]);
-            }
-            _ => {}
-        }
+        sets.extend(extra_sets.iter().cloned());
+        unsets.extend(extra_unsets.iter().cloned());
         (sets, unsets)
     }
 
@@ -734,11 +768,12 @@ impl LoginManager {
         &self,
         job: &Arc<LoginJob>,
         program: &PathBuf,
-        args: &[&str],
+        args: &[String],
+        extra_sets: &[(String, String)],
+        extra_unsets: &[String],
         emit: &LoginEmitFn,
     ) -> Result<()> {
-        let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-        let mut cmd = crate::adapters::std_command(program, &args_owned);
+        let mut cmd = crate::adapters::std_command(program, args);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -747,7 +782,7 @@ impl LoginManager {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        let (sets, unsets) = self.resolve_env(job);
+        let (sets, unsets) = self.resolve_env(job, extra_sets, extra_unsets);
         for (k, v) in sets {
             cmd.env(k, v);
         }
@@ -876,13 +911,15 @@ impl LoginManager {
         &self,
         job: &Arc<LoginJob>,
         program: &PathBuf,
-        args: &[&str],
+        args: &[String],
+        extra_sets: &[(String, String)],
+        extra_unsets: &[String],
         emit: &LoginEmitFn,
     ) -> Result<()> {
         let pty = native_pty_system();
         let pair = pty.openpty(PtySize {
             rows: 30,
-            // Wide enough that ConPTY doesn't wrap long authorization URLs across lines
+            // Wide enough that ConPTY doesn't wrap long authorization URLs across lines.
             cols: 2000,
             pixel_width: 0,
             pixel_height: 0,
@@ -905,7 +942,7 @@ impl LoginManager {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        let (sets, unsets) = self.resolve_env(job);
+        let (sets, unsets) = self.resolve_env(job, extra_sets, extra_unsets);
         for (k, v) in sets {
             cmd.env(k, v);
         }
@@ -920,13 +957,17 @@ impl LoginManager {
         watch_spawned(job, child.process_id());
 
         let reader = pair.master.try_clone_reader()?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pair.master.take_writer()?));
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(pair.master.take_writer()?));
         let (tx, rx) = mpsc::channel::<String>();
         let w_in = writer.clone();
         std::thread::spawn(move || {
             while let Ok(line) = rx.recv() {
                 let mut w = w_in.lock().unwrap();
-                if w.write_all(line.as_bytes()).is_err() || w.write_all(b"\r").is_err() || w.flush().is_err() {
+                if w.write_all(line.as_bytes()).is_err()
+                    || w.write_all(b"\r").is_err()
+                    || w.flush().is_err()
+                {
                     break;
                 }
             }
@@ -957,7 +998,7 @@ impl LoginManager {
         let j_r = job.clone();
         let e_r = emit.clone();
         // Windows ConPTY starts by asking for the cursor position (ESC[6n) and the child prints nothing until
-        // someone answers; a real terminal (xterm.js) does that, here we answer "row 1, column 1"
+        // someone answers; a real terminal (xterm.js) does that, here we answer "row 1, column 1".
         let w_q = writer.clone();
         let answer: Box<dyn Fn() + Send> = Box::new(move || {
             let mut w = w_q.lock().unwrap();
@@ -981,17 +1022,6 @@ impl LoginManager {
             .param("code", code));
         }
         Ok(())
-    }
-}
-
-fn default_mode(tool: ToolKind, req: Option<&str>) -> String {
-    if let Some(m) = req.filter(|s| !s.trim().is_empty()) {
-        return m.to_string();
-    }
-    match tool {
-        ToolKind::Codex | ToolKind::Kiro => "device_auth".into(),
-        ToolKind::Antigravity => "oauth".into(),
-        _ => "interactive".into(),
     }
 }
 
@@ -1038,100 +1068,13 @@ fn read_stream_chunks<R: Read>(
     }
 }
 
-fn build_provider_login_args(
-    tool: ToolKind,
-    provider_id: &str,
-    method: &str,
-    answers: &BTreeMap<String, String>,
-) -> Option<Vec<String>> {
-    match tool {
-        ToolKind::Opencode => {
-            let mut args = vec![
-                "auth".into(),
-                "login".into(),
-                provider_id.into(),
-                "--method".into(),
-                method.into(),
-            ];
-            let mut consumed: Vec<&str> = Vec::new();
-            if provider_id == "github-copilot" && method == "device" {
-                consumed.push("enterpriseUrl");
-                consumed.push("deploymentType");
-                let ent = answers
-                    .get("enterpriseUrl")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty());
-                if let Some(url) = ent {
-                    args.push("--answer".into());
-                    args.push("deploymentType=enterprise".into());
-                    args.push("--answer".into());
-                    args.push(format!("enterpriseUrl={url}"));
-                } else {
-                    args.push("--answer".into());
-                    args.push("deploymentType=github.com".into());
-                }
-            } else if provider_id == "gitlab" && method == "pkce" {
-                consumed.push("instanceUrl");
-                let url = answers
-                    .get("instanceUrl")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("https://gitlab.com");
-                args.push("--answer".into());
-                args.push(format!("instanceUrl={url}"));
-            }
-            for (k, v) in answers {
-                if consumed.iter().any(|c| *c == k) {
-                    continue;
-                }
-                let val = v.trim();
-                if !val.is_empty() {
-                    args.push("--answer".into());
-                    args.push(format!("{k}={val}"));
-                }
-            }
-            Some(args)
-        }
-        ToolKind::Pi => Some(vec![
-            "auth".into(),
-            "login".into(),
-            provider_id.into(),
-            "--no-browser".into(),
-        ]),
-        _ => None,
-    }
-}
-
-fn normalize_pi_enterprise_domain(raw: &str) -> String {
-    let s = raw.trim();
-    let without_scheme = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .unwrap_or(s);
-    without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string()
-}
-
-fn build_pi_auto_answers(
-    provider_id: &str,
-    answers: &BTreeMap<String, String>,
-) -> Vec<(String, String)> {
-    if provider_id == "github-copilot" {
-        let domain = answers
-            .get("enterpriseUrl")
-            .map(|s| normalize_pi_enterprise_domain(s))
-            .unwrap_or_default();
-        return vec![("github enterprise url/domain".into(), domain)];
-    }
-    Vec::new()
-}
-
 fn extract_pty_failure_hint(st: &AccountLoginUpdate) -> Option<String> {
-    if let Some(err) = st.input_error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(err) = st
+        .input_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return Some(err.to_string());
     }
     let is_clack_chrome = |s: &str| {
@@ -1172,8 +1115,7 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
     }
     let low = clean.to_ascii_lowercase();
 
-    // Check one-shot automatic PTY prompt answers (e.g. Pi GitHub Copilot Enterprise domain)
-    // outside of job.state lock to avoid lock-ordering hazards with handles.
+    // Check one-shot automatic PTY prompt answers outside of job.state lock to avoid lock-ordering hazards.
     let auto_reply = {
         let mut q = job.auto_answers.lock().unwrap();
         q.iter()
@@ -1183,7 +1125,10 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
     let did_auto_reply = auto_reply.is_some();
     if let Some(reply) = auto_reply {
         if !reply.trim().is_empty() {
-            job.auto_sent_echoes.lock().unwrap().push(reply.trim().to_string());
+            job.auto_sent_echoes
+                .lock()
+                .unwrap()
+                .push(reply.trim().to_string());
         }
         if let Some(tx) = job.handles.lock().unwrap().stdin_tx.clone() {
             let _ = tx.send(reply);
@@ -1220,8 +1165,7 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
             st.output.push(clean.clone());
         }
         // Extract first non-local sign-in URL (skipping echoed submitted/auto-answered values),
-        // and allow upgrading it to a more specific URL on the same endpoint or origin
-        // (e.g. xAI `.../device` -> `.../device?user_code=...`, or `https://host` -> `https://host/login/device`).
+        // and allow upgrading it to a more specific URL on the same endpoint or origin.
         if !is_secret_echo && !is_auto_reply_echo {
             if let Some(u) = extract_url(&clean).filter(|u| !is_local_url(u)) {
                 let should_set = match st.url.as_deref() {
@@ -1247,33 +1191,23 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
                 st.code = Some(c);
             }
         }
-        // Surface Clack inline validation / fatal errors (`■ ...`) in the dedicated `input_error` field
-        // so the UI renders them reliably without fragile regexes (even if the message mentions "Paste").
-        if st.tool == ToolKind::Opencode && clean.starts_with('■') {
-            let msg = clean.trim_start_matches('■').trim();
-            if !msg.is_empty() {
-                st.input_error = Some(msg.to_string());
-            }
+
+        let provider_action = job
+            .agent_ref
+            .provider_auth()
+            .map(|pa| pa.inspect_login_line(&clean, &low, st.code.is_some()));
+        if let Some(err) = provider_action.as_ref().and_then(|a| a.input_error.clone()) {
+            st.input_error = Some(err);
         }
         let needs_manual_input = if did_auto_reply || is_secret_echo {
             false
+        } else if let Some(action) = provider_action {
+            action.needs_manual_input.unwrap_or(false)
         } else if st.provider_id.is_none() {
             low.contains("paste")
                 || low.contains("enter code")
                 || low.contains("authorization code")
                 || low.contains("press enter")
-        } else if st.tool == ToolKind::Pi && st.code.is_none() {
-            // Pi device-code notices say "Open <url> and enter code: <code>" (not a stdin prompt);
-            // only genuine manual code / callback-URL paste prompts request stdin input.
-            low.contains("paste") || low.contains("redirect url") || low.contains("callback url")
-        } else if st.tool == ToolKind::Opencode && st.code.is_none() && !clean.starts_with('◇') {
-            // OpenCode browser OAuth (Google AI Ultra, ChatGPT browser, GitLab, Poe) prints a Clack
-            // prompt `◆  If the browser can't reach this machine, paste the URL it was redirected to`.
-            // Skip completed `◇` echoes emitted right after the user submits input.
-            low.contains("paste")
-                || low.contains("redirect url")
-                || low.contains("callback url")
-                || low.contains("redirected to")
         } else {
             false
         };
@@ -1302,29 +1236,22 @@ fn extract_url(line: &str) -> Option<String> {
 }
 
 /// Delete a sign-in's staging home. On Windows the CLI may have opened the browser from it (with USERPROFILE pointing
-/// there, Chrome / Edge make a fresh profile inside it), and those processes keep files open: end them first
+/// there, Chrome / Edge make a fresh profile inside it), and those processes keep files open: end them first.
 fn remove_login_home(home: &std::path::Path, spawned: &Mutex<Vec<u32>>, url: Option<&str>) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // The browser's main process doesn't name the profile dir in its command line; it's a child of the CLI
-        // (or of a `cmd /c start` the CLI ran), recorded while the sign-in ran
         for pid in std::mem::take(&mut *spawned.lock().unwrap()) {
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .creation_flags(0x0800_0000)
                 .output();
         }
-        // A browser opened through a short-lived helper (`cmd /c start`) isn't below the CLI any more: it's the one
-        // whose command line is the sign-in URL (`chrome.exe --single-argument <url>`) or names the staging home
-        let q = |v: &str| v.replace('\'', "''");
-        let p = q(&home.display().to_string());
-        let u = url.map(q).unwrap_or_else(|| p.clone());
-        let script = format!(
-            "Get-CimInstance Win32_Process | ? {{ $_.ProcessId -ne $PID -and $_.CommandLine -and ($_.CommandLine.Contains('{p}') -or $_.CommandLine.Contains('{u}')) }} | % {{ taskkill /F /T /PID $_.ProcessId 2>&1 | Out-Null }}"
-        );
+        const PS_KILL_SCRIPT: &str = r#"$h = $env:YI_LOGIN_HOME; $u = $env:YI_LOGIN_URL; Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and (($h -and $_.CommandLine.Contains($h)) -or ($u -and $_.CommandLine.Contains($u))) } | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>&1 | Out-Null }"#;
         let _ = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .args(["-NoProfile", "-NonInteractive", "-Command", PS_KILL_SCRIPT])
+            .env("YI_LOGIN_HOME", home.as_os_str())
+            .env("YI_LOGIN_URL", url.unwrap_or(""))
             .creation_flags(0x0800_0000)
             .output();
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1334,12 +1261,10 @@ fn remove_login_home(home: &std::path::Path, spawned: &Mutex<Vec<u32>>, url: Opt
         let _ = url;
         drop(spawned.lock().unwrap().drain(..));
     }
-    // Processes that just ended can hold files for a moment
     for _ in 0..10 {
         if std::fs::remove_dir_all(home).is_ok() || !home.exists() {
             break;
         }
-        // Windows creates system + hidden INetCache folders in there, which remove_dir_all can't delete
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1359,7 +1284,7 @@ fn remove_login_home(home: &std::path::Path, spawned: &Mutex<Vec<u32>>, url: Opt
     }
 }
 
-/// Windows, sign-ins in a staging home: note every process below the CLI while it runs (see `remove_login_home`)
+/// Windows, sign-ins in a staging home: note every process below the CLI while it runs.
 fn watch_spawned(job: &Arc<LoginJob>, cli_pid: Option<u32>) {
     if !cfg!(windows) || job.login_home.is_none() {
         return;
@@ -1386,7 +1311,7 @@ fn is_local_url(u: &str) -> bool {
     rest.starts_with("localhost") || rest.starts_with("127.0.0.1") || rest.starts_with("[::1]")
 }
 
-/// "expires in 15 minutes" (Codex device auth) -> 15
+/// "expires in 15 minutes" -> 15
 fn expiry_minutes(line: &str) -> Option<u64> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"(?i)expires?\s+in\s+(\d{1,3})\s*(?:minutes?|mins?)\b").unwrap());
@@ -1395,14 +1320,15 @@ fn expiry_minutes(line: &str) -> Option<u64> {
 
 fn extract_device_code(line: &str) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    // Codex device-auth uses uppercase alphanumeric segments like ABCD-12345.
     let re = RE.get_or_init(|| Regex::new(r"\b([A-Z0-9]{4,5}-[A-Z0-9]{4,6})\b").unwrap());
-    // Kiro's URL carries it (`...device?user_code=MJCG-RMTN`); otherwise look outside URLs (a pty may put both on one line)
     static URL_RE: OnceLock<Regex> = OnceLock::new();
     let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
     for u in url_re.find_iter(line) {
         if let Some(c) = u.as_str().split("user_code=").nth(1) {
-            let c: String = c.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-').collect();
+            let c: String = c
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+                .collect();
             if re.is_match(&c) {
                 return Some(c);
             }
@@ -1415,11 +1341,10 @@ fn extract_device_code(line: &str) -> Option<String> {
             return Some(token.to_string());
         }
     }
-    // Generic fallback for device-code notices with non-hyphenated / numeric / lowercase codes
-    // (e.g. `Open <url> and enter code: 12345678` or `Enter code: abcd1234`).
     static ENTER_CODE_RE: OnceLock<Regex> = OnceLock::new();
-    let enter_re = ENTER_CODE_RE
-        .get_or_init(|| Regex::new(r"(?i)\benter\s+code\s*:\s*([A-Za-z0-9][A-Za-z0-9_-]{3,31})\b").unwrap());
+    let enter_re = ENTER_CODE_RE.get_or_init(|| {
+        Regex::new(r"(?i)\benter\s+code\s*:\s*([A-Za-z0-9][A-Za-z0-9_-]{3,31})\b").unwrap()
+    });
     if let Some(cap) = enter_re.captures(&line) {
         return Some(cap[1].to_string());
     }
@@ -1429,6 +1354,49 @@ fn extract_device_code(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yi_proto::{agent_ids, ToolKind};
+
+    fn test_registry() -> Arc<AgentRegistry> {
+        Arc::new(AgentRegistry::new(false))
+    }
+
+    #[test]
+    fn account_login_core_contains_zero_concrete_agent_branches() {
+        let src = include_str!("account_login.rs").replace("\r\n", "\n");
+        let (prod, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .expect("account_login.rs has #[cfg(test)] mod tests");
+        assert!(
+            prod.lines().count() > 1300,
+            "account_login.rs guard must cover full production code"
+        );
+        let forbidden = [
+            "ToolKind::",
+            "agents::claude",
+            "agents::codex",
+            "agents::cursor",
+            "agents::kiro",
+            "agents::qoder",
+            "agents::codebuddy",
+            "agents::antigravity",
+            "agents::opencode",
+            "agents::pi",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "QODER_CONFIG_DIR",
+            "CURSOR_API_KEY",
+            "CURSOR_CONFIG_DIR",
+            "GEMINI_API_KEY",
+            "github-copilot",
+            "gitlab",
+        ];
+        for needle in forbidden {
+            assert!(
+                !prod.contains(needle),
+                "account_login.rs production code must not contain concrete agent reference `{needle}`"
+            );
+        }
+    }
 
     #[test]
     fn extracts_codex_device_url_and_code() {
@@ -1452,8 +1420,14 @@ mod tests {
             extract_device_code("Code: MJCG-RMTNOpen this URL: https://view.awsapps.com/start/#/device?user_code=MJCG-RMTN").as_deref(),
             Some("MJCG-RMTN")
         );
-        assert_eq!(extract_device_code("https://auth.openai.com/codex/device?x=ABCD-EFGH1"), None);
-        assert_eq!(expiry_minutes("2. Enter this one-time code (expires in 15 minutes)"), Some(15));
+        assert_eq!(
+            extract_device_code("https://auth.openai.com/codex/device?x=ABCD-EFGH1"),
+            None
+        );
+        assert_eq!(
+            expiry_minutes("2. Enter this one-time code (expires in 15 minutes)"),
+            Some(15)
+        );
         assert!(is_local_url("http://localhost:1455"));
         assert!(!is_local_url("https://auth.openai.com/oauth/authorize?x=1"));
     }
@@ -1467,19 +1441,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn extracts_opencode_device_code_without_requesting_stdin_input() {
-        let sample = concat!(
-            "┌  Connect an integration\n",
-            "●  Enter code: SPFD-TSHH\n",
-            "●  https://opencode.ai/console/device?user_code=SPFD-TSHH&client_id=opencode-cli\n",
-            "◇  Waiting for authorization...\n",
-        );
+    fn make_provider_job(
+        reg: &AgentRegistry,
+        agent: AgentId,
+        pid: &str,
+        mode: &str,
+        auto_answers: Vec<(String, String)>,
+        stdin_tx: Option<mpsc::Sender<String>>,
+    ) -> LoginJob {
+        let agent_ref = reg.builtin(&agent).unwrap().clone();
         let init = AccountLoginUpdate {
-            job_id: "j1".into(),
-            tool: ToolKind::Opencode,
+            job_id: format!("{}-{pid}", agent.as_str()),
+            agent: Some(agent.clone()),
+            tool: agent.legacy_tool_fallback(),
             account_id: None,
-            mode: "device".into(),
+            mode: mode.into(),
             running: true,
             ok: None,
             url: None,
@@ -1491,27 +1467,47 @@ mod tests {
             error: None,
             error_detail: None,
             expires_at: None,
-            provider_id: Some("opencode".into()),
+            provider_id: Some(pid.into()),
         };
-        let job = LoginJob {
-            tool: ToolKind::Opencode,
+        LoginJob {
+            agent,
+            agent_ref,
             target_account_id: None,
-            staging_id: "j1".into(),
+            staging_id: format!("{pid}-job"),
             staging_dir: None,
             cleanup_dir_on_abort: false,
             login_home: None,
             keyring_backup: Mutex::new(None),
             spawned: Arc::new(Mutex::new(Vec::new())),
-            auto_answers: Mutex::new(Vec::new()),
+            auto_answers: Mutex::new(auto_answers),
             auto_sent_echoes: Mutex::new(Vec::new()),
             submitted_inputs: Mutex::new(Vec::new()),
             state: Mutex::new(init),
             handles: Mutex::new(RunningHandles {
                 cancel_fn: None,
-                stdin_tx: None,
+                stdin_tx,
                 pty_master: None,
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn extracts_opencode_device_code_without_requesting_stdin_input() {
+        let reg = test_registry();
+        let sample = concat!(
+            "┌  Connect an integration\n",
+            "●  Enter code: SPFD-TSHH\n",
+            "●  https://opencode.ai/console/device?user_code=SPFD-TSHH&client_id=opencode-cli\n",
+            "◇  Waiting for authorization...\n",
+        );
+        let job = make_provider_job(
+            &reg,
+            AgentId::builtin(agent_ids::OPENCODE),
+            "opencode",
+            "device",
+            vec![],
+            None,
+        );
         let emit: LoginEmitFn = Arc::new(|_| {});
         for line in sample.lines() {
             ingest_line(&job, line, &emit);
@@ -1523,53 +1519,17 @@ mod tests {
             Some("https://opencode.ai/console/device?user_code=SPFD-TSHH&client_id=opencode-cli")
         );
         assert!(!st.needs_input, "OpenCode device flow must not prompt for stdin");
+        assert_eq!(st.tool, ToolKind::Opencode);
     }
 
     #[test]
     fn extracts_pi_device_code_and_browser_paste_flows() {
-        let make_job = |pid: &str| {
-            let init = AccountLoginUpdate {
-                job_id: format!("pi-{pid}"),
-                tool: ToolKind::Pi,
-                account_id: None,
-                mode: "no-browser".into(),
-                running: true,
-                ok: None,
-                url: None,
-                code: None,
-                prompt: None,
-                input_error: None,
-                needs_input: false,
-                output: Vec::new(),
-                error: None,
-                error_detail: None,
-                expires_at: None,
-                provider_id: Some(pid.into()),
-            };
-            LoginJob {
-                tool: ToolKind::Pi,
-                target_account_id: None,
-                staging_id: format!("pi-{pid}"),
-                staging_dir: None,
-                cleanup_dir_on_abort: false,
-                login_home: None,
-                keyring_backup: Mutex::new(None),
-                spawned: Arc::new(Mutex::new(Vec::new())),
-                auto_answers: Mutex::new(Vec::new()),
-                auto_sent_echoes: Mutex::new(Vec::new()),
-                submitted_inputs: Mutex::new(Vec::new()),
-                state: Mutex::new(init),
-                handles: Mutex::new(RunningHandles {
-                    cancel_fn: None,
-                    stdin_tx: None,
-                    pty_master: None,
-                }),
-            }
-        };
+        let reg = test_registry();
+        let pi = AgentId::builtin(agent_ids::PI);
         let emit: LoginEmitFn = Arc::new(|_| {});
 
-        // 1. Device code flow (openai-codex): extracts URL & code, must NOT prompt for stdin
-        let codex_job = make_job("openai-codex");
+        // 1. Device code flow (openai-codex): extracts URL & code, must NOT prompt for stdin.
+        let codex_job = make_provider_job(&reg, pi.clone(), "openai-codex", "no-browser", vec![], None);
         for line in [
             "Select OpenAI Codex login method: Device code login (headless)",
             "Open https://auth.openai.com/codex/device and enter code: W0BF-SFIYS",
@@ -1584,8 +1544,8 @@ mod tests {
             assert!(!st.needs_input, "Pi device code flow must not request stdin");
         }
 
-        // 2. Browser + paste redirect URL flow (openai / google-ai-ultra): extracts URL and enables paste input
-        let oai_job = make_job("openai");
+        // 2. Browser + paste redirect URL flow (openai / google-ai-ultra): extracts URL and enables paste input.
+        let oai_job = make_provider_job(&reg, pi.clone(), "openai", "no-browser", vec![], None);
         for line in [
             "Open this URL to sign in:",
             "  https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client&state=abc",
@@ -1603,8 +1563,8 @@ mod tests {
             assert!(st.needs_input, "Pi browser-paste flow should request callback URL input");
         }
 
-        // 3. Non-standard Pi device code (numeric/lowercase, no hyphen): extracted and must NOT trigger paste input
-        let num_job = make_job("custom-device");
+        // 3. Non-standard Pi device code (numeric/lowercase, no hyphen): extracted and must NOT trigger paste input.
+        let num_job = make_provider_job(&reg, pi.clone(), "custom-device", "no-browser", vec![], None);
         ingest_line(
             &num_job,
             "Open https://example.com/device and enter code: 12345678",
@@ -1639,7 +1599,7 @@ mod tests {
                 }
             }
         }
-        let google_job = make_job("google-ai-ultra");
+        let google_job = make_provider_job(&reg, pi, "google-ai-ultra", "no-browser", vec![], None);
         let flushed_before_eof = std::sync::atomic::AtomicBool::new(false);
         let stream = concat!(
             "Open this URL to sign in:\n",
@@ -1669,12 +1629,17 @@ mod tests {
 
     #[test]
     fn provider_login_handles_copilot_anthropic_openrouter_xai_and_opencode_clack_paste() {
+        let reg = test_registry();
+        let oc = AgentId::builtin(agent_ids::OPENCODE);
+        let pi = AgentId::builtin(agent_ids::PI);
+        let oc_pa = reg.builtin(&oc).unwrap().provider_auth().unwrap();
+        let pi_pa = reg.builtin(&pi).unwrap().provider_auth().unwrap();
         let emit: LoginEmitFn = Arc::new(|_| {});
 
-        // 1. OpenCode --answer args for GitHub Copilot (default github.com vs Enterprise) and GitLab
+        // 1. OpenCode --answer args for GitHub Copilot (default github.com vs Enterprise) and GitLab.
         let empty = BTreeMap::new();
         assert_eq!(
-            build_provider_login_args(ToolKind::Opencode, "github-copilot", "device", &empty).unwrap(),
+            oc_pa.prepare_login("github-copilot", "device", &empty).unwrap().args,
             vec![
                 "auth",
                 "login",
@@ -1688,7 +1653,7 @@ mod tests {
         let mut ent = BTreeMap::new();
         ent.insert("enterpriseUrl".into(), "company.ghe.com".into());
         assert_eq!(
-            build_provider_login_args(ToolKind::Opencode, "github-copilot", "device", &ent).unwrap(),
+            oc_pa.prepare_login("github-copilot", "device", &ent).unwrap().args,
             vec![
                 "auth",
                 "login",
@@ -1702,7 +1667,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            build_provider_login_args(ToolKind::Opencode, "gitlab", "pkce", &empty).unwrap(),
+            oc_pa.prepare_login("gitlab", "pkce", &empty).unwrap().args,
             vec![
                 "auth",
                 "login",
@@ -1718,57 +1683,28 @@ mod tests {
         //    auto-answers once, ignores echoed domain/URL, and locks onto /login/device.
         let mut ent_https = BTreeMap::new();
         ent_https.insert("enterpriseUrl".into(), "https://company.ghe.com/".into());
+        let pi_launch = pi_pa.prepare_login("github-copilot", "no-browser", &ent_https).unwrap();
         let (tx, rx) = mpsc::channel::<String>();
-        let pi_copilot = LoginJob {
-            tool: ToolKind::Pi,
-            target_account_id: None,
-            staging_id: "pi-gh".into(),
-            staging_dir: None,
-            cleanup_dir_on_abort: false,
-            login_home: None,
-            keyring_backup: Mutex::new(None),
-            spawned: Arc::new(Mutex::new(Vec::new())),
-            auto_answers: Mutex::new(build_pi_auto_answers("github-copilot", &ent_https)),
-            auto_sent_echoes: Mutex::new(Vec::new()),
-            submitted_inputs: Mutex::new(Vec::new()),
-            state: Mutex::new(AccountLoginUpdate {
-                job_id: "pi-gh".into(),
-                tool: ToolKind::Pi,
-                account_id: None,
-                mode: "no-browser".into(),
-                running: true,
-                ok: None,
-                url: None,
-                code: None,
-                prompt: None,
-                input_error: None,
-                needs_input: false,
-                output: Vec::new(),
-                error: None,
-                error_detail: None,
-                expires_at: None,
-                provider_id: Some("github-copilot".into()),
-            }),
-            handles: Mutex::new(RunningHandles {
-                cancel_fn: None,
-                stdin_tx: Some(tx),
-                pty_master: None,
-            }),
-        };
+        let pi_copilot = make_provider_job(
+            &reg,
+            pi.clone(),
+            "github-copilot",
+            "no-browser",
+            pi_launch.auto_answers,
+            Some(tx),
+        );
         ingest_line(
             &pi_copilot,
             "GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com):",
             &emit,
         );
         assert_eq!(rx.try_recv().ok().as_deref(), Some("company.ghe.com"));
-        // One-shot: a second occurrence does not auto-reply again
         ingest_line(
             &pi_copilot,
             "GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com):",
             &emit,
         );
         assert!(rx.try_recv().is_err());
-        // Even if PTY echoes a bare origin URL, /login/device upgrades/replaces it cleanly
         ingest_line(&pi_copilot, "https://company.ghe.com", &emit);
         ingest_line(
             &pi_copilot,
@@ -1782,45 +1718,8 @@ mod tests {
             assert!(!st.needs_input);
         }
 
-        // 3. Pi Anthropic (copy-code) and OpenRouter (skip local callback, request paste)
-        let make_provider_job = |tool: ToolKind, pid: &str, mode: &str| LoginJob {
-            tool,
-            target_account_id: None,
-            staging_id: format!("{pid}-job"),
-            staging_dir: None,
-            cleanup_dir_on_abort: false,
-            login_home: None,
-            keyring_backup: Mutex::new(None),
-            spawned: Arc::new(Mutex::new(Vec::new())),
-            auto_answers: Mutex::new(Vec::new()),
-            auto_sent_echoes: Mutex::new(Vec::new()),
-            submitted_inputs: Mutex::new(Vec::new()),
-            state: Mutex::new(AccountLoginUpdate {
-                job_id: format!("{pid}-job"),
-                tool,
-                account_id: None,
-                mode: mode.into(),
-                running: true,
-                ok: None,
-                url: None,
-                code: None,
-                prompt: None,
-                input_error: None,
-                needs_input: false,
-                output: Vec::new(),
-                error: None,
-                error_detail: None,
-                expires_at: None,
-                provider_id: Some(pid.into()),
-            }),
-            handles: Mutex::new(RunningHandles {
-                cancel_fn: None,
-                stdin_tx: None,
-                pty_master: None,
-            }),
-        };
-
-        let pi_ant = make_provider_job(ToolKind::Pi, "anthropic", "no-browser");
+        // 3. Pi Anthropic (copy-code) and OpenRouter (skip local callback, request paste).
+        let pi_ant = make_provider_job(&reg, pi.clone(), "anthropic", "no-browser", vec![], None);
         for line in [
             "Select Anthropic login method: Copy code login (headless)",
             "Open this URL to sign in:",
@@ -1829,7 +1728,6 @@ mod tests {
         ] {
             ingest_line(&pi_ant, line, &emit);
         }
-        // Non-URL submitted OAuth code#state echoed by PTY must be withheld from st.output
         pi_ant
             .submitted_inputs
             .lock()
@@ -1855,7 +1753,7 @@ mod tests {
             );
         }
 
-        let pi_or = make_provider_job(ToolKind::Pi, "openrouter", "no-browser");
+        let pi_or = make_provider_job(&reg, pi, "openrouter", "no-browser", vec![], None);
         for line in [
             "Listening for OpenRouter OAuth callback on http://127.0.0.1:42415/oauth/callback/id",
             "Open this URL to sign in:",
@@ -1873,8 +1771,8 @@ mod tests {
             assert!(st.needs_input);
         }
 
-        // 4. OpenCode xAI device flow upgrades bare device URL to pre-filled ?user_code URL
-        let oc_xai = make_provider_job(ToolKind::Opencode, "xai", "device");
+        // 4. OpenCode xAI device flow upgrades bare device URL to pre-filled ?user_code URL.
+        let oc_xai = make_provider_job(&reg, oc.clone(), "xai", "device", vec![], None);
         for line in [
             "●  Open https://accounts.x.ai/oauth2/device on any device and enter code: CF7H-WG3F",
             "●  https://accounts.x.ai/oauth2/device?user_code=CF7H-WG3F",
@@ -1892,9 +1790,8 @@ mod tests {
             assert!(!st.needs_input);
         }
 
-        // 5. OpenCode Clack browser-paste flow: prompts on ◆, skips █ echo & ◇ completion,
-        //    redacts pasted local callback codes, and surfaces ■ validation errors on retry.
-        let oc_google = make_provider_job(ToolKind::Opencode, "google-ai-plan", "google");
+        // 5. OpenCode Clack browser-paste flow.
+        let oc_google = make_provider_job(&reg, oc.clone(), "google-ai-plan", "google", vec![], None);
         for line in [
             "●  Complete Google sign-in in your browser.",
             "●  https://accounts.google.com/o/oauth2/v2/auth?client_id=test",
@@ -1911,14 +1808,17 @@ mod tests {
             );
             assert!(st.needs_input);
         }
-        // Simulate submit clearing needs_input + prompt + input_error, followed by Clack echo + error + re-prompt
         {
             let mut st = oc_google.state.lock().unwrap();
             st.needs_input = false;
             st.prompt = None;
             st.input_error = None;
         }
-        ingest_line(&oc_google, "│  h█│  ht█│  http://127.0.0.1:43283/oauth2callback?code=secret█", &emit);
+        ingest_line(
+            &oc_google,
+            "│  h█│  ht█│  http://127.0.0.1:43283/oauth2callback?code=secret█",
+            &emit,
+        );
         ingest_line(
             &oc_google,
             "◇  If the browser can't reach this machine, paste the URL it was redirected to",
@@ -1956,8 +1856,8 @@ mod tests {
             );
         }
 
-        // 6. OpenCode fatal exit skips Clack "└  Failed" outro and prefers ■ error message
-        let oc_fatal = make_provider_job(ToolKind::Opencode, "gitlab", "pkce");
+        // 6. OpenCode fatal exit skips Clack "└  Failed" outro and prefers ■ error message.
+        let oc_fatal = make_provider_job(&reg, oc.clone(), "gitlab", "pkce", vec![], None);
         for line in [
             "┌  Connect an integration",
             "■  Missing GITLAB_OAUTH_CLIENT_ID",
@@ -1969,8 +1869,7 @@ mod tests {
             extract_pty_failure_hint(&oc_fatal.state.lock().unwrap()).as_deref(),
             Some("Missing GITLAB_OAUTH_CLIENT_ID")
         );
-        // Also skips generic "└  Failed" when no ■ line was emitted
-        let oc_fatal2 = make_provider_job(ToolKind::Opencode, "github-copilot", "device");
+        let oc_fatal2 = make_provider_job(&reg, oc.clone(), "github-copilot", "device", vec![], None);
         for line in [
             "┌  Connect an integration",
             "●  Enterprise URL is required",
@@ -1983,24 +1882,29 @@ mod tests {
             Some("Enterprise URL is required")
         );
 
-        // 7. send_input clears needs_input and emits strictly BEFORE writing to PTY channel
-        let mgr = LoginManager::new(Arc::new(AccountManager::new()));
+        // 7. send_input clears needs_input and emits strictly BEFORE writing to PTY channel.
+        let mgr = LoginManager::new(Arc::new(AccountManager::new(reg.clone())), reg.clone());
         let (in_tx, in_rx) = mpsc::channel::<String>();
-        let order_job = Arc::new(make_provider_job(ToolKind::Opencode, "google-ai-plan", "google"));
+        let order_job = Arc::new(make_provider_job(
+            &reg,
+            oc,
+            "google-ai-plan",
+            "google",
+            vec![],
+            Some(in_tx),
+        ));
         {
             let mut st = order_job.state.lock().unwrap();
             st.needs_input = true;
             st.prompt = Some("◆  paste".into());
             st.input_error = Some("Old error".into());
         }
-        order_job.handles.lock().unwrap().stdin_tx = Some(in_tx);
-        mgr.jobs.lock().unwrap().insert("j-order".into(), order_job.clone());
+        mgr.jobs.lock().unwrap().insert("j-order".into(), order_job);
         let seen_before_pty = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen_clone = seen_before_pty.clone();
         let rx_ref = Arc::new(Mutex::new(in_rx));
         let rx_clone = rx_ref.clone();
         let ordered_emit: LoginEmitFn = Arc::new(move |upd| {
-            // At the moment send_input emits needs_input=false, PTY channel must still be empty.
             if !upd.needs_input && rx_clone.lock().unwrap().try_recv().is_err() {
                 seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
             }

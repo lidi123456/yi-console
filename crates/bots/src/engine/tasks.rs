@@ -293,8 +293,21 @@ impl Engine {
         let want_cu = task_uses_computer(&t);
         let want_browser = task_uses_browser(&t);
         let account_id = t.spec["accountId"].as_str().or(c.task.account_id.as_deref());
-        let create_params = json!({
-            "tool": t.spec["tool"],
+        let task_agent = super::session_agent_id(&t.spec)
+            .unwrap_or_else(|| c.task.tool.trim().to_string());
+        let allowed = self.backend.mcp_supported_agents();
+        if !crate::config::is_valid_bot_agent_for(&task_agent, Some(&allowed)) {
+            self.rollback_worktree(&worktree).await;
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "bots.taskToolUnsupported",
+                format!("Tasks can only use AI agents that support MCP: {task_agent}"),
+            )
+            .param("tool", task_agent.as_str())
+            .param("agent", task_agent.as_str())
+            .into());
+        }
+        let mut create_params = json!({
             "cwd": cwd,
             "title": t.title,
             "model": t.spec["model"],
@@ -306,30 +319,26 @@ impl Engine {
             "computerUse": want_cu,
             "browserUse": want_browser,
         });
+        super::apply_session_create_agent(&mut create_params, &task_agent);
 
         let info = match self.rpc("session.create", create_params).await {
             Ok(info) => info,
             Err(e) if want_cu && is_desktop_unavailable(&e) => {
                 // Park task until owner unlocks desktop
-                let fallback = match self
-                    .rpc(
-                        "session.create",
-                        json!({
-                            "tool": t.spec["tool"],
-                            "cwd": cwd,
-                            "title": t.title,
-                            "model": t.spec["model"],
-                            "effort": t.spec["effort"],
-                            "permissionMode": c.task.permission_mode,
-                            "accountId": account_id,
-                            "appendSystemPrompt": task_prompt,
-                            "bot": self.link(c, "task", Some(&t.id)),
-                            "computerUse": false,
-                            "browserUse": want_browser,
-                        }),
-                    )
-                    .await
-                {
+                let mut fb_params = json!({
+                    "cwd": cwd,
+                    "title": t.title,
+                    "model": t.spec["model"],
+                    "effort": t.spec["effort"],
+                    "permissionMode": c.task.permission_mode,
+                    "accountId": account_id,
+                    "appendSystemPrompt": task_prompt,
+                    "bot": self.link(c, "task", Some(&t.id)),
+                    "computerUse": false,
+                    "browserUse": want_browser,
+                });
+                super::apply_session_create_agent(&mut fb_params, &task_agent);
+                let fallback = match self.rpc("session.create", fb_params).await {
                     Ok(fb) => fb,
                     Err(fb_err) => {
                         self.rollback_worktree(&worktree).await;
@@ -505,26 +514,35 @@ impl Engine {
             memories: &memories,
         };
         let task_prompt = prompt::task_prompt_for(c, Some(&env));
-        let info = match self
-            .rpc(
-                "session.create",
-                json!({
-                    "tool": t.spec["tool"],
-                    "cwd": wt_path,
-                    "title": t.title,
-                    "model": t.spec["model"],
-                    "effort": t.spec["effort"],
-                    "permissionMode": c.task.permission_mode,
-                    "accountId": t.spec["accountId"].as_str().or(c.task.account_id.as_deref()),
-                    "appendSystemPrompt": task_prompt,
-                    "bot": self.link(c, "task", Some(&t.id)),
-                    "computerUse": task_uses_computer(t),
-                    "browserUse": task_uses_browser(t),
-                    "handoffFrom": old_sid,
-                }),
+        let task_agent = super::session_agent_id(&t.spec)
+            .unwrap_or_else(|| c.task.tool.trim().to_string());
+        let allowed = self.backend.mcp_supported_agents();
+        if !crate::config::is_valid_bot_agent_for(&task_agent, Some(&allowed)) {
+            let _ = self.rpc("git.worktreeRemove", json!({"path": wt_path, "force": true})).await;
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "bots.taskToolUnsupported",
+                format!("Tasks can only use AI agents that support MCP: {task_agent}"),
             )
-            .await
-        {
+            .param("tool", task_agent.as_str())
+            .param("agent", task_agent.as_str())
+            .into());
+        }
+        let mut wt_params = json!({
+            "cwd": wt_path,
+            "title": t.title,
+            "model": t.spec["model"],
+            "effort": t.spec["effort"],
+            "permissionMode": c.task.permission_mode,
+            "accountId": t.spec["accountId"].as_str().or(c.task.account_id.as_deref()),
+            "appendSystemPrompt": task_prompt,
+            "bot": self.link(c, "task", Some(&t.id)),
+            "computerUse": task_uses_computer(t),
+            "browserUse": task_uses_browser(t),
+            "handoffFrom": old_sid,
+        });
+        super::apply_session_create_agent(&mut wt_params, &task_agent);
+        let info = match self.rpc("session.create", wt_params).await {
             Ok(i) => i,
             Err(e) => {
                 let _ = self.rpc("git.worktreeRemove", json!({"path": wt_path, "force": true})).await;

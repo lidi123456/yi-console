@@ -214,12 +214,22 @@ async fn call_review_start(
     act: &ActionDef,
     args: &Value,
 ) -> Value {
-    let tool = match args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) => match ToolKind::parse(t) {
-            Some(k) => Some(k),
-            None => return fq_schema_error("review", act, &format!("Unknown reviewer tool `{t}`.")),
-        },
-        None => None,
+    let has_agent_or_tool = args["agent"].as_str().map(str::trim).is_some_and(|s| !s.is_empty())
+        || args["tool"].as_str().map(str::trim).is_some_and(|s| !s.is_empty());
+    let raw_acp_id = args["acpAgentId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (tool, parsed_acp_id) = if has_agent_or_tool {
+        match super::session::resolve_target_agent(args) {
+            Ok(resolved) => (Some(resolved.tool), resolved.acp_agent_id),
+            Err(msg) => return fq_schema_error("review", act, &msg),
+        }
+    } else if let Some(acp) = raw_acp_id {
+        (Some(ToolKind::Acp), Some(acp))
+    } else {
+        (None, None)
     };
     let permission_mode = match super::session::validate_child_permission_mode(
         caller,
@@ -246,7 +256,13 @@ async fn call_review_start(
         range: args["range"].as_str().map(str::to_string),
         excluded_files: str_vec("excludedFiles"),
         tool,
-        acp_agent_id: args["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        acp_agent_id: parsed_acp_id.or_else(|| {
+            args["acpAgentId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }),
         model: args["model"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         effort: args["effort"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         account_id: args["accountId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
@@ -276,6 +292,7 @@ async fn call_review_start(
             ),
             json!({
                 "reviewSessionId": info.id,
+                "agent": info.session_kind_str(),
                 "tool": info.tool.as_str(),
                 "status": "running",
                 "settled": false,
@@ -294,6 +311,7 @@ async fn call_review_start(
         ),
         json!({
             "reviewSessionId": info.id,
+            "agent": info.session_kind_str(),
             "tool": info.tool.as_str(),
             "status": info.status,
             "settled": false,
@@ -556,7 +574,8 @@ pub static ACTIONS: &[ActionDef] = &[
                 "commits": {"type": "array", "items": {"type": "string"}},
                 "range": {"type": "string", "description": "Git range expression like A..B or A...B"},
                 "excludedFiles": {"type": "array", "items": {"type": "string"}},
-                "tool": {"type": "string", "description": "Optional reviewer AI tool"},
+                "agent": {"type": "string", "description": "Optional reviewer AI agent ID (e.g. \"claude\", \"codex\", \"acp:<id>\")"},
+                "tool": {"type": "string", "description": "Optional reviewer AI tool (legacy alias of `agent`)"},
                 "acpAgentId": {"type": "string", "description": "Custom ACP agent ID when `tool` is `acp`"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},

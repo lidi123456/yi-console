@@ -4,12 +4,13 @@
 //! dry-run mode, sensitive config-change confirmations, and live YCP v1 connector calls.
 
 use super::helpers::{
-    attr, clip, local_midnight, merge_patch, now_ms, resolve_memory_scope, resolve_spawn_location, scratch_dir,
-    sensitive_changes, short_id, task_view, truncate,
+    attr, clip, local_midnight, merge_patch, normalize_config_patch_aliases, now_ms,
+    resolve_memory_scope, resolve_spawn_location, scratch_dir, sensitive_changes, short_id,
+    task_view, truncate,
 };
 use super::{Engine, Inbox, TurnTrust, MAX_SOP_REVIEWS};
 use crate::builtin;
-use crate::config::{BotConfig, PolicyDecision, AI_TOOLS};
+use crate::config::{BotConfig, PolicyDecision};
 use crate::guides;
 use crate::rules::{evaluate_rules, IngressRule, RuleInput};
 use crate::store::{EventDisposition, InteractionRow, OutboxRow, TaskRow, TaskState};
@@ -429,13 +430,21 @@ impl Engine {
             "update_config" => self.bot_update_config(c, &a).await,
             "test_rules" => self.run_test_rules(c, &a),
             "list_host_info" => Ok(serde_json::to_value(self.backend.host_info())?),
-            "list_tools" => {
+            "list_tools" | "list_agents" => {
                 let info = self.backend.host_info();
-                Ok(json!({ "tools": info.tools, "supportedAiTools": AI_TOOLS }))
+                let supported = self.backend.mcp_supported_agents();
+                Ok(json!({
+                    "agents": info.agents,
+                    "tools": info.tools,
+                    "supportedAiAgents": supported,
+                    "supportedAiTools": supported,
+                }))
             }
             "list_models" => {
-                let t = str_arg(&a, "tool")?;
-                self.rpc("tools.models", json!({ "tool": t })).await
+                let t = opt_str(&a, "agent").or_else(|| opt_str(&a, "tool")).ok_or_else(|| {
+                    anyhow::anyhow!("Missing required parameter `agent` (or `tool`)")
+                })?;
+                self.rpc("agents.models", json!({ "agent": t, "tool": t })).await
             }
             "list_connectors" => Ok(self.bot_list_connectors_json(&c.id)),
             other => bail!("Unknown yi_bot action `{other}`. Call bot_guide() to inspect available actions."),
@@ -541,12 +550,27 @@ impl Engine {
             bail!("AI browser is disabled on this Bot (`task.browserUse` is false).");
         }
 
-        let tool = opt_str(&a, "tool").unwrap_or(&c.task.tool).to_string();
+        let tool = opt_str(&a, "agent")
+            .or_else(|| opt_str(&a, "tool"))
+            .unwrap_or(&c.task.tool)
+            .trim()
+            .to_string();
         if !c.task_tools().contains(&tool.as_str()) {
             bail!(
                 "Tool `{tool}` is not enabled for tasks on this Bot (allowed: {}).",
                 c.task_tools().join(", ")
             );
+        }
+        let allowed_agents = self.backend.mcp_supported_agents();
+        if !crate::config::is_valid_bot_agent_for(&tool, Some(&allowed_agents)) {
+            return Err(yi_proto::AppError::coded(
+                yi_proto::error_codes::UNSUPPORTED,
+                "bots.taskToolUnsupported",
+                format!("Tasks can only use AI agents that support MCP: {tool}"),
+            )
+            .param("tool", tool.as_str())
+            .param("agent", tool.as_str())
+            .into());
         }
 
         // ActionPolicy gate (auto / confirm / deny)
@@ -1696,6 +1720,7 @@ impl Engine {
         if !bad.is_empty() {
             bail!("Unknown config keys in `changes`: {}", bad.join(", "));
         }
+        let normalized_changes = normalize_config_patch_aliases(changes)?;
 
         // Hold `save_lock` while reloading the latest config, validating, checking sensitive
         // expansions, and saving so concurrent owner tightenings are never clobbered.
@@ -1703,7 +1728,7 @@ impl Engine {
             let _guard = self.save_lock.lock().await;
             let latest = self.store.bot(&c.id)?.config;
             let mut merged = serde_json::to_value(&latest)?;
-            merge_patch(&mut merged, changes);
+            merge_patch(&mut merged, &normalized_changes);
             let mut next_raw: BotConfig = serde_json::from_value(merged)
                 .map_err(|e| anyhow!("Merged configuration is invalid: {e}"))?;
             next_raw.id = latest.id.clone();
@@ -1720,7 +1745,8 @@ impl Engine {
             }
             let mut next_preview = next_raw.clone();
             next_preview.normalize_with_sop_history(&mut history);
-            next_preview.validate()?;
+            let allowed = self.backend.mcp_supported_agents();
+            next_preview.validate_with_allowed_diff(Some(&latest), Some(&allowed))?;
 
             let sensitive = sensitive_changes(&latest, &next_preview);
             if sensitive.is_empty() {

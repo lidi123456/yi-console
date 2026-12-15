@@ -35,7 +35,7 @@ import {
 } from '../../notes';
 import { RPC_ERR, rpcErrorCode, rpcErrorDetail } from '../../rpcError';
 import { errorToast, navigate, openNewSession, toast, useStore } from '../../store';
-import { isHostSession, type SessionInfo } from '../../types';
+import { isHostSession, sessionAgentId, type SessionInfo } from '../../types';
 import { isMobile, lsGet, lsSet, timeAgo } from '../../util';
 import { Icon } from '../Icon';
 import { MOD } from '../Palette';
@@ -1997,6 +1997,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     sessionId: s.id,
                     role: 'ref',
                     title: s.title,
+                    agent: sessionAgentId(s) ?? s.tool,
                     tool: s.tool,
                   },
                   src,

@@ -3,10 +3,13 @@
 //! The transport is newline-delimited JSON (one JSON-RPC 2.0 message per line), over a unix socket / named pipe locally,
 //! and over the stdio of SSH exec `yi-agentd bridge` remotely.
 
+pub mod agent;
+pub use agent::*;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const DAEMON_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("YI_CONSOLE_BUILD"));
 
 /// Build time (unix seconds); the client uses it to tell whether the daemon is older than itself
@@ -394,10 +397,60 @@ impl Usage {
     }
 }
 
+/// Implement dual-read / dual-write JSON serialization for v1/v2 structs carrying an open
+/// `agent: Option<AgentId>` alongside legacy `tool: ToolKind`. Serialized JSON emits `"agent"`
+/// plus accurate legacy `"tool"` (and `"acpAgentId"` for custom ACP) so v2 peers, v1 peers,
+/// future built-in agents not in `ToolKind`, and SQLite rollbacks all work without precision loss.
+macro_rules! impl_agent_wire_compat {
+    ($ty:ident, $acp_id_fn:expr) => {
+        impl $ty {
+            /// Canonical v2 AI agent identifier when this payload represents an AI agent.
+            pub fn agent_id(&self) -> Option<AgentId> {
+                if let Some(ref a) = self.agent {
+                    return Some(a.clone());
+                }
+                let acp_fn: fn(&$ty) -> Option<&str> = $acp_id_fn;
+                AgentId::from_tool_kind(self.tool, acp_fn(self))
+            }
+        }
+
+        impl Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                struct Inner<'a>(&'a $ty);
+                impl Serialize for Inner<'_> {
+                    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                        $ty::serialize(self.0, s)
+                    }
+                }
+                let mut v = serde_json::to_value(Inner(self)).map_err(serde::ser::Error::custom)?;
+                let acp_fn: fn(&$ty) -> Option<&str> = $acp_id_fn;
+                crate::agent::overlay_open_agent_wire(
+                    &mut v,
+                    self.agent.as_ref(),
+                    self.tool,
+                    acp_fn(self),
+                );
+                v.serialize(serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let mut v = Value::deserialize(deserializer)?;
+                crate::agent::normalize_open_agent_object(&mut v)
+                    .map_err(serde::de::Error::custom)?;
+                $ty::deserialize(v).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct SessionInfo {
     pub id: String,
+    #[serde(default, skip_serializing)]
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     pub mode: SessionMode,
     pub cwd: String,
@@ -527,6 +580,26 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent_name: Option<String>,
 }
+
+impl SessionInfo {
+    /// Canonical v2 session kind (`Agent(AgentId)` | `Shell` | `Files` | `Browser`).
+    pub fn session_kind(&self) -> Result<SessionKind, &'static str> {
+        if let Some(ref a) = self.agent {
+            return Ok(SessionKind::Agent(a.clone()));
+        }
+        SessionKind::from_tool_kind(self.tool, self.acp_agent_id.as_deref())
+    }
+
+    /// Canonical string emitted in the wire/disk `"agent"` field (`"claude"`, `"acp:copilot"`, `"shell"`, ...).
+    pub fn session_kind_str(&self) -> String {
+        if let Some(ref a) = self.agent {
+            return a.as_str().to_string();
+        }
+        crate::agent::canonical_session_kind_str(self.tool, self.acp_agent_id.as_deref())
+    }
+}
+
+impl_agent_wire_compat!(SessionInfo, |s| s.acp_agent_id.as_deref());
 
 fn default_true() -> bool {
     true
@@ -946,9 +1019,11 @@ pub struct BackgroundTask {
 
 /// Structured read-only activity snapshot for a running or historical subagent (`session.taskEvents`)
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct TaskEventsResponse {
     pub task_id: String,
+    #[serde(default, skip_serializing)]
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     /// "running" | "completed" | "failed" | "stopped" | "unknown"
     pub status: String,
@@ -977,6 +1052,8 @@ pub struct TaskEventsResponse {
     /// Standard Event timeline rendered directly by ChatView
     pub events: Vec<Event>,
 }
+
+impl_agent_wire_compat!(TaskEventsResponse, |_| None);
 
 /// A queued message
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1351,13 +1428,9 @@ pub enum EventBody {
     Interrupted {
         reason: String,
     },
-    /// Continue with another tool: `to` true in the original session (the work went to `sessionId`), false in the new
-    /// one (it took over from `sessionId`)
-    Handoff {
-        session_id: String,
-        tool: ToolKind,
-        to: bool,
-    },
+    /// Continue with another AI agent: `to` true in the original session (the work went to `sessionId`), false in the new
+    /// one (it took over from `sessionId`). Dual-writes `"agent"` + legacy `"tool"` (+ `"acpAgentId"`).
+    Handoff(HandoffPayload),
     /// /clear: all events before this one were deleted; on receipt the client drops events it holds with a smaller seq
     Cleared {},
     /// Rewind to an earlier user turn: events with `seq >= to_seq` before this event were truncated;
@@ -1522,6 +1595,19 @@ impl EventBody {
             detail: Some(detail),
         }
     }
+
+    pub fn handoff(session_id: impl Into<String>, agent: AgentId, to: bool) -> Self {
+        EventBody::Handoff(HandoffPayload::from_agent(session_id, agent, to))
+    }
+
+    pub fn handoff_legacy(
+        session_id: impl Into<String>,
+        tool: ToolKind,
+        acp_agent_id: Option<&str>,
+        to: bool,
+    ) -> Self {
+        EventBody::Handoff(HandoffPayload::from_legacy(session_id, tool, acp_agent_id, to))
+    }
 }
 
 /// One in-progress streaming segment (unfinalized assistant text or thinking) cached in daemon memory
@@ -1636,9 +1722,11 @@ pub struct ApiKeyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct AccountProfileView {
     pub id: String,
+    #[serde(default, skip_serializing)]
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     pub label: String,
     pub auth_kind: AccountAuthKind,
@@ -1666,6 +1754,8 @@ pub struct AccountProfileView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual: Option<ActualAuth>,
 }
+
+impl_agent_wire_compat!(AccountProfileView, |_| None);
 
 /// Codex's `model_provider` in config.toml, when it isn't the built-in OpenAI one: requests go to that provider,
 /// so the ChatGPT login in auth.json isn't what the tool uses
@@ -1711,8 +1801,10 @@ pub struct ToolNativeStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct ToolAccountsSummary {
+    #[serde(default, skip_serializing)]
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     pub oauth_isolation: AccountIsolation,
     pub supports_oauth: bool,
@@ -1725,12 +1817,19 @@ pub struct ToolAccountsSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_status: Option<ToolNativeStatus>,
     pub accounts: Vec<AccountProfileView>,
+    /// Declarative auth and API-key form schema for capability-driven account dialogs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_schema: Option<AgentAuthSchema>,
 }
 
+impl_agent_wire_compat!(ToolAccountsSummary, |_| None);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct AccountLoginUpdate {
     pub job_id: String,
+    #[serde(default, skip_serializing)]
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
@@ -1762,6 +1861,8 @@ pub struct AccountLoginUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
 }
+
+impl_agent_wire_compat!(AccountLoginUpdate, |_| None);
 
 /// One stored credential belonging to a provider integration of a multi-provider tool (e.g. OpenCode).
 /// Secrets are never returned by list RPCs; only a masked preview is exposed.
@@ -1821,10 +1922,25 @@ pub struct ProviderCatalogEntry {
     pub env_vars: Vec<String>,
 }
 
-/// Response payload for `tools.accounts.providers.list`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Declarative UI copy and fallback command hints for a multi-provider auth panel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ProviderAuthUiHints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_desc_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_placeholder_key: Option<String>,
+    /// CLI login prefix for manual terminal fallback (e.g. `"opencode auth login"` / `"pi auth login"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_login_command: Option<String>,
+}
+
+/// Response payload for `agents.accounts.providers.list` (and legacy `tools.accounts.providers.list`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct ProviderAuthSummary {
+    #[serde(default, skip_serializing)]
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     pub credentials: Vec<ProviderCredentialView>,
     pub catalog: Vec<ProviderCatalogEntry>,
@@ -1832,7 +1948,11 @@ pub struct ProviderAuthSummary {
     pub detected_env_vars: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logins: Vec<AccountLoginUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_hints: Option<ProviderAuthUiHints>,
 }
+
+impl_agent_wire_compat!(ProviderAuthSummary, |_| None);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1961,6 +2081,9 @@ pub struct HelloResult {
     pub os: String,
     pub arch: String,
     pub home: String,
+    /// Unified v2 AI Agent descriptors (built-in agents + user-configured custom ACP agents).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<AgentInfo>,
     pub tools: Vec<ToolInfo>,
     /// Detected status of host-configured custom ACP agents
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1971,8 +2094,10 @@ pub struct HelloResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct HistoryEntry {
+    #[serde(default, skip_serializing)]
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     pub id: String,
     pub cwd: String,
@@ -1999,6 +2124,8 @@ pub struct HistoryEntry {
     pub noise: bool,
 }
 
+impl_agent_wire_compat!(HistoryEntry, |_| None);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryListResponse {
@@ -2020,8 +2147,10 @@ pub struct HistoryReadResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct HistoryImportItem {
+    #[serde(default, skip_serializing)]
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     pub id: String,
     pub cwd: String,
@@ -2035,9 +2164,13 @@ pub struct HistoryImportItem {
     pub account_id: Option<String>,
 }
 
+impl_agent_wire_compat!(HistoryImportItem, |_| None);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct HistoryImportResultItem {
+    #[serde(default, skip_serializing)]
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     pub external_id: String,
     pub session_id: String,
@@ -2047,6 +2180,8 @@ pub struct HistoryImportResultItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<ErrorDetail>,
 }
+
+impl_agent_wire_compat!(HistoryImportResultItem, |_| None);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2071,7 +2206,7 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolOverride {
     /// Override the executable path
@@ -2091,6 +2226,10 @@ pub struct DaemonSettings {
     /// Host-owned custom ACP coding agents
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acp_agents: Vec<AcpAgentConfig>,
+    /// Per-agent executable and argument overrides (v2 canonical; merged with legacy `tools` on read).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agents: std::collections::BTreeMap<String, AgentOverride>,
+    /// Legacy per-tool overrides kept synchronized for v1 client and rollback compatibility.
     #[serde(default)]
     pub tools: std::collections::BTreeMap<String, ToolOverride>,
     #[serde(default)]
@@ -2154,6 +2293,29 @@ pub struct DaemonSettings {
     /// Unified host control-plane MCP (`yi_console`) governance settings
     #[serde(default, skip_serializing_if = "ConsoleMcpSettings::is_default")]
     pub console_mcp: ConsoleMcpSettings,
+}
+
+impl DaemonSettings {
+    /// Look up an agent executable/args override, preferring v2 `agents` over legacy `tools`.
+    pub fn effective_agent_override(&self, id: &str) -> Option<&AgentOverride> {
+        self.agents.get(id).or_else(|| self.tools.get(id))
+    }
+
+    /// Return the merged view of all agent overrides (`agents` takes precedence over `tools`).
+    pub fn effective_agent_overrides(&self) -> std::collections::BTreeMap<String, AgentOverride> {
+        let mut merged = self.tools.clone();
+        for (k, v) in &self.agents {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
+    }
+
+    /// Synchronize v2 `agents` and legacy `tools` maps so both v1 and v2 readers stay consistent.
+    pub fn sync_agent_tool_mirrors(&mut self) {
+        let merged = self.effective_agent_overrides();
+        self.agents = merged.clone();
+        self.tools = merged;
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2390,7 +2552,7 @@ pub enum McpTransport {
     Http,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
     pub name: String,
@@ -2408,8 +2570,138 @@ pub struct McpServerConfig {
     pub url: String,
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, String>,
+    /// v2 AI Agent selection list; empty (alongside empty `tools`) selects all AI agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<AgentId>,
+    /// Legacy v1 tool selection list kept synchronized for backward compatibility.
     #[serde(default)]
     pub tools: Vec<ToolKind>,
+}
+
+impl McpServerConfig {
+    /// Return selected AI agents (empty means all AI agents).
+    pub fn effective_agents(&self) -> Vec<AgentId> {
+        if !self.agents.is_empty() {
+            return self.agents.clone();
+        }
+        self.tools
+            .iter()
+            .filter_map(|t| AgentId::from_tool_kind(*t, None))
+            .collect()
+    }
+
+    /// Whether this MCP server is selected for `agent_id`.
+    /// - Empty `agents` and empty `tools` applies to all AI agents.
+    /// - When `agents` is non-empty, `agents` is authoritative (plus legacy `ToolKind::Acp` wildcard in `tools` for any `acp:<slug>`).
+    /// - When `agents` is empty and `tools` is non-empty (e.g. legacy v1 config or wildcard-only `tools: ["acp"]`), matches against `tools`.
+    pub fn matches_agent(&self, agent_id: &AgentId) -> bool {
+        if self.agents.is_empty() && self.tools.is_empty() {
+            return true;
+        }
+        if !self.agents.is_empty() {
+            return self.agents.iter().any(|a| a == agent_id)
+                || (agent_id.is_custom_acp() && self.tools.contains(&ToolKind::Acp));
+        }
+        if let Some(legacy) = agent_id.to_tool_kind() {
+            return self.tools.contains(&legacy);
+        }
+        false
+    }
+
+    /// Reconcile dual-field `(agents, tools)` edits against the previously stored config so
+    /// single-field updates (from v1 or older v2 editors) stay consistent while preserving
+    /// specific custom ACP selections (`acp:<slug>`) separately from the legacy all-ACP
+    /// wildcard (`ToolKind::Acp`).
+    pub fn reconcile_selection(
+        &mut self,
+        old: Option<&McpServerConfig>,
+        has_agents: bool,
+        has_tools: bool,
+    ) {
+        let dedupe_agents = |agents: &mut Vec<AgentId>| {
+            let mut seen = Vec::with_capacity(agents.len());
+            agents.retain(|a| {
+                if seen.contains(a) {
+                    false
+                } else {
+                    seen.push(a.clone());
+                    true
+                }
+            });
+        };
+        let tools_from_agents = |agents: &[AgentId], keep_acp_wildcard: bool| -> Vec<ToolKind> {
+            let mut out = Vec::new();
+            for a in agents {
+                // Never widen a specific custom ACP agent (`acp:<slug>`) into the legacy all-ACP
+                // wildcard `ToolKind::Acp`; the wildcard is only kept when explicitly requested.
+                if a.is_custom_acp() {
+                    continue;
+                }
+                if let Some(tk) = a.to_tool_kind() {
+                    if !out.contains(&tk) {
+                        out.push(tk);
+                    }
+                }
+            }
+            if keep_acp_wildcard && !out.contains(&ToolKind::Acp) {
+                out.push(ToolKind::Acp);
+            }
+            out
+        };
+        let agents_from_tools = |tools: &[ToolKind]| -> Vec<AgentId> {
+            let mut out = Vec::new();
+            for &t in tools {
+                if let Some(a) = AgentId::from_tool_kind(t, None) {
+                    if !out.contains(&a) {
+                        out.push(a);
+                    }
+                }
+            }
+            out
+        };
+        match (has_agents, has_tools) {
+            (true, false) => {
+                dedupe_agents(&mut self.agents);
+                self.tools = tools_from_agents(&self.agents, false);
+            }
+            (false, true) => {
+                self.agents = agents_from_tools(&self.tools);
+                self.tools = tools_from_agents(&self.agents, self.tools.contains(&ToolKind::Acp));
+            }
+            (true, true) => {
+                dedupe_agents(&mut self.agents);
+                let has_acp_wildcard = self.tools.contains(&ToolKind::Acp);
+                let expected_tools = tools_from_agents(&self.agents, has_acp_wildcard);
+                let mut deduped_tools = Vec::with_capacity(self.tools.len());
+                for &t in &self.tools {
+                    if !deduped_tools.contains(&t) {
+                        deduped_tools.push(t);
+                    }
+                }
+                let already_consistent = expected_tools.len() == deduped_tools.len()
+                    && expected_tools.iter().all(|t| deduped_tools.contains(t));
+                if already_consistent {
+                    self.tools = expected_tools;
+                    return;
+                }
+                let old_agents = old.map(|s| s.agents.as_slice());
+                let old_tools = old.map(|s| s.tools.as_slice());
+                let agents_changed = old_agents.is_some_and(|oa| oa != self.agents.as_slice());
+                let tools_changed = old_tools.is_some_and(|ot| ot != self.tools.as_slice());
+                if agents_changed && !tools_changed {
+                    self.tools = expected_tools;
+                } else if tools_changed && !agents_changed {
+                    self.agents = agents_from_tools(&deduped_tools);
+                    self.tools = tools_from_agents(&self.agents, has_acp_wildcard);
+                } else if !self.agents.is_empty() {
+                    self.tools = expected_tools;
+                } else {
+                    self.tools = deduped_tools;
+                }
+            }
+            (false, false) => {}
+        }
+    }
 }
 
 pub const DEFAULT_IDLE_RELEASE_MINUTES: u32 = 30;
@@ -2466,10 +2758,15 @@ pub mod methods {
     pub const HELLO: &str = "hello";
     /// Lightweight liveness check -> {ok: true}
     pub const PING: &str = "ping";
-    pub const TOOLS_DETECT: &str = "tools.detect";
-    /// Re-detect configured custom ACP agents on this host -> Vec<AcpAgentInfo>
-    pub const ACP_AGENTS: &str = "acp.agents";
+    /// Re-detect installed AI agents and configured custom ACP agents on this host -> Vec<AgentInfo>
+    pub const AGENTS_DETECT: &str = "agents.detect";
     /// Probe a draft or saved custom ACP agent configuration -> AcpTestResult
+    pub const AGENTS_CUSTOM_TEST: &str = "agents.custom.test";
+    /// Legacy v1 alias for `agents.detect`
+    pub const TOOLS_DETECT: &str = "tools.detect";
+    /// Legacy v1 alias: re-detect configured custom ACP agents on this host -> Vec<AcpAgentInfo>
+    pub const ACP_AGENTS: &str = "acp.agents";
+    /// Legacy v1 alias for `agents.custom.test`
     pub const ACP_TEST: &str = "acp.test";
     pub const SESSION_LIST: &str = "session.list";
     pub const COMPUTER_USE_STATUS: &str = "computerUse.status";
@@ -2703,6 +3000,44 @@ pub mod methods {
     pub const SESSION_READ_GRANTS: &str = "session.readGrants";
     /// Budgeted summary of a session for an `@` reference or a hand-off message {sessionId} -> {text}
     pub const SESSION_DIGEST: &str = "session.digest";
+    /// Models an AI agent offers (for new sessions) {agent, accountId?, refresh?} -> [ModelOption] | {models, added, changed}
+    pub const AGENTS_MODELS: &str = "agents.models";
+    /// Dynamic model parameters for the new session page {agent?, model, cwd?} -> [ModelConfigOption]
+    pub const AGENTS_MODEL_CONFIG: &str = "agents.modelConfig";
+    /// AI agent account quota {agent, accountId?, refresh?}
+    pub const AGENTS_QUOTA: &str = "agents.quota";
+    /// Quotas across all configured AI agent accounts {agent?, refresh?, refreshInactive?} -> {agents, tools}
+    pub const AGENTS_QUOTAS: &str = "agents.quotas";
+    /// Multi-account configuration & native auth status {agent?, checkNative?} -> {agents, tools}
+    pub const AGENTS_ACCOUNTS_LIST: &str = "agents.accounts.list";
+    pub const AGENTS_ACCOUNTS_CAPTURE: &str = "agents.accounts.capture";
+    pub const AGENTS_ACCOUNTS_SAVE: &str = "agents.accounts.save";
+    pub const AGENTS_ACCOUNTS_DELETE: &str = "agents.accounts.delete";
+    pub const AGENTS_ACCOUNTS_ACTIVATE: &str = "agents.accounts.activate";
+    pub const AGENTS_ACCOUNTS_SET_POLICY: &str = "agents.accounts.setPolicy";
+    pub const AGENTS_ACCOUNTS_LOGIN_START: &str = "agents.accounts.loginStart";
+    pub const AGENTS_ACCOUNTS_LOGIN_INPUT: &str = "agents.accounts.loginInput";
+    pub const AGENTS_ACCOUNTS_LOGIN_CANCEL: &str = "agents.accounts.loginCancel";
+    pub const AGENTS_ACCOUNTS_EXPORT: &str = "agents.accounts.export";
+    pub const AGENTS_ACCOUNTS_REVEAL: &str = "agents.accounts.reveal";
+    pub const AGENTS_ACCOUNTS_IMPORT: &str = "agents.accounts.import";
+    pub const AGENTS_ACCOUNTS_CONVERT: &str = "agents.accounts.convert";
+    pub const AGENTS_ACCOUNTS_REORDER: &str = "agents.accounts.reorder";
+    pub const AGENTS_ACCOUNTS_TEST: &str = "agents.accounts.test";
+    pub const AGENTS_ACCOUNTS_PROVIDERS_LIST: &str = "agents.accounts.providers.list";
+    pub const AGENTS_ACCOUNTS_PROVIDERS_SAVE_KEY: &str = "agents.accounts.providers.saveKey";
+    pub const AGENTS_ACCOUNTS_PROVIDERS_SWITCH: &str = "agents.accounts.providers.switch";
+    pub const AGENTS_ACCOUNTS_PROVIDERS_REMOVE: &str = "agents.accounts.providers.remove";
+    pub const AGENTS_ACCOUNTS_PROVIDERS_EXPORT: &str = "agents.accounts.providers.export";
+    pub const AGENTS_ACCOUNTS_PROVIDERS_IMPORT: &str = "agents.accounts.providers.import";
+    pub const AGENTS_ACCOUNTS_PROVIDERS_LOGIN_START: &str = "agents.accounts.providers.loginStart";
+    pub const AGENTS_ACCOUNTS_PROVIDERS_LOGIN_CANCEL: &str = "agents.accounts.providers.loginCancel";
+    /// {refresh?} -> {agents, tools, jobs, info}: newest published versions and upgrade jobs
+    pub const AGENTS_LATEST: &str = "agents.latest";
+    /// {agent} -> {started}: upgrade an AI agent with its own update command; progress arrives as `agents.updating`
+    pub const AGENTS_UPDATE: &str = "agents.update";
+
+    /// Legacy v1 aliases for `agents.*` RPCs (kept for backward compatibility)
     /// Models a tool offers (for new sessions) {tool} -> [ModelOption]
     pub const TOOLS_MODELS: &str = "tools.models";
     /// Cursor model parameters for the new session page {model, cwd?} -> [ModelConfigOption]: cached, else read from a
@@ -2927,11 +3262,17 @@ pub mod methods {
     pub const EV_SESSION_REMOVED: &str = "session.removed";
     pub const EV_PTY_OUTPUT: &str = "pty.output";
     pub const EV_NOTIFY: &str = "notify";
-    /// {tool, job: ToolJob, line?, tools?}: an upgrade started, printed a line, or ended (then with the re-detected tools)
+    /// v2: {agent, tool, job: ToolJob, line?, agents?, tools?}: an AI agent upgrade started, printed a line, or ended
+    pub const EV_AGENTS_UPDATING: &str = "agents.updating";
+    /// v2: AccountLoginUpdate: interactive login progress, OAuth link / device code / completion
+    pub const EV_AGENTS_ACCOUNT_LOGIN: &str = "agents.accountLogin";
+    /// v2: {agents: Vec<AgentInfo>}: detected AI agents or custom ACP agents changed on this host
+    pub const EV_AGENTS_UPDATED: &str = "agents.updated";
+    /// Legacy v1: {tool, job: ToolJob, line?, tools?}: an upgrade started, printed a line, or ended (then with the re-detected tools)
     pub const EV_TOOLS_UPDATING: &str = "tools.updating";
-    /// {tool?}: account list or active account changed on the host
+    /// {agent?, tool?}: account list or active account changed on the host
     pub const EV_ACCOUNTS_UPDATED: &str = "accounts.updated";
-    /// AccountLoginUpdate: interactive login progress, OAuth link / device code / completion
+    /// Legacy v1: AccountLoginUpdate: interactive login progress, OAuth link / device code / completion
     pub const EV_ACCOUNT_LOGIN: &str = "tools.accountLogin";
     /// {type: "bots.changed" | "bots.notify" | "bots.attention" | "bots.interaction" | "bots.taskUpgraded", ...}
     pub const EV_BOTS_EVENT: &str = "bots.event";
@@ -2958,6 +3299,63 @@ pub mod methods {
     pub const EV_BROWSER_INSPECT_PICKED: &str = "browser.inspect.picked";
     /// {agents: Vec<AcpAgentInfo>}: host-configured custom ACP agents changed
     pub const EV_ACP_AGENTS_UPDATED: &str = "acp.agentsUpdated";
+
+    /// Returns true if `method` is a privileged account / provider-auth RPC (v2 `agents.accounts.*` or v1 `tools.accounts.*`).
+    pub fn is_agent_account_rpc(method: &str) -> bool {
+        method.starts_with("agents.accounts.") || method.starts_with("tools.accounts.")
+    }
+
+    /// Map a legacy `tools.*` / `acp.*` method name to its canonical v2 `agents.*` equivalent,
+    /// returning `method` unchanged if it is already canonical or belongs to another domain.
+    pub fn canonical_agent_method(method: &str) -> &str {
+        match method {
+            TOOLS_DETECT => AGENTS_DETECT,
+            ACP_TEST => AGENTS_CUSTOM_TEST,
+            TOOLS_MODELS => AGENTS_MODELS,
+            TOOLS_MODEL_CONFIG => AGENTS_MODEL_CONFIG,
+            TOOLS_QUOTA => AGENTS_QUOTA,
+            TOOLS_QUOTAS => AGENTS_QUOTAS,
+            TOOLS_LATEST => AGENTS_LATEST,
+            TOOLS_UPDATE => AGENTS_UPDATE,
+            TOOLS_ACCOUNTS_LIST => AGENTS_ACCOUNTS_LIST,
+            TOOLS_ACCOUNTS_CAPTURE => AGENTS_ACCOUNTS_CAPTURE,
+            TOOLS_ACCOUNTS_SAVE => AGENTS_ACCOUNTS_SAVE,
+            TOOLS_ACCOUNTS_DELETE => AGENTS_ACCOUNTS_DELETE,
+            TOOLS_ACCOUNTS_ACTIVATE => AGENTS_ACCOUNTS_ACTIVATE,
+            TOOLS_ACCOUNTS_SET_POLICY => AGENTS_ACCOUNTS_SET_POLICY,
+            TOOLS_ACCOUNTS_LOGIN_START => AGENTS_ACCOUNTS_LOGIN_START,
+            TOOLS_ACCOUNTS_LOGIN_INPUT => AGENTS_ACCOUNTS_LOGIN_INPUT,
+            TOOLS_ACCOUNTS_LOGIN_CANCEL => AGENTS_ACCOUNTS_LOGIN_CANCEL,
+            TOOLS_ACCOUNTS_EXPORT => AGENTS_ACCOUNTS_EXPORT,
+            TOOLS_ACCOUNTS_REVEAL => AGENTS_ACCOUNTS_REVEAL,
+            TOOLS_ACCOUNTS_IMPORT => AGENTS_ACCOUNTS_IMPORT,
+            TOOLS_ACCOUNTS_CONVERT => AGENTS_ACCOUNTS_CONVERT,
+            TOOLS_ACCOUNTS_REORDER => AGENTS_ACCOUNTS_REORDER,
+            TOOLS_ACCOUNTS_TEST => AGENTS_ACCOUNTS_TEST,
+            TOOLS_ACCOUNTS_PROVIDERS_LIST => AGENTS_ACCOUNTS_PROVIDERS_LIST,
+            TOOLS_ACCOUNTS_PROVIDERS_SAVE_KEY => AGENTS_ACCOUNTS_PROVIDERS_SAVE_KEY,
+            TOOLS_ACCOUNTS_PROVIDERS_SWITCH => AGENTS_ACCOUNTS_PROVIDERS_SWITCH,
+            TOOLS_ACCOUNTS_PROVIDERS_REMOVE => AGENTS_ACCOUNTS_PROVIDERS_REMOVE,
+            TOOLS_ACCOUNTS_PROVIDERS_EXPORT => AGENTS_ACCOUNTS_PROVIDERS_EXPORT,
+            TOOLS_ACCOUNTS_PROVIDERS_IMPORT => AGENTS_ACCOUNTS_PROVIDERS_IMPORT,
+            TOOLS_ACCOUNTS_PROVIDERS_LOGIN_START => AGENTS_ACCOUNTS_PROVIDERS_LOGIN_START,
+            TOOLS_ACCOUNTS_PROVIDERS_LOGIN_CANCEL => AGENTS_ACCOUNTS_PROVIDERS_LOGIN_CANCEL,
+            other => other,
+        }
+    }
+
+    /// Map a canonical v2 notification method to its legacy v1 equivalent when `peer_protocol < 2`.
+    pub fn notification_for_protocol(method: &'static str, peer_protocol: u32) -> &'static str {
+        if peer_protocol >= 2 {
+            return method;
+        }
+        match method {
+            EV_AGENTS_UPDATING => EV_TOOLS_UPDATING,
+            EV_AGENTS_ACCOUNT_LOGIN => EV_ACCOUNT_LOGIN,
+            EV_AGENTS_UPDATED => EV_ACP_AGENTS_UPDATED,
+            other => other,
+        }
+    }
 
     /// Returns true if `method` belongs to the daemon-hosted Bot / Connector / Interaction control plane.
     pub fn is_bot_rpc(method: &str) -> bool {
@@ -3144,5 +3542,458 @@ mod tests {
         assert!(raw.contains(r#""undoRef":"refs/yi/checkpoints/s1/undo-123""#));
         let back: Event = serde_json::from_str(&raw).unwrap();
         assert_eq!(back.body, ev.body);
+    }
+
+    #[test]
+    fn agent_id_and_session_kind_validation() {
+        assert_eq!(AgentId::try_new("claude").unwrap().as_str(), "claude");
+        assert_eq!(AgentId::try_new("acp:copilot").unwrap().custom_acp_slug(), Some("copilot"));
+        assert!(AgentId::try_new("acp:my_agent-2").unwrap().is_custom_acp());
+        assert_eq!(AgentId::try_new("gemini-cli").unwrap().as_str(), "gemini-cli");
+
+        // Reject invalid, empty, bare "acp", uppercase, and reserved non-AI session slugs.
+        for bad in ["", "   ", "acp", "acp:", "acp:BadCase", "shell", "files", "browser", "Upper", "a/b", "a:b"] {
+            assert!(AgentId::try_new(bad).is_err(), "expected invalid AgentId: {bad:?}");
+            let json_str = serde_json::to_string(bad).unwrap();
+            assert!(serde_json::from_str::<AgentId>(&json_str).is_err(), "serde must reject: {bad:?}");
+        }
+
+        // Legacy pair roundtrip.
+        let copilot = AgentId::custom_acp("copilot").unwrap();
+        assert_eq!(copilot.to_legacy_pair(), ("acp", Some("copilot")));
+        assert_eq!(AgentId::from_legacy_pair("acp", Some("copilot")).unwrap(), copilot);
+        assert!(AgentId::from_legacy_pair("acp", None).is_err());
+
+        // SessionKind parsing and separation from non-AI kinds.
+        assert_eq!(SessionKind::parse("shell", None).unwrap(), SessionKind::Shell);
+        assert_eq!(SessionKind::parse("files", None).unwrap(), SessionKind::Files);
+        assert_eq!(SessionKind::parse("browser", None).unwrap(), SessionKind::Browser);
+        assert!(!SessionKind::Shell.is_agent());
+        assert!(SessionKind::Shell.has_process());
+        assert!(!SessionKind::Files.has_process());
+        assert!(!SessionKind::Browser.has_process());
+
+        let acp_kind = SessionKind::parse("acp", Some("copilot")).unwrap();
+        assert_eq!(acp_kind, SessionKind::Agent(copilot.clone()));
+        assert_eq!(acp_kind.as_str(), "acp:copilot");
+        assert_eq!(acp_kind.to_legacy_pair(), ("acp", Some("copilot")));
+        assert_eq!(serde_json::to_string(&acp_kind).unwrap(), r#""acp:copilot""#);
+        assert_eq!(serde_json::from_str::<SessionKind>(r#""acp:copilot""#).unwrap(), acp_kind);
+    }
+
+    #[test]
+    fn session_info_v1_v2_and_rollback_compat() {
+        // 1. Deserialize pure v1 JSON (no "agent" field) for custom ACP session.
+        let v1_json = serde_json::json!({
+            "id": "s-1",
+            "tool": "acp",
+            "acpAgentId": "copilot",
+            "acpAgentName": "GitHub Copilot",
+            "mode": "structured",
+            "cwd": "/repo",
+            "title": "hello",
+            "status": "idle",
+            "externalId": "ext-1",
+            "createdAt": 1,
+            "updatedAt": 2,
+            "lastSeq": 3,
+            "pendingPermissions": 0,
+            "usage": {}
+        });
+        let info: SessionInfo = serde_json::from_value(v1_json).unwrap();
+        assert_eq!(info.tool, ToolKind::Acp);
+        assert_eq!(info.acp_agent_id.as_deref(), Some("copilot"));
+        assert_eq!(info.agent_id(), Some(AgentId::custom_acp("copilot").unwrap()));
+        assert_eq!(info.session_kind_str(), "acp:copilot");
+
+        // 2. Serialize emits BOTH v2 "agent" AND v1 rollback fields ("tool":"acp" + "acpAgentId":"copilot").
+        let serialized = serde_json::to_value(&info).unwrap();
+        assert_eq!(serialized["agent"], "acp:copilot");
+        assert_eq!(serialized["tool"], "acp");
+        assert_eq!(serialized["acpAgentId"], "copilot");
+
+        // 3. Deserialize pure v2 JSON (ONLY "agent":"acp:copilot", no "tool" or "acpAgentId").
+        let v2_only = serde_json::json!({
+            "id": "s-2",
+            "agent": "acp:copilot",
+            "mode": "structured",
+            "cwd": "/repo",
+            "title": "v2",
+            "status": "idle",
+            "externalId": null,
+            "createdAt": 1,
+            "updatedAt": 2,
+            "lastSeq": 0,
+            "pendingPermissions": 0,
+            "usage": {}
+        });
+        let info2: SessionInfo = serde_json::from_value(v2_only).unwrap();
+        assert_eq!(info2.tool, ToolKind::Acp);
+        assert_eq!(info2.acp_agent_id.as_deref(), Some("copilot"));
+        assert_eq!(info2.session_kind().unwrap(), SessionKind::Agent(AgentId::custom_acp("copilot").unwrap()));
+    }
+
+    #[test]
+    fn handoff_event_v1_v2_and_legacy_bare_acp_compat() {
+        // v2 custom ACP handoff emits agent + legacy tool + acpAgentId.
+        let ev = Event {
+            seq: 5,
+            ts: 100,
+            body: EventBody::handoff("s-2", AgentId::custom_acp("copilot").unwrap(), true),
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["kind"], "handoff");
+        assert_eq!(v["agent"], "acp:copilot");
+        assert_eq!(v["tool"], "acp");
+        assert_eq!(v["acpAgentId"], "copilot");
+        assert_eq!(v["to"], true);
+        let back: Event = serde_json::from_value(v).unwrap();
+        assert_eq!(back.body, ev.body);
+
+        // Pure v2 JSON without "tool" deserializes cleanly.
+        let v2_only = serde_json::json!({
+            "seq": 6, "ts": 101, "kind": "handoff",
+            "sessionId": "s-3", "agent": "codex", "to": false
+        });
+        let back2: Event = serde_json::from_value(v2_only).unwrap();
+        assert_eq!(back2.body, EventBody::handoff("s-3", AgentId::builtin(agent_ids::CODEX), false));
+
+        // Legacy persisted bare "tool":"acp" (without acpAgentId) must remain readable!
+        let legacy_bare_acp = serde_json::json!({
+            "seq": 7, "ts": 102, "kind": "handoff",
+            "sessionId": "s-4", "tool": "acp", "to": true
+        });
+        let back3: Event = serde_json::from_value(legacy_bare_acp).unwrap();
+        match back3.body {
+            EventBody::Handoff(h) => {
+                assert_eq!(h.tool, ToolKind::Acp);
+                assert!(h.agent.is_none());
+                assert_eq!(h.agent_str(), "acp");
+            }
+            other => panic!("expected Handoff, got {other:?}"),
+        }
+
+        // Non-AI legacy ToolKind variants (shell/files/browser) must serialize without "agent"
+        // and roundtrip cleanly, including reading payloads that carry non-AI slugs in "agent".
+        for tk in [ToolKind::Shell, ToolKind::Files, ToolKind::Browser] {
+            let non_ai = Event {
+                seq: 8,
+                ts: 103,
+                body: EventBody::handoff_legacy("s-non-ai", tk, None, true),
+            };
+            let v = serde_json::to_value(&non_ai).unwrap();
+            assert!(v.get("agent").is_none(), "non-AI handoff must omit agent field for {tk:?}: {v}");
+            assert_eq!(v["tool"], tk.as_str());
+            let rt: Event = serde_json::from_value(v).unwrap();
+            assert_eq!(rt.body, non_ai.body);
+
+            let with_agent_key = serde_json::json!({
+                "seq": 9, "ts": 104, "kind": "handoff",
+                "sessionId": "s-non-ai", "agent": tk.as_str(), "tool": tk.as_str(), "to": false
+            });
+            let rt2: Event = serde_json::from_value(with_agent_key).unwrap();
+            assert_eq!(rt2.body, EventBody::handoff_legacy("s-non-ai", tk, None, false));
+        }
+
+        // Invalid agent strings must still be rejected.
+        let invalid = serde_json::json!({
+            "seq": 10, "ts": 105, "kind": "handoff",
+            "sessionId": "s-bad", "agent": "BAD!ID", "to": true
+        });
+        assert!(serde_json::from_value::<Event>(invalid).is_err());
+    }
+
+    #[test]
+    fn settings_mcp_and_method_compat_helpers() {
+        let mut settings = DaemonSettings::default();
+        settings.tools.insert("claude".into(), ToolOverride { command: "/old/claude".into(), extra_args: vec![] });
+        settings.agents.insert("claude".into(), AgentOverride { command: "/new/claude".into(), extra_args: vec!["--v".into()] });
+        settings.tools.insert("codex".into(), ToolOverride { command: "/usr/bin/codex".into(), extra_args: vec![] });
+        assert_eq!(settings.effective_agent_override("claude").unwrap().command, "/new/claude");
+        assert_eq!(settings.effective_agent_override("codex").unwrap().command, "/usr/bin/codex");
+        settings.sync_agent_tool_mirrors();
+        assert_eq!(settings.tools["claude"].command, "/new/claude");
+        assert_eq!(settings.agents["codex"].command, "/usr/bin/codex");
+
+        let mcp: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "name": "srv", "command": "x", "tools": ["acp"]
+        }))
+        .unwrap();
+        assert!(mcp.matches_agent(&AgentId::custom_acp("copilot").unwrap()));
+        assert!(!mcp.matches_agent(&AgentId::builtin(agent_ids::CLAUDE)));
+
+        assert_eq!(methods::canonical_agent_method(methods::TOOLS_MODELS), methods::AGENTS_MODELS);
+        assert_eq!(methods::canonical_agent_method(methods::ACP_TEST), methods::AGENTS_CUSTOM_TEST);
+        assert!(methods::is_agent_account_rpc(methods::AGENTS_ACCOUNTS_REVEAL));
+        assert!(methods::is_agent_account_rpc(methods::TOOLS_ACCOUNTS_REVEAL));
+        assert_eq!(methods::notification_for_protocol(methods::EV_AGENTS_UPDATING, 2), methods::EV_AGENTS_UPDATING);
+        assert_eq!(methods::notification_for_protocol(methods::EV_AGENTS_UPDATING, 1), methods::EV_TOOLS_UPDATING);
+        assert_eq!(methods::notification_for_protocol(methods::EV_AGENTS_UPDATED, 1), methods::EV_ACP_AGENTS_UPDATED);
+    }
+
+    #[test]
+    fn open_builtin_agent_and_custom_acp_roundtrip_without_proto_enum_change() {
+        // 1. A future built-in agent ("gemini-cli") not present in ToolKind must round-trip cleanly
+        // through SessionInfo and all agent-scoped wire structs without deserialization failure or
+        // being mislabeled as "acp".
+        let session_v2 = serde_json::json!({
+            "id": "s-gemini",
+            "agent": "gemini-cli",
+            "mode": "structured",
+            "cwd": "/repo",
+            "title": "Gemini",
+            "status": "idle",
+            "externalId": null,
+            "createdAt": 1,
+            "updatedAt": 2,
+            "lastSeq": 0,
+            "pendingPermissions": 0,
+            "usage": {}
+        });
+        let s: SessionInfo = serde_json::from_value(session_v2).unwrap();
+        assert_eq!(s.agent_id().unwrap().as_str(), "gemini-cli");
+        assert_eq!(s.session_kind_str(), "gemini-cli");
+        let s_out = serde_json::to_value(&s).unwrap();
+        assert_eq!(s_out["agent"], "gemini-cli");
+        assert_eq!(s_out["tool"], "gemini-cli");
+        assert!(s_out.get("acpAgentId").is_none());
+
+        // 2. Custom ACP ("acp:copilot") must preserve its slug across structs lacking acp_agent_id.
+        let hist_in = serde_json::json!({
+            "agent": "acp:copilot",
+            "id": "ext-1",
+            "cwd": "/repo",
+            "title": "Copilot run",
+            "updatedAt": 100,
+            "readable": false
+        });
+        let he: HistoryEntry = serde_json::from_value(hist_in).unwrap();
+        assert_eq!(he.agent_id().unwrap().as_str(), "acp:copilot");
+        let he_out = serde_json::to_value(&he).unwrap();
+        assert_eq!(he_out["agent"], "acp:copilot");
+        assert_eq!(he_out["tool"], "acp");
+        assert_eq!(he_out["acpAgentId"], "copilot");
+
+        let hi: HistoryImportItem = serde_json::from_value(serde_json::json!({
+            "agent": "acp:copilot",
+            "id": "ext-1",
+            "cwd": "/repo"
+        }))
+        .unwrap();
+        assert_eq!(hi.agent_id().unwrap().as_str(), "acp:copilot");
+        let hi_out = serde_json::to_value(&hi).unwrap();
+        assert_eq!(hi_out["agent"], "acp:copilot");
+        assert_eq!(hi_out["acpAgentId"], "copilot");
+
+        let te: TaskEventsResponse = serde_json::from_value(serde_json::json!({
+            "taskId": "t-1",
+            "agent": "gemini-cli",
+            "status": "completed",
+            "events": []
+        }))
+        .unwrap();
+        assert_eq!(te.agent_id().unwrap().as_str(), "gemini-cli");
+        let te_out = serde_json::to_value(&te).unwrap();
+        assert_eq!(te_out["agent"], "gemini-cli");
+        assert_eq!(te_out["tool"], "gemini-cli");
+
+        let acc: AccountProfileView = serde_json::from_value(serde_json::json!({
+            "id": "a1",
+            "agent": "gemini-cli",
+            "label": "Work",
+            "authKind": "oauth",
+            "isolation": "isolated",
+            "active": true,
+            "allowAutoFailover": true,
+            "priority": 0
+        }))
+        .unwrap();
+        assert_eq!(acc.agent_id().unwrap().as_str(), "gemini-cli");
+        assert_eq!(serde_json::to_value(&acc).unwrap()["agent"], "gemini-cli");
+
+        let sum: ToolAccountsSummary = serde_json::from_value(serde_json::json!({
+            "agent": "gemini-cli",
+            "oauthIsolation": "isolated",
+            "supportsOauth": true,
+            "supportsApiKey": false,
+            "supportsDeviceAuth": false,
+            "supportsInteractiveLogin": false,
+            "autoFailover": true,
+            "accounts": []
+        }))
+        .unwrap();
+        assert_eq!(sum.agent_id().unwrap().as_str(), "gemini-cli");
+        assert_eq!(serde_json::to_value(&sum).unwrap()["agent"], "gemini-cli");
+
+        // 3. Non-AI SessionKind ("shell") still has agent: None and serializes cleanly.
+        let sh: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "s-sh",
+            "tool": "shell",
+            "mode": "terminal",
+            "cwd": "/repo",
+            "title": "Shell",
+            "status": "idle",
+            "externalId": null,
+            "createdAt": 1,
+            "updatedAt": 2,
+            "lastSeq": 0,
+            "pendingPermissions": 0,
+            "usage": {}
+        }))
+        .unwrap();
+        assert!(sh.agent.is_none());
+        assert_eq!(sh.session_kind().unwrap(), SessionKind::Shell);
+        let sh_out = serde_json::to_value(&sh).unwrap();
+        assert_eq!(sh_out["agent"], "shell");
+        assert_eq!(sh_out["tool"], "shell");
+    }
+
+    #[test]
+    fn legacy_bare_acp_session_without_slug_roundtrips_without_breaking_reload() {
+        let legacy_json = serde_json::json!({
+            "id": "s-legacy-acp",
+            "tool": "acp",
+            "mode": "structured",
+            "cwd": "/repo",
+            "title": "Old ACP",
+            "status": "idle",
+            "externalId": null,
+            "createdAt": 1,
+            "updatedAt": 2,
+            "lastSeq": 0,
+            "pendingPermissions": 0,
+            "usage": {}
+        });
+        let info: SessionInfo = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(info.tool, ToolKind::Acp);
+        assert!(info.agent.is_none());
+        assert!(info.acp_agent_id.is_none());
+
+        let saved = serde_json::to_value(&info).unwrap();
+        assert_eq!(saved["tool"], "acp");
+        assert!(saved.get("agent").is_none(), "bare acp without slug must omit invalid agent field: {saved}");
+
+        // Reloading the re-saved JSON must succeed cleanly (never dropped by load_sessions)
+        let reloaded: SessionInfo = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded.id, "s-legacy-acp");
+        assert_eq!(reloaded.tool, ToolKind::Acp);
+        assert!(reloaded.agent.is_none());
+    }
+
+    #[test]
+    fn mcp_server_matches_agent_respects_authoritative_agents_and_acp_wildcard() {
+        let claude = AgentId::builtin("claude");
+        let codex = AgentId::builtin("codex");
+        let custom = AgentId::custom_acp("copilot").unwrap();
+
+        // Explicit `agents` must NOT union stale built-ins left in `tools`
+        let srv_explicit = McpServerConfig {
+            agents: vec![codex.clone()],
+            tools: vec![ToolKind::Claude],
+            ..Default::default()
+        };
+        assert!(srv_explicit.matches_agent(&codex));
+        assert!(!srv_explicit.matches_agent(&claude));
+        assert!(!srv_explicit.matches_agent(&custom));
+
+        // Explicit `agents` still honors legacy `ToolKind::Acp` wildcard in `tools`
+        let srv_with_wildcard = McpServerConfig {
+            agents: vec![codex.clone()],
+            tools: vec![ToolKind::Codex, ToolKind::Acp],
+            ..Default::default()
+        };
+        assert!(srv_with_wildcard.matches_agent(&codex));
+        assert!(srv_with_wildcard.matches_agent(&custom));
+        assert!(!srv_with_wildcard.matches_agent(&claude));
+
+        // Wildcard-only `tools: ["acp"]` with empty `agents` must NEVER widen to all agents
+        let srv_wildcard_only = McpServerConfig {
+            agents: vec![],
+            tools: vec![ToolKind::Acp],
+            ..Default::default()
+        };
+        assert!(srv_wildcard_only.matches_agent(&custom));
+        assert!(!srv_wildcard_only.matches_agent(&claude));
+        assert!(!srv_wildcard_only.matches_agent(&codex));
+
+        // Both empty => matches all AI agents
+        let srv_all = McpServerConfig::default();
+        assert!(srv_all.matches_agent(&claude));
+        assert!(srv_all.matches_agent(&codex));
+        assert!(srv_all.matches_agent(&custom));
+
+        // Reconciling a tools-only edit (e.g. Claude -> Codex) overwrites stale `agents`
+        let old = McpServerConfig {
+            agents: vec![claude.clone()],
+            tools: vec![ToolKind::Claude],
+            ..Default::default()
+        };
+        let mut edited_tools_only = McpServerConfig {
+            agents: vec![claude.clone()],
+            tools: vec![ToolKind::Codex],
+            ..Default::default()
+        };
+        edited_tools_only.reconcile_selection(Some(&old), true, true);
+        assert_eq!(edited_tools_only.agents, vec![codex.clone()]);
+        assert_eq!(edited_tools_only.tools, vec![ToolKind::Codex]);
+        assert!(edited_tools_only.matches_agent(&codex));
+        assert!(!edited_tools_only.matches_agent(&claude));
+    }
+
+    #[test]
+    fn mcp_server_specific_custom_acp_never_widens_to_all_acp() {
+        let claude = AgentId::builtin("claude");
+        let foo = AgentId::custom_acp("foo").unwrap();
+        let bar = AgentId::custom_acp("bar").unwrap();
+
+        // Agents-only submission with a single custom ACP agent must NOT emit legacy `ToolKind::Acp`.
+        let mut srv = McpServerConfig {
+            agents: vec![foo.clone()],
+            tools: vec![],
+            ..Default::default()
+        };
+        srv.reconcile_selection(None, true, false);
+        assert_eq!(srv.agents, vec![foo.clone()]);
+        assert!(srv.tools.is_empty(), "specific acp:foo must not synthesize ToolKind::Acp");
+        assert!(srv.matches_agent(&foo));
+        assert!(!srv.matches_agent(&bar));
+        assert!(!srv.matches_agent(&claude));
+
+        // Dual-field submission with built-in + specific custom ACP keeps only built-in in `tools`.
+        let mut mixed = McpServerConfig {
+            agents: vec![claude.clone(), foo.clone()],
+            tools: vec![ToolKind::Claude],
+            ..Default::default()
+        };
+        mixed.reconcile_selection(None, true, true);
+        assert_eq!(mixed.agents, vec![claude.clone(), foo.clone()]);
+        assert_eq!(mixed.tools, vec![ToolKind::Claude]);
+        assert!(mixed.matches_agent(&claude));
+        assert!(mixed.matches_agent(&foo));
+        assert!(!mixed.matches_agent(&bar));
+
+        // Toggling explicit all-ACP wildcard on/off alongside a specific custom ACP preserves `agents`.
+        let old_specific = srv.clone();
+        let mut add_wildcard = McpServerConfig {
+            agents: vec![foo.clone()],
+            tools: vec![ToolKind::Acp],
+            ..Default::default()
+        };
+        add_wildcard.reconcile_selection(Some(&old_specific), true, true);
+        assert_eq!(add_wildcard.agents, vec![foo.clone()]);
+        assert_eq!(add_wildcard.tools, vec![ToolKind::Acp]);
+        assert!(add_wildcard.matches_agent(&foo));
+        assert!(add_wildcard.matches_agent(&bar));
+
+        let mut drop_wildcard = McpServerConfig {
+            agents: vec![foo.clone()],
+            tools: vec![],
+            ..Default::default()
+        };
+        drop_wildcard.reconcile_selection(Some(&add_wildcard), true, true);
+        assert_eq!(drop_wildcard.agents, vec![foo.clone()]);
+        assert!(drop_wildcard.tools.is_empty());
+        assert!(drop_wildcard.matches_agent(&foo));
+        assert!(!drop_wildcard.matches_agent(&bar));
     }
 }

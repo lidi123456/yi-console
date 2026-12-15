@@ -132,6 +132,20 @@ pub fn truncate(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// `/bin/bash -lc 'touch x'` -> `touch x`
+pub(crate) fn strip_shell_wrapper(cmd: &str) -> String {
+    for prefix in ["/bin/bash -lc ", "bash -lc ", "/bin/zsh -lc ", "/bin/sh -c "] {
+        if let Some(rest) = cmd.strip_prefix(prefix) {
+            let r = rest.trim();
+            if r.len() >= 2 && r.starts_with('\'') && r.ends_with('\'') {
+                return r[1..r.len() - 1].to_string();
+            }
+            return r.to_string();
+        }
+    }
+    cmd.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

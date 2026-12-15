@@ -523,7 +523,7 @@
   "sideChatHiddenBadge": "隐藏旁路",
   "sideChatNew": "新建旁路对话",
   "sideChatNewWithTool": "用 {{tool}} 新建旁路…",
-  "sideChatNoToolAvailable": "当前主机没有可用于旁路对话的 AI 工具",
+  "sideChatNoToolAvailable": "当前主机没有可用于旁路对话的 AI Agent",
   "sideChatNothingToAdd": "这条旁路对话还没有可带回的内容",
   "sideChatOrWebTip": "新建旁路对话或网页",
   "sideChatPlaceholder": "在旁路提问…（Enter 发送，Shift+Enter 换行）",

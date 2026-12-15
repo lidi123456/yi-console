@@ -1,9 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { getT, trErr, useLang } from '../../i18n';
 import { isUnknownMethod } from '../../rpcError';
-import { errorToast, openSettings, setHostTools, setToolJob, toast, useStore, type HostEntry } from '../../store';
+import {
+  errorToast,
+  getHostAgentsVersion,
+  openSettings,
+  setHostAgentsIfCurrent,
+  setHostToolsIfCurrent,
+  setToolJob,
+  toast,
+  useStore,
+  type HostEntry,
+} from '../../store';
 import { rpc } from '../../transport';
-import { TOOL_LABEL, supportsAccountsTool, supportsProviderAuthTool, type AcpAgentConfig, type AcpAgentInfo, type AcpTestResult, type ToolInfo, type ToolJob, type ToolKind, type ToolLatest } from '../../types';
+import { TOOL_LABEL, agentCaps, type AcpAgentConfig, type AcpAgentInfo, type AcpTestResult, type AgentInfo, type ToolInfo, type ToolJob, type ToolKind, type ToolLatest } from '../../types';
 import { openAccountManager } from '../AccountManagerModal';
 import { AcpAgentModal, AcpTestResultPanel, formatArgsInput } from '../AcpAgentModal';
 import { older, semver } from '../HostTools';
@@ -18,7 +28,6 @@ const ts = getT('settingsSpace');
 const ta = getT('acpSettings');
 
 const AI_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
-const ALL_TOOLS: ToolKind[] = [...AI_TOOLS, 'shell'];
 
 function HostOffline({ host }: { host?: HostEntry }) {
   return (
@@ -43,8 +52,14 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   useLang();
   const hostId = host?.config.id ?? '';
   const connected = host?.status.status === 'connected';
+  const hostAgents = host?.status.hello?.agents;
   const tools = host?.status.hello?.tools ?? [];
   const acpInfos: AcpAgentInfo[] = host?.status.hello?.acpAgents ?? [];
+  const builtinAiIds: ToolKind[] =
+    hostAgents && hostAgents.length > 0
+      ? (hostAgents.filter((a) => !a.custom).map((a) => a.id as ToolKind))
+      : AI_TOOLS;
+  const railTools: ToolKind[] = [...builtinAiIds, 'shell'];
   const jobs = useStore((s) => s.toolJobs[hostId]) ?? {};
   const { saved, draft, dirty, saving, setDraft, saveImmediate, commitDraft, discardDraft } = useHostSettings();
 
@@ -62,7 +77,8 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   const acpConfigs = draft?.acpAgents ?? saved?.acpAgents ?? [];
 
   const argsKey = `${hostId}:${selectedBuiltin ?? ''}`;
-  const [argsText, setArgsText] = useState(() => (selectedBuiltin ? draft?.tools[selectedBuiltin]?.extraArgs ?? [] : []).join(' '));
+  const overrideOf = (d: typeof draft, k: ToolKind) => d?.agents?.[k] ?? d?.tools[k];
+  const [argsText, setArgsText] = useState(() => (selectedBuiltin ? overrideOf(draft, selectedBuiltin)?.extraArgs ?? [] : []).join(' '));
   const argsKeyRef = useRef<string | null>(draft && selectedBuiltin ? argsKey : null);
 
   useEffect(() => {
@@ -73,7 +89,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
     }
     if (argsKeyRef.current !== argsKey) {
       argsKeyRef.current = argsKey;
-      setArgsText((draft.tools[selectedBuiltin]?.extraArgs ?? []).join(' '));
+      setArgsText((overrideOf(draft, selectedBuiltin)?.extraArgs ?? []).join(' '));
     }
   }, [argsKey, draft, selectedBuiltin]);
 
@@ -87,16 +103,27 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
     if (!hostId || !connected) return;
     const targetHost = hostId;
     const reqId = ++latestReqRef.current;
+    const agentsVerBefore = getHostAgentsVersion(targetHost);
     setChecking(true);
     try {
-      const r = await rpc<{ tools: Record<string, ToolLatest>; jobs: Record<string, ToolJob>; info?: ToolInfo[] }>(
+      const r = await rpc<{
+        agents?: Record<string, ToolLatest>;
+        tools: Record<string, ToolLatest>;
+        jobs: Record<string, ToolJob>;
+        agentsInfo?: AgentInfo[];
+        info?: ToolInfo[];
+      }>(
         targetHost,
-        'tools.latest',
+        'agents.latest',
         { refresh },
       );
       if (latestReqRef.current !== reqId) return;
-      setLatest(r.tools);
-      if (r.info) setHostTools(targetHost, r.info);
+      setLatest(r.agents ?? r.tools);
+      if (Array.isArray(r.agentsInfo) && r.agentsInfo.length > 0) {
+        setHostAgentsIfCurrent(targetHost, agentsVerBefore, r.agentsInfo);
+      } else if (r.info) {
+        setHostToolsIfCurrent(targetHost, agentsVerBefore, r.info);
+      }
       for (const [k, j] of Object.entries(r.jobs ?? {})) setToolJob(targetHost, k, j);
     } catch (e) {
       if (latestReqRef.current !== reqId) return;
@@ -132,7 +159,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
 
   const runUpdate = async (kind: ToolKind) => {
     try {
-      await rpc(hostId, 'tools.update', { tool: kind });
+      await rpc(hostId, 'agents.update', { agent: kind, tool: kind });
     } catch (e) {
       errorToast(e);
     }
@@ -141,15 +168,17 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   const refreshModels = async (kind: ToolKind, acpAgentId?: string, displayLabel?: string) => {
     const targetHost = hostId;
     const key = acpAgentId ? `${targetHost}:acp:${acpAgentId}` : `${targetHost}:${kind}`;
+    const agentId = acpAgentId ? `acp:${acpAgentId}` : kind;
     setRefreshingModels((s) => new Set(s).add(key));
     try {
-      const r = await rpc<{ models: unknown[]; added: number; changed: boolean } | unknown[]>(targetHost, 'tools.models', {
+      const r = await rpc<{ models: unknown[]; added: number; changed: boolean } | unknown[]>(targetHost, 'agents.models', {
+        agent: agentId,
         tool: kind,
         ...(acpAgentId ? { acpAgentId } : {}),
         refresh: true,
       });
       if (Array.isArray(r)) throw new Error(tx('needsNewerDaemonForModels'));
-      const tool = displayLabel || TOOL_LABEL[kind];
+      const tool = displayLabel || displayNameOf(kind);
       toast(
         r.added > 0
           ? tx('modelsRefreshed', { tool, n: r.models.length, m: r.added })
@@ -223,7 +252,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   const runAcpTest = async (agent: AcpAgentConfig) => {
     setAcpTesting(agent.id);
     try {
-      const res = await rpc<AcpTestResult>(hostId, 'acp.test', { agent });
+      const res = await rpc<AcpTestResult>(hostId, 'agents.custom.test', { agent });
       setAcpTests((prev) => ({ ...prev, [agent.id]: res }));
     } catch (e) {
       errorToast(e);
@@ -233,16 +262,50 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   };
 
   const setToolOverride = (k: ToolKind, p: Partial<{ command: string; extraArgs: string[] }>) => {
-    setDraft((cur) => ({
-      ...cur,
-      tools: {
-        ...cur.tools,
-        [k]: { command: '', extraArgs: [], ...(cur.tools[k] as { command: string; extraArgs: string[] } | undefined), ...p },
-      },
-    }));
+    setDraft((cur) => {
+      const nextEntry = {
+        command: '',
+        extraArgs: [],
+        ...((cur.agents?.[k] ?? cur.tools[k]) as { command: string; extraArgs: string[] } | undefined),
+        ...p,
+      };
+      const isEmpty = !nextEntry.command.trim() && nextEntry.extraArgs.length === 0;
+      const nextAgents = { ...(cur.agents ?? cur.tools) };
+      const nextTools = { ...cur.tools };
+      if (isEmpty) {
+        delete nextAgents[k];
+        delete nextTools[k];
+      } else {
+        nextAgents[k] = nextEntry;
+        nextTools[k] = nextEntry;
+      }
+      return {
+        ...cur,
+        agents: nextAgents,
+        tools: nextTools,
+      };
+    });
   };
 
-  const infoOf = (k: ToolKind) => tools.find((x) => x.kind === k);
+  const displayNameOf = (k: ToolKind) =>
+    hostAgents?.find((a) => a.id === k)?.displayName || TOOL_LABEL[k] || k;
+  const infoOf = (k: ToolKind): ToolInfo | undefined => {
+    const a = hostAgents?.find((x) => x.id === k);
+    if (a) {
+      return {
+        kind: k,
+        available: a.available,
+        path: a.path ?? null,
+        version: a.version ?? null,
+        structured: a.capabilities.structured,
+        oauthIsolation: a.oauthIsolation,
+        accountCount: a.accountCount,
+        activeAccountId: a.activeAccountId ?? null,
+        activeAccountLabel: a.activeAccountLabel ?? null,
+      };
+    }
+    return tools.find((x) => x.kind === k);
+  };
   const hasNewer = (k: ToolKind) => {
     const tInfo = infoOf(k);
     const l = latest?.[k]?.latest;
@@ -255,8 +318,11 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   const curJob = selectedBuiltin ? jobs[selectedBuiltin] : undefined;
   const curVer = semver(curInfo?.version);
   const curNewer = selectedBuiltin ? hasNewer(selectedBuiltin) : false;
-  const curOverride = selectedBuiltin ? draft?.tools[selectedBuiltin] : undefined;
+  const curOverride = selectedBuiltin ? overrideOf(draft, selectedBuiltin) : undefined;
   const isShell = selectedBuiltin === 'shell';
+  const curAuthMode = selectedBuiltin && !isShell ? agentCaps(selectedBuiltin, hostAgents).authMode : 'none';
+  const curIsProviderAuth = curAuthMode === 'providerAuth';
+  const curHasAuth = curAuthMode !== 'none';
 
   const curAcp = selectedAcpId ? acpConfigs.find((a) => a.id === selectedAcpId) : undefined;
   const curAcpInfo = selectedAcpId ? acpInfos.find((a) => a.id === selectedAcpId) : undefined;
@@ -278,7 +344,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
 
       <div className="ss-studio">
         <div className="ss-tool-rail" role="tablist" aria-label={ts('navTools')}>
-          {ALL_TOOLS.map((k, idx) => {
+          {railTools.map((k, idx) => {
             const d = infoOf(k);
             const v = semver(d?.version);
             const lat = latest?.[k];
@@ -286,7 +352,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
             const j = jobs[k];
             return (
               <div key={k}>
-                {idx === AI_TOOLS.length && <div className="ss-tool-sep" />}
+                {idx === builtinAiIds.length && <div className="ss-tool-sep" />}
                 <div className={`ss-tool-item ${selected === k ? 'active' : ''}`}>
                   <button
                     type="button"
@@ -297,7 +363,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                   >
                     <ToolBadge tool={k} size={22} />
                     <div className="grow min0">
-                      <div className="ss-tool-item-name truncate">{TOOL_LABEL[k]}</div>
+                      <div className="ss-tool-item-name truncate">{displayNameOf(k)}</div>
                       <div className="ss-tool-item-ver truncate">
                         {d?.available ? (
                           <>
@@ -500,7 +566,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
               <ToolBadge tool={selectedBuiltin} size={38} />
               <div className="grow min0">
                 <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                  <h2 style={{ margin: 0, fontSize: 18 }}>{TOOL_LABEL[selectedBuiltin]}</h2>
+                  <h2 style={{ margin: 0, fontSize: 18 }}>{displayNameOf(selectedBuiltin)}</h2>
                   {curInfo?.available && (curVer || curInfo.version) && (
                     <span className="mono muted small">{curVer ?? curInfo.version}</span>
                   )}
@@ -569,9 +635,9 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
               </div>
             )}
 
-            {!isShell && (supportsAccountsTool(selectedBuiltin) || supportsProviderAuthTool(selectedBuiltin)) && (
+            {!isShell && curHasAuth && (
               <SettingSection
-                title={supportsProviderAuthTool(selectedBuiltin) ? ts('sectionToolProviders') : ts('sectionToolAccounts')}
+                title={curIsProviderAuth ? ts('sectionToolProviders') : ts('sectionToolAccounts')}
                 first
               >
                 <SettingRow
@@ -582,7 +648,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                         ? tv('configuredAccounts', { n: curInfo.accountCount })
                         : tv('noConfiguredAccounts')
                   }
-                  desc={supportsProviderAuthTool(selectedBuiltin) ? ts('toolProvidersDesc') : tv('toolAccountsDesc')}
+                  desc={curIsProviderAuth ? ts('toolProvidersDesc') : tv('toolAccountsDesc')}
                 >
                   <button
                     type="button"
@@ -590,7 +656,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                     onClick={() => openAccountManager({ hostId, tool: selectedBuiltin })}
                   >
                     <Icon name="key" size={13} />{' '}
-                    {supportsProviderAuthTool(selectedBuiltin) ? ts('manageProviders') : tv('manageAccounts')}
+                    {curIsProviderAuth ? ts('manageProviders') : tv('manageAccounts')}
                   </button>
                 </SettingRow>
               </SettingSection>
@@ -599,7 +665,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
             {draft && (
               <SettingSection
                 title={ts('sectionToolLaunch')}
-                first={isShell || (!supportsAccountsTool(selectedBuiltin) && !supportsProviderAuthTool(selectedBuiltin))}
+                first={isShell || !curHasAuth}
               >
                 <SettingRow title={ts('toolCommandLabel')} desc={ts('toolCommandDesc')}>
                   <input
@@ -664,11 +730,11 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
           saveLabel={ts('saveAndRedetect')}
           onDiscard={() => {
             discardDraft();
-            setArgsText((saved?.tools[selectedBuiltin]?.extraArgs ?? []).join(' '));
+            setArgsText((overrideOf(saved, selectedBuiltin)?.extraArgs ?? []).join(' '));
           }}
           onSave={async () => {
             const before = argsText;
-            const normalized = (draft?.tools[selectedBuiltin]?.extraArgs ?? []).join(' ');
+            const normalized = (overrideOf(draft, selectedBuiltin)?.extraArgs ?? []).join(' ');
             if (await commitDraft()) {
               setArgsText((cur) => (cur === before ? normalized : cur));
             }

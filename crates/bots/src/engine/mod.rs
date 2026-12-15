@@ -30,6 +30,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
+use yi_proto::{error_codes, AppError};
 
 pub(super) const GATEWAY_KV_NS: &str = "_gateway";
 pub(super) const OUTBOX_ATTEMPTS: u32 = 8;
@@ -511,6 +512,17 @@ impl Engine {
                 }
             }
         }
+        let allowed = self.backend.mcp_supported_agents();
+        if !crate::config::is_valid_bot_agent_for(c.bot.tool.trim(), Some(&allowed)) {
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "bots.toolUnsupported",
+                format!("Bots can only use AI agents that support MCP: {}", c.bot.tool),
+            )
+            .param("tool", c.bot.tool.as_str())
+            .param("agent", c.bot.tool.as_str())
+            .into());
+        }
         let prompt = self.bot_prompt(c);
         if let Some(existing) = row.session.clone() {
             let updated = self
@@ -521,7 +533,9 @@ impl Engine {
                 .await;
             match updated {
                 Ok(info) => {
-                    let tool_matches = info["tool"].as_str().map_or(true, |t| t == c.bot.tool);
+                    let tool_matches = session_agent_id(&info)
+                        .as_deref()
+                        .map_or(true, |a| a == c.bot.tool.trim());
                     if tool_matches {
                         let _ = self
                             .rpc(
@@ -563,22 +577,18 @@ impl Engine {
             c.bot.cwd.clone()
         };
         let _ = self.rpc("fs.mkdir", json!({ "path": cwd })).await;
-        let info = self
-            .rpc(
-                "session.create",
-                json!({
-                    "tool": c.bot.tool,
-                    "cwd": cwd,
-                    "title": c.name,
-                    "model": c.bot.model,
-                    "effort": c.bot.effort,
-                    "permissionMode": c.bot.permission_mode,
-                    "accountId": c.bot.account_id,
-                    "appendSystemPrompt": prompt,
-                    "bot": self.link(c, "bot", None),
-                }),
-            )
-            .await?;
+        let mut create_params = json!({
+            "cwd": cwd,
+            "title": c.name,
+            "model": c.bot.model,
+            "effort": c.bot.effort,
+            "permissionMode": c.bot.permission_mode,
+            "accountId": c.bot.account_id,
+            "appendSystemPrompt": prompt,
+            "bot": self.link(c, "bot", None),
+        });
+        apply_session_create_agent(&mut create_params, &c.bot.tool);
+        let info = self.rpc("session.create", create_params).await?;
         let sid = info["id"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("session.create returned no id"))?
@@ -655,7 +665,8 @@ impl Engine {
         }
         let id = c.id.clone();
         let now = now_ms();
-        let saved = self.store.save_bot_tx(&id, origin, now, |old| {
+        let allowed = self.backend.mcp_supported_agents();
+        let saved = self.store.save_bot_tx(&id, origin, now, Some(&allowed), |old| {
             let delta = old.and_then(|o| prompt::format_sops_delta(&o.config.sops, &c.sops));
             let inbox_raw = delta.and_then(|(summary, body)| {
                 let item = Inbox::note(
@@ -835,5 +846,45 @@ impl Engine {
             }
         }
         id.to_string()
+    }
+}
+
+/// Resolve the canonical AI agent identifier (`"claude"`, `"acp:foo"`, …) from a `SessionInfo` JSON object,
+/// preferring v2 `agent` and falling back to legacy `tool` + `acpAgentId`.
+pub(super) fn session_agent_id(info: &Value) -> Option<String> {
+    if let Some(a) = info["agent"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(a.to_string());
+    }
+    let tool = info["tool"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    if tool == "acp" {
+        if let Some(slug) = info["acpAgentId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("acp:{slug}"));
+        }
+    }
+    Some(tool.to_string())
+}
+
+/// Populate `agent`, legacy `tool`, and optional `acpAgentId` on a `session.create` payload.
+pub(super) fn apply_session_create_agent(params: &mut Value, raw_agent: &str) {
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    let trimmed = raw_agent.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(aid) = yi_proto::AgentId::try_new(trimmed) {
+        let (legacy_tool, slug) = aid.to_legacy_pair();
+        obj.insert("agent".into(), json!(aid.as_str()));
+        obj.insert("tool".into(), json!(legacy_tool));
+        if let Some(slug) = slug {
+            obj.insert("acpAgentId".into(), json!(slug));
+        }
+    } else {
+        obj.insert("tool".into(), json!(trimmed));
     }
 }

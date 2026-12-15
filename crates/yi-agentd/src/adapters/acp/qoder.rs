@@ -1,62 +1,62 @@
-use super::{flush, has_open_interactions, Pending, State};
+use super::{flush_plain, Pending, Seg, State, ToolState};
 use crate::hub::Emitter;
 use crate::util::now_ms;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use yi_proto::*;
 
-/// Per-process Qoder state isolated from other ACP providers.
+/// Per-process Qoder state owned exclusively by `QoderDialect`.
 #[derive(Default)]
 pub(super) struct QoderState {
     pub(super) config_dir: Option<PathBuf>,
-    /// Advertised by `initialize` (`agentCapabilities._meta.qoder.promptQueueing == true`):
-    /// concurrent `session/prompt` calls are drained mid-turn between tool calls.
+    /// Advertised by `initialize` (`agentCapabilities._meta.qoder.promptQueueing == true`).
     pub(super) prompt_queueing: bool,
-    /// Qoder <= 1.1.80 absorbs a concurrent mid-turn `session/prompt` into the active prompt's turn
-    /// and resolves only the first prompt's JSON-RPC id without resolving the absorbed concurrent id.
-    /// After the first prompt returns while concurrent prompt(s) remain in `st.pending`, wait briefly
-    /// for either their immediate resolution (Qoder >= 1.1.101) or new `runPump` activity before settling.
+    /// Qoder <= 1.1.80 absorbs a concurrent mid-turn `session/prompt` without resolving its RPC id.
     pub(super) orphan_grace: Option<QoderOrphanGrace>,
-    /// Concurrent Qoder prompt ids retired by `qoder_orphan_settle`; if a slow `runPump` turn later
-    /// wakes and resolves one of these ids, we immediately close the reopened wake turn.
+    /// Concurrent Qoder prompt ids retired by `qoder_orphan_settle`.
     pub(super) orphaned_prompts: HashSet<u64>,
-    /// Qoder: a background-task wakeup still streaming after the prompt returned; see `qoder_wake_touch` / `qoder_wake_settle`
+    /// Qoder: a background-task wakeup still streaming after the prompt returned.
     pub(super) wake: Option<QoderWake>,
-    /// Subagent (Agent / Task) tool calls still running in the foreground. Qoder's ACP bridge forwards every subagent's
-    /// streamed text, thinking and tool calls as the parent session's own updates, with nothing to tell them apart, so
-    /// parallel subagents came out as one reply cut mid-word by "thinking" blocks. The parent is blocked on these calls,
-    /// so while any runs, chunks and new tool calls belong to subagents: they are dropped like Claude's subagent
-    /// messages (`parent_tool_use_id`), and the subagent's report arrives as the Agent call's result
+    /// Subagent (`Agent` / `Task`) tool calls still running in the foreground.
     pub(super) subagents: HashSet<String>,
-    /// Tool calls started by subagents, hidden along with their updates
+    /// Tool calls started by subagents, hidden along with their updates.
     pub(super) hidden: HashSet<String>,
     pub(super) seen_usage: HashMap<String, Usage>,
     pub(super) usage_seeded: bool,
 }
 
-/// A Qoder wakeup that ends on a reply with nothing left open settles after this much silence
+impl QoderState {
+    pub(super) fn end_subagents(&mut self) {
+        self.subagents.clear();
+        self.hidden.clear();
+    }
+
+    pub(super) fn resume_wake_after_approval(&mut self) {
+        if let Some(w) = self.wake.as_mut() {
+            w.last = now_ms();
+            w.trailing_text = false;
+        }
+    }
+}
+
+/// A Qoder wakeup that ends on a reply with nothing left open settles after this much silence.
 pub(super) const QODER_WAKE_REPLY_QUIET_MS: i64 = 5_000;
-/// Fallback silence before closing a Qoder wakeup that stopped mid-work (long model latency between steps)
+/// Fallback silence before closing a Qoder wakeup that stopped mid-work.
 pub(super) const QODER_WAKE_QUIET_MS: i64 = 45_000;
-/// Grace window after an earlier Qoder prompt returns `end_turn` while a concurrent mid-turn prompt id
-/// is still pending: Qoder >= 1.1.101 resolves the second id within milliseconds; Qoder <= 1.1.80 leaves
-/// an absorbed mid-turn id permanently unresolved while idle.
+/// Grace window after an earlier Qoder prompt returns `end_turn` while a concurrent mid-turn prompt id is pending.
 pub(super) const QODER_ORPHAN_PROMPT_GRACE_MS: i64 = 2_000;
-/// A wakeup tool call that never reports a terminal status blocks settling only this long (finite fallback)
+/// A wakeup tool call that never reports a terminal status blocks settling only this long.
 pub(super) const QODER_WAKE_OPEN_TOOL_CAP_MS: i64 = 120_000;
 
-/// Pending grace timer waiting to distinguish a Qoder <= 1.1.80 absorbed concurrent `session/prompt`
-/// (permanently unresolved while idle) from a second turn started by `runPump`.
 pub(super) struct QoderOrphanGrace {
     pub(super) since: i64,
     pub(super) stop_reason: Option<String>,
 }
 
-/// Cancel `orphan_grace` if Qoder streams new activity after the first prompt returned, meaning
-/// `runPump` actually launched the concurrent prompt as a follow-up turn.
-pub(super) fn qoder_orphan_touch(st: &mut State, u: &Value) {
-    if st.qoder.orphan_grace.is_none() || st.loading {
+/// Cancel `orphan_grace` if Qoder streams new activity after the first prompt returned.
+pub(super) fn qoder_orphan_touch(qs: &mut QoderState, st: &State, u: &Value) {
+    if qs.orphan_grace.is_none() || st.loading {
         return;
     }
     let kind = u["sessionUpdate"].as_str().unwrap_or("");
@@ -70,13 +70,11 @@ pub(super) fn qoder_orphan_touch(st: &mut State, u: &Value) {
         _ => false,
     };
     if active {
-        st.qoder.orphan_grace = None;
+        qs.orphan_grace = None;
     }
 }
 
-/// Retire remaining concurrent `Pending::Prompt` ids so a Qoder <= 1.1.80 absorbed prompt
-/// cannot keep `st.pending` blocked forever, while allowing a late `runPump` response to settle cleanly.
-fn retire_orphan_prompts(st: &mut State) {
+fn retire_orphan_prompts(qs: &mut QoderState, st: &mut State) {
     let orphan_ids: Vec<u64> = st
         .pending
         .iter()
@@ -85,35 +83,30 @@ fn retire_orphan_prompts(st: &mut State) {
     for id in orphan_ids {
         st.pending.remove(&id);
         st.concurrent_prompts.remove(&id);
-        st.qoder.orphaned_prompts.insert(id);
+        qs.orphaned_prompts.insert(id);
     }
 }
 
-/// Settle an absorbed concurrent Qoder `session/prompt` (Qoder <= 1.1.80) once the grace window
-/// elapses with no new stream updates or pending approvals/questions.
-/// Note: we intentionally do NOT gate on `st.tools` here because `st.tools` retains stale unclosed
-/// calls across turns, whereas any new `tool_call` or non-terminal `tool_call_update` already cancels
-/// `orphan_grace` via `qoder_orphan_touch`.
-pub(super) fn qoder_orphan_settle(st: &mut State, em: &Emitter) -> bool {
-    let Some(g) = st.qoder.orphan_grace.as_ref() else {
+pub(super) fn qoder_orphan_settle(qs: &mut QoderState, st: &mut State, em: &Emitter) -> bool {
+    let Some(g) = qs.orphan_grace.as_ref() else {
         return false;
     };
     if !st.prompting {
-        st.qoder.orphan_grace = None;
+        qs.orphan_grace = None;
         return false;
     }
-    if has_open_interactions(st) {
+    if !st.perms.is_empty() || !st.elicits.is_empty() {
         return false;
     }
     if now_ms() - g.since < QODER_ORPHAN_PROMPT_GRACE_MS {
         return false;
     }
-    let g = st.qoder.orphan_grace.take().unwrap();
-    retire_orphan_prompts(st);
+    let g = qs.orphan_grace.take().unwrap();
+    retire_orphan_prompts(qs, st);
     st.prompting = false;
-    st.end_subagents();
-    flush(st, em);
-    sync_qoder_usage(st, em);
+    qs.end_subagents();
+    flush_plain(st, em);
+    sync_qoder_usage(qs, st, em);
     if let Some(p) = st.session_id.as_deref().and_then(qoder_context) {
         em.context(p);
     }
@@ -131,16 +124,14 @@ pub(super) fn qoder_orphan_settle(st: &mut State, em: &Emitter) -> bool {
     true
 }
 
-/// Interrupt while Qoder is waiting out `orphan_grace`: Qoder <= 1.1.80 is already idle and ignores
-/// `session/cancel`, so retire orphaned prompt ids, drop queued prompts, and close the turn immediately.
-pub(super) fn qoder_interrupt_orphan_grace(st: &mut State, em: &Emitter) -> bool {
-    if st.qoder.orphan_grace.take().is_none() {
+pub(super) fn qoder_interrupt_orphan_grace(qs: &mut QoderState, st: &mut State, em: &Emitter) -> bool {
+    if qs.orphan_grace.take().is_none() {
         return false;
     }
-    retire_orphan_prompts(st);
+    retire_orphan_prompts(qs, st);
     st.prompting = false;
-    st.end_subagents();
-    flush(st, em);
+    qs.end_subagents();
+    flush_plain(st, em);
     st.clear_queue();
     em.event(EventBody::TurnEnd {
         stop_reason: Some("cancelled".into()),
@@ -149,42 +140,38 @@ pub(super) fn qoder_interrupt_orphan_grace(st: &mut State, em: &Emitter) -> bool
     true
 }
 
-/// If a slow `runPump` follow-up prompt resolved after `qoder_orphan_settle` had already retired its id
-/// and `qoder_wake_touch` reopened the turn, close that reopened wake turn immediately.
-pub(super) fn qoder_orphaned_prompt_settled(st: &mut State, em: &Emitter, id: u64) -> bool {
-    if !st.qoder.orphaned_prompts.remove(&id) {
+pub(super) fn qoder_orphaned_prompt_settled(
+    qs: &mut QoderState,
+    st: &mut State,
+    em: &Emitter,
+    id: u64,
+) -> bool {
+    if !qs.orphaned_prompts.remove(&id) {
         return false;
     }
-    if st.qoder.wake.is_some() {
-        flush(st, em);
-        sync_qoder_usage(st, em);
+    if qs.wake.is_some() {
+        flush_plain(st, em);
+        sync_qoder_usage(qs, st, em);
         if let Some(p) = st.session_id.as_deref().and_then(qoder_context) {
             em.context(p);
         }
         if em.end_wake_turn() {
-            st.qoder.wake = None;
-            st.end_subagents();
+            qs.wake = None;
+            qs.end_subagents();
             em.watch_active(false);
         }
     }
     true
 }
 
-/// Qoder's ACP bridge can return `end_turn` while a background task is still running, then keep streaming the
-/// task's wakeup as fresh updates with no second stopReason. Tracks that reopened stream so it can be closed.
 pub(super) struct QoderWake {
-    /// Wall-clock ms of the last content update
     pub(super) last: i64,
-    /// The last content update was assistant text: a trailing reply with nothing open means the wakeup is done
     pub(super) trailing_text: bool,
-    /// Tool calls already open (or stuck) when the wakeup began: they belong to earlier turns and must not block settling
     pub(super) pre_open: HashSet<String>,
 }
 
-/// Reopen the turn on the first wakeup content update so the UI shows it running and the process isn't reaped
-/// as idle; `qoder_wake_settle` closes it once the stream goes quiet. Only Qoder (the config dir marks it).
-pub(super) fn qoder_wake_touch(st: &mut State, em: &Emitter, u: &Value) {
-    if st.qoder.config_dir.is_none() || st.prompting || st.loading || st.session_id.is_none() {
+pub(super) fn qoder_wake_touch(qs: &mut QoderState, st: &State, em: &Emitter, u: &Value) {
+    if qs.config_dir.is_none() || st.prompting || st.loading || st.session_id.is_none() {
         return;
     }
     let kind = u["sessionUpdate"].as_str().unwrap_or("");
@@ -192,39 +179,43 @@ pub(super) fn qoder_wake_touch(st: &mut State, em: &Emitter, u: &Value) {
         "agent_message_chunk" => true,
         "agent_thought_chunk" | "tool_call" => false,
         "tool_call_update" => {
-            // A late terminal update of an already-known tool is not new work: after an interrupt (or between
-            // wakeups) it must not reopen the session; while a wakeup is open it only refreshes the quiet timer
             let terminal = matches!(u["status"].as_str(), Some("completed" | "failed"));
             let known = st.tools.contains_key(u["toolCallId"].as_str().unwrap_or(""));
-            if terminal && known && st.qoder.wake.is_none() {
+            if terminal && known && qs.wake.is_none() {
                 return;
             }
             false
         }
         _ => return,
     };
-    if st.qoder.wake.is_none() {
+    if qs.wake.is_none() {
         em.status(SessionStatus::Running, None);
         em.watch_active(true);
-        let pre_open = st.tools.iter().filter(|(_, t)| !t.done).map(|(id, _)| id.clone()).collect();
-        st.qoder.wake = Some(QoderWake { last: now_ms(), trailing_text, pre_open });
-    } else if let Some(w) = st.qoder.wake.as_mut() {
+        let pre_open = st
+            .tools
+            .iter()
+            .filter(|(_, t)| !t.done)
+            .map(|(id, _)| id.clone())
+            .collect();
+        qs.wake = Some(QoderWake {
+            last: now_ms(),
+            trailing_text,
+            pre_open,
+        });
+    } else if let Some(w) = qs.wake.as_mut() {
         w.last = now_ms();
         w.trailing_text = trailing_text;
     }
 }
 
-/// Close a reopened Qoder wakeup once its stream is quiet and nothing is still open (tool calls opened by this
-/// wakeup, approvals, or a real prompt that now owns the turn). A trailing reply settles quickly; mid-work silence
-/// waits out the fallback. The last buffered segment is flushed first so the reply isn't lost to the TurnEnd.
-pub(super) fn qoder_wake_settle(st: &mut State, em: &Emitter) {
-    let Some(w) = st.qoder.wake.as_ref() else { return };
+pub(super) fn qoder_wake_settle(qs: &mut QoderState, st: &mut State, em: &Emitter) {
+    let Some(w) = qs.wake.as_ref() else { return };
     let (last, trailing_text) = (w.last, w.trailing_text);
     let pre_open = &w.pre_open;
     if st.prompting || !st.queue.is_empty() {
         return;
     }
-    if !st.perms.is_empty() || !st.cursor.asks.is_empty() || !st.elicits.is_empty() {
+    if !st.perms.is_empty() || !st.elicits.is_empty() {
         return;
     }
     let open = st.tools.iter().any(|(id, t)| !t.done && !pre_open.contains(id));
@@ -232,24 +223,24 @@ pub(super) fn qoder_wake_settle(st: &mut State, em: &Emitter) {
     if open && elapsed < QODER_WAKE_OPEN_TOOL_CAP_MS {
         return;
     }
-    let quiet = if trailing_text { QODER_WAKE_REPLY_QUIET_MS } else { QODER_WAKE_QUIET_MS };
+    let quiet = if trailing_text {
+        QODER_WAKE_REPLY_QUIET_MS
+    } else {
+        QODER_WAKE_QUIET_MS
+    };
     if elapsed < quiet {
         return;
     }
-    // Persist the last buffered reply before the TurnEnd clears the live buffer, then commit atomically:
-    // if a real user turn opened meanwhile it owns the session, so leave the wake for its prompt to take over
-    flush(st, em);
-    sync_qoder_usage(st, em);
+    flush_plain(st, em);
+    sync_qoder_usage(qs, st, em);
     if !em.end_wake_turn() {
         return;
     }
-    st.qoder.wake = None;
-    st.end_subagents();
+    qs.wake = None;
+    qs.end_subagents();
     em.watch_active(false);
 }
 
-
-/// Qoder's ACP doesn't push usage_update; take the context ratio from the last record with context_usage_ratio in the session jsonl
 pub(super) fn qoder_context(sid: &str) -> Option<f64> {
     let path = crate::history::find_qoder_file(sid)?;
     let text = std::fs::read_to_string(path).ok()?;
@@ -258,7 +249,10 @@ pub(super) fn qoder_context(sid: &str) -> Option<f64> {
             continue;
         }
         let v: Value = serde_json::from_str(line).ok()?;
-        if let Some(r) = v["message"]["usage"]["context_usage_ratio"].as_f64().filter(|r| *r > 0.0) {
+        if let Some(r) = v["message"]["usage"]["context_usage_ratio"]
+            .as_f64()
+            .filter(|r| *r > 0.0)
+        {
             return Some(r * 100.0);
         }
     }
@@ -304,107 +298,318 @@ fn find_qoder_session_file(config_dir: Option<&Path>, sid: &str) -> Option<PathB
     crate::history::find_qoder_file(sid)
 }
 
-pub(super) fn seed_qoder_usage(st: &mut State) {
-    st.qoder.usage_seeded = true;
+pub(super) fn seed_qoder_usage(qs: &mut QoderState, st: &State) {
+    qs.usage_seeded = true;
     let Some(sid) = st.session_id.as_deref() else {
         return;
     };
-    let Some(path) = find_qoder_session_file(st.qoder.config_dir.as_deref(), sid) else {
+    let Some(path) = find_qoder_session_file(qs.config_dir.as_deref(), sid) else {
         return;
     };
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
-    st.qoder.seen_usage = crate::stats::qoder_session_usage(&text);
+    qs.seen_usage = crate::agents::qoder::stats::session_usage(&text);
 }
 
-pub(super) fn sync_qoder_usage(st: &mut State, em: &Emitter) {
+pub(super) fn sync_qoder_usage(qs: &mut QoderState, st: &State, em: &Emitter) {
     let Some(sid) = st.session_id.as_deref() else {
         return;
     };
-    let Some(path) = find_qoder_session_file(st.qoder.config_dir.as_deref(), sid) else {
-        st.qoder.usage_seeded = true;
+    let Some(path) = find_qoder_session_file(qs.config_dir.as_deref(), sid) else {
+        qs.usage_seeded = true;
         return;
     };
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
-    let latest = crate::stats::qoder_session_usage(&text);
-    if !st.qoder.usage_seeded {
-        st.qoder.usage_seeded = true;
+    let latest = crate::agents::qoder::stats::session_usage(&text);
+    if !qs.usage_seeded {
+        qs.usage_seeded = true;
         if st.resumed {
-            st.qoder.seen_usage = latest;
+            qs.seen_usage = latest;
             return;
         }
     }
-    if let Some(usage) = diff_session_usage(&mut st.qoder.seen_usage, latest) {
+    if let Some(usage) = diff_session_usage(&mut qs.seen_usage, latest) {
         em.event(EventBody::Usage { usage });
     }
 }
 
-fn find_codebuddy_session_file(projects_dir: Option<&Path>, sid: &str) -> Option<PathBuf> {
-    if let Some(dir) = projects_dir {
-        if let Some(p) = crate::history::find_jsonl_by_stem(dir, sid) {
-            return Some(p);
-        }
+/// Qoder (`qodercli --acp`) ACP dialect owning all Qoder-specific state and its 1s settlement timer.
+#[derive(Default)]
+pub struct QoderDialect {
+    pub(super) state: QoderState,
+    tick: Option<tokio::time::Interval>,
+}
+
+impl QoderDialect {
+    pub fn new() -> Self {
+        Self::default()
     }
-    crate::history::find_codebuddy_file(sid)
 }
 
-pub(super) fn seed_codebuddy_usage(st: &mut State) {
-    st.codebuddy.usage_seeded = true;
-    st.codebuddy.turn_credits = 0.0;
-    st.codebuddy.acp_credited_advance = 0.0;
-    let Some(sid) = st.session_id.as_deref() else {
-        return;
-    };
-    let Some(path) = find_codebuddy_session_file(st.codebuddy.projects_dir.as_deref(), sid) else {
-        return;
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return;
-    };
-    st.codebuddy.seen_usage = crate::stats::codebuddy_session_usage(&text);
-}
+impl super::dialect::AcpDialect for QoderDialect {
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 
-pub(super) fn sync_codebuddy_usage(st: &mut State, em: &Emitter) {
-    let acp_credits = std::mem::take(&mut st.codebuddy.turn_credits);
-    let path = st
-        .session_id
-        .as_deref()
-        .and_then(|sid| find_codebuddy_session_file(st.codebuddy.projects_dir.as_deref(), sid));
-    let mut jsonl_delta = None;
-    if let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) {
-        let latest = crate::stats::codebuddy_session_usage(&text);
-        if !st.codebuddy.usage_seeded {
-            st.codebuddy.usage_seeded = true;
-            if st.resumed {
-                st.codebuddy.seen_usage = latest;
-            } else {
-                jsonl_delta = diff_session_usage(&mut st.codebuddy.seen_usage, latest);
+    #[cfg(test)]
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn acp_arg(&self) -> &'static str {
+        "--acp"
+    }
+
+    fn display_name<'a>(&self, _spec: &'a crate::adapters::StartSpec) -> &'a str {
+        "qoder"
+    }
+
+    fn init_state(&mut self, _st: &mut State, spec: &crate::adapters::StartSpec) {
+        self.state.config_dir = Some(crate::adapters::qoder_tasks::config_dir(
+            &spec.cwd,
+            &spec.env,
+            &spec.env_unset,
+        ));
+    }
+
+    fn can_enqueue_steer(&self, _st: &State) -> bool {
+        self.state.orphan_grace.is_none()
+    }
+
+    fn poll_background(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        st: &mut State,
+        _spec: &crate::adapters::StartSpec,
+        em: &Emitter,
+    ) -> std::task::Poll<super::dialect::DialectBackgroundResult> {
+        let active = (self.state.config_dir.is_some() || self.state.orphan_grace.is_some())
+            && st.session_id.is_some()
+            && !st.loading;
+        if !active {
+            return std::task::Poll::Pending;
+        }
+        let tick = self.tick.get_or_insert_with(|| {
+            let mut iv = tokio::time::interval(std::time::Duration::from_secs(1));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            iv
+        });
+        while tick.poll_tick(cx).is_ready() {
+            if let Some(dir) = &self.state.config_dir {
+                em.sync_native_plan_dir(dir);
             }
-        } else {
-            jsonl_delta = diff_session_usage(&mut st.codebuddy.seen_usage, latest);
+            let drain = qoder_orphan_settle(&mut self.state, st, em);
+            qoder_wake_settle(&mut self.state, st, em);
+            if drain {
+                return std::task::Poll::Ready(super::dialect::DialectBackgroundResult {
+                    outbound: vec![],
+                    drain_prompt: true,
+                });
+            }
         }
-    } else {
-        st.codebuddy.usage_seeded = true;
+        std::task::Poll::Pending
     }
 
-    let mut out = jsonl_delta.unwrap_or_default();
-    let jsonl_credits = out.credits;
-    let offset = jsonl_credits.min(st.codebuddy.acp_credited_advance);
-    st.codebuddy.acp_credited_advance -= offset;
-    let net_jsonl = jsonl_credits - offset;
-    if net_jsonl >= acp_credits {
-        out.credits = net_jsonl;
-    } else {
-        out.credits = acp_credits;
-        st.codebuddy.acp_credited_advance += acp_credits - net_jsonl;
+    fn on_prepare_prompt(
+        &mut self,
+        st: &mut State,
+        em: &Emitter,
+        _p: &crate::adapters::Prompt,
+        _brain_dir_override: Option<&Path>,
+    ) -> Option<Value> {
+        self.state.orphan_grace = None;
+        if self.state.wake.take().is_some() {
+            flush_plain(st, em);
+            em.watch_active(false);
+            self.state.subagents.clear();
+        }
+        None
     }
-    if out.input_tokens + out.output_tokens + out.cache_read_tokens + out.cache_write_tokens > 0
-        || out.credits > 1e-9
-    {
-        em.event(EventBody::Usage { usage: out });
+
+    fn supports_mid_turn_steer(&self, _st: &State, _prompt: &crate::adapters::Prompt) -> bool {
+        self.state.prompt_queueing
+    }
+
+    fn send_mid_turn_steer(
+        &mut self,
+        st: &mut State,
+        em: &Emitter,
+        sid: String,
+        seq: u64,
+        next: crate::adapters::Prompt,
+    ) -> Option<Value> {
+        self.state.orphan_grace = None;
+        let blocks = super::build_prompt_blocks(st, em, &next, false);
+        let req = st.req(
+            Pending::Prompt,
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": blocks}),
+        );
+        st.concurrent_prompts.insert(st.next_id, (seq, next));
+        Some(req)
+    }
+
+    fn on_interrupt_prepare(
+        &mut self,
+        st: &mut State,
+        em: &Emitter,
+    ) -> super::dialect::DialectInterruptEffect {
+        let qoder_wake = self.state.wake.is_some();
+        let emitted = qoder_interrupt_orphan_grace(&mut self.state, st, em);
+        super::dialect::DialectInterruptEffect {
+            outbound: vec![],
+            had_active_state: qoder_wake,
+            had_clearing_steer: false,
+            emitted_turn_end: emitted,
+        }
+    }
+
+    fn on_interrupt_finish(&mut self, st: &mut State, em: &Emitter) {
+        if self.state.wake.take().is_some() {
+            self.state.end_subagents();
+            flush_plain(st, em);
+            em.watch_active(false);
+            em.event(EventBody::TurnEnd {
+                stop_reason: Some("cancelled".into()),
+                model: None,
+            });
+        }
+    }
+
+    fn on_approval_answered(&mut self) {
+        self.state.resume_wake_after_approval();
+    }
+
+    fn on_end_subagents(&mut self) {
+        self.state.end_subagents();
+    }
+
+    fn login_command(&self) -> &'static str {
+        "qodercli login"
+    }
+
+    fn on_init_result(&mut self, _st: &mut State, r: &Value, _http_mcp_ok: bool) {
+        self.state.prompt_queueing =
+            r["agentCapabilities"]["_meta"]["qoder"]["promptQueueing"].as_bool() == Some(true);
+    }
+
+    fn read_context_usage(&self, st: &State) -> Option<f64> {
+        st.session_id.as_deref().and_then(qoder_context)
+    }
+
+    fn on_session_ready_usage(&mut self, st: &mut State, _em: &Emitter, is_new: bool) {
+        if is_new {
+            self.state.usage_seeded = true;
+        } else {
+            seed_qoder_usage(&mut self.state, st);
+        }
+    }
+
+    fn on_concurrent_prompt_error(&mut self, _st: &mut State) {
+        self.state.orphan_grace = Some(QoderOrphanGrace {
+            since: now_ms(),
+            stop_reason: Some("error".into()),
+        });
+    }
+
+    fn on_prompt_final_error_cleanup(&mut self) {
+        self.state.orphan_grace = None;
+    }
+
+    fn on_prompt_error(&mut self, st: &mut State, em: &Emitter, _out: &mut Vec<Value>) {
+        sync_qoder_usage(&mut self.state, st, em);
+    }
+
+    fn on_concurrent_prompt_done(&mut self, st: &mut State, em: &Emitter, r: &Value) {
+        sync_qoder_usage(&mut self.state, st, em);
+        if let Some(p) = st.session_id.as_deref().and_then(qoder_context) {
+            em.context(p);
+        }
+        self.state.orphan_grace = Some(QoderOrphanGrace {
+            since: now_ms(),
+            stop_reason: r["stopReason"].as_str().map(str::to_string),
+        });
+    }
+
+    fn on_prompt_before_flush(&mut self, _st: &mut State, _em: &Emitter) {
+        self.state.orphan_grace = None;
+    }
+
+    fn on_prompt_done_usage(
+        &mut self,
+        st: &mut State,
+        _spec: &crate::adapters::StartSpec,
+        em: &Emitter,
+        _r: &Value,
+    ) {
+        sync_qoder_usage(&mut self.state, st, em);
+    }
+
+    fn on_other_rpc_settled(&mut self, st: &mut State, em: &Emitter, id: u64) -> bool {
+        qoder_orphaned_prompt_settled(&mut self.state, st, em, id)
+    }
+
+    fn on_permission_pre(&mut self) {
+        self.state.orphan_grace = None;
+    }
+
+    fn on_session_update_pre(&mut self, st: &mut State, em: &Emitter, params: &Value) -> bool {
+        qoder_orphan_touch(&mut self.state, st, &params["update"]);
+        qoder_wake_touch(&mut self.state, st, em, &params["update"]);
+        false
+    }
+
+    fn on_chunk_pre(&mut self, _st: &State, seg: Seg, _text: &str) -> bool {
+        !(seg != Seg::User && !self.state.subagents.is_empty())
+    }
+
+    fn is_tool_call_hidden(&self, id: &str) -> bool {
+        self.state.hidden.contains(id)
+    }
+
+    fn on_tool_call_filter(
+        &mut self,
+        st: &State,
+        known: bool,
+        id: &str,
+        _u: &Value,
+        t: &ToolState,
+    ) -> bool {
+        let is_agent = matches!(t.name.as_str(), "Agent" | "Task");
+        if !known && !st.loading && !is_agent && !self.state.subagents.is_empty() {
+            self.state.hidden.insert(id.to_string());
+            return false;
+        }
+        if is_agent && !t.done && !st.loading && t.input["run_in_background"] != json!(true) {
+            self.state.subagents.insert(id.to_string());
+        }
+        true
+    }
+
+    fn on_tool_call_done(
+        &mut self,
+        _st: &mut State,
+        _em: &Emitter,
+        id: &str,
+        _status: &str,
+        _command_text: bool,
+        _u: &Value,
+        _t: &ToolState,
+        _output: &mut String,
+        _is_error: &mut bool,
+    ) -> bool {
+        self.state.subagents.remove(id);
+        false
+    }
+
+    fn on_plan_update(&mut self, em: &Emitter) -> bool {
+        self.state
+            .config_dir
+            .as_ref()
+            .is_some_and(|dir| em.sync_native_plan_dir(dir))
     }
 }
-

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use yi_proto::*;
 
 #[derive(Debug, Clone)]
-pub(super) struct PendingElicit {
+pub(crate) struct PendingElicit {
     pub(super) rpc_id: Value,
     pub(super) fields: Vec<ElicitField>,
 }
@@ -35,22 +35,14 @@ pub(super) enum ElicitPropKind {
 }
 
 
-pub(super) fn elicit_title(tool: ToolKind, custom_name: Option<&str>, msg: Option<&str>) -> (String, Option<ErrorDetail>) {
+pub(super) fn elicit_title(agent_name: &str, msg: Option<&str>) -> (String, Option<ErrorDetail>) {
     let m = msg.map(str::trim).unwrap_or("");
     let generic = m.is_empty()
         || m == "The agent has a question."
         || (m.starts_with("The agent has ") && m.ends_with(" questions."));
     if generic {
-        let name = match tool {
-            ToolKind::Antigravity => "Antigravity",
-            ToolKind::Cursor => "Cursor",
-            ToolKind::Kiro => "Kiro",
-            ToolKind::Qoder => "Qoder",
-            ToolKind::Codebuddy => "CodeBuddy",
-            ToolKind::Opencode => "OpenCode",
-            ToolKind::Acp => custom_name.filter(|s| !s.is_empty()).unwrap_or("ACP"),
-            _ => tool.as_str(),
-        };
+        let name = agent_name.trim();
+        let name = if name.is_empty() { "ACP" } else { name };
         (
             format!("{name} has a question for you"),
             Some(ErrorDetail::new("question.promptTitle").param("name", name)),

@@ -2,9 +2,9 @@ import { botCall, refreshBots, requestAdoptSession, switchBotTool, type BotConfi
 import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { selectableTools } from '../newSessionTools';
-import { errorToast, getState, handleSessionsRemoved, hostStatus, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
+import { agentCapsOf, errorToast, getState, handleSessionsRemoved, hostAgents, hostStatus, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
-import { isHostSession, normDirPath, sessionAcpAgent, sessionProjectDir, sessionToolLabel, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
+import { agentCaps, isAiSession, isHostSession, normDirPath, sessionAcpAgent, sessionAgentId, sessionProjectDir, sessionToolLabel, TOOL_LABEL, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { markSeen, markUnread, unseenTurn } from '../overview';
@@ -113,7 +113,7 @@ export async function renameSession(hostId: string, info: SessionInfo) {
 export async function exportSession(hostId: string, info: SessionInfo, how: 'copy' | 'download') {
   try {
     const acpAgents = hostStatus(hostId).hello?.acpAgents;
-    const md = sessionMarkdown(info, await allEvents(hostId, info.id), sessionToolLabel(info, acpAgents));
+    const md = sessionMarkdown(info, await allEvents(hostId, info.id), sessionToolLabel(info, acpAgents, hostAgents(hostId)));
     if (how === 'copy') toast((await writeClipboard(md)) ? tx('copiedAsMarkdown') : tx('failedToCopy'));
     else downloadText(`${safeFileName(info.title)}.md`, md);
   } catch (e) {
@@ -132,6 +132,7 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
     // (the menu already filters most empty sessions; this catches ACP sessions created before anything was said, and after /clear).
     // Older daemons don't send hasUser; skip the check then
     let { path, hasUser } = await rpc<{ path: string | null; hasUser?: boolean }>(hostId, 'session.logFile', { sessionId: info.id });
+    const agents = hostAgents(hostId);
     const custom = customHandoffTemplate();
     const needDigest = !!custom && templateNeedsDigest(custom);
     let digest = '';
@@ -143,7 +144,7 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
         if (!isUnknownMethod(e)) throw e;
         supported = false;
       }
-    } else if (handoffViaSessionRead(info) || custom) {
+    } else if (handoffViaSessionRead(info, agents) || custom) {
       // Lightweight capability check: daemons that support session.readGrants also grant yi_session access on handoffFrom
       try {
         await rpc(hostId, 'session.readGrants', { sessionId: info.id });
@@ -152,8 +153,8 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
         supported = false;
       }
     }
-    const tpl = handoffTemplate(info, supported);
-    const needPath = templateNeedsPath(tpl) || !supported || !handoffViaSessionRead(info);
+    const tpl = handoffTemplate(info, supported, agents);
+    const needPath = templateNeedsPath(tpl) || !supported || !handoffViaSessionRead(info, agents);
     if (!path && needPath && info.mode === 'terminal') {
       // Exporting needs our event log, which has no messages for a terminal session
       toast(tx('noReadableLogForThisTerminalSession'));
@@ -174,7 +175,7 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
         done();
       }
       const acpAgents = hostStatus(hostId).hello?.acpAgents;
-      const md = sessionMarkdown(info, events, sessionToolLabel(info, acpAgents));
+      const md = sessionMarkdown(info, events, sessionToolLabel(info, acpAgents, agents));
       const name = `${safeFileName(info.title)}.md`;
       path = (await rpc<{ path: string }>(hostId, 'session.attachFile', { sessionId: info.id, name, data: toB64(md) })).path;
     }
@@ -188,7 +189,7 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
       handoff: {
         from: info.tool,
         fromAcpAgentId: info.acpAgentId,
-        prompt: handoffPrompt(info, { path: path ?? '', exported, digest, supported }),
+        prompt: handoffPrompt(info, { path: path ?? '', exported, digest, supported, agents }),
         fromId: info.id,
         perm: info.permissionMode,
         avoid,
@@ -368,7 +369,7 @@ export async function deleteSession(hostId: string, info: SessionInfo, deletePro
 /** /clear: delete this session's chat history and reset usage; the next message starts a new tool session; the Yi Console session stays the same */
 export async function clearSession(hostId: string, info: SessionInfo) {
   const busy = info.status === 'running' || info.status === 'waiting-permission' || info.status === 'starting';
-  const tool = info.tool === 'claude' ? 'Claude Code' : tx('clearToolGeneric');
+  const tool = sessionToolLabel(info, hostStatus(hostId).hello?.acpAgents, hostAgents(hostId)) || tx('clearToolGeneric');
   const ok = await askConfirm({
     title: tx('clearThisConversation'),
     message: busy ? tx('clearConversationMessageBusy', { tool }) : tx('clearConversationMessage', { tool }),
@@ -448,11 +449,13 @@ export async function openTerminal(hostId: string, cwd = '~') {
  *  command; no history, title, attachments or computer-use grant */
 export async function duplicateSession(hostId: string, info: SessionInfo) {
   try {
+    const caps = agentCapsOf(hostId, info);
     const n = await rpc<SessionInfo>(hostId, 'session.create', {
+      agent: sessionAgentId(info) ?? undefined,
       tool: info.tool,
       acpAgentId: info.acpAgentId || undefined,
       cwd: info.cwd,
-      mode: info.tool === 'acp' ? 'structured' : info.mode,
+      mode: isAiSession(info) && !caps.terminal ? 'structured' : info.mode,
       permissionMode: info.permissionMode || undefined,
       model: info.model || undefined,
       effort: info.effort || undefined,
@@ -468,38 +471,18 @@ export async function duplicateSession(hostId: string, info: SessionInfo) {
 }
 
 /** Command to continue this session from the command line (the tool's own session ID) */
-function resumeCommand(info: SessionInfo): string | null {
+function resumeCommand(hostId: string, info: SessionInfo): string | null {
   const id = info.externalId;
   if (!id) return null;
-  switch (info.tool) {
-    case 'claude':
-      return `claude --resume ${id}`;
-    case 'codex':
-      return `codex resume ${id}`;
-    case 'cursor':
-      return `cursor-agent --resume ${id}`;
-    case 'kiro':
-      return `kiro-cli chat --resume-id ${id}`;
-    case 'qoder':
-      return `qodercli --resume ${id}`;
-    case 'codebuddy':
-      return `codebuddy --resume ${id}`;
-    case 'antigravity':
-      return `agy --conversation ${id}`;
-    case 'opencode':
-      return `opencode -s ${id}`;
-    case 'pi':
-      return `pi --session ${id}`;
-    default:
-      return null;
-  }
+  const tpl = agentCapsOf(hostId, info).resumeCliTemplate;
+  return tpl ? tpl.replace('{id}', id) : null;
 }
 
 /** Copy session IDs: the tool's own ID (absent before a tool session exists), the resume command, the Yi Console internal ID */
 function idItems(hostId: string, info: SessionInfo, opts?: { omitResume?: boolean }): MenuItem[] {
   const copy = (text: string, msg: string) => () => writeClipboard(text).then(() => toast(msg));
-  const cmd = opts?.omitResume ? null : resumeCommand(info);
-  const tool = sessionToolLabel(info, hostStatus(hostId).hello?.acpAgents);
+  const cmd = opts?.omitResume ? null : resumeCommand(hostId, info);
+  const tool = sessionToolLabel(info, hostStatus(hostId).hello?.acpAgents, hostAgents(hostId));
   return [
     ...(info.externalId
       ? [
@@ -588,8 +571,8 @@ function browserMenu(hostId: string, info: SessionInfo, inSession?: boolean): (M
  *  fresh or `/clear`-ed session has none of `externalId`, `turn`, `usage` or `promptCount`.
  *  Terminal mode: the daemon works out the tool session when asked (`session.logFile`); Cursor's and Antigravity's
  *  sessions have no readable log, and the Markdown export needs our events, which a terminal session doesn't have. */
-export function canHandoffSession(info: SessionInfo, promptCount?: number): boolean {
-  if (info.tool === 'shell' || info.tool === 'files' || info.tool === 'browser' || info.parentId || info.bot?.role === 'bot') return false;
+export function canHandoffSession(info: SessionInfo, promptCount?: number, agents?: readonly AgentInfo[]): boolean {
+  if (!isAiSession(info) || info.parentId || info.bot?.role === 'bot') return false;
   if (info.mode === 'structured') {
     const u = info.usage;
     const hasUsage =
@@ -597,7 +580,8 @@ export function canHandoffSession(info: SessionInfo, promptCount?: number): bool
       (u.inputTokens > 0 || u.outputTokens > 0 || u.cacheReadTokens > 0 || u.cacheWriteTokens > 0 || u.costUsd > 0 || u.credits > 0);
     return !!(info.externalId || info.turn || hasUsage || (promptCount ?? 0) > 0);
   }
-  return info.mode === 'terminal' && info.tool !== 'cursor' && info.tool !== 'antigravity';
+  const caps = agentCaps(info, agents);
+  return info.mode === 'terminal' && (caps.history.localReadable || !!caps.handoffFormatHintKey);
 }
 
 /** Focused menu for a Bot's main conversation session (excludes coding-workspace, terminal, handoff, and raw delete actions) */
@@ -629,12 +613,18 @@ function botSessionMenu(
       run: () => renameSession(hostId, info),
     },
     { label: tx('clearConversation'), icon: 'trash', run: () => clearSession(hostId, info) },
-    ...(supportsAccountsTool(info.tool)
+    ...(agentCapsOf(hostId, info).authMode === 'accounts'
       ? [
           {
             label: tx('switchOrManageAccount'),
             icon: 'key',
-            run: () => openAccountManager({ hostId, tool: info.tool, sessionId: sid, accountId: info.accountId }),
+            run: () =>
+              openAccountManager({
+                hostId,
+                tool: (sessionAgentId(info) ?? info.tool) as ToolKind,
+                sessionId: sid,
+                accountId: info.accountId,
+              }),
           },
         ]
       : []),
@@ -759,27 +749,33 @@ export function sessionMenu(
       : []),
         ]),
     ...(info.parentId ? [] : [{ label: tx('newWithSameSettings'), icon: 'plus', run: () => duplicateSession(hostId, info) }]),
-    ...(info.tool !== 'shell' && info.tool !== 'acp' && !info.parentId
+    ...(agentCapsOf(hostId, info).terminal && isAiSession(info) && !info.parentId
       ? [
           info.mode === 'terminal'
             ? { label: tx('switchToChatMode'), icon: 'chat', run: () => switchMode(hostId, info) }
             : { label: tx('switchToTerminalMode2'), icon: 'terminal', run: () => switchMode(hostId, info) },
         ]
       : []),
-    ...(info.tool !== 'shell' && info.mode !== 'terminal' ? [{ label: tx('clearConversation'), icon: 'trash', run: () => clearSession(hostId, info) }] : []),
-    ...(supportsAccountsTool(info.tool) && !info.parentId
+    ...(isAiSession(info) && info.mode !== 'terminal' ? [{ label: tx('clearConversation'), icon: 'trash', run: () => clearSession(hostId, info) }] : []),
+    ...(agentCapsOf(hostId, info).authMode === 'accounts' && !info.parentId
       ? [
           {
             label: tx('switchOrManageAccount'),
             icon: 'key',
-            run: () => openAccountManager({ hostId, tool: info.tool, sessionId: sid, accountId: info.accountId }),
+            run: () =>
+              openAccountManager({
+                hostId,
+                tool: (sessionAgentId(info) ?? info.tool) as ToolKind,
+                sessionId: sid,
+                accountId: info.accountId,
+              }),
           },
         ]
       : []),
-    ...(canHandoffSession(info, opts.promptCount)
+    ...(canHandoffSession(info, opts.promptCount, hostAgents(hostId))
       ? [{ label: tx('continueInAnotherTool'), icon: 'forward', run: () => handoffSession(hostId, info) }]
       : []),
-    ...(!info.bot && !info.parentId && info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'acp'
+    ...(!info.bot && !info.parentId && info.mode === 'structured' && isAiSession(info) && agentCapsOf(hostId, info).mcp
       ? [
           {
             label: getT('bots')('adoptSessionMenuBtn'),
@@ -788,7 +784,7 @@ export function sessionMenu(
           },
         ]
       : []),
-    ...(isHostSession(info) && info.mode === 'structured' && info.tool !== 'shell' && !info.worktree
+    ...(isHostSession(info) && info.mode === 'structured' && isAiSession(info) && !info.worktree
       ? [
           {
             label: tx('enterIsolatedWorktree'),

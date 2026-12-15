@@ -53,12 +53,22 @@ pub(crate) fn rpc_timeout_secs(method: &str) -> u64 {
         | "session.history"
         | "session.create"
         | "hello"
+        | "agents.detect"
+        | "agents.custom.list"
+        | "agents.custom.test"
+        | "agents.models"
+        | "agents.modelConfig"
+        | "agents.quota"
+        | "agents.quotas"
+        | "agents.latest"
         | "tools.detect"
         | "acp.agents"
         | "acp.test"
         | "tools.models"
         | "tools.modelConfig"
+        | "tools.quota"
         | "tools.quotas"
+        | "tools.latest"
         | "session.models" => 120,
         _ => 60,
     }
@@ -317,6 +327,11 @@ mod tests {
 
     #[test]
     fn rpc_timeout_includes_model_config_and_quotas() {
+        assert_eq!(rpc_timeout_secs("agents.detect"), 120);
+        assert_eq!(rpc_timeout_secs("agents.custom.test"), 120);
+        assert_eq!(rpc_timeout_secs("agents.models"), 120);
+        assert_eq!(rpc_timeout_secs("agents.modelConfig"), 120);
+        assert_eq!(rpc_timeout_secs("agents.quotas"), 120);
         assert_eq!(rpc_timeout_secs("tools.modelConfig"), 120);
         assert_eq!(rpc_timeout_secs("tools.quotas"), 120);
         assert_eq!(rpc_timeout_secs("tools.models"), 120);

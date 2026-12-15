@@ -796,6 +796,7 @@ mod tests {
     fn test_session(cwd: &Path, review: Option<ReviewMeta>) -> SessionInfo {
         SessionInfo {
             id: "rev-1".into(),
+            agent: None,
             tool: ToolKind::Codex,
             mode: SessionMode::Structured,
             cwd: cwd.to_string_lossy().into_owned(),

@@ -192,7 +192,8 @@ function acpMonogram(label?: string): string {
 }
 
 function toolLogo(tool: string, gid: string, label?: string, color?: string) {
-  switch (tool) {
+  const key = tool.startsWith('acp:') ? 'acp' : tool;
+  switch (key) {
     case 'claude':
       return (
         <>
@@ -322,13 +323,35 @@ function toolLogo(tool: string, gid: string, label?: string, color?: string) {
           <path d="M5.5 12h13M12 5.4c2 2 2.9 4.3 2.9 6.6S14 16.6 12 18.6M12 5.4c-2 2-2.9 4.3-2.9 6.6S10 16.6 12 18.6" fill="none" stroke="#fff" strokeWidth="1.5" strokeLinecap="round" />
         </>
       );
-    default:
+    case 'shell':
       return (
         <>
           <path d={TILE} fill="#8a8f98" />
           <path d="M6.5 8l4 4-4 4M12.5 16.5h5" fill="none" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
         </>
       );
+    default: {
+      // Unknown or future built-in AI agent id: render monogram tile instead of terminal icon
+      const fill = color && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(color.trim()) ? color.trim() : '#4f46e5';
+      const mono = acpMonogram(label || tool);
+      return (
+        <>
+          <path d={TILE} fill={fill} />
+          <text
+            x="12"
+            y="12.6"
+            textAnchor="middle"
+            dominantBaseline="central"
+            fill="#fff"
+            fontSize={mono.length > 1 ? '9.2' : '11.5'}
+            fontWeight="700"
+            fontFamily="Inter, system-ui, -apple-system, sans-serif"
+          >
+            {mono}
+          </text>
+        </>
+      );
+    }
   }
 }
 

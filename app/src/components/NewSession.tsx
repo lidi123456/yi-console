@@ -9,7 +9,7 @@ import { rpc } from '../transport';
 import { nextContextRefId, serializeContextMessage, type ContextRef } from '../contextRefs';
 import { getNotesClientMcpSpec, notesCall, unmapHost } from '../notes';
 import { openAccountManager } from './AccountManagerModal';
-import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type AcpAgentInfo, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
+import { agentCaps, isHostSession, sessionAgentId, sessionProjectDir, TOOL_LABEL, type AcpAgentInfo, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
@@ -414,7 +414,10 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const isFilesMode = !noUsableTool && !ns.handoff && tool === 'files';
   const isShellMode = !noUsableTool && !ns.handoff && tool === 'shell';
   const isBrowserMode = !noUsableTool && !ns.handoff && tool === 'browser';
-  const effectiveMode: SessionMode = isShellMode ? 'terminal' : isFilesMode || isBrowserMode || isAcpTool ? 'structured' : mode;
+  const hostAgentsList = host?.status.hello?.agents;
+  const selectedAgentId = isAcpTool && acpAgentId ? `acp:${acpAgentId}` : tool;
+  const selectedCaps = useMemo(() => agentCaps(selectedAgentId, hostAgentsList), [selectedAgentId, hostAgentsList]);
+  const effectiveMode: SessionMode = isShellMode ? 'terminal' : isFilesMode || isBrowserMode || !selectedCaps.terminal ? 'structured' : mode;
   const prefKey = isAcpTool && acpAgentId ? `acp:${acpAgentId}` : tool;
   // Continue with another tool: require a selectable installed AI tool
   const handoffBlocked = !!ns.handoff && !toolReady;
@@ -446,13 +449,17 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   useEffect(() => {
     setAccountSummary(null);
     setAccountId('');
-    if (!hostId || !connected || !toolReady || !supportsAccountsTool(tool)) return;
+    if (!hostId || !connected || !toolReady || selectedCaps.authMode !== 'accounts') return;
     let alive = true;
     const loadAccs = () => {
-      rpc<{ tools: ToolAccountsSummary[] }>(hostId, 'tools.accounts.list', { tool, checkNative: false })
+      rpc<{ agents?: ToolAccountsSummary[]; tools: ToolAccountsSummary[] }>(hostId, 'agents.accounts.list', {
+        agent: selectedAgentId,
+        tool,
+        checkNative: false,
+      })
         .then((r) => {
           if (!alive) return;
-          const sum = r.tools?.[0] ?? null;
+          const sum = (r.agents ?? r.tools)?.[0] ?? null;
           setAccountSummary(sum);
           setAccountId((cur) => {
             if (cur && sum?.accounts.some((a) => a.id === cur)) return cur;
@@ -463,16 +470,16 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     };
     loadAccs();
     const off = onAccountsUpdated((h, updatedTool) => {
-      if (h === hostId && (!updatedTool || updatedTool === tool)) loadAccs();
+      if (h === hostId && (!updatedTool || updatedTool === tool || updatedTool === selectedAgentId)) loadAccs();
     });
     return () => {
       alive = false;
       off();
     };
-  }, [hostId, tool, connected, toolReady]);
+  }, [hostId, tool, selectedAgentId, selectedCaps.authMode, connected, toolReady]);
 
-  // The tool's available models on the chosen account: returned directly if yi-agentd has them saved, otherwise it
-  // starts the tool once to ask (a few seconds)
+  // The agent's available models on the chosen account: returned directly if yi-agentd has them saved, otherwise it
+  // starts the agent once to ask (a few seconds)
   const modelAccount = accountId || undefined;
   const modelAcpAgent = isAcpTool ? acpAgentId || undefined : undefined;
   useEffect(() => {
@@ -480,24 +487,30 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     if (!hostId || !aiTool || !connected || !toolReady) return;
     if (isAcpTool && !modelAcpAgent) return;
     let alive = true;
-    rpc<ModelOption[]>(hostId, 'tools.models', { tool, accountId: modelAccount, acpAgentId: modelAcpAgent })
+    rpc<ModelOption[]>(hostId, 'agents.models', {
+      agent: selectedAgentId,
+      tool,
+      accountId: modelAccount,
+      acpAgentId: modelAcpAgent,
+    })
       .then((m) => alive && setModels(m))
       .catch(() => alive && setModels([]));
     return () => {
       alive = false;
     };
-  }, [hostId, tool, isAcpTool, aiTool, connected, toolReady, modelAccount, modelAcpAgent]);
+  }, [hostId, tool, selectedAgentId, isAcpTool, aiTool, connected, toolReady, modelAccount, modelAcpAgent]);
 
-  // Cursor model parameters: cached by the host, else read from Cursor once (a few seconds). The directory only helps
-  // Cursor start, so changing it doesn't ask again
+  // Dynamic model parameters (e.g. Cursor): cached by the host, else read once (a few seconds).
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
-  const cursorModel = tool === 'cursor' && connected && toolReady && mode === 'structured' ? model : '';
+  const cursorModel = selectedCaps.modelConfig && connected && toolReady && mode === 'structured' ? model : '';
   useEffect(() => {
     setCfgOptions(null);
     if (!hostId || !cursorModel) return;
     let alive = true;
-    rpc<ModelConfigOption[]>(hostId, 'tools.modelConfig', {
+    rpc<ModelConfigOption[]>(hostId, 'agents.modelConfig', {
+      agent: selectedAgentId,
+      tool,
       model: cursorModel,
       cwd: cwdRef.current.trim(),
       accountId: accountId || undefined,
@@ -507,26 +520,45 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     return () => {
       alive = false;
     };
-  }, [hostId, cursorModel, accountId]);
+  }, [hostId, selectedAgentId, tool, cursorModel, accountId]);
   const shownConfig = useMemo(() => {
     if (!cursorModel || !cfgOptions) return undefined;
     const chosen = pickConfig(cfgOptions, config);
     return cfgOptions.map((o) => (chosen[o.id] ? { ...o, currentValue: chosen[o.id] } : o));
   }, [cursorModel, cfgOptions, config]);
 
-  // When the tool changes (including on open), bring back that tool's last choices
+  const hostAgentsListRef = useRef(hostAgentsList);
+  hostAgentsListRef.current = hostAgentsList;
+  const selectedCapsRef = useRef(selectedCaps);
+  selectedCapsRef.current = selectedCaps;
+  const selectedAgentIdRef = useRef(selectedAgentId);
+  selectedAgentIdRef.current = selectedAgentId;
+
+  // When the tool changes (including on open), bring back that tool's last choices without resetting on background agent refreshes
   useEffect(() => {
     const p = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {})[prefKey] ?? {};
-    // Continue with another tool and generic ACP only use chat mode
-    const m = ns.handoff || ns.noteRef || isAcpTool ? 'structured' : (p.mode ?? lsGet<'structured' | 'terminal'>('last-mode', 'structured'));
+    const caps = selectedCapsRef.current;
+    const agents = hostAgentsListRef.current;
+    const aid = selectedAgentIdRef.current;
+    // Continue with another tool and chat-only agents (no terminal capability) stay in chat mode
+    const m = ns.handoff || ns.noteRef || !caps.terminal ? 'structured' : (p.mode ?? lsGet<'structured' | 'terminal'>('last-mode', 'structured'));
     setMode(m);
-    // Continue with another tool keeps the original session's permission mode when this tool has it, else default
+    // Continue with another tool keeps the original session's permission mode when this agent has it, else default
     const want = ns.handoff ? ns.handoff.perm || 'default' : ns.noteRef?.planMode ? 'plan' : p.perm;
-    setPerm(want && permModes(tool, m).some((x) => x[0] === want) ? want : 'default');
+    setPerm(want && permModes(aid, m, agents).some((x) => x[0] === want) ? want : 'default');
     setModel(prefModel(p));
     setEffort(p.effort ?? '');
     setConfig(p.config ?? {});
-  }, [ns, tool, prefKey, isAcpTool]);
+  }, [ns, tool, prefKey]);
+
+  // Narrow capability constraint effect: clamp mode/perm only if live capabilities disallow the current selection
+  useEffect(() => {
+    if (!selectedCaps.terminal && mode !== 'structured') {
+      setMode('structured');
+    }
+    const effMode: SessionMode = !selectedCaps.terminal ? 'structured' : mode;
+    setPerm((cur) => (permModes(selectedAgentId, effMode, hostAgentsList).some((x) => x[0] === cur) ? cur : 'default'));
+  }, [selectedAgentId, selectedCaps.terminal, hostAgentsList, mode]);
 
   // Keep the selected tool (and custom ACP agent id) aligned with installed and mode-allowed tools
   useEffect(() => {
@@ -680,7 +712,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const switchMode = (m: 'structured' | 'terminal') => {
     setMode(m);
     // Some tools have fewer permission modes in the terminal UI
-    if (!permModes(tool, m).some((x) => x[0] === perm)) setPerm('default');
+    if (!permModes(selectedAgentId, m, hostAgentsList).some((x) => x[0] === perm)) setPerm('default');
   };
 
   const effectiveModeRef = useRef(effectiveMode);
@@ -916,7 +948,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
           }
         : null;
     const prompt = noteRefPayload ? serializeContextMessage(rawPrompt, [noteRefPayload]) : rawPrompt;
-    const notesMcp = chat ? getNotesClientMcpSpec() : null;
+    const notesMcp = chat && selectedCaps.mcp ? getNotesClientMcpSpec() : null;
     // Chat mode sends images with the message; files (and images in terminal mode) are uploaded into the new session
     // first and referenced as @paths, so then the message goes out with session.send once they are there
     const images = chat ? items.filter((i) => i.img).map((i) => ({ mimeType: i.img!.mimeType, data: i.img!.data })) : [];
@@ -935,6 +967,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               ? resolved.mainDir
               : cwd.trim();
       info = await rpc<SessionInfo>(hostId, 'session.create', {
+        agent: selectedAgentId,
         tool,
         acpAgentId: isAcpTool ? acpAgentId || undefined : undefined,
         cwd: targetCwd,
@@ -942,7 +975,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         accountId: aiTool && !isAcpTool && accountId ? accountId : undefined,
         prompt: later ? undefined : prompt || undefined,
         images: later || !images.length ? undefined : images,
-        permissionMode: aiTool && permModes(tool, effectiveMode === 'terminal' ? 'terminal' : 'structured').some((m) => m[0] === perm) ? perm : 'default',
+        permissionMode: aiTool && permModes(selectedAgentId, effectiveMode === 'terminal' ? 'terminal' : 'structured', hostAgentsList).some((m) => m[0] === perm) ? perm : 'default',
         model: aiTool ? model || undefined : undefined,
         effort: aiTool ? sendEffort || undefined : undefined,
         modelConfig: cursorModel ? pickConfig(cfgOptions, config) : undefined,
@@ -972,6 +1005,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             sessionId: info.id,
             role: attachedNote.role ?? 'implement',
             title: info.title || attachedNote.title,
+            agent: sessionAgentId(info) ?? info.tool,
             tool: info.tool,
           },
           attachedNote.src,
@@ -1023,7 +1057,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === 'Tab' && e.shiftKey && aiTool) {
       e.preventDefault();
-      setPerm(nextPerm(tool, mode, perm));
+      setPerm(nextPerm(selectedAgentId, effectiveMode, perm, hostAgentsList));
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey && !isMobile()) {
@@ -1255,11 +1289,17 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             ) : (
               <ToolBadge tool={tool} size={14} label={curAcp?.name} color={curAcp?.color} />
             )}
-            <span className="truncate">{noUsableTool ? tx('noAvailableTool') : isAcpTool ? (curAcp?.name || TOOL_LABEL.acp) : TOOL_LABEL[tool]}</span>
+            <span className="truncate">
+              {noUsableTool
+                ? tx('noAvailableTool')
+                : isAcpTool
+                  ? curAcp?.name || TOOL_LABEL.acp
+                  : hostAgentsList?.find((a) => a.id === selectedAgentId)?.displayName || TOOL_LABEL[tool] || tool}
+            </span>
             {detecting && <span className="spinner mini" />}
             {!toolLocked && <Icon name="down" size={11} />}
           </button>
-          {aiTool && !ns.handoff && !isAcpTool && (
+          {aiTool && !ns.handoff && selectedCaps.terminal && (
             <button
               type="button"
               className="ns-chip"
@@ -1276,7 +1316,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               <Icon name="down" size={11} />
             </button>
           )}
-          {aiTool && supportsAccountsTool(tool) && (
+          {aiTool && selectedCaps.authMode === 'accounts' && (
             <button
               type="button"
               className="ns-chip"
@@ -1606,12 +1646,21 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                 </>
               )}
               {aiTool && (
-                <PermPicker tool={tool} mode={effectiveMode === 'terminal' ? 'terminal' : 'structured'} value={perm} onChange={setPerm} open={permOpen} setOpen={setPermOpen} />
+                <PermPicker
+                  tool={selectedAgentId}
+                  agents={hostAgentsList}
+                  mode={effectiveMode === 'terminal' ? 'terminal' : 'structured'}
+                  value={perm}
+                  onChange={setPerm}
+                  open={permOpen}
+                  setOpen={setPermOpen}
+                />
               )}
               <span className="composer-spacer" />
               {aiTool && (
                 <ModelMenu
-                  tool={tool}
+                  tool={selectedAgentId}
+                  agents={hostAgentsList}
                   model={model}
                   effort={sendEffort}
                   models={modelList}

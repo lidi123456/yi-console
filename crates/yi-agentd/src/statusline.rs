@@ -8,7 +8,7 @@
 
 use crate::hub::Hub;
 use anyhow::Result;
-use yi_proto::{AppError, ErrorDetail, SessionInfo, ToolKind};
+use yi_proto::{AppError, ErrorDetail, SessionInfo};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,18 +62,24 @@ pub async fn query(hub: &Arc<Hub>, sid: &str, want_git: bool) -> Result<Value> {
     if let Some(g) = &git {
         out["git"] = g.clone();
     }
+    let settings = hub.settings.read().unwrap().clone();
+    let agent = hub.agents.resolve_session(&info, &settings);
     let (cmd, payload_val) = if !st.command.trim().is_empty() {
         let cmd_str = st.command.trim().to_string();
         let info_c = info.clone();
         let git_c = git.clone();
-        let p = tokio::task::spawn_blocking(move || payload(&info_c, git_c.as_ref())).await?;
+        let agent_c = agent.clone();
+        let p = tokio::task::spawn_blocking(move || payload(&info_c, git_c.as_ref(), agent_c.as_deref())).await?;
         (Some((cmd_str, "settings", false)), Some(p))
-    } else if st.use_claude && info.tool == ToolKind::Claude {
+    } else if let Some(agent_c) = agent.clone() {
         let info_c = info.clone();
         let git_c = git.clone();
+        let st_c = st.clone();
         tokio::task::spawn_blocking(move || {
-            let cmd = claude_command(&info_c.cwd).map(|c| (c, "claude", true));
-            let p = cmd.as_ref().map(|_| payload(&info_c, git_c.as_ref()));
+            let cmd = agent_c
+                .native_statusline(&info_c, &st_c)
+                .map(|spec| (spec.command, spec.source, spec.use_bash));
+            let p = cmd.as_ref().map(|_| payload(&info_c, git_c.as_ref(), Some(agent_c.as_ref())));
             (cmd, p)
         })
         .await?
@@ -142,7 +148,7 @@ fn parse_git(s: &str) -> Option<Value> {
 /// Find the statusLine command with Claude Code's precedence: project local > project > user.
 /// Project config comes with the repo and may be written by someone else: like Claude Code, it's only used if this directory (or a parent)
 /// was marked "trusted" in Claude Code; otherwise only the user's own config is considered
-fn claude_command(cwd: &str) -> Option<String> {
+pub(crate) fn claude_command(cwd: &str) -> Option<String> {
     let user = claude_config_dir();
     let proj = Path::new(cwd).join(".claude");
     let mut files = vec![];
@@ -201,20 +207,13 @@ fn trusted_in(cfg: &Value, cwd: &str) -> bool {
     false
 }
 
-fn claude_transcript(info: &SessionInfo) -> Option<PathBuf> {
-    let id = info.external_id.as_deref()?;
-    crate::history::find_claude_file(id)
-}
-
 /// Field names follow Claude Code's statusLine input format; our extras go under yi_console
-fn payload(info: &SessionInfo, git: Option<&Value>) -> Value {
+fn payload(info: &SessionInfo, git: Option<&Value>, agent: Option<&dyn crate::agents::AiAgent>) -> Value {
     let u = &info.usage;
     let model = info.model.clone().unwrap_or_default();
-    let transcript = if info.tool == ToolKind::Claude {
-        claude_transcript(info).map(|p| p.to_string_lossy().to_string())
-    } else {
-        None
-    };
+    let transcript = agent
+        .and_then(|a| a.statusline_transcript_path(info))
+        .map(|p| p.to_string_lossy().to_string());
     json!({
         "hook_event_name": "Status",
         "session_id": info.external_id.clone().unwrap_or_else(|| info.id.clone()),

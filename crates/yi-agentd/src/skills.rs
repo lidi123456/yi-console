@@ -252,26 +252,13 @@ fn scan_skills_dir(
     }
 }
 
-/// Discover local `SKILL.md` skills for `tool` across repo and user skill roots.
-pub(crate) fn scan_tool_skills_with_home(
-    tool: ToolKind,
+/// Generic local `SKILL.md` scanner parameterized by an agent's repo-relative and user skill directories.
+pub(crate) fn scan_skill_dirs(
+    repo_rels: &[&str],
+    user_dirs: &[PathBuf],
     cwd: &Path,
-    config_dir: Option<&Path>,
     host_home: &Path,
 ) -> Vec<LocalSkill> {
-    let repo_rels: &[&str] = match tool {
-        ToolKind::Kiro => &[".kiro/skills"],
-        ToolKind::Claude => &[".claude/skills"],
-        ToolKind::Cursor => &[".cursor/skills", ".claude/skills", ".agents/skills"],
-        ToolKind::Qoder => &[".qoder/skills", ".agents/skills"],
-        ToolKind::Codebuddy => &[".codebuddy/skills", ".agents/skills"],
-        ToolKind::Antigravity => &[".agents/skills", ".agent/skills"],
-        ToolKind::Opencode => &[".opencode/skills", ".claude/skills", ".agents/skills"],
-        ToolKind::Pi => &[".pi/skills", ".agents/skills"],
-        ToolKind::Acp => &[".agents/skills"],
-        ToolKind::Codex | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => return vec![],
-    };
-
     let home_norm = norm_path_cmp(host_home);
     let ancestors: Vec<PathBuf> = repo_ancestors(cwd)
         .into_iter()
@@ -287,70 +274,93 @@ pub(crate) fn scan_tool_skills_with_home(
         }
     }
 
-    let mut user_dirs: Vec<PathBuf> = Vec::new();
-    match tool {
-        ToolKind::Kiro => {
-            user_dirs.push(host_home.join(".kiro").join("skills"));
-        }
-        ToolKind::Claude => {
-            if let Some(cfg) = config_dir {
-                user_dirs.push(cfg.join("skills"));
-            }
-            user_dirs.push(host_home.join(".claude").join("skills"));
-        }
-        ToolKind::Cursor => {
-            user_dirs.push(host_home.join(".cursor").join("skills"));
-            user_dirs.push(host_home.join(".claude").join("skills"));
-            user_dirs.push(host_home.join(".agents").join("skills"));
-        }
-        ToolKind::Qoder => {
-            if let Some(cfg) = config_dir {
-                user_dirs.push(cfg.join("skills"));
-            }
-            user_dirs.push(host_home.join(".qoder").join("skills"));
-            user_dirs.push(host_home.join(".agents").join("skills"));
-        }
-        ToolKind::Codebuddy => {
-            user_dirs.push(host_home.join(".codebuddy").join("skills"));
-            user_dirs.push(host_home.join(".agents").join("skills"));
-        }
-        ToolKind::Antigravity => {
-            user_dirs.push(host_home.join(".gemini").join("config").join("skills"));
-        }
-        ToolKind::Opencode => {
-            if let Ok(cfg) = std::env::var("OPENCODE_CONFIG_DIR") {
-                if !cfg.trim().is_empty() {
-                    user_dirs.push(PathBuf::from(cfg).join("skills"));
-                }
-            }
-            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-                if !xdg.trim().is_empty() {
-                    user_dirs.push(PathBuf::from(xdg).join("opencode").join("skills"));
-                }
-            }
-            user_dirs.push(host_home.join(".config").join("opencode").join("skills"));
-            user_dirs.push(host_home.join(".agents").join("skills"));
-        }
-        ToolKind::Pi => {
-            if let Ok(agent_dir) = std::env::var("PI_CODING_AGENT_DIR") {
-                if !agent_dir.trim().is_empty() {
-                    user_dirs.push(PathBuf::from(agent_dir).join("skills"));
-                }
-            }
-            user_dirs.push(host_home.join(".pi").join("agent").join("skills"));
-            user_dirs.push(host_home.join(".agents").join("skills"));
-        }
-        ToolKind::Acp => {
-            user_dirs.push(host_home.join(".agents").join("skills"));
-        }
-        ToolKind::Codex | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => {}
-    }
-
     for dir in user_dirs {
-        scan_skills_dir(&dir, "user", &mut out, &mut seen);
+        scan_skills_dir(dir, "user", &mut out, &mut seen);
     }
 
     out
+}
+
+/// Generic command classifier matching against discovered `LocalSkill`s plus optional agent-specific rules.
+pub(crate) fn classify_commands_with_skills(
+    cmds: &mut [SlashCommand],
+    local_skills: &[LocalSkill],
+    extra_classifier: Option<fn(&SlashCommand) -> Option<&'static str>>,
+) {
+    if cmds.is_empty() {
+        return;
+    }
+    let local_map: HashMap<String, &'static str> = local_skills
+        .iter()
+        .map(|s| (s.name.to_ascii_lowercase(), s.scope))
+        .collect();
+
+    for cmd in cmds.iter_mut() {
+        if cmd.kind.is_some() {
+            continue;
+        }
+        let key = cmd.name.to_ascii_lowercase();
+        if let Some(&sc) = local_map.get(&key) {
+            cmd.kind = Some("skill".into());
+            cmd.scope = Some(sc.into());
+            continue;
+        }
+        if let Some(f) = extra_classifier {
+            if let Some(sc) = f(cmd) {
+                cmd.kind = Some("skill".into());
+                cmd.scope = Some(sc.into());
+            }
+        }
+    }
+}
+
+fn resolve_skills_agent(tool: ToolKind) -> Option<std::sync::Arc<dyn crate::agents::AiAgent>> {
+    if tool == ToolKind::Acp {
+        return crate::agents::custom_acp::CustomAcpAgent::try_new(
+            yi_proto::AcpAgentConfig {
+                id: "custom".into(),
+                name: "ACP".into(),
+                command: String::new(),
+                args: vec![],
+                env: Default::default(),
+                auth_method: None,
+                login_hint: None,
+                color: None,
+                enabled: true,
+                pass_mcp_servers: true,
+                bypass_args: vec![],
+                bypass_env: Default::default(),
+            },
+        )
+        .map(|a| std::sync::Arc::new(a) as std::sync::Arc<dyn crate::agents::AiAgent>);
+    }
+    let reg = crate::agents::AgentRegistry::new(false);
+    let settings = yi_proto::DaemonSettings::default();
+    reg.resolve_legacy(tool, None, &settings)
+}
+
+/// Discover local `SKILL.md` skills for `tool` by delegating to the agent's `AgentSkills` driver.
+pub(crate) fn scan_tool_skills_with_home(
+    tool: ToolKind,
+    cwd: &Path,
+    config_dir: Option<&Path>,
+    host_home: &Path,
+) -> Vec<LocalSkill> {
+    resolve_skills_agent(tool)
+        .and_then(|a| a.skills().map(|s| s.scan_local_skills(cwd, config_dir, host_home)))
+        .unwrap_or_default()
+}
+
+/// Resolve user-scope skill directories for `tool` by delegating to the agent's `AgentSkills` driver.
+#[allow(dead_code)]
+pub(crate) fn user_skill_dirs_for(
+    tool: ToolKind,
+    config_dir: Option<&Path>,
+    host_home: &Path,
+) -> Vec<PathBuf> {
+    resolve_skills_agent(tool)
+        .and_then(|a| a.skills().map(|s| s.user_skill_dirs(config_dir, host_home)))
+        .unwrap_or_default()
 }
 
 /// Convert local `SKILL.md` entries into `SlashCommand` items with `kind: "skill"`.
@@ -400,41 +410,12 @@ pub(crate) fn classify_commands_with_home(
     config_dir: Option<&Path>,
     host_home: &Path,
 ) {
-    if cmds.is_empty() || matches!(tool, ToolKind::Codex | ToolKind::Shell | ToolKind::Files | ToolKind::Browser) {
+    if cmds.is_empty() {
         return;
     }
-
-    let local_skills = scan_tool_skills_with_home(tool, cwd, config_dir, host_home);
-    let local_map: HashMap<String, &'static str> = local_skills
-        .into_iter()
-        .map(|s| (s.name.to_ascii_lowercase(), s.scope))
-        .collect();
-
-    for cmd in cmds.iter_mut() {
-        if cmd.kind.is_some() {
-            continue;
-        }
-        if tool == ToolKind::Cursor {
-            if let Some(sc) = cursor_skill_scope(&cmd.description) {
-                cmd.kind = Some("skill".into());
-                cmd.scope = Some(sc.into());
-                continue;
-            }
-        }
-        let key = cmd.name.to_ascii_lowercase();
-        if let Some(&sc) = local_map.get(&key) {
-            cmd.kind = Some("skill".into());
-            cmd.scope = Some(sc.into());
-            continue;
-        }
-        if tool == ToolKind::Antigravity
-            && matches!(
-                cmd.name.as_str(),
-                "agy-customizations" | "antigravity-guide" | "run-workflow" | "swarm"
-            )
-        {
-            cmd.kind = Some("skill".into());
-            cmd.scope = Some("system".into());
+    if let Some(agent) = resolve_skills_agent(tool) {
+        if let Some(skills) = agent.skills() {
+            skills.classify_commands(cmds, cwd, config_dir, host_home);
         }
     }
 }

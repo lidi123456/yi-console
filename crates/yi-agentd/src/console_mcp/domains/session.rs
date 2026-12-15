@@ -11,7 +11,8 @@ use crate::review_service;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use yi_proto::{
-    error_codes, ErrorDetail, HistoryImportItem, SessionInfo, SessionMode, SessionStatus, ToolKind,
+    error_codes, AgentId, ErrorDetail, HistoryImportItem, SessionInfo, SessionMode, SessionStatus,
+    ToolKind,
 };
 
 pub const NAME: &str = "session";
@@ -207,16 +208,103 @@ fn resolve_create_permission_mode_checked(
     Ok(effective)
 }
 
-fn validate_acp_agent(hub: &Hub, act: &ActionDef, args: &Value) -> Result<String, Value> {
-    let Some(aid) = args["acpAgentId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedTarget {
+    pub(super) tool: ToolKind,
+    pub(super) acp_agent_id: Option<String>,
+    /// Canonical target identifier (`"claude"`, `"codex"`, `"acp:<slug>"`, or bare `"acp"`).
+    pub(super) canonical: String,
+}
+
+impl ResolvedTarget {
+    fn agent_id(&self) -> Option<AgentId> {
+        AgentId::from_tool_kind(self.tool, self.acp_agent_id.as_deref())
+    }
+}
+
+fn parse_raw_target(raw: &str) -> Option<(ToolKind, Option<String>)> {
+    if let Ok(aid) = AgentId::try_new(raw) {
+        aid.to_tool_pair()
+    } else {
+        ToolKind::parse(raw).map(|k| (k, None))
+    }
+}
+
+/// Resolve and cross-check target agent fields (`agent`, legacy `tool`, and `acpAgentId`)
+/// so validation, confirmation card summary, and execution always agree on the exact same target.
+pub(super) fn resolve_target_agent(args: &Value) -> Result<ResolvedTarget, String> {
+    let raw_agent = args["agent"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let raw_tool = args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let raw_acp = args["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+
+    let parsed_agent = match raw_agent {
+        Some(a) => Some(parse_raw_target(a).ok_or_else(|| format!("Unsupported AI agent `{a}`."))?),
+        None => None,
+    };
+    let parsed_tool = match raw_tool {
+        Some(t) => Some(parse_raw_target(t).ok_or_else(|| format!("Unsupported AI agent `{t}`."))?),
+        None => None,
+    };
+
+    let (tool, combined_slug) = match (parsed_agent, parsed_tool) {
+        (Some((ka, sa)), Some((kt, st))) => {
+            if ka != kt {
+                return Err(format!(
+                    "Conflicting target fields: `agent` (`{}`) does not match `tool` (`{}`).",
+                    raw_agent.unwrap_or(""),
+                    raw_tool.unwrap_or(""),
+                ));
+            }
+            if let (Some(a_slug), Some(t_slug)) = (sa.as_deref(), st.as_deref()) {
+                if a_slug != t_slug {
+                    return Err(format!(
+                        "Conflicting custom ACP targets: `agent` (`{}`) does not match `tool` (`{}`).",
+                        raw_agent.unwrap_or(""),
+                        raw_tool.unwrap_or(""),
+                    ));
+                }
+            }
+            (ka, sa.or(st))
+        }
+        (Some(p), None) => p,
+        (None, Some(p)) => p,
+        (None, None) => return Err("Missing required `agent` (or `tool`).".to_string()),
+    };
+
+    if let Some(acp) = raw_acp {
+        if tool != ToolKind::Acp {
+            return Err(format!(
+                "Conflicting target fields: `acpAgentId` (`{acp}`) cannot be combined with `{}`.",
+                tool.as_str()
+            ));
+        }
+        if let Some(slug) = combined_slug.as_deref() {
+            if slug != acp {
+                return Err(format!(
+                    "Conflicting custom ACP target: `agent` specifies `acp:{slug}`, but `acpAgentId` is `{acp}`."
+                ));
+            }
+        }
+    }
+
+    let acp_agent_id = combined_slug.or_else(|| raw_acp.map(str::to_string));
+    let canonical = match (tool, acp_agent_id.as_deref()) {
+        (ToolKind::Acp, Some(slug)) => format!("acp:{slug}"),
+        (k, _) => k.as_str().to_string(),
+    };
+    Ok(ResolvedTarget {
+        tool,
+        acp_agent_id,
+        canonical,
+    })
+}
+
+fn validate_acp_agent_id(hub: &Hub, act: &ActionDef, aid: Option<&str>) -> Result<String, Value> {
+    let Some(aid) = aid.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(fq_schema_error(
             "session",
             act,
-            "Missing required `acpAgentId` when `tool` is `acp`.",
+            "Missing custom ACP agent ID (pass `agent: \"acp:<id>\"` or `tool: \"acp\"` with `acpAgentId`).",
         ));
     };
     let settings = hub.settings.read().unwrap();
@@ -232,22 +320,47 @@ fn validate_acp_agent(hub: &Hub, act: &ActionDef, args: &Value) -> Result<String
     Ok(aid.to_string())
 }
 
+fn is_ai_agent_target(hub: &Hub, target: &ResolvedTarget) -> bool {
+    if !target.tool.has_process() || target.tool == ToolKind::Shell {
+        return false;
+    }
+    if target.tool == ToolKind::Acp && target.acp_agent_id.is_none() {
+        return true;
+    }
+    let settings = hub.settings.read().unwrap().clone();
+    target
+        .agent_id()
+        .and_then(|id| hub.agents.resolve(&id, &settings))
+        .is_some()
+}
+
+fn supports_history_import(hub: &Hub, target: &ResolvedTarget) -> bool {
+    let settings = hub.settings.read().unwrap().clone();
+    target
+        .agent_id()
+        .and_then(|id| hub.agents.resolve(&id, &settings))
+        .is_some_and(|a| a.capabilities(&settings).history.supported)
+}
+
 pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: &Value) -> Result<(), Value> {
     match act.name {
         "create" => {
-            let Some(tool) = args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(fq_schema_error("session", act, "Missing required `tool`."));
-            };
-            let Some(target_tool) = ToolKind::parse(tool).filter(|k| crate::mcp::supported(*k)) else {
-                return Err(fq_schema_error("session", act, &format!("Unsupported AI tool `{tool}`.")));
-            };
-            if target_tool == ToolKind::Acp {
-                validate_acp_agent(hub, act, args)?;
+            let target = resolve_target_agent(args)
+                .map_err(|msg| fq_schema_error("session", act, &msg))?;
+            if !is_ai_agent_target(hub, &target) {
+                return Err(fq_schema_error(
+                    "session",
+                    act,
+                    &format!("Unsupported AI agent `{}`.", target.canonical),
+                ));
+            }
+            if target.tool == ToolKind::Acp {
+                validate_acp_agent_id(hub, act, target.acp_agent_id.as_deref())?;
             }
             if args["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty()).is_none() {
                 return Err(fq_schema_error("session", act, "Missing required `cwd`."));
             }
-            resolve_create_permission_mode(hub, caller, target_tool, args)?;
+            resolve_create_permission_mode(hub, caller, target.tool, args)?;
             Ok(())
         }
         "send" => {
@@ -283,21 +396,17 @@ pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: 
             Ok(())
         }
         "handoff" => {
-            let Some(tool) = args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(fq_schema_error("session", act, "Missing required `tool`."));
-            };
-            let Some(k) = ToolKind::parse(tool) else {
-                return Err(fq_schema_error("session", act, &format!("Unknown tool `{tool}`.")));
-            };
-            if !crate::mcp::supported(k) {
+            let target = resolve_target_agent(args)
+                .map_err(|msg| fq_schema_error("session", act, &msg))?;
+            if !is_ai_agent_target(hub, &target) {
                 return Err(fq_schema_error(
                     "session",
                     act,
-                    "Target `tool` must be a supported AI tool.",
+                    "Target `agent` must be a supported AI agent.",
                 ));
             }
-            if k == ToolKind::Acp {
-                let target_acp = validate_acp_agent(hub, act, args)?;
+            if target.tool == ToolKind::Acp {
+                let target_acp = validate_acp_agent_id(hub, act, target.acp_agent_id.as_deref())?;
                 if caller.tool == ToolKind::Acp
                     && caller.acp_agent_id.as_deref() == Some(target_acp.as_str())
                 {
@@ -307,20 +416,19 @@ pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: 
                         "Target custom ACP agent must differ from the current session's agent.",
                     ));
                 }
-            } else if k == caller.tool {
+            } else if target.tool == caller.tool {
                 return Err(fq_schema_error(
                     "session",
                     act,
-                    "Target `tool` must be a different supported AI tool.",
+                    "Target `agent` must be a different supported AI agent.",
                 ));
             }
             Ok(())
         }
         "history_import" => {
-            let Some(tool) = args["tool"].as_str().and_then(ToolKind::parse) else {
-                return Err(fq_schema_error("session", act, "Missing or invalid `tool`."));
-            };
-            if !crate::mcp::supported(tool) || tool == ToolKind::Acp {
+            let target = resolve_target_agent(args)
+                .map_err(|msg| fq_schema_error("session", act, &msg))?;
+            if !supports_history_import(hub, &target) {
                 return Err(fq_schema_error("session", act, "Unsupported tool for history import."));
             }
             if args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).is_none() {
@@ -364,13 +472,9 @@ pub fn summarize_confirm(action: &str, args: &Value) -> Option<String> {
                     format!(" — \"{preview}{ellipsis}\"")
                 })
                 .unwrap_or_default();
-            let tool_label = match (
-                args["tool"].as_str().unwrap_or("ai"),
-                args["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty()),
-            ) {
-                ("acp", Some(aid)) => format!("acp:{aid}"),
-                (t, _) => t.to_string(),
-            };
+            let tool_label = resolve_target_agent(args)
+                .map(|t| t.canonical)
+                .unwrap_or_else(|_| "ai".to_string());
             format!(
                 "Create {tool_label} session in {}{title_part} [perm={perm}{wt}]{prompt_part}",
                 args["cwd"].as_str().unwrap_or(""),
@@ -391,20 +495,20 @@ pub fn summarize_confirm(action: &str, args: &Value) -> Option<String> {
             args["sessionId"].as_str().unwrap_or("")
         ),
         "handoff" => {
-            let target = match (
-                args["tool"].as_str().unwrap_or(""),
-                args["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty()),
-            ) {
-                ("acp", Some(aid)) => format!("acp:{aid}"),
-                (t, _) => t.to_string(),
-            };
+            let target = resolve_target_agent(args)
+                .map(|t| t.canonical)
+                .unwrap_or_default();
             format!("Hand off current session to {target}")
         }
-        "history_import" => format!(
-            "Import external {} session {}",
-            args["tool"].as_str().unwrap_or(""),
-            args["id"].as_str().unwrap_or("")
-        ),
+        "history_import" => {
+            let target = resolve_target_agent(args)
+                .map(|t| t.canonical)
+                .unwrap_or_default();
+            format!(
+                "Import external {target} session {}",
+                args["id"].as_str().unwrap_or("")
+            )
+        }
         _ => return None,
     })
 }
@@ -422,25 +526,31 @@ pub(crate) async fn execute_confirm_with_detail(
 ) -> ConfirmExecResult {
     match act.name {
         "create" => {
-            let Some(target_tool) = args["tool"]
-                .as_str()
-                .map(str::trim)
-                .and_then(ToolKind::parse)
-                .filter(|k| crate::mcp::supported(*k))
-            else {
-                return ConfirmExecResult::err(
-                    "Unsupported AI tool kind",
-                    error_codes::INVALID_PARAMS,
-                    ErrorDetail::new("console.unsupportedTool"),
-                );
+            let target = match resolve_target_agent(args) {
+                Ok(t) if is_ai_agent_target(hub, &t) => t,
+                Ok(_) => {
+                    return ConfirmExecResult::err(
+                        "Unsupported AI tool kind",
+                        error_codes::INVALID_PARAMS,
+                        ErrorDetail::new("console.unsupportedTool"),
+                    );
+                }
+                Err(msg) => {
+                    return ConfirmExecResult::err(
+                        &msg,
+                        error_codes::INVALID_PARAMS,
+                        ErrorDetail::new("console.unsupportedTool"),
+                    );
+                }
             };
-            let effective_perm = match resolve_create_permission_mode_checked(hub, caller, target_tool, args) {
+            let effective_perm = match resolve_create_permission_mode_checked(hub, caller, target.tool, args) {
                 Ok(m) => m,
                 Err(e) => return e,
             };
             let p = CreateParams {
-                tool: args["tool"].as_str().unwrap_or("").to_string(),
-                acp_agent_id: args["acpAgentId"].as_str().map(str::to_string),
+                agent: target.agent_id().map(|id| id.to_string()),
+                tool: target.tool.as_str().to_string(),
+                acp_agent_id: target.acp_agent_id,
                 cwd: args["cwd"].as_str().unwrap_or(&caller.cwd).to_string(),
                 mode: Some(SessionMode::Structured),
                 title: args["title"].as_str().map(str::to_string),
@@ -455,11 +565,12 @@ pub(crate) async fn execute_confirm_with_detail(
             };
             match hub.create(p) {
                 Ok(info) => ConfirmExecResult::ok(
-                    &format!("Created session {} (tool={}, cwd={}).", info.id, info.tool.as_str(), info.cwd),
-                    json!({"sessionId": info.id, "tool": info.tool.as_str(), "cwd": info.cwd, "worktree": info.worktree}),
+                    &format!("Created session {} (agent={}, cwd={}).", info.id, info.session_kind_str(), info.cwd),
+                    json!({"sessionId": info.id, "agent": info.session_kind_str(), "tool": info.tool.as_str(), "cwd": info.cwd, "worktree": info.worktree}),
                     ErrorDetail::new("console.resultSessionCreated")
                         .param("sessionId", info.id.as_str())
                         .param("tool", info.tool.as_str())
+                        .param("agent", info.session_kind_str())
                         .param("cwd", info.cwd.as_str()),
                 ),
                 Err(e) => ConfirmExecResult::from_anyhow(&e),
@@ -525,7 +636,23 @@ pub(crate) async fn execute_confirm_with_detail(
             }
         }
         "handoff" => {
-            let target_tool = args["tool"].as_str().unwrap_or("").to_string();
+            let target = match resolve_target_agent(args) {
+                Ok(t) if is_ai_agent_target(hub, &t) => t,
+                Ok(_) => {
+                    return ConfirmExecResult::err(
+                        "Unsupported AI tool kind",
+                        error_codes::INVALID_PARAMS,
+                        ErrorDetail::new("console.unsupportedTool"),
+                    );
+                }
+                Err(msg) => {
+                    return ConfirmExecResult::err(
+                        &msg,
+                        error_codes::INVALID_PARAMS,
+                        ErrorDetail::new("console.unsupportedTool"),
+                    );
+                }
+            };
             let prompt = args["prompt"]
                 .as_str()
                 .map(str::trim)
@@ -540,8 +667,9 @@ pub(crate) async fn execute_confirm_with_detail(
                     )
                 });
             let p = CreateParams {
-                tool: target_tool,
-                acp_agent_id: args["acpAgentId"].as_str().map(str::to_string),
+                agent: target.agent_id().map(|id| id.to_string()),
+                tool: target.tool.as_str().to_string(),
+                acp_agent_id: target.acp_agent_id,
                 cwd: caller.cwd.clone(),
                 mode: Some(SessionMode::Structured),
                 title: (!caller.title.is_empty()).then(|| caller.title.clone()),
@@ -554,30 +682,42 @@ pub(crate) async fn execute_confirm_with_detail(
             };
             match hub.create(p) {
                 Ok(info) => ConfirmExecResult::ok(
-                    &format!("Handed off session {} to new {} session {}.", caller.id, info.tool.as_str(), info.id),
-                    json!({"newSessionId": info.id, "fromSessionId": caller.id, "tool": info.tool.as_str()}),
+                    &format!("Handed off session {} to new {} session {}.", caller.id, info.session_kind_str(), info.id),
+                    json!({"newSessionId": info.id, "fromSessionId": caller.id, "agent": info.session_kind_str(), "tool": info.tool.as_str()}),
                     ErrorDetail::new("console.resultSessionHandedOff")
                         .param("fromSessionId", caller.id.as_str())
                         .param("tool", info.tool.as_str())
+                        .param("agent", info.session_kind_str())
                         .param("newSessionId", info.id.as_str()),
                 ),
                 Err(e) => ConfirmExecResult::from_anyhow(&e),
             }
         }
         "history_import" => {
-            let Some(tool) = args["tool"].as_str().and_then(ToolKind::parse) else {
-                return ConfirmExecResult::err(
-                    "Invalid tool kind",
-                    error_codes::INVALID_PARAMS,
-                    ErrorDetail::new("console.invalidTool"),
-                );
+            let target = match resolve_target_agent(args) {
+                Ok(t) if supports_history_import(hub, &t) => t,
+                Ok(_) => {
+                    return ConfirmExecResult::err(
+                        "Invalid tool kind",
+                        error_codes::INVALID_PARAMS,
+                        ErrorDetail::new("console.invalidTool"),
+                    );
+                }
+                Err(msg) => {
+                    return ConfirmExecResult::err(
+                        &msg,
+                        error_codes::INVALID_PARAMS,
+                        ErrorDetail::new("console.invalidTool"),
+                    );
+                }
             };
             let id = args["id"].as_str().unwrap_or("").to_string();
             let launch = args["launch"].as_bool().unwrap_or(false);
             let resp = hub
                 .import_history(
                     vec![HistoryImportItem {
-                        tool,
+                        agent: target.agent_id(),
+                        tool: target.tool,
                         id: id.clone(),
                         cwd: args["cwd"]
                             .as_str()
@@ -639,9 +779,14 @@ pub(crate) async fn execute_confirm_with_detail(
 }
 
 fn call_session_info(hub: &Hub, caller: &SessionInfo) -> Value {
+    let available_agents: Vec<Value> = crate::server::agents(hub, false)
+        .into_iter()
+        .filter(|a| a.enabled && a.available && a.capabilities.mcp)
+        .map(|a| json!({"agent": a.id.as_str(), "name": a.display_name, "version": a.version, "custom": a.custom}))
+        .collect();
     let available_tools: Vec<Value> = crate::server::tools(hub, false)
         .into_iter()
-        .filter(|t| t.available && crate::mcp::supported(t.kind))
+        .filter(|t| t.available && t.kind.has_process() && t.kind != ToolKind::Shell)
         .map(|t| json!({"tool": t.kind.as_str(), "version": t.version}))
         .collect();
     let available_acp_agents: Vec<Value> = crate::server::acp_agents(hub, false)
@@ -652,9 +797,11 @@ fn call_session_info(hub: &Hub, caller: &SessionInfo) -> Value {
     let payload = json!({
         "sessionId": caller.id,
         "title": caller.title,
+        "agent": caller.session_kind_str(),
         "tool": caller.tool.as_str(),
         "acpAgentId": caller.acp_agent_id,
         "acpAgentName": caller.acp_agent_name,
+        "availableAgents": available_agents,
         "availableAcpAgents": available_acp_agents,
         "mode": caller.mode,
         "cwd": caller.cwd,
@@ -853,6 +1000,7 @@ fn call_session_checkpoint_diff(caller: &SessionInfo, act: &ActionDef, args: &Va
 
 fn call_session_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
     let cwd_filter = args["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let agent_filter = args["agent"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let tool_filter = args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let acp_agent_filter = args["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let status_filter = args["status"].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -867,7 +1015,8 @@ fn call_session_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
                 s.cwd == c || s.worktree.as_ref().is_some_and(|w| w.repo_root == c)
             })
         })
-        .filter(|s| tool_filter.is_none_or(|t| s.tool.as_str() == t))
+        .filter(|s| agent_filter.is_none_or(|a| s.session_kind_str() == a))
+        .filter(|s| tool_filter.is_none_or(|t| s.tool.as_str() == t || s.session_kind_str() == t))
         .filter(|s| acp_agent_filter.is_none_or(|aid| s.acp_agent_id.as_deref() == Some(aid)))
         .filter(|s| {
             status_filter.is_none_or(|st| {
@@ -894,12 +1043,9 @@ fn call_session_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
                 .as_ref()
                 .map(|w| format!(" branch={}", w.branch))
                 .unwrap_or_default();
-            let tool_col = match (&s.tool, s.acp_agent_id.as_deref()) {
-                (ToolKind::Acp, Some(aid)) if !aid.is_empty() => format!("acp:{aid}"),
-                _ => s.tool.as_str().to_string(),
-            };
+            let agent_col = s.session_kind_str();
             text.push_str(&format!(
-                "- id={}{cur} tool={tool_col} status={:?}{wt} readable={} title=\"{title}\" cwd={}\n",
+                "- id={}{cur} tool={agent_col} status={:?}{wt} readable={} title=\"{title}\" cwd={}\n",
                 s.id,
                 s.status,
                 readable,
@@ -909,6 +1055,7 @@ fn call_session_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
                 "sessionId": s.id,
                 "isCurrent": s.id == caller.id,
                 "title": s.title,
+                "agent": agent_col,
                 "tool": s.tool.as_str(),
                 "mode": s.mode,
                 "status": s.status,
@@ -965,7 +1112,58 @@ fn call_session_search(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: &
 }
 
 async fn call_session_history_list(hub: &Arc<Hub>, caller: &SessionInfo, args: &Value) -> Value {
-    let tool = args["tool"].as_str().and_then(ToolKind::parse);
+    let raw_agent = args["agent"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let raw_tool = args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(a), Some(t)) = (raw_agent, raw_tool) {
+        let compat_custom_acp =
+            AgentId::try_new(a).ok().is_some_and(|id| id.is_custom_acp()) && t == "acp";
+        if a != t && !compat_custom_acp {
+            return tool_error(&format!(
+                "Conflicting history filter fields: `agent` (`{a}`) does not match `tool` (`{t}`)."
+            ));
+        }
+    }
+    let settings = hub.settings.read().unwrap().clone();
+    let (agent, tool) = if let Some(raw) = raw_agent.or(raw_tool) {
+        if let Some(k) = ToolKind::parse(raw) {
+            if k == ToolKind::Acp {
+                return tool_ok(
+                    "External CLI history entries (0 shown):\n",
+                    serde_json::to_value(yi_proto::HistoryListResponse {
+                        entries: Vec::new(),
+                        noise_count: 0,
+                        from_cache: true,
+                        syncing: false,
+                        truncated: false,
+                        elapsed_ms: 0,
+                    })
+                    .unwrap_or_else(|_| json!({})),
+                );
+            }
+            (None, Some(k))
+        } else if let Ok(aid) = AgentId::try_new(raw) {
+            if hub.agents.resolve(&aid, &settings).is_some() {
+                (Some(aid), None)
+            } else {
+                return tool_ok(
+                    "External CLI history entries (0 shown):\n",
+                    serde_json::to_value(yi_proto::HistoryListResponse {
+                        entries: Vec::new(),
+                        noise_count: 0,
+                        from_cache: true,
+                        syncing: false,
+                        truncated: false,
+                        elapsed_ms: 0,
+                    })
+                    .unwrap_or_else(|_| json!({})),
+                );
+            }
+        } else {
+            return tool_error(&format!("Unknown AI agent filter `{raw}`."));
+        }
+    } else {
+        (None, None)
+    };
     let cwd = args["cwd"]
         .as_str()
         .map(str::trim)
@@ -986,6 +1184,7 @@ async fn call_session_history_list(hub: &Arc<Hub>, caller: &SessionInfo, args: &
         });
     let limit = Some(args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize);
     let opts = crate::history::HistoryListOpts {
+        agent,
         tool,
         cwd,
         since_ms: args["sinceMs"].as_i64().filter(|&v| v > 0),
@@ -995,9 +1194,16 @@ async fn call_session_history_list(hub: &Arc<Hub>, caller: &SessionInfo, args: &
         cached_first: true,
         local_only: args["localOnly"].as_bool().unwrap_or(true),
     };
-    let settings = hub.settings.read().unwrap().clone();
     let imported = hub.imported_external_ids();
-    let resp = crate::history::list_query(opts, &hub.store, &settings, Some(&hub.accounts), &imported).await;
+    let resp = crate::history::list_query_with_registry(
+        opts,
+        Some(&hub.store),
+        &hub.agents,
+        &settings,
+        Some(&hub.accounts),
+        &imported,
+    )
+    .await;
     let mut text = format!("External CLI history entries ({} shown):\n", resp.entries.len());
     for e in &resp.entries {
         let imp = e
@@ -1046,23 +1252,42 @@ async fn call_session_spawn_side_chat(
             "This session already has {active_sides} running side chats (limit {MAX_ACTIVE_SIDE_CHATS_PER_PARENT}); wait for one to finish first"
         ));
     }
-    let tool_kind = match args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) => match ToolKind::parse(t) {
-            Some(k) if crate::mcp::supported(k) => k,
-            _ => return fq_schema_error("session", act, &format!("Unsupported AI tool `{t}`.")),
-        },
-        None => caller.tool,
-    };
-    let target_acp_agent_id = args["acpAgentId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            (tool_kind == ToolKind::Acp && caller.tool == ToolKind::Acp)
+    let has_explicit_target = args["agent"].as_str().map(str::trim).is_some_and(|s| !s.is_empty())
+        || args["tool"].as_str().map(str::trim).is_some_and(|s| !s.is_empty());
+    let (tool_kind, target_acp_agent_id) = if has_explicit_target {
+        let target = match resolve_target_agent(args) {
+            Ok(t) if is_ai_agent_target(hub, &t) => t,
+            Ok(t) => return fq_schema_error("session", act, &format!("Unsupported AI agent `{}`.", t.canonical)),
+            Err(msg) => return fq_schema_error("session", act, &msg),
+        };
+        let acp_id = target.acp_agent_id.or_else(|| {
+            (target.tool == ToolKind::Acp && caller.tool == ToolKind::Acp)
                 .then(|| caller.acp_agent_id.clone())
                 .flatten()
         });
+        (target.tool, acp_id)
+    } else {
+        let explicit_acp = args["acpAgentId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref acp) = explicit_acp {
+            if caller.tool != ToolKind::Acp {
+                return fq_schema_error(
+                    "session",
+                    act,
+                    &format!("Conflicting target fields: `acpAgentId` (`{acp}`) requires `agent: \"acp:{acp}\"` or `tool: \"acp\"`."),
+                );
+            }
+        }
+        let acp_id = explicit_acp.or_else(|| {
+            (caller.tool == ToolKind::Acp)
+                .then(|| caller.acp_agent_id.clone())
+                .flatten()
+        });
+        (caller.tool, acp_id)
+    };
     let same_tool = tool_kind == caller.tool
         && (tool_kind != ToolKind::Acp || target_acp_agent_id == caller.acp_agent_id);
     let title = args["title"]
@@ -1117,6 +1342,7 @@ async fn call_session_spawn_side_chat(
 
     let wait = args["wait"].as_bool().unwrap_or(false);
     let timeout_secs = args["timeoutSecs"].as_u64().unwrap_or(180).clamp(5, 300);
+    let created_agent = created.session_kind_str();
     if wait {
         let settled = review_service::wait_until_settled(hub, &created.id, 0, timeout_secs).await;
         let reply = latest_assistant_reply(hub, &created.id);
@@ -1125,7 +1351,7 @@ async fn call_session_spawn_side_chat(
             format!(
                 "Side chat {} ({}) finished (status={:?}):\n\n{}",
                 created.id,
-                created.tool.as_str(),
+                created_agent,
                 status,
                 reply.as_deref().unwrap_or("(no assistant text)")
             )
@@ -1133,7 +1359,7 @@ async fn call_session_spawn_side_chat(
             format!(
                 "Side chat {} ({}) is still running after {timeout_secs}s; call `yi_call({{\"action\":\"session.read\",\"args\":{{\"sessionId\":\"{}\"}}}})` later to read its response.",
                 created.id,
-                created.tool.as_str(),
+                created_agent,
                 created.id
             )
         };
@@ -1141,6 +1367,7 @@ async fn call_session_spawn_side_chat(
             &text,
             json!({
                 "sessionId": created.id,
+                "agent": created_agent,
                 "tool": created.tool.as_str(),
                 "status": status,
                 "settled": settled,
@@ -1151,13 +1378,14 @@ async fn call_session_spawn_side_chat(
 
     tool_ok(
         &format!(
-            "Started side chat {} (tool={}). Call `yi_call({{\"action\":\"session.read\",\"args\":{{\"sessionId\":\"{}\"}}}})` to inspect its response.",
+            "Started side chat {} (agent={}). Call `yi_call({{\"action\":\"session.read\",\"args\":{{\"sessionId\":\"{}\"}}}})` to inspect its response.",
             created.id,
-            created.tool.as_str(),
+            created_agent,
             created.id
         ),
         json!({
             "sessionId": created.id,
+            "agent": created_agent,
             "tool": created.tool.as_str(),
             "status": created.status,
             "settled": false,
@@ -1345,12 +1573,13 @@ pub static ACTIONS: &[ActionDef] = &[
         access: ActionAccess::ReadOnly,
         roles: ActionRoles::MAIN_AND_SIDE,
         summary: "List top-level sessions on this host (metadata only; respects read-grant boundaries).",
-        notes: "Optional filters: `cwd`, `tool`, `acpAgentId`, `status`, `limit` (max 100).",
+        notes: "Optional filters: `cwd`, `agent` (preferred, e.g. `claude` or `acp:<id>`), legacy `tool`/`acpAgentId`, `status`, `limit` (max 100).",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "cwd": {"type": "string"},
-                "tool": {"type": "string"},
+                "agent": {"type": "string", "description": "Filter by canonical AI agent ID (e.g. `claude`, `codex`, `acp:<id>`)"},
+                "tool": {"type": "string", "description": "Legacy alias for `agent`"},
                 "acpAgentId": {"type": "string", "description": "Filter by custom ACP agent ID"},
                 "status": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100}
@@ -1378,12 +1607,13 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "history_list",
         access: ActionAccess::ReadOnly,
         roles: ActionRoles::MAIN_AND_SIDE,
-        summary: "List discoverable external CLI session histories on this host (Claude/Codex/Cursor/Kiro/Qoder/CodeBuddy/Antigravity).",
-        notes: "Read-only discovery; use `session.history_import` [confirm] to import one into Yi Console.",
+        summary: "List discoverable external CLI session histories on this host (Claude/Codex/Cursor/Kiro/Qoder/CodeBuddy/Antigravity/OpenCode/Pi).",
+        notes: "Read-only discovery; pass optional `agent` (or legacy `tool`) to filter. Use `session.history_import` [confirm] to import one into Yi Console.",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "tool": {"type": "string"},
+                "agent": {"type": "string", "description": "Optional AI agent ID filter (preferred over legacy `tool`)"},
+                "tool": {"type": "string", "description": "Legacy alias for `agent`"},
                 "cwd": {"type": "string"},
                 "currentProjectOnly": {"type": "boolean"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
@@ -1419,7 +1649,8 @@ pub static ACTIONS: &[ActionDef] = &[
             "properties": {
                 "prompt": {"type": "string", "description": "Initial question or task for the side chat"},
                 "title": {"type": "string"},
-                "tool": {"type": "string", "description": "Optional AI tool (defaults to caller's tool; check `session.info` for available tools)"},
+                "agent": {"type": "string", "description": "Optional AI agent ID (e.g. `codex`, `acp:<id>`; defaults to caller's agent)"},
+                "tool": {"type": "string", "description": "Legacy alias for `agent`"},
                 "acpAgentId": {"type": "string", "description": "Custom ACP agent ID when `tool` is `acp`"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
@@ -1479,12 +1710,13 @@ pub static ACTIONS: &[ActionDef] = &[
         access: ActionAccess::Confirm,
         roles: ActionRoles::MAIN,
         summary: "Create a new top-level AI session on this host (requires user confirmation unless autonomous).",
-        notes: "Main sessions only. Supports starting inside an isolated managed worktree (`worktree: true`).",
+        notes: "Main sessions only. Specify `agent` (e.g. `codex` or `acp:<id>`) or legacy `tool` (+ `acpAgentId`); conflicting values are rejected. Supports starting inside an isolated managed worktree (`worktree: true`).",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "tool": {"type": "string"},
-                "acpAgentId": {"type": "string", "description": "Custom ACP agent ID when `tool` is `acp`"},
+                "agent": {"type": "string", "description": "Target AI agent ID (e.g. `claude`, `codex`, `acp:<id>`); preferred over legacy `tool`"},
+                "tool": {"type": "string", "description": "Legacy alias for `agent`"},
+                "acpAgentId": {"type": "string", "description": "Legacy custom ACP agent ID when `tool` is `acp`"},
                 "cwd": {"type": "string"},
                 "title": {"type": "string"},
                 "prompt": {"type": "string"},
@@ -1495,9 +1727,9 @@ pub static ACTIONS: &[ActionDef] = &[
                 "worktreeBase": {"type": "string"},
                 "worktreeBranch": {"type": "string"}
             },
-            "required": ["tool", "cwd"]
+            "required": ["cwd"]
         }),
-        example: || json!({"tool": "codex", "cwd": "/repo", "title": "Write tests", "worktree": true, "prompt": "Add unit tests for parser"}),
+        example: || json!({"agent": "codex", "cwd": "/repo", "title": "Write tests", "worktree": true, "prompt": "Add unit tests for parser"}),
     },
     ActionDef {
         name: "send",
@@ -1535,39 +1767,40 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "handoff",
         access: ActionAccess::Confirm,
         roles: ActionRoles::MAIN,
-        summary: "Hand off the current session to a different AI tool (requires confirmation unless autonomous).",
-        notes: "Automatically creates a read grant and transfers queued messages to the new session.",
+        summary: "Hand off the current session to a different AI agent (requires confirmation unless autonomous).",
+        notes: "Specify `agent` (preferred, e.g. `codex` or `acp:<id>`) or legacy `tool` (+ `acpAgentId`); conflicting values are rejected. Automatically creates a read grant and transfers queued messages to the new session.",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "tool": {"type": "string", "description": "Target AI tool (must differ from current tool, or a different `acpAgentId` when both are `acp`)"},
-                "acpAgentId": {"type": "string", "description": "Custom ACP agent ID when `tool` is `acp`"},
+                "agent": {"type": "string", "description": "Target AI agent ID (must differ from current session's agent)"},
+                "tool": {"type": "string", "description": "Legacy alias for `agent`"},
+                "acpAgentId": {"type": "string", "description": "Legacy custom ACP agent ID when `tool` is `acp`"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
                 "prompt": {"type": "string", "description": "Optional custom handoff prompt"}
-            },
-            "required": ["tool"]
+            }
         }),
-        example: || json!({"tool": "codex"}),
+        example: || json!({"agent": "codex"}),
     },
     ActionDef {
         name: "history_import",
         access: ActionAccess::Confirm,
         roles: ActionRoles::MAIN_AND_SIDE,
         summary: "Import an external CLI history session into Yi Console (requires confirmation unless autonomous).",
-        notes: "Use `session.history_list` first to find `tool` and `id`.",
+        notes: "Use `session.history_list` first to find `agent` (or legacy `tool`) and `id`; conflicting `agent`/`tool` values are rejected.",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "tool": {"type": "string"},
+                "agent": {"type": "string", "description": "Built-in AI agent ID (preferred over legacy `tool`)"},
+                "tool": {"type": "string", "description": "Legacy alias for `agent`"},
                 "id": {"type": "string"},
                 "cwd": {"type": "string"},
                 "title": {"type": "string"},
                 "launch": {"type": "boolean", "description": "Default false (silent import)"}
             },
-            "required": ["tool", "id"]
+            "required": ["id"]
         }),
-        example: || json!({"tool": "claude", "id": "ext-123", "launch": false}),
+        example: || json!({"agent": "claude", "id": "ext-123", "launch": false}),
     },
 ];
 

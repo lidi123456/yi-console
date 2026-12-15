@@ -7,7 +7,7 @@ use base64::Engine;
 use yi_proto::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -27,9 +27,6 @@ async fn wait_dead(rx: &mut watch::Receiver<bool>) {
         }
     }
 }
-
-static TOOLS: Mutex<Option<Vec<ToolInfo>>> = Mutex::new(None);
-static ACP_AGENTS_CACHE: Mutex<Option<Vec<AcpAgentInfo>>> = Mutex::new(None);
 
 fn rollback_failed_subscribe(
     subs: &mut HashMap<String, u64>,
@@ -63,36 +60,19 @@ fn to_rpc_error(e: &anyhow::Error) -> RpcError {
     }
 }
 
+pub(crate) fn agents(hub: &Hub, refresh: bool) -> Vec<AgentInfo> {
+    let settings = hub.settings.read().unwrap().clone();
+    hub.agents.detect(&settings, &hub.accounts, refresh)
+}
+
 pub(crate) fn tools(hub: &Hub, refresh: bool) -> Vec<ToolInfo> {
-    let mut list = {
-        let mut g = TOOLS.lock().unwrap();
-        if refresh || g.is_none() {
-            *g = Some(crate::tools::detect(&hub.settings.read().unwrap()));
-        }
-        g.clone().unwrap_or_default()
-    };
-    for t in &mut list {
-        if t.kind.supports_provider_auth() {
-            let (cnt, active_label) = crate::provider_auth::tool_summary(t.kind);
-            t.account_count = cnt;
-            t.active_account_id = None;
-            t.active_account_label = active_label;
-        } else {
-            let (cnt, active_id, active_label) = hub.accounts.summary(t.kind);
-            t.account_count = cnt;
-            t.active_account_id = active_id;
-            t.active_account_label = active_label;
-        }
-    }
-    list
+    let settings = hub.settings.read().unwrap().clone();
+    hub.agents.legacy_tools(&settings, &hub.accounts, refresh)
 }
 
 pub(crate) fn acp_agents(hub: &Hub, refresh: bool) -> Vec<AcpAgentInfo> {
-    let mut g = ACP_AGENTS_CACHE.lock().unwrap();
-    if refresh || g.is_none() {
-        *g = Some(crate::acp_agents::detect(&hub.settings.read().unwrap()));
-    }
-    g.clone().unwrap_or_default()
+    let settings = hub.settings.read().unwrap().clone();
+    hub.agents.legacy_acp_agents(&settings, &hub.accounts, refresh)
 }
 
 /// A local peer process started by this daemon (an AI tool or its children). Unknown pids count as such
@@ -261,6 +241,7 @@ where
         let _ = dead_tx.send(true);
     });
 
+    let peer_protocol = Arc::new(AtomicU32::new(1));
     // Tool subprocesses never receive global hub broadcasts (`session.updated`, `notify`, confirm prompts, etc.).
     let forward = if is_tool {
         tokio::spawn(async {})
@@ -271,6 +252,7 @@ where
         let resync_needed_f = resync_needed.clone();
         let resync_wake_f = resync_wake.clone();
         let bg_f = background.clone();
+        let peer_protocol_f = peer_protocol.clone();
         tokio::spawn(async move {
             loop {
                 match bus.recv().await {
@@ -293,9 +275,40 @@ where
                                 continue;
                             }
                         }
+                        let proto = peer_protocol_f.load(Ordering::Acquire);
+                        let method = methods::notification_for_protocol(ob.method, proto);
+                        let params = if method == methods::EV_ACP_AGENTS_UPDATED
+                            && ob.method == methods::EV_AGENTS_UPDATED
+                        {
+                            let custom_only: Vec<AcpAgentInfo> = ob.params["agents"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| serde_json::from_value::<AgentInfo>(v.clone()).ok())
+                                        .filter(|a| a.custom)
+                                        .filter_map(|a| {
+                                            let slug = a.id.custom_acp_slug()?.to_string();
+                                            Some(AcpAgentInfo {
+                                                id: slug,
+                                                name: a.display_name,
+                                                enabled: a.enabled,
+                                                available: a.available,
+                                                path: a.path,
+                                                version: a.version,
+                                                color: a.color,
+                                                login_hint: a.login_hint,
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            json!({ "agents": custom_only })
+                        } else {
+                            ob.params.clone()
+                        };
                         let n = Notification {
-                            method: ob.method.to_string(),
-                            params: ob.params.clone(),
+                            method: method.to_string(),
+                            params,
                         };
                         match ev_tx2.try_send(serde_json::to_string(&n).unwrap()) {
                             Ok(()) => {}
@@ -367,6 +380,11 @@ where
                 break;
             }
             continue;
+        }
+        if req.method == methods::HELLO {
+            if let Some(v) = req.params["clientProtocol"].as_u64() {
+                peer_protocol.store((v as u32).max(1), Ordering::Release);
+            }
         }
         if req.method == methods::CLIENT_STATE {
             let bg = req.params["background"].as_bool().unwrap_or(false);
@@ -617,6 +635,7 @@ where
                         | methods::REVIEW_FINDING_RESOLVE
                         | methods::SETTINGS_SET
                         | methods::ACP_TEST
+                        | methods::AGENTS_CUSTOM_TEST
                         | methods::DAEMON_SHUTDOWN
                         | methods::PROXY_SET_HOSTS
                         | methods::FS_OPEN
@@ -627,7 +646,7 @@ where
                         | methods::GIT_WORKTREE_DISK_USAGE
                         | methods::GIT_PR_CREATE
                 ) || req.method.starts_with("relay.")
-                    || req.method.starts_with("tools.accounts."))
+                    || methods::is_agent_account_rpc(&req.method))
             {
                 // AI tools and their subprocesses must go through `yi_console` MCP gateway, never direct admin/approval RPCs
                 Err(AppError::forbidden(
@@ -873,17 +892,26 @@ fn is_bot_session(hub: &Hub, sid: &str) -> bool {
         .is_some_and(|pid| hub.info(pid).ok().is_some_and(|parent| parent.bot.is_some()))
 }
 
-fn is_bot_external_id(hub: &Hub, tool_str: Option<&str>, ext_id: &str) -> bool {
+fn is_bot_external_id(hub: &Hub, target_str: Option<&str>, ext_id: &str) -> bool {
     let imported = hub.imported_external_ids();
-    if let Some(tool) = tool_str.and_then(ToolKind::parse) {
-        imported
-            .iter()
-            .any(|((t, _, eid), sid)| *t == tool && eid == ext_id && is_bot_session(hub, sid))
-    } else {
-        imported
-            .iter()
-            .any(|((_, _, eid), sid)| eid == ext_id && is_bot_session(hub, sid))
+    if let Some(raw) = target_str.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(aid) = AgentId::try_new(raw) {
+            return imported
+                .iter()
+                .any(|((ak, eid), sid)| ak == aid.as_str() && eid == ext_id && is_bot_session(hub, sid));
+        }
+        if let Some(tool) = ToolKind::parse(raw) {
+            let prefix = format!("{}:", tool.as_str());
+            return imported.iter().any(|((ak, eid), sid)| {
+                (ak == tool.as_str() || ak.starts_with(&prefix))
+                    && eid == ext_id
+                    && is_bot_session(hub, sid)
+            });
+        }
     }
+    imported
+        .iter()
+        .any(|((_, eid), sid)| eid == ext_id && is_bot_session(hub, sid))
 }
 
 /// Control-plane Bot/Connector RPCs and session mutations targeting Bot/Task sessions:
@@ -909,7 +937,7 @@ fn is_bot_session_control_rpc(hub: &Hub, method: &str, p: &Value) -> bool {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .is_some_and(|rid| is_bot_external_id(hub, p["tool"].as_str(), rid))
+                    .is_some_and(|rid| is_bot_external_id(hub, raw_agent_or_tool(p), rid))
         }
         methods::HISTORY_IMPORT => {
             let check_item = |item: &Value| {
@@ -917,7 +945,7 @@ fn is_bot_session_control_rpc(hub: &Hub, method: &str, p: &Value) -> bool {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .is_some_and(|eid| is_bot_external_id(hub, item["tool"].as_str(), eid))
+                    .is_some_and(|eid| is_bot_external_id(hub, raw_agent_or_tool(item), eid))
             };
             if let Some(arr) = p.get("items").and_then(Value::as_array) {
                 arr.iter().any(check_item)
@@ -986,8 +1014,192 @@ fn parse_tool(name: &str) -> Result<ToolKind> {
             format!("Unknown tool: {name}"),
         )
         .param("tool", name)
+        .param("agent", name)
         .into()
     })
+}
+
+fn raw_agent_or_tool<'a>(p: &'a Value) -> Option<&'a str> {
+    p["agent"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| p["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn parse_agent_param(p: &Value) -> Result<AgentId> {
+    let raw = raw_agent_or_tool(p)
+        .ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: agent",
+            )
+            .param("param", "agent")
+        })?;
+    let acp_id = p["acpAgentId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if raw == "acp" && acp_id.is_none() {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "acp.agentRequired",
+            "Missing custom ACP agent ID",
+        )
+        .into());
+    }
+    AgentId::from_legacy_pair(raw, acp_id).map_err(|_| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "session.unknownTool",
+            format!("Unknown tool: {raw}"),
+        )
+        .param("tool", raw)
+        .param("agent", raw)
+        .into()
+    })
+}
+
+fn parse_optional_agent_param(p: &Value) -> Result<Option<AgentId>> {
+    if raw_agent_or_tool(p).is_none() {
+        return Ok(None);
+    }
+    parse_agent_param(p).map(Some)
+}
+
+enum HistoryToolFilter {
+    All,
+    Tool(ToolKind),
+    Empty,
+}
+
+/// Parse an optional `agent` / `tool` filter for `history.list`, distinguishing:
+/// - absent/empty -> `All` (list all supported agents)
+/// - known built-in `ToolKind` -> `Tool(kind)`
+/// - syntactically valid `AgentId` with no history provider on this daemon (e.g. a custom ACP
+///   agent or a newer built-in agent unknown to this daemon) -> `Empty` (never widen to `All`)
+/// - malformed filter string -> `INVALID_PARAMS` (`session.unknownTool`)
+fn parse_history_list_filter(p: &Value) -> Result<HistoryToolFilter> {
+    let Some(raw) = raw_agent_or_tool(p) else {
+        return Ok(HistoryToolFilter::All);
+    };
+    if let Some(k) = ToolKind::parse(raw) {
+        return Ok(if k == ToolKind::Acp {
+            HistoryToolFilter::Empty
+        } else {
+            HistoryToolFilter::Tool(k)
+        });
+    }
+    if let Ok(aid) = AgentId::try_new(raw) {
+        return Ok(match aid.to_tool_kind() {
+            Some(k) if k != ToolKind::Acp => HistoryToolFilter::Tool(k),
+            _ => HistoryToolFilter::Empty,
+        });
+    }
+    Err(AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "session.unknownTool",
+        format!("Unknown tool: {raw}"),
+    )
+    .param("tool", raw)
+    .param("agent", raw)
+    .into())
+}
+
+fn parse_tool_param(p: &Value) -> Result<ToolKind> {
+    let raw = raw_agent_or_tool(p)
+        .ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: tool",
+            )
+            .param("param", "tool")
+        })?;
+    if let Ok(id) = AgentId::try_new(raw) {
+        if let Some(k) = id.to_tool_kind() {
+            return Ok(k);
+        }
+    }
+    parse_tool(raw)
+}
+
+fn parse_review_target(p: &Value) -> Result<(Option<ToolKind>, Option<String>)> {
+    let raw_agent = p["agent"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let raw_tool = p["tool"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let raw_acp = p["acpAgentId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+
+    let parse_one = |raw: &str| -> Result<(ToolKind, Option<String>)> {
+        if let Ok(aid) = AgentId::try_new(raw) {
+            if let Some(pair) = aid.to_tool_pair() {
+                return Ok(pair);
+            }
+        }
+        if let Some(k) = ToolKind::parse(raw) {
+            return Ok((k, None));
+        }
+        Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "session.unknownTool",
+            format!("Unknown tool: {raw}"),
+        )
+        .param("tool", raw)
+        .param("agent", raw)
+        .into())
+    };
+
+    let (tool, slug) = match (raw_agent, raw_tool) {
+        (Some(a), Some(t)) => {
+            let (ka, sa) = parse_one(a)?;
+            let (kt, st) = parse_one(t)?;
+            if ka != kt || (sa.is_some() && st.is_some() && sa != st) {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "session.conflictingAgent",
+                    format!("Conflicting target fields: agent `{a}` does not match tool `{t}`"),
+                )
+                .into());
+            }
+            (Some(ka), sa.or(st))
+        }
+        (Some(a), None) => {
+            let (k, s) = parse_one(a)?;
+            (Some(k), s)
+        }
+        (None, Some(t)) => {
+            let (k, s) = parse_one(t)?;
+            (Some(k), s)
+        }
+        (None, None) => (None, None),
+    };
+
+    if let Some(acp) = raw_acp {
+        if let Some(k) = tool {
+            if k != ToolKind::Acp {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "session.conflictingAgent",
+                    format!("acpAgentId `{acp}` cannot be combined with `{}`", k.as_str()),
+                )
+                .into());
+            }
+        }
+        if let Some(ref s) = slug {
+            if s != acp {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "session.conflictingAgent",
+                    format!("Conflicting custom ACP agent IDs: `{s}` vs `{acp}`"),
+                )
+                .into());
+            }
+        }
+    }
+
+    let final_acp = slug.or_else(|| raw_acp.map(str::to_string));
+    let final_tool = tool.or_else(|| final_acp.as_ref().map(|_| ToolKind::Acp));
+    Ok((final_tool, final_acp))
 }
 
 async fn subscribe_backlog(hub: &Arc<Hub>, p: &Value) -> Result<Value> {
@@ -1038,9 +1250,14 @@ async fn dispatch_inner(
     Ok(match method {
         HELLO => {
             let hub2 = hub.clone();
-            let tools = tokio::task::spawn_blocking(move || tools(&hub2, false)).await?;
-            let hub_acp = hub.clone();
-            let acp_list = tokio::task::spawn_blocking(move || acp_agents(&hub_acp, false)).await?;
+            let (agent_list, tools, acp_list) = tokio::task::spawn_blocking(move || {
+                // Single unified detection pass populates the hub's registry cache; legacy projections reuse it.
+                let agent_list = agents(&hub2, false);
+                let tools = tools(&hub2, false);
+                let acp_list = acp_agents(&hub2, false);
+                (agent_list, tools, acp_list)
+            })
+            .await?;
             serde_json::to_value(HelloResult {
                 protocol: PROTOCOL_VERSION,
                 daemon_version: DAEMON_VERSION.into(),
@@ -1048,12 +1265,23 @@ async fn dispatch_inner(
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
                 home: crate::paths::home().display().to_string(),
+                agents: agent_list,
                 tools,
                 acp_agents: acp_list,
                 build_time: build_time(),
             })?
         }
         PING => json!({ "ok": true }),
+        AGENTS_DETECT => {
+            let hub2 = hub.clone();
+            serde_json::to_value(
+                tokio::task::spawn_blocking(move || {
+                    crate::tools::fix_path();
+                    agents(&hub2, true)
+                })
+                .await?,
+            )?
+        }
         TOOLS_DETECT => {
             let hub2 = hub.clone();
             // Rebuild PATH first so tools installed after the daemon started are found
@@ -1075,12 +1303,16 @@ async fn dispatch_inner(
                 .await?,
             )?
         }
-        ACP_TEST => {
-            let raw = p.get("agent").cloned().unwrap_or_else(|| p.clone());
+        AGENTS_CUSTOM_TEST | ACP_TEST => {
+            let raw = p
+                .get("config")
+                .or_else(|| p.get("agent"))
+                .cloned()
+                .unwrap_or_else(|| p.clone());
             let mut draft: AcpAgentConfig = serde_json::from_value(raw)?;
             let settings = hub.settings.read().unwrap().clone();
             crate::acp_agents::resolve_for_test(&mut draft, &settings)?;
-            let res = crate::probe::test_acp_agent(&draft).await;
+            let res = crate::agents::custom_acp::probe::test_acp_agent(&draft).await;
             if res.ok && !res.models.is_empty() && !draft.id.trim().is_empty() {
                 if let Some(saved) = crate::acp_agents::find(&settings, draft.id.trim()) {
                     if saved.command == draft.command && saved.args == draft.args {
@@ -1429,10 +1661,7 @@ async fn dispatch_inner(
         REVIEW_START => {
             let h = hub.clone();
             let parent_session_id = s(&p, "parentSessionId")?.trim().to_string();
-            let tool = match p["tool"].as_str().map(str::trim).filter(|x| !x.is_empty()) {
-                Some(t) => Some(parse_tool(t)?),
-                None => None,
-            };
+            let (tool, acp_agent_id) = parse_review_target(&p)?;
             let str_vec = |k: &str| -> Vec<String> {
                 p[k].as_array()
                     .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
@@ -1449,7 +1678,7 @@ async fn dispatch_inner(
                 range: p["range"].as_str().map(str::to_string),
                 excluded_files: str_vec("excludedFiles"),
                 tool,
-                acp_agent_id: p["acpAgentId"].as_str().map(str::to_string),
+                acp_agent_id,
                 model: p["model"].as_str().map(str::to_string),
                 effort: p["effort"].as_str().map(str::to_string),
                 account_id: p["accountId"].as_str().map(str::to_string),
@@ -1543,7 +1772,13 @@ async fn dispatch_inner(
         }
         SESSION_CREATE => {
             let mut params: CreateParams = serde_json::from_value(p)?;
-            if !local && ToolKind::parse(&params.tool) == Some(ToolKind::Browser) {
+            let create_target = params
+                .agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(params.tool.trim());
+            if !local && ToolKind::parse(create_target) == Some(ToolKind::Browser) {
                 if params.browser_engine == Some(BrowserEngine::Native) {
                     return Err(AppError::unsupported(
                         "browser.remoteNativeUnsupported",
@@ -1559,19 +1794,25 @@ async fn dispatch_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let _import_guard = if let (Some(rid), Some(tool)) = (
+            let lock_agent_key = SessionKind::parse(create_target, params.acp_agent_id.as_deref())
+                .ok()
+                .and_then(|kind| match kind {
+                    SessionKind::Agent(aid) => Some(aid.as_str().to_string()),
+                    _ => None,
+                });
+            let _import_guard = if let (Some(rid), Some(agent_key)) = (
                 params
                     .resume_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty()),
-                ToolKind::parse(&params.tool),
+                lock_agent_key,
             ) {
                 if !params.side_chat
                     && params.parent_id.is_none()
                     && params.handoff_from.is_none()
                 {
-                    Some(hub.lock_external_import(tool, params.acp_agent_id.as_deref(), rid).await)
+                    Some(hub.lock_external_import(&agent_key, rid).await)
                 } else {
                     None
                 }
@@ -2220,17 +2461,22 @@ async fn dispatch_inner(
             // Whether there is anything to hand off, so the client doesn't have to fetch events to find out.
             // Messages typed into a terminal aren't in our event log, so terminal mode asks the tool's own log
             let logged = if terminal { 0 } else { hub.store.count_user_messages(&info.id)? };
-            let (path, has_user) = match info.external_id {
+            let (path, has_user) = match info.external_id.clone() {
                 Some(ext) => {
-                    let tool = info.tool;
+                    let hub2 = hub.clone();
+                    let info2 = info.clone();
                     tokio::task::spawn_blocking(move || {
-                        let path = crate::history::session_file(tool, &ext);
-                        let has = match &path {
-                            Some(f) if terminal => crate::history::has_user(tool, &ext, f),
-                            None if terminal && tool == ToolKind::Opencode => {
-                                crate::history::has_user(tool, &ext, std::path::Path::new(""))
+                        let settings = hub2.settings.read().unwrap().clone();
+                        let agent = hub2.agents.resolve_session(&info2, &settings);
+                        let hist = agent.as_ref().and_then(|a| a.history());
+                        let path = hist.and_then(|h| h.session_file(&ext, None));
+                        let has = if terminal {
+                            match hist {
+                                Some(h) => h.has_user_messages(&ext, path.as_deref()),
+                                None => logged > 0,
                             }
-                            _ => logged > 0,
+                        } else {
+                            logged > 0
                         };
                         (path, has)
                     })
@@ -2342,167 +2588,187 @@ async fn dispatch_inner(
             tokio::task::spawn_blocking(move || hub2.set_effort(&sid, &effort)).await??;
             Value::Null
         }
-        TOOLS_MODELS => {
-            let tool = parse_tool(s(&p, "tool")?)?;
-            let acp_agent_id = p["acpAgentId"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            // The new session page's account (or custom ACP agent id), resolved once so reading, probing
-            // and saving all use the same scope even if the active account changes meanwhile
-            let account = hub.model_scope(
-                tool,
+        AGENTS_MODELS | TOOLS_MODELS => {
+            let refresh = p["refresh"].as_bool() == Some(true);
+            let agent_id = match parse_agent_param(&p) {
+                Ok(id) => id,
+                Err(e) => {
+                    if !refresh
+                        && p["tool"].as_str().map(str::trim) == Some("acp")
+                        && p["acpAgentId"].as_str().map(str::trim).is_none_or(str::is_empty)
+                    {
+                        return Ok(json!([]));
+                    }
+                    return Err(e);
+                }
+            };
+            let account = hub.agent_model_scope(
+                &agent_id,
                 p["accountId"].as_str().filter(|s| !s.is_empty()),
-                acp_agent_id,
             );
-            let cached = hub.saved_or_fallback(tool, account.as_deref());
-            if p["refresh"].as_bool() == Some(true) {
-                // The host settings' refresh button: `added` counts ids the saved list lacked, `changed` is any difference
-                let models = hub.refresh_models(tool, account).await?;
+            let cached = hub.saved_or_fallback_for(&agent_id, account.as_deref());
+            if refresh {
+                let models = hub.refresh_agent_models(&agent_id, account).await?;
                 let added = models.iter().filter(|m| !cached.iter().any(|c| c.id == m.id)).count();
                 json!({ "models": models, "added": added, "changed": models != cached })
-            } else if hub.needs_models_probe(tool, account.as_deref()) {
-                if tool == ToolKind::Opencode {
-                    // Single-flight OpenCode sweep shared with background `session.models` upgrades.
-                    let models = hub.probe_opencode_models_once(account, !cached.is_empty()).await;
+            } else if hub.needs_models_probe_for(&agent_id, account.as_deref()) {
+                if let Some(models) = hub
+                    .probe_agent_models_once(&agent_id, account.clone(), !cached.is_empty())
+                    .await
+                {
                     serde_json::to_value(models)?
-                } else if tool == ToolKind::Acp {
+                } else {
                     let settings = hub.settings.read().unwrap().clone();
-                    let models = if let Some(agent) = account
-                        .as_deref()
-                        .and_then(|aid| crate::acp_agents::find(&settings, aid))
-                        .filter(|a| a.enabled)
-                    {
-                        crate::probe::acp_agent_models(agent).await.unwrap_or_default()
-                    } else {
-                        vec![]
+                    let models = match hub.agents.resolve(&agent_id, &settings) {
+                        Some(agent) => match agent.probe() {
+                            Some(probe) => probe
+                                .probe_models(hub, &settings, account.as_deref())
+                                .await
+                                .map(|r| r.models)
+                                .unwrap_or_default(),
+                            None => vec![],
+                        },
+                        None => vec![],
                     };
-                    if let Some(aid) = account.as_deref() {
-                        hub.remember_models_for(ToolKind::Acp, Some(aid), &models);
-                    }
+                    hub.remember_agent_models(&agent_id, account.as_deref(), &models);
                     serde_json::to_value(if models.is_empty() {
                         cached
                     } else {
-                        hub.saved_or_fallback(tool, account.as_deref())
+                        hub.saved_or_fallback_for(&agent_id, account.as_deref())
                     })?
-                } else {
-                    // This tool hasn't been used on this account yet: start a temporary process to ask
-                    let settings = hub.settings.read().unwrap().clone();
-                    let models = crate::probe::models(hub, tool, &settings, account.as_deref()).await.unwrap_or_default();
-                    hub.remember_models_for(tool, account.as_deref(), &models);
-                    serde_json::to_value(if models.is_empty() { cached } else { hub.saved_or_fallback(tool, account.as_deref()) })?
                 }
             } else {
                 serde_json::to_value(cached)?
             }
         }
-        TOOLS_MODEL_CONFIG => {
+        AGENTS_MODEL_CONFIG | TOOLS_MODEL_CONFIG => {
             let model = s(&p, "model")?;
             if model.is_empty() {
-                return Err(AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: model")
-                    .param("param", "model")
-                    .into());
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "common.missingParam",
+                    "Missing parameter: model",
+                )
+                .param("param", "model")
+                .into());
             }
+            let agent_id = if raw_agent_or_tool(&p).is_some() {
+                parse_agent_param(&p)?
+            } else {
+                // Legacy v1 `tools.modelConfig` callers omit `tool` because only Cursor supported it.
+                AgentId::builtin(agent_ids::CURSOR)
+            };
             let account_id = p["accountId"].as_str().filter(|s| !s.is_empty());
-            serde_json::to_value(hub.model_config_for(model, p["cwd"].as_str().unwrap_or(""), account_id).await?)?
+            serde_json::to_value(
+                hub.model_config_for(&agent_id, model, p["cwd"].as_str().unwrap_or(""), account_id)
+                    .await?,
+            )?
         }
-        TOOLS_LATEST => {
+        AGENTS_LATEST | TOOLS_LATEST => {
             let hub2 = hub.clone();
             let refresh = p["refresh"].as_bool().unwrap_or(false);
             tokio::task::spawn_blocking(move || crate::toolupdate::latest(&hub2, refresh)).await?
         }
-        TOOLS_UPDATE => {
-            let tool = parse_tool(s(&p, "tool")?)?;
-            crate::toolupdate::start(hub, tool).await?
+        AGENTS_UPDATE | TOOLS_UPDATE => {
+            let agent_id = parse_agent_param(&p)?;
+            crate::toolupdate::start_agent(hub, agent_id).await?
         }
-        TOOLS_QUOTA => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_QUOTA | TOOLS_QUOTA => {
+            if let Some(raw) = raw_agent_or_tool(&p) {
+                match raw {
+                    "shell" => {
+                        return Err(AppError::unsupported(
+                            "quota.shellUnsupported",
+                            "Terminal sessions do not have models or quota",
+                        )
+                        .into())
+                    }
+                    "files" => {
+                        return Err(AppError::unsupported(
+                            "quota.filesUnsupported",
+                            "Files sessions do not have models or quota",
+                        )
+                        .into())
+                    }
+                    "browser" => {
+                        return Err(AppError::unsupported(
+                            "quota.browserUnsupported",
+                            "Browser sessions do not have models or quota",
+                        )
+                        .into())
+                    }
+                    _ => {}
+                }
+            }
+            let agent_id = parse_agent_param(&p)?;
             let account_id = p["accountId"].as_str().filter(|s| !s.is_empty());
             let settings = hub.settings.read().unwrap().clone();
-            crate::probe::quota(hub, tool, &settings, account_id, p["refresh"].as_bool().unwrap_or(false)).await?
+            let refresh = p["refresh"].as_bool().unwrap_or(false);
+            let agent = hub.agents.resolve(&agent_id, &settings).ok_or_else(|| {
+                AppError::unsupported(
+                    "quota.toolUnsupported",
+                    format!("{} does not have a unified account quota", agent_id.as_str()),
+                )
+            })?;
+            crate::probe::quota_for_agent(hub, agent, &settings, account_id, refresh).await?
         }
-        TOOLS_QUOTAS => {
-            let tool_filter = match p["tool"].as_str().filter(|s| !s.is_empty()) {
-                Some(name) => Some(parse_tool(name)?),
-                None => None,
-            };
+        AGENTS_QUOTAS | TOOLS_QUOTAS => {
+            let agent_filter = parse_optional_agent_param(&p)?;
             let refresh = p["refresh"].as_bool().unwrap_or(false);
             let refresh_inactive = p["refreshInactive"].as_bool().unwrap_or(false);
-            crate::probe::quotas(hub, tool_filter, refresh, refresh_inactive).await?
+            crate::probe::quotas_for_registry(hub, agent_filter.as_ref(), refresh, refresh_inactive)
+                .await?
         }
-        TOOLS_ACCOUNTS_LIST => {
-            let tool_filter = match p["tool"].as_str().filter(|s| !s.is_empty()) {
-                Some(name) => Some(parse_tool(name)?),
-                None => None,
-            };
+        AGENTS_ACCOUNTS_LIST | TOOLS_ACCOUNTS_LIST => {
+            let agent_filter = parse_optional_agent_param(&p)?;
             let check_native = p["checkNative"].as_bool().unwrap_or(true);
             let hub2 = hub.clone();
+            let filter_clone = agent_filter.clone();
             let list = tokio::task::spawn_blocking(move || {
                 let in_use = hub2.account_in_use_counts();
                 let base_dir = hub2.accounts.base_dir().to_path_buf();
                 hub2.accounts.list(
-                    tool_filter,
+                    filter_clone.as_ref(),
                     &in_use,
-                    &|t, aid| crate::probe::cached_quota(t, aid, &base_dir),
+                    &|agent, aid| crate::probe::cached_quota(agent, aid, &base_dir),
                     check_native,
                 )
             })
             .await?;
             let active_logins: Vec<_> = hub
                 .logins
-                .active_jobs(tool_filter)
+                .active_jobs(agent_filter.as_ref())
                 .into_iter()
-                .filter(|j| j.tool.supports_accounts())
+                .filter(|j| {
+                    j.agent
+                        .as_ref()
+                        .is_some_and(|a| hub.accounts.supports_accounts(a))
+                })
                 .collect();
-            json!({ "tools": list, "logins": active_logins })
+            json!({ "agents": list, "tools": list, "logins": active_logins })
         }
-        TOOLS_ACCOUNTS_CAPTURE => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_CAPTURE | TOOLS_ACCOUNTS_CAPTURE => {
+            let agent_id = parse_agent_param(&p)?;
             let label = p["label"].as_str().map(str::to_string);
             let source = p["source"].as_str().map(str::to_string);
             let hub2 = hub.clone();
             let view = tokio::task::spawn_blocking(move || {
-                let mut v = hub2
-                    .accounts
-                    .capture_with_source(tool, label.as_deref(), source.as_deref())?;
-                if v.tool == ToolKind::Cursor && v.auth_kind == AccountAuthKind::ApiKey {
-                    if let Some(stored) = hub2.accounts.get_stored(ToolKind::Cursor, &v.id) {
-                        if let Some(cfg) = &stored.api_config {
-                            if let Ok(Some((ident, raw_q))) = crate::probe::verify_cursor_api_key(
-                                &cfg.api_key,
-                                Some(cfg.base_url.as_str()).filter(|s| !s.is_empty()),
-                            ) {
-                                let auto_lbl = if label.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
-                                    ident.email.as_ref().map(|e| format!("{e} (API Key)"))
-                                } else {
-                                    None
-                                };
-                                if let Ok(updated) = hub2.accounts.save(crate::accounts::SaveAccountRequest {
-                                    tool: ToolKind::Cursor,
-                                    id: Some(v.id.clone()),
-                                    label: auto_lbl,
-                                    verified_identity: Some(ident),
-                                    ..Default::default()
-                                }) {
-                                    v = updated;
-                                }
-                                crate::probe::cache_verified_cursor_quota(
-                                    hub2.accounts.base_dir(),
-                                    &v,
-                                    raw_q,
-                                );
-                            }
-                        }
-                    }
+                let mut v = hub2.accounts.capture_with_source(
+                    &agent_id,
+                    label.as_deref(),
+                    source.as_deref(),
+                )?;
+                if let Some(driver) = hub2.accounts.driver(&agent_id) {
+                    driver.post_capture(&hub2.accounts, &mut v, label.as_deref());
                 }
-                hub2.publish_accounts_updated(tool, v.active.then(|| v.id.clone()));
+                hub2.publish_accounts_updated(&agent_id, v.active.then(|| v.id.clone()));
                 Ok::<_, anyhow::Error>(v)
             })
             .await??;
             serde_json::to_value(view)?
         }
-        TOOLS_ACCOUNTS_SAVE => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_SAVE | TOOLS_ACCOUNTS_SAVE => {
+            let agent_id = parse_agent_param(&p)?;
             let auth_kind = p
                 .get("authKind")
                 .filter(|v| !v.is_null())
@@ -2514,7 +2780,7 @@ async fn dispatch_inner(
                 .map(|v| serde_json::from_value::<ApiKeyConfig>(v.clone()))
                 .transpose()?;
             let req = crate::accounts::SaveAccountRequest {
-                tool,
+                agent: agent_id.clone(),
                 id: p["id"].as_str().map(str::to_string),
                 label: p["label"].as_str().map(str::to_string),
                 auth_kind,
@@ -2528,107 +2794,101 @@ async fn dispatch_inner(
             let hub2 = hub.clone();
             let view = tokio::task::spawn_blocking(move || {
                 let mut req = req;
-                let mut verified_quota = None;
-                if tool == ToolKind::Cursor
-                    && req.auth_kind.unwrap_or(AccountAuthKind::ApiKey) == AccountAuthKind::ApiKey
-                {
-                    if let Some(cfg) = &req.api_config {
-                        let trimmed = cfg.api_key.trim();
-                        if !trimmed.is_empty() && trimmed != "********" {
-                            if let Some((ident, raw_q)) = crate::probe::verify_cursor_api_key(
-                                trimmed,
-                                Some(cfg.base_url.as_str()).filter(|s| !s.trim().is_empty()),
-                            )? {
-                                req.verified_identity = Some(ident);
-                                verified_quota = Some(raw_q);
-                            }
-                        }
-                    }
-                }
+                let verified_payload = if let Some(driver) = hub2.accounts.driver(&agent_id) {
+                    driver.verify_before_save(&mut req)?
+                } else {
+                    None
+                };
                 let v = hub2.accounts.save(req)?;
                 if clear_cache {
-                    crate::probe::clear_account_cache(tool, &v.id);
+                    crate::probe::clear_account_cache(&agent_id, &v.id);
                 }
-                if let Some(raw_q) = verified_quota {
-                    crate::probe::cache_verified_cursor_quota(hub2.accounts.base_dir(), &v, raw_q);
+                if let Some(driver) = hub2.accounts.driver(&agent_id) {
+                    driver.post_save(&hub2.accounts, &v, verified_payload);
                 }
-                hub2.on_account_updated(tool, &v);
-                hub2.publish_accounts_updated(tool, v.active.then(|| v.id.clone()));
+                hub2.on_account_updated(&agent_id, &v);
+                hub2.publish_accounts_updated(&agent_id, v.active.then(|| v.id.clone()));
                 Ok::<_, anyhow::Error>(v)
             })
             .await??;
             serde_json::to_value(view)?
         }
-        TOOLS_ACCOUNTS_CONVERT => {
-            let tool = parse_tool(s(&p, "tool")?)?;
-            if tool != ToolKind::Codex {
-                return Err(AppError::unsupported("account.convertCodexOnly", "Only Codex accounts can be converted").into());
-            }
+        AGENTS_ACCOUNTS_CONVERT | TOOLS_ACCOUNTS_CONVERT => {
+            let agent_id = parse_agent_param(&p)?;
             let account_id = s(&p, "accountId")?.to_string();
             let to = serde_json::from_value::<AccountAuthKind>(p["to"].clone()).map_err(|_| {
                 AppError::coded(error_codes::INVALID_PARAMS, "account.invalidConvertTarget", "Parameter 'to' must be apiKey or oauth")
             })?;
             let hub2 = hub.clone();
             let view = tokio::task::spawn_blocking(move || {
-                let v = hub2.accounts.convert_codex(&account_id, to)?;
-                crate::probe::clear_account_cache(tool, &v.id);
-                hub2.on_account_updated(tool, &v);
-                hub2.publish_accounts_updated(tool, v.active.then(|| v.id.clone()));
+                let v = match hub2.accounts.driver(&agent_id) {
+                    Some(driver) => driver.convert_auth(&hub2.accounts, &account_id, to)?,
+                    None => {
+                        return Err(AppError::unsupported(
+                            "account.convertCodexOnly",
+                            "Only Codex accounts can be converted",
+                        )
+                        .into())
+                    }
+                };
+                crate::probe::clear_account_cache(&agent_id, &v.id);
+                hub2.on_account_updated(&agent_id, &v);
+                hub2.publish_accounts_updated(&agent_id, v.active.then(|| v.id.clone()));
                 Ok::<_, anyhow::Error>(v)
             })
             .await??;
             serde_json::to_value(view)?
         }
-        TOOLS_ACCOUNTS_DELETE => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_DELETE | TOOLS_ACCOUNTS_DELETE => {
+            let agent_id = parse_agent_param(&p)?;
             let account_id = s(&p, "accountId")?.to_string();
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || {
-                hub2.accounts.delete(tool, &account_id)?;
-                crate::probe::clear_account_cache(tool, &account_id);
-                hub2.on_account_deleted(tool, &account_id);
+                hub2.accounts.delete(&agent_id, &account_id)?;
+                crate::probe::clear_account_cache(&agent_id, &account_id);
+                hub2.on_account_deleted(&agent_id, &account_id);
                 Ok::<_, anyhow::Error>(())
             })
             .await??;
             Value::Null
         }
-        TOOLS_ACCOUNTS_ACTIVATE => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_ACTIVATE | TOOLS_ACCOUNTS_ACTIVATE => {
+            let agent_id = parse_agent_param(&p)?;
             let account_id = s(&p, "accountId")?.to_string();
             let hub2 = hub.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                let out = hub2.accounts.activate(tool, &account_id)?;
+                let out = hub2.accounts.activate(&agent_id, &account_id)?;
                 if out.host_switched {
-                    hub2.on_host_account_activated(tool, &account_id, Some("host_active"));
+                    hub2.on_host_account_activated(&agent_id, &account_id, Some("host_active"));
                 } else {
-                    hub2.publish_accounts_updated(tool, Some(account_id));
+                    hub2.publish_accounts_updated(&agent_id, Some(account_id));
                 }
                 Ok::<_, anyhow::Error>(out)
             })
             .await??;
             json!({ "account": outcome.account, "hostSwitched": outcome.host_switched })
         }
-        TOOLS_ACCOUNTS_REORDER => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_REORDER | TOOLS_ACCOUNTS_REORDER => {
+            let agent_id = parse_agent_param(&p)?;
             let ids: Vec<String> = serde_json::from_value(p["ids"].clone()).map_err(|_| {
                 AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: ids").param("param", "ids")
             })?;
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
-                hub2.accounts.reorder(tool, &ids)?;
-                hub2.publish_accounts_updated(tool, None);
+                hub2.accounts.reorder(&agent_id, &ids)?;
+                hub2.publish_accounts_updated(&agent_id, None);
                 Ok(())
             })
             .await??;
             Value::Null
         }
-        TOOLS_ACCOUNTS_TEST => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_TEST | TOOLS_ACCOUNTS_TEST => {
+            let agent_id = parse_agent_param(&p)?;
             let mut cfg: ApiKeyConfig = serde_json::from_value(p["apiConfig"].clone()).map_err(|_| {
                 AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: apiConfig").param("param", "apiConfig")
             })?;
             if let Some(id) = p["accountId"].as_str() {
-                if let Some(saved) = hub.accounts.get_stored(tool, id).and_then(|a| a.api_config) {
+                if let Some(saved) = hub.accounts.get_stored(&agent_id, id).and_then(|a| a.api_config) {
                     if cfg.api_key == "********" {
                         cfg.api_key = saved.api_key;
                     }
@@ -2637,38 +2897,55 @@ async fn dispatch_inner(
                     }
                 }
             }
-            tokio::task::spawn_blocking(move || match crate::probe::test_api_key(tool, &cfg) {
-                Ok(models) => json!({ "ok": true, "models": models }),
-                Err(e) => {
-                    let detail = e.chain().find_map(|c| c.downcast_ref::<AppError>()).and_then(|a| a.detail.clone());
-                    let mut v = json!({ "ok": false, "error": e.to_string() });
-                    if let Some(d) = detail {
-                        v["errorDetail"] = json!(d);
+            let hub2 = hub.clone();
+            tokio::task::spawn_blocking(move || {
+                let settings = hub2.settings.read().unwrap().clone();
+                let res = hub2
+                    .agents
+                    .resolve(&agent_id, &settings)
+                    .and_then(|a| a.probe().and_then(|p| p.test_api_key(&cfg)))
+                    .unwrap_or_else(|| {
+                        Err(AppError::unsupported(
+                            "account.testConnectionUnsupported",
+                            format!("Connection testing is not supported for {}", agent_id.as_str()),
+                        )
+                        .param("tool", agent_id.as_str())
+                        .param("agent", agent_id.as_str())
+                        .into())
+                    });
+                match res {
+                    Ok(models) => json!({ "ok": true, "models": models }),
+                    Err(e) => {
+                        let detail = e.chain().find_map(|c| c.downcast_ref::<AppError>()).and_then(|a| a.detail.clone());
+                        let mut v = json!({ "ok": false, "error": e.to_string() });
+                        if let Some(d) = detail {
+                            v["errorDetail"] = json!(d);
+                        }
+                        v
                     }
-                    v
                 }
             })
             .await?
         }
-        TOOLS_ACCOUNTS_SET_POLICY => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_SET_POLICY | TOOLS_ACCOUNTS_SET_POLICY => {
+            let agent_id = parse_agent_param(&p)?;
             let auto_failover = p["autoFailover"].as_bool().ok_or_else(|| {
                 AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: autoFailover")
                     .param("param", "autoFailover")
             })?;
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
-                hub2.accounts.set_policy(tool, auto_failover)?;
-                hub2.publish_accounts_updated(tool, None);
+                hub2.accounts.set_policy(&agent_id, auto_failover)?;
+                hub2.publish_accounts_updated(&agent_id, None);
                 Ok(())
             })
             .await??;
             Value::Null
         }
-        TOOLS_ACCOUNTS_LOGIN_START => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_LOGIN_START | TOOLS_ACCOUNTS_LOGIN_START => {
+            let agent_id = parse_agent_param(&p)?;
             let req = crate::account_login::StartLoginRequest {
-                tool,
+                agent: agent_id,
                 mode: p["mode"].as_str().map(str::to_string),
                 account_id: p["accountId"].as_str().map(str::to_string),
                 label: p["label"].as_str().map(str::to_string),
@@ -2676,147 +2953,187 @@ async fn dispatch_inner(
             let settings = hub.settings.read().unwrap().clone();
             let emit_hub = hub.clone();
             let emit: crate::account_login::LoginEmitFn = Arc::new(move |upd| {
-                emit_hub.publish(None, methods::EV_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
+                emit_hub.publish(None, methods::EV_AGENTS_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
             });
             let changed_hub = hub.clone();
-            let on_changed: crate::account_login::AccountsChangedFn = Arc::new(move |t, aid, host_switched| {
+            let on_changed: crate::account_login::AccountsChangedFn = Arc::new(move |a, aid, host_switched| {
                 if host_switched {
                     if let Some(id) = aid {
-                        changed_hub.on_host_account_activated(t, &id, Some("host_active"));
+                        changed_hub.on_host_account_activated(a, &id, Some("host_active"));
                         return;
                     }
                 }
-                changed_hub.publish_accounts_updated(t, aid);
+                changed_hub.publish_accounts_updated(a, aid);
             });
             let hub2 = hub.clone();
             let upd = tokio::task::spawn_blocking(move || hub2.logins.start(req, &settings, emit, on_changed)).await??;
             serde_json::to_value(upd)?
         }
-        TOOLS_ACCOUNTS_LOGIN_INPUT => {
+        AGENTS_ACCOUNTS_LOGIN_INPUT | TOOLS_ACCOUNTS_LOGIN_INPUT => {
             let job_id = s(&p, "jobId")?.to_string();
             let input = p["input"].as_str().unwrap_or("").to_string();
             let emit_hub = hub.clone();
             let emit: crate::account_login::LoginEmitFn = Arc::new(move |upd| {
-                emit_hub.publish(None, methods::EV_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
+                emit_hub.publish(None, methods::EV_AGENTS_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
             });
             let hub2 = hub.clone();
             let upd = tokio::task::spawn_blocking(move || hub2.logins.send_input(&job_id, &input, emit)).await??;
             serde_json::to_value(upd)?
         }
-        TOOLS_ACCOUNTS_LOGIN_CANCEL => {
+        AGENTS_ACCOUNTS_LOGIN_CANCEL | TOOLS_ACCOUNTS_LOGIN_CANCEL => {
             let job_id = s(&p, "jobId")?.to_string();
             let emit_hub = hub.clone();
             let emit: crate::account_login::LoginEmitFn = Arc::new(move |upd| {
-                emit_hub.publish(None, methods::EV_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
+                emit_hub.publish(None, methods::EV_AGENTS_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
             });
             let hub2 = hub.clone();
             let upd = tokio::task::spawn_blocking(move || hub2.logins.cancel(&job_id, emit)).await??;
             serde_json::to_value(upd)?
         }
-        TOOLS_ACCOUNTS_EXPORT => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_EXPORT | TOOLS_ACCOUNTS_EXPORT => {
+            let agent_id = parse_agent_param(&p)?;
             let account_id = s(&p, "accountId")?.to_string();
             let hub2 = hub.clone();
-            tokio::task::spawn_blocking(move || hub2.accounts.export_bundle(tool, &account_id)).await??
+            tokio::task::spawn_blocking(move || hub2.accounts.export_bundle(&agent_id, &account_id)).await??
         }
-        TOOLS_ACCOUNTS_REVEAL => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_REVEAL | TOOLS_ACCOUNTS_REVEAL => {
+            let agent_id = parse_agent_param(&p)?;
             let account_id = s(&p, "accountId")?.to_string();
             let hub2 = hub.clone();
-            let cfg = tokio::task::spawn_blocking(move || hub2.accounts.reveal_api_config(tool, &account_id)).await??;
+            let cfg = tokio::task::spawn_blocking(move || hub2.accounts.reveal_api_config(&agent_id, &account_id)).await??;
             serde_json::to_value(cfg)?
         }
-        TOOLS_ACCOUNTS_IMPORT => {
+        AGENTS_ACCOUNTS_IMPORT | TOOLS_ACCOUNTS_IMPORT => {
             let bundle = if p.get("bundle").is_some() { p["bundle"].clone() } else { p.clone() };
             let hub2 = hub.clone();
             let view = tokio::task::spawn_blocking(move || {
                 let v = hub2.accounts.import_bundle(bundle)?;
-                hub2.publish_accounts_updated(v.tool, v.active.then(|| v.id.clone()));
+                if let Some(a) = v.agent.as_ref() {
+                    hub2.publish_accounts_updated(a, v.active.then(|| v.id.clone()));
+                }
                 Ok::<_, anyhow::Error>(v)
             })
             .await??;
             serde_json::to_value(view)?
         }
-        TOOLS_ACCOUNTS_PROVIDERS_LIST => {
-            let tool = parse_tool(s(&p, "tool")?)?;
-            let logins = hub.logins.active_jobs(Some(tool));
-            let summary = tokio::task::spawn_blocking(move || crate::provider_auth::list(tool, logins)).await??;
+        AGENTS_ACCOUNTS_PROVIDERS_LIST | TOOLS_ACCOUNTS_PROVIDERS_LIST => {
+            let agent_id = parse_agent_param(&p)?;
+            let settings = hub.settings.read().unwrap().clone();
+            let agent = hub
+                .agents
+                .resolve(&agent_id, &settings)
+                .filter(|a| a.provider_auth().is_some())
+                .ok_or_else(|| crate::provider_auth::err_provider_auth_unsupported(agent_id.as_str()))?;
+            let logins = hub.logins.active_jobs(Some(&agent_id));
+            let summary = tokio::task::spawn_blocking(move || {
+                agent.provider_auth().unwrap().list(logins)
+            })
+            .await??;
             serde_json::to_value(summary)?
         }
-        TOOLS_ACCOUNTS_PROVIDERS_SAVE_KEY => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_PROVIDERS_SAVE_KEY | TOOLS_ACCOUNTS_PROVIDERS_SAVE_KEY => {
+            let agent_id = parse_agent_param(&p)?;
             let provider_id = s(&p, "providerId")?.to_string();
             let api_key = s(&p, "apiKey")?.to_string();
             let label = p["label"].as_str().map(str::to_string);
             let active = p["active"].as_bool().unwrap_or(true);
             let settings = hub.settings.read().unwrap().clone();
+            let agent = hub
+                .agents
+                .resolve(&agent_id, &settings)
+                .filter(|a| a.provider_auth().is_some())
+                .ok_or_else(|| crate::provider_auth::err_provider_auth_unsupported(agent_id.as_str()))?;
             let hub2 = hub.clone();
             let summary = tokio::task::spawn_blocking(move || {
-                crate::provider_auth::save_key(tool, &settings, &provider_id, &api_key, label.as_deref(), active)?;
-                hub2.publish_accounts_updated(tool, None);
-                let logins = hub2.logins.active_jobs(Some(tool));
-                crate::provider_auth::list(tool, logins)
+                let pa = agent.provider_auth().unwrap();
+                pa.save_key(&settings, &provider_id, &api_key, label.as_deref(), active)?;
+                hub2.publish_accounts_updated(&agent_id, None);
+                let logins = hub2.logins.active_jobs(Some(&agent_id));
+                pa.list(logins)
             })
             .await??;
             serde_json::to_value(summary)?
         }
-        TOOLS_ACCOUNTS_PROVIDERS_SWITCH => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_PROVIDERS_SWITCH | TOOLS_ACCOUNTS_PROVIDERS_SWITCH => {
+            let agent_id = parse_agent_param(&p)?;
             let provider_id = s(&p, "providerId")?.to_string();
             let credential_id = s(&p, "credentialId")?.to_string();
             let settings = hub.settings.read().unwrap().clone();
+            let agent = hub
+                .agents
+                .resolve(&agent_id, &settings)
+                .filter(|a| a.provider_auth().is_some())
+                .ok_or_else(|| crate::provider_auth::err_provider_auth_unsupported(agent_id.as_str()))?;
             let hub2 = hub.clone();
             let summary = tokio::task::spawn_blocking(move || {
-                crate::provider_auth::switch_credential(tool, &settings, &provider_id, &credential_id)?;
-                hub2.publish_accounts_updated(tool, None);
-                let logins = hub2.logins.active_jobs(Some(tool));
-                crate::provider_auth::list(tool, logins)
+                let pa = agent.provider_auth().unwrap();
+                pa.switch_credential(&settings, &provider_id, &credential_id)?;
+                hub2.publish_accounts_updated(&agent_id, None);
+                let logins = hub2.logins.active_jobs(Some(&agent_id));
+                pa.list(logins)
             })
             .await??;
             serde_json::to_value(summary)?
         }
-        TOOLS_ACCOUNTS_PROVIDERS_REMOVE => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_PROVIDERS_REMOVE | TOOLS_ACCOUNTS_PROVIDERS_REMOVE => {
+            let agent_id = parse_agent_param(&p)?;
             let provider_id = s(&p, "providerId")?.to_string();
             let credential_id = s(&p, "credentialId")?.to_string();
             let settings = hub.settings.read().unwrap().clone();
+            let agent = hub
+                .agents
+                .resolve(&agent_id, &settings)
+                .filter(|a| a.provider_auth().is_some())
+                .ok_or_else(|| crate::provider_auth::err_provider_auth_unsupported(agent_id.as_str()))?;
             let hub2 = hub.clone();
             let summary = tokio::task::spawn_blocking(move || {
-                crate::provider_auth::remove_credential(tool, &settings, &provider_id, &credential_id)?;
-                hub2.publish_accounts_updated(tool, None);
-                let logins = hub2.logins.active_jobs(Some(tool));
-                crate::provider_auth::list(tool, logins)
+                let pa = agent.provider_auth().unwrap();
+                pa.remove_credential(&settings, &provider_id, &credential_id)?;
+                hub2.publish_accounts_updated(&agent_id, None);
+                let logins = hub2.logins.active_jobs(Some(&agent_id));
+                pa.list(logins)
             })
             .await??;
             serde_json::to_value(summary)?
         }
-        TOOLS_ACCOUNTS_PROVIDERS_EXPORT => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_PROVIDERS_EXPORT | TOOLS_ACCOUNTS_PROVIDERS_EXPORT => {
+            let agent_id = parse_agent_param(&p)?;
             let provider_id = p["providerId"].as_str().map(str::to_string);
             let settings = hub.settings.read().unwrap().clone();
+            let agent = hub
+                .agents
+                .resolve(&agent_id, &settings)
+                .filter(|a| a.provider_auth().is_some())
+                .ok_or_else(|| crate::provider_auth::err_provider_auth_unsupported(agent_id.as_str()))?;
             let bundle = tokio::task::spawn_blocking(move || {
-                crate::provider_auth::export_credentials(tool, &settings, provider_id.as_deref())
+                agent.provider_auth().unwrap().export_credentials(&settings, provider_id.as_deref())
             })
             .await??;
             json!({ "bundle": bundle })
         }
-        TOOLS_ACCOUNTS_PROVIDERS_IMPORT => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_PROVIDERS_IMPORT | TOOLS_ACCOUNTS_PROVIDERS_IMPORT => {
+            let agent_id = parse_agent_param(&p)?;
             let bundle = s(&p, "bundle")?.to_string();
             let settings = hub.settings.read().unwrap().clone();
+            let agent = hub
+                .agents
+                .resolve(&agent_id, &settings)
+                .filter(|a| a.provider_auth().is_some())
+                .ok_or_else(|| crate::provider_auth::err_provider_auth_unsupported(agent_id.as_str()))?;
             let hub2 = hub.clone();
             let (imported, summary) = tokio::task::spawn_blocking(move || {
-                let n = crate::provider_auth::import_credentials(tool, &settings, &bundle)?;
-                hub2.publish_accounts_updated(tool, None);
-                let logins = hub2.logins.active_jobs(Some(tool));
-                let s = crate::provider_auth::list(tool, logins)?;
+                let pa = agent.provider_auth().unwrap();
+                let n = pa.import_credentials(&settings, &bundle)?;
+                hub2.publish_accounts_updated(&agent_id, None);
+                let logins = hub2.logins.active_jobs(Some(&agent_id));
+                let s = pa.list(logins)?;
                 Ok::<_, anyhow::Error>((n, s))
             })
             .await??;
             json!({ "imported": imported, "summary": summary })
         }
-        TOOLS_ACCOUNTS_PROVIDERS_LOGIN_START => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+        AGENTS_ACCOUNTS_PROVIDERS_LOGIN_START | TOOLS_ACCOUNTS_PROVIDERS_LOGIN_START => {
+            let agent_id = parse_agent_param(&p)?;
             let provider_id = s(&p, "providerId")?.to_string();
             let method = s(&p, "method")?.to_string();
             let answers: std::collections::BTreeMap<String, String> = match p.get("answers") {
@@ -2833,16 +3150,16 @@ async fn dispatch_inner(
             let settings = hub.settings.read().unwrap().clone();
             let emit_hub = hub.clone();
             let emit: crate::account_login::LoginEmitFn = Arc::new(move |upd| {
-                emit_hub.publish(None, methods::EV_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
+                emit_hub.publish(None, methods::EV_AGENTS_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
             });
             let changed_hub = hub.clone();
-            let on_changed: crate::account_login::AccountsChangedFn = Arc::new(move |t, aid, _| {
-                changed_hub.publish_accounts_updated(t, aid);
+            let on_changed: crate::account_login::AccountsChangedFn = Arc::new(move |a, aid, _| {
+                changed_hub.publish_accounts_updated(a, aid);
             });
             let hub2 = hub.clone();
             let upd = tokio::task::spawn_blocking(move || {
                 hub2.logins.start_provider_login(
-                    tool,
+                    &agent_id,
                     &provider_id,
                     &method,
                     answers,
@@ -2854,11 +3171,11 @@ async fn dispatch_inner(
             .await??;
             serde_json::to_value(upd)?
         }
-        TOOLS_ACCOUNTS_PROVIDERS_LOGIN_CANCEL => {
+        AGENTS_ACCOUNTS_PROVIDERS_LOGIN_CANCEL | TOOLS_ACCOUNTS_PROVIDERS_LOGIN_CANCEL => {
             let job_id = s(&p, "jobId")?.to_string();
             let emit_hub = hub.clone();
             let emit: crate::account_login::LoginEmitFn = Arc::new(move |upd| {
-                emit_hub.publish(None, methods::EV_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
+                emit_hub.publish(None, methods::EV_AGENTS_ACCOUNT_LOGIN, serde_json::to_value(&upd).unwrap_or(Value::Null));
             });
             let hub2 = hub.clone();
             let upd = tokio::task::spawn_blocking(move || hub2.logins.cancel(&job_id, emit)).await??;
@@ -2944,9 +3261,36 @@ async fn dispatch_inner(
             Value::Null
         }
         HISTORY_LIST => {
-            let tool = p["tool"].as_str().and_then(ToolKind::parse);
             let envelope = p["envelope"].as_bool().unwrap_or(false);
+            let settings = hub.settings.read().unwrap().clone();
+            let (agent, tool) = match parse_history_list_filter(&p)? {
+                HistoryToolFilter::All => (None, None),
+                HistoryToolFilter::Tool(k) => (None, Some(k)),
+                HistoryToolFilter::Empty => {
+                    let open_agent = raw_agent_or_tool(&p)
+                        .and_then(|raw| AgentId::try_new(raw).ok())
+                        .filter(|aid| hub.agents.resolve(aid, &settings).is_some());
+                    match open_agent {
+                        Some(aid) => (Some(aid), None),
+                        None => {
+                            return Ok(if envelope {
+                                serde_json::to_value(HistoryListResponse {
+                                    entries: Vec::new(),
+                                    noise_count: 0,
+                                    from_cache: true,
+                                    syncing: false,
+                                    truncated: false,
+                                    elapsed_ms: 0,
+                                })?
+                            } else {
+                                Value::Array(Vec::new())
+                            });
+                        }
+                    }
+                }
+            };
             let opts = crate::history::HistoryListOpts {
+                agent,
                 tool,
                 cwd: p["cwd"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty()),
                 since_ms: p["sinceMs"].as_i64().filter(|&v| v > 0),
@@ -2956,9 +3300,16 @@ async fn dispatch_inner(
                 cached_first: p["cachedFirst"].as_bool().unwrap_or(envelope),
                 local_only: p["localOnly"].as_bool().unwrap_or(false),
             };
-            let settings = hub.settings.read().unwrap().clone();
             let imported = hub.imported_external_ids();
-            let resp = crate::history::list_query(opts, &hub.store, &settings, Some(&hub.accounts), &imported).await;
+            let resp = crate::history::list_query_with_registry(
+                opts,
+                Some(&hub.store),
+                &hub.agents,
+                &settings,
+                Some(&hub.accounts),
+                &imported,
+            )
+            .await;
             if envelope {
                 serde_json::to_value(resp)?
             } else {
@@ -2966,12 +3317,24 @@ async fn dispatch_inner(
             }
         }
         HISTORY_READ => {
-            let tool = parse_tool(s(&p, "tool")?)?;
+            let agent_id = parse_agent_param(&p)?;
             let id = s(&p, "id")?.to_string();
             let limit = p["limit"].as_u64().map(|n| (n as usize).clamp(1, 5000));
             let envelope = p["envelope"].as_bool().unwrap_or(false);
-            let (evs, truncated, file_size) =
-                tokio::task::spawn_blocking(move || crate::history::read_limited(tool, &id, limit)).await??;
+            let hub2 = hub.clone();
+            let (evs, truncated, file_size) = tokio::task::spawn_blocking(move || {
+                let settings = hub2.settings.read().unwrap().clone();
+                let resolved = hub2.agents.resolve(&agent_id, &settings);
+                if let Some(hist) = resolved.as_ref().and_then(|a| a.history()) {
+                    return hist.read_limited(&id, limit);
+                }
+                Err(AppError::unsupported(
+                    "history.resumeRequiredToView",
+                    "Resume this session to view history for this tool",
+                )
+                .into())
+            })
+            .await??;
             let events: Vec<Event> = evs
                 .into_iter()
                 .enumerate()
@@ -3095,7 +3458,7 @@ async fn dispatch_inner(
                 cwd: p["cwd"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
                 tz_offset_min: p["tzOffset"].as_i64().unwrap_or(0),
             };
-            tokio::task::spawn_blocking(move || crate::stats::usage(&h.store, &q)).await??
+            tokio::task::spawn_blocking(move || crate::stats::usage_with_registry(&h.store, &h.agents, &q)).await??
         }
         SETTINGS_GET => serde_json::to_value(crate::mcp::redact(hub.settings.read().unwrap().clone()))?,
         SETTINGS_SET => {
@@ -3107,12 +3470,11 @@ async fn dispatch_inner(
             if old.memory != new.memory {
                 hub.memory_changed();
             }
-            *TOOLS.lock().unwrap() = None;
-            *ACP_AGENTS_CACHE.lock().unwrap() = None;
-            if old.acp_agents != new.acp_agents {
+            hub.agents.invalidate_detect_cache();
+            if old.acp_agents != new.acp_agents || old.agents != new.agents || old.tools != new.tools {
                 let hub3 = hub.clone();
-                if let Ok(agents) = tokio::task::spawn_blocking(move || acp_agents(&hub3, true)).await {
-                    hub.acp_agents_changed(agents);
+                if let Ok(agent_list) = tokio::task::spawn_blocking(move || agents(&hub3, true)).await {
+                    hub.agents_changed(agent_list);
                 }
             }
             serde_json::to_value(crate::mcp::redact(new))?
@@ -3258,15 +3620,18 @@ mod tests {
     #[tokio::test]
     async fn accounts_reveal_returns_unredacted_api_config() {
         let dir = tempfile::tempdir().unwrap();
-        let mut hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
-        Arc::get_mut(&mut hub).unwrap().accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        let accounts = Arc::new(crate::accounts::test_manager(
             dir.path().join("yi"),
             dir.path().join("home"),
         ));
+        let hub = Hub::with_accounts(
+            crate::store::Store::open_memory().unwrap(),
+            DaemonSettings::default(),
+            accounts,
+        );
         let view = hub
             .accounts
             .save(crate::accounts::SaveAccountRequest {
-                tool: ToolKind::Claude,
                 label: Some("Reveal Test".into()),
                 auth_kind: Some(AccountAuthKind::ApiKey),
                 api_config: Some(ApiKeyConfig {
@@ -3275,7 +3640,7 @@ mod tests {
                     extra_env: [("CUSTOM_SECRET".into(), "sec-789".into())].into_iter().collect(),
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::accounts::SaveAccountRequest::for_agent(AgentId::builtin(agent_ids::CLAUDE))
             })
             .unwrap();
         assert_eq!(view.api_config.as_ref().unwrap().api_key, "********");
@@ -4138,6 +4503,10 @@ mod tests {
             (methods::TOOLS_ACCOUNTS_PROVIDERS_LIST, json!({ "tool": "opencode" })),
             (methods::TOOLS_ACCOUNTS_PROVIDERS_LIST, json!({ "tool": "pi" })),
             (methods::TOOLS_ACCOUNTS_PROVIDERS_EXPORT, json!({ "tool": "opencode" })),
+            (methods::AGENTS_ACCOUNTS_REVEAL, json!({ "agent": "claude", "id": "default" })),
+            (methods::AGENTS_ACCOUNTS_EXPORT, json!({})),
+            (methods::AGENTS_ACCOUNTS_PROVIDERS_LIST, json!({ "agent": "opencode" })),
+            (methods::AGENTS_CUSTOM_TEST, json!({ "config": {} })),
             (methods::PROXY_CONNECT, json!({ "host": "127.0.0.1", "port": 80 })),
             (methods::PORT_CONNECT, json!({ "port": 80 })),
             (methods::SESSION_SET_PERMISSION_MODE, json!({ "sessionId": "s1", "mode": "bypass" })),
@@ -4181,5 +4550,194 @@ mod tests {
 
         drop(reader);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn protocol_negotiation_routes_v1_and_v2_notifications_and_hello_agents() {
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+
+        // Connection 1: v2 client declaring `clientProtocol: 2`
+        let (mut c_v2, s_v2) = tokio::io::duplex(16384);
+        let (r2, w2) = tokio::io::split(s_v2);
+        let t2 = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub.clone(), r2, w2, "local")));
+
+        // Connection 2: legacy v1 client (no `clientProtocol` in `hello`)
+        let (mut c_v1, s_v1) = tokio::io::duplex(16384);
+        let (r1, w1) = tokio::io::split(s_v1);
+        let t1 = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub.clone(), r1, w1, "local")));
+
+        c_v2.write_all(format!("{}\n", json!({ "id": 1, "method": methods::HELLO, "params": { "client": "test-v2", "clientProtocol": 2 } })).as_bytes()).await.unwrap();
+        c_v1.write_all(format!("{}\n", json!({ "id": 1, "method": methods::HELLO, "params": { "client": "test-v1" } })).as_bytes()).await.unwrap();
+
+        let mut rd2 = BufReader::new(c_v2);
+        let mut rd1 = BufReader::new(c_v1);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(20), rd2.read_line(&mut line)).await.unwrap().unwrap();
+        let h2: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(h2["result"]["protocol"], PROTOCOL_VERSION);
+        assert!(h2["result"]["agents"].as_array().is_some_and(|a| a.len() >= 9));
+        assert!(h2["result"]["tools"].as_array().is_some_and(|a| !a.is_empty()));
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(20), rd1.read_line(&mut line)).await.unwrap().unwrap();
+        let h1: Value = serde_json::from_str(&line).unwrap();
+        assert!(h1["result"]["tools"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // Emit a v2 `agents.updated` notification: v2 peer gets `agents.updated`, v1 peer gets `acp.agentsUpdated`
+        hub.agents_changed(agents(&hub, false));
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), rd2.read_line(&mut line)).await.unwrap().unwrap();
+        let ev2: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ev2["method"], methods::EV_AGENTS_UPDATED);
+        assert!(ev2["params"]["agents"].as_array().is_some_and(|a| a.len() >= 9));
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), rd1.read_line(&mut line)).await.unwrap().unwrap();
+        let ev1: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ev1["method"], methods::EV_ACP_AGENTS_UPDATED);
+        assert_eq!(ev1["params"]["agents"], json!([]));
+
+        // v2 `agents.accounts.list` populates `authSchema` and dual-writes `agents` + `tools`
+        rd2.get_mut().write_all(format!("{}\n", json!({ "id": 2, "method": methods::AGENTS_ACCOUNTS_LIST, "params": { "checkNative": false } })).as_bytes()).await.unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), rd2.read_line(&mut line)).await.unwrap().unwrap();
+        let acc_resp: Value = serde_json::from_str(&line).unwrap();
+        let agents_arr = acc_resp["result"]["agents"].as_array().unwrap();
+        assert!(!agents_arr.is_empty());
+        assert!(agents_arr[0]["authSchema"].is_object());
+        assert_eq!(acc_resp["result"]["agents"], acc_resp["result"]["tools"]);
+
+        drop(rd2);
+        drop(rd1);
+        t2.await.unwrap();
+        t1.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_create_concurrent_resume_agent_and_tool_share_dedup_lock() {
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().display().to_string();
+        let resume_id = "ext-concurrent-resume-1";
+
+        let p_agent = json!({
+            "agent": "claude",
+            "cwd": cwd,
+            "resumeId": resume_id,
+            "launch": false,
+        });
+        let p_tool = json!({
+            "tool": "claude",
+            "cwd": cwd,
+            "resumeId": resume_id,
+            "launch": false,
+        });
+
+        let (r1, r2) = tokio::join!(
+            dispatch_inner(&hub, None, true, methods::SESSION_CREATE, p_agent),
+            dispatch_inner(&hub, None, true, methods::SESSION_CREATE, p_tool),
+        );
+        let s1 = r1.unwrap();
+        let s2 = r2.unwrap();
+        assert_eq!(s1["id"], s2["id"], "concurrent agent-only and tool-only resumes must share dedup lock");
+        assert_eq!(hub.list().len(), 1);
+    }
+
+    #[test]
+    fn custom_acp_mcp_supported_ids_respects_enabled_and_pass_mcp_servers() {
+        let mut settings = DaemonSettings::default();
+        settings.acp_agents = serde_json::from_value(json!([
+            {
+                "id": "ok",
+                "name": "OK ACP",
+                "command": "ok-acp",
+                "enabled": true,
+                "passMcpServers": true
+            },
+            {
+                "id": "nomcp",
+                "name": "No MCP ACP",
+                "command": "nomcp-acp",
+                "enabled": true,
+                "passMcpServers": false
+            },
+            {
+                "id": "off",
+                "name": "Disabled ACP",
+                "command": "off-acp",
+                "enabled": false,
+                "passMcpServers": true
+            }
+        ]))
+        .unwrap();
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings.clone());
+        let supported = hub.agents.mcp_supported_ids(&settings);
+        assert!(supported.contains(&"acp:ok".to_string()));
+        assert!(!supported.contains(&"acp:nomcp".to_string()));
+        assert!(!supported.contains(&"acp:off".to_string()));
+
+        let nomcp = hub
+            .agents
+            .resolve(&AgentId::custom_acp("nomcp").unwrap(), &settings)
+            .unwrap();
+        assert!(!nomcp.capabilities(&settings).mcp);
+    }
+
+    #[tokio::test]
+    async fn history_list_does_not_widen_unknown_agent_filter_to_all() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let hub = Arc::new(Hub::new(store, DaemonSettings::default()));
+
+        assert!(matches!(
+            parse_history_list_filter(&json!({})).unwrap(),
+            HistoryToolFilter::All
+        ));
+        assert!(matches!(
+            parse_history_list_filter(&json!({ "agent": "claude" })).unwrap(),
+            HistoryToolFilter::Tool(ToolKind::Claude)
+        ));
+        assert!(matches!(
+            parse_history_list_filter(&json!({ "agent": "claud" })).unwrap(),
+            HistoryToolFilter::Empty
+        ));
+
+        // Valid future/unknown AgentId returns an empty result instead of widening to all agents
+        let empty_env = dispatch_inner(
+            &hub,
+            None,
+            true,
+            methods::HISTORY_LIST,
+            json!({ "agent": "future-agent", "envelope": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_env["entries"], json!([]));
+
+        let empty_arr = dispatch_inner(
+            &hub,
+            None,
+            true,
+            methods::HISTORY_LIST,
+            json!({ "agent": "acp:copilot", "envelope": false }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_arr, json!([]));
+
+        // Malformed agent name returns INVALID_PARAMS instead of widening to all agents
+        let err = dispatch_inner(
+            &hub,
+            None,
+            true,
+            methods::HISTORY_LIST,
+            json!({ "agent": "Not Valid!", "envelope": true }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AppError>().map(|e| e.code),
+            Some(error_codes::INVALID_PARAMS)
+        );
     }
 }

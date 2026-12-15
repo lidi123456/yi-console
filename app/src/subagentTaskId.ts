@@ -1,3 +1,5 @@
+import { agentCaps, type AgentInfo } from './types.ts';
+
 export interface SubagentToolRef {
   name: string;
   title?: string;
@@ -5,7 +7,6 @@ export interface SubagentToolRef {
   result?: { output: string; isError: boolean };
 }
 
-const REPLAY_TOOLS = new Set(['claude', 'codex', 'antigravity']);
 const SPAWN_TOOL_NAMES = new Set([
   'task',
   'agent',
@@ -25,9 +26,9 @@ function normalizedToolName(it: Pick<SubagentToolRef, 'name' | 'title'>): string
   return n;
 }
 
-/** True when the session's tool backend supports `session.taskEvents` disk/subagent log replay. */
-export function supportsSubagentReplay(tool?: string): boolean {
-  return !!tool && REPLAY_TOOLS.has(tool);
+/** True when the session's agent backend supports `session.taskEvents` disk/subagent log replay. */
+export function supportsSubagentReplay(tool?: string, agents?: readonly AgentInfo[]): boolean {
+  return !!tool && !!agentCaps(tool, agents).subagentLogReplay;
 }
 
 /** True when a tool call is inter-agent messaging (e.g. Antigravity `send_message`), not a subagent spawn. */
@@ -60,6 +61,7 @@ export function resolveToolSubagentId(
   it: SubagentToolRef,
   liveTaskId?: string | null,
   tool?: string,
+  agents?: readonly AgentInfo[],
 ): string | null {
   if (isSendMessageTool(it)) return null;
   const rawName = normalizedToolName(it);
@@ -71,7 +73,7 @@ export function resolveToolSubagentId(
   if (!explicitYiId && isMultiSubagentBatch(rawName, obj)) return null;
 
   // Tool backends without `session.taskEvents` disk replay only bind when an active live background task exists.
-  if (tool && !supportsSubagentReplay(tool)) {
+  if (tool && !supportsSubagentReplay(tool, agents)) {
     return liveTaskId?.trim() || null;
   }
 

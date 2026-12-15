@@ -107,6 +107,8 @@ struct MockBackend {
     session_events: Mutex<Vec<(String, yi_proto::EventBody)>>,
     mock_sessions: Mutex<Vec<Value>>,
     session_tools: Mutex<HashMap<String, String>>,
+    mcp_agents: Mutex<Option<Vec<String>>>,
+    legacy_set_system_prompt: Mutex<bool>,
     fail_set_bot: Mutex<bool>,
     next_sid: Mutex<u32>,
 }
@@ -122,6 +124,8 @@ impl MockBackend {
             session_events: Mutex::new(vec![]),
             mock_sessions: Mutex::new(vec![]),
             session_tools: Mutex::new(HashMap::new()),
+            mcp_agents: Mutex::new(None),
+            legacy_set_system_prompt: Mutex::new(false),
             fail_set_bot: Mutex::new(false),
             next_sid: Mutex::new(1),
         })
@@ -154,6 +158,7 @@ impl DaemonBackend for MockBackend {
             arch: std::env::consts::ARCH.into(),
             computer_use: false,
             browser_use: true,
+            agents: vec![],
             tools: vec![json!({"kind": "claude", "installed": true})],
         }
     }
@@ -169,16 +174,45 @@ impl DaemonBackend for MockBackend {
                 let mut n = self.next_sid.lock().unwrap();
                 let id = format!("sess_{}", *n);
                 *n += 1;
-                let tool = params["tool"].as_str().unwrap_or("claude").to_string();
-                self.session_tools.lock().unwrap().insert(id.clone(), tool.clone());
-                Ok(json!({ "id": id, "tool": tool, "cwd": params["cwd"], "status": "idle" }))
+                let canonical = super::session_agent_id(&params).unwrap_or_else(|| "claude".into());
+                self.session_tools.lock().unwrap().insert(id.clone(), canonical.clone());
+                let (legacy_tool, slug) = yi_proto::AgentId::try_new(&canonical)
+                    .map(|a| {
+                        let (t, s) = a.to_legacy_pair();
+                        (t.to_string(), s.map(str::to_string))
+                    })
+                    .unwrap_or_else(|_| (canonical.clone(), None));
+                let mut resp = json!({
+                    "id": id,
+                    "agent": canonical,
+                    "tool": legacy_tool,
+                    "cwd": params["cwd"],
+                    "status": "idle"
+                });
+                if let Some(s) = slug {
+                    resp["acpAgentId"] = json!(s);
+                }
+                Ok(resp)
             }
             "session.setSystemPrompt" => {
                 let sid = params["sessionId"].as_str().unwrap_or("");
-                let tool = self.session_tools.lock().unwrap().get(sid).cloned();
+                let canonical = self.session_tools.lock().unwrap().get(sid).cloned();
+                let legacy_only = *self.legacy_set_system_prompt.lock().unwrap();
                 let mut body = json!({ "status": "idle" });
-                if let Some(t) = tool {
-                    body["tool"] = json!(t);
+                if let Some(a) = canonical {
+                    let (legacy_tool, slug) = yi_proto::AgentId::try_new(&a)
+                        .map(|aid| {
+                            let (t, s) = aid.to_legacy_pair();
+                            (t.to_string(), s.map(str::to_string))
+                        })
+                        .unwrap_or_else(|_| (a.clone(), None));
+                    body["tool"] = json!(legacy_tool);
+                    if let Some(s) = slug {
+                        body["acpAgentId"] = json!(s);
+                    }
+                    if !legacy_only {
+                        body["agent"] = json!(a);
+                    }
                 }
                 Ok(body)
             }
@@ -208,6 +242,13 @@ impl DaemonBackend for MockBackend {
     fn emit_session_event(&self, session_id: &str, body: yi_proto::EventBody) -> Result<()> {
         self.session_events.lock().unwrap().push((session_id.to_string(), body));
         Ok(())
+    }
+
+    fn mcp_supported_agents(&self) -> Vec<String> {
+        if let Some(custom) = self.mcp_agents.lock().unwrap().clone() {
+            return custom;
+        }
+        crate::config::AI_TOOLS.iter().map(|s| (*s).to_string()).collect()
     }
 }
 
@@ -3594,4 +3635,183 @@ async fn bot_interaction_upgrade_worktree_settles_prior_session_and_blocks_cross
             "emit_interaction_card must NEVER leak foreign Bot taskTitle into meta"
         );
     }
+}
+
+#[tokio::test]
+async fn custom_acp_bot_reuses_session_on_restart_and_recreates_on_agent_switch() {
+    let (engine, backend) = make_engine();
+    *backend.mcp_agents.lock().unwrap() = Some(vec![
+        "claude".into(),
+        "acp:foo".into(),
+        "acp:bar".into(),
+    ]);
+
+    // Reject a custom ACP agent that is NOT in the daemon's MCP-supported list (e.g. passMcpServers=false or disabled)
+    let mut bad_cfg = engine.command("bots.defaults", json!({})).await.unwrap()["config"].clone();
+    bad_cfg["name"] = json!("NoMcpBot");
+    bad_cfg["bot"]["tool"] = json!("acp:nomcp");
+    let err = engine.command("bots.create", json!({ "config": bad_cfg })).await.unwrap_err();
+    assert!(
+        err.to_string().contains("MCP") && err.to_string().contains("acp:nomcp"),
+        "unexpected error: {err}"
+    );
+
+    // Create Bot using custom ACP agent `acp:foo`
+    let (mut cfg, first_sid) = create_bot(
+        &engine,
+        "AcpBot",
+        json!({ "bot": { "host": "local", "cwd": "", "tool": "acp:foo" } }),
+    )
+    .await;
+    let bot_id = cfg.id.clone();
+    assert_eq!(backend.calls("session.create").len(), 1);
+    assert_eq!(backend.calls("session.create")[0]["agent"], "acp:foo");
+    assert_eq!(backend.calls("session.create")[0]["tool"], "acp");
+    assert_eq!(backend.calls("session.create")[0]["acpAgentId"], "foo");
+
+    // 1. Restart / prompt update with v2 daemon response (`agent: "acp:foo"`, `tool: "acp"`, `acpAgentId: "foo"`) reuses session
+    let second = engine.ensure_session(&bot_id).await.unwrap();
+    assert_eq!(second.session_id, first_sid);
+    assert!(backend.calls("session.delete").is_empty(), "must NOT delete custom ACP session on restart");
+    assert_eq!(backend.calls("session.create").len(), 1);
+
+    // 2. Restart with legacy v1 daemon response (only `tool: "acp"` + `acpAgentId: "foo"`, no `agent`) also reuses session
+    *backend.legacy_set_system_prompt.lock().unwrap() = true;
+    let third = engine.ensure_session(&bot_id).await.unwrap();
+    assert_eq!(third.session_id, first_sid);
+    assert!(backend.calls("session.delete").is_empty(), "must NOT delete custom ACP session on legacy response");
+    assert_eq!(backend.calls("session.create").len(), 1);
+    *backend.legacy_set_system_prompt.lock().unwrap() = false;
+
+    // 3. Switching from `acp:foo` to `acp:bar` deletes old session and creates a new one
+    cfg.bot.tool = "acp:bar".into();
+    let saved = engine
+        .command(yi_proto::methods::BOTS_SAVE, json!({ "config": &cfg }))
+        .await
+        .unwrap();
+    let switched_sid = saved["session"]["sessionId"].as_str().unwrap().to_string();
+    assert_ne!(switched_sid, first_sid);
+    assert_eq!(backend.calls("session.delete").len(), 1);
+    assert_eq!(backend.calls("session.delete")[0]["sessionId"], first_sid);
+    assert_eq!(backend.calls("session.create").len(), 2);
+    assert_eq!(backend.calls("session.create")[1]["agent"], "acp:bar");
+    assert_eq!(backend.calls("session.create")[1]["tool"], "acp");
+    assert_eq!(backend.calls("session.create")[1]["acpAgentId"], "bar");
+}
+
+#[tokio::test]
+async fn bot_config_trims_agent_ids_and_update_config_accepts_v2_agent_aliases() {
+    let (engine, backend) = make_engine();
+    *backend.mcp_agents.lock().unwrap() = Some(vec![
+        "claude".into(),
+        "codex".into(),
+        "acp:foo".into(),
+        "acp:bar".into(),
+    ]);
+
+    // 1. [ri2-3] Whitespace-padded agent IDs are trimmed & deduped on save and reuse session on restart
+    let (mut cfg, first_sid) = create_bot(
+        &engine,
+        "TrimBot",
+        json!({
+            "bot": { "host": "local", "cwd": "", "tool": "  acp:foo  " },
+            "task": { "tool": "  codex ", "tools": ["codex", "  claude  ", "   ", "claude"] }
+        }),
+    )
+    .await;
+    assert_eq!(cfg.bot.tool, "acp:foo");
+    assert_eq!(cfg.task.tool, "codex");
+    assert_eq!(cfg.task.tools, vec!["claude"]);
+
+    // Legacy stored row with un-trimmed `bot.tool` still reuses its session without deleting it
+    let mut legacy_row = engine.store.bot(&cfg.id).unwrap();
+    legacy_row.config.bot.tool = "  acp:foo  ".into();
+    engine
+        .store
+        .overwrite_bot_config_raw(&cfg.id, &legacy_row.config)
+        .unwrap();
+    let reused = engine.ensure_session(&cfg.id).await.unwrap();
+    assert_eq!(reused.session_id, first_sid);
+    assert!(
+        backend.calls("session.delete").is_empty(),
+        "whitespace-padded stored bot.tool must NOT trigger session deletion"
+    );
+    // Restore normalized config before testing update_config
+    cfg.bot.tool = "acp:foo".into();
+    engine.store.overwrite_bot_config_raw(&cfg.id, &cfg).unwrap();
+
+    // 2. [ri2-4] `update_config` with v2 `bot.agent`, `task.agent`, `task.agents` succeeds without Serde duplicate-field error
+    let res = engine
+        .mcp_call(
+            &first_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "update_config",
+                "args": {
+                    "reason": "Switch to codex and acp:bar",
+                    "changes": {
+                        "bot": { "agent": " codex " },
+                        "task": { "agent": "acp:bar", "agents": ["claude", "codex"] }
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["saved"], true, "unexpected update_config response: {body}");
+    let updated = engine.store.bot(&cfg.id).unwrap().config;
+    assert_eq!(updated.bot.tool, "codex");
+    assert_eq!(updated.task.tool, "acp:bar");
+    assert_eq!(updated.task.tools, vec!["claude", "codex"]);
+
+    // Obtain the new session id after switching bot agent from `acp:foo` to `codex`
+    let second_sid = engine.store.bot(&cfg.id).unwrap().session.unwrap().session_id;
+
+    // `null` deletion via v2 alias (`task.agents: null`) resets `task.tools` to empty
+    let res_del = engine
+        .mcp_call(
+            &second_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "update_config",
+                "args": {
+                    "reason": "Clear extra task agents",
+                    "changes": { "task": { "agents": null } }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let del_body: Value =
+        serde_json::from_str(res_del["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(del_body["saved"], true);
+    assert!(engine.store.bot(&cfg.id).unwrap().config.task.tools.is_empty());
+
+    // Conflicting `agent` + `tool` values in the same patch are rejected cleanly
+    let err_res = engine
+        .mcp_call(
+            &second_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "update_config",
+                "args": {
+                    "reason": "Conflicting keys",
+                    "changes": { "bot": { "agent": "claude", "tool": "codex" } }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_res["isError"], true, "expected MCP tool error, got: {err_res}");
+    assert!(
+        err_res["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Conflicting keys"),
+        "expected conflict error, got: {err_res}"
+    );
 }

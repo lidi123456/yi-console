@@ -4,7 +4,7 @@
 
 pub mod bridge;
 
-use super::{AdapterCmd, JsonProc, Prompt, StartSpec};
+use crate::adapters::{AdapterCmd, JsonProc, Prompt, StartSpec};
 use crate::hub::Emitter;
 use crate::util::now_ms;
 use bridge::{PiBridgeGuard, PERM_TITLE_PREFIX};
@@ -345,7 +345,7 @@ pub fn build_args(spec: &StartSpec, bridge_ext: Option<&std::path::Path>) -> Vec
     if let Some(e) = spec.effort.as_ref().filter(|e| !e.is_empty()) {
         a.extend(["--thinking".into(), e.clone()]);
     }
-    let sys = super::system_text(spec);
+    let sys = crate::adapters::system_text(spec);
     if !sys.is_empty() {
         a.extend(["--append-system-prompt".into(), sys]);
     }
@@ -751,8 +751,8 @@ fn handle_line(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec
                 }
                 if msg["stopReason"].as_str() == Some("error") {
                     if let Some(err) = msg["errorMessage"].as_str().filter(|s| !s.is_empty()) {
-                        if super::is_usage_limit_text(err) {
-                            em.event(super::limit_hit(None, None));
+                        if crate::adapters::is_usage_limit_text(err) {
+                            em.event(crate::adapters::limit_hit(None, None));
                         }
                         em.event(EventBody::error(err.to_string()));
                     }
@@ -1266,7 +1266,7 @@ fn handle_ui_request(st: &mut State, v: &Value, em: &Emitter) {
                 title: title.clone(),
                 title_detail: None,
                 input: v.clone(),
-                options: super::question_options(),
+                options: crate::adapters::question_options(),
                 questions: vec![Question {
                     id: "select".into(),
                     header: String::new(),
@@ -1293,7 +1293,7 @@ fn handle_ui_request(st: &mut State, v: &Value, em: &Emitter) {
                 title: title.clone(),
                 title_detail: None,
                 input: v.clone(),
-                options: super::question_options(),
+                options: crate::adapters::question_options(),
                 questions: vec![Question {
                     id: "input".into(),
                     header: title,
@@ -1490,6 +1490,7 @@ mod tests {
 
     fn test_spec() -> StartSpec {
         StartSpec {
+            agent: Some(AgentId::builtin(agent_ids::PI)),
             tool: ToolKind::Pi,
             mode: SessionMode::Structured,
             cwd: std::path::PathBuf::from("/tmp/repo"),
@@ -1528,6 +1529,8 @@ mod tests {
             acp_pass_mcp: true,
             acp_bypass_args: vec![],
             acp_bypass_env: Default::default(),
+            display_name: "Pi".into(),
+            sample_process_tree: false,
         }
     }
 

@@ -12,12 +12,14 @@ import {
   type AccountProfileView,
   type ActualAuth,
   type ApiKeyConfig,
+  type ApiKeyFieldSpec,
   type ToolAccountsSummary,
   type ToolKind,
 } from '../types';
 import { Icon } from './Icon';
 
 export const tx = getT('accounts');
+const txDyn = (k: string): string => String(tx(k as never));
 
 export async function copyText(text: string) {
   try {
@@ -39,139 +41,145 @@ export type AddOption =
   | { kind: 'capture'; source?: 'oauth' | 'apiKey'; title: string; sub?: string; icon: string }
   | { kind: 'import'; title: string; sub: string; icon: string };
 
-interface ApiField {
-  env?: string;
-  label?: string;
-  placeholder?: string;
-}
-
-/** API key form fields per tool: `main` fields show at once, `adv` under "Advanced" */
 interface ApiSpec {
-  key: ApiField;
-  baseUrl?: { env?: string; adv?: boolean; label?: string; placeholder?: string };
-  model?: { env?: string; adv?: boolean };
-  authToken?: { env?: string };
-  provider?: boolean;
-  keyOnly?: boolean;
-  /** `tools.accounts.test` can check it */
-  test?: boolean;
+  key: ApiKeyFieldSpec;
+  baseUrl?: ApiKeyFieldSpec | null;
+  model?: ApiKeyFieldSpec | null;
+  authToken?: ApiKeyFieldSpec | null;
+  supportsProvider: boolean;
+  keyOnly: boolean;
+  hintKey?: string | null;
+  nameTitleKey?: string | null;
+  /** `agents.accounts.test` can check this API key endpoint */
+  test: boolean;
 }
 
-export const API_SPEC: Partial<Record<ToolKind, ApiSpec>> = {
-  claude: {
-    key: { env: 'ANTHROPIC_API_KEY', placeholder: 'sk-ant-…' },
-    baseUrl: { env: 'ANTHROPIC_BASE_URL', placeholder: 'https://api.anthropic.com' },
-    model: { env: 'ANTHROPIC_MODEL' },
-    authToken: { env: 'ANTHROPIC_AUTH_TOKEN' },
-    test: true,
-  },
-  codex: {
-    key: { env: 'OPENAI_API_KEY', placeholder: 'sk-…' },
-    baseUrl: { placeholder: 'https://api.openai.com/v1' },
-    model: { adv: true },
-    provider: true,
-    test: true,
-  },
-  cursor: {
-    key: { label: 'CURSOR_API_KEY', placeholder: 'crsr_… / key_…' },
-    baseUrl: { env: 'CURSOR_API_ENDPOINT', adv: true, placeholder: 'https://api2.cursor.sh' },
-    authToken: { env: 'CURSOR_AUTH_TOKEN' },
-  },
-  antigravity: {
-    key: { env: 'GEMINI_API_KEY', label: 'Gemini API Key', placeholder: 'AIza…' },
-    baseUrl: { env: 'GOOGLE_GEMINI_BASE_URL', adv: true, placeholder: 'https://generativelanguage.googleapis.com' },
-    model: { env: 'GEMINI_MODEL', adv: true },
-    test: true,
-  },
-  codebuddy: {
-    key: { env: 'CODEBUDDY_API_KEY' },
-    baseUrl: { env: 'CODEBUDDY_BASE_URL', placeholder: 'https://…' },
-    model: { env: 'CODEBUDDY_MODEL', adv: true },
-    authToken: { env: 'CODEBUDDY_AUTH_TOKEN' },
-  },
-  qoder: { key: { env: 'QODER_PERSONAL_ACCESS_TOKEN', label: 'Personal Access Token' }, keyOnly: true },
-  kiro: { key: { env: 'KIRO_API_KEY', label: 'KIRO_API_KEY' }, keyOnly: true },
+const DEFAULT_API_SPEC: ApiSpec = {
+  key: { advanced: false },
+  supportsProvider: false,
+  keyOnly: false,
+  test: false,
 };
 
-/** The sign-in a tool offers in the app (tool, mode) */
-export function loginKindOf(tool: ToolKind, mode?: string): LoginKind {
-  if (tool === 'kiro' || (tool === 'codex' && mode !== 'interactive')) return 'device';
-  if (tool === 'cursor' || tool === 'qoder') return 'link';
+function resolveApiSpec(summary?: ToolAccountsSummary): ApiSpec {
+  const schema = summary?.authSchema;
+  const form = schema?.apiKeyForm;
+  if (!form) {
+    return { ...DEFAULT_API_SPEC, test: !!schema?.supportsEndpointTest };
+  }
+  return {
+    key: form.key,
+    baseUrl: form.baseUrl ?? undefined,
+    model: form.model ?? undefined,
+    authToken: form.authToken ?? undefined,
+    supportsProvider: !!form.supportsProvider,
+    keyOnly: !!form.keyOnly,
+    hintKey: form.hintKey ?? undefined,
+    nameTitleKey: form.nameTitleKey ?? undefined,
+    test: !!schema?.supportsEndpointTest,
+  };
+}
+
+/** The sign-in dialog kind an agent offers in the app, driven by `AgentAuthSchema.loginFlows`. */
+export function loginKindOf(_tool: ToolKind, mode?: string, summary?: ToolAccountsSummary): LoginKind {
+  const flows = summary?.authSchema?.loginFlows;
+  if (flows && flows.length > 0) {
+    const match =
+      (mode ? flows.find((f) => f.mode === mode || f.id === mode) : undefined) ??
+      flows.find((f) => f.dialogKind !== 'terminal');
+    if (match && match.dialogKind !== 'terminal') return match.dialogKind;
+  }
   return 'paste';
 }
 
-export function loginTitle(tool: ToolKind) {
-  switch (tool) {
-    case 'claude':
-      return tx('loginTitleClaude');
-    case 'codex':
-      return tx('loginTitleCodex');
-    case 'cursor':
-      return tx('loginTitleCursor');
-    case 'kiro':
-      return tx('loginTitleKiro');
-    case 'qoder':
-      return tx('loginTitleQoder');
-    default:
-      return tx('loginTitleAgy');
+export function loginTitle(
+  tool: ToolKind,
+  mode?: string,
+  summary?: ToolAccountsSummary,
+  agentLabel?: string,
+) {
+  const flows = summary?.authSchema?.loginFlows;
+  if (flows && flows.length > 0) {
+    const match =
+      (mode ? flows.find((f) => f.mode === mode || f.id === mode) : undefined) ??
+      flows.find((f) => f.dialogKind !== 'terminal');
+    if (match?.titleKey) return txDyn(match.titleKey);
   }
+  return tx('loginTitleAgent', { agent: agentLabel || TOOL_LABEL[tool] || tool });
 }
 
 export const nativeWho = (s?: ToolAccountsSummary) => s?.nativeStatus?.email || s?.nativeStatus?.plan || '';
 
-/** The add chooser's options for a tool, most useful first */
+/** The add chooser's options for an agent, driven by `AgentAuthSchema` + live `nativeStatus`. */
 export function addOptions(tool: ToolKind, summary: ToolAccountsSummary | undefined, isLocal: boolean): AddOption[] {
   const ns = summary?.nativeStatus;
+  const schema = summary?.authSchema;
   const who = nativeWho(summary);
   const capture: AddOption = {
     kind: 'capture',
-    source: tool === 'cursor' && ns?.authMethod === 'env_api_key' && ns?.hasLocalOauth ? 'oauth' : undefined,
+    source: ns?.authMethod === 'env_api_key' && ns?.hasLocalOauth ? 'oauth' : undefined,
     title: tx('optCapture'),
-    sub: who ? tx('optCaptureWho', { who }) : tx('optCaptureSub', { tool: TOOL_LABEL[tool] }),
+    sub: who ? tx('optCaptureWho', { who }) : tx('optCaptureSub', { tool: TOOL_LABEL[tool] ?? tool }),
     icon: 'download',
   };
   const importOpt: AddOption = { kind: 'import', title: tx('optImport'), sub: tx('optImportSub'), icon: 'upload' };
   const out: AddOption[] = [];
-  switch (tool) {
-    case 'claude':
-      out.push({ kind: 'login', loginKind: 'paste', title: tx('optLoginClaude'), sub: tx('optLoginClaudeSub'), icon: 'key' });
-      out.push({ kind: 'apiKey', title: tx('optApiKey'), sub: tx('optApiKeyClaudeSub'), icon: 'settings' });
-      break;
-    case 'codex':
-      out.push({ kind: 'login', mode: 'device_auth', loginKind: 'device', title: tx('optLoginCodexDevice'), sub: tx('optLoginCodexDeviceSub'), icon: 'key' });
-      // The callback lands on a local port of the host, so only a browser on this computer can reach it
-      if (isLocal)
-        out.push({ kind: 'login', mode: 'interactive', loginKind: 'paste', title: tx('optLoginCodexBrowser'), sub: tx('optLoginCodexBrowserSub'), icon: 'external' });
-      out.push({ kind: 'apiKey', title: tx('optApiKeyCodex'), sub: tx('optApiKeyCodexSub'), icon: 'settings' });
-      break;
-    case 'cursor':
-      out.push({ kind: 'login', loginKind: 'link', title: tx('optLoginCursor'), sub: tx('optLoginCursorSub'), icon: 'key' });
-      out.push({ kind: 'apiKey', title: 'CURSOR_API_KEY', sub: tx('optApiKeyCursorSub'), icon: 'settings' });
-      break;
-    case 'kiro':
-      out.push({ kind: 'login', loginKind: 'device', title: tx('optLoginKiro'), sub: tx('optLoginKiroSub'), icon: 'key' });
-      out.push({ kind: 'terminal', title: tx('optKiroTerminal'), sub: tx('optKiroTerminalSub'), icon: 'terminal' });
-      out.push({ kind: 'apiKey', title: 'KIRO_API_KEY', icon: 'settings' });
-      break;
-    case 'qoder':
-      out.push({ kind: 'login', loginKind: 'link', title: tx('optLoginQoder'), sub: tx('optLoginQoderSub'), icon: 'key' });
-      out.push({ kind: 'apiKey', title: tx('optApiKeyQoder'), icon: 'settings' });
-      break;
-    case 'codebuddy':
-      out.push({ kind: 'terminal', title: tx('optCodebuddyTerminal'), sub: tx('optCodebuddyTerminalSub'), icon: 'terminal' });
-      out.push({ kind: 'apiKey', title: tx('optApiKey'), icon: 'settings' });
-      break;
-    case 'antigravity':
-      out.push({ kind: 'login', loginKind: 'paste', title: tx('optLoginAgy'), sub: tx('optLoginAgySub'), icon: 'key' });
-      out.push({ kind: 'apiKey', title: tx('optApiKeyAgy'), sub: tx('optApiKeyAgySub'), icon: 'settings' });
-      break;
+
+  if (schema) {
+    for (const flow of schema.loginFlows) {
+      if (flow.localOnly && !isLocal) continue;
+      if (flow.dialogKind === 'terminal') {
+        out.push({
+          kind: 'terminal',
+          title: txDyn(flow.titleKey),
+          sub: flow.subtitleKey ? txDyn(flow.subtitleKey) : '',
+          icon: flow.icon || 'terminal',
+        });
+      } else {
+        out.push({
+          kind: 'login',
+          mode: flow.mode ?? undefined,
+          loginKind: flow.dialogKind,
+          title: txDyn(flow.titleKey),
+          sub: flow.subtitleKey ? txDyn(flow.subtitleKey) : '',
+          icon: flow.icon || 'key',
+        });
+      }
+    }
+    const form = schema.apiKeyForm;
+    if (form || summary?.supportsApiKey) {
+      const apiTitle = form?.addTitleKey
+        ? txDyn(form.addTitleKey)
+        : form?.key.label || tx('optApiKey');
+      const apiSub = form?.addSubtitleKey ? txDyn(form.addSubtitleKey) : undefined;
+      out.push({ kind: 'apiKey', title: apiTitle, sub: apiSub, icon: 'settings' });
+    }
+  } else if (summary?.supportsApiKey) {
+    out.push({ kind: 'apiKey', title: tx('optApiKey'), icon: 'settings' });
   }
-  // CodeBuddy's terminal guide already ends in a capture; offer it directly once a login is there
-  if (tool !== 'codebuddy' || ns?.loggedIn) out.push(capture);
-  if (tool === 'codex' && ns?.actual && ns.hasLocalOauth)
-    out.push({ kind: 'capture', source: 'oauth', title: tx('optCaptureCodexOauth'), sub: tx('optCaptureCodexOauthSub', { provider: ns.actual.provider }), icon: 'download' });
-  if (tool === 'cursor' && ns?.authMethod === 'env_api_key' && !ns.envApiKeyMatchedId)
-    out.push({ kind: 'capture', source: 'apiKey', title: tx('optCursorEnvKey'), sub: tx('optCursorEnvKeySub'), icon: 'download' });
+
+  // Agents whose only interactive flow is a terminal guide already end in a capture; offer direct capture once logged in.
+  const terminalOnlyFlows =
+    !!schema && schema.loginFlows.length > 0 && schema.loginFlows.every((f) => f.dialogKind === 'terminal');
+  if (!terminalOnlyFlows || ns?.loggedIn) out.push(capture);
+  if (ns?.actual && ns.hasLocalOauth)
+    out.push({
+      kind: 'capture',
+      source: 'oauth',
+      title: tx('optCaptureCodexOauth'),
+      sub: tx('optCaptureCodexOauthSub', { provider: ns.actual.provider }),
+      icon: 'download',
+    });
+  if (ns?.authMethod === 'env_api_key' && !ns.envApiKeyMatchedId) {
+    const envVar = schema?.apiKeyForm?.key.env || schema?.apiKeyForm?.key.label || 'API_KEY';
+    out.push({
+      kind: 'capture',
+      source: 'apiKey',
+      title: tx('optEnvApiKey', { env: envVar }),
+      sub: tx('optEnvApiKeySub', { env: envVar }),
+      icon: 'download',
+    });
+  }
   out.push(importOpt);
   // A login already on the machine but not saved: saving it is the quickest way
   if (ns?.loggedIn && !ns.matchedAccountId) {
@@ -233,19 +241,22 @@ function DlgHead({ title, onClose }: { title: ReactNode; onClose: () => void }) 
 
 export function AddChooser({
   tool,
+  agentLabel,
   options,
   onPick,
   onClose,
 }: {
   tool: ToolKind;
+  agentLabel?: string;
   options: AddOption[];
   onPick: (o: AddOption) => void;
   onClose: () => void;
 }) {
   useLang();
+  const label = agentLabel || TOOL_LABEL[tool] || tool;
   return (
     <Layer onClose={onClose}>
-      <DlgHead title={tx('addTitle', { tool: TOOL_LABEL[tool] })} onClose={onClose} />
+      <DlgHead title={tx('addTitle', { tool: label })} onClose={onClose} />
       <div className="acc-opts">
         {options.map((o, i) => (
           <button key={i} type="button" className={`acc-opt ${i === 0 ? 'rec' : ''}`} onClick={() => onPick(o)}>
@@ -338,6 +349,8 @@ function CliOutput({ lines }: { lines: string[] }) {
 export function LoginDialog({
   hostId,
   tool,
+  agentLabel,
+  mode,
   job,
   loginKind,
   relogin,
@@ -350,6 +363,8 @@ export function LoginDialog({
 }: {
   hostId: string;
   tool: ToolKind;
+  agentLabel?: string;
+  mode?: string;
   job: AccountLoginUpdate | null;
   loginKind: LoginKind;
   /** Signing in again to this account (not a new one) */
@@ -376,7 +391,7 @@ export function LoginDialog({
   useEffect(() => {
     if (!acc || probed || !placeholderLabel) return;
     setProbed(true);
-    void rpc(hostId, 'tools.quota', { tool, accountId: acc.id, refresh: true })
+    void rpc(hostId, 'agents.quota', { agent: tool, tool, accountId: acc.id, refresh: true })
       .catch(() => {})
       .finally(onReload);
   }, [acc, probed, placeholderLabel, hostId, tool, onReload]);
@@ -386,7 +401,7 @@ export function LoginDialog({
     if (!job || !input.trim()) return;
     setBusy(true);
     try {
-      await rpc(hostId, 'tools.accounts.loginInput', { jobId: job.jobId, input: input.trim() });
+      await rpc(hostId, 'agents.accounts.loginInput', { jobId: job.jobId, input: input.trim() });
       setInput('');
     } catch (e) {
       errorToast(e);
@@ -395,7 +410,7 @@ export function LoginDialog({
     }
   };
   const cancel = async () => {
-    if (job?.running) await rpc(hostId, 'tools.accounts.loginCancel', { jobId: job.jobId }).catch(() => {});
+    if (job?.running) await rpc(hostId, 'agents.accounts.loginCancel', { jobId: job.jobId }).catch(() => {});
     onClose();
   };
   const save = async () => {
@@ -403,8 +418,8 @@ export function LoginDialog({
     setBusy(true);
     try {
       const label = shownName.trim();
-      if (label && label !== acc.label) await rpc(hostId, 'tools.accounts.save', { tool, id: acc.id, label });
-      if (makeDefault && !acc.active) await rpc(hostId, 'tools.accounts.activate', { tool, accountId: acc.id });
+      if (label && label !== acc.label) await rpc(hostId, 'agents.accounts.save', { agent: tool, tool, id: acc.id, label });
+      if (makeDefault && !acc.active) await rpc(hostId, 'agents.accounts.activate', { agent: tool, tool, accountId: acc.id });
       toast(tx('savedToast', { label: label || acc.label }), 'info');
       onSaved();
     } catch (e) {
@@ -417,7 +432,7 @@ export function LoginDialog({
     if (!acc) return onClose();
     setBusy(true);
     try {
-      await rpc(hostId, 'tools.accounts.delete', { tool, accountId: acc.id });
+      await rpc(hostId, 'agents.accounts.delete', { agent: tool, tool, accountId: acc.id });
       onSaved();
     } catch (e) {
       errorToast(e);
@@ -426,7 +441,8 @@ export function LoginDialog({
     }
   };
 
-  const title = relogin ? tx('loginTitleRelogin', { label: relogin.label }) : loginTitle(tool);
+  const title = relogin ? tx('loginTitleRelogin', { label: relogin.label }) : loginTitle(tool, mode, summary, agentLabel);
+  const label = agentLabel || TOOL_LABEL[tool] || tool;
   const steps = [tx('stepChoose'), tx('stepAuthorize'), tx('stepSave')];
   const step = job?.ok ? 2 : 1;
   const url = job?.url ?? undefined;
@@ -464,7 +480,7 @@ export function LoginDialog({
             <label className="acc-switch">
               <input type="checkbox" checked={makeDefault} onChange={(e) => setMakeDefault(e.target.checked)} />
               <i />
-              {tx('setAsDefault', { tool: TOOL_LABEL[tool] })}
+              {tx('setAsDefault', { tool: label })}
             </label>
           )}
           <div className="acc-dlg-foot">
@@ -587,7 +603,7 @@ export function LoginDialog({
             {tx('waitingBrowser')}
             {minsLeft != null && <span>{minsLeft > 0 ? tx('expiresIn', { n: minsLeft }) : tx('expired')}</span>}
           </div>
-          {isolation === 'hostActive' && <div className="acc-note">{tx('hostActiveLoginNote', { tool: TOOL_LABEL[tool] })}</div>}
+          {isolation === 'hostActive' && <div className="acc-note">{tx('hostActiveLoginNote', { tool: label })}</div>}
           <CliOutput lines={job?.output ?? []} />
           <div className="acc-dlg-foot">
             <button className="btn" onClick={() => void cancel()}>
@@ -603,6 +619,7 @@ export function LoginDialog({
 /** Sign-ins the app can't run (CodeBuddy's /login, Kiro's Google / GitHub / Identity Center): a guide, then capture */
 export function TerminalGuide({
   tool,
+  agentLabel,
   summary,
   onRecheck,
   onCapture,
@@ -610,6 +627,7 @@ export function TerminalGuide({
   onOpenTerminal,
 }: {
   tool: ToolKind;
+  agentLabel?: string;
   summary?: ToolAccountsSummary;
   onRecheck: () => Promise<void>;
   onCapture: () => void;
@@ -618,17 +636,22 @@ export function TerminalGuide({
   onOpenTerminal: () => void;
 }) {
   useLang();
+  const label = agentLabel || TOOL_LABEL[tool] || tool;
   const [checking, setChecking] = useState(false);
   const ns = summary?.nativeStatus;
   const matched = ns?.matchedAccountId ? summary?.accounts.find((a) => a.id === ns.matchedAccountId) : undefined;
-  const cmd = tool === 'kiro' ? 'kiro-cli login' : 'codebuddy';
+  const terminalFlow = summary?.authSchema?.loginFlows.find((f) => f.dialogKind === 'terminal');
+  const cmd = terminalFlow?.terminalCommand || `${tool} login`;
+  const titleKey = terminalFlow?.terminalTitleKey || 'terminalTitleCodebuddy';
+  const stepKey = terminalFlow?.terminalStepKey || 'terminalStep2Codebuddy';
+  const noteKey = terminalFlow?.terminalNoteKey || 'codebuddyIdeNote';
   return (
     <Layer onClose={onClose}>
-      <DlgHead title={tool === 'kiro' ? tx('terminalTitleKiro') : tx('terminalTitleCodebuddy')} onClose={onClose} />
+      <DlgHead title={txDyn(titleKey)} onClose={onClose} />
       <ol className="acc-ol">
         <li>{tx('terminalStep1')}</li>
         <li>
-          {tool === 'kiro' ? tx('terminalStep2Kiro') : tx('terminalStep2Codebuddy')}
+          {txDyn(stepKey)}
           <div className="acc-cmd">
             <code>{cmd}</code>
             <button className="icon-btn" title={tx('copy')} onClick={() => void copyText(cmd)}>
@@ -644,8 +667,8 @@ export function TerminalGuide({
           {matched
             ? tx('terminalSaved', { label: matched.label })
             : ns?.loggedIn
-              ? tx('terminalDetected', { who: nativeWho(summary) || TOOL_LABEL[tool] })
-              : tx('terminalNotDetected', { tool: TOOL_LABEL[tool] })}
+              ? tx('terminalDetected', { who: nativeWho(summary) || label })
+              : tx('terminalNotDetected', { tool: label })}
         </span>
         <button
           className="btn xs"
@@ -658,7 +681,7 @@ export function TerminalGuide({
           <Icon name="refresh" size={12} /> {tx('recheck')}
         </button>
       </div>
-      <div className="acc-note warn">{tool === 'kiro' ? tx('kiroTerminalNote') : tx('codebuddyIdeNote')}</div>
+      <div className="acc-note warn">{txDyn(noteKey)}</div>
       <div className="acc-dlg-foot">
         <button
           className="btn"
@@ -687,16 +710,18 @@ export interface DrawerTarget {
   acc?: AccountProfileView;
 }
 
-/** Create or edit an account: API key profiles get the tool's fields, login accounts only name and failover */
+/** Create or edit an account: API key profiles get schema-driven fields, login accounts only name and failover */
 export function AccountDrawer({
   hostId,
   tool,
+  summary,
   target,
   onClose,
   onSaved,
 }: {
   hostId: string;
   tool: ToolKind;
+  summary?: ToolAccountsSummary;
   target: DrawerTarget;
   onClose: () => void;
   onSaved: () => void;
@@ -704,7 +729,7 @@ export function AccountDrawer({
   useLang();
   const acc = target.acc;
   const isApi = !acc || acc.authKind === 'apiKey';
-  const spec = API_SPEC[tool] ?? { key: {} };
+  const spec = resolveApiSpec(summary);
   const api = acc?.apiConfig;
   const [label, setLabel] = useState(acc?.label ?? '');
   const [apiKey, setApiKey] = useState(api?.apiKey ?? '');
@@ -712,8 +737,8 @@ export function AccountDrawer({
   const [baseUrl, setBaseUrl] = useState(api?.baseUrl ?? '');
   const [model, setModel] = useState(api?.defaultModel ?? '');
   const [provider, setProvider] = useState(api?.providerName || acc?.actual?.provider || '');
-  const [codexProvider, setCodexProvider] = useState(
-    () => !!(api?.providerName || acc?.actual || (tool === 'codex' && api?.baseUrl && !isOfficialOpenaiUrl(api.baseUrl))),
+  const [useProvider, setUseProvider] = useState(
+    () => !!(api?.providerName || acc?.actual || (spec.supportsProvider && api?.baseUrl && !isOfficialOpenaiUrl(api.baseUrl))),
   );
   const [env, setEnv] = useState<EnvRow[]>(() => Object.entries(api?.extraEnv ?? {}).map(([k, v]) => ({ k, v })));
   const [allow, setAllow] = useState(acc ? acc.allowAutoFailover : false);
@@ -727,11 +752,11 @@ export function AccountDrawer({
       !!(
         api?.authToken ||
         Object.keys(api?.extraEnv ?? {}).length ||
-        (spec.baseUrl?.adv && api?.baseUrl) ||
-        (spec.model?.adv && api?.defaultModel)
+        (spec.baseUrl?.advanced && api?.baseUrl) ||
+        (spec.model?.advanced && api?.defaultModel)
       ),
   );
-  const keyEnv = tool === 'codex' && codexProvider ? acc?.actual?.envKey || 'OPENAI_API_KEY' : spec.key.env;
+  const keyEnv = spec.supportsProvider && useProvider ? acc?.actual?.envKey || spec.key.env || 'OPENAI_API_KEY' : spec.key.env ?? undefined;
   const suggestedProvider = slugProviderId(label) || slugProviderId(hostOf(baseUrl)) || 'custom';
   const mounted = useRef(true);
   useEffect(() => {
@@ -751,7 +776,7 @@ export function AccountDrawer({
       authToken: keepIfUnchanged(authToken, unredacted?.authToken),
       baseUrl: baseUrl.trim(),
       defaultModel: model.trim(),
-      providerName: tool === 'codex' && codexProvider ? provider.trim() || suggestedProvider : '',
+      providerName: spec.supportsProvider && useProvider ? provider.trim() || suggestedProvider : '',
       extraEnv: Object.fromEntries(
         env
           .filter((r) => r.k.trim())
@@ -784,11 +809,12 @@ export function AccountDrawer({
     try {
       let cfg: ApiKeyConfig | undefined;
       try {
-        cfg = await rpc<ApiKeyConfig>(hostId, 'tools.accounts.reveal', { tool, accountId: acc.id });
+        cfg = await rpc<ApiKeyConfig>(hostId, 'agents.accounts.reveal', { agent: tool, tool, accountId: acc.id });
       } catch (e) {
-        // Older remote daemons lack tools.accounts.reveal: fall back to tools.accounts.export
+        // Older remote daemons lack reveal: fall back to export
         if (isUnknownMethod(e)) {
-          const bundle = await rpc<{ account?: { apiConfig?: ApiKeyConfig | null } }>(hostId, 'tools.accounts.export', {
+          const bundle = await rpc<{ account?: { apiConfig?: ApiKeyConfig | null } }>(hostId, 'agents.accounts.export', {
+            agent: tool,
             tool,
             accountId: acc.id,
           });
@@ -820,7 +846,8 @@ export function AccountDrawer({
   const save = async () => {
     setBusy(true);
     try {
-      const view = await rpc<AccountProfileView>(hostId, 'tools.accounts.save', {
+      const view = await rpc<AccountProfileView>(hostId, 'agents.accounts.save', {
+        agent: tool,
         tool,
         id: acc?.id,
         label: label.trim() || undefined,
@@ -839,7 +866,8 @@ export function AccountDrawer({
   const runTest = async () => {
     setTest({ running: true });
     try {
-      const r = await rpc<{ ok: boolean; models?: number; error?: string; errorDetail?: ErrorDetail | null }>(hostId, 'tools.accounts.test', {
+      const r = await rpc<{ ok: boolean; models?: number; error?: string; errorDetail?: ErrorDetail | null }>(hostId, 'agents.accounts.test', {
+        agent: tool,
         tool,
         apiConfig: config(),
         accountId: acc?.id,
@@ -857,27 +885,32 @@ export function AccountDrawer({
     }
   };
 
-  const kindName = tool === 'cursor' ? 'CURSOR_API_KEY' : spec.key.label ?? 'API Key';
+  const keyFirstLayout = !!spec.hintKey && !spec.supportsProvider;
+  const kindName = spec.key.label ?? (spec.key.titleKey ? txDyn(spec.key.titleKey) : 'API Key');
   const title = acc ? tx('drawerEdit', { label: acc.label }) : tx('drawerNew', { kind: kindName });
-  const envTag = (e?: string) => (e ? <span className="acc-env">{e}</span> : null);
-  const baseUrlEnv =
-    tool === 'codex' ? (codexProvider ? 'config.toml base_url' : 'config.toml openai_base_url') : spec.baseUrl?.env;
+  const envTag = (e?: string | null) => (e ? <span className="acc-env">{e}</span> : null);
+  const baseUrlEnv = spec.supportsProvider
+    ? useProvider
+      ? 'config.toml base_url'
+      : 'config.toml openai_base_url'
+    : spec.baseUrl?.env;
   const onBaseUrlChange = (v: string) => {
     setBaseUrl(v);
-    if (tool === 'codex' && v.trim() && !isOfficialOpenaiUrl(v)) {
-      setCodexProvider(true);
+    if (spec.supportsProvider && v.trim() && !isOfficialOpenaiUrl(v)) {
+      setUseProvider(true);
     }
   };
+  const baseUrlLabel = spec.baseUrl?.titleKey ? txDyn(spec.baseUrl.titleKey) : tx('fieldBaseUrl');
+  const showBaseUrlOptionalHint = !spec.baseUrl?.titleKey && !(spec.supportsProvider && useProvider);
   const urlField = spec.baseUrl && (
     <label className="acc-field">
       <span>
-        {tool === 'cursor' ? tx('fieldEndpoint') : tx('fieldBaseUrl')}{' '}
-        {tool !== 'cursor' && !(tool === 'codex' && codexProvider) && <em>{tx('fieldBaseUrlHint')}</em>}
+        {baseUrlLabel} {showBaseUrlOptionalHint && <em>{tx('fieldBaseUrlHint')}</em>}
         {envTag(baseUrlEnv)}
       </span>
       <input
         value={baseUrl}
-        placeholder={tool === 'codex' && codexProvider ? 'https://…/v1' : spec.baseUrl.placeholder}
+        placeholder={spec.supportsProvider && useProvider ? 'https://…/v1' : spec.baseUrl.placeholder ?? undefined}
         onChange={(e) => onBaseUrlChange(e.target.value)}
       />
     </label>
@@ -885,10 +918,10 @@ export function AccountDrawer({
   const modelField = spec.model && (
     <label className="acc-field">
       <span>
-        {tx('fieldModel')}
+        {spec.model.titleKey ? txDyn(spec.model.titleKey) : tx('fieldModel')}
         {envTag(spec.model.env)}
       </span>
-      <input value={model} placeholder={tx('fieldModelPlaceholder', { tool: TOOL_LABEL[tool] })} onChange={(e) => setModel(e.target.value)} />
+      <input value={model} placeholder={tx('fieldModelPlaceholder', { tool: TOOL_LABEL[tool] ?? tool })} onChange={(e) => setModel(e.target.value)} />
     </label>
   );
 
@@ -902,39 +935,49 @@ export function AccountDrawer({
         </button>
       </div>
       <div className="acc-drawer-body">
-        {isApi && tool === 'cursor' && <div className="acc-hint">{tx('cursorKeyHint')}</div>}
-        {isApi && tool === 'cursor' && (
-          <KeyInput label={kindName} env={undefined} value={apiKey} placeholder={spec.key.placeholder} reveal={reveal} revealing={revealing} onReveal={() => void toggleReveal()} onPaste={() => void pasteKey()} onChange={setApiKey} />
+        {isApi && spec.hintKey && <div className="acc-hint">{txDyn(spec.hintKey)}</div>}
+        {isApi && keyFirstLayout && (
+          <KeyInput
+            label={kindName}
+            env={spec.key.env ?? undefined}
+            value={apiKey}
+            placeholder={spec.key.placeholder ?? undefined}
+            reveal={reveal}
+            revealing={revealing}
+            onReveal={() => void toggleReveal()}
+            onPaste={() => void pasteKey()}
+            onChange={setApiKey}
+          />
         )}
         <label className="acc-field">
-          <span>{tool === 'cursor' && isApi ? tx('fieldNameCursor') : tx('fieldName')}</span>
+          <span>{isApi && spec.nameTitleKey ? txDyn(spec.nameTitleKey) : tx('fieldName')}</span>
           <input value={label} placeholder={tx('fieldNamePlaceholder')} onChange={(e) => setLabel(e.target.value)} />
         </label>
         {!isApi && <div className="acc-hint">{tx('oauthEditHint')}</div>}
-        {isApi && tool !== 'cursor' && (
+        {isApi && !keyFirstLayout && (
           <div className="acc-sec">
             <div className="acc-sec-t">{tx('sectionEndpoint')}</div>
-            {spec.provider && (
+            {spec.supportsProvider && (
               <div className="acc-field">
                 <span>{tx('fieldInterface')}</span>
                 <div className="acc-seg">
                   <button
                     type="button"
-                    className={!codexProvider ? 'on' : ''}
+                    className={!useProvider ? 'on' : ''}
                     onClick={() => {
-                      setCodexProvider(false);
+                      setUseProvider(false);
                       if (!isOfficialOpenaiUrl(baseUrl)) setBaseUrl('');
                     }}
                   >
                     {tx('codexKindOfficial')}
                   </button>
-                  <button type="button" className={codexProvider ? 'on' : ''} onClick={() => setCodexProvider(true)}>
+                  <button type="button" className={useProvider ? 'on' : ''} onClick={() => setUseProvider(true)}>
                     {tx('codexKindProvider')}
                   </button>
                 </div>
               </div>
             )}
-            {spec.provider && codexProvider && (
+            {spec.supportsProvider && useProvider && (
               <label className="acc-field">
                 <span>
                   {tx('fieldProvider')} <em>{tx('fieldProviderHint')}</em>
@@ -943,21 +986,21 @@ export function AccountDrawer({
                 <input value={provider} placeholder={suggestedProvider} onChange={(e) => setProvider(e.target.value)} />
               </label>
             )}
-            {spec.provider && urlField}
+            {spec.supportsProvider && urlField}
             <KeyInput
-              label={spec.key.label ?? tx('fieldApiKey')}
+              label={spec.key.label ?? (spec.key.titleKey ? txDyn(spec.key.titleKey) : tx('fieldApiKey'))}
               env={keyEnv}
               value={apiKey}
-              placeholder={spec.key.placeholder}
+              placeholder={spec.key.placeholder ?? undefined}
               reveal={reveal}
               revealing={revealing}
               onReveal={() => void toggleReveal()}
               onPaste={() => void pasteKey()}
               onChange={setApiKey}
             />
-            {!spec.provider && !spec.baseUrl?.adv && urlField}
-            {!spec.model?.adv && modelField}
-            {spec.keyOnly && <div className="acc-hint">{tx('keyOnlyHint', { tool: TOOL_LABEL[tool] })}</div>}
+            {!spec.supportsProvider && !spec.baseUrl?.advanced && urlField}
+            {!spec.model?.advanced && modelField}
+            {spec.keyOnly && <div className="acc-hint">{tx('keyOnlyHint', { tool: TOOL_LABEL[tool] ?? tool })}</div>}
             {spec.test && (
               <div className="acc-btn-row">
                 <button className="btn xs" disabled={test?.running || !apiKey.trim()} onClick={() => void runTest()}>
@@ -991,12 +1034,12 @@ export function AccountDrawer({
             </button>
             {adv && (
               <div className="acc-adv">
-                {spec.baseUrl?.adv && urlField}
-                {spec.model?.adv && modelField}
+                {spec.baseUrl?.advanced && urlField}
+                {spec.model?.advanced && modelField}
                 {spec.authToken && (
                   <label className="acc-field">
                     <span>
-                      {tx('fieldAuthToken')} <em>{tx('fieldAuthTokenHint')}</em>
+                      {spec.authToken.titleKey ? txDyn(spec.authToken.titleKey) : tx('fieldAuthToken')} <em>{tx('fieldAuthTokenHint')}</em>
                       {envTag(spec.authToken.env)}
                     </span>
                     <input value={authToken} type={reveal ? 'text' : 'password'} onChange={(e) => setAuthToken(e.target.value)} />
@@ -1032,7 +1075,7 @@ export function AccountDrawer({
           disabled={
             busy ||
             (isApi && !acc && !apiKey.trim()) ||
-            (isApi && tool === 'codex' && codexProvider && !baseUrl.trim() && !acc?.actual?.baseUrl)
+            (isApi && spec.supportsProvider && useProvider && !baseUrl.trim() && !acc?.actual?.baseUrl)
           }
           onClick={() => void save()}
         >
@@ -1090,7 +1133,7 @@ export function ImportDialog({ hostId, onClose, onDone }: { hostId: string; onCl
   const submit = async () => {
     setBusy(true);
     try {
-      const view = await rpc<AccountProfileView>(hostId, 'tools.accounts.import', { bundle: JSON.parse(text) });
+      const view = await rpc<AccountProfileView>(hostId, 'agents.accounts.import', { bundle: JSON.parse(text) });
       toast(tx('importedToast', { label: view.label }), 'info');
       onDone(view);
     } catch (e) {

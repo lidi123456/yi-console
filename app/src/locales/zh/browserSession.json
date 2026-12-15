@@ -69,7 +69,7 @@
   "copilotNeedsCdpTitle": "启用问问AI",
   "copilotNeedsCdpDesc": "问问AI 需要通过主机 Chrome (CDP) 来读取 DOM 与自动操作页面。一键切换时会自动迁移当前容器的 Cookie，保留已登录状态。",
   "migrateAndSwitchToCdp": "迁移 Cookie 并切换到 Chrome (CDP)",
-  "copilotNoAiToolTitle": "没有可用的 AI 工具",
+  "copilotNoAiToolTitle": "没有可用的 AI Agent",
   "copilotNoAiToolDesc": "请先在这台主机安装任意支持的 AI 编程助手，再在此唤醒问问AI。",
   "copilotSelect": "选择对话",
   "copilotTitle": "问问AI",

@@ -1,11 +1,15 @@
-import type { Hello, SessionInfo } from './types';
+import { agentCaps, type Hello, type SessionInfo } from './types.ts';
 
 /** The AI browser runs Chrome on the session's host, so any desktop OS works; Android hosts have none */
-export function canUseBrowser(hello: Pick<Hello, 'os'> | undefined, info: Pick<SessionInfo, 'tool' | 'mode'>): boolean {
+export function canUseBrowser(
+  hello: (Pick<Hello, 'os'> & Partial<Pick<Hello, 'agents'>>) | undefined,
+  info: Pick<SessionInfo, 'tool' | 'mode'> & Partial<Pick<SessionInfo, 'agent' | 'acpAgentId'>>,
+): boolean {
   return (
     !!hello &&
     hello.os !== 'android' &&
     info.mode === 'structured' &&
-    ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi', 'acp'].includes(info.tool)
+    Boolean(info.agent || info.tool) &&
+    agentCaps(info, hello?.agents).mcp
   );
 }

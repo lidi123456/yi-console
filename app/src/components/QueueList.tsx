@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { parseContextMessage, serializeContextMessage, type ContextRef } from '../contextRefs';
 import { getT, useLang } from '../i18n';
-import { errorToast } from '../store';
+import { agentCapsOf, errorToast } from '../store';
 import { rpc } from '../transport';
 import type { SessionInfo } from '../types';
 import { Icon } from './Icon';
@@ -70,22 +70,13 @@ export function QueueList({
     }
   };
   const n = queued.length;
-  const toolSupportsSteer =
-    info.status === 'running' &&
-    (info.tool === 'claude' ||
-      info.tool === 'codex' ||
-      info.tool === 'antigravity' ||
-      info.tool === 'qoder' ||
-      info.tool === 'codebuddy' ||
-      info.tool === 'kiro' ||
-      info.tool === 'pi');
-  const isAcpSteerTool =
-    info.tool === 'antigravity' || info.tool === 'qoder' || info.tool === 'codebuddy' || info.tool === 'kiro' || info.tool === 'pi';
+  const steerCap = agentCapsOf(hostId, info).midTurnSteer;
+  const toolSupportsSteer = info.status === 'running' && steerCap.supported;
   const canSteerItem = (q: (typeof queued)[number]): boolean => {
     if (!toolSupportsSteer) return false;
     const plain = parseContextMessage(q.text).text;
-    if (isAcpSteerTool && plain.trimStart().startsWith('/')) return false;
-    if (info.tool === 'kiro' && (q.images > 0 || !plain.trim())) return false;
+    if (!steerCap.allowSlash && plain.trimStart().startsWith('/')) return false;
+    if (!steerCap.allowImages && (q.images > 0 || !plain.trim())) return false;
     return true;
   };
   if (n === 0) {

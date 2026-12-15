@@ -1,4 +1,4 @@
-use super::models::{is_effort_alias, legacy_params, sanitize_effort};
+use super::models::{is_effort_alias, legacy_params};
 use super::terminal::norm_cwd;
 use super::*;
 
@@ -14,8 +14,8 @@ pub struct Emitter {
 }
 
 impl Emitter {
-    pub(crate) fn sync_qoder_plan(&self, config_dir: &Path) -> bool {
-        self.hub.sync_qoder_plan(&self.sid, self.gen, config_dir)
+    pub(crate) fn sync_native_plan_dir(&self, config_dir: &Path) -> bool {
+        self.hub.sync_native_plan_dir(&self.sid, self.gen, config_dir)
     }
 
     /// A yi_browser tool may run without asking: the browser is on and not paused (ACP permission requests)
@@ -52,7 +52,12 @@ impl Emitter {
     pub fn memory_prompt_snapshot(&self) -> Option<String> {
         let info = self.hub.info(&self.sid).ok()?;
         let settings = self.hub.settings.read().unwrap().clone();
-        if info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) || !settings.memory.enabled {
+        let supports_mcp = self
+            .hub
+            .agents
+            .resolve_session(&info, &settings)
+            .is_some_and(|a| a.capabilities(&settings).mcp);
+        if info.mode != SessionMode::Structured || !supports_mcp || !settings.memory.enabled {
             return None;
         }
         self.hub
@@ -94,17 +99,28 @@ impl Emitter {
         let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
             return;
         };
-        let (tool, cwd, info_account, acp_agent_id) = {
+        let (tool, cwd, info_account, acp_agent_id, info_snap) = {
             let i = rt.info.lock().unwrap();
-            (i.tool, i.cwd.clone(), i.account_id.clone(), i.acp_agent_id.clone())
+            (i.tool, i.cwd.clone(), i.account_id.clone(), i.acp_agent_id.clone(), i.clone())
         };
-        let eff_info_acc = self.hub.model_scope(tool, info_account.as_deref(), acp_agent_id.as_deref());
+        let settings = self.hub.settings.read().unwrap().clone();
+        let uses_launched = self
+            .hub
+            .agents
+            .resolve_session(&info_snap, &settings)
+            .map(|a| a.model_policy().uses_launched_account_as_scope())
+            .unwrap_or_else(|| !info_snap.agent_id().is_some_and(|id| id.is_custom_acp()));
+        let eff_info_acc = info_snap
+            .agent_id()
+            .map(|aid| self.hub.agent_model_scope(&aid, info_account.as_deref()))
+            .unwrap_or_else(|| self.hub.model_scope(tool, info_account.as_deref(), acp_agent_id.as_deref()));
+        let agent_key = super::session_command_agent_key(&info_snap);
         let cache_key = {
             let mut proc = rt.proc.lock().unwrap();
-            let launched = if tool == ToolKind::Acp {
-                eff_info_acc.clone()
-            } else {
+            let launched = if uses_launched {
                 proc.launched_account.clone()
+            } else {
+                eff_info_acc.clone()
             };
             let has_proc = proc.cmd.is_some();
             let report_acc = if has_proc {
@@ -112,7 +128,7 @@ impl Emitter {
             } else {
                 launched.or_else(|| eff_info_acc.clone())
             };
-            let key = super::command_cache_key(tool, &cwd, report_acc.as_deref());
+            let key = super::command_cache_key(&agent_key, &cwd, report_acc.as_deref());
             if !has_proc || report_acc == eff_info_acc {
                 proc.commands = list.clone();
                 proc.commands_key = (!list.is_empty()).then(|| key.clone());
@@ -170,7 +186,7 @@ impl Emitter {
         let models = self.hub.models_for(&rt);
         let m = model.to_string();
         self.hub.set_info(&self.sid, self.gen, |i| {
-            let next_effort = sanitize_effort(i.tool, Some(m.as_str()), i.effort.clone(), &models);
+            let next_effort = self.hub.sanitize_effort_for_info(i, Some(m.as_str()), i.effort.clone(), &models);
             if i.model.as_deref() == Some(m.as_str()) && i.effort == next_effort {
                 return false;
             }
@@ -195,7 +211,7 @@ impl Emitter {
             }
             applied = true;
             let next = Some(model.to_string()).filter(|m| !m.is_empty());
-            let next_effort = sanitize_effort(i.tool, next.as_deref(), i.effort.clone(), &models);
+            let next_effort = self.hub.sanitize_effort_for_info(i, next.as_deref(), i.effort.clone(), &models);
             if i.model == next && i.effort == next_effort {
                 return false;
             }
@@ -237,27 +253,46 @@ impl Emitter {
         // A process that outlives an account switch (it ends after its turn) still reports for the account it
         // started on: saved there, and kept off the session, which now belongs to another account
         // The account the launch environment was built from (`StartSpec.account_id`, `None` = the system login)
-        let (tool, current, acp_agent_id) = {
+        let (tool, current, acp_agent_id, info_snap) = {
             let i = rt.info.lock().unwrap();
-            (i.tool, i.account_id.clone(), i.acp_agent_id.clone())
+            (i.tool, i.account_id.clone(), i.acp_agent_id.clone(), i.clone())
         };
-        let launched = if tool == ToolKind::Acp {
-            self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref())
+        let agent_id = info_snap.agent_id();
+        let settings = self.hub.settings.read().unwrap().clone();
+        let uses_launched = self
+            .hub
+            .agents
+            .resolve_session(&info_snap, &settings)
+            .map(|a| a.model_policy().uses_launched_account_as_scope())
+            .unwrap_or_else(|| !agent_id.as_ref().is_some_and(|id| id.is_custom_acp()));
+        let current_scope = if let Some(ref aid) = agent_id {
+            self.hub.agent_model_scope(aid, current.as_deref())
         } else {
-            rt.proc.lock().unwrap().launched_account.clone()
+            self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref())
         };
-        let effective = if self.hub.remember_models_for(tool, launched.as_deref(), &models) {
+        let launched = if uses_launched {
+            rt.proc.lock().unwrap().launched_account.clone()
+        } else {
+            current_scope.clone()
+        };
+        let effective = if let Some(ref aid) = agent_id {
+            if self.hub.remember_agent_models(aid, launched.as_deref(), &models) {
+                models
+            } else {
+                self.hub.saved_models_for(aid, launched.as_deref()).unwrap_or(models)
+            }
+        } else if self.hub.remember_models_for(tool, launched.as_deref(), &models) {
             models
         } else {
-            // A cut-short Cursor list: the account's saved one stays in effect
-            self.hub.saved_models(tool, launched.as_deref()).filter(|_| tool == ToolKind::Cursor).unwrap_or(models)
+            // An empty or truncated model list keeps the saved list in effect.
+            self.hub.saved_models(tool, launched.as_deref()).unwrap_or(models)
         };
         rt.proc.lock().unwrap().models = SessionModels { account: launched.clone(), list: effective.clone() };
-        if self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref()) != launched {
+        if current_scope != launched {
             return;
         }
         self.hub.set_info(&self.sid, self.gen, |i| {
-            let next_effort = sanitize_effort(i.tool, i.model.as_deref(), i.effort.clone(), &effective);
+            let next_effort = self.hub.sanitize_effort_for_info(i, i.model.as_deref(), i.effort.clone(), &effective);
             if i.effort == next_effort {
                 return false;
             }
@@ -266,22 +301,54 @@ impl Emitter {
         });
     }
 
-    /// Models reported by an OpenCode ACP session (`session/new`, `session/load`, `session/resume`):
-    /// OpenCode only includes the `effort` config option for the active model, so preserve previously cached
-    /// `efforts` on all other models while keeping `active_model`'s efforts authoritative.
-    pub fn opencode_models(&self, mut models: Vec<ModelOption>, active_model: Option<&str>, preserve_default_first: bool) {
+    /// Merge a reported session model list with previously cached per-model `efforts`.
+    ///
+    /// Used by `configOptions`-based ACP sessions whose `session/new` / `load` / `resume` payload only
+    /// includes thinking-effort options for the currently active model: preserves cached `efforts` on
+    /// inactive models, keeps `active_model`'s efforts authoritative, invokes any agent-specific
+    /// `on_session_models_open` hook, and only sanitizes `i.effort` when `i.model == active_model`.
+    pub fn merge_models_with_cached_efforts(
+        &self,
+        mut models: Vec<ModelOption>,
+        active_model: Option<&str>,
+        preserve_default_first: bool,
+    ) {
         let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
             return;
+        };
+        let info_snap = rt.info.lock().unwrap().clone();
+        let agent_id = info_snap.agent_id();
+        let settings = self.hub.settings.read().unwrap().clone();
+        let agent = self.hub.agents.resolve_session(&info_snap, &settings);
+        let uses_launched = agent
+            .as_ref()
+            .map(|a| a.model_policy().uses_launched_account_as_scope())
+            .unwrap_or_else(|| !agent_id.as_ref().is_some_and(|id| id.is_custom_acp()));
+        let current_scope = if let Some(ref aid) = agent_id {
+            self.hub.agent_model_scope(aid, info_snap.account_id.as_deref())
+        } else {
+            self.hub.model_scope(
+                info_snap.tool,
+                info_snap.account_id.as_deref(),
+                info_snap.acp_agent_id.as_deref(),
+            )
         };
         let (launched, proc_prev) = {
             let proc = rt.proc.lock().unwrap();
-            (proc.launched_account.clone(), proc.models.list.clone())
+            let scope = if uses_launched {
+                proc.launched_account.clone()
+            } else {
+                current_scope.clone()
+            };
+            (scope, proc.models.list.clone())
         };
-        let (tool, current) = {
-            let i = rt.info.lock().unwrap();
-            (i.tool, i.account_id.clone())
+        let saved_prev = if let Some(ref aid) = agent_id {
+            self.hub.saved_models_for(aid, launched.as_deref()).unwrap_or_default()
+        } else {
+            self.hub
+                .saved_models(info_snap.tool, launched.as_deref())
+                .unwrap_or_default()
         };
-        let saved_prev = self.hub.saved_models(tool, launched.as_deref()).unwrap_or_default();
         if preserve_default_first {
             if let Some(default_id) = saved_prev.first().map(|m| m.id.as_str()) {
                 if let Some(pos) = models.iter().position(|m| m.id == default_id) {
@@ -307,88 +374,33 @@ impl Emitter {
                 }
             }
         }
-        self.hub.remember_models_for(tool, launched.as_deref(), &models);
-        let needs_sweep = models.len() > 1 && self.hub.opencode_needs_background_sweep();
+        if let Some(ref aid) = agent_id {
+            self.hub.remember_agent_models(aid, launched.as_deref(), &models);
+        } else {
+            self.hub
+                .remember_models_for(info_snap.tool, launched.as_deref(), &models);
+        }
         rt.proc.lock().unwrap().models = SessionModels {
             account: launched.clone(),
             list: models.clone(),
         };
-        if needs_sweep {
-            // A live session only learns the active model's efforts; sweep the rest once in the background.
-            self.hub.discover_opencode_models_bg(launched.clone());
-        }
-        if self.hub.model_account(tool, current.as_deref()) != launched {
-            return;
-        }
-        // Only sanitize `i.effort` if the session's model IS the active model whose efforts were just reported;
-        // if a startup `SetModel` to another model is about to run, wait for `SetModel`'s authoritative `model_efforts`.
-        self.hub.set_info(&self.sid, self.gen, |i| {
-            if active_model.is_none() || i.model.as_deref() != active_model {
-                return false;
-            }
-            let next_effort = sanitize_effort(i.tool, i.model.as_deref(), i.effort.clone(), &models);
-            if i.effort == next_effort {
-                return false;
-            }
-            i.effort = next_effort;
-            true
-        });
-    }
-
-    /// Models reported by a `configOptions`-based generic ACP session (`session/new`, `session/load`,
-    /// `session/resume`): like OpenCode, these servers only return `thought_level` options for the
-    /// currently active model, so preserve previously cached `efforts` on all other models and only
-    /// sanitize `i.effort` when `i.model` matches `active_model` (so a pending startup `SetModel` to
-    /// a non-default model does not prematurely clear `i.effort`).
-    pub fn generic_acp_models(&self, mut models: Vec<ModelOption>, active_model: Option<&str>, preserve_default_first: bool) {
-        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
-            return;
-        };
-        let (tool, current, acp_agent_id) = {
-            let i = rt.info.lock().unwrap();
-            (i.tool, i.account_id.clone(), i.acp_agent_id.clone())
-        };
-        let launched = self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref());
-        let proc_prev = rt.proc.lock().unwrap().models.list.clone();
-        let saved_prev = self.hub.saved_models(tool, launched.as_deref()).unwrap_or_default();
-        if preserve_default_first {
-            if let Some(default_id) = saved_prev.first().map(|m| m.id.as_str()) {
-                if let Some(pos) = models.iter().position(|m| m.id == default_id) {
-                    if pos > 0 {
-                        let first = models.remove(pos);
-                        models.insert(0, first);
-                    }
-                }
+        if models.len() > 1 {
+            if let Some(agent) = agent.as_ref() {
+                agent
+                    .model_policy()
+                    .on_session_models_open(&self.hub, &rt, &info_snap, &models);
             }
         }
-        for m in &mut models {
-            if active_model == Some(m.id.as_str()) || !m.efforts.is_empty() {
-                continue;
-            }
-            if let Some(prev) = proc_prev
-                .iter()
-                .chain(saved_prev.iter())
-                .find(|p| p.id == m.id && !p.efforts.is_empty())
-            {
-                m.efforts = prev.efforts.clone();
-                if m.default_effort.is_empty() {
-                    m.default_effort = prev.default_effort.clone();
-                }
-            }
-        }
-        self.hub.remember_models_for(tool, launched.as_deref(), &models);
-        rt.proc.lock().unwrap().models = SessionModels {
-            account: launched.clone(),
-            list: models.clone(),
-        };
-        if self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref()) != launched {
+        if current_scope != launched {
             return;
         }
         self.hub.set_info(&self.sid, self.gen, |i| {
             if active_model.is_none() || i.model.as_deref() != active_model {
                 return false;
             }
-            let next_effort = sanitize_effort(i.tool, i.model.as_deref(), i.effort.clone(), &models);
+            let next_effort =
+                self.hub
+                    .sanitize_effort_for_info(i, i.model.as_deref(), i.effort.clone(), &models);
             if i.effort == next_effort {
                 return false;
             }
@@ -412,24 +424,42 @@ impl Emitter {
         let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
             return;
         };
-        let (tool, current, acp_agent_id) = {
+        let (tool, current, acp_agent_id, info_snap) = {
             let i = rt.info.lock().unwrap();
-            (i.tool, i.account_id.clone(), i.acp_agent_id.clone())
+            (i.tool, i.account_id.clone(), i.acp_agent_id.clone(), i.clone())
+        };
+        let agent_id = info_snap.agent_id();
+        let settings = self.hub.settings.read().unwrap().clone();
+        let uses_launched = self
+            .hub
+            .agents
+            .resolve_session(&info_snap, &settings)
+            .map(|a| a.model_policy().uses_launched_account_as_scope())
+            .unwrap_or_else(|| !agent_id.as_ref().is_some_and(|id| id.is_custom_acp()));
+        let current_scope = if let Some(ref aid) = agent_id {
+            self.hub.agent_model_scope(aid, current.as_deref())
+        } else {
+            self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref())
         };
         let launched = {
             let mut proc = rt.proc.lock().unwrap();
             if let Some(entry) = proc.models.list.iter_mut().find(|m| m.id == model_id) {
                 entry.efforts = efforts.clone();
             }
-            if tool == ToolKind::Acp {
-                self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref())
-            } else {
+            if uses_launched {
                 proc.launched_account.clone()
+            } else {
+                current_scope.clone()
             }
         };
-        self.hub
-            .update_model_efforts(tool, launched.as_deref(), model_id, &efforts);
-        if self.hub.model_scope(tool, current.as_deref(), acp_agent_id.as_deref()) != launched {
+        if let Some(ref aid) = agent_id {
+            self.hub
+                .update_agent_model_efforts(aid, launched.as_deref(), model_id, &efforts);
+        } else {
+            self.hub
+                .update_model_efforts(tool, launched.as_deref(), model_id, &efforts);
+        }
+        if current_scope != launched {
             return;
         }
         let models = self.hub.models_for(&rt);
@@ -437,7 +467,7 @@ impl Emitter {
             if i.model.as_deref() != Some(model_id) {
                 return false;
             }
-            let next_effort = sanitize_effort(i.tool, i.model.as_deref(), i.effort.clone(), &models);
+            let next_effort = self.hub.sanitize_effort_for_info(i, i.model.as_deref(), i.effort.clone(), &models);
             if i.effort == next_effort {
                 return false;
             }
@@ -450,8 +480,9 @@ impl Emitter {
     /// only source of the cache. The user's choices win over the reported values (they are queued to be sent);
     /// an answer for another model (a late one, after the user picked again) only fills the cache
     pub fn model_config_confirmed(&self, model: &str, options: Vec<ModelConfigOption>) {
-        if self.hub.alive(&self.sid, self.gen).is_none() { return; }
-        self.hub.save_config(model, &options);
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else { return };
+        let Some(agent_id) = rt.info.lock().unwrap().agent_id() else { return };
+        self.hub.save_config_for(&agent_id, model, &options);
         self.hub.set_info(&self.sid, self.gen, |i| {
             if i.model.as_deref().filter(|m| !m.is_empty()).map(base_model).is_some_and(|t| t != model) { return false; }
             // An old `model[k=v,…]` string: its values count as the user's, and the session keeps just the model
@@ -471,21 +502,22 @@ impl Emitter {
             i.model_config_pending = false;
             true
         });
-        self.hub.model_config_known(model, None);
+        self.hub.model_config_known_for(&agent_id, model, None);
     }
 
-    /// Cursor rejected a switch: the session goes back to the model it is on, with the values Cursor reported for
-    /// it (not merged with the session's, which were chosen for the rejected model)
+    /// Model switch was rejected: the session goes back to the model it is on, with the values reported for
+    /// it (not merged with the session's, which were chosen for the rejected model).
     /// Only while the session still names `failed`: the hub records a pick before the adapter sees it, so another
-    /// name is a newer pick on its way. Returns whether the session went back
+    /// name is a newer pick on its way. Returns whether the session went back.
     pub fn model_config_restored(&self, failed: &str, model: &str, options: Vec<ModelConfigOption>) -> bool {
-        if self.hub.alive(&self.sid, self.gen).is_none() { return false; }
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else { return false };
+        let Some(agent_id) = rt.info.lock().unwrap().agent_id() else { return false };
         // No values reported (session/new may list only the model) is not "this model has no parameters": nothing
-        // is cached, and the session shows what the cache already knows
+        // is cached, and the session shows what the cache already knows.
         let options = if options.is_empty() {
-            self.hub.stored_config(model).unwrap_or_default()
+            self.hub.stored_config_for(&agent_id, model).unwrap_or_default()
         } else {
-            self.hub.save_config(model, &options);
+            self.hub.save_config_for(&agent_id, model, &options);
             options
         };
         let mut applied = false;
@@ -497,7 +529,7 @@ impl Emitter {
             i.model_config_pending = false;
             true
         });
-        self.hub.model_config_known(model, None);
+        self.hub.model_config_known_for(&agent_id, model, None);
         applied
     }
 
@@ -970,7 +1002,7 @@ impl Hub {
                     }
                     info.status = SessionStatus::WaitingPermission;
                     changed = true;
-                    let name = display_name(&info);
+                    let name = self.display_name(&info);
                     notify = Some(if questions.is_empty() {
                         (
                             format!("{name} awaiting approval"),
@@ -1019,11 +1051,12 @@ impl Hub {
                         .unwrap_or(info.cwd.as_str());
                     let model = info.model.as_deref().unwrap_or("");
                     let ext_id = info.external_id.as_deref().unwrap_or("");
-                    let usage_tool = if info.tool == ToolKind::Acp {
-                        crate::acp_agents::usage_tool_key(info.acp_agent_id.as_deref())
-                    } else {
-                        info.tool.as_str().to_string()
-                    };
+                    let settings = self.settings.read().unwrap().clone();
+                    let usage_tool = self
+                        .agents
+                        .resolve_session(&info, &settings)
+                        .map(|a| a.usage_bucket_key())
+                        .unwrap_or_else(|| info.session_kind_str());
                     let _ = self
                         .store
                         .log_usage(sid, &usage_tool, ts, usage, proj_cwd, model, ext_id);
@@ -1064,7 +1097,7 @@ impl Hub {
                 // Doesn't block the turn, so no pending or status change; only tell the user someone is waiting
                 EventBody::AsyncQuestion { questions, .. } if info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()) => {
                     if let Some(q) = questions.first() {
-                        let name = display_name(&info);
+                        let name = self.display_name(&info);
                         notify = Some((
                             format!("{name} is waiting for your answer"),
                             Some(ErrorDetail::new("notify.waitingAnswer").param("name", name)),
@@ -1101,7 +1134,7 @@ impl Hub {
                         Some("interrupted" | "cancelled") => ("interrupted", "notify.turnInterrupted", "notify.turnInterruptedTitled"),
                         _ => ("replied", "notify.turnDone", "notify.turnDoneTitled"),
                     };
-                    let name = display_name(&info);
+                    let name = self.display_name(&info);
                     let (title, title_detail) = if info.title.trim().is_empty() {
                         (
                             format!("{name} {what}"),
@@ -1439,7 +1472,7 @@ impl Hub {
         Ok(Some(info))
     }
 
-    pub(super) fn persist_info_best_effort(&self, rt: &SessionRt, f: impl FnOnce(&mut SessionInfo) -> bool) -> Option<SessionInfo> {
+    pub(crate) fn persist_info_best_effort(&self, rt: &SessionRt, f: impl FnOnce(&mut SessionInfo) -> bool) -> Option<SessionInfo> {
         let _persist = rt.persist_lock.lock().unwrap();
         if rt.deleted.load(Ordering::Acquire) {
             return None;
@@ -1459,7 +1492,7 @@ impl Hub {
     }
 
     /// set_info for the hub's own changes, which don't belong to one process
-    pub(super) fn set_info_any(&self, rt: &SessionRt, f: impl FnOnce(&mut SessionInfo) -> bool) {
+    pub(crate) fn set_info_any(&self, rt: &SessionRt, f: impl FnOnce(&mut SessionInfo) -> bool) {
         let _ = self.persist_info_best_effort(rt, f);
     }
 
@@ -1594,7 +1627,7 @@ fn pending_detail(input: &Value) -> Option<(String, &'static str)> {
         Value::Array(a) => Some(a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")),
         _ => None,
     };
-    if let Some(c) = cmd.map(|c| crate::adapters::codex::strip_shell_wrapper(c.trim())).filter(|c| !c.trim().is_empty()) {
+    if let Some(c) = cmd.map(|c| crate::util::strip_shell_wrapper(c.trim())).filter(|c| !c.trim().is_empty()) {
         return Some((truncate(c.trim(), 300), "command"));
     }
     let first = |keys: &[&str]| keys.iter().find_map(|k| input[*k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string));

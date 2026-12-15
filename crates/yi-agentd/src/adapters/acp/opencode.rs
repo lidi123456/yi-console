@@ -1,6 +1,6 @@
 //! OpenCode-specific ACP helpers (`opencode acp`) and local SQLite database path resolution.
 
-use super::{prompt_usage, Pending, State};
+use super::{load_session, new_session, prompt_usage, resume_session, Pending, State, ToolState};
 use crate::hub::Emitter;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -22,8 +22,7 @@ pub(super) struct OpencodeState {
     pub(super) config_model: bool,
     /// Thinking effort chosen in Yi Console (`None` = use OpenCode's default variant).
     pub(super) effort: Option<String>,
-    /// Reset OpenCode's `effort` option back to its `"default"` sentinel once the session settles
-    /// (when the user explicitly cleared effort or resumed a session whose saved variant differs).
+    /// Reset OpenCode's `effort` option back to its `"default"` sentinel once the session settles.
     pub(super) reset_effort: bool,
     /// ACP `configId` for OpenCode's effort option (usually `"effort"`).
     pub(super) effort_config_id: String,
@@ -33,8 +32,7 @@ pub(super) struct OpencodeState {
     pub(super) effort_default: Option<String>,
     /// Raw ACP `currentValue` of OpenCode's effort option (`Some("default")`, `Some("high")`, or `None`).
     pub(super) effort_current: Option<String>,
-    /// In-flight `Pending::SetEffort`: `(target_hub_effort, prev_raw_current)` so errors roll back only
-    /// when no newer user pick superseded it and restore OpenCode's last confirmed effort.
+    /// In-flight `Pending::SetEffort`: `(target_hub_effort, prev_raw_current)`.
     pub(super) effort_inflight: Option<(Option<String>, Option<String>)>,
     /// Latest USD cost reported by `usage_update` (cumulative across the session in OpenCode v2).
     pub(super) seen_cost_usd: f64,
@@ -43,8 +41,6 @@ pub(super) struct OpencodeState {
 }
 
 impl OpencodeState {
-    /// Clear per-model effort options when a `SetModel` response omits `configOptions` (e.g. OpenCode v1)
-    /// so the previous model's capabilities never leak onto the newly selected model.
     pub(super) fn clear_effort_options(&mut self) {
         self.effort_levels.clear();
         self.effort_default = None;
@@ -52,7 +48,6 @@ impl OpencodeState {
     }
 }
 
-/// Convert OpenCode's raw ACP `effort.currentValue` into Yi Console's Hub effort (`None` = Default).
 pub(super) fn opencode_raw_to_hub_effort(raw: Option<&str>, default_val: Option<&str>) -> Option<String> {
     let val = raw.filter(|s| !s.is_empty())?;
     if val.eq_ignore_ascii_case("default") || default_val.is_some_and(|d| d == val) {
@@ -62,7 +57,6 @@ pub(super) fn opencode_raw_to_hub_effort(raw: Option<&str>, default_val: Option<
     }
 }
 
-/// Extract the active model id from OpenCode's ACP `configOptions` (`id == "model"` or `category == "model"`).
 pub(crate) fn opencode_config_model_id(v: &Value) -> Option<String> {
     v["configOptions"].as_array()?.iter().find_map(|o| {
         if o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model") {
@@ -76,9 +70,6 @@ pub(crate) fn opencode_config_model_id(v: &Value) -> Option<String> {
     })
 }
 
-/// Extract OpenCode's thinking effort option from ACP `configOptions` (`category == "thought_level"` or `id == "effort"`).
-/// Strips OpenCode's `"default"` sentinel out of `levels` (recording it in `default_value`) because Yi Console's
-/// picker already prepends its own Default choice (`""`).
 pub(crate) fn opencode_effort_option(v: &Value) -> Option<OpencodeEffortOption> {
     let opt = v["configOptions"].as_array()?.iter().find(|o| {
         o["category"].as_str() == Some("thought_level") || o["id"].as_str() == Some("effort")
@@ -121,30 +112,25 @@ pub(crate) fn opencode_effort_option(v: &Value) -> Option<OpencodeEffortOption> 
     })
 }
 
-/// Update OpenCode's tracked effort levels and current value from an ACP frame carrying `configOptions`.
-/// Returns `true` when `configOptions` was present in `v` (so absence of an effort option means the
-/// active model has no configurable effort levels).
-pub(super) fn read_opencode_effort(st: &mut State, v: &Value) -> bool {
+pub(super) fn read_opencode_effort(oc: &mut OpencodeState, v: &Value) -> bool {
     if !v["configOptions"].is_array() {
         return false;
     }
     if let Some(opt) = opencode_effort_option(v) {
-        st.opencode.effort_config_id = opt.config_id;
-        st.opencode.effort_levels = opt.levels;
-        st.opencode.effort_default = opt.default_value;
-        st.opencode.effort_current = opt.current;
+        oc.effort_config_id = opt.config_id;
+        oc.effort_levels = opt.levels;
+        oc.effort_default = opt.default_value;
+        oc.effort_current = opt.current;
     } else {
-        st.opencode.effort_levels.clear();
-        st.opencode.effort_default = None;
-        st.opencode.effort_current = None;
+        oc.effort_levels.clear();
+        oc.effort_default = None;
+        oc.effort_current = None;
     }
     true
 }
 
-/// Send OpenCode's `session/set_config_option` for the desired thinking effort (or reset to `"default"`)
-/// once no model/effort switch is in flight.
-pub(super) fn next_opencode_effort(st: &mut State) -> Option<Value> {
-    if !st.opencode.enabled
+pub(super) fn next_opencode_effort(oc: &mut OpencodeState, st: &mut State) -> Option<Value> {
+    if !oc.enabled
         || st.loading
         || st.session_id.is_none()
         || st.switching.is_some()
@@ -155,35 +141,35 @@ pub(super) fn next_opencode_effort(st: &mut State) -> Option<Value> {
     {
         return None;
     }
-    let config_id = if st.opencode.effort_config_id.is_empty() {
+    let config_id = if oc.effort_config_id.is_empty() {
         "effort"
     } else {
-        st.opencode.effort_config_id.as_str()
+        oc.effort_config_id.as_str()
     };
-    if let Some(want) = st.opencode.effort.clone() {
-        if st.opencode.effort_current.as_deref() == Some(want.as_str())
-            || !st.opencode.effort_levels.iter().any(|l| l == &want)
+    if let Some(want) = oc.effort.clone() {
+        if oc.effort_current.as_deref() == Some(want.as_str())
+            || !oc.effort_levels.iter().any(|l| l == &want)
         {
             return None;
         }
-        let prev = st.opencode.effort_current.clone();
-        st.opencode.effort_inflight = Some((Some(want.clone()), prev));
-        st.opencode.effort_current = Some(want.clone());
+        let prev = oc.effort_current.clone();
+        oc.effort_inflight = Some((Some(want.clone()), prev));
+        oc.effort_current = Some(want.clone());
         return Some(st.req(
             Pending::SetEffort,
             "session/set_config_option",
             json!({"sessionId": st.session_id, "configId": config_id, "value": want}),
         ));
     }
-    if st.opencode.reset_effort {
-        st.opencode.reset_effort = false;
-        let def = st.opencode.effort_default.clone()?;
-        if st.opencode.effort_current.as_deref() == Some(def.as_str()) {
+    if oc.reset_effort {
+        oc.reset_effort = false;
+        let def = oc.effort_default.clone()?;
+        if oc.effort_current.as_deref() == Some(def.as_str()) {
             return None;
         }
-        let prev = st.opencode.effort_current.clone();
-        st.opencode.effort_inflight = Some((None, prev));
-        st.opencode.effort_current = Some(def.clone());
+        let prev = oc.effort_current.clone();
+        oc.effort_inflight = Some((None, prev));
+        oc.effort_current = Some(def.clone());
         return Some(st.req(
             Pending::SetEffort,
             "session/set_config_option",
@@ -193,33 +179,29 @@ pub(super) fn next_opencode_effort(st: &mut State) -> Option<Value> {
     None
 }
 
-/// Handle a rejected OpenCode `Pending::SetEffort`: restore the last confirmed raw value, and if no newer
-/// user pick superseded this request, roll back both adapter state and Hub/SQLite `SessionInfo.effort`.
-pub(super) fn handle_opencode_effort_error(st: &mut State, em: &Emitter, msg: String) {
-    let Some((failed_target, prev_raw)) = st.opencode.effort_inflight.take() else {
-        st.opencode.effort = None;
-        st.opencode.reset_effort = false;
-        st.opencode.effort_current = None;
+pub(super) fn handle_opencode_effort_error(oc: &mut OpencodeState, em: &Emitter, msg: String) {
+    let Some((failed_target, prev_raw)) = oc.effort_inflight.take() else {
+        oc.effort = None;
+        oc.reset_effort = false;
+        oc.effort_current = None;
         em.event(EventBody::error_coded(
             ErrorDetail::new("model.effortFailed").param("cause", msg.clone()),
             format!("Failed to set thinking level: {msg}"),
         ));
         return;
     };
-    st.opencode.effort_current = prev_raw.clone();
-    let still_matches = match (&failed_target, &st.opencode.effort, st.opencode.reset_effort) {
+    oc.effort_current = prev_raw.clone();
+    let still_matches = match (&failed_target, &oc.effort, oc.reset_effort) {
         (Some(t), Some(cur), false) => t == cur,
         (None, None, _) => true,
         _ => false,
     };
-    // A newer effort pick already arrived while this request was in flight: leave it intact so
-    // `next_opencode_effort` immediately sends it without clobbering Hub or flashing a stale error.
     if !still_matches {
         return;
     }
-    let actual_hub = opencode_raw_to_hub_effort(prev_raw.as_deref(), st.opencode.effort_default.as_deref());
-    st.opencode.effort = actual_hub.clone();
-    st.opencode.reset_effort = false;
+    let actual_hub = opencode_raw_to_hub_effort(prev_raw.as_deref(), oc.effort_default.as_deref());
+    oc.effort = actual_hub.clone();
+    oc.reset_effort = false;
     em.effort_replaced(failed_target.as_deref(), actual_hub.as_deref());
     em.event(EventBody::error_coded(
         ErrorDetail::new("model.effortFailed").param("cause", msg.clone()),
@@ -227,7 +209,6 @@ pub(super) fn handle_opencode_effort_error(st: &mut State, em: &Emitter, msg: St
     ));
 }
 
-/// Extract `(plan_mode, base_mode)` from ACP `configOptions` (`id == "mode"` or `category == "mode"`).
 pub(super) fn opencode_config_modes(r: &Value) -> (Option<String>, Option<String>) {
     let Some(opt) = r["configOptions"].as_array().and_then(|arr| {
         arr.iter()
@@ -254,10 +235,12 @@ pub(super) fn opencode_config_modes(r: &Value) -> (Option<String>, Option<String
     (plan, base)
 }
 
-/// Sync model, effort, or mode changes announced by OpenCode via `config_option_update`.
-pub(super) fn apply_opencode_config_update(st: &mut State, em: &Emitter, u: &Value) {
-    // Ignore early/replayed updates while `session/new`, `session/load`, or `session/resume` is still in flight;
-    // the session response handler converges model, effort, and mode once the session is attached.
+pub(super) fn apply_opencode_config_update(
+    oc: &mut OpencodeState,
+    st: &mut State,
+    em: &Emitter,
+    u: &Value,
+) {
     if st.loading || st.session_id.is_none() {
         return;
     }
@@ -265,23 +248,22 @@ pub(super) fn apply_opencode_config_update(st: &mut State, em: &Emitter, u: &Val
         return;
     };
     let switching = st.switching.is_some() || st.queued_model.is_some();
-    let has_config = if !switching && st.opencode.effort_inflight.is_none() {
-        read_opencode_effort(st, u)
+    let has_config = if !switching && oc.effort_inflight.is_none() {
+        read_opencode_effort(oc, u)
     } else {
         false
     };
     let active_model = opencode_config_model_id(u).or_else(|| st.model_current.clone());
     if has_config && !switching {
         if let Some(model) = active_model.as_deref() {
-            em.model_efforts(model, st.opencode.effort_levels.clone());
+            em.model_efforts(model, oc.effort_levels.clone());
         }
-        if st
-            .opencode
+        if oc
             .effort
             .as_deref()
-            .is_some_and(|e| !st.opencode.effort_levels.iter().any(|l| l == e))
+            .is_some_and(|e| !oc.effort_levels.iter().any(|l| l == e))
         {
-            st.opencode.effort = None;
+            oc.effort = None;
         }
     }
     for opt in arr {
@@ -305,10 +287,7 @@ pub(super) fn apply_opencode_config_update(st: &mut State, em: &Emitter, u: &Val
     }
 }
 
-/// Track USD cost updates from OpenCode's ACP `usage_update` notifications.
-/// During `session/load` / `session/resume` (`st.loading == true`), only advance the watermark
-/// so replayed cumulative session cost is never double-counted into the next turn.
-pub(super) fn opencode_usage_update(st: &mut State, u: &Value) {
+pub(super) fn opencode_usage_update(oc: &mut OpencodeState, st: &State, u: &Value) {
     let currency = u["cost"]["currency"].as_str().unwrap_or("").trim();
     if !currency.eq_ignore_ascii_case("USD") {
         return;
@@ -317,16 +296,15 @@ pub(super) fn opencode_usage_update(st: &mut State, u: &Value) {
         return;
     };
     if st.loading {
-        st.opencode.seen_cost_usd = st.opencode.seen_cost_usd.max(amount);
+        oc.seen_cost_usd = oc.seen_cost_usd.max(amount);
         return;
     }
-    if amount > st.opencode.seen_cost_usd {
-        st.opencode.turn_cost_usd += amount - st.opencode.seen_cost_usd;
-        st.opencode.seen_cost_usd = amount;
+    if amount > oc.seen_cost_usd {
+        oc.turn_cost_usd += amount - oc.seen_cost_usd;
+        oc.seen_cost_usd = amount;
     }
 }
 
-/// Read the cumulative USD cost already recorded for `session_id` in OpenCode's local SQLite DB.
 pub(super) fn read_opencode_session_cost(db_path: &std::path::Path, session_id: &str) -> Option<f64> {
     use rusqlite::{Connection, OpenFlags};
     if session_id.is_empty() || !db_path.is_file() {
@@ -392,29 +370,30 @@ pub(super) fn read_opencode_session_cost(db_path: &std::path::Path, session_id: 
     None
 }
 
-/// Initialize OpenCode's cumulative USD cost watermark from an explicit SQLite DB path after resuming a session.
-pub(super) fn seed_opencode_usage_from_db(st: &mut State, db_path: &std::path::Path) {
-    st.opencode.turn_cost_usd = 0.0;
+pub(super) fn seed_opencode_usage_from_db(
+    oc: &mut OpencodeState,
+    st: &State,
+    db_path: &std::path::Path,
+) {
+    oc.turn_cost_usd = 0.0;
     let Some(sid) = st.session_id.as_deref() else {
         return;
     };
     if let Some(cost) = read_opencode_session_cost(db_path, sid) {
-        st.opencode.seen_cost_usd = st.opencode.seen_cost_usd.max(cost);
+        oc.seen_cost_usd = oc.seen_cost_usd.max(cost);
     }
 }
 
-/// Initialize OpenCode's cumulative USD cost watermark from the host's `opencode.db` on `session/load` or `session/resume`.
-pub(super) fn seed_opencode_usage(st: &mut State) {
-    st.opencode.turn_cost_usd = 0.0;
+pub(super) fn seed_opencode_usage(oc: &mut OpencodeState, st: &State) {
+    oc.turn_cost_usd = 0.0;
     let Some(db) = opencode_db_path() else {
         return;
     };
-    seed_opencode_usage_from_db(st, &db);
+    seed_opencode_usage_from_db(oc, st, &db);
 }
 
-/// Combine ACP `session/prompt` result `usage` with any incremental USD cost tracked during the turn.
-pub(super) fn take_opencode_prompt_usage(st: &mut State, r: &Value) -> Option<Usage> {
-    let cost = std::mem::take(&mut st.opencode.turn_cost_usd);
+pub(super) fn take_opencode_prompt_usage(oc: &mut OpencodeState, r: &Value) -> Option<Usage> {
+    let cost = std::mem::take(&mut oc.turn_cost_usd);
     let mut usage = prompt_usage(&r["usage"]).unwrap_or_default();
     if cost > 0.0 {
         usage.cost_usd = cost;
@@ -428,14 +407,11 @@ pub(super) fn take_opencode_prompt_usage(st: &mut State, r: &Value) -> Option<Us
         .then_some(usage)
 }
 
-/// OpenCode shell results place the process exit code in `rawOutput.metadata.exit`.
-/// Append `exit code: N` on non-zero exits so the timeline highlights failed commands.
 pub(super) fn opencode_exit_suffix(u: &Value) -> Option<String> {
     let code = u["rawOutput"]["metadata"]["exit"].as_i64()?;
     (code != 0).then(|| format!("exit code: {code}"))
 }
 
-/// Candidate paths for OpenCode's local SQLite database (`opencode.db`), in priority order.
 pub fn opencode_db_candidates_with_home(
     host_home: &std::path::Path,
     opencode_db_env: Option<&str>,
@@ -471,7 +447,6 @@ pub fn opencode_db_candidates_with_home(
     out
 }
 
-/// Locate the active OpenCode SQLite database file on disk, if present.
 pub fn opencode_db_path() -> Option<PathBuf> {
     let home = crate::paths::home();
     let db_env = std::env::var("OPENCODE_DB").ok();
@@ -485,4 +460,269 @@ pub fn opencode_db_path() -> Option<PathBuf> {
     )
     .into_iter()
     .find(|p| p.is_file())
+}
+
+/// OpenCode (`opencode acp`) ACP dialect owning all OpenCode-specific state.
+pub struct OpencodeDialect {
+    pub(super) state: OpencodeState,
+}
+
+impl Default for OpencodeDialect {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpencodeDialect {
+    pub fn new() -> Self {
+        Self {
+            state: OpencodeState {
+                enabled: true,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl super::dialect::AcpDialect for OpencodeDialect {
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    #[cfg(test)]
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn launch_env(
+        &self,
+        spec: &crate::adapters::StartSpec,
+        env: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        if spec.permission_mode == "bypass" {
+            env.entry("OPENCODE_PERMISSION".into())
+                .or_insert_with(|| r#"{"*":"allow"}"#.into());
+        }
+    }
+
+    fn display_name<'a>(&self, _spec: &'a crate::adapters::StartSpec) -> &'a str {
+        "opencode"
+    }
+
+    fn init_state(&mut self, _st: &mut State, spec: &crate::adapters::StartSpec) {
+        self.state.enabled = true;
+        self.state.effort = spec.effort.clone().filter(|e| !e.is_empty());
+        self.state.reset_effort =
+            spec.resume.is_some() && spec.effort.as_deref().map_or(true, str::is_empty);
+    }
+
+    fn open_session_request(
+        &mut self,
+        st: &mut State,
+        spec: &crate::adapters::StartSpec,
+        _em: &Emitter,
+    ) -> Value {
+        let mcp = spec.mcp_servers.clone();
+        match &spec.resume {
+            Some(sid) if !spec.replay && st.can_resume => resume_session(st, spec, mcp, sid),
+            Some(sid) => load_session(st, spec, mcp, sid),
+            None => new_session(st, spec, mcp),
+        }
+    }
+
+    fn build_model_set(&self, st: &mut State, sid: &str, model: &str) -> Value {
+        if self.state.config_model {
+            st.req(
+                Pending::SetModel,
+                "session/set_config_option",
+                json!({"sessionId": sid, "configId": "model", "value": model}),
+            )
+        } else {
+            st.req(
+                Pending::SetModel,
+                "session/set_model",
+                json!({"sessionId": sid, "modelId": model}),
+            )
+        }
+    }
+
+    fn drain_outbound(&mut self, st: &mut State) -> Vec<Value> {
+        next_opencode_effort(&mut self.state, st).into_iter().collect()
+    }
+
+    fn on_set_effort(&mut self, st: &mut State, effort: String) -> Option<Value> {
+        if effort.is_empty() {
+            self.state.effort = None;
+            self.state.reset_effort = true;
+        } else {
+            self.state.effort = Some(effort);
+            self.state.reset_effort = false;
+        }
+        next_opencode_effort(&mut self.state, st)
+    }
+
+    fn on_set_effort_error(&mut self, _st: &mut State, em: &Emitter, msg: String) {
+        handle_opencode_effort_error(&mut self.state, em, msg);
+    }
+
+    fn on_set_effort_result(&mut self, _st: &mut State, r: &Value) {
+        self.state.effort_inflight = None;
+        read_opencode_effort(&mut self.state, r);
+    }
+
+    fn on_model_switch_pre_replace(&mut self, st: &mut State, em: &Emitter, m: &str, r: &Value) {
+        if read_opencode_effort(&mut self.state, r) {
+            let ret_model = opencode_config_model_id(r);
+            let target = ret_model.as_deref().unwrap_or(m);
+            em.model_efforts(target, self.state.effort_levels.clone());
+            if st.queued_model.is_none()
+                && ret_model.as_deref().map_or(true, |ret| ret == m)
+                && self
+                    .state
+                    .effort
+                    .as_deref()
+                    .is_some_and(|e| !self.state.effort_levels.iter().any(|l| l == e))
+            {
+                self.state.effort = None;
+            }
+        } else {
+            self.state.clear_effort_options();
+        }
+    }
+
+    fn on_config_option_update(&mut self, st: &mut State, em: &Emitter, u: &Value) {
+        apply_opencode_config_update(&mut self.state, st, em, u);
+    }
+
+    fn on_usage_update(&mut self, st: &State, u: &Value, _used: Option<f64>) {
+        opencode_usage_update(&mut self.state, st, u);
+    }
+
+    fn on_tool_call_done(
+        &mut self,
+        _st: &mut State,
+        _em: &Emitter,
+        _id: &str,
+        _status: &str,
+        _command_text: bool,
+        u: &Value,
+        _t: &ToolState,
+        output: &mut String,
+        is_error: &mut bool,
+    ) -> bool {
+        if let Some(suffix) = opencode_exit_suffix(u) {
+            *is_error = true;
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&suffix);
+        }
+        false
+    }
+
+    fn login_command(&self) -> &'static str {
+        "opencode auth login"
+    }
+
+    fn allow_implicit_auth_method(&self) -> bool {
+        false
+    }
+
+    fn on_session_ready_usage(&mut self, st: &mut State, _em: &Emitter, is_new: bool) {
+        if is_new {
+            self.state.seen_cost_usd = 0.0;
+            self.state.turn_cost_usd = 0.0;
+        } else {
+            seed_opencode_usage(&mut self.state, st);
+        }
+    }
+
+    fn on_session_models(
+        &mut self,
+        st: &mut State,
+        spec: &crate::adapters::StartSpec,
+        em: &Emitter,
+        r: &Value,
+        is_new: bool,
+        out: &mut Vec<Value>,
+    ) {
+        let mut models = super::parse_models(r);
+        let has_legacy_models = r["models"]["availableModels"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        let has_config_model = r["configOptions"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|o| o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model"))
+        });
+        self.state.config_model = has_config_model && !has_legacy_models;
+        let has_config = read_opencode_effort(&mut self.state, r);
+        let mut active_model: Option<String> = None;
+        if has_config {
+            if let Some(cur_model) = opencode_config_model_id(r) {
+                if let Some(pos) = models.iter().position(|m| m.id == cur_model) {
+                    models[pos].efforts = self.state.effort_levels.clone();
+                    if is_new && pos > 0 {
+                        let active = models.remove(pos);
+                        models.insert(0, active);
+                    }
+                }
+                active_model = Some(cur_model);
+            }
+        }
+        let current = opencode_config_model_id(r)
+            .or_else(|| r["models"]["currentModelId"].as_str().map(str::to_string));
+        let want = st
+            .want_model
+            .take()
+            .or_else(|| spec.model.clone())
+            .filter(|m| !m.is_empty());
+        let listed = |m: &str| models.len() <= 1 || models.iter().any(|o| o.id == m);
+        let wanted = want.filter(|w| listed(w));
+        em.merge_models_with_cached_efforts(models, active_model.as_deref(), !is_new);
+        st.model_current = current.clone();
+        match (wanted, &current) {
+            (Some(w), c) if c.as_deref() != Some(w.as_str()) => {
+                out.push(super::set_model_with_dialect(st, self, &w))
+            }
+            (_, Some(c)) => {
+                if has_config
+                    && self
+                        .state
+                        .effort
+                        .as_deref()
+                        .is_some_and(|e| !self.state.effort_levels.iter().any(|l| l == e))
+                {
+                    self.state.effort = None;
+                }
+                em.model(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_session_modes_fallback(&mut self, st: &mut State, r: &Value) -> bool {
+        let (plan, base) = opencode_config_modes(r);
+        st.plan_mode = plan;
+        st.base_mode = base;
+        true
+    }
+
+    fn on_concurrent_prompt_done(&mut self, _st: &mut State, em: &Emitter, r: &Value) {
+        if let Some(usage) = take_opencode_prompt_usage(&mut self.state, r) {
+            em.event(EventBody::Usage { usage });
+        }
+    }
+
+    fn on_prompt_done_usage(
+        &mut self,
+        _st: &mut State,
+        _spec: &crate::adapters::StartSpec,
+        em: &Emitter,
+        r: &Value,
+    ) {
+        if let Some(usage) = take_opencode_prompt_usage(&mut self.state, r) {
+            em.event(EventBody::Usage { usage });
+        }
+    }
 }

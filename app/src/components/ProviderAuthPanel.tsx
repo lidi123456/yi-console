@@ -1,14 +1,16 @@
 // Multi-provider credential management panel inside AccountManagerModal (OpenCode and Pi).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getT, trErr, useLang } from '../i18n';
-import { errorToast, onAccountLogin, onAccountsUpdated, toast } from '../store';
+import { errorToast, onAccountLogin, onAccountsUpdated, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import {
+  agentCaps,
   TOOL_LABEL,
   type AccountLoginUpdate,
   type ProviderAuthField,
   type ProviderAuthMethod,
   type ProviderAuthSummary,
+  type ProviderAuthUiHints,
   type ProviderCatalogEntry,
   type ProviderCredentialView,
   type ToolKind,
@@ -19,6 +21,7 @@ import { openTerminal } from './SessionActions';
 import { ExportDialog, Layer, copyText } from './AccountDialogs';
 
 const tx = getT('accounts');
+const txDyn = (k: string): string => String(tx(k as never));
 
 const AVATAR_COLORS = ['#0969da', '#8250df', '#bf8700', '#1a7f37', '#cf222e', '#6e7781', '#bc4c00', '#1b7c83'];
 function avatarColor(s: string) {
@@ -47,6 +50,9 @@ export function ProviderAuthPanel({
   onLayerChange?: (open: boolean) => void;
 }) {
   const lang = useLang();
+  const hostAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
+  const agentLabel = hostAgents?.find((a) => a.id === tool)?.displayName || TOOL_LABEL[tool] || tool;
+  const caps = agentCaps(tool, hostAgents);
   const [summary, setSummary] = useState<ProviderAuthSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -74,18 +80,18 @@ export function ProviderAuthPanel({
   }, [layer]);
 
   const refreshModelsBg = useCallback(() => {
-    rpc(hostId, 'tools.models', { tool, refresh: true }).catch(() => {});
+    rpc(hostId, 'agents.models', { agent: tool, tool, refresh: true }).catch(() => {});
   }, [hostId, tool]);
 
   const load = useCallback(async () => {
     const reqId = ++reqRef.current;
     setLoading(true);
     try {
-      const res = await rpc<ProviderAuthSummary>(hostId, 'tools.accounts.providers.list', { tool });
+      const res = await rpc<ProviderAuthSummary>(hostId, 'agents.accounts.providers.list', { agent: tool, tool });
       if (!mountedRef.current || reqRef.current !== reqId) return;
       setSummary(res);
       onCountChangeRef.current?.(tool, res.credentials.length);
-      const running = (res.logins ?? []).find((j) => j.tool === tool && j.running);
+      const running = (res.logins ?? []).find((j) => (j.agent ?? j.tool) === tool && j.running);
       if (running && !loginCancelledRef.current) {
         const pid = running.providerId ?? '';
         const cat = res.catalog.find((c) => c.id === pid);
@@ -109,10 +115,10 @@ export function ProviderAuthPanel({
       if (!updatedTool || updatedTool === tool) void load();
     });
     const offLogin = onAccountLogin((h, upd) => {
-      if (h !== hostId || upd.tool !== tool) return;
+      if (h !== hostId || (upd.agent ?? upd.tool) !== tool) return;
       if (loginCancelledRef.current) {
         if (upd.running) {
-          rpc(hostId, 'tools.accounts.providers.loginCancel', { jobId: upd.jobId }).catch(() => {});
+          rpc(hostId, 'agents.accounts.providers.loginCancel', { jobId: upd.jobId }).catch(() => {});
         }
         return;
       }
@@ -153,7 +159,8 @@ export function ProviderAuthPanel({
 
   const doSwitch = (c: ProviderCredentialView) =>
     runAction(async () => {
-      const next = await rpc<ProviderAuthSummary>(hostId, 'tools.accounts.providers.switch', {
+      const next = await rpc<ProviderAuthSummary>(hostId, 'agents.accounts.providers.switch', {
+        agent: tool,
         tool,
         providerId: c.providerId,
         credentialId: c.id,
@@ -173,7 +180,8 @@ export function ProviderAuthPanel({
     });
     if (!ok) return;
     await runAction(async () => {
-      const next = await rpc<ProviderAuthSummary>(hostId, 'tools.accounts.providers.remove', {
+      const next = await rpc<ProviderAuthSummary>(hostId, 'agents.accounts.providers.remove', {
+        agent: tool,
         tool,
         providerId: c.providerId,
         credentialId: c.id,
@@ -187,7 +195,7 @@ export function ProviderAuthPanel({
 
   const doExport = () =>
     runAction(async () => {
-      const r = await rpc<{ bundle: string }>(hostId, 'tools.accounts.providers.export', { tool });
+      const r = await rpc<{ bundle: string }>(hostId, 'agents.accounts.providers.export', { agent: tool, tool });
       setLayer({ k: 'export', text: r.bundle });
     });
 
@@ -202,7 +210,8 @@ export function ProviderAuthPanel({
     setLoginJob(null);
     setLayer({ k: 'login', providerId, providerName, method, answers });
     try {
-      const upd = await rpc<AccountLoginUpdate>(hostId, 'tools.accounts.providers.loginStart', {
+      const upd = await rpc<AccountLoginUpdate>(hostId, 'agents.accounts.providers.loginStart', {
+        agent: tool,
         tool,
         providerId,
         method,
@@ -210,7 +219,7 @@ export function ProviderAuthPanel({
       });
       if (!mountedRef.current || loginReqSeqRef.current !== reqId || loginCancelledRef.current) {
         if (loginReqSeqRef.current === reqId) loginCancelledRef.current = false;
-        rpc(hostId, 'tools.accounts.providers.loginCancel', { jobId: upd.jobId }).catch(() => {});
+        rpc(hostId, 'agents.accounts.providers.loginCancel', { jobId: upd.jobId }).catch(() => {});
         return;
       }
       // Keep any fresher event (code/URL or fast failure) already received over onAccountLogin for this job.
@@ -227,12 +236,14 @@ export function ProviderAuthPanel({
 
   const credsCount = summary?.credentials.length ?? 0;
   const envVars = summary?.detectedEnvVars ?? [];
+  const uiHints = summary?.uiHints ?? undefined;
+  const emptyDesc = uiHints?.emptyDescKey ? txDyn(uiHints.emptyDescKey) : tx('providerEmptyDesc');
 
   return (
     <div className="acc2-main">
       <div className="acc2-head">
         <ToolBadge tool={tool} size={22} />
-        <h3>{TOOL_LABEL[tool]}</h3>
+        <h3>{agentLabel}</h3>
         <span className="acc-chip" title={tx('chipMultiProviderTip')}>
           {tx('chipMultiProvider')}
         </span>
@@ -264,15 +275,15 @@ export function ProviderAuthPanel({
         </div>
       )}
 
-      <div className="acc-hint">{tx('providerMultiHint', { tool: TOOL_LABEL[tool] })}</div>
+      <div className="acc-hint">{tx('providerMultiHint', { tool: agentLabel })}</div>
 
       <div className="acc2-list">
         {loading && !summary ? (
           <div className="muted small acc2-empty">…</div>
         ) : groups.length === 0 ? (
           <div className="acc2-empty">
-            <b>{tx('providerEmptyTitle', { tool: TOOL_LABEL[tool] })}</b>
-            <span className="acc-sub">{tool === 'pi' ? tx('providerEmptyDescPi') : tx('providerEmptyDesc')}</span>
+            <b>{tx('providerEmptyTitle', { tool: agentLabel })}</b>
+            <span className="acc-sub">{emptyDesc}</span>
             <div className="acc-btn-row">
               <button className="btn primary" onClick={() => setLayer({ k: 'add' })}>
                 <Icon name="plus" size={13} /> {tx('providerAdd')}
@@ -342,6 +353,9 @@ export function ProviderAuthPanel({
         <AddProviderDialog
           hostId={hostId}
           tool={tool}
+          agentLabel={agentLabel}
+          supportsMultiPerProvider={!!caps.providerMultiCredential}
+          uiHints={uiHints}
           catalog={summary?.catalog ?? []}
           presetProviderId={layer.presetProviderId}
           onClose={() => setLayer(null)}
@@ -382,6 +396,8 @@ export function ProviderAuthPanel({
         <ImportProviderDialog
           hostId={hostId}
           tool={tool}
+          agentLabel={agentLabel}
+          uiHints={uiHints}
           onClose={() => setLayer(null)}
           onDone={(next) => {
             setSummary(next);
@@ -400,6 +416,9 @@ export function ProviderAuthPanel({
 function AddProviderDialog({
   hostId,
   tool,
+  agentLabel,
+  supportsMultiPerProvider,
+  uiHints,
   catalog,
   presetProviderId,
   onClose,
@@ -410,6 +429,9 @@ function AddProviderDialog({
 }: {
   hostId: string;
   tool: ToolKind;
+  agentLabel: string;
+  supportsMultiPerProvider: boolean;
+  uiHints?: ProviderAuthUiHints;
   catalog: ProviderCatalogEntry[];
   presetProviderId?: string;
   onClose: () => void;
@@ -447,7 +469,6 @@ function AddProviderDialog({
     ? []
     : (currentEntry?.methods ?? []).filter((m) => m.kind === 'device' || m.kind === 'oauth');
   const supportsKey = isCustom || !!currentEntry?.methods.some((m) => m.kind === 'apiKey');
-  const supportsMultiPerProvider = tool === 'opencode';
   const showTerminalFallback = isCustom || (oauthMethods.length === 0 && !supportsKey);
   const oauthFields = useMemo(() => {
     const seen = new Set<string>();
@@ -476,20 +497,15 @@ function AddProviderDialog({
     }
     return Object.keys(out).length > 0 ? out : undefined;
   };
-  const cliCmd =
-    tool === 'pi'
-      ? effectiveId
-        ? `pi auth login ${effectiveId}`
-        : 'pi auth login <provider>'
-      : effectiveId
-        ? `opencode auth login ${effectiveId}`
-        : 'opencode auth login';
+  const cliBase = uiHints?.cliLoginCommand?.trim() || `${tool} auth login`;
+  const cliCmd = effectiveId ? `${cliBase} ${effectiveId}` : `${cliBase} <provider>`;
 
   const submitKey = async () => {
     if (!effectiveId || !apiKey.trim() || saving) return;
     setSaving(true);
     try {
-      const next = await rpc<ProviderAuthSummary>(hostId, 'tools.accounts.providers.saveKey', {
+      const next = await rpc<ProviderAuthSummary>(hostId, 'agents.accounts.providers.saveKey', {
+        agent: tool,
         tool,
         providerId: effectiveId,
         apiKey: apiKey.trim(),
@@ -509,7 +525,7 @@ function AddProviderDialog({
     <Layer onClose={onClose} className="prov-add-dlg">
       <div className="acc-dlg-head">
           <Icon name="plug" size={16} />
-          <h3>{tx('providerAddTitle', { tool: TOOL_LABEL[tool] })}</h3>
+          <h3>{tx('providerAddTitle', { tool: agentLabel })}</h3>
           <button type="button" className="icon-btn" title={tx('close')} onClick={onClose}>
             <Icon name="x" size={15} />
           </button>
@@ -549,7 +565,7 @@ function AddProviderDialog({
           </div>
           {isCustom && (
             <label className="prov-field">
-              <span className="small muted">{tx('providerCustomIdLabel', { tool: TOOL_LABEL[tool] })}</span>
+              <span className="small muted">{tx('providerCustomIdLabel', { tool: agentLabel })}</span>
               <input
                 className="mono"
                 value={customId}
@@ -653,7 +669,7 @@ function AddProviderDialog({
 
         {showTerminalFallback && (
           <div className="prov-term-box">
-            <div className="small muted">{tx('providerTerminalHint', { tool: TOOL_LABEL[tool] })}</div>
+            <div className="small muted">{tx('providerTerminalHint', { tool: agentLabel })}</div>
             <div className="acc-cmd">
               <code>{cliCmd}</code>
               <button type="button" className="icon-btn" title={tx('copy')} onClick={() => void copyText(cliCmd)}>
@@ -707,7 +723,7 @@ function ProviderDeviceLoginDialog({
     if (!job?.jobId || !pasteInput.trim() || sendingInput) return;
     setSendingInput(true);
     try {
-      await rpc(hostId, 'tools.accounts.loginInput', { jobId: job.jobId, input: pasteInput.trim() });
+      await rpc(hostId, 'agents.accounts.loginInput', { jobId: job.jobId, input: pasteInput.trim() });
       setPasteInput('');
     } catch (e) {
       errorToast(e);
@@ -719,7 +735,7 @@ function ProviderDeviceLoginDialog({
   const cancel = async () => {
     if (job?.running) {
       try {
-        await rpc(hostId, 'tools.accounts.providers.loginCancel', { jobId: job.jobId });
+        await rpc(hostId, 'agents.accounts.providers.loginCancel', { jobId: job.jobId });
       } catch {
         /* ignore */
       }
@@ -843,23 +859,31 @@ function ProviderDeviceLoginDialog({
 function ImportProviderDialog({
   hostId,
   tool,
+  agentLabel,
+  uiHints,
   onClose,
   onDone,
 }: {
   hostId: string;
   tool: ToolKind;
+  agentLabel: string;
+  uiHints?: ProviderAuthUiHints;
   onClose: () => void;
   onDone: (summary: ProviderAuthSummary) => void;
 }) {
   useLang();
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
+  const importPlaceholder = uiHints?.importPlaceholderKey
+    ? txDyn(uiHints.importPlaceholderKey)
+    : tx('providerImportPlaceholder');
 
   const submit = async () => {
     if (!text.trim() || busy) return;
     setBusy(true);
     try {
-      const res = await rpc<{ imported: number; summary: ProviderAuthSummary }>(hostId, 'tools.accounts.providers.import', {
+      const res = await rpc<{ imported: number; summary: ProviderAuthSummary }>(hostId, 'agents.accounts.providers.import', {
+        agent: tool,
         tool,
         bundle: text.trim(),
       });
@@ -876,7 +900,7 @@ function ImportProviderDialog({
     <Layer onClose={onClose}>
       <div className="acc-dlg-head">
         <Icon name="upload" size={16} />
-        <h3>{tx('providerImportTitle', { tool: TOOL_LABEL[tool] })}</h3>
+        <h3>{tx('providerImportTitle', { tool: agentLabel })}</h3>
         <button type="button" className="icon-btn" title={tx('close')} onClick={onClose}>
           <Icon name="x" size={15} />
         </button>
@@ -886,7 +910,7 @@ function ImportProviderDialog({
         rows={7}
         value={text}
         onChange={(e) => setText(e.target.value)}
-        placeholder={tool === 'pi' ? tx('providerImportPlaceholderPi') : tx('providerImportPlaceholder')}
+        placeholder={importPlaceholder}
       />
       <div className="acc-dlg-foot">
         <button type="button" className="btn small" onClick={onClose}>

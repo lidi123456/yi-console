@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getT, trErr, trKey, useLang } from '../i18n';
-import { hostStatus } from '../store';
+import { agentCapsOf, useStore } from '../store';
 import { rpc } from '../transport';
-import { sessionToolLabel, type DaemonSettings, type ErrorDetail, type HubEvent, type Quota, type SessionInfo, type StatusLineSettings } from '../types';
+import { sessionAgentId, sessionToolLabel, type AcpAgentInfo, type AgentInfo, type DaemonSettings, type ErrorDetail, type HubEvent, type Quota, type SessionInfo, type StatusLineSettings } from '../types';
 import { basename, fmtTokens, shortPath, STATUS_LABEL } from '../util';
 
 const t = getT('statusLine');
@@ -171,7 +171,16 @@ function lastTurnMs(events: HubEvent[]): number | null {
 
 const fmtMs = (ms: number) => (ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.floor(ms / 60_000)}m${String(Math.round((ms % 60_000) / 1000)).padStart(2, '0')}s`);
 
-function values(info: SessionInfo, events: HubEvent[], git: Git | null, quota: Quota | null, cmd: string, home?: string) {
+function values(
+  info: SessionInfo,
+  events: HubEvent[],
+  git: Git | null,
+  quota: Quota | null,
+  cmd: string,
+  home?: string,
+  acpAgents?: readonly AcpAgentInfo[],
+  agents?: readonly AgentInfo[],
+) {
   const u = info.usage;
   const tokens = u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
   const turn = lastTurnMs(events);
@@ -195,7 +204,7 @@ function values(info: SessionInfo, events: HubEvent[], git: Git | null, quota: Q
     dir: basename(info.cwd),
     cwd: shortPath(info.cwd, home),
     status: STATUS_LABEL[info.status] ?? info.status,
-    tool: sessionToolLabel(info),
+    tool: sessionToolLabel(info, acpAgents, agents),
     account: info.accountLabel ?? '',
     title: info.title,
     quota: q ? `${qLabel} ${Math.round(q.usedPercent ?? 0)}%` : '',
@@ -233,7 +242,8 @@ export function StatusLine({
   const [errState, setErrState] = useState<{ message: string; detail?: ErrorDetail | null } | null>(null);
   const [quota, setQuota] = useState<Quota | null>(null);
   const [tick, setTick] = useState(0);
-  const home = hostStatus(hostId).hello?.home;
+  const hello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
+  const home = hello?.home;
 
   useEffect(() => {
     let alive = true;
@@ -255,8 +265,8 @@ export function StatusLine({
         ? TEMPLATE_VARS.filter((k) => cfg.template.includes(`{${k}}`))
         : cfg.items;
   const wantGit = !compact && used.some((k) => GIT_KEYS.includes(k));
-  const wantQuota = !compact && used.includes('quota') && info.tool !== 'shell';
-  const wantCmd = !compact && !!cfg && (!!cfg.command.trim() || (cfg.useClaude && info.tool === 'claude'));
+  const wantQuota = !compact && used.includes('quota') && agentCapsOf(hostId, info).quota;
+  const wantCmd = !compact && !!cfg && (!!cfg.command.trim() || (cfg.useClaude && !!agentCapsOf(hostId, info).nativeStatusline));
   const needPoll = wantGit || wantCmd || wantQuota;
 
   // Refresh every 20 s (while visible), and 1 s after the session changes (turn ends, usage changes)
@@ -298,7 +308,11 @@ export function StatusLine({
 
   useEffect(() => {
     if (!wantQuota) return setQuota(null);
-    rpc<Quota>(hostId, 'tools.quota', { tool: info.tool, accountId: info.accountId ?? undefined })
+    rpc<Quota>(hostId, 'agents.quota', {
+      agent: sessionAgentId(info) ?? info.tool,
+      tool: info.tool,
+      accountId: info.accountId ?? undefined,
+    })
       .then(setQuota)
       .catch(() => setQuota(null));
     // yi-agentd caches quotas for 60 s, so refreshing every 3rd tick here is enough
@@ -307,7 +321,7 @@ export function StatusLine({
 
   if (!cfg) return null;
   if (compact && !hasConfiguredFields) return null;
-  const v = values(info, events, git, quota, cmd?.text ?? '', home);
+  const v = values(info, events, git, quota, cmd?.text ?? '', home, hello?.acpAgents, hello?.agents);
   let builtin = '';
   if (compact) {
     const fromTemplate = cfg.template.trim()

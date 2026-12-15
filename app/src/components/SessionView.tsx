@@ -10,7 +10,7 @@ import { getT, useLang } from '../i18n';
 import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
-import { normDirPath, sessionAcpAgent, sessionToolLabel, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
+import { agentCaps, isAiSession, normDirPath, sessionAcpAgent, sessionAgentId, sessionToolLabel, type QuestionAnswer, type ToolAccountsSummary, type ToolKind } from '../types';
 import { fmtUsage, isMobile, lsGet, lsSet, shortPath, STATUS_LABEL } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { openMenu } from './Overlay';
@@ -98,9 +98,10 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   if (connected) everConnectedKeyRef.current = key;
   const everConnected = everConnectedKeyRef.current === key;
   const hostKind = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.config.kind);
+  const agents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
   const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
   const acpAgent = info?.tool === 'acp' ? sessionAcpAgent(info, acpAgents) : undefined;
-  const infoToolLabel = info ? sessionToolLabel(info, acpAgents) : '';
+  const infoToolLabel = info ? sessionToolLabel(info, acpAgents, agents) : '';
   const [chatDrag, setChatDrag] = useState(false);
   const [wtMenuAnchor, setWtMenuAnchor] = useState<HTMLElement | null>(null);
   useBack(!!wtMenuAnchor, () => setWtMenuAnchor(null));
@@ -406,7 +407,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
     return s;
   }, [data.events, data.events.length]);
 
-  const hideCompactCmd = info?.tool === 'claude' || info?.tool === 'codex' || info?.tool === 'cursor' || info?.tool === 'antigravity' || info?.tool === 'pi';
+  const hostAgentsList = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
+  const infoCaps = useMemo(() => agentCaps(info, hostAgentsList), [info, hostAgentsList]);
+  const hideCompactCmd = infoCaps.compact.hideUserBubble;
   const prompts = useMemo(
     () =>
       buildPromptEntries(data.userMessages, loadedUserSeqs, hideCompactCmd, {
@@ -758,7 +761,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
           </div>
           <div className="muted small truncate">
             {infoToolLabel}
-            {supportsAccountsTool(info.tool) && (
+            {infoCaps.authMode === 'accounts' && (
               <>
                 {' · '}
                 <button
@@ -768,11 +771,12 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                   onClick={async (e) => {
                     const coords = { clientX: e.clientX, clientY: e.clientY };
                     try {
-                      const res = await rpc<{ tools: ToolAccountsSummary[] }>(hostId, 'tools.accounts.list', {
+                      const res = await rpc<{ agents?: ToolAccountsSummary[]; tools: ToolAccountsSummary[] }>(hostId, 'agents.accounts.list', {
+                        agent: sessionAgentId(info) ?? info.tool,
                         tool: info.tool,
                         checkNative: false,
                       });
-                      const accounts = res.tools?.[0]?.accounts ?? [];
+                      const accounts = (res.agents ?? res.tools)?.[0]?.accounts ?? [];
                       openMenu(coords, [
                         ...accounts.map((acc) => ({
                           label: acc.label,
@@ -791,7 +795,13 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                         {
                           label: t('manageAccounts'),
                           icon: 'key',
-                          run: () => openAccountManager({ hostId, tool: info.tool, sessionId: info.id, accountId: info.accountId }),
+                          run: () =>
+                            openAccountManager({
+                              hostId,
+                              tool: (sessionAgentId(info) ?? info.tool) as ToolKind,
+                              sessionId: info.id,
+                              accountId: info.accountId,
+                            }),
                         },
                       ]);
                     } catch (err) {
@@ -850,7 +860,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                   anchor={sideMenuAnchor}
                   onClose={() => setSideMenuAnchor(null)}
                   onOpenSideChat={(sc) => openFileInPanel(hostId, sessionId, sideTabPath(sc.id))}
-                  onCreateSideChat={(tool, acpAgentId) => void startSideChat({ hostId, parent: info, tool, acpAgentId }).catch(errorToast)}
+                  onCreateSideChat={(agent) => void startSideChat({ hostId, parent: info, agent }).catch(errorToast)}
                 />
               )}
             </>
@@ -1161,7 +1171,8 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
               {info.status === 'exited' &&
                 !!info.externalId &&
                 info.lastSeq === 0 &&
-                !['claude', 'codex', 'qoder', 'shell', 'files', 'browser'].includes(info.tool) &&
+                isAiSession(info) &&
+                !agentCaps(info, agents).history.localReadable &&
                 data.events.length === 0 && (
                   <div className="session-recover" role="status">
                     <span className="session-recover-text">

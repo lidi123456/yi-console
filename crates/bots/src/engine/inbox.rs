@@ -285,15 +285,6 @@ impl Engine {
         )
     }
 
-    fn bypass_bot_sync(tool: &str, text: &str) -> bool {
-        let trimmed = text.trim_start();
-        if tool.eq_ignore_ascii_case("codex") {
-            matches!(trimmed.split_whitespace().next(), Some("/compact" | "/review" | "/init"))
-        } else {
-            trimmed.starts_with('/')
-        }
-    }
-
     pub(super) async fn send_owner_message(
         &self,
         bot_id: &str,
@@ -313,7 +304,7 @@ impl Engine {
             )
             .into());
         };
-        let slash = Self::bypass_bot_sync(&row.config.bot.tool, &text);
+        let slash = self.backend.is_bot_slash_bypass(row.config.bot.tool.trim(), &text);
         if slash || !row.config.enabled {
             let resets_context = slash
                 && matches!(

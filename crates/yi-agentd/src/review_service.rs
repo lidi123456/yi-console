@@ -33,6 +33,7 @@ pub struct ReviewSnapshot {
     pub session_id: String,
     pub parent_session_id: Option<String>,
     pub status: SessionStatus,
+    pub agent: String,
     pub tool: ToolKind,
     pub model: Option<String>,
     pub round: u32,
@@ -598,10 +599,12 @@ pub fn get_review_snapshot(hub: &Hub, review_sid: &str) -> Result<ReviewSnapshot
             ),
         };
 
+    let agent = info.session_kind_str();
     Ok(ReviewSnapshot {
         session_id: info.id,
         parent_session_id: info.parent_id,
         status: info.status,
+        agent,
         tool: info.tool,
         model: info.model,
         round,
@@ -670,6 +673,7 @@ pub fn snapshot_to_json(snap: &ReviewSnapshot) -> Value {
         "sessionId": snap.session_id,
         "parentSessionId": snap.parent_session_id,
         "status": snap.status,
+        "agent": snap.agent,
         "tool": snap.tool.as_str(),
         "model": snap.model,
         "round": snap.round,
@@ -815,6 +819,10 @@ pub fn broadcast_review_updated(hub: &Hub, review_sid: &str, parent_sid: Option<
     );
 }
 
+fn is_ai_review_tool(tool: ToolKind) -> bool {
+    tool.has_process() && tool != ToolKind::Shell
+}
+
 /// Choose a default reviewer tool: prefer a different installed structured AI tool than the parent's,
 /// falling back to the parent's tool if it is the only available structured tool. When an explicit
 /// `permission_mode` is requested and no specific tool was given, prefer tools supporting that mode.
@@ -824,11 +832,22 @@ fn pick_reviewer_tool(
     requested: Option<ToolKind>,
     explicit_perm: Option<&str>,
 ) -> Result<ToolKind> {
-    let available: Vec<ToolKind> = crate::server::tools(hub, false)
+    let available: Vec<ToolKind> = crate::server::agents(hub, false)
         .into_iter()
-        .filter(|t| t.available && crate::mcp::supported(t.kind) && (t.kind != ToolKind::Acp || requested == Some(ToolKind::Acp)))
-        .map(|t| t.kind)
-        .collect();
+        .filter(|a| {
+            a.enabled
+                && a.available
+                && a.capabilities.structured
+                && a.capabilities.mcp
+                && (!a.custom || requested == Some(ToolKind::Acp))
+        })
+        .filter_map(|a| a.id.to_tool_pair().map(|(k, _)| k))
+        .fold(Vec::new(), |mut acc, k| {
+            if !acc.contains(&k) {
+                acc.push(k);
+            }
+            acc
+        });
     pick_reviewer_tool_from(&available, parent_tool, requested, explicit_perm)
 }
 
@@ -839,7 +858,7 @@ fn pick_reviewer_tool_from(
     explicit_perm: Option<&str>,
 ) -> Result<ToolKind> {
     if let Some(req) = requested {
-        if !crate::mcp::supported(req) {
+        if !is_ai_review_tool(req) {
             return Err(AppError::unsupported(
                 "review.toolUnsupported",
                 format!("Tool {} does not support structured code review", req.as_str()),
@@ -869,7 +888,7 @@ fn pick_reviewer_tool_from(
             return Ok(diff);
         }
         if (available.is_empty() || available.contains(&parent_tool))
-            && crate::mcp::supported(parent_tool)
+            && is_ai_review_tool(parent_tool)
             && supports(parent_tool)
         {
             return Ok(parent_tool);
@@ -881,7 +900,7 @@ fn pick_reviewer_tool_from(
     if let Some(&diff) = available.iter().find(|&&t| t != parent_tool) {
         return Ok(diff);
     }
-    if crate::mcp::supported(parent_tool) {
+    if is_ai_review_tool(parent_tool) {
         return Ok(parent_tool);
     }
     available.iter().copied().next().ok_or_else(|| {
@@ -954,18 +973,81 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let requested_tool = input.tool.or_else(|| requested_acp_id.as_ref().map(|_| ToolKind::Acp));
-    let reviewer_tool = pick_reviewer_tool(hub, parent.tool, requested_tool, explicit_perm)?;
-    let reviewer_acp_agent_id = if reviewer_tool == ToolKind::Acp {
-        requested_acp_id.or_else(|| {
-            let agents = crate::server::acp_agents(hub, false);
-            agents
+    let (reviewer_tool, reviewer_acp_agent_id) = if let Some(slug) = requested_acp_id.as_deref() {
+        let agents = crate::server::agents(hub, false);
+        let Some(target) = agents.iter().find(|a| a.custom && a.id.custom_acp_slug() == Some(slug)) else {
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "acp.agentNotFound",
+                format!("Custom ACP agent not found: {slug}"),
+            )
+            .param("name", slug)
+            .into());
+        };
+        if !target.enabled {
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "acp.agentDisabled",
+                format!("Custom ACP agent is disabled: {}", target.display_name),
+            )
+            .param("name", target.display_name.as_str())
+            .into());
+        }
+        if !target.capabilities.structured || !target.capabilities.mcp {
+            return Err(AppError::unsupported(
+                "review.toolUnsupported",
+                format!("Tool {} does not support structured code review", target.id.as_str()),
+            )
+            .param("tool", target.id.as_str())
+            .into());
+        }
+        if !target.available {
+            let avail = agents
                 .iter()
-                .find(|a| a.enabled && a.available && parent.acp_agent_id.as_deref() != Some(a.id.as_str()))
-                .or_else(|| agents.iter().find(|a| a.enabled && a.available))
-                .map(|a| a.id.clone())
-        })
+                .filter(|a| a.enabled && a.available && a.capabilities.structured && a.capabilities.mcp)
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "review.toolUnavailable",
+                format!(
+                    "Tool {} is not installed or unavailable (available: {avail})",
+                    target.id.as_str()
+                ),
+            )
+            .param("tool", target.id.as_str())
+            .param("available", avail)
+            .into());
+        }
+        (ToolKind::Acp, Some(slug.to_string()))
     } else {
-        None
+        let reviewer_tool = pick_reviewer_tool(hub, parent.tool, requested_tool, explicit_perm)?;
+        let reviewer_acp_agent_id = if reviewer_tool == ToolKind::Acp {
+            let agents = crate::server::agents(hub, false);
+            let picked = agents
+                .iter()
+                .filter(|a| a.custom && a.enabled && a.available && a.capabilities.structured && a.capabilities.mcp)
+                .find(|a| parent.acp_agent_id.as_deref() != a.id.custom_acp_slug())
+                .or_else(|| {
+                    agents
+                        .iter()
+                        .find(|a| a.custom && a.enabled && a.available && a.capabilities.structured && a.capabilities.mcp)
+                })
+                .and_then(|a| a.id.custom_acp_slug().map(str::to_string));
+            let Some(slug) = picked else {
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "review.noAvailableTool",
+                    "No available AI review tool found on this host",
+                )
+                .into());
+            };
+            Some(slug)
+        } else {
+            None
+        };
+        (reviewer_tool, reviewer_acp_agent_id)
     };
     let permission_mode = match explicit_perm {
         Some(mode) => {
@@ -1570,5 +1652,30 @@ mod tests {
             .unwrap(),
             ToolKind::Cursor
         );
+    }
+
+    #[test]
+    fn review_snapshot_preserves_custom_acp_agent_id() {
+        let snap = ReviewSnapshot {
+            session_id: "rev-1".into(),
+            parent_session_id: Some("par-1".into()),
+            status: SessionStatus::Idle,
+            agent: "acp:copilot".into(),
+            tool: ToolKind::Acp,
+            model: None,
+            round: 1,
+            prose: String::new(),
+            has_structured: false,
+            source: "none",
+            snapshot_ts: 1,
+            snapshot_seq: 0,
+            findings: vec![],
+            dispositions: HashMap::new(),
+            threads: HashMap::new(),
+            meta: None,
+        };
+        let v = snapshot_to_json(&snap);
+        assert_eq!(v["agent"], "acp:copilot");
+        assert_eq!(v["tool"], "acp");
     }
 }

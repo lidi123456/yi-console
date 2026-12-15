@@ -38,22 +38,27 @@ export interface HostSettingsCtxValue {
 const HostSettingsContext = createContext<HostSettingsCtxValue | null>(null);
 
 function normalizeSettings(v: DaemonSettings): DaemonSettings {
+  const mergedOverrides = { ...(v.tools ?? {}), ...(v.agents ?? {}) };
   return {
     ...v,
-    tools: v.tools ?? {},
+    tools: mergedOverrides,
+    agents: { ...mergedOverrides },
     statusLine: { ...DEFAULT_STATUS_LINE, ...(v.statusLine ?? {}) },
     snippets: v.snippets ?? [],
   };
 }
 
 function cleanForSend(s: DaemonSettings): DaemonSettings {
-  const tools = Object.fromEntries(
-    Object.entries(s.tools ?? {}).filter(([, v]) => v.command.trim() || v.extraArgs.length),
-  );
+  const filterOverrides = (m?: Record<string, { command: string; extraArgs: string[] }>) =>
+    Object.fromEntries(
+      Object.entries(m ?? {}).filter(([, v]) => v.command.trim() || v.extraArgs.length),
+    );
+  const tools = filterOverrides(s.tools);
+  const agents = s.agents !== undefined ? filterOverrides(s.agents) : { ...tools };
   const snippets = (s.snippets ?? [])
     .filter((x) => x.name.trim() && x.text.trim())
     .map((x) => ({ name: x.name.trim(), text: x.text }));
-  return { ...s, tools, snippets };
+  return { ...s, tools, agents, snippets };
 }
 
 export function useHostSettingsState(hostId: string, connected: boolean): HostSettingsCtxValue {
@@ -157,12 +162,19 @@ export function useHostSettingsState(hostId: string, connected: boolean): HostSe
       if (epochRef.current !== myEpoch) return false;
       try {
         const payload = cleanForSend(next);
-        const toolsChanged = forceRedetect || !sameJson(cleanForSend(prev).tools, payload.tools);
+        const cleanPrev = cleanForSend(prev);
+        const toolsChanged =
+          forceRedetect ||
+          !sameJson(cleanPrev.tools, payload.tools) ||
+          !sameJson(cleanPrev.agents, payload.agents);
         const snippetsChanged = !sameJson(prev.snippets, payload.snippets);
         const statusChanged = !sameJson(prev.statusLine, payload.statusLine);
         const res = await rpc<DaemonSettings>(myHost, 'settings.set', { ...payload });
         if (epochRef.current !== myEpoch) return false;
-        const norm = normalizeSettings({ ...payload, ...res });
+        // Replace both maps explicitly so cleared overrides (omitted empty `agents`) never resurrect from `payload`
+        const resTools = res.tools ?? {};
+        const resAgents = res.agents ?? resTools;
+        const norm = normalizeSettings({ ...payload, ...res, tools: resTools, agents: resAgents });
         savedRef.current = norm;
         setSaved(norm);
         setDraftState((cur) => {

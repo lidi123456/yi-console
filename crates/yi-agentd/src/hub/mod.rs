@@ -1,11 +1,11 @@
 //! Hub: the session manager. Holds the runtime state of every session and handles event numbering, persistence and broadcasting.
 
-mod deliver;
+pub(crate) mod deliver;
 mod emit;
 mod failover;
-mod models;
+pub(crate) mod models;
 mod rewind;
-mod terminal;
+pub(crate) mod terminal;
 mod worktree;
 #[cfg(test)]
 mod tests;
@@ -13,14 +13,13 @@ mod tests;
 pub use emit::Emitter;
 pub use worktree::{EnterWorktreeOutcome, RenameSessionMetaOpts, RenameWorktreeOpts};
 pub(crate) use deliver::{leading_slash_token, strip_handoff_prefix};
-#[cfg(test)]
-pub(crate) use terminal::{codex_owners, kiro_owned, RunRef};
+pub(crate) use terminal::{match_runs_by_pid_lock, match_runs_by_start_window, RunRef};
 
-use crate::adapters::{self, qoder_tasks, AdapterCmd, Prompt, PromptImage, StartSpec};
+use crate::adapters::{self, AdapterCmd, Prompt, PromptImage, StartSpec};
 use crate::store::Store;
 use crate::util::{now_ms, truncate};
 use anyhow::{anyhow, bail, Result};
-use models::{base_model, models_path, sanitize_effort, SessionModels};
+use models::{base_model, models_path, SessionModels};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -355,8 +354,8 @@ struct TurnRt {
     pending_enter_worktree: Option<PendingEnterWorktree>,
     /// Accounts already attempted during the current rate-limit streak (cleared on clean turn completion)
     failover_tried: Vec<String>,
-    /// Last task snapshot read from the Qoder account and tool session's own directory
-    qoder_plan: Option<(PathBuf, Vec<PlanEntry>)>,
+    /// Last task snapshot read from an agent's native on-disk task directory
+    native_plan: Option<(PathBuf, Vec<PlanEntry>)>,
     /// Monotonic checkpoint turn watermark preserved across trims
     next_checkpoint_turn: u32,
     /// Monotonic unique suffix for hidden git checkpoint refs
@@ -384,7 +383,7 @@ impl TurnRt {
             pending_failover: None,
             pending_enter_worktree: None,
             failover_tried: vec![],
-            qoder_plan: None,
+            native_plan: None,
             next_checkpoint_turn: max_checkpoint_turn,
             next_checkpoint_ref: 0,
             undo_paths: HashMap::new(),
@@ -409,7 +408,7 @@ impl TurnRt {
             pending_failover,
             pending_enter_worktree,
             failover_tried,
-            qoder_plan,
+            native_plan,
             next_checkpoint_turn,
             next_checkpoint_ref: _,
             undo_paths,
@@ -424,7 +423,7 @@ impl TurnRt {
         live_text.clear();
         live_thinking.clear();
         *interrupted = false;
-        *qoder_plan = None;
+        *native_plan = None;
         *pending_failover = None;
         *pending_enter_worktree = None;
         failover_tried.clear();
@@ -484,8 +483,8 @@ impl SubagentRecord {
 ///
 /// Strict lock hierarchy (never invert, never hold `proc` and `turn` together, never acquire `info`/`store`/`sessions`/`emit` under `proc` or `turn`):
 /// `delivery_lock -> persist_lock -> queue / info -> proc | turn | activity_push | subagents`
-struct SessionRt {
-    info: Mutex<SessionInfo>,
+pub(crate) struct SessionRt {
+    pub(crate) info: Mutex<SessionInfo>,
     proc: Mutex<ProcessRt>,
     turn: Mutex<TurnRt>,
     /// Messages queued until the current turn ends
@@ -535,7 +534,7 @@ enum ResetKind {
     ModeSwitch,
 }
 
-pub(super) fn error_detail_of(e: &anyhow::Error) -> Option<ErrorDetail> {
+pub(crate) fn error_detail_of(e: &anyhow::Error) -> Option<ErrorDetail> {
     e.chain().find_map(|c| c.downcast_ref::<AppError>()).and_then(|a| a.detail.clone())
 }
 
@@ -629,13 +628,13 @@ struct ActiveCheckpoint {
 /// One terminal-mode process run
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TermRun {
-    gen: u64,
-    start: i64,
-    end: Option<i64>,
+    pub(crate) gen: u64,
+    pub(crate) start: i64,
+    pub(crate) end: Option<i64>,
     /// Started with an existing tool session (`codex resume <id>`), so it creates none at startup
-    resumed: bool,
+    pub(crate) resumed: bool,
     /// The run's process tree as sampled while running (Kiro only)
-    pids: HashSet<u32>,
+    pub(crate) pids: HashSet<u32>,
 }
 
 /// A queued message. Its images are saved to the session's upload directory when it's queued, so the queue can be
@@ -668,33 +667,9 @@ impl Queued {
     }
 }
 
-/// Permission modes each tool actually supports (manually kept in sync with the frontend's `permModes`).
-/// auto is the tool's own automatic approval: Claude's `--permission-mode auto`, Codex's auto_review
+/// Permission modes each AI agent supports (delegated to `AgentRegistry`, the single source of truth).
 pub fn permission_modes(tool: ToolKind, mode: SessionMode) -> &'static [&'static str] {
-    use SessionMode::*;
-    use ToolKind::*;
-    match (tool, mode) {
-        (Claude, _) | (Codex, Structured) => &["default", "acceptEdits", "auto", "plan", "bypass"],
-        (Codex, Terminal) => &["default", "auto", "plan", "bypass"],
-        (Cursor | Kiro, Structured) => &["default", "acceptEdits", "plan", "bypass"],
-        (Cursor, Terminal) => &["default", "plan", "bypass"],
-        (Kiro, Terminal) => &["default", "bypass"],
-        // Qoder has no plan mode
-        (Qoder, _) => &["default", "acceptEdits", "bypass"],
-        (Codebuddy, _) => &["default", "acceptEdits", "plan", "bypass"],
-        // Antigravity's own modes (default / accept-edits / auto / plan), allow-all answers every request
-        (Antigravity, _) => &["default", "acceptEdits", "auto", "plan", "bypass"],
-        // OpenCode: ACP supports build/plan + approval modes; interactive TUI supports default / --auto
-        (Opencode, Structured) => &["default", "acceptEdits", "plan", "bypass"],
-        (Opencode, Terminal) => &["default", "bypass"],
-        // Pi: RPC mode uses our built-in extension tool_call hook for all four modes; terminal mode supports default / --tools read-only plan
-        (Pi, Structured) => &["default", "acceptEdits", "plan", "bypass"],
-        (Pi, Terminal) => &["default", "plan"],
-        // Generic custom ACP agents: chat mode only in Phase 1
-        (Acp, Structured) => &["default", "acceptEdits", "plan", "bypass"],
-        (Acp, Terminal) => &[],
-        (Shell | Files | Browser, _) => &[],
-    }
+    crate::agents::permission_modes_for_tool(tool, mode)
 }
 
 /// Resolve an inherited permission mode for a child session (review or side chat):
@@ -735,30 +710,22 @@ pub struct Hub {
     pub clients: crate::clientmcp::Clients,
     /// Daemon-hosted Bot orchestration engine & YCP v1 connector gateway
     pub bots: std::sync::OnceLock<Arc<yi_bots::Engine>>,
-    /// Each tool's most recently reported model list (persisted, used for new sessions)
+    /// Unified registry of built-in and custom ACP AI agents (also owns instance-scoped detection cache)
+    pub agents: Arc<crate::agents::AgentRegistry>,
+    /// Each agent's most recently reported model list (persisted, used for new sessions)
     tool_models: Mutex<HashMap<String, Vec<ModelOption>>>,
-    /// Each tool's most recently reported slash commands (memory only)
+    /// Each agent's most recently reported slash commands (memory only)
     tool_commands: Mutex<HashMap<String, Vec<SlashCommand>>>,
-    /// Single-flight deduplication for concurrent Codex cold-session skill probes
+    /// Single-flight deduplication for concurrent cold-session skill probes
     command_flights: Arc<CommandFlights>,
-    /// Cursor models whose cached "no parameters" was confirmed by Cursor since this daemon started (see `stored_config`)
-    config_checked: Mutex<HashSet<String>>,
-    /// Persisted flag indicating a complete OpenCode per-model effort sweep succeeded (`daemon_meta`)
-    opencode_efforts_swept: AtomicBool,
-    /// In-memory flag indicating an OpenCode stale-cache effort probe was already attempted in this daemon run
-    opencode_models_attempted: AtomicBool,
-    /// Single-flight guard for spawning background OpenCode effort probes
-    opencode_models_probing: AtomicBool,
-    /// Async single-flight lock serializing `tools.models` and background `session.models` OpenCode probes
-    opencode_probe_lock: tokio::sync::Mutex<()>,
-    /// Per-tool multi-account credential profiles & failover configuration
+    /// Per-agent multi-account credential profiles & failover configuration
     pub accounts: Arc<crate::accounts::AccountManager>,
     /// Interactive / device-auth account login manager
     pub logins: Arc<crate::account_login::LoginManager>,
     /// Monotonic generation bumped whenever a worktree branch is mutated or authoritatively synced so stale background snapshots are discarded before persisting
     worktree_sync_gen: AtomicU64,
     /// Per-`(tool, acp_agent_id, external_id)` lock serializing concurrent imports / `create(resumeId)` requests
-    import_locks: Mutex<HashMap<(ToolKind, Option<String>, String), Arc<tokio::sync::Mutex<()>>>>,
+    import_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
     pub(crate) fail_next_spec_for: AtomicBool,
     #[cfg(test)]
@@ -768,6 +735,11 @@ pub struct Hub {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateParams {
+    /// v2 agent or workspace session kind (`"claude"`, `"acp:copilot"`, `"shell"`, `"files"`, `"browser"`).
+    /// When omitted, falls back to legacy `tool` (+ optional `acp_agent_id`).
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
     pub tool: String,
     pub cwd: String,
     #[serde(default)]
@@ -870,14 +842,9 @@ pub struct CreateParams {
 impl Hub {
     pub fn new(store: Store, settings: DaemonSettings) -> Arc<Hub> {
         let (bus, _) = broadcast::channel(4096);
-        let accounts = Arc::new(crate::accounts::AccountManager::new());
-        let logins = Arc::new(crate::account_login::LoginManager::new(accounts.clone()));
-        let opencode_efforts_swept = store
-            .meta_get(models::OPENCODE_EFFORTS_SWEPT_KEY)
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some("1");
+        let agents = Arc::new(crate::agents::AgentRegistry::from_store(&store));
+        let accounts = Arc::new(crate::accounts::AccountManager::new(agents.clone()));
+        let logins = Arc::new(crate::account_login::LoginManager::new(accounts.clone(), agents.clone()));
         let hub = Arc::new(Hub {
             store,
             sessions: Mutex::new(HashMap::new()),
@@ -894,6 +861,7 @@ impl Hub {
             bot_mcp: crate::bot_mcp::BotMcp::default(),
             clients: crate::clientmcp::Clients::default(),
             bots: std::sync::OnceLock::new(),
+            agents,
             tool_models: Mutex::new(
                 std::fs::read(models_path())
                     .ok()
@@ -902,11 +870,6 @@ impl Hub {
             ),
             tool_commands: Mutex::new(HashMap::new()),
             command_flights: Arc::new(CommandFlights::default()),
-            config_checked: Mutex::new(HashSet::new()),
-            opencode_efforts_swept: AtomicBool::new(opencode_efforts_swept),
-            opencode_models_attempted: AtomicBool::new(false),
-            opencode_models_probing: AtomicBool::new(false),
-            opencode_probe_lock: tokio::sync::Mutex::new(()),
             accounts,
             logins,
             worktree_sync_gen: AtomicU64::new(0),
@@ -927,13 +890,8 @@ impl Hub {
         accounts: Arc<crate::accounts::AccountManager>,
     ) -> Arc<Hub> {
         let (bus, _) = broadcast::channel(4096);
-        let logins = Arc::new(crate::account_login::LoginManager::new(accounts.clone()));
-        let opencode_efforts_swept = store
-            .meta_get(models::OPENCODE_EFFORTS_SWEPT_KEY)
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some("1");
+        let agents = accounts.agents().clone();
+        let logins = Arc::new(crate::account_login::LoginManager::new(accounts.clone(), agents.clone()));
         let hub = Arc::new(Hub {
             store,
             sessions: Mutex::new(HashMap::new()),
@@ -950,14 +908,10 @@ impl Hub {
             bot_mcp: crate::bot_mcp::BotMcp::default(),
             clients: crate::clientmcp::Clients::default(),
             bots: std::sync::OnceLock::new(),
+            agents,
             tool_models: Mutex::new(HashMap::new()),
             tool_commands: Mutex::new(HashMap::new()),
             command_flights: Arc::new(CommandFlights::default()),
-            config_checked: Mutex::new(HashSet::new()),
-            opencode_efforts_swept: AtomicBool::new(opencode_efforts_swept),
-            opencode_models_attempted: AtomicBool::new(false),
-            opencode_models_probing: AtomicBool::new(false),
-            opencode_probe_lock: tokio::sync::Mutex::new(()),
             accounts,
             logins,
             worktree_sync_gen: AtomicU64::new(0),
@@ -986,18 +940,44 @@ impl Hub {
             .collect();
         let mut interrupted = vec![];
         let mut map = self.sessions.lock().unwrap();
+        let settings = self.settings.read().unwrap().clone();
         for mut info in list {
             info.model_config_pending = false;
-            // Sessions from before the parameter cache (or not started since) take the cached parameters; an old
-            // `model[k=v,…]` string becomes the model once its values are in them
-            if info.tool == ToolKind::Cursor && info.model_config_options.is_empty() {
-                if let Some(options) = info.model.as_deref().and_then(|m| self.cached_config(m)) {
-                    info.model_config_options = options;
-                    info.model = info.model.as_deref().map(|m| base_model(m).to_string());
+            // Sessions from before the parameter cache (or not started since) take cached parameters; an old
+            // `model[k=v,…]` string becomes the base model once its values are populated.
+            if info.model_config_options.is_empty() {
+                if let Some(agent) = self.agents.resolve_session(&info, &settings) {
+                    if agent.model_policy().supports_model_config() {
+                        if let Some(options) = info
+                            .model
+                            .as_deref()
+                            .and_then(|m| self.cached_config_for(agent.id(), m))
+                        {
+                            info.model_config_options = options;
+                            info.model = info
+                                .model
+                                .as_deref()
+                                .map(|m| agent.model_policy().normalize_model_id(m).to_string());
+                        }
+                    }
                 }
             }
-            let clean_effort = sanitize_effort(info.tool, info.model.as_deref(), info.effort.clone(),
-                &self.cached_models(info.tool, info.account_id.as_deref()));
+            let cached_list = if let Some(aid) = info.agent_id() {
+                let scope = self.agent_model_scope(&aid, info.account_id.as_deref());
+                self.saved_or_fallback_for(&aid, scope.as_deref())
+            } else {
+                self.saved_or_fallback(
+                    info.tool,
+                    self.model_scope(info.tool, info.account_id.as_deref(), info.acp_agent_id.as_deref())
+                        .as_deref(),
+                )
+            };
+            let clean_effort = self.sanitize_effort_for_info(
+                &info,
+                info.model.as_deref(),
+                info.effort.clone(),
+                &cached_list,
+            );
             if info.effort != clean_effort {
                 info.effort = clean_effort;
                 let _ = self.store.save_session(&info);
@@ -1277,7 +1257,7 @@ impl Hub {
         let rt = self.get(sid)?;
         let info = rt.info.lock().unwrap().clone();
         let is_browser_session = info.tool == ToolKind::Browser;
-        if !is_browser_session && (info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool)) {
+        if !is_browser_session && (info.mode != SessionMode::Structured || !self.session_supports_mcp(&info)) {
             return Err(AppError::unsupported("browser.chatModeOnly", "AI Browser is only supported in AI chat mode").into());
         }
         if is_browser_session {
@@ -1404,7 +1384,7 @@ impl Hub {
     pub async fn computer_use(self: &Arc<Self>, sid: &str, action: &str) -> Result<Value> {
         let rt = self.get(sid)?;
         let info = rt.info.lock().unwrap().clone();
-        if info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) {
+        if info.mode != SessionMode::Structured || !self.session_supports_mcp(&info) {
             return Err(AppError::unsupported("computerUse.chatModeOnly", "Computer Use is only supported in AI chat mode").into());
         }
         if action == "capture" {
@@ -1443,15 +1423,29 @@ impl Hub {
         for rt in list {
             let need_restart = {
                 let info = rt.info.lock().unwrap();
-                let acp_changed = info.tool == ToolKind::Acp
-                    && info.acp_agent_id.as_deref().is_some_and(|aid| {
-                        crate::acp_agents::find(old, aid) != crate::acp_agents::find(new, aid)
-                    });
+                let aid = info.agent_id();
+                let perm = info.permission_mode.as_deref().unwrap_or("default");
+                let agent_new = self.agents.resolve_session(&info, new);
+                let agent_old = self.agents.resolve_session(&info, old);
+                let agent_changed = match (&agent_old, &agent_new) {
+                    (Some(a), Some(_)) => a.settings_changed(old, new, perm),
+                    (None, None) => false,
+                    _ => true,
+                };
+                let supports_mcp = agent_new.as_ref().is_some_and(|a| a.capabilities(new).mcp);
+                let old_mcp = aid
+                    .as_ref()
+                    .map(|id| crate::mcp::selected_for_agent(old, id))
+                    .unwrap_or_default();
+                let new_mcp = aid
+                    .as_ref()
+                    .map(|id| crate::mcp::selected_for_agent(new, id))
+                    .unwrap_or_default();
                 info.mode == SessionMode::Structured
                     && matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
-                    && (crate::mcp::selected(old, info.tool) != crate::mcp::selected(new, info.tool)
-                        || (mem_toggled && crate::mcp::supported(info.tool))
-                        || acp_changed)
+                    && (old_mcp != new_mcp
+                        || (mem_toggled && supports_mcp)
+                        || agent_changed)
             };
             if need_restart {
                 rt.proc.lock().unwrap().restart_pending = true;
@@ -1459,11 +1453,12 @@ impl Hub {
         }
     }
 
-    /// Broadcast updated custom ACP agent detection status to all connected clients.
-    pub fn acp_agents_changed(&self, agents: Vec<AcpAgentInfo>) {
+    /// Broadcast updated unified AI agent detection status to all connected clients.
+    /// `server.rs` projects `EV_AGENTS_UPDATED` into legacy `EV_ACP_AGENTS_UPDATED` for v1 connections.
+    pub fn agents_changed(&self, agents: Vec<AgentInfo>) {
         let _ = self.bus.send(Arc::new(Outbound {
             session_id: None,
-            method: methods::EV_ACP_AGENTS_UPDATED,
+            method: methods::EV_AGENTS_UPDATED,
             params: json!({ "agents": agents }),
         }));
     }
@@ -1514,9 +1509,14 @@ impl Hub {
     }
 
     pub fn set_client_mcp(&self, id: &str, list: Vec<ClientMcp>) -> Result<SessionInfo> {
-        crate::clientmcp::validate(&list, &self.settings.read().unwrap())?;
+        let settings = self.settings.read().unwrap().clone();
+        crate::clientmcp::validate(&list, &settings)?;
         self.update_launch(id, |info| {
-            if !list.is_empty() && (info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool)) {
+            let supports_mcp = self
+                .agents
+                .resolve_session(info, &settings)
+                .is_some_and(|a| a.capabilities(&settings).mcp);
+            if !list.is_empty() && (info.mode != SessionMode::Structured || !supports_mcp) {
                 return Err(AppError::unsupported("clientMcp.chatModeOnly", "Client MCP can only be used in AI chat mode").into());
             }
             let changed = info.client_mcp != list;
@@ -1542,6 +1542,18 @@ impl Hub {
 
     pub fn set_bot(&self, id: &str, bot: Option<BotLink>) -> Result<SessionInfo> {
         self.update_launch(id, |info| {
+            if bot.is_some()
+                && (info.mode != SessionMode::Structured || !self.session_supports_mcp(info))
+            {
+                let name = info.session_kind_str();
+                return Err(AppError::coded(
+                    error_codes::UNSUPPORTED,
+                    "bots.toolUnsupported",
+                    format!("Bot and task sessions require an AI agent with MCP enabled: {name}"),
+                )
+                .param("tool", name.as_str())
+                .into());
+            }
             info.bot = bot;
             Ok(false)
         })
@@ -1555,42 +1567,46 @@ impl Hub {
         let rt = self.get(id)?;
         let gen = rt.proc.lock().unwrap().generation;
         let info = rt.info.lock().unwrap().clone();
-        // An open session is refreshed by its adapter. A saved session can recover its list without starting Qoder.
-        if info.tool != ToolKind::Qoder || info.mode != SessionMode::Structured || info.external_id.is_none()
-            || self.running_tx(&rt).is_some()
-        {
-            return Ok(info);
+        let settings = self.settings.read().unwrap().clone();
+        if let Some(agent) = self.agents.resolve_session(&info, &settings) {
+            agent.on_subscribe_refresh(self, &rt, gen);
         }
-        let account = self.accounts.resolve(info.tool, info.account_id.as_deref());
-        let cwd = Path::new(&info.cwd);
-        let dir = match &account {
-            Some(account) => qoder_tasks::config_dir(cwd, &account.env, &account.env_unset),
-            None => qoder_tasks::config_dir(cwd, &Default::default(), &[]),
-        };
-        self.sync_qoder_plan(id, gen, &dir);
         self.info(id)
     }
 
-    /// Return whether the native task list owns this session's plan, even if the last read needs retrying.
-    pub(super) fn sync_qoder_plan(&self, id: &str, gen: u64, config_dir: &Path) -> bool {
-        let Ok(rt) = self.get(id) else { return false };
-        let dir = {
-            let info = rt.info.lock().unwrap();
-            info.external_id
-                .as_deref()
-                .filter(|_| info.tool == ToolKind::Qoder && info.mode == SessionMode::Structured)
-                .and_then(|sid| qoder_tasks::task_dir(config_dir, sid))
+    /// Delegate native disk task-plan synchronization to the session's `AiAgent`.
+    pub(crate) fn sync_native_plan_dir(&self, id: &str, gen: u64, config_dir: &Path) -> bool {
+        let Ok(info) = self.info(id) else {
+            return false;
         };
-        let Some(dir) = dir else { return false };
+        let settings = self.settings.read().unwrap().clone();
+        let Some(agent) = self.agents.resolve_session(&info, &settings) else {
+            return false;
+        };
+        agent.sync_native_plan_dir(self, id, gen, config_dir)
+    }
+
+    /// Persist & emit a native disk-backed task-plan snapshot if changed.
+    /// Returns whether the native task list owns this session's plan, even if the last read needs retrying.
+    pub(crate) fn sync_native_plan_snapshot(
+        &self,
+        id: &str,
+        gen: u64,
+        dir: PathBuf,
+        entries: Option<Vec<PlanEntry>>,
+    ) -> bool {
+        let Ok(rt) = self.get(id) else { return false };
         let previous = {
             let turn_rt = rt.turn.lock().unwrap();
             turn_rt
-                .qoder_plan
+                .native_plan
                 .as_ref()
                 .filter(|(path, _)| *path == dir)
                 .map(|(_, entries)| entries.clone())
         };
-        let Some(entries) = qoder_tasks::read(&dir) else { return previous.is_some() };
+        let Some(entries) = entries else {
+            return previous.is_some();
+        };
         if rt.proc.lock().unwrap().generation != gen {
             return false;
         }
@@ -1602,35 +1618,100 @@ impl Hub {
             self.emit(id, gen, event);
         }
         if rt.proc.lock().unwrap().generation == gen {
-            rt.turn.lock().unwrap().qoder_plan = Some((dir, entries));
+            rt.turn.lock().unwrap().native_plan = Some((dir, entries));
         }
         true
     }
 
     pub fn create(self: &Arc<Self>, p: CreateParams) -> Result<SessionInfo> {
-        let tool = ToolKind::parse(&p.tool).ok_or_else(|| {
-            AppError::coded(
+        let raw_target = p
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(p.tool.trim());
+        let inherited_acp_slug = p
+            .acp_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                (raw_target == "acp")
+                    .then(|| {
+                        p.parent_id
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(|pid| self.info(pid).ok())
+                            .and_then(|par| par.agent_id())
+                            .and_then(|id| id.custom_acp_slug().map(str::to_string))
+                    })
+                    .flatten()
+            });
+        if raw_target == "acp" && inherited_acp_slug.is_none() {
+            return Err(AppError::coded(
                 error_codes::INVALID_PARAMS,
-                "session.unknownTool",
-                format!("Unknown tool: {}", p.tool),
-            )
-            .param("tool", p.tool.clone())
-        })?;
-        let mode = if tool == ToolKind::Shell {
-            SessionMode::Terminal
-        } else if !tool.has_process() {
-            SessionMode::Structured
-        } else {
-            p.mode.unwrap_or(SessionMode::Structured)
-        };
-        if tool == ToolKind::Acp && mode == SessionMode::Terminal {
-            return Err(AppError::unsupported(
-                "acp.terminalUnsupported",
-                "Custom ACP agents support chat mode only",
+                "acp.agentRequired",
+                "Missing custom ACP agent ID",
             )
             .into());
         }
-        let cwd = if tool == ToolKind::Browser && p.cwd.trim().is_empty() {
+        let session_kind = SessionKind::parse(raw_target, inherited_acp_slug.as_deref())
+            .map_err(|_| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "session.unknownTool",
+                    format!("Unknown tool: {raw_target}"),
+                )
+                .param("tool", raw_target)
+                .param("agent", raw_target)
+            })?;
+        let (tool, acp_agent_id) = match &session_kind {
+            SessionKind::Shell => (ToolKind::Shell, None),
+            SessionKind::Files => (ToolKind::Files, None),
+            SessionKind::Browser => (ToolKind::Browser, None),
+            SessionKind::Agent(id) => (
+                id.legacy_tool_kind_or_fallback(),
+                id.custom_acp_slug().map(str::to_string),
+            ),
+        };
+        let settings_snap = self.settings.read().unwrap().clone();
+        let (agent, acp_agent_name) = match &session_kind {
+            SessionKind::Agent(agent_id) => {
+                let resolved_agent = self.agents.resolve(agent_id, &settings_snap).ok_or_else(|| {
+                    if let Some(slug) = agent_id.custom_acp_slug() {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "acp.agentNotFound",
+                            format!("Custom ACP agent not found: {slug}"),
+                        )
+                        .param("name", slug)
+                    } else {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "session.unknownTool",
+                            format!("Unknown tool: {}", agent_id.as_str()),
+                        )
+                        .param("tool", agent_id.as_str())
+                        .param("agent", agent_id.as_str())
+                    }
+                })?;
+                let custom_name = agent_id
+                    .is_custom_acp()
+                    .then(|| resolved_agent.display_name().to_string());
+                (Some(resolved_agent), custom_name)
+            }
+            SessionKind::Shell | SessionKind::Files | SessionKind::Browser => (None, None),
+        };
+        let mode = match &session_kind {
+            SessionKind::Shell => SessionMode::Terminal,
+            SessionKind::Files | SessionKind::Browser => SessionMode::Structured,
+            SessionKind::Agent(_) => p.mode.unwrap_or(SessionMode::Structured),
+        };
+        if let Some(ref a) = agent {
+            a.validate_create(mode, &settings_snap)?;
+        }
+        let cwd = if session_kind == SessionKind::Browser && p.cwd.trim().is_empty() {
             crate::paths::home()
         } else {
             crate::paths::expand(&p.cwd)
@@ -1644,71 +1725,43 @@ impl Hub {
             .param("path", cwd.display().to_string())
             .into());
         }
+        let supports_mcp = agent
+            .as_ref()
+            .is_some_and(|a| a.capabilities(&settings_snap).mcp);
         if !p.client_mcp.is_empty() {
-            if mode != SessionMode::Structured || !crate::mcp::supported(tool) {
+            if mode != SessionMode::Structured || !supports_mcp {
                 return Err(AppError::unsupported("clientMcp.chatModeOnly", "Client MCP can only be used in AI chat mode").into());
             }
-            crate::clientmcp::validate(&p.client_mcp, &self.settings.read().unwrap())?;
+            crate::clientmcp::validate(&p.client_mcp, &settings_snap)?;
         }
-        if p.computer_use && (mode != SessionMode::Structured || !crate::mcp::supported(tool)) {
+        if p.computer_use && (mode != SessionMode::Structured || !supports_mcp) {
             return Err(AppError::unsupported("computerUse.chatModeOnly", "Computer Use is only supported in AI chat mode").into());
         }
-        if p.browser_use && (mode != SessionMode::Structured || !crate::mcp::supported(tool)) {
+        if p.browser_use && (mode != SessionMode::Structured || !supports_mcp) {
             return Err(AppError::unsupported("browser.chatModeOnly", "AI Browser is only supported in AI chat mode").into());
         }
-        let (acp_agent_id, acp_agent_name) = if tool == ToolKind::Acp {
-            let requested = p
-                .acp_agent_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    p.parent_id
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .and_then(|pid| self.info(pid).ok())
-                        .filter(|par| par.tool == ToolKind::Acp)
-                        .and_then(|par| par.acp_agent_id)
-                })
-                .ok_or_else(|| {
-                    AppError::coded(
-                        error_codes::INVALID_PARAMS,
-                        "acp.agentRequired",
-                        "Missing custom ACP agent ID",
-                    )
-                })?;
-            let settings = self.settings.read().unwrap();
-            let agent = crate::acp_agents::find(&settings, &requested).ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "acp.agentNotFound",
-                    format!("Custom ACP agent not found: {requested}"),
-                )
-                .param("name", requested.clone())
-            })?;
-            if !agent.enabled {
-                return Err(AppError::coded(
-                    error_codes::CONFLICT,
-                    "acp.agentDisabled",
-                    format!("Custom ACP agent is disabled: {}", agent.name),
-                )
-                .param("name", agent.name.clone())
-                .into());
-            }
-            (Some(agent.id.clone()), Some(agent.name.clone()))
-        } else {
-            (None, None)
-        };
+        if p.bot.is_some() && (mode != SessionMode::Structured || !supports_mcp) {
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "bots.toolUnsupported",
+                format!(
+                    "Bot and task sessions require an AI agent with MCP enabled: {}",
+                    session_kind.as_str()
+                ),
+            )
+            .param("tool", session_kind.as_str())
+            .into());
+        }
         let is_top_resume = !p.side_chat
             && p.review.is_none()
             && p.parent_id.as_deref().is_none_or(|s| s.trim().is_empty())
             && p.handoff_from.as_deref().is_none_or(|s| s.trim().is_empty());
         if is_top_resume {
             if let Some(rid) = p.resume_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let import_agent_key = session_kind.as_str().to_string();
                 if let Some(existing_id) = self
                     .imported_external_ids()
-                    .get(&(tool, acp_agent_id.clone(), rid.to_string()))
+                    .get(&(import_agent_key, rid.to_string()))
                     .cloned()
                 {
                     if let Ok(rt) = self.get(&existing_id) {
@@ -1724,12 +1777,13 @@ impl Hub {
                 }
             }
         }
-        let (account_id, account_label, target_dir) = if tool.supports_accounts() {
+        let (account_id, account_label, target_dir) = if let Some(ref ag) = agent.as_ref().filter(|a| a.accounts().is_some()) {
+            let aid_id = ag.id();
             match p.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(req_id) => {
                     let acc = self
                         .accounts
-                        .resolve_exact(tool, req_id)
+                        .resolve_exact(aid_id, req_id)
                         .ok_or_else(|| {
                             AppError::coded(
                                 error_codes::NOT_FOUND,
@@ -1739,17 +1793,17 @@ impl Hub {
                             .param("id", req_id)
                         })?;
                     if acc.isolation == AccountIsolation::HostActive {
-                        let outcome = self.accounts.activate(tool, &acc.id)?;
+                        let outcome = self.accounts.activate(aid_id, &acc.id)?;
                         if outcome.host_switched {
-                            if let Some(stored) = self.accounts.get_stored(tool, &acc.id) {
-                                self.sync_other_host_sessions(tool, None, &stored, "host_switched");
+                            if let Some(stored) = self.accounts.get_stored(aid_id, &acc.id) {
+                                self.sync_other_host_sessions(aid_id, None, &stored, "host_switched");
                             }
-                            self.publish_accounts_updated(tool, Some(acc.id.clone()));
+                            self.publish_accounts_updated(aid_id, Some(acc.id.clone()));
                         }
                     }
                     (Some(acc.id), Some(acc.label), acc.data_dir)
                 }
-                None => match self.accounts.resolve(tool, None) {
+                None => match self.accounts.resolve(aid_id, None) {
                     Some(acc) => (Some(acc.id), Some(acc.label), acc.data_dir),
                     None => (None, None, None),
                 },
@@ -1757,28 +1811,35 @@ impl Hub {
         } else {
             (None, None, None)
         };
-        if let (Some(rid), Some(aid)) = (p.resume_id.as_deref().map(str::trim).filter(|s| !s.is_empty()), &account_id) {
-            if matches!(tool, ToolKind::Codex | ToolKind::Claude | ToolKind::Qoder)
-                && target_dir.is_some()
-                && !crate::history::tool_session_exists_in(tool, rid, target_dir.as_deref())
-            {
-                let src_path = crate::history::find_tool_file_in(tool, rid, None);
-                self.accounts
-                    .copy_session_history_from_path(tool, src_path.as_deref(), aid, rid)
-                    .map_err(|e| {
-                        AppError::i18n(
-                            "account.copySessionFailed",
-                            format!("Failed to copy {} session to selected account: {e:#}", tool.as_str()),
-                        )
-                        .param("tool", tool.as_str())
-                        .param_cause("cause", error_detail_of(&e), format!("{e:#}"))
-                    })?;
+        if let (Some(rid), Some(aid), Some(ag)) = (
+            p.resume_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            &account_id,
+            agent.as_ref(),
+        ) {
+            if let Some(hist) = ag.history() {
+                if hist.supports_account_history_copy()
+                    && target_dir.is_some()
+                    && !hist.session_exists(rid, target_dir.as_deref())
+                {
+                    let src_path = hist.session_file(rid, None);
+                    self.accounts
+                        .copy_session_history_from_path(ag.id(), src_path.as_deref(), aid, rid)
+                        .map_err(|e| {
+                            AppError::i18n(
+                                "account.copySessionFailed",
+                                format!("Failed to copy {} session to selected account: {e:#}", ag.id().as_str()),
+                            )
+                            .param("tool", ag.id().as_str())
+                            .param("agent", ag.id().as_str())
+                            .param_cause("cause", error_detail_of(&e), format!("{e:#}"))
+                        })?;
+                }
             }
         }
         let side_chat = p.side_chat || (p.review.is_some() && p.parent_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
         let mut side_parent: Option<SessionInfo> = None;
         if side_chat {
-            if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell {
+            if mode != SessionMode::Structured || agent.is_none() {
                 return Err(AppError::unsupported("session.sideChatAiOnly", "Side chat is only supported in AI chat mode").into());
             }
             if let Some(pid) = p.parent_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1792,7 +1853,7 @@ impl Hub {
             }
         }
         if p.worktree {
-            if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell || side_chat || p.review.is_some() || p.parent_id.is_some() {
+            if mode != SessionMode::Structured || agent.is_none() || side_chat || p.review.is_some() || p.parent_id.is_some() {
                 return Err(AppError::unsupported(
                     "worktree.topLevelChatOnly",
                     "Only top-level AI chat sessions can use an isolated worktree",
@@ -1965,21 +2026,49 @@ impl Hub {
         } else {
             None
         };
-        // Cursor: an old `model[k=v,…]` string is split into the model and its values, so the session (and what it
-        // shows) carries only the model; the values chosen on the new session page go on top
-        let cursor = tool == ToolKind::Cursor;
-        let mut config = if cursor { p.model.as_deref().and_then(|m| self.cached_config(m)) } else { None };
+        // Dynamic model config (e.g. legacy `model[k=v,…]` strings): split into base model and cached options,
+        // then overlay explicit parameter choices from the new-session form.
+        let supports_model_config = agent
+            .as_ref()
+            .is_some_and(|a| a.model_policy().supports_model_config());
+        let mut config = if supports_model_config {
+            agent
+                .as_ref()
+                .and_then(|a| p.model.as_deref().and_then(|m| self.cached_config_for(a.id(), m)))
+        } else {
+            None
+        };
         for o in config.iter_mut().flatten() {
             if let Some(v) = p.model_config.get(&o.id).filter(|v| o.options.iter().any(|c| &c.value == *v)) {
                 o.current_value = v.clone();
             }
         }
-        let model = p.model.as_deref().map(|m| if cursor { base_model(m) } else { m }).filter(|m| !m.is_empty()).map(str::to_string);
-        let init_models = self.saved_or_fallback(
-            tool,
-            self.model_scope(tool, account_id.as_deref(), acp_agent_id.as_deref()).as_deref(),
+        let model = p
+            .model
+            .as_deref()
+            .map(|m| {
+                agent
+                    .as_ref()
+                    .map(|a| a.model_policy().normalize_model_id(m))
+                    .unwrap_or(m)
+            })
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        let init_models = if let Some(ref ag) = agent {
+            let scope = self.agent_model_scope(ag.id(), account_id.as_deref());
+            self.saved_or_fallback_for(ag.id(), scope.as_deref())
+        } else {
+            self.saved_or_fallback(
+                tool,
+                self.model_scope(tool, account_id.as_deref(), acp_agent_id.as_deref()).as_deref(),
+            )
+        };
+        let effort = self.sanitize_effort_for_agent(
+            agent.as_ref().map(|a| a.id()),
+            model.as_deref(),
+            p.effort.clone(),
+            &init_models,
         );
-        let effort = sanitize_effort(tool, model.as_deref(), p.effort.clone(), &init_models);
         let title = p
             .title
             .clone()
@@ -1988,6 +2077,7 @@ impl Hub {
             .unwrap_or_default();
         let info = SessionInfo {
             id,
+            agent: session_kind.agent_id().cloned(),
             tool,
             mode,
             cwd: cwd.display().to_string(),
@@ -2001,7 +2091,7 @@ impl Hub {
             last_seq: 0,
             pending_permissions: 0,
             usage: Usage::default(),
-            model_config_pending: cursor && mode == SessionMode::Structured && model.is_some() && config.is_none(),
+            model_config_pending: supports_model_config && mode == SessionMode::Structured && model.is_some() && config.is_none(),
             model_config_options: config.unwrap_or_default(),
             model,
             command: p.command.clone(),
@@ -2009,7 +2099,13 @@ impl Hub {
             permission_mode: p
                 .permission_mode
                 .clone()
-                .filter(|m| permission_modes(tool, mode).contains(&m.as_str())),
+                .filter(|m| {
+                    agent
+                        .as_ref()
+                        .map(|a| a.permission_modes(mode))
+                        .unwrap_or(&[])
+                        .contains(&m.as_str())
+                }),
             effort,
             pinned: false,
             queued: vec![],
@@ -2068,17 +2164,12 @@ impl Hub {
             return Ok(info);
         }
 
-        // Continuing a history session: for tools readable offline (claude/codex/qoder), import the history into the event log first;
-        // for those that aren't (ACP tools), let the tool replay it on session/load
+        // Continuing a history session: for agents readable offline, import the history into the event log first;
+        // for those that aren't, let the adapter replay it on session/load.
         let mut replay = p.resume_id.is_some();
-        if let Some(rid) = &p.resume_id {
-            if mode == SessionMode::Structured
-                && matches!(
-                    tool,
-                    ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder | ToolKind::Opencode | ToolKind::Pi
-                )
-            {
-                if let Ok(evs) = crate::history::read_in(tool, rid, target_dir.as_deref()) {
+        if let (Some(rid), Some(hist)) = (&p.resume_id, agent.as_ref().and_then(|a| a.history())) {
+            if mode == SessionMode::Structured && hist.offline_readable() {
+                if let Ok(evs) = hist.read_offline(rid, target_dir.as_deref()) {
                     for ev in evs {
                         self.emit(&info.id, 0, ev);
                     }
@@ -2124,8 +2215,15 @@ impl Hub {
             .filter(|f| *f != info.id)
             .and_then(|f| self.get(&f).ok().map(|rt| (f, rt)));
         if let Some((fid, frt)) = &from {
-            let tool = frt.info.lock().unwrap().tool;
-            self.emit(&info.id, 0, EventBody::Handoff { session_id: fid.clone(), tool, to: false });
+            let (from_agent, tool, acp_id) = {
+                let fi = frt.info.lock().unwrap();
+                (fi.agent_id(), fi.tool, fi.acp_agent_id.clone())
+            };
+            let ev = match from_agent {
+                Some(aid) => EventBody::handoff(fid.clone(), aid, false),
+                None => EventBody::handoff_legacy(fid.clone(), tool, acp_id.as_deref(), false),
+            };
+            self.emit(&info.id, 0, ev);
             // The new tool reads the original conversation through yi_session; the hand-off itself is the user's grant.
             // Written before the first message is sent, so the first turn can already call session_read
             if let Err(e) = crate::session_mcp::grant(self, &info.id, fid) {
@@ -2167,7 +2265,11 @@ impl Hub {
             self.set_queue_paused(&rt, Some("handoff"));
             self.sync_queue(&rt);
         }
-        self.emit(from, 0, EventBody::Handoff { session_id: to.id.clone(), tool: to.tool, to: true });
+        let ev = match to.agent_id() {
+            Some(aid) => EventBody::handoff(to.id.clone(), aid, true),
+            None => EventBody::handoff_legacy(to.id.clone(), to.tool, to.acp_agent_id.as_deref(), true),
+        };
+        self.emit(from, 0, ev);
     }
 
     fn spec_for(
@@ -2182,64 +2284,45 @@ impl Hub {
             bail!("test forced spec_for failure");
         }
         let settings = self.settings.read().unwrap().clone();
-        let acp_agent = if info.tool == ToolKind::Acp {
-            if info.mode == SessionMode::Terminal {
-                return Err(AppError::unsupported(
-                    "acp.terminalUnsupported",
-                    "Custom ACP agents support chat mode only",
-                )
-                .into());
-            }
-            let aid = info
-                .acp_agent_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::coded(
-                        error_codes::INVALID_PARAMS,
-                        "acp.agentRequired",
-                        "Missing custom ACP agent ID",
-                    )
+        let session_kind = info.session_kind().map_err(|_| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "acp.agentRequired",
+                "Missing custom ACP agent ID",
+            )
+        })?;
+        let agent = match &session_kind {
+            SessionKind::Agent(agent_id) => {
+                let a = self.agents.resolve(agent_id, &settings).ok_or_else(|| {
+                    if let Some(slug) = agent_id.custom_acp_slug() {
+                        let fallback_name = info
+                            .acp_agent_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(slug);
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "acp.agentNotFound",
+                            format!("Custom ACP agent not found: {fallback_name}"),
+                        )
+                        .param("name", fallback_name)
+                    } else {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "session.toolNotFound",
+                            format!("{} was not found on this machine", agent_id.as_str()),
+                        )
+                        .param("tool", agent_id.as_str())
+                        .param("agent", agent_id.as_str())
+                    }
                 })?;
-            let fallback_name = info
-                .acp_agent_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(aid);
-            let agent = crate::acp_agents::find(&settings, aid)
-                .cloned()
-                .ok_or_else(|| {
-                    AppError::coded(
-                        error_codes::NOT_FOUND,
-                        "acp.agentNotFound",
-                        format!("Custom ACP agent not found: {fallback_name}"),
-                    )
-                    .param("name", fallback_name)
-                })?;
-            if !agent.enabled {
-                return Err(AppError::coded(
-                    error_codes::CONFLICT,
-                    "acp.agentDisabled",
-                    format!("Custom ACP agent is disabled: {}", agent.name),
-                )
-                .param("name", agent.name)
-                .into());
+                a.validate_create(info.mode, &settings)?;
+                Some(a)
             }
-            Some(agent)
-        } else {
-            None
+            SessionKind::Shell | SessionKind::Files | SessionKind::Browser => None,
         };
-        let program = if let Some(agent) = acp_agent.as_ref() {
-            crate::acp_agents::resolve_program(agent).ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "acp.commandNotFound",
-                    format!("Executable not found on PATH for {}: {}", agent.name, agent.command),
-                )
-                .param("name", agent.name.clone())
-                .param("command", agent.command.clone())
-            })?
+        let program = if let Some(ref a) = agent {
+            a.resolve_program(&settings)?
         } else {
             crate::tools::resolve(info.tool, &settings).ok_or_else(|| {
                 AppError::coded(
@@ -2250,69 +2333,54 @@ impl Hub {
                 .param("tool", info.tool.as_str())
             })?
         };
-        let resolved = self.accounts.resolve(info.tool, info.account_id.as_deref());
-        if info.tool == ToolKind::Cursor {
-            if let Some(res) = &resolved {
-                if res.auth_kind == AccountAuthKind::Oauth {
-                    self.accounts.ensure_cursor_oauth_host_clean(&res.id)?;
-                }
-            }
-            if let Some(ext) = info.external_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                let to_terminal = info.mode == SessionMode::Terminal;
-                if !crate::history::cursor_session_exists(ext, to_terminal)
-                    && crate::history::cursor_session_exists(ext, !to_terminal)
-                {
-                    crate::history::cursor_handoff(ext, &info.cwd, to_terminal).map_err(|e| {
-                        AppError::i18n(
-                            if to_terminal { "session.cursorMigrateToTerminalFailed" } else { "session.cursorMigrateToChatFailed" },
-                            format!(
-                                "Failed to migrate Cursor session to {} mode: {e:#}",
-                                if to_terminal { "terminal" } else { "chat" }
-                            ),
-                        )
-                        .param_cause("cause", error_detail_of(&e), format!("{e:#}"))
-                    })?;
-                }
-            }
-        }
-        // Claude in the terminal: pin the session id on first launch, and continue that session on later restarts.
-        // If it was opened and exited without anything said, Claude leaves no record, so start a new one with the same id
+        let resolved = info
+            .agent_id()
+            .and_then(|id| self.accounts.resolve(&id, info.account_id.as_deref()));
         let mut resume = info.external_id.clone();
         let mut session_id = None;
-        if info.mode == SessionMode::Terminal && crate::history::pins_session_id(info.tool) {
-            let data_dir = resolved.as_ref().and_then(|r| r.data_dir.as_deref());
-            match &info.external_id {
-                Some(id) if crate::history::tool_session_exists_in(info.tool, id, data_dir) => {}
-                Some(id) => {
-                    resume = None;
-                    session_id = Some(id.clone());
-                }
-                None => {
-                    let id = uuid::Uuid::new_v4().to_string();
-                    self.set_external_id(&info.id, &id);
-                    session_id = Some(id);
-                }
-            }
+        let mut extra_args = crate::tools::extra_args_for_agent(
+            info.agent_id()
+                .as_ref()
+                .map(AgentId::as_str)
+                .unwrap_or(info.tool.as_str()),
+            &settings,
+        );
+        let mut env = resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default();
+        let mut auth_method = resolved.as_ref().and_then(|r| r.auth_method.clone());
+        let mut acp_agent_id = None;
+        let mut acp_agent_name = None;
+        let mut acp_login_hint = None;
+        let mut acp_pass_mcp = true;
+        let mut acp_bypass_args = vec![];
+        let mut acp_bypass_env = std::collections::BTreeMap::new();
+        if let Some(ref a) = agent {
+            a.prepare_launch(&mut crate::agents::LaunchContext {
+                hub: self,
+                info,
+                settings: &settings,
+                program: &program,
+                resolved_account: resolved.as_ref(),
+                resume: &mut resume,
+                session_id: &mut session_id,
+                extra_args: &mut extra_args,
+                env: &mut env,
+                auth_method: &mut auth_method,
+                acp_agent_id: &mut acp_agent_id,
+                acp_agent_name: &mut acp_agent_name,
+                acp_login_hint: &mut acp_login_hint,
+                acp_pass_mcp: &mut acp_pass_mcp,
+                acp_bypass_args: &mut acp_bypass_args,
+                acp_bypass_env: &mut acp_bypass_env,
+            })?;
         }
-        if info.tool == ToolKind::Codex {
-            if let Some(ext_id) = resume.as_deref() {
-                if let Err(e) = self.accounts.sync_codex_rollout_provider(
-                    resolved.as_ref().and_then(|r| r.data_dir.as_deref()),
-                    ext_id,
-                ) {
-                    crate::warn!("failed to sync Codex session provider {ext_id}: {e:#}");
-                }
-            }
-        }
-        let mut extra_args = if let Some(agent) = acp_agent.as_ref() {
-            agent.args.clone()
+        let mut servers = if info.mode == SessionMode::Structured {
+            info.agent_id()
+                .as_ref()
+                .map(|id| crate::mcp::selected_for_agent(&settings, id))
+                .unwrap_or_default()
         } else {
-            crate::tools::extra_args(info.tool, &settings)
+            vec![]
         };
-        if info.mode == SessionMode::Terminal && info.tool == ToolKind::Codex && crate::tools::codex_no_daemon(&program) {
-            extra_args.push("--no-daemon".into());
-        }
-        let mut servers = if info.mode == SessionMode::Structured { crate::mcp::selected(&settings, info.tool) } else { vec![] };
         let mut desktop = false;
         if info.mode == SessionMode::Structured && info.computer_use {
             if let Some(config) = self.desktop.mcp_config(&info.id) { servers.push(crate::mcp::desktop(config)?); desktop = true; }
@@ -2325,9 +2393,11 @@ impl Hub {
         } else {
             mcp_fingerprint(&[], false)
         };
-        let structured_ai = info.mode == SessionMode::Structured && crate::mcp::supported(info.tool);
+        let is_structured_ai = info.mode == SessionMode::Structured && agent.is_some();
+        let supports_mcp = is_structured_ai
+            && agent.as_ref().is_some_and(|a| a.capabilities(&settings).mcp);
         let mut memory_prompt = None;
-        if structured_ai && settings.memory.enabled {
+        if supports_mcp && settings.memory.enabled {
             let readonly_session = info.bot.is_some();
             memory_prompt = self
                 .memories
@@ -2336,7 +2406,7 @@ impl Hub {
         // Unified host control-plane MCP (`yi_console`):
         // - Non-Bot structured sessions always mount `yi_console` (memory + session + review + worktree).
         // - Bot structured sessions mount `yi_console` only when host memory is enabled (strictly read-only memory.*).
-        if structured_ai && (info.bot.is_none() || settings.memory.enabled) {
+        if supports_mcp && (info.bot.is_none() || settings.memory.enabled) {
             let readonly_memory = info.bot.is_some();
             if self
                 .console_mcp
@@ -2348,8 +2418,18 @@ impl Hub {
                 }
             }
         }
+        if info.bot.is_some() && !supports_mcp {
+            let name = info.session_kind_str();
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "bots.toolUnsupported",
+                format!("Bot and task sessions require an AI agent with MCP enabled: {name}"),
+            )
+            .param("tool", name.as_str())
+            .into());
+        }
         let mut allow_mcp = vec![];
-        if structured_ai {
+        if supports_mcp {
             for m in &info.client_mcp {
                 servers.push(self.clients.server_config(&info.id, &m.name)?);
                 allow_mcp.push(m.name.clone());
@@ -2369,7 +2449,10 @@ impl Hub {
                 }
             }
         }
-        let mcp_servers = crate::mcp::inject(info.tool, &servers, &mut extra_args);
+        let mcp_servers = agent
+            .as_ref()
+            .map(|a| a.inject_mcp(&servers, &mut extra_args))
+            .unwrap_or_default();
         let mut fork_session = false;
         let mut fork_fallback_handoff = None;
         if info.side_chat && info.review.is_none() && info.mode == SessionMode::Structured {
@@ -2428,15 +2511,16 @@ impl Hub {
                 }
             }
         }
-        let system_prompt = info.append_system_prompt.clone().filter(|_| structured_ai);
+        let system_prompt = info.append_system_prompt.clone().filter(|_| is_structured_ai);
         // A new tool session has not seen the prompt yet; `launch` also sets this after the prompt changed
         let system_notice = system_prompt.is_some() && resume.is_none();
         let memory_notice = memory_prompt.is_some() && resume.is_none();
         let account_handoff = if info.mode == SessionMode::Structured
             && resume.is_some()
             && !fork_session
-            && ((matches!(info.tool, ToolKind::Codex | ToolKind::Cursor) && info.account_id.is_some())
-                || info.tool == ToolKind::Acp)
+            && agent
+                .as_ref()
+                .is_some_and(|a| a.needs_resume_account_handoff(info.account_id.is_some()))
         {
             self.handoff_digest(&info.id)
         } else {
@@ -2450,28 +2534,19 @@ impl Hub {
             .cloned()
             .map(|rt| self.models_for(&rt))
             .unwrap_or_else(|| {
-                self.saved_or_fallback(
-                    info.tool,
-                    self.model_scope(info.tool, info.account_id.as_deref(), info.acp_agent_id.as_deref()).as_deref(),
-                )
+                if let Some(aid) = info.agent_id() {
+                    let scope = self.agent_model_scope(&aid, info.account_id.as_deref());
+                    self.saved_or_fallback_for(&aid, scope.as_deref())
+                } else {
+                    self.saved_or_fallback(
+                        info.tool,
+                        self.model_scope(info.tool, info.account_id.as_deref(), info.acp_agent_id.as_deref()).as_deref(),
+                    )
+                }
             });
-        let effort = sanitize_effort(info.tool, info.model.as_deref(), info.effort.clone(), &models);
-        let env = if let Some(agent) = acp_agent.as_ref() {
-            agent.env.clone()
-        } else {
-            resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default()
-        };
-        let auth_method = if let Some(agent) = acp_agent.as_ref() {
-            agent
-                .auth_method
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        } else {
-            resolved.as_ref().and_then(|r| r.auth_method.clone())
-        };
+        let effort = self.sanitize_effort_for_info(info, info.model.as_deref(), info.effort.clone(), &models);
         Ok(StartSpec {
+            agent: info.agent_id(),
             tool: info.tool,
             mode: info.mode,
             cwd: PathBuf::from(&info.cwd),
@@ -2509,12 +2584,20 @@ impl Hub {
             account_handoff,
             fork_session,
             fork_fallback_handoff,
-            acp_agent_id: acp_agent.as_ref().map(|a| a.id.clone()),
-            acp_agent_name: acp_agent.as_ref().map(|a| a.name.clone()),
-            acp_login_hint: acp_agent.as_ref().and_then(|a| a.login_hint.clone()),
-            acp_pass_mcp: acp_agent.as_ref().map_or(true, |a| a.pass_mcp_servers),
-            acp_bypass_args: acp_agent.as_ref().map(|a| a.bypass_args.clone()).unwrap_or_default(),
-            acp_bypass_env: acp_agent.as_ref().map(|a| a.bypass_env.clone()).unwrap_or_default(),
+            acp_agent_id,
+            acp_agent_name,
+            acp_login_hint,
+            acp_pass_mcp,
+            acp_bypass_args,
+            acp_bypass_env,
+            display_name: agent
+                .as_ref()
+                .map(|a| a.display_name().to_string())
+                .unwrap_or_else(|| info.tool.as_str().to_string()),
+            sample_process_tree: agent
+                .as_ref()
+                .and_then(|a| a.terminal())
+                .is_some_and(|t| t.sample_process_tree()),
         })
     }
 
@@ -2566,7 +2649,20 @@ impl Hub {
             let (tx, rx) = mpsc::unbounded_channel();
             proc.cmd = Some(tx.clone());
             proc.launched_mode = spec.permission_mode.clone();
-            let launch_key = command_cache_key(spec.tool, &spec.cwd.to_string_lossy(), spec.account_id.as_deref());
+            let launch_agent_key = spec_command_agent_key(&spec);
+            let launch_scope = spec
+                .agent
+                .as_ref()
+                .and_then(|a| a.custom_acp_slug())
+                .or_else(|| {
+                    spec.acp_agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or(spec.account_id.as_deref());
+            let launch_key =
+                command_cache_key(&launch_agent_key, &spec.cwd.to_string_lossy(), launch_scope);
             if proc.commands_key.as_deref() != Some(launch_key.as_str()) {
                 proc.clear_commands();
             }
@@ -2585,7 +2681,16 @@ impl Hub {
         self.console_mcp.release_proxy(&sid);
         self.bot_mcp.release_proxy(&sid);
         self.clients.release_proxies(&sid);
-        if spec.mode == SessionMode::Terminal && matches!(spec.tool, ToolKind::Codex | ToolKind::Kiro) {
+        let settings = self.settings.read().unwrap().clone();
+        let process_owned_term = spec.mode == SessionMode::Terminal
+            && spec
+                .agent
+                .as_ref()
+                .and_then(|id| self.agents.resolve(id, &settings))
+                .or_else(|| self.agents.resolve_legacy(spec.tool, spec.acp_agent_id.as_deref(), &settings))
+                .and_then(|a| a.terminal().map(|t| t.tracking_strategy()))
+                == Some(crate::agents::TerminalTrackingStrategy::ProcessOwned);
+        if process_owned_term {
             let mut proc = rt.proc.lock().unwrap();
             let now = now_ms();
             for r in proc.runs.iter_mut().filter(|r| r.end.is_none()) {
@@ -2607,17 +2712,17 @@ impl Hub {
             if let Some((cols, rows)) = rt.proc.lock().unwrap().term_size {
                 spec.cols = cols;
                 spec.rows = rows;
-                adapters::start(spec, em, rx);
+                adapters::start_with_registry(&self.agents, &settings, spec, em, rx);
             } else {
                 tokio::spawn(start_when_sized(spec, em, rx));
             }
         } else {
-            adapters::start(spec, em, rx);
+            adapters::start_with_registry(&self.agents, &settings, spec, em, rx);
         }
         Ok(tx)
     }
 
-    fn running_tx(&self, rt: &SessionRt) -> Option<mpsc::UnboundedSender<AdapterCmd>> {
+    pub(crate) fn running_tx(&self, rt: &SessionRt) -> Option<mpsc::UnboundedSender<AdapterCmd>> {
         rt.proc.lock().unwrap().running_tx()
     }
 
@@ -2778,7 +2883,8 @@ impl Hub {
             .account_id
             .as_deref()
             .filter(|a| !a.is_empty())
-            .map(|aid| self.accounts.profile_home(info.tool, aid));
+            .zip(info.agent_id())
+            .map(|(aid, agent_id)| self.accounts.profile_home(&agent_id, aid));
 
         let mem_events = |m: &SubagentRecord| -> (Vec<Event>, bool) {
             let total = m.events.len();
@@ -2791,6 +2897,7 @@ impl Hub {
 
         let mut resp = TaskEventsResponse {
             task_id: canonical_id.to_string(),
+            agent: info.agent_id(),
             tool: info.tool,
             status: if bg_task.is_some() {
                 "running".into()
@@ -2830,137 +2937,62 @@ impl Hub {
             events: vec![],
         };
 
-        match info.tool {
-            ToolKind::Claude => {
-                let out_file = bg_task
-                    .as_ref()
-                    .and_then(|b| b.output_file.as_deref())
-                    .or_else(|| mem.as_ref().and_then(|m| m.output_file.as_deref()));
-                let disk_path = crate::history::find_claude_subagent_file(
-                    data_dir.as_deref(),
-                    info.external_id.as_deref(),
-                    canonical_id,
-                    out_file,
-                );
-                let disk = disk_path
-                    .as_deref()
-                    .and_then(|p| crate::history::read_claude_subagent_log(p, cap).ok());
-                if let Some(d) = disk {
-                    if !d.events.is_empty() || mem.as_ref().is_none_or(|m| m.events.is_empty()) {
-                        resp.events = d.events;
-                        resp.truncated = d.truncated;
-                    } else if let Some(m) = mem.as_ref() {
-                        let (evs, tr) = mem_events(m);
-                        resp.events = evs;
-                        resp.truncated = tr;
-                    }
-                    if resp.prompt.is_none() {
-                        resp.prompt = d.prompt;
-                    }
-                    if resp.started_at.is_none() {
-                        resp.started_at = d.started_at;
-                    }
-                    if resp.status != "running" && resp.ended_at.is_none() {
-                        resp.ended_at = d.ended_at;
-                    }
-                    if d.tool_uses > 0 {
-                        resp.tool_uses = Some(resp.tool_uses.unwrap_or(0).max(d.tool_uses));
-                    }
-                    if let Some(tok) = d.total_tokens {
-                        resp.total_tokens = Some(resp.total_tokens.unwrap_or(0).max(tok));
-                    }
-                    if d.source.is_some() {
-                        resp.source = d.source;
-                    }
-                    if resp.status == "unknown" {
-                        resp.status = "completed".into();
-                    }
-                } else if let Some(m) = mem.as_ref().filter(|m| !m.events.is_empty()) {
-                    let (evs, tr) = mem_events(m);
-                    resp.events = evs;
-                    resp.truncated = tr;
-                } else if bg_task.is_none() {
-                    resp.missing = true;
-                }
+        let settings = self.settings.read().unwrap().clone();
+        let agent_opt = self.agents.resolve_session(&info, &settings);
+        let sub_driver = agent_opt.as_ref().and_then(|a| a.subagent_logs());
+        let out_file = bg_task
+            .as_ref()
+            .and_then(|b| b.output_file.as_deref())
+            .or_else(|| mem.as_ref().and_then(|m| m.output_file.as_deref()));
+
+        if let Some(m) = mem
+            .as_ref()
+            .filter(|m| !m.events.is_empty() && sub_driver.is_some_and(|s| s.prefer_memory_over_disk()))
+        {
+            let (evs, tr) = mem_events(m);
+            resp.events = evs;
+            resp.truncated = tr;
+            if resp.source.is_none() {
+                resp.source = sub_driver.and_then(|s| s.memory_source_label(canonical_id));
             }
-            ToolKind::Codex => {
-                if let Some(m) = mem.as_ref().filter(|m| !m.events.is_empty()) {
-                    let (evs, tr) = mem_events(m);
-                    resp.events = evs;
-                    resp.truncated = tr;
-                    if resp.source.is_none() {
-                        resp.source = Some(format!("thread:{canonical_id}"));
-                    }
-                } else if let Some(p) = crate::history::find_codex_subagent_file(data_dir.as_deref(), canonical_id) {
-                    if let Ok(d) = crate::history::read_codex_subagent_log(&p, cap) {
-                        resp.events = d.events;
-                        resp.truncated = d.truncated;
-                        if resp.prompt.is_none() {
-                            resp.prompt = d.prompt;
-                        }
-                        if resp.started_at.is_none() {
-                            resp.started_at = d.started_at;
-                        }
-                        if resp.status != "running" && resp.ended_at.is_none() {
-                            resp.ended_at = d.ended_at;
-                        }
-                        if d.tool_uses > 0 {
-                            resp.tool_uses = Some(resp.tool_uses.unwrap_or(0).max(d.tool_uses));
-                        }
-                        if let Some(tok) = d.total_tokens {
-                            resp.total_tokens = Some(resp.total_tokens.unwrap_or(0).max(tok));
-                        }
-                        resp.source = d.source;
-                        if resp.status == "unknown" {
-                            resp.status = "completed".into();
-                        }
-                    } else if bg_task.is_none() {
-                        resp.missing = true;
-                    }
-                } else if bg_task.is_none() {
-                    resp.missing = true;
-                }
+        } else if let Some(d) = sub_driver.and_then(|s| {
+            s.read_disk_log(&info, data_dir.as_deref(), canonical_id, out_file, cap)
+        }) {
+            if !d.events.is_empty() || mem.as_ref().is_none_or(|m| m.events.is_empty()) {
+                resp.events = d.events;
+                resp.truncated = d.truncated;
+            } else if let Some(m) = mem.as_ref() {
+                let (evs, tr) = mem_events(m);
+                resp.events = evs;
+                resp.truncated = tr;
             }
-            ToolKind::Antigravity => {
-                if let Some(d) = crate::adapters::acp::read_agy_subagent_log(canonical_id, cap) {
-                    resp.events = d.events;
-                    resp.truncated = d.truncated;
-                    if resp.prompt.is_none() {
-                        resp.prompt = d.prompt;
-                    }
-                    if resp.started_at.is_none() {
-                        resp.started_at = d.started_at;
-                    }
-                    if resp.status != "running" && resp.ended_at.is_none() {
-                        resp.ended_at = d.ended_at;
-                    }
-                    if d.tool_uses > 0 {
-                        resp.tool_uses = Some(resp.tool_uses.unwrap_or(0).max(d.tool_uses));
-                    }
-                    if let Some(tok) = d.total_tokens {
-                        resp.total_tokens = Some(resp.total_tokens.unwrap_or(0).max(tok));
-                    }
-                    resp.source = d.source;
-                    if resp.status == "unknown" {
-                        resp.status = "completed".into();
-                    }
-                } else if let Some(m) = mem.as_ref().filter(|m| !m.events.is_empty()) {
-                    let (evs, tr) = mem_events(m);
-                    resp.events = evs;
-                    resp.truncated = tr;
-                } else if bg_task.is_none() {
-                    resp.missing = true;
-                }
+            if resp.prompt.is_none() {
+                resp.prompt = d.prompt;
             }
-            _ => {
-                if let Some(m) = mem.as_ref().filter(|m| !m.events.is_empty()) {
-                    let (evs, tr) = mem_events(m);
-                    resp.events = evs;
-                    resp.truncated = tr;
-                } else if bg_task.is_none() {
-                    resp.missing = true;
-                }
+            if resp.started_at.is_none() {
+                resp.started_at = d.started_at;
             }
+            if resp.status != "running" && resp.ended_at.is_none() {
+                resp.ended_at = d.ended_at;
+            }
+            if d.tool_uses > 0 {
+                resp.tool_uses = Some(resp.tool_uses.unwrap_or(0).max(d.tool_uses));
+            }
+            if let Some(tok) = d.total_tokens {
+                resp.total_tokens = Some(resp.total_tokens.unwrap_or(0).max(tok));
+            }
+            if d.source.is_some() {
+                resp.source = d.source;
+            }
+            if resp.status == "unknown" {
+                resp.status = "completed".into();
+            }
+        } else if let Some(m) = mem.as_ref().filter(|m| !m.events.is_empty()) {
+            let (evs, tr) = mem_events(m);
+            resp.events = evs;
+            resp.truncated = tr;
+        } else if bg_task.is_none() {
+            resp.missing = true;
         }
         Ok(resp)
     }
@@ -2988,16 +3020,23 @@ impl Hub {
     /// covers silent-imported ACP sessions before first launch (`last_seq == 0`), offline-empty imports,
     /// and ACP sessions whose prior `session/load` recorded only an error with 0 user messages.
     pub(super) fn needs_history_replay(&self, info: &SessionInfo) -> bool {
-        info.mode == SessionMode::Structured
-            && info.tool.has_process()
-            && info.tool != ToolKind::Shell
-            && info.external_id.is_some()
-            && (info.last_seq == 0
-                || (!matches!(
-                    info.tool,
-                    ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder | ToolKind::Opencode | ToolKind::Pi
-                )
-                    && self.store.count_user_messages(&info.id).is_ok_and(|n| n == 0)))
+        if info.mode != SessionMode::Structured
+            || !info.tool.has_process()
+            || info.tool == ToolKind::Shell
+            || info.external_id.is_none()
+        {
+            return false;
+        }
+        if info.last_seq == 0 {
+            return true;
+        }
+        let settings = self.settings.read().unwrap().clone();
+        let replay_when_empty = self
+            .agents
+            .resolve_session(info, &settings)
+            .and_then(|a| a.history().map(|h| h.needs_replay_when_empty()))
+            .unwrap_or(true);
+        replay_when_empty && self.store.count_user_messages(&info.id).is_ok_and(|n| n == 0)
     }
 
     /// Switch between chat mode and terminal mode, continuing the same tool session.
@@ -3031,10 +3070,16 @@ impl Hub {
             if !info.tool.has_process() {
                 return Err(AppError::unsupported("session.filesNoModeSwitch", "Files sessions cannot switch mode").into());
             }
-            if info.tool == ToolKind::Acp && mode == SessionMode::Terminal {
+            let settings = self.settings.read().unwrap().clone();
+            if mode == SessionMode::Terminal
+                && !self
+                    .agents
+                    .resolve_session(&info, &settings)
+                    .is_some_and(|a| a.capabilities(&settings).terminal)
+            {
                 return Err(AppError::unsupported(
                     "acp.terminalUnsupported",
-                    "Custom ACP agents support chat mode only",
+                    "This agent supports chat mode only",
                 )
                 .into());
             }
@@ -3089,9 +3134,14 @@ impl Hub {
             return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
         }
         let cur = rt.info.lock().unwrap().clone();
-        let tool = cur.tool;
-        let offline = matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Opencode | ToolKind::Pi);
-        let history = |ext: &Option<String>| ext.as_deref().and_then(|e| crate::history::read(tool, e).ok());
+        let settings = self.settings.read().unwrap().clone();
+        let agent = self.agents.resolve_session(&cur, &settings);
+        let hist = agent.as_ref().and_then(|a| a.history());
+        let offline = hist.is_some_and(|h| h.offline_readable_on_mode_switch());
+        let history = |ext: &Option<String>| {
+            ext.as_deref()
+                .and_then(|e| hist.and_then(|h| h.read_offline(e, None).ok()))
+        };
         let mut import = vec![];
         let mut skip = 0;
         let mut synced_users = cur.synced_users;
@@ -3103,47 +3153,62 @@ impl Hub {
                 self.store.count_user_messages(id)? as usize
             };
             synced_users = Some(users as u32);
-            // A session where nothing was said may have no record on the tool side, and resume would fail; for Claude, spec_for handles it with --session-id
+            // A session where nothing was said may have no record on the agent side, and resume would fail;
+            // pinned-id agents handle it via --session-id in prepare_launch.
             if users == 0 && !offline {
                 next_external_id = None;
             }
         } else {
             skip = synced_users.take().unwrap_or(0) as usize;
-            let data_dir = self
-                .accounts
-                .resolve(tool, cur.account_id.as_deref())
+            let data_dir = cur
+                .agent_id()
+                .and_then(|aid| self.accounts.resolve(&aid, cur.account_id.as_deref()))
                 .and_then(|r| r.data_dir);
-            if crate::history::pins_session_id(tool)
+            let pins_id = agent
+                .as_ref()
+                .and_then(|a| a.terminal())
+                .is_some_and(|t| t.pins_session_id());
+            if pins_id
                 && next_external_id
                     .as_deref()
-                    .is_some_and(|e| !crate::history::tool_session_exists_in(tool, e, data_dir.as_deref()))
+                    .is_some_and(|e| hist.is_some_and(|h| !h.session_exists(e, data_dir.as_deref())))
             {
-                // Claude was opened in the terminal but nothing was said, so there's no session to continue
+                // Opened in terminal mode but nothing was said, so there is no session to continue.
                 next_external_id = None;
             }
             if offline {
                 import = history(&next_external_id).map(|evs| after_users(evs, skip)).unwrap_or_default();
             }
         }
-        if let (ToolKind::Cursor, Some(ext)) = (tool, &next_external_id) {
-            if let Err(e) = crate::history::cursor_handoff(ext, &cur.cwd, mode == SessionMode::Terminal) {
-                crate::warn!("failed to migrate Cursor session {ext} to {} mode: {e}", if mode == SessionMode::Terminal { "terminal" } else { "chat" });
+        if let (Some(h), Some(ext)) = (hist, &next_external_id) {
+            if let Err(e) = h.on_mode_switch(ext, &cur.cwd, mode == SessionMode::Terminal) {
+                crate::warn!(
+                    "failed to migrate {} session {ext} to {} mode: {e}",
+                    cur.session_kind_str(),
+                    if mode == SessionMode::Terminal { "terminal" } else { "chat" }
+                );
             }
         }
         let (info, stale_ref) = {
+            let settings_now = self.settings.read().unwrap().clone();
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
                 return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             let info = {
                 let mut i = rt.info.lock().unwrap();
+                let allowed_modes = self
+                    .agents
+                    .resolve_session(&i, &settings_now)
+                    .map(|a| a.permission_modes(mode))
+                    .unwrap_or_else(|| permission_modes(cur.tool, mode));
                 i.external_id = next_external_id;
                 i.synced_users = synced_users;
                 i.mode = mode;
                 i.permission_mode = i
                     .permission_mode
                     .clone()
-                    .filter(|m| permission_modes(tool, mode).contains(&m.as_str()));
+                    .filter(|m| allowed_modes.contains(&m.as_str()));
                 // Mark it exited, so launch is sure to broadcast the new session info when it reports Starting
                 i.status = SessionStatus::Exited;
                 i.pending_permissions = 0;
@@ -3299,6 +3364,7 @@ impl Hub {
             if rt.deleted.load(Ordering::Acquire) {
                 return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
+            let settings_now = self.settings.read().unwrap().clone();
             let info = {
                 let mut i = rt.info.lock().unwrap();
                 if i.mode == SessionMode::Terminal {
@@ -3308,12 +3374,19 @@ impl Hub {
                     )
                     .into());
                 }
-                if !permission_modes(i.tool, i.mode).contains(&mode) {
+                let allowed_modes = self
+                    .agents
+                    .resolve_session(&i, &settings_now)
+                    .map(|a| a.permission_modes(i.mode))
+                    .unwrap_or_else(|| permission_modes(i.tool, i.mode));
+                if !allowed_modes.contains(&mode) {
+                    let label = i.session_kind_str();
                     return Err(AppError::unsupported(
                         "perm.modeUnsupported",
-                        format!("{} does not support approval mode: {mode}", i.tool.as_str()),
+                        format!("{label} does not support approval mode: {mode}"),
                     )
-                    .param("tool", i.tool.as_str())
+                    .param("tool", label.as_str())
+                    .param("agent", label.as_str())
                     .param("mode", mode)
                     .into());
                 }
@@ -3327,23 +3400,12 @@ impl Hub {
         let Some(tx) = self.running_tx(&rt) else {
             return Ok(());
         };
-        // Claude can only switch to allow-all if it was started with the skip-permissions flag, so the process must restart.
-        // Antigravity's allow-all is its --dangerously-skip-permissions flag too, which also has to go when leaving it
         let launched = rt.proc.lock().unwrap().launched_mode.clone();
-        let restart = match info.tool {
-            ToolKind::Claude => mode == "bypass" && launched != "bypass",
-            ToolKind::Antigravity | ToolKind::Opencode => (mode == "bypass") != (launched == "bypass"),
-            ToolKind::Acp => {
-                let settings = self.settings.read().unwrap();
-                let has_override = info
-                    .acp_agent_id
-                    .as_deref()
-                    .and_then(|aid| crate::acp_agents::find(&settings, aid))
-                    .is_some_and(crate::acp_agents::has_bypass_overrides);
-                has_override && (mode == "bypass") != (launched == "bypass")
-            }
-            _ => false,
-        };
+        let settings = self.settings.read().unwrap().clone();
+        let restart = self
+            .agents
+            .resolve_session(&info, &settings)
+            .is_some_and(|a| a.requires_restart_on_perm_change(&launched, mode, &settings));
         if restart {
             let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
                 || !info.background_tasks.is_empty()
@@ -3421,12 +3483,6 @@ impl Hub {
         Ok(())
     }
 
-    pub(super) fn skill_config_dir(&self, tool: ToolKind, eff_acc: Option<&str>) -> Option<PathBuf> {
-        eff_acc
-            .filter(|_| matches!(tool, ToolKind::Claude | ToolKind::Qoder))
-            .map(|id| self.accounts.profile_home(tool, id))
-    }
-
     fn is_skill_invocation(&self, rt: &Arc<SessionRt>, info: &SessionInfo, text: &str) -> bool {
         let Some(tok) = text.trim_start().split_whitespace().next() else {
             return false;
@@ -3434,8 +3490,12 @@ impl Hub {
         let Some(name) = tok.strip_prefix('/').filter(|s| !s.is_empty()) else {
             return false;
         };
-        let eff_acc = self.model_account(info.tool, info.account_id.as_deref());
-        let expected_key = command_cache_key(info.tool, &info.cwd, eff_acc.as_deref());
+        let agent_key = session_command_agent_key(info);
+        let eff_acc = info
+            .agent_id()
+            .map(|aid| self.agent_model_scope(&aid, info.account_id.as_deref()))
+            .unwrap_or_else(|| self.model_scope(info.tool, info.account_id.as_deref(), info.acp_agent_id.as_deref()));
+        let expected_key = command_cache_key(&agent_key, &info.cwd, eff_acc.as_deref());
         let live_cmds = {
             let proc = rt.proc.lock().unwrap();
             if proc.commands_key.as_deref() == Some(expected_key.as_str()) {
@@ -3447,31 +3507,37 @@ impl Hub {
         let cmds = if !live_cmds.is_empty() {
             live_cmds
         } else {
-            self.cached_commands(info.tool, &info.cwd, eff_acc.as_deref())
+            self.cached_commands(&agent_key, &info.cwd, eff_acc.as_deref())
                 .unwrap_or_default()
         };
         if let Some(entry) = cmds.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
             return entry.kind.as_deref() == Some("skill");
         }
-        let cfg_dir = self.skill_config_dir(info.tool, eff_acc.as_deref());
-        crate::skills::scan_tool_skills_with_home(
-            info.tool,
-            Path::new(&info.cwd),
-            cfg_dir.as_deref(),
-            self.accounts.home_dir(),
-        )
-        .iter()
-        .any(|s| s.name.eq_ignore_ascii_case(name))
+        let settings = self.settings.read().unwrap().clone();
+        let Some(agent) = self.agents.resolve_session(info, &settings) else {
+            return false;
+        };
+        let Some(skills) = agent.skills() else {
+            return false;
+        };
+        let cfg_dir = skills.skill_config_dir(&self.accounts, eff_acc.as_deref());
+        skills
+            .scan_local_skills(Path::new(&info.cwd), cfg_dir.as_deref(), self.accounts.home_dir())
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(name))
     }
 
     fn resolve_session_commands(&self, id: &str) -> Result<CommandLookup> {
         let rt = self.get(id)?;
-        let (tool, mode, cwd, account_id, acp_agent_id) = {
-            let i = rt.info.lock().unwrap();
-            (i.tool, i.mode, i.cwd.clone(), i.account_id.clone(), i.acp_agent_id.clone())
-        };
-        let eff_acc = self.model_scope(tool, account_id.as_deref(), acp_agent_id.as_deref());
-        let expected_key = command_cache_key(tool, &cwd, eff_acc.as_deref());
+        let info = rt.info.lock().unwrap().clone();
+        let agent_key = session_command_agent_key(&info);
+        let mode = info.mode;
+        let cwd = info.cwd.clone();
+        let eff_acc = info
+            .agent_id()
+            .map(|aid| self.agent_model_scope(&aid, info.account_id.as_deref()))
+            .unwrap_or_else(|| self.model_scope(info.tool, info.account_id.as_deref(), info.acp_agent_id.as_deref()));
+        let expected_key = command_cache_key(&agent_key, &cwd, eff_acc.as_deref());
         let (c, is_running) = {
             let proc = rt.proc.lock().unwrap();
             let running = proc.running_tx().is_some();
@@ -3485,19 +3551,30 @@ impl Hub {
         if !c.is_empty() {
             return Ok(CommandLookup::Ready(c));
         }
-        if let Some(cached) = self.cached_commands(tool, &cwd, eff_acc.as_deref()) {
+        if let Some(cached) = self.cached_commands(&agent_key, &cwd, eff_acc.as_deref()) {
             return Ok(CommandLookup::Ready(cached));
         }
-        if tool == ToolKind::Codex && mode == SessionMode::Structured && !is_running {
-            return Ok(CommandLookup::NeedsProbe { cwd, account_id: eff_acc });
+        if mode != SessionMode::Structured {
+            return Ok(CommandLookup::Ready(vec![]));
         }
-        if tool == ToolKind::Codex && mode == SessionMode::Structured {
-            return Ok(CommandLookup::Ready(crate::adapters::codex::slash_commands()));
+        let settings = self.settings.read().unwrap().clone();
+        let Some(agent) = self.agents.resolve_session(&info, &settings) else {
+            return Ok(CommandLookup::Ready(vec![]));
+        };
+        if !is_running && agent.probe().is_some_and(|p| p.has_cold_commands_probe()) {
+            return Ok(CommandLookup::NeedsProbe {
+                agent_id: agent.id().clone(),
+                cwd,
+                account_id: eff_acc,
+            });
         }
-        if mode == SessionMode::Structured && tool.has_process() && tool != ToolKind::Shell {
-            let cfg_dir = self.skill_config_dir(tool, eff_acc.as_deref());
-            let local = crate::skills::scan_tool_skills_with_home(
-                tool,
+        let defaults = agent.default_slash_commands();
+        if !defaults.is_empty() {
+            return Ok(CommandLookup::Ready(defaults));
+        }
+        if let Some(skills) = agent.skills() {
+            let cfg_dir = skills.skill_config_dir(&self.accounts, eff_acc.as_deref());
+            let local = skills.scan_local_skills(
                 Path::new(&cwd),
                 cfg_dir.as_deref(),
                 self.accounts.home_dir(),
@@ -3507,32 +3584,54 @@ impl Hub {
         Ok(CommandLookup::Ready(vec![]))
     }
 
-    /// Slash commands: those the tool reported on this start, otherwise the tool's last list
+    /// Slash commands: those the agent reported on this start, otherwise cached / default commands.
     #[allow(dead_code)]
     pub fn session_commands(&self, id: &str) -> Result<Vec<SlashCommand>> {
         match self.resolve_session_commands(id)? {
             CommandLookup::Ready(cmds) => Ok(cmds),
-            CommandLookup::NeedsProbe { .. } => Ok(crate::adapters::codex::slash_commands()),
+            CommandLookup::NeedsProbe { agent_id, .. } => {
+                let settings = self.settings.read().unwrap().clone();
+                Ok(self
+                    .agents
+                    .resolve(&agent_id, &settings)
+                    .map(|a| a.default_slash_commands())
+                    .unwrap_or_default())
+            }
         }
     }
 
-    /// Async slash commands + skills query: probes Codex skills once on demand for stopped/cold sessions without a cache
+    /// Async slash commands + skills query: invokes `AgentProbe::probe_cold_commands` once on demand
+    /// for stopped/cold sessions without a cache.
     pub async fn session_commands_async(self: &Arc<Self>, id: &str) -> Result<Vec<SlashCommand>> {
-        let (cwd, account_id) = match self.resolve_session_commands(id)? {
+        let (agent_id, cwd, account_id) = match self.resolve_session_commands(id)? {
             CommandLookup::Ready(cmds) => return Ok(cmds),
-            CommandLookup::NeedsProbe { cwd, account_id } => (cwd, account_id),
+            CommandLookup::NeedsProbe {
+                agent_id,
+                cwd,
+                account_id,
+            } => (agent_id, cwd, account_id),
         };
-        let key = command_cache_key(ToolKind::Codex, &cwd, account_id.as_deref());
+        let key = command_cache_key(agent_id.as_str(), &cwd, account_id.as_deref());
         let hub = Arc::clone(self);
         let cache_key = key.clone();
+        let probe_agent_id = agent_id.clone();
         match self
             .command_flights
             .run(key, move || async move {
-                if let Some(cached) = hub.cached_commands(ToolKind::Codex, &cwd, account_id.as_deref()) {
+                if let Some(cached) = hub.cached_commands(probe_agent_id.as_str(), &cwd, account_id.as_deref()) {
                     return Ok(cached);
                 }
-                let skills = crate::probe::codex_skills(&hub, Path::new(&cwd), account_id.as_deref()).await?;
-                let merged = crate::adapters::codex::merge_commands(&skills);
+                let settings = hub.settings.read().unwrap().clone();
+                let Some(agent) = hub.agents.resolve(&probe_agent_id, &settings) else {
+                    return Ok(vec![]);
+                };
+                let Some(fut) = agent
+                    .probe()
+                    .and_then(|p| p.probe_cold_commands(&hub, &cwd, account_id.as_deref()))
+                else {
+                    return Ok(agent.default_slash_commands());
+                };
+                let merged = fut.await?;
                 hub.tool_commands.lock().unwrap().insert(cache_key, merged.clone());
                 Ok(merged)
             })
@@ -3540,19 +3639,27 @@ impl Hub {
         {
             Ok(cmds) => Ok(cmds),
             Err(e) => {
-                crate::warn!("failed to probe Codex skill list on cold session: {e}");
-                Ok(crate::adapters::codex::slash_commands())
+                crate::warn!(
+                    "failed to probe {} skill list on cold session: {e}",
+                    agent_id.as_str()
+                );
+                let settings = self.settings.read().unwrap().clone();
+                Ok(self
+                    .agents
+                    .resolve(&agent_id, &settings)
+                    .map(|a| a.default_slash_commands())
+                    .unwrap_or_default())
             }
         }
     }
 
     pub(super) fn cached_commands(
         &self,
-        tool: ToolKind,
+        agent_key: &str,
         cwd: &str,
         effective_account: Option<&str>,
     ) -> Option<Vec<SlashCommand>> {
-        let key = command_cache_key(tool, cwd, effective_account);
+        let key = command_cache_key(agent_key, cwd, effective_account);
         self.tool_commands
             .lock()
             .unwrap()
@@ -3624,7 +3731,23 @@ impl CommandFlights {
     }
 }
 
-pub(super) fn command_cache_key(tool: ToolKind, cwd: &str, account_id: Option<&str>) -> String {
+pub(super) fn session_command_agent_key(info: &SessionInfo) -> String {
+    info.agent_id()
+        .map(|id| id.as_str().to_string())
+        .unwrap_or_else(|| info.session_kind_str())
+}
+
+pub(super) fn spec_command_agent_key(spec: &StartSpec) -> String {
+    if let Some(aid) = &spec.agent {
+        return aid.as_str().to_string();
+    }
+    if let Some(slug) = spec.acp_agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("acp:{slug}");
+    }
+    spec.tool.as_str().to_string()
+}
+
+pub(super) fn command_cache_key(agent_key: &str, cwd: &str, account_id: Option<&str>) -> String {
     let mut norm = cwd.trim().trim_start_matches(r"\\?\").replace('\\', "/");
     while norm.len() > 1 && norm.ends_with('/') {
         norm.pop();
@@ -3632,13 +3755,17 @@ pub(super) fn command_cache_key(tool: ToolKind, cwd: &str, account_id: Option<&s
     if cfg!(windows) || (norm.len() >= 2 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':') {
         norm.make_ascii_lowercase();
     }
-    format!("{}|{}|{}", tool.as_str(), norm, account_id.unwrap_or(""))
+    format!("{agent_key}|{norm}|{}", account_id.unwrap_or(""))
 }
 
 enum CommandLookup {
     Ready(Vec<SlashCommand>),
-    /// Codex structured session with no running process and no cached skill list yet
-    NeedsProbe { cwd: String, account_id: Option<String> },
+    /// Structured session with no running process and no cached skill list yet for an agent supporting cold probe
+    NeedsProbe {
+        agent_id: AgentId,
+        cwd: String,
+        account_id: Option<String>,
+    },
 }
 
 impl Hub {
@@ -3707,24 +3834,29 @@ impl Hub {
         }
     }
 
-    /// Before upgrading `tool`: how many of its sessions can't let go of the executable (chat sessions mid-turn, queued
-    /// or with background tasks; on Windows also live terminal sessions, since a running .exe can't be replaced), and,
-    /// with `release`, end the processes of its idle chat sessions (they restart on the next message, as with
-    /// `release_idle`). Returns the busy count and the command channels of the released ones, closed once they exit
-    pub fn tool_in_use(&self, tool: ToolKind, release: bool) -> (usize, Vec<mpsc::UnboundedSender<AdapterCmd>>) {
+    /// Before upgrading `agent_id`: count busy sessions and optionally release idle chat sessions.
+    pub fn agent_in_use(
+        &self,
+        agent_id: &AgentId,
+        release: bool,
+    ) -> (usize, Vec<mpsc::UnboundedSender<AdapterCmd>>) {
         let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
         let (mut busy, mut released) = (0, vec![]);
         for rt in list {
             let Some(tx) = self.running_tx(&rt) else { continue };
             let info = rt.info.lock().unwrap().clone();
-            if info.tool != tool {
+            if info.agent_id().as_ref() != Some(agent_id) {
                 continue;
             }
             if info.mode == SessionMode::Structured {
                 if !Self::releasable(&rt, &info, false) {
                     busy += 1;
                 } else if release {
-                    crate::info!("stopping idle {} session {} process before upgrade", tool.as_str(), info.id);
+                    crate::info!(
+                        "stopping idle {} session {} process before upgrade",
+                        agent_id.as_str(),
+                        info.id
+                    );
                     let _ = tx.send(AdapterCmd::Kill);
                     released.push(tx);
                 }
@@ -3733,6 +3865,14 @@ impl Hub {
             }
         }
         (busy, released)
+    }
+
+    /// Legacy wrapper around `agent_in_use` for built-in `ToolKind`.
+    pub fn tool_in_use(&self, tool: ToolKind, release: bool) -> (usize, Vec<mpsc::UnboundedSender<AdapterCmd>>) {
+        if let Some(id) = AgentId::from_tool_kind(tool, None) {
+            return self.agent_in_use(&id, release);
+        }
+        (0, vec![])
     }
 
     /// End tool processes idle for too long (each takes about 100–250MB of memory); the session log and tool session id remain,
@@ -3990,8 +4130,8 @@ impl Hub {
         });
     }
 
-    /// Map `(tool, acp_agent_id, external_id) -> session_id` for all active non-deleted top-level sessions.
-    pub fn imported_external_ids(&self) -> HashMap<(ToolKind, Option<String>, String), String> {
+    /// Map `(agent_key, external_id) -> session_id` for all active non-deleted top-level sessions.
+    pub fn imported_external_ids(&self) -> HashMap<(String, String), String> {
         let mut out = HashMap::new();
         let sessions = self.sessions.lock().unwrap();
         for rt in sessions.values() {
@@ -4003,26 +4143,19 @@ impl Hub {
                 continue;
             }
             if let Some(ext) = info.external_id.as_deref().filter(|s| !s.is_empty()) {
-                let agent_key = (info.tool == ToolKind::Acp)
-                    .then(|| info.acp_agent_id.clone())
-                    .flatten();
-                out.insert((info.tool, agent_key, ext.to_string()), info.id.clone());
+                out.insert((info.session_kind_str(), ext.to_string()), info.id.clone());
             }
         }
         out
     }
 
-    /// Serialize concurrent imports / `create(resumeId)` for the same `(tool, acp_agent_id, external_id)`.
+    /// Serialize concurrent imports / `create(resumeId)` for the same `(agent_key, external_id)`.
     pub(crate) async fn lock_external_import(
         &self,
-        tool: ToolKind,
-        acp_agent_id: Option<&str>,
+        agent_key: &str,
         ext_id: &str,
     ) -> tokio::sync::OwnedMutexGuard<()> {
-        let agent_key = (tool == ToolKind::Acp)
-            .then(|| acp_agent_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-            .flatten();
-        let key = (tool, agent_key, ext_id.trim().to_string());
+        let key = (agent_key.trim().to_string(), ext_id.trim().to_string());
         let mutex = {
             let mut locks = self.import_locks.lock().unwrap();
             if locks.len() > 64 {
@@ -4049,6 +4182,7 @@ impl Hub {
         let mut failed = 0usize;
 
         for item in items {
+            let item_agent = item.agent_id();
             let tool = item.tool;
             let ext_id = item.id.trim().to_string();
             match self.import_one_history(item, launch).await {
@@ -4059,6 +4193,7 @@ impl Hub {
                         imported += 1;
                     }
                     results.push(HistoryImportResultItem {
+                        agent: item_agent,
                         tool,
                         external_id: ext_id,
                         session_id,
@@ -4070,6 +4205,7 @@ impl Hub {
                 Err(e) => {
                     failed += 1;
                     results.push(HistoryImportResultItem {
+                        agent: item_agent,
                         tool,
                         external_id: ext_id,
                         session_id: String::new(),
@@ -4095,18 +4231,29 @@ impl Hub {
         launch: bool,
     ) -> Result<(String, bool)> {
         let tool = item.tool;
-        if !tool.has_process() || matches!(tool, ToolKind::Shell | ToolKind::Acp) {
-            return Err(AppError::unsupported("history.toolUnsupported", "This tool does not support importing history").into());
-        }
+        let settings = self.settings.read().unwrap().clone();
+        let agent = item
+            .agent
+            .as_ref()
+            .and_then(|aid| self.agents.resolve(aid, &settings))
+            .or_else(|| self.agents.resolve_legacy(tool, None, &settings))
+            .filter(|a| a.history().is_some_and(|h| h.supports_import()))
+            .ok_or_else(|| {
+                AppError::unsupported(
+                    "history.toolUnsupported",
+                    "This tool does not support importing history",
+                )
+            })?;
         let ext_id = item.id.trim().to_string();
         if ext_id.is_empty() {
             return Err(AppError::coded(error_codes::INVALID_PARAMS, "history.missingExternalId", "Missing external session ID").into());
         }
 
-        let _import_guard = self.lock_external_import(tool, None, &ext_id).await;
+        let import_agent_key = agent.id().as_str().to_string();
+        let _import_guard = self.lock_external_import(&import_agent_key, &ext_id).await;
 
-        // Idempotent deduplication by `(tool, acp_agent_id, external_id)` across active top-level sessions
-        if let Some(existing_id) = self.imported_external_ids().get(&(tool, None, ext_id.clone())).cloned() {
+        // Idempotent deduplication by `(agent_key, external_id)` across active top-level sessions
+        if let Some(existing_id) = self.imported_external_ids().get(&(import_agent_key, ext_id.clone())).cloned() {
             if launch {
                 if let Ok(rt) = self.get(&existing_id) {
                     let should_resume = {
@@ -4130,7 +4277,7 @@ impl Hub {
         let cwd_str = raw_cwd.display().to_string();
 
         let (account_id, account_label, target_dir) = match item.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(aid) => match self.accounts.resolve_exact(tool, aid) {
+            Some(aid) => match self.accounts.resolve_exact(agent.id(), aid) {
                 Some(acc) => (Some(acc.id), Some(acc.label), acc.data_dir),
                 None => {
                     return Err(AppError::coded(
@@ -4142,26 +4289,27 @@ impl Hub {
                     .into());
                 }
             },
-            None => match self.accounts.resolve(tool, None) {
+            None => match self.accounts.resolve(agent.id(), None) {
                 Some(acc) => (Some(acc.id), Some(acc.label), acc.data_dir),
                 None => (None, None, None),
             },
         };
 
-        if let Some(ref aid) = account_id {
-            if matches!(tool, ToolKind::Codex | ToolKind::Claude | ToolKind::Qoder)
+        if let (Some(ref aid), Some(hist)) = (&account_id, agent.history()) {
+            if hist.supports_account_history_copy()
                 && target_dir.is_some()
-                && !crate::history::tool_session_exists_in(tool, &ext_id, target_dir.as_deref())
+                && !hist.session_exists(&ext_id, target_dir.as_deref())
             {
-                let src_path = crate::history::find_tool_file_in(tool, &ext_id, None);
+                let src_path = hist.session_file(&ext_id, None);
                 self.accounts
-                    .copy_session_history_from_path(tool, src_path.as_deref(), aid, &ext_id)
+                    .copy_session_history_from_path(agent.id(), src_path.as_deref(), aid, &ext_id)
                     .map_err(|e| {
                         AppError::i18n(
                             "account.copySessionFailed",
-                            format!("Failed to copy {} session to selected account: {e:#}", tool.as_str()),
+                            format!("Failed to copy {} session to selected account: {e:#}", agent.id().as_str()),
                         )
-                        .param("tool", tool.as_str())
+                        .param("tool", agent.id().as_str())
+                        .param("agent", agent.id().as_str())
                         .param_cause("cause", error_detail_of(&e), format!("{e:#}"))
                     })?;
             }
@@ -4174,18 +4322,21 @@ impl Hub {
         };
 
         let offline_evs = if mode == SessionMode::Structured
-            && matches!(
-                tool,
-                ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder | ToolKind::Opencode | ToolKind::Pi
-            )
+            && agent.history().is_some_and(|h| h.offline_readable())
         {
             let ext_clone = ext_id.clone();
             let td_clone = target_dir.clone();
-            tokio::task::spawn_blocking(move || crate::history::read_in(tool, &ext_clone, td_clone.as_deref()))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default()
+            let agent_clone = agent.clone();
+            tokio::task::spawn_blocking(move || {
+                agent_clone
+                    .history()
+                    .map(|h| h.read_offline(&ext_clone, td_clone.as_deref()))
+                    .unwrap_or_else(|| Ok(vec![]))
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default()
         } else {
             vec![]
         };
@@ -4195,6 +4346,7 @@ impl Hub {
         let last_seq = offline_evs.len() as i64;
         let info = SessionInfo {
             id: id.clone(),
+            agent: item.agent.or_else(|| AgentId::from_tool_kind(tool, None)),
             tool,
             mode,
             cwd: cwd_str,
@@ -4389,8 +4541,40 @@ impl Hub {
         let _guard = self.settings_write.lock().unwrap();
         let old = self.settings.read().unwrap().clone();
         let mut new: DaemonSettings = serde_json::from_value(p.clone())?;
+        let has_agents = p.get("agents").is_some();
+        let has_tools = p.get("tools").is_some();
+        match (has_agents, has_tools) {
+            (false, false) => {
+                new.agents = old.agents.clone();
+                new.tools = old.tools.clone();
+            }
+            (true, false) => {
+                new.tools = new.agents.clone();
+            }
+            (false, true) => {
+                new.agents = new.tools.clone();
+            }
+            (true, true) => {
+                if new.agents != old.agents {
+                    new.tools = new.agents.clone();
+                } else if new.tools != old.tools {
+                    new.agents = new.tools.clone();
+                } else {
+                    new.sync_agent_tool_mirrors();
+                }
+            }
+        }
         if p.get("mcpServers").is_none() {
             new.mcp_servers = old.mcp_servers.clone();
+        } else if let Some(raw_servers) = p.get("mcpServers").and_then(Value::as_array) {
+            for (srv, raw) in new.mcp_servers.iter_mut().zip(raw_servers.iter()) {
+                let old_srv = old.mcp_servers.iter().find(|s| s.name == srv.name);
+                srv.reconcile_selection(
+                    old_srv,
+                    raw.get("agents").is_some(),
+                    raw.get("tools").is_some(),
+                );
+            }
         }
         if p.get("acpAgents").is_none() {
             new.acp_agents = old.acp_agents.clone();
@@ -4483,8 +4667,15 @@ impl Hub {
         (cur == gen || gen == 0).then_some(rt)
     }
 
+    pub fn session_supports_mcp(&self, info: &SessionInfo) -> bool {
+        let settings = self.settings.read().unwrap().clone();
+        self.agents
+            .resolve_session(info, &settings)
+            .is_some_and(|a| a.capabilities(&settings).mcp)
+    }
+
     fn is_browser_copilot(&self, info: &SessionInfo) -> bool {
-        if !info.side_chat || info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) {
+        if !info.side_chat || info.mode != SessionMode::Structured || !self.session_supports_mcp(info) {
             return false;
         }
         let Some(pid) = info.parent_id.as_deref() else {
@@ -4496,7 +4687,7 @@ impl Hub {
     }
 
     fn ensure_copilot_browser(&self, info: &SessionInfo) -> bool {
-        if !info.side_chat || info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) {
+        if !info.side_chat || info.mode != SessionMode::Structured || !self.session_supports_mcp(info) {
             return false;
         }
         let Some(pid) = info.parent_id.as_deref() else {
@@ -5175,25 +5366,49 @@ impl Hub {
         }
         // Only the master memory switch enters the fingerprint, never memory contents (preserves KV cache).
         // Enabled is the default, so mark only the non-default disabled state to keep the default fingerprint invariant.
-        if info.mode == SessionMode::Structured && crate::mcp::supported(info.tool) && !settings.memory.enabled {
+        let agent = self.agents.resolve_session(info, settings);
+        if info.mode == SessionMode::Structured
+            && agent.as_ref().is_some_and(|a| a.capabilities(settings).mcp)
+            && !settings.memory.enabled
+        {
             base.push_str("-memory");
         }
         if let Some(acc) = resolved {
             base.push('+');
             base.push_str(&acc.fingerprint);
         }
-        if info.tool == ToolKind::Acp {
-            if let Some(agent) = info
-                .acp_agent_id
-                .as_deref()
-                .and_then(|aid| crate::acp_agents::find(settings, aid))
-            {
-                let perm = info.permission_mode.as_deref().unwrap_or("default");
-                base.push_str("+acp:");
-                base.push_str(&crate::acp_agents::fingerprint(agent, perm));
+        if let Some(a) = agent {
+            let perm = info.permission_mode.as_deref().unwrap_or("default");
+            if let Some(extra) = a.extra_launch_fingerprint(settings, perm) {
+                base.push('+');
+                base.push_str(&extra);
             }
         }
         base
+    }
+
+    pub(super) fn display_name(&self, info: &SessionInfo) -> String {
+        let settings = self.settings.read().unwrap().clone();
+        if let Some(agent) = self.agents.resolve_session(info, &settings) {
+            return agent.display_name().to_string();
+        }
+        match info.session_kind() {
+            Ok(SessionKind::Shell) => "Terminal".to_string(),
+            Ok(SessionKind::Files) => "Files".to_string(),
+            Ok(SessionKind::Browser) => "Web Browser".to_string(),
+            Ok(SessionKind::Agent(id)) => info
+                .acp_agent_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id.as_str())
+                .to_string(),
+            Err(_) => info
+                .acp_agent_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ACP")
+                .to_string(),
+        }
     }
 }
 
@@ -5234,25 +5449,6 @@ fn around(text: &str, q: &str, ctx: usize) -> String {
         s.push('…');
     }
     s
-}
-
-fn display_name(info: &SessionInfo) -> String {
-    match info.tool {
-        ToolKind::Claude => "Claude Code",
-        ToolKind::Codex => "Codex",
-        ToolKind::Cursor => "Cursor",
-        ToolKind::Kiro => "Kiro",
-        ToolKind::Qoder => "Qoder",
-        ToolKind::Codebuddy => "CodeBuddy",
-        ToolKind::Antigravity => "Antigravity",
-        ToolKind::Opencode => "OpenCode",
-        ToolKind::Pi => "Pi",
-        ToolKind::Acp => info.acp_agent_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("ACP"),
-        ToolKind::Shell => "Terminal",
-        ToolKind::Files => "Files",
-        ToolKind::Browser => "Web Browser",
-    }
-    .to_string()
 }
 
 fn normalize_browser_color(color: Option<&str>) -> String {
@@ -5328,7 +5524,12 @@ fn mcp_fingerprint(servers: &[yi_proto::McpServerConfig], desktop: bool) -> Stri
 /// What a chat-mode process was started with: host MCP servers, computer use, bot role and the appended
 /// system prompt. When it no longer matches, the next message of an idle session restarts the process
 fn launch_fingerprint(settings: &DaemonSettings, info: &SessionInfo, desktop: bool) -> String {
-    let base = mcp_fingerprint(&crate::mcp::selected(settings, info.tool), desktop);
+    let selected = info
+        .agent_id()
+        .as_ref()
+        .map(|id| crate::mcp::selected_for_agent(settings, id))
+        .unwrap_or_default();
+    let base = mcp_fingerprint(&selected, desktop);
     let bot_role = info.bot.as_ref().map(|b| b.role.as_str());
     if bot_role.is_none() && info.client_mcp.is_empty() && info.append_system_prompt.is_none() {
         return base;
@@ -5398,7 +5599,7 @@ pub(crate) fn test_set_open_turn(hub: &Hub, id: &str, started_at: i64) {
 pub(crate) fn test_emitter() -> (Arc<Hub>, Emitter, mpsc::UnboundedReceiver<AdapterCmd>) {
     // Accounts of its own: the host's (`Hub::new` reads ~/.yi-console) would decide which account lists belong to
     let dir = tempfile::tempdir().unwrap().keep();
-    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(dir.join("base"), dir.join("home")));
+    let accounts = Arc::new(crate::accounts::test_manager(dir.join("base"), dir.join("home")));
     let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
     let rx = tests::live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
     let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };

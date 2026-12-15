@@ -193,7 +193,7 @@ function SessionRow({
   const cls = sessionStatusClass(s);
   const hostKind = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind);
   const acpAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
-  const acpAgent = s.tool === 'acp' ? sessionAcpAgent(s, acpAgents) : undefined;
+  const acpAgent = sessionAcpAgent(s, acpAgents);
   const browserEngine =
     s.tool === 'browser' && s.browser
       ? resolveBrowserEngine(

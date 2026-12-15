@@ -13,7 +13,7 @@ import {
   normDir,
   setHostHistoryCache,
 } from '../historyCache';
-import { closeCliImportModal, errorToast, hostStatus, navigate, toast, useStore } from '../store';
+import { closeCliImportModal, errorToast, navigate, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import {
   TOOL_LABEL,
@@ -36,7 +36,7 @@ export function ContinueCliModalHost() {
 function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?: string }) {
   const [, lang] = useLang();
   const liveSessions = useStore((s) => s.sessions[hostId]);
-  const hello = hostStatus(hostId).hello;
+  const hello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
   const home = hello?.home;
 
   const cached = getHostHistoryCache(hostId);
@@ -54,14 +54,24 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
 
   const listRef = useRef<HTMLDivElement>(null);
   const loadGenRef = useRef(0);
+  const agentLabel = (tk: string) =>
+    hello?.agents?.find((a) => a.id === tk)?.displayName || TOOL_LABEL[tk as ToolKind] || tk;
 
-  const toolsList = useMemo(
-    () =>
-      HISTORY_TOOLS.filter(
-        (k) => LOCAL_HISTORY_TOOLS.includes(k) || !hello || hello.tools.some((x) => x.kind === k && x.available),
-      ),
-    [hello],
-  );
+  const toolsList = useMemo(() => {
+    if (hello?.agents && hello.agents.length > 0) {
+      return hello.agents
+        .filter(
+          (a) =>
+            !a.custom &&
+            a.capabilities.history.supported &&
+            ((a.capabilities.history.localListable ?? a.capabilities.history.localReadable) || a.available),
+        )
+        .map((a) => a.id as ToolKind);
+    }
+    return HISTORY_TOOLS.filter(
+      (k) => LOCAL_HISTORY_TOOLS.includes(k) || !hello || hello.tools.some((x) => x.kind === k && x.available),
+    );
+  }, [hello]);
 
   useEffect(() => {
     const gen = ++loadGenRef.current;
@@ -86,7 +96,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
           setElapsedMs(maxElapsed);
         }
         setRawList((old) => {
-          const next = [...(old ?? []).filter((h) => h.tool !== tk), ...res.entries].sort(
+          const next = [...(old ?? []).filter((h) => (h.agent ?? h.tool) !== tk), ...res.entries].sort(
             (a, b) => b.updatedAt - a.updatedAt,
           );
           if (!cached) {
@@ -146,7 +156,8 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
     const c: Record<string, number> = {};
     for (const h of inRange) {
       if (hideImported && h.importedSessionId) continue;
-      c[h.tool] = (c[h.tool] ?? 0) + 1;
+      const k = h.agent ?? h.tool;
+      c[k] = (c[k] ?? 0) + 1;
     }
     return c;
   }, [inRange, hideImported]);
@@ -156,10 +167,20 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
     [inRange, hideImported],
   );
 
-  const visibleTools = useMemo(
-    () => HISTORY_TOOLS.filter((tk) => (counts[tk] ?? 0) > 0 || pending.includes(tk)),
-    [counts, pending],
-  );
+  const visibleTools = useMemo(() => {
+    const ordered: ToolKind[] = [];
+    const seen = new Set<string>();
+    const add = (tk: string) => {
+      if (!seen.has(tk)) {
+        seen.add(tk);
+        ordered.push(tk as ToolKind);
+      }
+    };
+    for (const tk of toolsList) add(tk);
+    for (const tk of Object.keys(counts)) add(tk);
+    for (const tk of pending) add(tk);
+    return ordered.filter((tk) => (counts[tk] ?? 0) > 0 || pending.includes(tk));
+  }, [toolsList, counts, pending]);
 
   const selectedItems = useMemo(
     () => visibleRows.filter((h) => !h.importedSessionId && selectedKeys.has(entryKey(h))),
@@ -179,6 +200,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
       const res = await rpc<HistoryImportResponse>(hostId, 'history.import', {
         items: [
           {
+            agent: h.agent ?? h.tool,
             tool: h.tool,
             id: h.id,
             cwd: h.cwd || '~',
@@ -210,6 +232,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
     try {
       const res = await rpc<HistoryImportResponse>(hostId, 'history.import', {
         items: selectedItems.map((h) => ({
+          agent: h.agent ?? h.tool,
           tool: h.tool,
           id: h.id,
           cwd: h.cwd || '~',
@@ -222,7 +245,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
       const succeeded = new Set<string>();
       for (const r of res.results) {
         if (!r.error) {
-          const k = `${r.tool}::${r.externalId}`;
+          const k = `${r.agent ?? r.tool}::${r.externalId}`;
           succeeded.add(k);
           if (r.sessionId) map.set(k, r.sessionId);
         }
@@ -359,7 +382,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
                 onClick={() => setTool(tk)}
               >
                 <ToolBadge tool={tk} size={14} />
-                <span>{TOOL_LABEL[tk]}</span>
+                <span>{agentLabel(tk)}</span>
                 <span>{pending.includes(tk) ? '…' : (counts[tk] ?? 0)}</span>
               </button>
             ))}
@@ -405,7 +428,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
                 <div className="qm-info">
                   <div className="qm-title truncate">{h.title || getT('util')('untitledSession')}</div>
                   <div className="qm-meta truncate">
-                    <span>{TOOL_LABEL[h.tool]}</span>
+                    <span>{agentLabel(h.agent ?? h.tool)}</span>
                     {!dir && h.cwd && (
                       <>
                         <span>·</span>

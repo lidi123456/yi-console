@@ -55,10 +55,36 @@ import {
   onNotesRemoteHostDisconnected,
   refreshNotesBootstrap,
   refreshRemoteDesktopHost,
+  registerNotesHostAgentsLookup,
   remoteDesktopKey,
 } from './notes';
 import { recordSessionVisit, resolveAfterSessionRemoval, type SessionRef } from './sessionNav';
-import { isHostSession, isSideChatSession, localizeHostEntries, type AccountLoginUpdate, type AcpAgentInfo, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type LiveStreamSnapshot, type NotifyPrefs, type SessionCachePrefs, type SessionCacheStats, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
+import {
+  agentCaps,
+  findAgentInfo,
+  isHostSession,
+  isSideChatSession,
+  localizeHostEntries,
+  type AccountLoginUpdate,
+  type AcpAgentInfo,
+  type AgentCapabilities,
+  type AgentInfo,
+  type BackgroundPrefs,
+  type ClientSettings,
+  type HostConfig,
+  type HostStatus,
+  type HubEvent,
+  type LiveStreamSnapshot,
+  type NotifyPrefs,
+  type SessionCachePrefs,
+  type SessionCacheStats,
+  type SessionInfo,
+  type Snippet,
+  type ToolInfo,
+  type ToolJob,
+  type ToolKind,
+  type UserMessageSummary,
+} from './types';
 import { getAndroidBridge, hasAndroidBg } from './androidBridge';
 
 const t = getT('store');
@@ -1458,20 +1484,134 @@ export function hostStatus(hostId: string): HostStatus {
   return state.hosts.find((h) => h.config.id === hostId)?.status ?? {};
 }
 
-/** Re-detect installed tools and custom ACP agents on a host (yi-agentd rebuilds its PATH first) */
-export async function redetectTools(hostId: string): Promise<void> {
-  const [tools, acpAgents] = await Promise.all([
-    rpc<ToolInfo[]>(hostId, 'tools.detect'),
-    rpc<AcpAgentInfo[]>(hostId, 'acp.agents').catch((e) => {
-      if (isUnknownMethod(e)) return null;
-      throw e;
+/** Unified v2 detected AI agents on a host (`hello.agents`). */
+export function hostAgents(hostId: string): AgentInfo[] {
+  return hostStatus(hostId).hello?.agents ?? [];
+}
+registerNotesHostAgentsLookup(hostAgents);
+
+/** Look up live `AgentInfo` for an agent id or session on `hostId`. */
+export function agentInfoOf(
+  hostId: string,
+  idOrSession: string | Pick<SessionInfo, 'agent' | 'tool' | 'acpAgentId'> | null | undefined,
+): AgentInfo | undefined {
+  return findAgentInfo(hostAgents(hostId), idOrSession);
+}
+
+/** Resolve live `AgentCapabilities` for an agent id or session on `hostId`, with offline fallback. */
+export function agentCapsOf(
+  hostId: string,
+  idOrSession: string | Pick<SessionInfo, 'agent' | 'tool' | 'acpAgentId'> | null | undefined,
+): AgentCapabilities {
+  return agentCaps(idOrSession, hostAgents(hostId));
+}
+
+function mirrorAgentsToLegacy(
+  agents: AgentInfo[],
+  prevTools?: ToolInfo[],
+): { tools?: ToolInfo[]; acpAgents: AcpAgentInfo[] } {
+  const acpAgents: AcpAgentInfo[] = agents
+    .filter((a) => a.custom)
+    .map((a) => ({
+      id: a.id.startsWith('acp:') ? a.id.slice(4) : a.id,
+      name: a.displayName,
+      enabled: a.enabled,
+      available: a.available,
+      path: a.path,
+      version: a.version,
+      color: a.color,
+      loginHint: a.loginHint,
+    }));
+  if (!prevTools) return { acpAgents };
+  const byId = new Map(agents.filter((a) => !a.custom).map((a) => [a.id, a]));
+  const hasAcp = acpAgents.some((a) => a.enabled && a.available);
+  let sawAcp = false;
+  const tools = prevTools.map((t) => {
+    if (t.kind === 'acp') {
+      sawAcp = true;
+      return { ...t, available: hasAcp };
+    }
+    const m = byId.get(t.kind);
+    if (!m) return t;
+    return {
+      ...t,
+      available: m.available,
+      path: m.path ?? null,
+      version: m.version ?? null,
+      structured: m.capabilities.structured,
+      oauthIsolation: m.oauthIsolation ?? t.oauthIsolation,
+      accountCount: m.accountCount ?? t.accountCount,
+      activeAccountId: m.activeAccountId ?? null,
+      activeAccountLabel: m.activeAccountLabel ?? null,
+    };
+  });
+  if (!sawAcp && acpAgents.length > 0) {
+    tools.push({
+      kind: 'acp',
+      available: hasAcp,
+      path: null,
+      version: null,
+      structured: true,
+    });
+  }
+  return { tools, acpAgents };
+}
+
+/** Re-detect installed AI agents (built-in + custom ACP) on a host via v2 `agents.detect`. */
+export async function redetectAgents(hostId: string): Promise<void> {
+  const agents = await rpc<AgentInfo[]>(hostId, 'agents.detect');
+  if (Array.isArray(agents)) {
+    setHostAgents(hostId, agents);
+  }
+}
+
+/** Legacy alias for `redetectAgents`. */
+export const redetectTools = redetectAgents;
+
+const hostAgentsVersion = new Map<string, number>();
+
+function bumpHostAgentsVersion(hostId: string): number {
+  const next = (hostAgentsVersion.get(hostId) ?? 0) + 1;
+  hostAgentsVersion.set(hostId, next);
+  return next;
+}
+
+/** Monotonic client-side revision of a host's `hello.agents` / `hello.tools` snapshot. */
+export function getHostAgentsVersion(hostId: string): number {
+  return hostAgentsVersion.get(hostId) ?? 0;
+}
+
+export function setHostAgents(hostId: string, agents: AgentInfo[]) {
+  bumpHostAgentsVersion(hostId);
+  setState((s) => ({
+    hosts: s.hosts.map((h) => {
+      if (h.config.id !== hostId || !h.status.hello) return h;
+      const { tools, acpAgents } = mirrorAgentsToLegacy(agents, h.status.hello.tools);
+      return {
+        ...h,
+        status: {
+          ...h.status,
+          hello: {
+            ...h.status.hello,
+            agents,
+            acpAgents,
+            ...(tools ? { tools } : {}),
+          },
+        },
+      };
     }),
-  ]);
-  setHostTools(hostId, tools);
-  if (acpAgents) setHostAcpAgents(hostId, acpAgents);
+  }));
+}
+
+/** Apply `agents` only if no newer agent-list update arrived since `expectedVersion`. */
+export function setHostAgentsIfCurrent(hostId: string, expectedVersion: number, agents: AgentInfo[]): boolean {
+  if (getHostAgentsVersion(hostId) !== expectedVersion) return false;
+  setHostAgents(hostId, agents);
+  return true;
 }
 
 export function setHostTools(hostId: string, tools: ToolInfo[]) {
+  bumpHostAgentsVersion(hostId);
   setState((s) => ({
     hosts: s.hosts.map((h) =>
       h.config.id === hostId && h.status.hello ? { ...h, status: { ...h.status, hello: { ...h.status.hello, tools } } } : h,
@@ -1479,13 +1619,36 @@ export function setHostTools(hostId: string, tools: ToolInfo[]) {
   }));
 }
 
+/** Apply legacy `tools` only if no newer agent-list update arrived since `expectedVersion`. */
+export function setHostToolsIfCurrent(hostId: string, expectedVersion: number, tools: ToolInfo[]): boolean {
+  if (getHostAgentsVersion(hostId) !== expectedVersion) return false;
+  setHostTools(hostId, tools);
+  return true;
+}
+
 export function setHostAcpAgents(hostId: string, acpAgents: AcpAgentInfo[]) {
+  bumpHostAgentsVersion(hostId);
+  const hasAcp = acpAgents.some((a) => a.enabled && a.available);
   setState((s) => ({
-    hosts: s.hosts.map((h) =>
-      h.config.id === hostId && h.status.hello
-        ? { ...h, status: { ...h.status, hello: { ...h.status.hello, acpAgents } } }
-        : h,
-    ),
+    hosts: s.hosts.map((h) => {
+      if (h.config.id !== hostId || !h.status.hello) return h;
+      let sawAcp = false;
+      const tools = h.status.hello.tools.map((t) => {
+        if (t.kind !== 'acp') return t;
+        sawAcp = true;
+        return { ...t, available: hasAcp };
+      });
+      if (!sawAcp && acpAgents.length > 0) {
+        tools.push({
+          kind: 'acp',
+          available: hasAcp,
+          path: null,
+          version: null,
+          structured: true,
+        });
+      }
+      return { ...h, status: { ...h.status, hello: { ...h.status.hello, acpAgents, tools } } };
+    }),
   }));
 }
 
@@ -2363,6 +2526,7 @@ export function startEventLoop() {
         break;
       case 'host.status': {
         const { type: _t, hostId, ...status } = ev;
+        if (status.hello) bumpHostAgentsVersion(hostId);
         setState((s) => ({
           hosts: s.hosts.map((h) => (h.config.id === hostId ? { ...h, status } : h)),
         }));
@@ -2546,16 +2710,21 @@ function onNotification(hostId: string, method: string, p: any) {
       if (ev.type === 'notes.activity') onNotesActivity(ev, key);
       break;
     }
+    case 'agents.updating':
     case 'tools.updating':
-      setToolJob(hostId, p.tool, p.job, p.line);
-      if (Array.isArray(p.tools)) setHostTools(hostId, p.tools);
+      setToolJob(hostId, p.agent ?? p.tool, p.job, p.line);
+      if (Array.isArray(p.agents)) setHostAgents(hostId, p.agents);
+      else if (Array.isArray(p.tools)) setHostTools(hostId, p.tools);
+      break;
+    case 'agents.updated':
+      if (Array.isArray(p?.agents)) setHostAgents(hostId, p.agents);
       break;
     case 'acp.agentsUpdated':
       if (Array.isArray(p?.agents)) setHostAcpAgents(hostId, p.agents);
       break;
     case 'accounts.updated':
-      redetectTools(hostId).catch(() => {});
-      for (const fn of accountListeners) fn(hostId, p?.tool);
+      redetectAgents(hostId).catch(() => {});
+      for (const fn of accountListeners) fn(hostId, (p?.agent ?? p?.tool) as ToolKind | undefined);
       break;
     case 'browser.frame':
     case 'browser.status':
@@ -2572,6 +2741,7 @@ function onNotification(hostId: string, method: string, p: any) {
     case 'console.confirmUpdated':
       for (const fn of consoleConfirmListeners) fn(hostId, p ?? {});
       break;
+    case 'agents.accountLogin':
     case 'tools.accountLogin':
       if (p) for (const fn of loginListeners) fn(hostId, p as AccountLoginUpdate);
       break;

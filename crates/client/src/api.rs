@@ -21,7 +21,7 @@ use yi_proto::{error_codes, AppError, ErrorDetail, Notification, DAEMON_VERSION}
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -191,10 +191,40 @@ struct HostConn {
     stream_ctrl: Mutex<Option<yi_link::StreamCtrl>>,
     reset_backoff: AtomicBool,
     legacy_no_client_state: AtomicBool,
+    /// Protocol version advertised by the connected daemon (`0` until `hello` completes).
+    protocol_version: AtomicU32,
+    /// Monotonic version bumped on every authoritative update to `status["hello"]["agents"]`
+    /// so slow `agents.latest` responses cannot overwrite newer `agents.updated` snapshots.
+    agents_ver: AtomicU64,
     paused_subs: Mutex<Vec<(String, i64)>>,
 }
 
 impl HostConn {
+    fn bump_agents_ver(&self) -> u64 {
+        self.agents_ver.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Apply an `agents.latest` / `tools.latest` snapshot only if no newer agent-list update
+    /// arrived while the request was in flight. When stale, strips `agentsInfo` / `info` from
+    /// `resp` so neither `ClientHub` nor the frontend overwrites a newer `agents.updated` list.
+    fn apply_latest_agents_snapshot(&self, ver_before: u64, resp: &mut Value) -> bool {
+        let mut st = self.status.lock().unwrap();
+        if self.agents_ver.load(Ordering::SeqCst) != ver_before {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.remove("agentsInfo");
+                obj.remove("info");
+            }
+            return false;
+        }
+        if let Some(agents_info) = resp.get("agentsInfo").filter(|v| v.is_array()) {
+            if st["hello"].is_object() {
+                st["hello"]["agents"] = agents_info.clone();
+                crate::compat::sync_legacy_hello_fields_from_agents(&mut st["hello"]);
+                self.bump_agents_ver();
+            }
+        }
+        true
+    }
     fn rpc(&self) -> Option<Arc<RpcConn>> {
         self.rpc.lock().unwrap().as_ref().map(|b| b.rpc.clone())
     }
@@ -766,7 +796,12 @@ impl ClientHub {
         let mut v = v;
         v["type"] = json!("host.status");
         v["hostId"] = json!(id);
-        *self.conn(id).status.lock().unwrap() = v.clone();
+        let conn = self.conn(id);
+        let has_hello = v.get("hello").is_some_and(Value::is_object);
+        *conn.status.lock().unwrap() = v.clone();
+        if has_hello {
+            conn.bump_agents_ver();
+        }
         let exts: Vec<Arc<dyn crate::ext::Extension>> = self.exts.lock().unwrap().clone();
         for ext in exts {
             ext.host_status(id, &v);
@@ -1553,18 +1588,68 @@ impl ClientHub {
             .rpc()
             .filter(|r| !r.is_closed())
             .ok_or_else(|| AppError::disconnected("host.notConnected", "Host is not connected"))?;
-        let r = match method {
-            "session.subscribe" => self.subscribe(&c, &rpc, params).await?,
+        let peer_proto = {
+            let v = c.protocol_version.load(Ordering::SeqCst);
+            if v > 0 {
+                v
+            } else {
+                c.status
+                    .lock()
+                    .unwrap()
+                    .get("hello")
+                    .and_then(|h| h.get("protocol"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(yi_proto::PROTOCOL_VERSION as u64) as u32
+            }
+        };
+        // Compound v1 downgrade for `agents.detect`: query legacy `tools.detect` + `acp.agents`
+        // and synthesize the unified v2 `Vec<AgentInfo>` array.
+        if method == yi_proto::methods::AGENTS_DETECT && peer_proto < 2 {
+            let tools = rpc.call(yi_proto::methods::TOOLS_DETECT, params).await?;
+            let acp_agents = rpc.call(yi_proto::methods::ACP_AGENTS, json!({})).await.ok();
+            let agents = crate::compat::synthesize_agents(Some(&tools), acp_agents.as_ref());
+            let mut st = c.status.lock().unwrap();
+            if st["hello"].is_object() {
+                st["hello"]["tools"] = tools;
+                if let Some(acp) = acp_agents {
+                    st["hello"]["acpAgents"] = acp;
+                }
+                st["hello"]["agents"] = agents.clone();
+                c.bump_agents_ver();
+            }
+            return Ok(agents);
+        }
+        let agents_ver_before = c.agents_ver.load(Ordering::SeqCst);
+        let (wire_method, wire_params) = if peer_proto < 2 {
+            crate::compat::validate_v1_downgrade(method, &params)?;
+            (
+                crate::compat::downgrade_method(method),
+                crate::compat::downgrade_params(method, params),
+            )
+        } else {
+            (method, params)
+        };
+        let raw = match wire_method {
+            "session.subscribe" => self.subscribe(&c, &rpc, wire_params).await?,
             m if BULK_METHODS.contains(&m) => match self.bulk_rpc(&c).await {
-                Some(b) => match b.call(method, params.clone()).await {
+                Some(b) => match b.call(wire_method, wire_params.clone()).await {
                     // The bulk channel dropped on its own: the main channel still works
-                    Err(_) if b.is_closed() => rpc.call(method, params).await?,
+                    Err(_) if b.is_closed() => rpc.call(wire_method, wire_params).await?,
                     r => r?,
                 },
-                None => rpc.call(method, params).await?,
+                None => rpc.call(wire_method, wire_params).await?,
             },
-            _ => rpc.call(method, params).await?,
+            _ => rpc.call(wire_method, wire_params).await?,
         };
+        let cached_acp = if matches!(
+            method,
+            yi_proto::methods::AGENTS_LATEST | yi_proto::methods::TOOLS_LATEST
+        ) {
+            c.status.lock().unwrap()["hello"].get("acpAgents").cloned()
+        } else {
+            None
+        };
+        let mut r = crate::compat::normalize_response_with_context(method, raw, cached_acp.as_ref());
         match (method, sid) {
             ("session.subscribe", Some(sid)) => {
                 let mut cur = r["events"]
@@ -1583,18 +1668,41 @@ impl ClientHub {
             ("session.unsubscribe", Some(sid)) => {
                 c.subs.lock().unwrap().remove(&sid);
             }
-            // Keep the cached host status in step, so a later host.status replay doesn't bring back the old tool list.
+            // Keep the cached host status in step, so a later host.status replay doesn't bring back the old agent list.
             // No event here: a connected host.status makes the frontend refetch sessions; the caller updates its own state
+            ("agents.detect", _) => {
+                let mut st = c.status.lock().unwrap();
+                if st["hello"].is_object() {
+                    st["hello"]["agents"] = r.clone();
+                    crate::compat::sync_legacy_hello_fields_from_agents(&mut st["hello"]);
+                    c.bump_agents_ver();
+                }
+            }
+            ("agents.latest" | "tools.latest", _) => {
+                c.apply_latest_agents_snapshot(agents_ver_before, &mut r);
+            }
             ("tools.detect", _) => {
                 let mut st = c.status.lock().unwrap();
                 if st["hello"].is_object() {
                     st["hello"]["tools"] = r.clone();
+                    if peer_proto < 2 {
+                        let acp = st["hello"].get("acpAgents").cloned();
+                        st["hello"]["agents"] =
+                            crate::compat::synthesize_agents(Some(&r), acp.as_ref());
+                    }
+                    c.bump_agents_ver();
                 }
             }
-            ("acp.agents", _) => {
+            ("acp.agents" | "agents.custom.list", _) => {
                 let mut st = c.status.lock().unwrap();
                 if st["hello"].is_object() {
                     st["hello"]["acpAgents"] = r.clone();
+                    if peer_proto < 2 {
+                        let tools = st["hello"].get("tools").cloned();
+                        st["hello"]["agents"] =
+                            crate::compat::synthesize_agents(tools.as_ref(), Some(&r));
+                    }
+                    c.bump_agents_ver();
                 }
             }
             _ => {}
@@ -2424,7 +2532,10 @@ impl ClientHub {
             Arc::new(move |n: Notification| me.on_notify(&hid, &conn, n)),
         );
         let hello = {
-            let hello_fut = rpc.call("hello", json!({"client": "yi-console"}));
+            let hello_fut = rpc.call(
+                "hello",
+                json!({"client": "yi-console", "clientProtocol": yi_proto::PROTOCOL_VERSION}),
+            );
             tokio::select! {
                 res = hello_fut => match res {
                     Ok(v) => v,
@@ -2444,6 +2555,9 @@ impl ClientHub {
                 }
             }
         };
+        let peer_proto = hello["protocol"].as_u64().unwrap_or(1) as u32;
+        c.protocol_version.store(peer_proto, Ordering::SeqCst);
+        let hello = crate::compat::normalize_hello(hello);
         if self.is_attempt_aborted(c) {
             rpc.close();
             Self::teardown_conn(c).await;
@@ -3526,7 +3640,8 @@ impl ClientHub {
                 .subscribe(c, rpc, json!({"sessionId": sid, "sinceSeq": since}))
                 .await
             {
-                Ok(mut r) => {
+                Ok(raw) => {
+                    let mut r = crate::compat::normalize_response(yi_proto::methods::SESSION_SUBSCRIBE, raw);
                     if let Some(max) = r["events"]
                         .as_array()
                         .and_then(|a| a.iter().filter_map(|e| e["seq"].as_i64()).max())
@@ -3561,7 +3676,32 @@ impl ClientHub {
         retry
     }
 
-    fn on_notify(self: &Arc<Self>, id: &str, c: &Arc<HostConn>, n: Notification) {
+    fn on_notify(self: &Arc<Self>, id: &str, c: &Arc<HostConn>, mut n: Notification) {
+        let (cached_tools, cached_acp) = {
+            let st = c.status.lock().unwrap();
+            let tools = if n.method == yi_proto::methods::EV_ACP_AGENTS_UPDATED {
+                st["hello"].get("tools").cloned()
+            } else {
+                None
+            };
+            let acp = if matches!(
+                n.method.as_str(),
+                yi_proto::methods::EV_TOOLS_UPDATING | yi_proto::methods::EV_AGENTS_UPDATING
+            ) {
+                st["hello"].get("acpAgents").cloned()
+            } else {
+                None
+            };
+            (tools, acp)
+        };
+        let (norm_method, norm_params) = crate::compat::normalize_notification(
+            &n.method,
+            n.params,
+            cached_tools.as_ref(),
+            cached_acp.as_ref(),
+        );
+        n.method = norm_method;
+        n.params = norm_params;
         if n.method == "session.event" {
             if let (Some(sid), Some(seq)) = (
                 n.params["sessionId"].as_str(),
@@ -3576,11 +3716,25 @@ impl ClientHub {
             if let Some(sid) = n.params["sessionId"].as_str() {
                 c.subs.lock().unwrap().remove(sid);
             }
-        } else if n.method == "acp.agentsUpdated" {
-            if let Some(agents) = n.params.get("agents") {
+        } else if n.method == yi_proto::methods::EV_AGENTS_UPDATED {
+            let mut st = c.status.lock().unwrap();
+            if st["hello"].is_object() {
+                if let Some(agents) = n.params.get("agents") {
+                    st["hello"]["agents"] = agents.clone();
+                    crate::compat::sync_legacy_hello_fields_from_agents(&mut st["hello"]);
+                    c.bump_agents_ver();
+                } else if let Some(acp) = n.params.get("acpAgents") {
+                    st["hello"]["acpAgents"] = acp.clone();
+                    c.bump_agents_ver();
+                }
+            }
+        } else if n.method == yi_proto::methods::EV_AGENTS_UPDATING {
+            if let Some(agents) = n.params.get("agents").filter(|v| v.is_array()) {
                 let mut st = c.status.lock().unwrap();
                 if st["hello"].is_object() {
-                    st["hello"]["acpAgents"] = agents.clone();
+                    st["hello"]["agents"] = agents.clone();
+                    crate::compat::sync_legacy_hello_fields_from_agents(&mut st["hello"]);
+                    c.bump_agents_ver();
                 }
             }
         }
@@ -7167,5 +7321,428 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         assert!(!is_safe_open_url("https://example.com \"calc\""));
         assert!(!is_safe_open_url("https://example.com\\evil"));
         assert!(!is_safe_open_url("file:///etc/passwd"));
+    }
+
+    #[tokio::test]
+    async fn v2_client_compat_with_v1_daemon_covers_downgrade_bulk_backlog_notifications_and_cache() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let emitted_sink = emitted.clone();
+        let hub = super::ClientHub::new(
+            dir.path().to_path_buf(),
+            None,
+            false,
+            std::sync::Arc::new(move |ev| emitted_sink.lock().unwrap().push(ev)),
+        );
+        add_ssh_host(&hub, "v1", 22).await;
+        let conn = hub.conn("v1");
+
+        // 1. Seed a legacy v1 hello snapshot on HostConn (protocol: 1) and verify normalization.
+        let v1_hello = crate::compat::normalize_hello(serde_json::json!({
+            "protocol": 1,
+            "daemonVersion": "0.9.0",
+            "tools": [
+                {
+                    "kind": "claude",
+                    "available": true,
+                    "path": "/bin/claude",
+                    "version": "1.0.0",
+                    "oauthIsolation": "isolated",
+                    "accountCount": 2,
+                    "activeAccountId": "acc-1",
+                    "activeAccountLabel": "Work"
+                }
+            ],
+            "acpAgents": [
+                {"id": "copilot", "name": "Copilot", "enabled": true, "available": true, "path": "/bin/copilot"}
+            ]
+        }));
+        assert_eq!(v1_hello["agents"].as_array().unwrap().len(), 2);
+        assert_eq!(v1_hello["agents"][0]["accountCount"], 2);
+        assert_eq!(v1_hello["agents"][0]["activeAccountId"], "acc-1");
+        assert_eq!(v1_hello["agents"][0]["activeAccountLabel"], "Work");
+        assert_eq!(v1_hello["agents"][0]["oauthIsolation"], "isolated");
+        assert_eq!(v1_hello["agents"][1]["id"], "acp:copilot");
+        conn.protocol_version.store(1, std::sync::atomic::Ordering::SeqCst);
+        *conn.status.lock().unwrap() = serde_json::json!({
+            "status": "connected",
+            "hello": v1_hello,
+        });
+
+        // 2. Attach mock v1 main RPC + bulk RPC channels.
+        let (main_c, main_s) = tokio::io::duplex(16384);
+        let (mr, mw) = tokio::io::split(main_c);
+        let hub_notify = hub.clone();
+        let conn_notify = conn.clone();
+        let main_rpc = crate::rpc::RpcConn::start(
+            mr,
+            mw,
+            std::sync::Arc::new(move |n| hub_notify.on_notify("v1", &conn_notify, n)),
+        );
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc {
+            conn_id: 1,
+            config_ver: 0,
+            rpc: main_rpc.clone(),
+        });
+
+        let (bulk_c, bulk_s) = tokio::io::duplex(16384);
+        let (br, bw) = tokio::io::split(bulk_c);
+        let bulk_rpc = crate::rpc::RpcConn::start(br, bw, std::sync::Arc::new(|_| {}));
+        *conn.bulk.lock().await = super::Bulk {
+            conn_id: 1,
+            cmd: None,
+            local: false,
+            rpc: Some(bulk_rpc),
+        };
+
+        let seen_main = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let seen_main_srv = seen_main.clone();
+        let main_srv = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(main_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                seen_main_srv.lock().unwrap().push((req.method.clone(), req.params.clone()));
+                let result = match req.method.as_str() {
+                    "tools.detect" => serde_json::json!([
+                        {"kind": "claude", "available": true, "path": "/bin/claude", "version": "2.0.0"}
+                    ]),
+                    "acp.agents" => serde_json::json!([
+                        {"id": "copilot", "name": "Copilot", "enabled": true, "available": true}
+                    ]),
+                    "session.create" => serde_json::json!({
+                        "id": "s1",
+                        "tool": req.params["tool"],
+                        "acpAgentId": req.params["acpAgentId"]
+                    }),
+                    "tools.accounts.list" => serde_json::json!({
+                        "tools": [{"tool": "codex", "accounts": [{"id": "a1", "tool": "codex"}]}]
+                    }),
+                    "session.subscribe" => serde_json::json!({
+                        "info": {"id": "s1", "tool": "acp", "acpAgentId": "copilot"},
+                        "events": [{"seq": 2, "kind": "handoff", "tool": "acp", "acpAgentId": "gemini"}]
+                    }),
+                    _ => serde_json::json!({}),
+                };
+                let resp = serde_json::json!({"id": req.id, "result": result});
+                sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                sw.flush().await.unwrap();
+                // After session.subscribe, push a legacy `acp.agentsUpdated` and `session.event` handoff
+                if req.method == "session.subscribe" {
+                    let n1 = serde_json::json!({
+                        "method": "acp.agentsUpdated",
+                        "params": {"agents": [{"id": "gemini", "name": "Gemini", "enabled": true, "available": true}]}
+                    });
+                    let n2 = serde_json::json!({
+                        "method": "session.event",
+                        "params": {"sessionId": "s1", "event": {"seq": 3, "kind": "handoff", "tool": "acp", "acpAgentId": "gemini"}}
+                    });
+                    sw.write_all(format!("{n1}\n{n2}\n").as_bytes()).await.unwrap();
+                    sw.flush().await.unwrap();
+                }
+            }
+        });
+
+        let bulk_srv = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(bulk_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                let result = match req.method.as_str() {
+                    "session.history" => serde_json::json!({
+                        "events": [{"seq": 1, "kind": "handoff", "tool": "acp", "acpAgentId": "copilot"}],
+                        "hasMore": false
+                    }),
+                    "session.taskEvents" => serde_json::json!({
+                        "taskId": "t1",
+                        "tool": "claude",
+                        "events": [{"seq": 1, "kind": "handoff", "tool": "codex"}]
+                    }),
+                    _ => serde_json::json!({}),
+                };
+                let resp = serde_json::json!({"id": req.id, "result": result});
+                sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                sw.flush().await.unwrap();
+            }
+        });
+
+        // 3. Compound `agents.detect` -> calls v1 `tools.detect` + `acp.agents` and updates hello.agents.
+        let detected = hub.rpc("v1", "agents.detect", serde_json::json!({})).await.unwrap();
+        assert_eq!(detected.as_array().unwrap().len(), 2);
+        assert_eq!(detected[0]["version"], "2.0.0");
+        assert_eq!(detected[1]["id"], "acp:copilot");
+        assert_eq!(conn.status.lock().unwrap()["hello"]["agents"][0]["version"], "2.0.0");
+
+        // 4. `session.create` with v2 `agent: "acp:copilot"` -> downgrades to `tool: "acp", acpAgentId: "copilot"` & normalizes response.
+        let created = hub
+            .rpc("v1", "session.create", serde_json::json!({"agent": "acp:copilot", "cwd": "/tmp"}))
+            .await
+            .unwrap();
+        assert_eq!(created["agent"], "acp:copilot");
+        let create_call = seen_main
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "session.create")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(create_call["tool"], "acp");
+        assert_eq!(create_call["acpAgentId"], "copilot");
+
+        // 5. `agents.accounts.list` -> downgrades to `tools.accounts.list` & injects `authSchema`.
+        let accounts = hub.rpc("v1", "agents.accounts.list", serde_json::json!({})).await.unwrap();
+        assert_eq!(accounts["agents"][0]["agent"], "codex");
+        assert_eq!(accounts["agents"][0]["authSchema"]["supportsConvert"], true);
+
+        // 6. Bulk RPC channels (`session.history`, `session.taskEvents`) normalize v1 payloads too!
+        let hist = hub
+            .rpc("v1", "session.history", serde_json::json!({"sessionId": "s1", "beforeSeq": 10, "limit": 20}))
+            .await
+            .unwrap();
+        assert_eq!(hist["events"][0]["agent"], "acp:copilot");
+        let task_ev = hub
+            .rpc("v1", "session.taskEvents", serde_json::json!({"sessionId": "s1", "taskId": "t1"}))
+            .await
+            .unwrap();
+        assert_eq!(task_ev["agent"], "claude");
+        assert_eq!(task_ev["events"][0]["agent"], "codex");
+
+        // 7. `session.subscribe` + live notifications (`acp.agentsUpdated` -> `agents.updated`, `session.event` handoff) + `session.backlog`.
+        let sub = hub
+            .rpc("v1", "session.subscribe", serde_json::json!({"sessionId": "s1", "sinceSeq": 0}))
+            .await
+            .unwrap();
+        assert_eq!(sub["info"]["agent"], "acp:copilot");
+        assert_eq!(sub["events"][0]["agent"], "acp:gemini");
+
+        // Wait briefly for the 2 pushed notifications to be processed by `on_notify`.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        {
+            let evs = emitted.lock().unwrap();
+            let updated = evs.iter().find(|e| e["method"] == "agents.updated").expect("agents.updated emitted");
+            assert_eq!(updated["params"]["agents"][1]["id"], "acp:gemini");
+            let handoff_ev = evs
+                .iter()
+                .find(|e| e["method"] == "session.event" && e["params"]["event"]["seq"] == 3)
+                .expect("session.event handoff emitted");
+            assert_eq!(handoff_ev["params"]["event"]["agent"], "acp:gemini");
+        }
+        assert_eq!(conn.status.lock().unwrap()["hello"]["agents"][1]["id"], "acp:gemini");
+
+        // Verify reconnect `session.backlog` normalization too.
+        let retry = hub.resubscribe_once("v1", &conn, &main_rpc, vec![("s1".into(), 0)]).await;
+        assert!(retry.is_empty());
+        {
+            let evs = emitted.lock().unwrap();
+            let backlog = evs.iter().find(|e| e["method"] == "session.backlog").expect("session.backlog emitted");
+            assert_eq!(backlog["params"]["info"]["agent"], "acp:copilot");
+            assert_eq!(backlog["params"]["events"][0]["agent"], "acp:gemini");
+        }
+
+        // 8. Offline `SessionCache` v1 snapshot read upgrade.
+        hub.call(
+            "sessionCache.put",
+            serde_json::json!({
+                "hostId": "v1",
+                "sessionId": "s1",
+                "events": [{"seq": 1, "ts": 1000, "kind": "handoff", "tool": "acp", "acpAgentId": "copilot"}],
+                "userMessages": [],
+                "userMessagesLoaded": true,
+                "contiguousSeq": 1,
+                "clearSeq": 0,
+                "hasMore": false,
+                "cachedAt": 1000
+            }),
+        )
+        .await
+        .unwrap();
+        let cached = hub
+            .call("sessionCache.get", serde_json::json!({"hostId": "v1", "sessionId": "s1"}))
+            .await
+            .unwrap();
+        assert_eq!(cached["hit"], true);
+        assert_eq!(cached["snapshot"]["events"][0]["agent"], "acp:copilot");
+
+        main_rpc.close();
+        let _ = main_srv.await;
+        bulk_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_client_detects_protocol_2_without_downgrading_or_stripping_agent_fields() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new(
+            dir.path().to_path_buf(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+        );
+        add_ssh_host(&hub, "v2", 22).await;
+        let conn = hub.conn("v2");
+
+        // Seed a real v2 hello snapshot using the actual wire field `"protocol": 2` (NOT `"protocolVersion"`).
+        // Leave `conn.protocol_version` at 0 to exercise the status["hello"]["protocol"] fallback path too.
+        let v2_hello = crate::compat::normalize_hello(serde_json::json!({
+            "protocol": 2,
+            "daemonVersion": "0.10.0",
+            "agents": [
+                {
+                    "id": "claude",
+                    "displayName": "Claude Code",
+                    "custom": false,
+                    "enabled": true,
+                    "available": true,
+                    "accountCount": 3,
+                    "activeAccountId": "acc-work",
+                    "activeAccountLabel": "Work",
+                    "capabilities": {"bypassRestart": "onEnter"}
+                },
+                {
+                    "id": "acp:copilot",
+                    "displayName": "Copilot",
+                    "custom": true,
+                    "enabled": true,
+                    "available": true,
+                    "capabilities": {"bypassRestart": "onToggle"}
+                }
+            ],
+            "tools": []
+        }));
+        *conn.status.lock().unwrap() = serde_json::json!({
+            "status": "connected",
+            "hello": v2_hello,
+        });
+
+        let (main_c, main_s) = tokio::io::duplex(16384);
+        let (mr, mw) = tokio::io::split(main_c);
+        let main_rpc = crate::rpc::RpcConn::start(mr, mw, std::sync::Arc::new(|_| {}));
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc {
+            conn_id: 1,
+            config_ver: 0,
+            rpc: main_rpc.clone(),
+        });
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(main_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                seen_srv.lock().unwrap().push(req.method.clone());
+                let result = match req.method.as_str() {
+                    "agents.detect" => serde_json::json!([
+                        {
+                            "id": "claude",
+                            "displayName": "Claude Code",
+                            "custom": false,
+                            "enabled": true,
+                            "available": true,
+                            "accountCount": 3,
+                            "activeAccountId": "acc-work",
+                            "activeAccountLabel": "Work",
+                            "capabilities": {"bypassRestart": "onEnter"}
+                        },
+                        {
+                            "id": "acp:copilot",
+                            "displayName": "Copilot",
+                            "custom": true,
+                            "enabled": true,
+                            "available": true,
+                            "capabilities": {"bypassRestart": "onToggle"}
+                        }
+                    ]),
+                    _ => serde_json::json!({}),
+                };
+                let resp = serde_json::json!({"id": req.id, "result": result});
+                sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                sw.flush().await.unwrap();
+            }
+        });
+
+        // Must send v2 `agents.detect` directly (never downgrade to `tools.detect` / `acp.agents`)
+        // and preserve full v2 metadata verbatim.
+        let detected = hub.rpc("v2", "agents.detect", serde_json::json!({})).await.unwrap();
+        assert_eq!(seen.lock().unwrap().as_slice(), &["agents.detect"]);
+        assert_eq!(detected[0]["accountCount"], 3);
+        assert_eq!(detected[0]["activeAccountId"], "acc-work");
+        assert_eq!(detected[0]["activeAccountLabel"], "Work");
+        assert_eq!(detected[1]["capabilities"]["bypassRestart"], "onToggle");
+        // Cached `hello.tools` and `hello.acpAgents` must stay synced with `hello.agents`
+        // so `hosts.list` never rolls back newly detected built-ins or custom ACP agents.
+        {
+            let st = conn.status.lock().unwrap();
+            let tools = st["hello"]["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|t| t["kind"] == "claude" && t["available"] == true && t["accountCount"] == 3));
+            let acps = st["hello"]["acpAgents"].as_array().unwrap();
+            assert_eq!(acps.len(), 1);
+            assert_eq!(acps[0]["id"], "copilot");
+        }
+
+        main_rpc.close();
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn late_agents_latest_snapshot_does_not_overwrite_newer_agents_updated() {
+        let conn = super::HostConn::default();
+        *conn.status.lock().unwrap() = serde_json::json!({
+            "status": "connected",
+            "hello": {
+                "protocol": 2,
+                "tools": [{"kind": "claude", "available": true}],
+                "acpAgents": [],
+                "agents": [{"id": "claude", "displayName": "Claude", "custom": false, "enabled": true, "available": true}]
+            }
+        });
+        let ver_before = conn.bump_agents_ver();
+
+        // While `agents.latest` is in flight, `agents.updated` arrives with a newly added custom ACP agent.
+        {
+            let mut st = conn.status.lock().unwrap();
+            st["hello"]["agents"] = serde_json::json!([
+                {"id": "claude", "displayName": "Claude", "custom": false, "enabled": true, "available": true},
+                {"id": "acp:newone", "displayName": "New One", "custom": true, "enabled": true, "available": true}
+            ]);
+            crate::compat::sync_legacy_hello_fields_from_agents(&mut st["hello"]);
+            conn.bump_agents_ver();
+        }
+
+        // Now the stale `agents.latest` response arrives carrying only `claude`.
+        let mut stale_resp = serde_json::json!({
+            "agents": {"claude": {"latest": "2.4.0"}},
+            "tools": {"claude": {"latest": "2.4.0"}},
+            "jobs": {},
+            "agentsInfo": [{"id": "claude", "displayName": "Claude", "custom": false, "enabled": true, "available": true}],
+            "info": [{"kind": "claude", "available": true}]
+        });
+        assert!(!conn.apply_latest_agents_snapshot(ver_before, &mut stale_resp));
+        // Version metadata stays intact, but stale `agentsInfo`/`info` are stripped.
+        assert_eq!(stale_resp["agents"]["claude"]["latest"], "2.4.0");
+        assert!(stale_resp.get("agentsInfo").is_none());
+        assert!(stale_resp.get("info").is_none());
+        // Cached `hello.agents` & `hello.acpAgents` still have `acp:newone`.
+        let st = conn.status.lock().unwrap();
+        assert_eq!(st["hello"]["agents"].as_array().unwrap().len(), 2);
+        assert_eq!(st["hello"]["acpAgents"][0]["id"], "newone");
+        drop(st);
+
+        // When no concurrent update occurred, `agents.latest` DOES apply its fresh snapshot.
+        let ver_fresh = conn.agents_ver.load(std::sync::atomic::Ordering::SeqCst);
+        let mut fresh_resp = serde_json::json!({
+            "agents": {"claude": {"latest": "2.4.0"}},
+            "agentsInfo": [
+                {"id": "claude", "displayName": "Claude", "custom": false, "enabled": true, "available": true, "version": "2.4.0"},
+                {"id": "acp:newone", "displayName": "New One", "custom": true, "enabled": true, "available": true}
+            ]
+        });
+        assert!(conn.apply_latest_agents_snapshot(ver_fresh, &mut fresh_resp));
+        assert!(fresh_resp.get("agentsInfo").is_some());
+        assert_eq!(conn.status.lock().unwrap()["hello"]["agents"][0]["version"], "2.4.0");
     }
 }

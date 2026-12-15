@@ -1,4 +1,4 @@
-import { isHostSession, type HistoryEntry, type SessionInfo, type ToolKind } from './types.ts';
+import { isHostSession, sessionAgentId, type HistoryEntry, type SessionInfo, type ToolKind } from './types.ts';
 
 export const HISTORY_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi'];
 export const LOCAL_HISTORY_TOOLS: ToolKind[] = ['claude', 'codex', 'kiro', 'cursor', 'opencode', 'pi'];
@@ -37,8 +37,8 @@ export function formatFileSize(bytes?: number | null): string {
   return `${bytes} B`;
 }
 
-export function entryKey(h: Pick<HistoryEntry, 'tool' | 'id'>): string {
-  return `${h.tool}::${h.id}`;
+export function entryKey(h: Pick<HistoryEntry, 'agent' | 'tool' | 'id'>): string {
+  return `${h.agent ?? h.tool}::${h.id}`;
 }
 
 /** Merge backend `importedSessionId` with live sessions in store so imports/deletions reflect instantly. */
@@ -52,7 +52,7 @@ export function mergeHistoryWithLiveSessions(
   for (const s of liveSessions) {
     if (!isHostSession(s)) continue;
     liveById.set(s.id, s);
-    if (s.externalId) liveByExt.set(`${s.tool}::${s.externalId}`, s.id);
+    if (s.externalId) liveByExt.set(`${sessionAgentId(s) ?? s.tool}::${s.externalId}`, s.id);
   }
   return entries.map((e) => {
     const liveMatch = liveByExt.get(entryKey(e));
@@ -61,7 +61,7 @@ export function mergeHistoryWithLiveSessions(
     }
     if (e.importedSessionId) {
       const bound = liveById.get(e.importedSessionId);
-      if (!bound || bound.tool !== e.tool || bound.externalId !== e.id) {
+      if (!bound || (sessionAgentId(bound) ?? bound.tool) !== (e.agent ?? e.tool) || bound.externalId !== e.id) {
         return { ...e, importedSessionId: null };
       }
     }
@@ -104,7 +104,7 @@ export function filterHistoryEntries(
   const importedHidden = inRange.filter((h) => !!h.importedSessionId).length;
   const filtered = inRange.filter((h) => {
     if (hideImported && h.importedSessionId) return false;
-    if (tool && h.tool !== tool) return false;
+    if (tool && (h.agent ?? h.tool) !== tool) return false;
     if (!ql) return true;
     const hay = `${h.title} ${h.cwd} ${h.projectRoot ?? ''} ${h.branch ?? ''} ${h.id}`.toLowerCase();
     return hay.includes(ql);
@@ -147,7 +147,7 @@ export function groupHistoryByProject(entries: HistoryEntry[], home?: string): P
       map.set(normKey, g);
     }
     g.entries.push(h);
-    g.tools.add(h.tool);
+    g.tools.add((h.agent ?? h.tool) as ToolKind);
     if (h.updatedAt > g.latestUpdatedAt) g.latestUpdatedAt = h.updatedAt;
     if (h.importedSessionId) g.importedCount += 1;
     else g.importableCount += 1;
@@ -173,7 +173,10 @@ export function groupHistoryByProject(entries: HistoryEntry[], home?: string): P
       branch: g.branch,
       worktreeCount: g.worktreePaths.size,
       entries: g.entries,
-      tools: HISTORY_TOOLS.filter((t) => g.tools.has(t)),
+      tools: [
+        ...HISTORY_TOOLS.filter((t) => g.tools.has(t)),
+        ...Array.from(g.tools).filter((t) => !HISTORY_TOOLS.includes(t)),
+      ],
       latestUpdatedAt: g.latestUpdatedAt,
       importableCount: g.importableCount,
       importedCount: g.importedCount,

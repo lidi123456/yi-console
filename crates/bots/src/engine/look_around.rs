@@ -45,6 +45,7 @@ pub fn is_look_around_allowed_action(action: &str) -> bool {
             | "sop_get"
             | "list_host_info"
             | "list_tools"
+            | "list_agents"
             | "suggest"
     )
 }

@@ -225,7 +225,7 @@ export function AcpAgentModal({
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await rpc<AcpTestResult>(hostId, 'acp.test', { agent: candidate });
+      const res = await rpc<AcpTestResult>(hostId, 'agents.custom.test', { agent: candidate });
       setTestResult(res);
     } catch (e) {
       setError(trErr(e));

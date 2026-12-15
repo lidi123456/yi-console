@@ -7,7 +7,7 @@ import { sideChatTitle } from '../sideChat';
 import { errorToast, navigate, openNewSession, useStore } from '../store';
 import { rpc } from '../transport';
 import type { HostEntry } from '../store';
-import { isHostSession, sessionAcpAgent, sessionProjectDir, supportsAccountsTool, supportsProviderAuthTool, TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
+import { agentCaps, isHostSession, sessionAcpAgent, sessionProjectDir, TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
 import { basename, fmtTokens, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
@@ -130,7 +130,7 @@ async function autoResumeAct(x: Item, action: 'restore' | 'dismiss') {
 function Card({ x, edge, children, multi }: { x: Item; edge: string; children: React.ReactNode; multi: boolean }) {
   const s = x.s;
   const acpAgents = useStore((st) => st.hosts.find((h) => h.config.id === x.hostId)?.status.hello?.acpAgents);
-  const acp = s.tool === 'acp' ? sessionAcpAgent(s, acpAgents) : undefined;
+  const acp = sessionAcpAgent(s, acpAgents);
   const title = x.parent ? sideChatTitle(s) : s.title || t('newSession');
   const parentTitle = x.parent ? x.parent.title || t('newSession') : '';
   return (
@@ -143,7 +143,7 @@ function Card({ x, edge, children, multi }: { x: Item; edge: string; children: R
       onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(x)}
     >
       <div className="ov-card-top">
-        <ToolBadge tool={s.tool} size={22} label={acp?.name || s.acpAgentName} color={acp?.color} />
+        <ToolBadge tool={s.agent ?? s.tool} size={22} label={acp?.name || s.acpAgentName} color={acp?.color} />
         <div className="min0 grow">
           <div className="ov-card-title">
             {x.parent && (
@@ -400,7 +400,7 @@ const ReviewCard = memo(function ReviewCard({ x, multi }: { x: Item; multi: bool
 const MiniRow = memo(function MiniRow({ x }: { x: Item }) {
   const s = x.s;
   const acpAgents = useStore((st) => st.hosts.find((h) => h.config.id === x.hostId)?.status.hello?.acpAgents);
-  const acp = s.tool === 'acp' ? sessionAcpAgent(s, acpAgents) : undefined;
+  const acp = sessionAcpAgent(s, acpAgents);
   const live = s.tool !== 'files' && s.tool !== 'browser' && (s.status === 'running' || s.status === 'starting');
   return (
     <button
@@ -409,7 +409,7 @@ const MiniRow = memo(function MiniRow({ x }: { x: Item }) {
       onContextMenu={(e) => openMenu(e, sessionMenu(x.hostId, s))}
       title={`${s.title || t('newSession')}\n${s.tool === 'browser' ? (s.browser?.profileName || '') : s.cwd}`}
     >
-      <ToolBadge tool={s.tool} size={16} label={acp?.name || s.acpAgentName} color={acp?.color} />
+      <ToolBadge tool={s.agent ?? s.tool} size={16} label={acp?.name || s.acpAgentName} color={acp?.color} />
       <span className="ov-mini-t truncate">
         {s.title || `${t('newSession')} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)}`}
       </span>
@@ -585,12 +585,24 @@ export function Home() {
     const lines: string[] = [];
     for (const h of connected) {
       const parts: string[] = [];
-      for (const ti of h.status.hello?.tools ?? []) {
-        if (!supportsAccountsTool(ti.kind) && !supportsProviderAuthTool(ti.kind)) continue;
-        const cnt = ti.accountCount ?? 0;
-        total += cnt;
-        if (ti.activeAccountLabel) parts.push(`${TOOL_LABEL[ti.kind]}: ${ti.activeAccountLabel}`);
-        else if (cnt > 0) parts.push(`${TOOL_LABEL[ti.kind]} (${cnt})`);
+      const hAgents = h.status.hello?.agents;
+      if (hAgents && hAgents.length > 0) {
+        for (const ai of hAgents) {
+          if (ai.capabilities.authMode === 'none') continue;
+          const cnt = ai.accountCount ?? 0;
+          total += cnt;
+          const label = ai.displayName || TOOL_LABEL[ai.id as ToolKind] || ai.id;
+          if (ai.activeAccountLabel) parts.push(`${label}: ${ai.activeAccountLabel}`);
+          else if (cnt > 0) parts.push(`${label} (${cnt})`);
+        }
+      } else {
+        for (const ti of h.status.hello?.tools ?? []) {
+          if (agentCaps(ti.kind).authMode === 'none') continue;
+          const cnt = ti.accountCount ?? 0;
+          total += cnt;
+          if (ti.activeAccountLabel) parts.push(`${TOOL_LABEL[ti.kind]}: ${ti.activeAccountLabel}`);
+          else if (cnt > 0) parts.push(`${TOOL_LABEL[ti.kind]} (${cnt})`);
+        }
       }
       if (parts.length) lines.push(connected.length > 1 ? `${h.config.name} · ${parts.join(' · ')}` : parts.join(' · '));
     }
@@ -599,22 +611,39 @@ export function Home() {
 
   const openAccounts = () => {
     const rememberedHost = lsGet('last-host', '');
+    const hostHasAccounts = (h: (typeof connected)[number]) => {
+      const hAgents = h.status.hello?.agents;
+      if (hAgents && hAgents.length > 0) {
+        return hAgents.some((ai) => ai.capabilities.authMode !== 'none' && (ai.accountCount ?? 0) > 0);
+      }
+      return (h.status.hello?.tools ?? []).some((ti) => agentCaps(ti.kind).authMode !== 'none' && (ti.accountCount ?? 0) > 0);
+    };
     const targetHost =
       connected.find((h) => h.config.id === rememberedHost) ??
-      connected.find((h) =>
-        (h.status.hello?.tools ?? []).some((ti) => (supportsAccountsTool(ti.kind) || supportsProviderAuthTool(ti.kind)) && (ti.accountCount ?? 0) > 0),
-      ) ??
+      connected.find(hostHasAccounts) ??
       connected[0];
     if (!targetHost) return;
-    const hostTools = targetHost.status.hello?.tools ?? [];
+    const targetAgents = targetHost.status.hello?.agents;
     const lastTool = lsGet<ToolKind>('last-tool', 'claude');
-    const canManage = (k: ToolKind) => supportsAccountsTool(k) || supportsProviderAuthTool(k);
-    const pickTool =
-      (canManage(lastTool) && hostTools.some((ti) => ti.kind === lastTool && (ti.available || (ti.accountCount ?? 0) > 0))
-        ? lastTool
-        : undefined) ??
-      hostTools.find((ti) => canManage(ti.kind) && (ti.accountCount ?? 0) > 0)?.kind ??
-      hostTools.find((ti) => canManage(ti.kind) && ti.available)?.kind;
+    let pickTool: ToolKind | undefined;
+    if (targetAgents && targetAgents.length > 0) {
+      const manageable = targetAgents.filter((ai) => ai.capabilities.authMode !== 'none');
+      pickTool =
+        (manageable.some((ai) => ai.id === lastTool && (ai.available || (ai.accountCount ?? 0) > 0))
+          ? lastTool
+          : undefined) ??
+        (manageable.find((ai) => (ai.accountCount ?? 0) > 0)?.id as ToolKind | undefined) ??
+        (manageable.find((ai) => ai.available)?.id as ToolKind | undefined);
+    } else {
+      const hostTools = targetHost.status.hello?.tools ?? [];
+      const canManage = (k: ToolKind) => agentCaps(k).authMode !== 'none';
+      pickTool =
+        (canManage(lastTool) && hostTools.some((ti) => ti.kind === lastTool && (ti.available || (ti.accountCount ?? 0) > 0))
+          ? lastTool
+          : undefined) ??
+        hostTools.find((ti) => canManage(ti.kind) && (ti.accountCount ?? 0) > 0)?.kind ??
+        hostTools.find((ti) => canManage(ti.kind) && ti.available)?.kind;
+    }
     openAccountManager({ hostId: targetHost.config.id, tool: pickTool });
   };
 

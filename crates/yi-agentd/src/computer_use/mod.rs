@@ -798,13 +798,20 @@ impl Desktop {
         );
         response.map(|value| {
             let mut value = model_result(value);
-            // Kiro CLI v2 serializes MCP images as text. Its native file reader handles vision correctly.
-            if info.tool == yi_proto::ToolKind::Kiro {
+            let settings = hub.settings.read().unwrap().clone();
+            let agent = hub.agents.resolve_session(&info, &settings);
+            if agent
+                .as_ref()
+                .is_some_and(|a| a.mcp_image_fallback_hint(std::path::Path::new(""), true).is_some())
+            {
+                let agent = agent.unwrap();
                 if let Some(content) = value.get_mut("content").and_then(Value::as_array_mut) {
                     content.retain(|item| item["type"] != "image");
                     for image in &model_images {
                         let path = crate::paths::base_dir().join("uploads").join(sid).join(&image.id);
-                        content.push(json!({"type":"text","text":format!("Yi Console captured the screenshot. Screenshot artifact: {}. Kiro CLI cannot view MCP image blocks directly: use your built-in read/fs_read image mode to open this exact image file before judging pixels. Read only this returned screenshot artifact, not other files. Do not infer screenshot contents from the accessibility tree.", path.display())}));
+                        if let Some(text) = agent.mcp_image_fallback_hint(&path, true) {
+                            content.push(json!({"type": "text", "text": text}));
+                        }
                     }
                 }
             }

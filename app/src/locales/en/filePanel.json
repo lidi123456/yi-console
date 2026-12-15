@@ -533,7 +533,7 @@
   "sideChatHiddenBadge": "Side chat",
   "sideChatNew": "New side chat",
   "sideChatNewWithTool": "New side chat with {{tool}}…",
-  "sideChatNoToolAvailable": "No AI tool available on this host for a side chat",
+  "sideChatNoToolAvailable": "No AI Agent available on this host for a side chat",
   "sideChatNothingToAdd": "Nothing to add from this side chat yet",
   "sideChatOrWebTip": "New side chat or web tab",
   "sideChatPlaceholder": "Ask a side question… (Enter to send, Shift+Enter for newline)",

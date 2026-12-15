@@ -13,7 +13,7 @@ import {
   type HeatmapGrid,
   type QuickCustomKind,
 } from '../statsCore';
-import { parseUsageToolKey, type AcpAgentInfo } from '../types';
+import { parseUsageToolKey, type AcpAgentInfo, type AgentInfo } from '../types';
 
 const t = getT('statsWidgets');
 
@@ -152,12 +152,14 @@ export function UsageHeatmap({
   useCost = false,
   caption,
   acpAgents,
+  agents,
 }: {
   grid: HeatmapGrid;
   compact?: boolean;
   useCost?: boolean;
   caption?: string;
   acpAgents?: readonly AcpAgentInfo[];
+  agents?: readonly AgentInfo[];
 }) {
   const [, lang] = useLang();
   const [active, setActive] = useState<HeatmapCell | null>(null);
@@ -191,7 +193,7 @@ export function UsageHeatmap({
     if (!v) return t('heatmapEmpty', { day: active.day });
     const toolParts = Object.entries(active.byTool)
       .map(([k, u]) => ({
-        label: parseUsageToolKey(k, acpAgents).label,
+        label: parseUsageToolKey(k, acpAgents, agents).label,
         tok: tokensOf(u),
         credits: u.credits,
         cost: u.costUsd,
@@ -289,6 +291,7 @@ export function UsageBarChart({
   metric,
   compact = false,
   acpAgents,
+  agents,
 }: {
   buckets: ChartBucket[];
   max: number;
@@ -296,6 +299,7 @@ export function UsageBarChart({
   metric: 'tokens' | 'credits' | 'cost';
   compact?: boolean;
   acpAgents?: readonly AcpAgentInfo[];
+  agents?: readonly AgentInfo[];
 }) {
   useLang();
   const [hover, setHover] = useState<string | null>(null);
@@ -330,7 +334,7 @@ export function UsageBarChart({
                 y={y}
                 width={Math.max(bw * (1 - barGap * 2), 1)}
                 height={Math.max(h - 1, 0.8)}
-                fill={usageToolColor(tool, acpAgents)}
+                fill={usageToolColor(tool, acpAgents, agents)}
                 rx={bw > 8 ? 1.5 : 0.75}
               />
             ) : null;
@@ -362,16 +366,16 @@ export function UsageBarChart({
               .filter((tool) => (hovered.byTool[tool] ?? 0) > 0)
               .map((tool) => (
                 <span key={tool} className="legend">
-                  <i style={{ background: usageToolColor(tool, acpAgents) }} />
-                  {parseUsageToolKey(tool, acpAgents).label} {fmt(hovered.byTool[tool] ?? 0)}
+                  <i style={{ background: usageToolColor(tool, acpAgents, agents) }} />
+                  {parseUsageToolKey(tool, acpAgents, agents).label} {fmt(hovered.byTool[tool] ?? 0)}
                 </span>
               ))}
           </>
         ) : (
           tools.map((tool) => (
             <span key={tool} className="legend">
-              <i style={{ background: usageToolColor(tool, acpAgents) }} />
-              {parseUsageToolKey(tool, acpAgents).label}
+              <i style={{ background: usageToolColor(tool, acpAgents, agents) }} />
+              {parseUsageToolKey(tool, acpAgents, agents).label}
             </span>
           ))
         )}

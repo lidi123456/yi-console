@@ -29,6 +29,20 @@ use yi_client::ext::Identity;
 use yi_client::ClientHub;
 use yi_proto::{error_codes, AppError};
 
+/// Extract the canonical session agent/tool identifier from a v2 or v1 `SessionInfo` JSON object.
+fn extract_session_agent(s: &Value) -> String {
+    if let Some(a) = s["agent"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+        return a.to_string();
+    }
+    let tool = s["tool"].as_str().map(str::trim).unwrap_or("");
+    if tool == "acp" {
+        if let Some(aid) = s["acpAgentId"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+            return format!("acp:{aid}");
+        }
+    }
+    tool.to_string()
+}
+
 const WELCOME_NOTE: &str = "\
 ---
 tags:
@@ -391,7 +405,7 @@ impl Engine {
         for s in list.as_array().into_iter().flatten() {
             if let Some(sid) = s["id"].as_str() {
                 let title = s["title"].as_str().unwrap_or("").to_string();
-                let tool = s["tool"].as_str().unwrap_or("").to_string();
+                let tool = extract_session_agent(s);
                 let perm = s["permissionMode"].as_str().unwrap_or("").to_string();
                 let read_only_review = s["review"].is_object();
                 sessions.insert(
@@ -432,10 +446,10 @@ impl Engine {
                 }
             }
         } else if method == "session.updated" {
-            let s = &params["session"];
+            let s = params.get("session").filter(|v| v.is_object()).unwrap_or(params);
             if let Some(sid) = s["id"].as_str() {
                 let title = s["title"].as_str().unwrap_or("").to_string();
-                let tool = s["tool"].as_str().unwrap_or("").to_string();
+                let tool = extract_session_agent(s);
                 let perm = s["permissionMode"].as_str().unwrap_or("").to_string();
                 let read_only_review = s["review"].is_object();
                 self.sessions.lock().unwrap().insert(
@@ -1985,12 +1999,13 @@ impl Engine {
             .map(str::to_string)
             .or_else(|| obs.as_ref().map(|o| o.title.clone()))
             .unwrap_or_default();
-        let tool_snapshot = args["tool"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| obs.as_ref().map(|o| o.tool.clone()))
-            .unwrap_or_default();
+        let parsed_arg_agent = extract_session_agent(args);
+        let tool_snapshot = match (parsed_arg_agent.as_str(), obs.as_ref().map(|o| o.tool.as_str())) {
+            ("", Some(obs_tool)) => obs_tool.to_string(),
+            ("acp", Some(obs_tool)) if obs_tool.starts_with("acp:") => obs_tool.to_string(),
+            ("", None) => String::new(),
+            (a, _) => a.to_string(),
+        };
         let link = NoteSessionLink {
             id: format!("l-{}", &uuid::Uuid::new_v4().to_string()[..10]),
             vault_id: vault.id.clone(),
@@ -2775,5 +2790,87 @@ fn split_folder_stem(rel_path: &str) -> (String, String) {
     match clean.rsplit_once('/') {
         Some((f, s)) => (f.to_string(), s.to_string()),
         None => (String::new(), clean.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+    use yi_client::ClientHub;
+
+    #[tokio::test]
+    async fn observe_accepts_flat_and_wrapped_session_updated_and_links_preserve_acp_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = ClientHub::new(
+            dir.path().join("client"),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+        );
+        let notes = crate::start(&hub, &dir.path().join("app"), "TestPC").unwrap();
+        let engine = &notes.engine;
+        let vault_dir = dir.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::write(vault_dir.join("note.md"), "# Note\n").unwrap();
+        let added = engine
+            .command(
+                "notes.vaults.add",
+                json!({ "name": "v", "rootPath": vault_dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let vid = added["id"].as_str().unwrap().to_string();
+
+        // Flat SessionInfo payload (the real yi-agentd wire format for session.updated)
+        engine.observe(
+            "local",
+            "session.updated",
+            &json!({
+                "id": "s-flat",
+                "title": "Copilot Session",
+                "agent": "acp:copilot",
+                "tool": "acp",
+                "acpAgentId": "copilot",
+                "permissionMode": "plan"
+            }),
+        );
+        {
+            let map = engine.sessions.lock().unwrap();
+            let obs = map.get(&("local".into(), "s-flat".into())).expect("flat session.updated observed");
+            assert_eq!(obs.title, "Copilot Session");
+            assert_eq!(obs.tool, "acp:copilot");
+            assert_eq!(obs.permission_mode, "plan");
+        }
+
+        // Legacy link caller sending only bare tool="acp" must preserve observed "acp:copilot"
+        let link = engine
+            .cmd_links_add(&json!({
+                "vaultId": vid,
+                "path": "note.md",
+                "hostId": "local",
+                "sessionId": "s-flat",
+                "tool": "acp"
+            }))
+            .unwrap();
+        assert_eq!(link["toolSnapshot"], "acp:copilot");
+
+        // Wrapped {"session": ...} payload still works too
+        engine.observe(
+            "local",
+            "session.updated",
+            &json!({
+                "session": {
+                    "id": "s-wrap",
+                    "title": "Wrapped",
+                    "tool": "claude",
+                    "permissionMode": "default"
+                }
+            }),
+        );
+        let map = engine.sessions.lock().unwrap();
+        assert_eq!(
+            map.get(&("local".into(), "s-wrap".into())).map(|o| o.tool.as_str()),
+            Some("claude")
+        );
     }
 }

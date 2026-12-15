@@ -257,6 +257,10 @@ pub struct HubBotBackend(pub Arc<Hub>);
 
 impl DaemonBackend for HubBotBackend {
     fn host_info(&self) -> HostInfo {
+        let agents = crate::server::agents(&self.0, false)
+            .into_iter()
+            .filter_map(|a| serde_json::to_value(a).ok())
+            .collect();
         let tools = crate::server::tools(&self.0, false)
             .into_iter()
             .filter_map(|t| serde_json::to_value(t).ok())
@@ -270,6 +274,7 @@ impl DaemonBackend for HubBotBackend {
             arch: std::env::consts::ARCH.into(),
             computer_use: crate::computer_use::supported(),
             browser_use: true,
+            agents,
             tools,
         }
     }
@@ -298,6 +303,32 @@ impl DaemonBackend for HubBotBackend {
     fn emit_session_event(&self, session_id: &str, body: yi_proto::EventBody) -> Result<()> {
         self.0.emit(session_id, 0, body);
         Ok(())
+    }
+
+    fn mcp_supported_agents(&self) -> Vec<String> {
+        let settings = self.0.settings.read().unwrap().clone();
+        self.0.agents.mcp_supported_ids(&settings)
+    }
+
+    fn is_bot_slash_bypass(&self, agent_id: &str, text: &str) -> bool {
+        let trimmed = text.trim_start();
+        if !trimmed.starts_with('/') {
+            return false;
+        }
+        let settings = self.0.settings.read().unwrap().clone();
+        let skill_at_zero = yi_proto::AgentId::try_new(agent_id)
+            .ok()
+            .and_then(|id| self.0.agents.resolve(&id, &settings))
+            .map(|a| a.capabilities(&settings).slash_commands.skill_at_zero)
+            .unwrap_or(true);
+        if skill_at_zero {
+            true
+        } else {
+            matches!(
+                trimmed.split_whitespace().next(),
+                Some("/compact" | "/review" | "/init")
+            )
+        }
     }
 }
 

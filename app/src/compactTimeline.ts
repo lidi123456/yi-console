@@ -1,4 +1,4 @@
-import type { HubEvent, ToolKind } from './types.ts';
+import { agentCaps, type AgentInfo, type HubEvent, type ToolKind } from './types.ts';
 
 export type CompactEvent = Extract<HubEvent, { kind: 'compact' }>;
 
@@ -59,10 +59,15 @@ export function createCompactTracker(allowPostTurnCompact = false): CompactTrack
 export function isCompactLive(
   itemKey: string,
   activeCompactKey: string | null,
-  tool?: ToolKind,
+  toolOrAllowIdle?: ToolKind | string | boolean,
   status?: string,
+  agents?: readonly AgentInfo[],
 ): boolean {
-  return Boolean(activeCompactKey && itemKey === activeCompactKey && (status === 'running' || (tool === 'kiro' && status === 'idle')));
+  const allowIdleActive =
+    typeof toolOrAllowIdle === 'boolean'
+      ? toolOrAllowIdle
+      : Boolean(toolOrAllowIdle && agentCaps(toolOrAllowIdle, agents).compact.allowIdleActive);
+  return Boolean(activeCompactKey && itemKey === activeCompactKey && (status === 'running' || (allowIdleActive && status === 'idle')));
 }
 
 export function isCompactingAtTail(

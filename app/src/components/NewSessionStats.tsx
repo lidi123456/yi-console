@@ -17,7 +17,7 @@ import {
   type StatsRangePreset,
 } from '../stats';
 import type { HostEntry } from '../store';
-import { parseUsageToolKey, type AcpAgentInfo, type ToolKind } from '../types';
+import { parseUsageToolKey, type AcpAgentInfo, type AgentInfo, type ToolKind } from '../types';
 import { lsGet, lsSet, timeAgo } from '../util';
 import { Icon, ToolBadge } from './Icon';
 import { openMenu } from './Overlay';
@@ -85,6 +85,15 @@ export function NewSessionStats({
     const map = new Map<string, AcpAgentInfo>();
     for (const h of statsHosts) {
       for (const a of h.status.hello?.acpAgents ?? []) {
+        if (!map.has(a.id)) map.set(a.id, a);
+      }
+    }
+    return [...map.values()];
+  }, [statsHosts]);
+  const allAgents = useMemo(() => {
+    const map = new Map<string, AgentInfo>();
+    for (const h of statsHosts) {
+      for (const a of h.status.hello?.agents ?? []) {
         if (!map.has(a.id)) map.set(a.id, a);
       }
     }
@@ -173,7 +182,7 @@ export function NewSessionStats({
       ? [selectedProj, ...projects]
       : projects;
   const multiHost = hosts.length > 1;
-  const hasQuotaTools = quotaToolsFor(activeQuotaHost?.status.hello?.tools).length > 0;
+  const hasQuotaTools = quotaToolsFor(activeQuotaHost?.status.hello?.tools, activeQuotaHost?.status.hello?.agents).length > 0;
 
   const primaryTokenStr = merged
     ? merged.totalTokens > 0 || merged.totalCredits <= 0
@@ -389,13 +398,13 @@ export function NewSessionStats({
                     {merged?.topModel ? (
                       <>
                         {merged.topModelTool && (() => {
-                          const parsed = parseUsageToolKey(merged.topModelTool, allAcpAgents);
+                          const parsed = parseUsageToolKey(merged.topModelTool, allAcpAgents, allAgents);
                           return (
                             <ToolBadge
                               tool={parsed.tool}
                               size={13}
                               label={parsed.acpAgent?.name || parsed.label}
-                              color={parsed.acpAgent?.color}
+                              color={parsed.color}
                             />
                           );
                         })()}
@@ -415,7 +424,7 @@ export function NewSessionStats({
                   </button>
                 </div>
               ) : (
-                heatGrid && <UsageHeatmap grid={heatGrid} compact acpAgents={allAcpAgents} />
+                heatGrid && <UsageHeatmap grid={heatGrid} compact acpAgents={allAcpAgents} agents={allAgents} />
               )}
             </>
           )}
@@ -431,12 +440,12 @@ export function NewSessionStats({
           ) : (
             <div className="ns-model-list">
               {merged.modelRanking.map((m) => {
-                const parsed = parseUsageToolKey(m.tool, allAcpAgents);
-                const barColor = usageToolColor(m.tool, allAcpAgents);
+                const parsed = parseUsageToolKey(m.tool, allAcpAgents, allAgents);
+                const barColor = usageToolColor(m.tool, allAcpAgents, allAgents);
                 return (
                 <div key={`${m.tool}:${m.model}`} className="ns-model-row">
                   <div className="ns-model-head">
-                    <ToolBadge tool={parsed.tool} size={14} label={parsed.acpAgent?.name || parsed.label} color={parsed.acpAgent?.color} />
+                    <ToolBadge tool={parsed.tool} size={14} label={parsed.acpAgent?.name || parsed.label} color={parsed.color} />
                     <span className="ns-model-name truncate" title={m.model}>
                       {m.model}
                     </span>

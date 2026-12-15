@@ -9,7 +9,7 @@
   "runningCount": "{{n}} running",
   "attnCount": "{{n}} waiting for you",
   "accounts": "Accounts",
-  "accountsTip": "Manage AI tool accounts and API keys across hosts",
+  "accountsTip": "Manage AI Agent accounts and API keys across hosts",
   "quota": "Quota",
   "aToolHitItsLimit": "A tool has hit its usage limit",
   "toolQuota": "Tool Quota",

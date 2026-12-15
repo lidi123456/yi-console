@@ -307,28 +307,22 @@ fn is_generic_launcher(path: &Path) -> bool {
     GENERIC_LAUNCHERS.contains(&stem.as_str())
 }
 
-pub fn detect(settings: &DaemonSettings) -> Vec<AcpAgentInfo> {
-    settings
-        .acp_agents
-        .iter()
-        .map(|agent| {
-            let path = resolve_program(agent);
-            let version = path
-                .as_deref()
-                .filter(|p| !is_generic_launcher(p))
-                .and_then(|p| crate::tools::version_of_timeout(p, Duration::from_secs(3)));
-            AcpAgentInfo {
-                id: agent.id.clone(),
-                name: agent.name.clone(),
-                enabled: agent.enabled,
-                available: path.is_some(),
-                path: path.map(|p| p.display().to_string()),
-                version,
-                color: agent.color.clone(),
-                login_hint: agent.login_hint.clone(),
-            }
-        })
-        .collect()
+pub fn detect_one(agent: &AcpAgentConfig) -> AcpAgentInfo {
+    let path = resolve_program(agent);
+    let version = path
+        .as_deref()
+        .filter(|p| !is_generic_launcher(p))
+        .and_then(|p| crate::tools::version_of_timeout(p, Duration::from_secs(3)));
+    AcpAgentInfo {
+        id: agent.id.clone(),
+        name: agent.name.clone(),
+        enabled: agent.enabled,
+        available: path.is_some(),
+        path: path.map(|p| p.display().to_string()),
+        version,
+        color: agent.color.clone(),
+        login_hint: agent.login_hint.clone(),
+    }
 }
 
 pub fn has_bypass_overrides(agent: &AcpAgentConfig) -> bool {
@@ -341,9 +335,12 @@ pub fn fingerprint(agent: &AcpAgentConfig, permission_mode: &str) -> String {
     let bypass = permission_mode == "bypass";
     let payload = serde_json::json!({
         "id": agent.id,
+        "name": agent.name,
+        "enabled": agent.enabled,
         "command": agent.command,
         "args": agent.args,
         "env": agent.env,
+        "loginHint": agent.login_hint,
         "passMcpServers": agent.pass_mcp_servers,
         "authMethod": agent.auth_method,
         "bypassArgs": if bypass { &agent.bypass_args[..] } else { &[] },

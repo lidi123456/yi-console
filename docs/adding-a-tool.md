@@ -1,35 +1,36 @@
-# 接入新的 AI 编码工具
+# 接入新的 AI Agent
 
-English: [Adding a new AI coding tool](adding-a-tool.en.md)
+English: [Adding a new AI Agent](adding-a-tool.en.md)
 
-这份文档说明接入一个新工具（比如 Gemini CLI、OpenCode）时要做哪些事，才能和现有的 Claude Code、Codex、Cursor、Kiro、Qoder、CodeBuddy 用起来一样。
+这份文档说明接入一个新的 AI Agent（比如 Gemini CLI、OpenCode 或自定义 ACP Agent）时要做哪些事，才能和现有的 Claude Code、Codex、Cursor、Kiro、Qoder、CodeBuddy、Antigravity、OpenCode、Pi 用起来一样。
 
-每一项都写了**要做什么**、**改哪里**和**参考哪个工具**。工具本身不支持的能力不用硬做，但要在界面上体现出来：不给入口，或者给出明确的提示，不能点了没反应或者报看不懂的错。最后的验收清单逐条过一遍。
+主引擎采用 **`AiAgent` 接口 + 能力声明（`AgentCapabilities` / `AgentAuthSchema`）+ `AgentRegistry`** 架构：后端 `hub/`、`server.rs` 和共享 ACP 运行时不再按具体 Agent 做 `match` 特判，前端也直接消费守护进程下发的 `HelloResult.agents` 能力与鉴权表单声明。Agent 本身不支持的能力只需在 `capabilities()` 里如实声明即可，界面会自动隐藏入口或给出明确提示。最后的验收清单逐条过一遍。
 
 ## 0. 先确定接入方式
 
-| 工具提供的接口 | 做法 | 参考 |
+| Agent 提供的接口 | 做法 | 参考 |
 |---|---|---|
-| ACP（Agent Client Protocol，`xxx acp` / `xxx --acp`） | **首选**。复用 `crates/yi-agentd/src/adapters/acp.rs`，只补工具特有的部分 | Kiro、Qoder、CodeBuddy、Cursor |
-| 自己的结构化协议（stream-json、JSON-RPC app-server 等） | 在 `adapters/` 下新写一个适配器 | `claude.rs`（stream-json）、`codex.rs`（app-server） |
-| 只有交互界面 | 只做终端模式，走 `adapters/pty.rs` | `shell` |
+| 任意标准 ACP CLI（无需写 Rust 代码） | 直接在「主机设置 → 自定义 ACP Agent」中通过 `acp:<slug>` 配置接入 | `acpPresets.ts`、`agents/custom_acp/` |
+| 内置 ACP（Agent Client Protocol，`xxx acp` / `xxx --acp`） | **首选**。在 `crates/yi-agentd/src/agents/<name>/` 实现 `AiAgent`，并在 `adapters/acp/<name>.rs`（或 `adapters/acp/dialect.rs`）实现 `AcpDialect` 复用 `adapters/acp/{mod.rs,dispatch.rs}` | `cursor`、`kiro`、`qoder`、`codebuddy`（在 `dialect.rs`）、`antigravity`、`opencode` |
+| 自己的结构化协议（stream-json、JSON-RPC app-server 等） | 在 `crates/yi-agentd/src/agents/<name>/adapter.rs` 实现独立适配器并实现 `AiAgent` | `agents/claude/`、`agents/codex/`、`agents/pi/` |
+| 只有交互界面 | 仅声明支持终端模式（实现 `AgentTerminal`） | `adapters/pty.rs` |
 
-同一个工具通常两种模式都要做：**对话模式**（结构化，Yi Console 自己画界面）和**终端模式**（在 tmux / 伪终端里跑工具自己的界面）。两种模式要能**接着同一个工具会话**互相切换。
+同一个内置 Agent 通常两种模式都要做：**对话模式**（结构化，Yi Console 自己画界面）和**终端模式**（在 tmux / 伪终端里跑它自己的界面）。两种模式要能**接着同一个会话**互相切换。
 
 ## 1. 基础登记（必做）
 
 | 内容 | 位置 |
 |---|---|
-| 工具枚举：`ToolKind` 加变体，同步 `ALL`、`as_str()` | `crates/proto/src/lib.rs` |
-| 前端类型和显示名：`ToolKind` 联合类型、`TOOL_LABEL` | `app/src/types.ts` |
-| 守护进程消息里的显示名 | `crates/yi-agentd/src/hub.rs` 里返回 "Claude Code"、"Kiro" 的那个 match |
-| 可执行文件名（按顺序尝试）、各平台的常见安装目录（Windows 的 `%LOCALAPPDATA%`、npm 全局目录等） | `crates/yi-agentd/src/tools.rs` 的 `binary_names`、`resolve`、`detect` |
-| 进 ACP 的参数（子命令还是开关） | `acp.rs` 的 `acp_arg` |
-| 工具徽标（用官方 logo，图形内联在代码里，注明来源和许可） | `app/src/components/Icon.tsx` 的 `ToolBadge` |
-| 工具配色 `--c-<tool>`（亮色、暗色两套都要看） | `app/src/styles/tokens.css` |
-| 系统设置里的工具列表（路径、额外参数） | `app/src/components/SettingsView.tsx` |
-| 历史页、用量页里的工具列表 | `HistoryView.tsx` 的 `HISTORY_TOOLS`，`StatsView.tsx` 的颜色和 `QUOTA_TOOLS` |
-| 显示名在中英文界面都要对 | 字符串加到 `app/src/locales/zh/*.json` 和 `en/*.json`，代码里用 `getT()` 取 |
+| 垂直实现目录：实现 `AiAgent`（`id`、`display_name`、`capabilities()`、`detect_info()`、`start_structured()`、`pre_send_check()`、`native_statusline()` 等）及按需实现可选子 Trait（`AgentModelPolicy` / `AgentTerminal` / `AgentHistory` / `AgentProbe` / `AgentAccountDriver`（含 `auth_schema()`）/ `AgentProviderAuth` / `AgentSkills` / `AgentStatsSource` / `AgentSubagentLog`），并注册进 `AgentRegistry::new(...)` | `crates/yi-agentd/src/agents/<name>/mod.rs`、`crates/yi-agentd/src/agents/mod.rs` |
+| 若需兼容 v1 旧协议字段：在 `ToolKind` 增补变体及 `AgentId` 映射，并在 `crates/client/src/compat.rs` 补齐 v1 能力/鉴权合成表 | `crates/proto/src/lib.rs`、`crates/proto/src/agent.rs`、`crates/client/src/compat.rs` |
+| 可执行文件名（按顺序尝试）与各平台常见安装目录（Windows `%LOCALAPPDATA%`、npm 全局目录等） | `agents/<name>/mod.rs` 与 `crates/yi-agentd/src/tools.rs` |
+| ACP 方言（启动参数、环境变量、超时、后台轮询、插话与 JSON-RPC 钩子） | `crates/yi-agentd/src/adapters/acp/<name>.rs` 或 `adapters/acp/dialect.rs`（实现 `AcpDialect`） |
+| 前端离线默认能力与显示名回退（连上 v2 守护进程后会被 `hello.agents` 覆盖） | `app/src/types.ts`（`TOOL_LABEL`、`defaultCapabilitiesFor`） |
+| Agent 徽标（用官方 logo，图形内联在代码里，注明来源和许可） | `app/src/components/Icon.tsx` 的 `ToolBadge` |
+| Agent 配色 `--c-<agent>`（亮色、暗色两套都要配对，`styles-layers.test.mjs` 会校验） | `app/src/styles/tokens.css` |
+| 中英文文案（若有新增提示/错误 key，需同步写入并保持既有 `errors.json` key 和 `{{tool}}` 占位符不变） | `app/src/locales/{zh,en}/*.json`（跑 `npm run i18n:check` 校验） |
+
+> 权限模式、是否支持终端/思考等级/历史离线读取/账号/多 Provider 鉴权/额度/用量说明/版本升级等，均由 `AiAgent::capabilities()` 与 `AgentAccountDriver::auth_schema()` 声明并通过 `hello.agents` 下发，**无需**在 `hub/`、`server.rs`、`adapters/acp/{mod.rs,dispatch.rs}`、`SettingsView`、`HistoryView`、`StatsView` 或 `perm.ts` 里新增具体 Agent 的硬编码分支。
 
 ## 2. 对话模式（适配器）
 
@@ -42,13 +43,13 @@ English: [Adding a new AI coding tool](adding-a-tool.en.md)
 | `Send(Prompt)` | 发一轮用户消息。带图片时：工具支持就内联（ACP 看 `promptCapabilities.image`），不支持就给出明确的错误 |
 | `Interrupt` | 中断当前回合（ACP 是 `session/cancel`），之后必须发 `TurnEnd` |
 | `SetModel` | 切换模型，下一轮生效（ACP 是 `session/set_model`）。失败时发 `Error`，别让界面卡在「切换中」 |
-| `SetPermissionMode` | 尽量在运行中切换（ACP 是 `session/set_mode`）。做不到的告诉 hub 重启进程（参考 Claude 切到全部放行） |
-| `SetEffort` | 思考等级。目前只有 Claude、Codex 支持，新工具支持的话要同时放开 `Hub::set_effort` 里的限制 |
+| `SetPermissionMode` | 尽量在运行中切换（ACP 是 `session/set_mode`）。做不到的在 `capabilities().bypass_restart` 声明重启策略（`OnEnter` / `OnToggle`），由 hub 自动重启进程 |
+| `SetEffort` | 思考等级。在 `capabilities().effort = true` 声明支持即可，`Hub::set_effort` 按能力自动放行，无需修改 hub 分支 |
 | `Permission` | 回答审批或提问（见 2.4） |
 | `StopTask` | 停止后台任务（只在工具有后台任务时实现） |
 | `Kill` | 结束进程，不要再发后续事件 |
 
-### 2.2 要发出的事件和状态（`Emitter`，定义在 `hub.rs`）
+### 2.2 要发出的事件和状态（`Emitter`，定义在 `hub/emit.rs`）
 
 | 方法 / 事件 | 什么时候发 |
 |---|---|
@@ -74,22 +75,22 @@ English: [Adding a new AI coding tool](adding-a-tool.en.md)
 
 - **`StartSpec.resume` 有值时接着已有会话**（ACP 是 `session/load`）。
 - **`StartSpec.replay` 为 true 时，把工具回放的历史记进事件日志**（从工具历史导入的会话）；为 false 时回放的内容全部丢掉，不然会重复。
-- **`replay_skip`**：从终端模式切回对话模式时，只记跳过前 N 条用户消息之后的内容。参考 `acp.rs` 里 `replay_users` 的计数。
+- **`replay_skip`**：从终端模式切回对话模式时，只记跳过前 N 条用户消息之后的内容。参考 `adapters/acp/mod.rs` 和 `dispatch.rs` 里 `replay_users` 的计数。
 - **工具里找不到这个会话时**（会话建了没说话就退出，工具没存），改成新开，不要报错卡住。参考 `is_missing_session`。
 - **会话被别的进程占着时**，说清楚是谁占着。参考 Kiro 的 `kiro_lock_holder`。
-- **能离线读工具的会话文件**（Claude、Codex）就在建会话时直接导入，不靠工具回放。这时 `hub.rs` 里判断 `offline` 的几处都要加上新工具。
+- **能离线读工具的会话文件**（Claude、Codex、Qoder、OpenCode、Pi）就在 `capabilities().history.local_readable = true` 声明，并实现 `AgentHistory::read_offline`（以及按需实现 `read_limited`）；hub 会自动在建会话时离线导入，无需修改 `hub/` 分支。
 
 ### 2.4 审批和提问
 
-- 审批模式统一为 `default / acceptEdits / auto / plan / bypass`，只开放工具真正支持的。**两处要同步**：`hub.rs` 的 `permission_modes(tool, mode)` 和 `app/src/perm.ts` 的 `permModes`，两种模式分别写。
+- 审批模式统一为 `default / acceptEdits / auto / plan / bypass`，只开放 Agent 真正支持的：在 `AiAgent::capabilities()` 的 `permission_modes`（分别列出 chat 与 terminal）中声明，前端 `app/src/perm.ts` 自动按 `AgentCapabilities.permissionModes` 渲染（离线默认与 v1 兼容表分别在 `app/src/types.ts` 和 `crates/client/src/compat.rs` 同步）。
 - 审批请求转成 `PermissionRequest`，选项保留工具给的 id。自动放行时，优先选「只允许这一次」，不要选会改变工具自身模式的选项（Qoder 的「本会话都允许」会把它自己切到 acceptEdits）。
 - 工具向用户提问时，走同一条路：`PermissionRequest` 带 `questions`，选项固定为 `answer` / `skip`。参考 Claude 的 AskUserQuestion 和 Cursor 的 `cursor/ask_question`。工具没有提问机制、只在正文里问的（Kiro），可以在前端识别后给出可点选的卡片（`ChatView.tsx`）。
 
 ### 2.5 回复中继续发消息
 
 `session.send` 带 `queue: true`：
-- 工具支持插话（Claude 写 stdin，Codex `turn/steer`）就直接交给工具，并把新工具加进 `hub.rs` 里 `steer` 的判断。
-- 不支持的什么都不用做，hub 会排队，回合结束后再发。
+- Agent 支持插话（Claude 写 stdin，Codex `turn/steer`，ACP 方言实现 `AcpDialect::supports_mid_turn_steer` / `send_mid_turn_steer`）时，在 `capabilities().mid_turn_steer`（`SteerCapability`）中声明支持及约束（`allow_slash`、`allow_images`、`allow_while_waiting_perm`），hub 与前端会自动启用插话，无需改动 `hub/`。
+- 不支持的保持默认 `SteerCapability::default()` 即可，hub 会排队，回合结束后再发。
 
 ### 2.6 任务清单
 
@@ -102,21 +103,21 @@ English: [Adding a new AI coding tool](adding-a-tool.en.md)
 - **统一 `/` 交互**：所有工具的内置/项目/用户 Skill 统一在输入框的 `/` 弹层里呈现（带「技能」独立分组，`kind: "skill"`），选中后插入 `/<skill-name> `，不让用户在界面上区分 `$` / `@` / `/` 前缀。
 - **上报与分类**：
   - 优先从工具协议里取命令与 Skill 列表（ACP 走 `available_commands_update`；若带 `_meta.type == "skill"` 则直接解析 `kind` 与 `scope`，参考 CodeBuddy；若靠描述尾标或独立 RPC 上报，则分别参考 Cursor、Codex 的 `skills/list`、`skills/changed`）。
-  - 工具协议未合并 Skill（如 Kiro 用私有通知 `_kiro.dev/commands/available` 仅下发命令）或冷会话未启动时，需要在 `crates/yi-agentd/src/skills.rs` 里登记该工具的仓库级与用户级 `SKILL.md` 扫描目录：一方面为未启动的冷会话提供零延迟 Skill 列表兜底，另一方面辅助把协议列表里同名的项归类到「技能」分组（`classify_commands`）。
-- **命令缓存隔离**：`Hub::tool_commands`（`command_cache_key`）按 `(tool, cwd, account_id)` 维度缓存，避免不同仓库或不同账号间的 Skill 列表互相串话；有独立 `skills/list` 接口的工具可接入 `session_commands_async` 按需探测冷会话（参考 Codex）。
-- **隔离账号下保留宿主机 Skills**：若工具支持多账号并重写配置目录环境变量（如 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`QODER_CONFIG_DIR`），必须保留宿主机个人 Skill：要么通过协议挂载额外目录（Codex `skills/extraRoots/set`），要么在准备隔离配置目录时安全链接宿主机 `skills` / `commands` 目录，并在删除账号前先解除链接（`accounts.rs` 的 `sync_host_skill_links` / `unlink_dir_link`）。
+  - 工具协议未合并 Skill（如 Kiro 用私有通知 `_kiro.dev/commands/available` 仅下发命令）或冷会话未启动时，在 `agents/<name>/mod.rs` 实现 `AgentSkills`（复用 `crates/yi-agentd/src/skills.rs` 的扫描与分类原语）：一方面为未启动的冷会话提供零延迟 Skill 列表兜底，另一方面辅助把协议列表里同名的项归类到「技能」分组（`classify_commands`）。
+- **命令缓存隔离**：`Hub::tool_commands`（`command_cache_key`）按 `(agent_id, cwd, scope)` 维度缓存，避免不同仓库、账号或自定义 ACP 实例间的 Skill 列表互相串话；有独立 `skills/list` 接口的 Agent 可在 `AgentProbe` 中实现 `has_cold_commands_probe` / `probe_cold_commands` 按需探测冷会话（参考 Codex）。
+- **隔离账号下保留宿主机 Skills**：若 Agent 支持多账号并重写配置目录环境变量（如 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`QODER_CONFIG_DIR`），必须保留宿主机个人 Skill：要么通过协议挂载额外目录（Codex `skills/extraRoots/set`），要么在 `agents/<name>/accounts.rs` 准备隔离配置目录时调用 `accounts.rs` 的 `sync_host_skill_links` / `unlink_dir_link` 安全链接并在删除账号前解除链接。
 - **发送语义区分控制命令与 Skill**：
   - 控制类斜杠命令（`/clear`、`/compact`、`/review`、`/init` 等）跳过 Git 检查点与临时 worktree 自动重命名，也不走 Bot 路由（`bots.send`）。
-  - 用户调用 `/<skill>` 应视为正常任务回合：在 `deliver.rs`（`is_skill_invocation`）里识别后保留 Git 检查点与临时 worktree 自动重命名；原生依赖 `/` 位于首字符的工具（如 Claude、ACP 工具）会同时推迟 `pending_handoff` 与 Bot 同步块（`Composer.tsx`、`bots::send_owner_message`），以保持 `/` 处于消息第 0 个字符；自带其它触发符的工具（如 Codex）则允许 `/<skill>` 走 `bots.send` 携带同步块，并在适配器里跳过前缀标签（`handoff_body_start`）后透明改写为 `$<skill>` + `UserInput::Skill`。
+  - 用户调用 `/<skill>` 应视为正常任务回合：在 `deliver.rs`（`is_skill_invocation`）里识别后保留 Git 检查点与临时 worktree 自动重命名；原生依赖 `/` 位于首字符的 Agent 在 `capabilities().slash_commands.skill_at_zero = true` 声明，会推迟 `pending_handoff` 与 Bot 同步块（`Composer.tsx`、`bots::send_owner_message`）以保持 `/` 处于消息第 0 个字符；自带其它触发符的 Agent（如 Codex）设为 `false`，允许 `/<skill>` 走 `bots.send` 携带同步块，并在适配器里跳过前缀标签（`handoff_body_start`）后透明改写为 `$<skill>` + `UserInput::Skill`。
 - `/clear` 由 hub 统一处理（清空事件、`external_id` 置空、下次新开），适配器不用管。
-- `/compact` 等同发一条 `/compact` 消息。工具不认 `/` 命令的，要在适配器里转成对应的接口（参考 `codex.rs` 的 `start_turn`）。有压缩事件的转成 `EventBody::Compact`。没有的话保留用户气泡，并在 `docs/internals/tools.md` 里注明。
+- `/compact` 等同发一条 `/compact` 消息。工具不认 `/` 命令的，要在适配器里转成对应的接口（参考 `agents/codex/adapter.rs` 的 `start_turn`）。有压缩事件的转成 `EventBody::Compact`；是否隐藏用户气泡或允许空闲压缩通过 `capabilities().compact` 声明，并在 `docs/internals/tools.md` 里注明。
 
 ### 2.8 错误提示
 
-- 没登录：给出这台机器上该执行的登录命令。参考 `acp.rs` 的 `login_hint`，加上新工具的命令。
-- 工具不是用 JSON-RPC error 报失败的（CodeBuddy 用 `stopReason: refusal` + `_meta`），要专门取出错误信息。参考 `meta_error`。
+- 没登录：在 `AcpDialect::login_command` / `format_auth_error`（或 `AgentInfo.login_hint`）给出这台机器上该执行的登录命令。
+- 工具不是用 JSON-RPC error 报失败的（CodeBuddy 用 `stopReason: refusal` + `_meta`），在对应 `AcpDialect` 中专门取出错误信息（参考 `CodebuddyDialect` 的 `meta_error`）。
 - 只给 "Internal error" 这类信息时，尽量查出真实原因（占用、找不到会话、版本过旧）。
-- 守护进程的错误信息用中文，英文界面在 `app/src/i18n.ts` 里翻译。
+- 守护进程的运行时日志与回退文案一律使用英文；面向用户的错误和系统提示携带结构化 `key` + `params`（`ErrorDetail` / `EventBody`），由前端通过 `app/src/locales/{en,zh}/errors.json` 映射为中英文文案。
 
 ### 2.9 回复里的图片
 
@@ -129,34 +130,35 @@ English: [Adding a new AI coding tool](adding-a-tool.en.md)
 
 | 内容 | 位置 / 说明 |
 |---|---|
-| 交互界面的启动参数：续会话（`--resume` 之类）、指定会话 id、模型、审批模式对应的开关 | `adapters/pty.rs` 的 `interactive_args` |
-| 能不能第一次启动就指定会话 id（Claude、Qoder、CodeBuddy 的 `--session-id`）。能的话加进 `history::pins_session_id`，并实现 `tool_session_exists` | `crates/yi-agentd/src/history.rs` |
-| 不能指定 id 的，在 `Hub::guess_terminal_session` 里从工具历史找同目录、本会话创建后用过、没被别的会话占用的最新一个 | `hub.rs`（目前是 Codex、Cursor、Kiro） |
-| 对话 / 终端两种模式的会话存储不是同一份时，切换时要搬过去（Cursor 的 `cursor_handoff`） | `history.rs` |
-| 退出后还被工具的后台服务占着、对话模式接不上的，要加对应参数（Codex 的 `--no-daemon`） | `tools.rs`、`hub.rs` 的 `spec_for` |
-| 「在终端里继续」复制的命令 | `app/src/components/SessionActions.ts` |
-| 终端模式下的审批模式 | 同 2.4，两处同步 |
+| 交互界面的启动参数与模式开关：在 `agents/<name>/mod.rs` 实现 `AgentTerminal`（`interactive_args`、`pins_session_id` 等），并在 `capabilities().terminal = true` 声明 | `agents/<name>/mod.rs`、`adapters/pty.rs` |
+| 能不能第一次启动就指定会话 id（Claude、Qoder、CodeBuddy 的 `--session-id`）：在 `AgentTerminal::pins_session_id()` 返回 `true` 并实现 `AgentHistory::session_exists` | `agents/<name>/mod.rs` |
+| 不能指定 id 的，hub 通过 `Hub::guess_terminal_session` 经 `AgentHistory::list_history` 自动从同目录找本会话创建后用过且未被占用的最新会话 | `hub/terminal.rs`（无需新增特判） |
+| 对话 / 终端两种模式的会话存储不是同一份时，在 `AgentHistory::on_mode_switch` 中完成搬运（参考 Cursor 的 `cursor_handoff`） | `agents/<name>/mod.rs` |
+| 退出后还被工具的后台服务占着、对话模式接不上的，在 `AiAgent::prepare_launch` 中补充参数（参考 Codex 的 `--no-daemon`） | `agents/<name>/mod.rs` |
+| 「在终端里继续」复制的命令 | `capabilities().resume_cli_template`（如 `"claude --resume {id}"`） |
+| 终端模式下的审批模式 | 同 2.4，`capabilities().permission_modes.terminal` |
 
 ## 4. 历史会话
 
 | 内容 | 位置 |
 |---|---|
-| 列出工具的历史会话（标题、目录、时间、id）。能读文件就读文件，否则调工具命令（Kiro 的 `--list-sessions`），慢的要能并行 | `history.rs` 的 `list` |
-| 读出完整对话（能离线读的话），用于导入和查看 | `history.rs` 的 `read`（参考 `read_claude`、`read_codex`） |
-| 会话记录文件的路径，「换个工具继续」要用 | `history.rs` 的 `session_file` |
-| 会话记录格式说明，给接手的工具看 | `app/src/handoff.ts` 的 `formatHint` |
-| 导入后的会话第一次加载失败（被占用、没登录），恢复时还要能重新回放 | `Hub::history_missing` 的工具判断 |
+| 列出历史会话（标题、目录、时间、id）：实现 `AgentHistory::list_history` 并在 `capabilities().history` 中声明 `supported` / `local_listable` / `local_readable` | `agents/<name>/mod.rs`（通用扫描原语在 `history.rs`） |
+| 读出完整对话（能离线读的话），用于导入和查看 | `AgentHistory::read_offline` / `read_limited`（参考 Claude、Codex、OpenCode、Pi） |
+| 会话记录文件的路径，「换个工具继续」要用 | `AgentHistory::session_file` |
+| 会话记录格式说明，给接手的工具看 | `capabilities().handoff_format_hint_key`（由 `app/src/handoff.ts` 读取对应 i18n 文案） |
+| 导入后的会话第一次加载失败（被占用、没登录），恢复时重新回放 | `Hub::needs_history_replay` 按 `AgentHistory::needs_replay_when_empty` 自动判断，无需改 hub |
 
-## 5. 模型和额度（`crates/yi-agentd/src/probe.rs`）
+## 5. 模型、账号和额度
 
-- **模型列表**：临时起一次工具，问完就退，工作目录是 `<base>/probe`。ACP 从 `session/new` 结果的 `models` 取（`parse_models`）。探测时建的空会话如果会进工具的历史，探完要删掉（Qoder 用 `session/delete`）。
-- **账号额度**：工具有查询接口就接上（Kiro `/usage`，Qoder `get_usage_info`，CodeBuddy `getUserInfo`），返回统一格式，加进 `StatsView.tsx` 的 `QUOTA_TOOLS`。
+- **模型列表（`agents/<name>/probe.rs` + `crates/yi-agentd/src/probe.rs`）**：实现 `AgentProbe`（ACP Agent 可复用 `AcpProbeDialect`）。临时起一次进程（工作目录 `<base>/probe`）询问模型列表，探测时建的空会话若会进历史需删掉（如 Qoder / OpenCode 用 `session/delete`，Kiro 用 `_kiro/session/delete`）。模型列表清洗与推理等级规则可按需实现 `AgentModelPolicy`。
+- **多账号与多 Provider 鉴权（`agents/<name>/accounts.rs` / `provider_auth.rs`）**：按需实现 `AgentAccountDriver`（含 `auth_schema()`、`keyring_spec()`、`host_auth_paths()`、`resolve_launch()`、`login_command()` 等）或 `AgentProviderAuth`，并在 `capabilities().auth_mode` 声明 `accounts` / `providerAuth`，共享底座 `accounts.rs` / `account_login.rs` / `provider_auth.rs` / `keyring.rs` 与前端弹窗自动适配。
+- **账号额度**：在 `agents/<name>/probe.rs` 实现 `AgentProbe::probe_quota_raw` 并在 `capabilities().quota = true` 声明即可（若基于 ChatGPT OAuth Wham 协议可复用 `agents/common/chatgpt_wham.rs`）；`probe::quotas_for_registry`、`StatsView.tsx`、`UsageDialog.tsx`、`StatusLine.tsx` 和 `AccountManagerModal.tsx` 均按能力自动启用，无需硬编码工具列表。
 
-## 6. 用量统计（`crates/yi-agentd/src/stats.rs`）
+## 6. 用量统计（`agents/<name>/stats.rs` + `crates/yi-agentd/src/stats.rs`）
 
-- 工具在本地日志里记了每次请求的 token / 费用（Claude、Codex、Qoder、CodeBuddy），就**读日志**，并按文件修改时间和大小缓存。这样直接在终端里用的也算在内。同时这个工具的 usage_log 只取日志里没有的部分，避免重复计算。
-- 没有日志的，用适配器报的 `Usage` 事件（只统计 Yi Console 里的会话），并在用量页的说明文字里写清楚（`StatsView.tsx`，中英文都要写）。
-- 上下文占比：ACP 标准的 `usage_update`，或者工具私有的位置（Qoder 的 `context_usage_ratio`、Cursor 的 store.db）。
+- 工具在本地日志里记了每次请求的 token / 费用（Claude、Codex、Antigravity、Qoder、CodeBuddy、OpenCode、Pi），则在 `agents/<name>/stats.rs` 实现 `AgentStatsSource` 复用 `stats.rs` 的文件缓存与聚合引擎，并按需声明 `capabilities().session_usage_mode`（`tokens` / `credits` / `none`）。这样直接在终端里用的也算在内，同时该 Agent 的 `usage_log` 只取日志里没有的部分，避免重复计算。
+- 没有日志的，用适配器报的 `Usage` 事件（只统计 Yi Console 里的会话），并在 `docs/internals/tools.md` 中说明统计口径。
+- 上下文占比：ACP 标准的 `usage_update`，或者工具私有的位置（Qoder 的 `context_usage_ratio`、Cursor 的 `store.db`）。
 
 ## 7. 对话区显示兼容（`app/src/components/ChatView.tsx`）
 
@@ -168,7 +170,7 @@ English: [Adding a new AI coding tool](adding-a-tool.en.md)
 ## 8. 文档和测试
 
 - `docs/internals/tools.md`：写一条这个工具的特殊之处（接入方式、会话文件位置、和其他工具不一样的地方），以及不支持的功能。
-- 单元测试：协议解析、错误识别、历史文件解析，用真实输出截取的样例写成测试（参考 `acp.rs` 末尾的 tests）。
+- 单元测试：协议解析、错误识别、历史文件解析，用真实输出截取的样例写成测试（参考 `adapters/acp/tests.rs`）。
 - 端到端测试在隔离环境里做（`YI_CONSOLE_HOME=<临时目录>`），不要动 `~/.yi-console`。
 
 ## 9. 验收清单

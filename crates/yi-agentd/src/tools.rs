@@ -1,6 +1,6 @@
 //! Detect which AI coding tools are installed on this machine, and fix up the daemon's PATH.
 
-use yi_proto::{DaemonSettings, ToolInfo, ToolKind};
+use yi_proto::{DaemonSettings, ToolKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -59,24 +59,11 @@ pub fn fix_path() {
     }
 
     let home = crate::paths::home();
-    let common: Vec<PathBuf> = if cfg!(windows) {
-        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let mut common: Vec<PathBuf> = if cfg!(windows) {
         let appdata = std::env::var("APPDATA").unwrap_or_default();
         vec![
             home.join(".local").join("bin"),
             PathBuf::from(&appdata).join("npm"),
-            PathBuf::from(&local).join("Kiro-Cli"),
-            PathBuf::from(&local).join("cursor-agent"),
-            // Qoder's install script puts it under ~/.qoder/bin/qodercli/, not on PATH
-            home.join(".qoder").join("bin").join("qodercli"),
-            // Antigravity CLI's install.ps1
-            PathBuf::from(&local).join("agy").join("bin"),
-            // OpenCode's default install directory
-            home.join(".opencode").join("bin"),
-            PathBuf::from(&local).join("opencode"),
-            // Pi managed install directory
-            home.join(".pi").join("bin"),
-            PathBuf::from(&local).join("pi").join("bin"),
         ]
     } else {
         vec![
@@ -84,14 +71,11 @@ pub fn fix_path() {
             home.join(".npm-global/bin"),
             home.join(".bun/bin"),
             home.join(".cargo/bin"),
-            home.join(".claude/local"),
-            home.join(".qoder/bin/qodercli"),
-            home.join(".opencode/bin"),
-            home.join(".pi/bin"),
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/opt/homebrew/bin"),
         ]
     };
+    common.extend(crate::agents::AgentRegistry::new(false).common_install_dirs(&home));
     for p in common {
         if p.is_dir() {
             push_unique(&mut parts, p);
@@ -277,9 +261,9 @@ pub fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the program a tool should run: the override in settings first, then PATH
+/// Resolve the program a tool should run: the override in settings (`agents` / `tools`) first, then PATH
 pub fn resolve(kind: ToolKind, settings: &DaemonSettings) -> Option<PathBuf> {
-    if let Some(o) = settings.tools.get(kind.as_str()) {
+    if let Some(o) = settings.effective_agent_override(kind.as_str()) {
         if !o.command.is_empty() {
             return which(&o.command).or_else(|| Some(PathBuf::from(&o.command)));
         }
@@ -313,39 +297,11 @@ pub fn default_shell() -> String {
     }
 }
 
-pub fn extra_args(kind: ToolKind, settings: &DaemonSettings) -> Vec<String> {
+pub fn extra_args_for_agent(agent_id: &str, settings: &DaemonSettings) -> Vec<String> {
     settings
-        .tools
-        .get(kind.as_str())
+        .effective_agent_override(agent_id)
         .map(|o| o.extra_args.clone())
         .unwrap_or_default()
-}
-
-pub fn detect(settings: &DaemonSettings) -> Vec<ToolInfo> {
-    ToolKind::ALL
-        .into_iter()
-        .map(|kind| {
-            let path = resolve(kind, settings);
-            let version = match (&path, kind) {
-                (Some(p), k) if !matches!(k, ToolKind::Shell | ToolKind::Acp) && k.has_process() => version_of(p),
-                _ => None,
-            };
-            ToolInfo {
-                kind,
-                available: path.is_some(),
-                path: path.filter(|_| kind.has_process() && kind != ToolKind::Acp).map(|p| p.display().to_string()),
-                version,
-                structured: !matches!(kind, ToolKind::Shell | ToolKind::Files | ToolKind::Browser),
-                oauth_isolation: match kind {
-                    ToolKind::Claude | ToolKind::Codex => yi_proto::AccountIsolation::Isolated,
-                    _ => yi_proto::AccountIsolation::HostActive,
-                },
-                account_count: 0,
-                active_account_id: None,
-                active_account_label: None,
-            }
-        })
-        .collect()
 }
 
 static NO_DAEMON: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
@@ -380,7 +336,7 @@ pub fn codex_no_daemon(p: &Path) -> bool {
     v
 }
 
-fn version_of(p: &Path) -> Option<String> {
+pub(crate) fn version_of(p: &Path) -> Option<String> {
     version_of_timeout(p, Duration::from_secs(8))
 }
 

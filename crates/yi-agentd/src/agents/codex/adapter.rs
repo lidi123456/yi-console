@@ -1,7 +1,7 @@
 //! Codex adapter: `codex app-server` (JSON-RPC over stdio).
 //! Approvals arrive as server→client requests (item/*/requestApproval), answered with a decision.
 
-use super::{AdapterCmd, JsonProc, Prompt, StartSpec};
+use crate::adapters::{AdapterCmd, JsonProc, Prompt, StartSpec};
 use crate::hub::Emitter;
 use yi_proto::*;
 use serde_json::{json, Value};
@@ -988,8 +988,8 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 return out;
             }
             if kind == Pending::Turn {
-                if is_usage_limit(&err["data"]) || super::is_usage_limit_text(&msg) {
-                    em.event(super::limit_hit(limit_reset(&st.rate_limits), None));
+                if is_usage_limit(&err["data"]) || crate::adapters::is_usage_limit_text(&msg) {
+                    em.event(crate::adapters::limit_hit(limit_reset(&st.rate_limits), None));
                 }
                 st.turn_id = None;
                 st.manual_compact = false;
@@ -1015,7 +1015,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     params["model"] = json!(m);
                 }
                 // Overrides developer_instructions in config.toml
-                params["developerInstructions"] = json!(super::system_text(spec));
+                params["developerInstructions"] = json!(crate::adapters::system_text(spec));
                 // Only sent for auto; older Codex versions don't have this field
                 if mode == "auto" {
                     params["approvalsReviewer"] = json!("auto_review");
@@ -1228,7 +1228,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     title: "Codex has a question for you".into(),
                     title_detail: Some(ErrorDetail::new("question.promptTitle").param("name", "Codex")),
                     input: params.clone(),
-                    options: super::question_options(),
+                    options: crate::adapters::question_options(),
                     questions,
                 });
             }
@@ -1318,8 +1318,8 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 if !msg.is_empty() {
                     em.event(EventBody::error(msg));
                 }
-                if std::mem::take(&mut st.usage_limited) || is_usage_limit(&turn["error"]) || super::is_usage_limit_text(msg) {
-                    em.event(super::limit_hit(limit_reset(&st.rate_limits), None));
+                if std::mem::take(&mut st.usage_limited) || is_usage_limit(&turn["error"]) || crate::adapters::is_usage_limit_text(msg) {
+                    em.event(crate::adapters::limit_hit(limit_reset(&st.rate_limits), None));
                 }
             }
             resolve_stale_approvals(st, None, false, em);
@@ -1620,7 +1620,7 @@ fn sub_notification(st: &mut State, sub: &str, method: &str, params: &Value, em:
             // While the main turn waits for it, its result above says enough; otherwise leave a line, as for
             // Claude's background tasks (format parsed by ChatView, carrying taskId for historical replay)
             if st.turn_id.is_none() && parent_sub.is_none() {
-                em.event(super::bg_task_event_with_id(st_code, &name, true, Some(sub)));
+                em.event(crate::adapters::bg_task_event_with_id(st_code, &name, true, Some(sub)));
             }
             publish_tasks(st, em);
         }
@@ -2066,19 +2066,7 @@ pub fn item_events(item: &Value, with_user: bool) -> Vec<EventBody> {
     }
 }
 
-/// `/bin/bash -lc 'touch x'` -> `touch x`
-pub(crate) fn strip_shell_wrapper(cmd: &str) -> String {
-    for prefix in ["/bin/bash -lc ", "bash -lc ", "/bin/zsh -lc ", "/bin/sh -c "] {
-        if let Some(rest) = cmd.strip_prefix(prefix) {
-            let r = rest.trim();
-            if r.len() >= 2 && r.starts_with('\'') && r.ends_with('\'') {
-                return r[1..r.len() - 1].to_string();
-            }
-            return r.to_string();
-        }
-    }
-    cmd.to_string()
-}
+pub(crate) use crate::util::strip_shell_wrapper;
 
 /// TurnError.codexErrorInfo is "usageLimitExceeded" (also covers QuotaExceeded / UsageNotIncluded, which have no reset time)
 fn is_usage_limit(err: &Value) -> bool {
@@ -2136,6 +2124,7 @@ mod tests {
 
     fn spec() -> StartSpec {
         StartSpec {
+            agent: Some(AgentId::builtin(agent_ids::CODEX)),
             tool: ToolKind::Codex,
             mode: SessionMode::Structured,
             cwd: "/tmp".into(),
@@ -2174,6 +2163,8 @@ mod tests {
             acp_pass_mcp: true,
             acp_bypass_args: vec![],
             acp_bypass_env: Default::default(),
+            display_name: "Codex".into(),
+            sample_process_tree: false,
         }
     }
 

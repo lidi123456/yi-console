@@ -1,12 +1,758 @@
 #![allow(unused_imports)]
 use super::antigravity::*;
 use super::cursor::*;
+use super::dialect::{CodebuddyDialect, CodebuddyState, DefaultDialect};
 use super::dispatch::*;
 use super::elicitation::*;
 use super::generic::*;
 use super::kiro::*;
+use super::opencode::OpencodeState;
 use super::qoder::*;
 use super::*;
+use crate::util::now_ms;
+use harness::{
+    agy_detached_update, agy_needs_watch_after_prompt, apply_agy_idle_batch,
+    apply_agy_prompt_bg_batch, apply_agy_watch_batch, apply_config_options,
+    apply_generic_config_update, apply_mode, chunk, config_pending, discover_agy_bg_from_steps,
+    discover_agy_prompt_subagents, drain_deferred_steers,
+    drop_agy_watch, enqueue_or_steer, filter_mcp_servers, flush, handle, kiro_steer_injected,
+    mark_agy_prompt_error, new_or_load, next_config, next_effort, next_generic_effort, next_model,
+    next_opencode_effort, poll_agy_idle_transcript, poll_agy_watch, poll_agy_watch_with_cache,
+    prompt, prompt_with_brain_dir, publish_config, qoder_interrupt_orphan_grace,
+    qoder_orphan_settle, qoder_wake_settle, read_thought_level, record_agy_prompt_end,
+    request_model, reset_effort_to_default, resume_session, retry_failed_model,
+    seed_opencode_usage_from_db, set_model, settle_agy_bg_from_steps,
+    settle_agy_prompt_bg_with_dir, snapshot_agy_refresh_with_dir, stop_agy_subagent,
+    take_opencode_prompt_usage, update, State,
+};
+
+#[allow(dead_code)]
+mod harness {
+    use super::super::antigravity::{self, AgyRefreshBatch, AgyRefreshRequest, AgyState, AntigravityDialect};
+    use super::super::cursor::{self, CursorDialect, CursorState};
+    use super::super::dialect::{AcpDialect, CodebuddyDialect, CodebuddyState, DefaultDialect};
+    use super::super::dispatch;
+    use super::super::elicitation::PendingElicit;
+    use super::super::generic::{self, GenericAcpDialect, GenericState};
+    use super::super::kiro::{self, KiroDialect, KiroState};
+    use super::super::opencode::{self, OpencodeDialect, OpencodeState};
+    use super::super::qoder::{self, QoderDialect, QoderState};
+    use super::super::{Pending, Seg, ToolState};
+    use crate::adapters::{Prompt, StartSpec};
+    use crate::hub::Emitter;
+    use serde_json::Value;
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use yi_proto::{ToolKind, Usage};
+
+    /// Test-only composite harness pairing pure generic `super::State` fields with concrete
+    /// provider dialect states. Every dispatch helper (`handle`, `update`, `prompt`, `chunk`,
+    /// `flush`, `enqueue_or_steer`, etc.) runs against the real production `super::State` and
+    /// real production `AcpDialect` implementation.
+    #[derive(Default)]
+    pub(super) struct State {
+        pub(super) qoder: QoderState,
+        pub(super) agy: AgyState,
+        pub(super) cursor: CursorState,
+        pub(super) kiro: KiroState,
+        pub(super) codebuddy: CodebuddyState,
+        pub(super) opencode: OpencodeState,
+        pub(super) generic: GenericState,
+        pub(super) desktop_notice: bool,
+        pub(super) browser_notice: bool,
+        pub(super) system_notice: Option<String>,
+        pub(super) memory_notice: Option<String>,
+        pub(super) memory_enabled: bool,
+        pub(super) account_handoff: Option<String>,
+        pub(super) next_id: u64,
+        pub(super) pending: HashMap<u64, Pending>,
+        pub(super) session_id: Option<String>,
+        pub(super) prompting: bool,
+        pub(super) queue: Vec<Prompt>,
+        pub(super) send_seq: u64,
+        pub(super) queue_seqs: Vec<u64>,
+        pub(super) steers: HashMap<u64, (u64, Prompt)>,
+        pub(super) concurrent_prompts: HashMap<u64, (u64, Prompt)>,
+        pub(super) deferred_steers: Vec<(u64, Prompt)>,
+        pub(super) deferred_turn_end: Option<Option<String>>,
+        pub(super) steer_unsupported: bool,
+        pub(super) image_ok: bool,
+        pub(super) can_resume: bool,
+        pub(super) want_model: Option<String>,
+        pub(super) switching: Option<String>,
+        pub(super) queued_model: Option<String>,
+        pub(super) model_current: Option<String>,
+        pub(super) seg: Option<(Seg, String, String)>,
+        pub(super) seg_n: u64,
+        pub(super) tools: HashMap<String, ToolState>,
+        pub(super) perms: HashMap<String, Value>,
+        pub(super) loading: bool,
+        pub(super) record_replay: bool,
+        pub(super) replay_skip: usize,
+        pub(super) replay_users: usize,
+        pub(super) plan_mode: Option<String>,
+        pub(super) base_mode: Option<String>,
+        pub(super) perm: String,
+        pub(super) native_modes: bool,
+        pub(super) native_mode: Option<String>,
+        pub(super) elicits: HashMap<String, PendingElicit>,
+        pub(super) elicit_seq: u64,
+        pub(super) auth_method: Option<String>,
+        pub(super) auth_tried: bool,
+        pub(super) resumed: bool,
+        pub(super) compacting: Option<i64>,
+        pub(super) compact_manual: bool,
+        pub(super) muted_tools: HashSet<String>,
+        pub(super) tool: Option<ToolKind>,
+        pub(super) cwd: PathBuf,
+        pub(super) config_dir: Option<PathBuf>,
+    }
+
+    impl State {
+        fn take_core(&mut self) -> super::super::State {
+            super::super::State {
+                desktop_notice: self.desktop_notice,
+                browser_notice: self.browser_notice,
+                system_notice: self.system_notice.take(),
+                memory_notice: self.memory_notice.take(),
+                memory_enabled: self.memory_enabled,
+                account_handoff: self.account_handoff.take(),
+                next_id: self.next_id,
+                pending: std::mem::take(&mut self.pending),
+                session_id: self.session_id.take(),
+                prompting: self.prompting,
+                queue: std::mem::take(&mut self.queue),
+                send_seq: self.send_seq,
+                queue_seqs: std::mem::take(&mut self.queue_seqs),
+                steers: std::mem::take(&mut self.steers),
+                concurrent_prompts: std::mem::take(&mut self.concurrent_prompts),
+                deferred_steers: std::mem::take(&mut self.deferred_steers),
+                deferred_turn_end: self.deferred_turn_end.take(),
+                steer_unsupported: self.steer_unsupported,
+                image_ok: self.image_ok,
+                can_resume: self.can_resume,
+                want_model: self.want_model.take(),
+                switching: self.switching.take(),
+                queued_model: self.queued_model.take(),
+                model_current: self.model_current.take(),
+                seg: self.seg.take(),
+                seg_n: self.seg_n,
+                tools: std::mem::take(&mut self.tools),
+                perms: std::mem::take(&mut self.perms),
+                loading: self.loading,
+                record_replay: self.record_replay,
+                replay_skip: self.replay_skip,
+                replay_users: self.replay_users,
+                plan_mode: self.plan_mode.take(),
+                base_mode: self.base_mode.take(),
+                perm: std::mem::take(&mut self.perm),
+                native_modes: self.native_modes,
+                native_mode: self.native_mode.take(),
+                elicits: std::mem::take(&mut self.elicits),
+                elicit_seq: self.elicit_seq,
+                auth_method: self.auth_method.take(),
+                auth_tried: self.auth_tried,
+                resumed: self.resumed,
+                compacting: self.compacting,
+                compact_manual: self.compact_manual,
+                muted_tools: std::mem::take(&mut self.muted_tools),
+                tool: self.tool,
+                cwd: std::mem::take(&mut self.cwd),
+                config_dir: self.config_dir.take(),
+            }
+        }
+
+        fn put_core(&mut self, c: super::super::State) {
+            self.desktop_notice = c.desktop_notice;
+            self.browser_notice = c.browser_notice;
+            self.system_notice = c.system_notice;
+            self.memory_notice = c.memory_notice;
+            self.memory_enabled = c.memory_enabled;
+            self.account_handoff = c.account_handoff;
+            self.next_id = c.next_id;
+            self.pending = c.pending;
+            self.session_id = c.session_id;
+            self.prompting = c.prompting;
+            self.queue = c.queue;
+            self.send_seq = c.send_seq;
+            self.queue_seqs = c.queue_seqs;
+            self.steers = c.steers;
+            self.concurrent_prompts = c.concurrent_prompts;
+            self.deferred_steers = c.deferred_steers;
+            self.deferred_turn_end = c.deferred_turn_end;
+            self.steer_unsupported = c.steer_unsupported;
+            self.image_ok = c.image_ok;
+            self.can_resume = c.can_resume;
+            self.want_model = c.want_model;
+            self.switching = c.switching;
+            self.queued_model = c.queued_model;
+            self.model_current = c.model_current;
+            self.seg = c.seg;
+            self.seg_n = c.seg_n;
+            self.tools = c.tools;
+            self.perms = c.perms;
+            self.loading = c.loading;
+            self.record_replay = c.record_replay;
+            self.replay_skip = c.replay_skip;
+            self.replay_users = c.replay_users;
+            self.plan_mode = c.plan_mode;
+            self.base_mode = c.base_mode;
+            self.perm = c.perm;
+            self.native_modes = c.native_modes;
+            self.native_mode = c.native_mode;
+            self.elicits = c.elicits;
+            self.elicit_seq = c.elicit_seq;
+            self.auth_method = c.auth_method;
+            self.auth_tried = c.auth_tried;
+            self.resumed = c.resumed;
+            self.compacting = c.compacting;
+            self.compact_manual = c.compact_manual;
+            self.muted_tools = c.muted_tools;
+            self.tool = c.tool;
+            self.cwd = c.cwd;
+            self.config_dir = c.config_dir;
+        }
+
+        fn infer_tool(&self) -> Option<ToolKind> {
+            if self.agy.enabled || self.agy.watch.is_some() || self.agy.effort.is_some() {
+                Some(ToolKind::Antigravity)
+            } else if self.cursor.enabled
+                || self.cursor.parameterized
+                || self.cursor.spec_params_stale
+                || !self.cursor.asks.is_empty()
+                || !self.cursor.config_queue.is_empty()
+                || !self.cursor.config_options.is_empty()
+            {
+                Some(ToolKind::Cursor)
+            } else if self.opencode.enabled || self.opencode.config_model || self.opencode.effort.is_some() {
+                Some(ToolKind::Opencode)
+            } else if self.generic.enabled {
+                Some(ToolKind::Acp)
+            } else if self.qoder.config_dir.is_some()
+                || !self.qoder.subagents.is_empty()
+                || !self.qoder.hidden.is_empty()
+                || self.qoder.orphan_grace.is_some()
+                || self.qoder.wake.is_some()
+            {
+                Some(ToolKind::Qoder)
+            } else if self.kiro.clearing_steer
+                || !self.kiro.steers.is_empty()
+                || self.kiro.turn_credits > 0.0
+            {
+                Some(ToolKind::Kiro)
+            } else if self.codebuddy.projects_dir.is_some() || self.codebuddy.turn_credits > 0.0 {
+                Some(ToolKind::Codebuddy)
+            } else {
+                self.tool
+            }
+        }
+
+        pub(super) fn with_core<R>(&mut self, f: impl FnOnce(&mut super::super::State) -> R) -> R {
+            let mut core = self.take_core();
+            let res = f(&mut core);
+            self.put_core(core);
+            res
+        }
+
+        pub(super) fn with_dialect<R>(
+            &mut self,
+            explicit_tool: Option<ToolKind>,
+            f: impl FnOnce(&mut super::super::State, &mut dyn AcpDialect) -> R,
+        ) -> R {
+            let chosen = explicit_tool.or_else(|| self.infer_tool());
+            let mut core = self.take_core();
+            let res = match chosen {
+                Some(ToolKind::Antigravity) => {
+                    let mut d = AntigravityDialect::new();
+                    d.state = std::mem::take(&mut self.agy);
+                    let r = f(&mut core, &mut d);
+                    self.agy = d.state;
+                    r
+                }
+                Some(ToolKind::Cursor) => {
+                    let mut d = CursorDialect::new();
+                    d.state = std::mem::take(&mut self.cursor);
+                    let r = f(&mut core, &mut d);
+                    self.cursor = d.state;
+                    r
+                }
+                Some(ToolKind::Kiro) => {
+                    let mut d = KiroDialect::new();
+                    d.state = std::mem::take(&mut self.kiro);
+                    let r = f(&mut core, &mut d);
+                    self.kiro = d.state;
+                    r
+                }
+                Some(ToolKind::Qoder) => {
+                    let mut d = QoderDialect::new();
+                    d.state = std::mem::take(&mut self.qoder);
+                    let r = f(&mut core, &mut d);
+                    self.qoder = d.state;
+                    r
+                }
+                Some(ToolKind::Codebuddy) => {
+                    let mut d = CodebuddyDialect::new();
+                    d.state = std::mem::take(&mut self.codebuddy);
+                    let r = f(&mut core, &mut d);
+                    self.codebuddy = d.state;
+                    r
+                }
+                Some(ToolKind::Opencode) => {
+                    let mut d = OpencodeDialect::new();
+                    d.state = std::mem::take(&mut self.opencode);
+                    let r = f(&mut core, &mut d);
+                    self.opencode = d.state;
+                    r
+                }
+                Some(ToolKind::Acp) => {
+                    let mut d = GenericAcpDialect::new();
+                    d.state = std::mem::take(&mut self.generic);
+                    let r = f(&mut core, &mut d);
+                    self.generic = d.state;
+                    r
+                }
+                _ => {
+                    let mut d = DefaultDialect;
+                    f(&mut core, &mut d)
+                }
+            };
+            self.put_core(core);
+            res
+        }
+
+        pub(super) fn req(&mut self, kind: Pending, method: &str, params: Value) -> Value {
+            self.with_core(|c| c.req(kind, method, params))
+        }
+
+        pub(super) fn pop_queued(&mut self) -> Option<Prompt> {
+            self.with_core(|c| c.pop_queued())
+        }
+
+        pub(super) fn clear_queue(&mut self) {
+            self.with_core(|c| c.clear_queue());
+        }
+
+        pub(super) fn end_subagents(&mut self) {
+            self.qoder.end_subagents();
+        }
+
+        pub(super) fn resume_wake_after_approval(&mut self) {
+            self.qoder.resume_wake_after_approval();
+        }
+
+        pub(super) fn ready_to_prompt(&mut self) -> bool {
+            self.with_dialect(None, |core, dialect| core.ready_to_prompt_with(dialect))
+        }
+    }
+
+    pub(super) fn handle(
+        st: &mut State,
+        spec: &StartSpec,
+        v: &Value,
+        em: &Emitter,
+    ) -> Result<Vec<Value>, String> {
+        if st.tool.is_none() {
+            st.tool = Some(spec.tool);
+        }
+        st.with_dialect(Some(spec.tool), |core, dialect| {
+            dispatch::handle_with_dialect(core, spec, v, em, dialect)
+        })
+    }
+
+    pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
+        let tool = st.tool;
+        let cwd = st.cwd.clone();
+        let config_dir = st.config_dir.clone();
+        st.with_dialect(None, |core, dialect| {
+            dispatch::update_with(core, tool, &cwd, config_dir.as_deref(), em, u, dialect);
+        });
+    }
+
+    pub(super) fn prompt(st: &mut State, em: &Emitter, p: &Prompt) -> Value {
+        st.with_dialect(None, |core, dialect| {
+            super::super::prompt_with_dialect(core, em, dialect, p)
+        })
+    }
+
+    pub(super) fn prompt_with_brain_dir(
+        st: &mut State,
+        em: &Emitter,
+        p: &Prompt,
+        brain_dir: Option<&Path>,
+    ) -> Value {
+        st.with_dialect(None, |core, dialect| {
+            super::super::prompt_with_dialect_and_dir(core, em, dialect, p, brain_dir)
+        })
+    }
+
+    pub(super) fn enqueue_or_steer(
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        next: Prompt,
+    ) -> Option<Value> {
+        if st.tool.is_none() {
+            st.tool = Some(spec.tool);
+        }
+        st.with_dialect(Some(spec.tool), |core, dialect| {
+            super::super::enqueue_or_steer_with_dialect(core, spec, em, next, dialect)
+        })
+    }
+
+    pub(super) fn drain_deferred_steers(
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+    ) -> Vec<Value> {
+        if st.tool.is_none() {
+            st.tool = Some(spec.tool);
+        }
+        st.with_dialect(Some(spec.tool), |core, dialect| {
+            super::super::drain_deferred_steers_with_dialect(core, spec, em, dialect)
+        })
+    }
+
+    pub(super) fn apply_mode(st: &mut State, was_plan: bool) -> Option<Value> {
+        st.with_dialect(None, |core, dialect| {
+            super::super::apply_mode_with_dialect(core, dialect, was_plan)
+        })
+    }
+
+    pub(super) fn set_model(st: &mut State, model: &str) -> Value {
+        st.with_dialect(None, |core, dialect| {
+            super::super::set_model_with_dialect(core, dialect, model)
+        })
+    }
+
+    pub(super) fn request_model(st: &mut State, model: String) -> Option<Value> {
+        st.with_dialect(None, |core, dialect| {
+            super::super::request_model_with_dialect(core, dialect, model)
+        })
+    }
+
+    pub(super) fn next_model(st: &mut State) -> Option<Value> {
+        st.with_dialect(None, |core, dialect| {
+            super::super::next_model_with_dialect(core, dialect)
+        })
+    }
+
+    pub(super) fn flush(st: &mut State, em: &Emitter) {
+        st.with_dialect(None, |core, dialect| {
+            super::super::flush_with_dialect(core, em, dialect);
+        });
+    }
+
+    pub(super) fn chunk(st: &mut State, em: &Emitter, seg: Seg, text: &str) {
+        st.with_dialect(None, |core, dialect| {
+            super::super::chunk_with_dialect(core, em, dialect, seg, text);
+        });
+    }
+
+    // ---- Per-dialect helper wrappers matching the decoupled `(dialect_state, core)` signatures ----
+
+    pub(super) fn apply_config_options(st: &mut State, r: &Value) {
+        cursor::apply_config_options(&mut st.cursor, r);
+    }
+
+    pub(super) fn publish_config(st: &State, em: &Emitter) {
+        cursor::publish_config(&st.cursor, em);
+    }
+
+    pub(super) fn config_pending(st: &State) -> bool {
+        let core = super::super::State {
+            loading: st.loading,
+            session_id: st.session_id.clone(),
+            queued_model: st.queued_model.clone(),
+            pending: st.pending.clone(),
+            ..Default::default()
+        };
+        cursor::config_pending(&st.cursor, &core)
+    }
+
+    pub(super) fn next_config(st: &mut State) -> Option<Value> {
+        let mut cs = std::mem::take(&mut st.cursor);
+        let res = st.with_core(|core| cursor::next_config(&mut cs, core));
+        st.cursor = cs;
+        res
+    }
+
+    pub(super) fn retry_failed_model(st: &mut State) -> bool {
+        cursor::retry_failed_model(&mut st.cursor)
+    }
+
+    pub(super) fn read_thought_level(st: &mut State, v: &Value) {
+        antigravity::read_thought_level(&mut st.agy, v);
+    }
+
+    pub(super) fn next_effort(st: &mut State) -> Option<Value> {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| antigravity::next_effort(&mut agy, core));
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn reset_effort_to_default(st: &mut State) -> Option<Value> {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| antigravity::reset_effort_to_default(&mut agy, core));
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn snapshot_agy_refresh_with_dir(
+        st: &State,
+        idle: bool,
+        brain_dir: PathBuf,
+    ) -> Option<AgyRefreshRequest> {
+        let core = super::super::State {
+            session_id: st.session_id.clone(),
+            ..Default::default()
+        };
+        antigravity::snapshot_agy_refresh_with_dir(&st.agy, &core, idle, brain_dir)
+    }
+
+    pub(super) fn poll_agy_watch(
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+    ) -> Option<Value> {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| antigravity::poll_agy_watch(&mut agy, core, spec, em));
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn poll_agy_idle_transcript(
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        brain_dir: impl FnOnce() -> PathBuf,
+    ) -> Option<Value> {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| {
+            antigravity::poll_agy_idle_transcript(&mut agy, core, spec, em, brain_dir)
+        });
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn apply_agy_prompt_bg_batch(
+        st: &mut State,
+        em: &Emitter,
+        batch: AgyRefreshBatch,
+    ) -> bool {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| antigravity::apply_agy_prompt_bg_batch(&mut agy, core, em, batch));
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn apply_agy_watch_batch(
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        batch: AgyRefreshBatch,
+    ) -> (bool, Option<Value>) {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| antigravity::apply_agy_watch_batch(&mut agy, core, spec, em, batch));
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn apply_agy_idle_batch(
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        batch: AgyRefreshBatch,
+    ) -> Option<Value> {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| antigravity::apply_agy_idle_batch(&mut agy, core, spec, em, batch));
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn settle_agy_prompt_bg_with_dir(
+        st: &mut State,
+        em: &Emitter,
+        brain_dir: &Path,
+    ) {
+        let mut agy = std::mem::take(&mut st.agy);
+        st.with_core(|core| antigravity::settle_agy_prompt_bg_with_dir(&mut agy, core, em, brain_dir));
+        st.agy = agy;
+    }
+
+    pub(super) fn settle_agy_bg_from_steps(st: &mut State, steps: &[Value], em: &Emitter) {
+        let mut agy = std::mem::take(&mut st.agy);
+        st.with_core(|core| antigravity::settle_agy_bg_from_steps(&mut agy, core, steps, em));
+        st.agy = agy;
+    }
+
+    pub(super) fn record_agy_prompt_end(st: &mut State, steps: &[Value]) {
+        antigravity::record_agy_prompt_end(&mut st.agy, steps);
+    }
+
+    pub(super) fn mark_agy_prompt_error(st: &mut State, brain_dir: &Path) {
+        let mut agy = std::mem::take(&mut st.agy);
+        st.with_core(|core| antigravity::mark_agy_prompt_error(&mut agy, core, brain_dir));
+        st.agy = agy;
+    }
+
+    pub(super) fn agy_needs_watch_after_prompt(
+        st: &mut State,
+        steps: &[Value],
+        meta_err: bool,
+        limit_left: bool,
+        cancelled: bool,
+    ) -> bool {
+        antigravity::agy_needs_watch_after_prompt(&mut st.agy, steps, meta_err, limit_left, cancelled)
+    }
+
+    pub(super) fn agy_detached_update(
+        st: &mut State,
+        params: &Value,
+        brain_dir: impl FnOnce() -> PathBuf,
+    ) -> bool {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| antigravity::agy_detached_update(&mut agy, core, params, brain_dir));
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn drop_agy_watch(st: &mut State, em: &Emitter) {
+        antigravity::drop_agy_watch(&mut st.agy, em);
+    }
+
+    pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Option<Value> {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| antigravity::stop_agy_subagent(&mut agy, core, em, id));
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn discover_agy_bg_from_steps(st: &mut State, steps: &[Value]) -> bool {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| antigravity::discover_agy_bg_from_steps(&mut agy, core, steps));
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn discover_agy_prompt_subagents(
+        st: &mut State,
+        steps: &[Value],
+        brain_dir: &Path,
+    ) -> bool {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| {
+            antigravity::discover_agy_prompt_subagents(&mut agy, core, steps, brain_dir)
+        });
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn qoder_wake_settle(st: &mut State, em: &Emitter) {
+        let mut qs = std::mem::take(&mut st.qoder);
+        st.with_core(|core| qoder::qoder_wake_settle(&mut qs, core, em));
+        st.qoder = qs;
+    }
+
+    pub(super) fn qoder_orphan_settle(st: &mut State, em: &Emitter) -> bool {
+        let mut qs = std::mem::take(&mut st.qoder);
+        let res = st.with_core(|core| qoder::qoder_orphan_settle(&mut qs, core, em));
+        st.qoder = qs;
+        res
+    }
+
+    pub(super) fn qoder_interrupt_orphan_grace(st: &mut State, em: &Emitter) -> bool {
+        let mut qs = std::mem::take(&mut st.qoder);
+        let res = st.with_core(|core| qoder::qoder_interrupt_orphan_grace(&mut qs, core, em));
+        st.qoder = qs;
+        res
+    }
+
+    pub(super) fn kiro_steer_injected(
+        st: &mut State,
+        em: &Emitter,
+        message_ids: &[&str],
+        content: Option<&str>,
+    ) {
+        let mut ks = std::mem::take(&mut st.kiro);
+        st.with_core(|core| kiro::kiro_steer_injected(&mut ks, core, em, message_ids, content));
+        st.kiro = ks;
+    }
+
+    pub(super) fn next_opencode_effort(st: &mut State) -> Option<Value> {
+        let mut oc = std::mem::take(&mut st.opencode);
+        let res = st.with_core(|core| opencode::next_opencode_effort(&mut oc, core));
+        st.opencode = oc;
+        res
+    }
+
+    pub(super) fn seed_opencode_usage_from_db(st: &mut State, db: &Path) {
+        let mut oc = std::mem::take(&mut st.opencode);
+        st.with_core(|core| opencode::seed_opencode_usage_from_db(&mut oc, core, db));
+        st.opencode = oc;
+    }
+
+    pub(super) fn take_opencode_prompt_usage(st: &mut State, r: &Value) -> Option<Usage> {
+        opencode::take_opencode_prompt_usage(&mut st.opencode, r)
+    }
+
+    pub(super) fn next_generic_effort(st: &mut State) -> Option<Value> {
+        let mut gs = std::mem::take(&mut st.generic);
+        let res = st.with_core(|core| generic::next_generic_effort(&mut gs, core));
+        st.generic = gs;
+        res
+    }
+
+    pub(super) fn apply_generic_config_update(st: &mut State, em: &Emitter, u: &Value) {
+        let mut gs = std::mem::take(&mut st.generic);
+        st.with_core(|core| generic::apply_generic_config_update(&mut gs, core, em, u));
+        st.generic = gs;
+    }
+
+    pub(super) fn filter_mcp_servers(st: &mut State, spec: &StartSpec, em: &Emitter) -> Vec<Value> {
+        generic::filter_mcp_servers(&mut st.generic, spec, em)
+    }
+
+    pub(super) fn poll_agy_watch_with_cache(
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        preloaded_parent: bool,
+        preloaded_subs: Option<&HashSet<String>>,
+    ) -> Option<Value> {
+        let mut agy = std::mem::take(&mut st.agy);
+        let res = st.with_core(|core| {
+            antigravity::poll_agy_watch_with_cache(
+                &mut agy,
+                core,
+                spec,
+                em,
+                preloaded_parent,
+                preloaded_subs,
+            )
+        });
+        st.agy = agy;
+        res
+    }
+
+    pub(super) fn resume_session(
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        sid: &str,
+    ) -> Value {
+        st.with_dialect(Some(spec.tool), |core, dialect| {
+            let mcp = dialect.filter_mcp_servers(core, spec, em);
+            super::super::resume_session(core, spec, mcp, sid)
+        })
+    }
+
+    pub(super) fn new_or_load(st: &mut State, spec: &StartSpec, em: &Emitter) -> Value {
+        st.with_dialect(Some(spec.tool), |core, dialect| {
+            dialect.open_session_request(core, spec, em)
+        })
+    }
+}
 
 
 #[test]
@@ -125,6 +871,7 @@ fn gateway_permission_auto_allow_and_spoof_protection_in_acp_adapter() {
     assert!(st.perms.contains_key("15"));
 
     // Kiro's plan agent ignores --trust-tools and asks with a bare tool name plus `_meta.mcpToolIdentity`
+    st.tool = Some(ToolKind::Kiro);
     update(&mut st, &em, &json!({
         "sessionUpdate": "tool_call",
         "toolCallId": "k1",
@@ -136,10 +883,11 @@ fn gateway_permission_auto_allow_and_spoof_protection_in_acp_adapter() {
         "toolCall": {"toolCallId": "k1", "title": "Running: @yi_review/review_scope", "rawInput": {}},
         "options": opts,
         "_meta": {"mcpToolIdentity": {"serverName": "yi_review", "toolName": "review_scope"}, "mcpAnnotations": {"readOnlyHint": true}}}});
-    let out_kiro = handle(&mut st, &model_config_tests::agy_test_spec(), &kiro_req, &em).unwrap();
+    let out_kiro = handle(&mut st, &model_config_tests::kiro_spec(), &kiro_req, &em).unwrap();
     assert_eq!(out_kiro[0]["result"]["outcome"]["optionId"], "once");
 
     // Antigravity generic name="tool" with prefixed yi_console title auto-allows through gateway_tool (policy enforced inside ConsoleMcp)
+    st.tool = Some(ToolKind::Antigravity);
     let yc_diff = json!({"jsonrpc": "2.0", "id": "ycd-1", "method": "session/request_permission", "params": {
         "toolCall": {"toolCallId": "ycd1", "name": "tool", "title": "mcp_yi_console_yi_call", "rawInput": {"action": "review.diff", "args": {}}},
         "options": opts}});
@@ -198,7 +946,11 @@ fn qoder_wakeup_reopens_and_settles() {
             qoder: QoderState { config_dir: Some(dir.path().to_path_buf()), ..Default::default() },
             ..Default::default()
         };
-    let spec = model_config_tests::agy_test_spec();
+    let spec = StartSpec {
+        tool: ToolKind::Qoder,
+        agent: Some(yi_proto::AgentId::builtin(yi_proto::agent_ids::QODER)),
+        ..model_config_tests::agy_test_spec()
+    };
     let note = |u: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":u}});
     let chunk = |kind: &str, t: &str| json!({"sessionUpdate": kind, "content": {"type":"text","text":t}});
 
@@ -256,7 +1008,11 @@ fn qoder_wakeup_ignores_stale_tools_late_terminals_and_new_user_turns() {
             qoder: QoderState { config_dir: Some(dir.path().to_path_buf()), ..Default::default() },
             ..Default::default()
         };
-    let spec = model_config_tests::agy_test_spec();
+    let spec = StartSpec {
+        tool: ToolKind::Qoder,
+        agent: Some(yi_proto::AgentId::builtin(yi_proto::agent_ids::QODER)),
+        ..model_config_tests::agy_test_spec()
+    };
     let note = |u: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":u}});
     let chunk = |kind: &str, t: &str| json!({"sessionUpdate": kind, "content": {"type":"text","text":t}});
 
@@ -303,7 +1059,11 @@ fn qoder_wakeup_approval_refreshes_quiet_window() {
             qoder: QoderState { config_dir: Some(dir.path().to_path_buf()), ..Default::default() },
             ..Default::default()
         };
-    let spec = model_config_tests::agy_test_spec();
+    let spec = StartSpec {
+        tool: ToolKind::Qoder,
+        agent: Some(yi_proto::AgentId::builtin(yi_proto::agent_ids::QODER)),
+        ..model_config_tests::agy_test_spec()
+    };
     let note = |u: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":u}});
     handle(&mut st, &spec, &note(json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"working"}})), &em).unwrap();
     // The approval wait aged the wake past every quiet window and the open-tool cap
@@ -338,7 +1098,7 @@ fn qoder_new_prompt_clears_wake_subagents_but_keeps_hidden() {
 #[test]
 fn subagent_updates_are_dropped() {
     let (hub, em, _rx) = crate::hub::test_emitter();
-    let mut st = State::default();
+    let mut st = State { tool: Some(ToolKind::Qoder), ..Default::default() };
     let up = |st: &mut State, u: Value| update(st, &em, &u);
     let chunk = |kind: &str, t: &str| json!({"sessionUpdate": kind, "content": {"type": "text", "text": t}});
     let agent = |id: &str, status: Option<&str>, bg: bool| {
@@ -393,10 +1153,11 @@ fn subagent_updates_are_dropped() {
 
 #[test]
 fn codebuddy_bash() {
+    let dialect = CodebuddyDialect::default();
     let ok = serde_json::json!({"type":"text","text":"Command: dir\nStdout: a.txt\nb.txt\nStderr: (empty)\nExit Code: 0\nSignal: (none)"});
-    assert_eq!(super::raw_output_text(&ok), "a.txt\nb.txt");
+    assert_eq!(super::raw_output_text(&ok, &dialect), "a.txt\nb.txt");
     let bad = serde_json::json!({"type":"text","text":"Command: x\nStdout: (empty)\nStderr: not found\nExit Code: 1\nSignal: (none)"});
-    assert_eq!(super::raw_output_text(&bad), "not found\nexit code: 1");
+    assert_eq!(super::raw_output_text(&bad, &dialect), "not found\nexit code: 1");
 }
 
 #[test]
@@ -458,43 +1219,55 @@ fn dispatch_routes_unknown_request_and_kiro_metadata_credits() {
 }
 
 #[test]
-fn state_substructs_isolate_tool_state_and_end_subagents() {
-    let mut st = State {
+fn dialects_isolate_provider_state_outside_core_acp_state() {
+    let mut core = super::State {
         session_id: Some("s-1".into()),
-        cursor: CursorState {
-            enabled: true,
-            parameterized: true,
-            config_queue: vec![("model".into(), "gpt-5".into())],
-            ..Default::default()
-        },
-        qoder: QoderState {
-            wake: Some(QoderWake { last: 100, trailing_text: true, pre_open: HashSet::new() }),
-            subagents: HashSet::from(["sub-a".to_string()]),
-            hidden: HashSet::from(["tool-1".to_string()]),
-            ..Default::default()
-        },
-        agy: AgyState {
-            enabled: true,
-            model: Some("gemini-pro".into()),
-            ..Default::default()
-        },
-        kiro: KiroState { turn_credits: 3.5, ..Default::default() },
         ..Default::default()
     };
-    assert!(!st.ready_to_prompt(), "queued Cursor config must block prompt");
-    st.cursor.config_queue.clear();
-    assert!(st.ready_to_prompt());
+    let mut cursor = CursorDialect::new();
+    cursor.state.enabled = true;
+    cursor.state.parameterized = true;
+    cursor.state.config_queue = vec![("model".into(), "gpt-5".into())];
+    assert!(
+        !core.ready_to_prompt_with(&cursor),
+        "queued Cursor config must block prompt via AcpDialect::can_start_prompt"
+    );
+    cursor.state.config_queue.clear();
+    assert!(core.ready_to_prompt_with(&cursor));
 
-    st.resume_wake_after_approval();
-    let wake = st.qoder.wake.as_ref().unwrap();
-    assert!(!wake.trailing_text);
+    let mut qoder = QoderDialect::new();
+    qoder.state.wake = Some(QoderWake {
+        last: 100,
+        trailing_text: true,
+        pre_open: HashSet::new(),
+    });
+    qoder.state.subagents = HashSet::from(["sub-a".to_string()]);
+    qoder.state.hidden = HashSet::from(["tool-1".to_string()]);
+    qoder.on_approval_answered();
+    assert!(!qoder.state.wake.as_ref().unwrap().trailing_text);
+    qoder.on_end_subagents();
+    assert!(qoder.state.subagents.is_empty());
+    assert!(qoder.state.hidden.is_empty());
 
-    st.end_subagents();
-    assert!(st.qoder.subagents.is_empty());
-    assert!(st.qoder.hidden.is_empty());
-    assert_eq!(st.agy.model.as_deref(), Some("gemini-pro"));
-    assert!(st.cursor.enabled);
-    assert!((st.kiro.turn_credits - 3.5).abs() < f64::EPSILON);
+    let mut agy = AntigravityDialect::new();
+    agy.state.model = Some("gemini-pro".into());
+    core.pending.insert(1, Pending::PostWatchSync);
+    assert!(
+        !core.ready_to_prompt_with(&agy),
+        "Pending::PostWatchSync must block Antigravity prompts"
+    );
+    core.pending.clear();
+    assert!(core.ready_to_prompt_with(&agy));
+    assert_eq!(agy.state.model.as_deref(), Some("gemini-pro"));
+    assert!(cursor.state.enabled);
+
+    let mut kiro = KiroDialect::new();
+    kiro.state.turn_credits = 3.5;
+    kiro.state.clearing_steer = true;
+    assert!(!core.ready_to_prompt_with(&kiro));
+    kiro.state.clearing_steer = false;
+    assert!(core.ready_to_prompt_with(&kiro));
+    assert!((kiro.state.turn_credits - 3.5).abs() < f64::EPSILON);
 }
 
 #[cfg(test)]
@@ -533,7 +1306,27 @@ mod model_config_tests {
     #[allow(unused_imports)]
     use super::super::qoder::*;
     #[allow(unused_imports)]
+    use super::super::dialect::CodebuddyState;
+    #[allow(unused_imports)]
     use super::super::*;
+    #[allow(unused_imports)]
+    use crate::util::now_ms;
+    #[allow(unused_imports)]
+    use super::harness::{
+        agy_detached_update, agy_needs_watch_after_prompt, apply_agy_idle_batch,
+        apply_agy_prompt_bg_batch, apply_agy_watch_batch, apply_config_options,
+        apply_generic_config_update, apply_mode, chunk, config_pending, discover_agy_bg_from_steps,
+    discover_agy_prompt_subagents, drain_deferred_steers,
+        drop_agy_watch, enqueue_or_steer, filter_mcp_servers, flush, handle, kiro_steer_injected,
+        mark_agy_prompt_error, new_or_load, next_config, next_effort, next_generic_effort,
+        next_model, next_opencode_effort, poll_agy_idle_transcript, poll_agy_watch,
+        poll_agy_watch_with_cache, prompt, prompt_with_brain_dir, publish_config,
+        qoder_interrupt_orphan_grace, qoder_orphan_settle, qoder_wake_settle, read_thought_level,
+        record_agy_prompt_end, request_model, reset_effort_to_default, resume_session,
+        retry_failed_model, seed_opencode_usage_from_db, set_model, settle_agy_bg_from_steps,
+        settle_agy_prompt_bg_with_dir, snapshot_agy_refresh_with_dir, stop_agy_subagent,
+        take_opencode_prompt_usage, update, State,
+    };
 
     fn config() -> Value {
         json!({"configOptions":[
@@ -593,12 +1386,14 @@ mod model_config_tests {
 
     fn cursor_spec(model: &str) -> StartSpec {
         StartSpec {
+            agent: Some(AgentId::builtin(agent_ids::CURSOR)),
             tool: ToolKind::Cursor, mode: SessionMode::Structured, cwd: "/tmp".into(), resume: None, replay: false,
             replay_skip: 0, model: Some(model.into()), effort: None, model_config_options: vec![],
             permission_mode: "default".into(), command: None, program: "cursor-agent".into(), extra_args: vec![],
             mcp_servers: vec![], mcp_fingerprint: String::new(), allow_mcp: vec![], system_prompt: None, system_notice: false, memory_prompt: None, memory_notice: false, cols: 80, rows: 24, tmux: None, session_id: None,
             env: Default::default(), env_unset: vec![], account_id: None, data_dir: None, auth_method: None, account_handoff: None, fork_session: false, fork_fallback_handoff: None,
             acp_agent_id: None, acp_agent_name: None, acp_login_hint: None, acp_pass_mcp: true, acp_bypass_args: vec![], acp_bypass_env: Default::default(),
+            display_name: "Cursor".into(), sample_process_tree: false,
         }
     }
 
@@ -696,7 +1491,7 @@ mod model_config_tests {
     #[test]
     fn a_rejected_model_switch_puts_the_session_back_on_the_tools_model() {
         let (hub, em, _rx) = crate::hub::test_emitter();
-        let spec = StartSpec { tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), ..cursor_spec("") };
+        let spec = StartSpec { agent: Some(AgentId::builtin(agent_ids::KIRO)), tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), display_name: "Kiro".into(), sample_process_tree: true, ..cursor_spec("") };
         let mut st = State { session_id: Some("ext".into()), model_current: Some("claude-old".into()), ..Default::default() };
         // The hub already recorded the user's pick before the process answers
         em.model("claude-new");
@@ -783,7 +1578,7 @@ mod model_config_tests {
     }
 
     pub(super) fn kiro_spec() -> StartSpec {
-        StartSpec { tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), ..cursor_spec("") }
+        StartSpec { agent: Some(AgentId::builtin(agent_ids::KIRO)), tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), display_name: "Kiro".into(), sample_process_tree: true, ..cursor_spec("") }
     }
 
     #[test]
@@ -982,7 +1777,7 @@ mod model_config_tests {
         assert_eq!(antigravity_command_text(silent).as_deref(), Some(""));
 
         let (hub, em, _rx) = crate::hub::test_emitter();
-        let mut st = State { native_modes: true, perm: "default".into(), session_id: Some("ext".into()), ..Default::default() };
+        let mut st = State { tool: Some(ToolKind::Antigravity), native_modes: true, perm: "default".into(), session_id: Some("ext".into()), ..Default::default() };
         update(&mut st, &em, &json!({"sessionUpdate":"tool_call","toolCallId":"c1","name":"run_command","kind":"execute",
             "title":"ls -la","status":"in_progress","rawInput":{"CommandLine":"ls -la"}}));
         update(&mut st, &em, &json!({"sessionUpdate":"tool_call_update","toolCallId":"c1","name":"run_command","kind":"execute",
@@ -1089,6 +1884,7 @@ mod model_config_tests {
             ..Default::default()
         };
         let mut sp = StartSpec {
+            agent: Some(AgentId::builtin(agent_ids::ANTIGRAVITY)),
             tool: ToolKind::Antigravity,
             mode: SessionMode::Structured,
             cwd: std::path::PathBuf::from("."),
@@ -1127,6 +1923,8 @@ mod model_config_tests {
             acp_pass_mcp: true,
             acp_bypass_args: vec![],
             acp_bypass_env: Default::default(),
+            display_name: "Antigravity".into(),
+            sample_process_tree: false,
         };
         let req = resume_session(&mut st4, &sp, &em, "agy-1");
         let outs = handle(&mut st4, &sp, &json!({"id": req["id"], "result": r}), &em).unwrap();
@@ -1319,6 +2117,7 @@ mod model_config_tests {
 
     pub(super) fn agy_test_spec() -> StartSpec {
         StartSpec {
+            agent: Some(AgentId::builtin(agent_ids::ANTIGRAVITY)),
             tool: ToolKind::Antigravity,
             mode: SessionMode::Structured,
             cwd: "/tmp".into(),
@@ -1357,6 +2156,8 @@ mod model_config_tests {
             acp_pass_mcp: true,
             acp_bypass_args: vec![],
             acp_bypass_env: Default::default(),
+            display_name: "Antigravity".into(),
+            sample_process_tree: false,
         }
     }
 
@@ -5332,7 +6133,7 @@ mod model_config_tests {
                 input: json!({}),
                 diffs: vec![],
                 done: false,
-                agy_detached: false,
+                detached_watch: false,
             },
         );
         let p1 = prompt(&mut st, &em, &text_prompt("p1"));
@@ -5441,6 +6242,7 @@ mod model_config_tests {
     fn opencode_v2_config_options_models_modes_and_usage() {
         let (hub, em, _rx) = crate::hub::test_emitter();
         let spec = StartSpec {
+            agent: Some(AgentId::builtin(agent_ids::OPENCODE)),
             tool: ToolKind::Opencode,
             mode: SessionMode::Structured,
             cwd: PathBuf::from("/tmp/repo"),
@@ -5479,6 +6281,8 @@ mod model_config_tests {
             acp_pass_mcp: true,
             acp_bypass_args: vec![],
             acp_bypass_env: Default::default(),
+            display_name: "OpenCode".into(),
+            sample_process_tree: false,
         };
         let mut st = State {
             tool: Some(ToolKind::Opencode),
@@ -5674,7 +6478,7 @@ mod model_config_tests {
 
         // Resuming seeds from opencode.db (`0.05` > `0.04`)
         st.loading = false;
-        opencode::seed_opencode_usage_from_db(&mut st, &db);
+        seed_opencode_usage_from_db(&mut st, &db);
         assert!((st.opencode.seen_cost_usd - 0.05).abs() < 1e-6);
         assert!((st.opencode.turn_cost_usd - 0.0).abs() < 1e-6);
 
@@ -5689,7 +6493,7 @@ mod model_config_tests {
                 "cost": {"amount": 0.065, "currency": "USD"}
             }),
         );
-        let u = opencode::take_opencode_prompt_usage(&mut st, &json!({})).unwrap();
+        let u = take_opencode_prompt_usage(&mut st, &json!({})).unwrap();
         assert!((u.cost_usd - 0.015).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5716,6 +6520,7 @@ mod model_config_tests {
         hub.set_effort("s", "xhigh").unwrap();
 
         let spec = StartSpec {
+            agent: Some(AgentId::builtin(agent_ids::OPENCODE)),
             tool: ToolKind::Opencode,
             mode: SessionMode::Structured,
             cwd: PathBuf::from("/tmp/repo"),
@@ -5754,6 +6559,8 @@ mod model_config_tests {
             acp_pass_mcp: true,
             acp_bypass_args: vec![],
             acp_bypass_env: Default::default(),
+            display_name: "OpenCode".into(),
+            sample_process_tree: false,
         };
         let mut st = State {
             tool: Some(ToolKind::Opencode),
@@ -5809,7 +6616,7 @@ mod model_config_tests {
             .unwrap();
         assert_eq!(carbon["efforts"], json!(["low", "medium", "high"]));
         // Effort waits until SetModel settles
-        assert!(opencode::next_opencode_effort(&mut st).is_none());
+        assert!(next_opencode_effort(&mut st).is_none());
         assert!(!st.ready_to_prompt());
 
         // SetModel resolves with Neon's effort options (`currentValue: "default"`) -> next_opencode_effort sends xhigh
@@ -5850,7 +6657,7 @@ mod model_config_tests {
             .unwrap();
         assert_eq!(neon["efforts"], json!(["low", "medium", "high", "xhigh"]));
 
-        let eff_req = opencode::next_opencode_effort(&mut st).expect("expected SetEffort xhigh");
+        let eff_req = next_opencode_effort(&mut st).expect("expected SetEffort xhigh");
         assert_eq!(eff_req["method"], "session/set_config_option");
         assert_eq!(eff_req["params"]["configId"], "effort");
         assert_eq!(eff_req["params"]["value"], "xhigh");
@@ -5884,12 +6691,12 @@ mod model_config_tests {
         )
         .unwrap();
         assert!(st.ready_to_prompt());
-        assert!(opencode::next_opencode_effort(&mut st).is_none());
+        assert!(next_opencode_effort(&mut st).is_none());
 
         // Clearing back to Default sends `"default"`
         st.opencode.effort = None;
         st.opencode.reset_effort = true;
-        let reset_req = opencode::next_opencode_effort(&mut st).expect("expected reset to default");
+        let reset_req = next_opencode_effort(&mut st).expect("expected reset to default");
         assert_eq!(reset_req["params"]["configId"], "effort");
         assert_eq!(reset_req["params"]["value"], "default");
         let reset_id = reset_req["id"].as_u64().unwrap();
@@ -5918,13 +6725,13 @@ mod model_config_tests {
             &em,
         )
         .unwrap();
-        assert!(opencode::next_opencode_effort(&mut st).is_none());
+        assert!(next_opencode_effort(&mut st).is_none());
 
         // SetEffort error rolls back Hub/SQLite effort to OpenCode's previous value without retry loop
         hub.set_effort("s", "xhigh").unwrap();
         assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("xhigh"));
         st.opencode.effort = Some("xhigh".into());
-        let fail_req = opencode::next_opencode_effort(&mut st).expect("expected SetEffort");
+        let fail_req = next_opencode_effort(&mut st).expect("expected SetEffort");
         let fail_id = fail_req["id"].as_u64().unwrap();
         handle(
             &mut st,
@@ -5936,12 +6743,12 @@ mod model_config_tests {
         assert!(st.opencode.effort.is_none());
         assert_eq!(st.opencode.effort_current.as_deref(), Some("default"));
         assert_eq!(hub.info("s").unwrap().effort, None, "Hub/UI effort must roll back on SetEffort error");
-        assert!(opencode::next_opencode_effort(&mut st).is_none());
+        assert!(next_opencode_effort(&mut st).is_none());
 
         // SetEffort error superseded by a newer user pick leaves the newer pick intact and dispatches it next
         hub.set_effort("s", "xhigh").unwrap();
         st.opencode.effort = Some("xhigh".into());
-        let sup_req = opencode::next_opencode_effort(&mut st).expect("expected SetEffort xhigh");
+        let sup_req = next_opencode_effort(&mut st).expect("expected SetEffort xhigh");
         let sup_id = sup_req["id"].as_u64().unwrap();
         // User picks "low" before "xhigh" fails
         hub.set_effort("s", "low").unwrap();
@@ -5955,7 +6762,7 @@ mod model_config_tests {
         .unwrap();
         assert_eq!(st.opencode.effort.as_deref(), Some("low"));
         assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("low"));
-        let next_req = opencode::next_opencode_effort(&mut st).expect("expected newer pick low to dispatch");
+        let next_req = next_opencode_effort(&mut st).expect("expected newer pick low to dispatch");
         assert_eq!(next_req["params"]["value"], "low");
         let next_id = next_req["id"].as_u64().unwrap();
         handle(
@@ -5989,7 +6796,7 @@ mod model_config_tests {
         assert_eq!(hub.info("s").unwrap().effort, None);
         st.opencode.effort = None;
         st.opencode.reset_effort = true;
-        let bad_reset = opencode::next_opencode_effort(&mut st).expect("expected reset to default");
+        let bad_reset = next_opencode_effort(&mut st).expect("expected reset to default");
         let bad_reset_id = bad_reset["id"].as_u64().unwrap();
         handle(
             &mut st,
@@ -6139,13 +6946,14 @@ mod model_config_tests {
             &em,
         )
         .unwrap();
-        let res_reset = opencode::next_opencode_effort(&mut st_res).expect("expected reset to default on resume");
+        let res_reset = next_opencode_effort(&mut st_res).expect("expected reset to default on resume");
         assert_eq!(res_reset["params"]["configId"], "effort");
         assert_eq!(res_reset["params"]["value"], "default");
     }
 
     fn generic_acp_spec(agent_id: &str, name: &str) -> StartSpec {
         StartSpec {
+            agent: AgentId::custom_acp(agent_id).ok(),
             tool: ToolKind::Acp,
             mode: SessionMode::Structured,
             cwd: "/tmp".into(),
@@ -6184,6 +6992,8 @@ mod model_config_tests {
             acp_pass_mcp: true,
             acp_bypass_args: vec!["--yolo".into()],
             acp_bypass_env: Default::default(),
+            display_name: name.into(),
+            sample_process_tree: false,
         }
     }
 
@@ -6905,5 +7715,64 @@ mod model_config_tests {
             "expected incremental 0.15 USD after session/resume, got {:?}",
             costs
         );
+    }
+
+    #[test]
+    fn acp_core_loop_and_dispatch_contain_zero_concrete_tool_branches() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapters/acp");
+        let forbidden = [
+            "ToolKind::",
+            "AgyState",
+            "CursorState",
+            "KiroState",
+            "QoderState",
+            "CodebuddyState",
+            "OpencodeState",
+            "GenericState",
+            "AntigravityDialect",
+            "CursorDialect",
+            "KiroDialect",
+            "QoderDialect",
+            "CodebuddyDialect",
+            "OpencodeDialect",
+            "GenericAcpDialect",
+            "st.agy",
+            "st.cursor",
+            "st.kiro",
+            "st.qoder",
+            "st.codebuddy",
+            "st.opencode",
+            "st.generic",
+            "antigravity_",
+            "cursor_",
+            "kiro_",
+            "qoder_",
+            "codebuddy_",
+            "opencode_",
+            "generic_",
+        ];
+        for file in ["mod.rs", "dispatch.rs"] {
+            let raw = std::fs::read_to_string(dir.join(file)).expect("read acp core source");
+            // In mod.rs, skip the top module declarations and public re-export header (before `use super::`).
+            let body = if file == "mod.rs" {
+                let idx = raw
+                    .find("use super::{")
+                    .expect("expected implementation imports in adapters/acp/mod.rs");
+                &raw[idx..]
+            } else {
+                raw.as_str()
+            };
+            let code: String = body
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for needle in forbidden {
+                assert!(
+                    !code.contains(needle),
+                    "adapters/acp/{file} must not reference concrete agent symbol `{needle}`; move it behind AcpDialect"
+                );
+            }
+        }
     }
 }

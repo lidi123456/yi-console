@@ -1043,7 +1043,22 @@ impl Store {
         })
     }
 
-    pub fn save_bot_tx<F>(&self, id: &str, origin: &str, now: i64, mutator: F) -> Result<SavedBotTx>
+    #[cfg(test)]
+    pub(crate) fn overwrite_bot_config_raw(&self, id: &str, cfg: &BotConfig) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        let json = serde_json::to_string(cfg)?;
+        c.execute("UPDATE bots SET config = ?1 WHERE id = ?2", params![json, id])?;
+        Ok(())
+    }
+
+    pub fn save_bot_tx<F>(
+        &self,
+        id: &str,
+        origin: &str,
+        now: i64,
+        allowed_agents: Option<&[String]>,
+        mutator: F,
+    ) -> Result<SavedBotTx>
     where
         F: FnOnce(Option<&BotRow>) -> Result<(BotConfig, Option<String>)>,
     {
@@ -1077,7 +1092,7 @@ impl Store {
         } else {
             next.bump_sop_versions_with_history(&[], &mut history);
         }
-        next.validate()?;
+        next.validate_with_allowed_diff(old.as_ref().map(|o| &o.config), allowed_agents)?;
 
         let base_rev = old.as_ref().map(|o| o.config.prompt_revision).unwrap_or(0);
         let prompt_changed = old

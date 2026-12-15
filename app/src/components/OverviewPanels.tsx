@@ -567,7 +567,7 @@ export function QuotaDialog({ hosts, onClose }: { hosts: HostEntry[]; onClose: (
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const hasTools = quotaToolsFor(host?.status.hello?.tools).length > 0;
+  const hasTools = quotaToolsFor(host?.status.hello?.tools, host?.status.hello?.agents).length > 0;
 
   return (
     <div className="modal-bg" onClick={onClose}>

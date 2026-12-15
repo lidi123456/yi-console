@@ -426,7 +426,7 @@ impl SessionCache {
                 return None;
             }
         };
-        let snap = match decompress_snapshot(&raw) {
+        let mut snap = match decompress_snapshot(&raw) {
             Ok(s)
                 if s.version == CACHE_SCHEMA_VERSION
                     && s.host_id == host_id
@@ -440,6 +440,7 @@ impl SessionCache {
                 return None;
             }
         };
+        crate::compat::normalize_events(&mut snap.events);
         let accessed = inner.tick();
         if let Some(entry) = inner.entries.get_mut(&key) {
             entry.last_accessed_at = accessed;

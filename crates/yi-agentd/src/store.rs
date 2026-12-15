@@ -1225,7 +1225,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Map external tool conversation IDs to their project cwd (preserving deleted sessions from usage_log)
+    /// Map external agent conversation IDs to their project cwd (preserving deleted sessions from usage_log).
+    /// Matches both v2 `$.agent` (`"claude"`, `"acp:copilot"`) and legacy `$.tool` + `$.acpAgentId` JSON blobs.
     pub fn tool_external_cwds(&self, tool: &str) -> Result<HashMap<String, String>> {
         let c = self.conn.lock().unwrap();
         let mut out = HashMap::new();
@@ -1245,7 +1246,15 @@ impl Store {
             "SELECT json_extract(info, '$.externalId'),
                     COALESCE(NULLIF(json_extract(info, '$.worktree.repoRoot'), ''), json_extract(info, '$.cwd'), '')
              FROM sessions
-             WHERE json_extract(info, '$.tool') = ?1
+             WHERE COALESCE(
+                       NULLIF(json_extract(info, '$.agent'), ''),
+                       CASE
+                           WHEN json_extract(info, '$.tool') = 'acp'
+                            AND NULLIF(json_extract(info, '$.acpAgentId'), '') IS NOT NULL
+                           THEN 'acp:' || json_extract(info, '$.acpAgentId')
+                           ELSE json_extract(info, '$.tool')
+                       END
+                   ) = ?1
                AND json_extract(info, '$.externalId') IS NOT NULL
                AND json_extract(info, '$.externalId') != ''",
         )?;
@@ -1322,7 +1331,7 @@ impl Store {
             };
             match body {
                 EventBody::UserMessage { .. }
-                | EventBody::Handoff { .. }
+                | EventBody::Handoff(_)
                 | EventBody::AccountSwitched { .. }
                 | EventBody::Cleared { .. }
                 | EventBody::Rewound { .. } => break,
@@ -1553,6 +1562,7 @@ mod tests {
     fn info(id: &str) -> SessionInfo {
         SessionInfo {
             id: id.into(),
+            agent: None,
             tool: ToolKind::Claude,
             mode: SessionMode::Structured,
             cwd: "/tmp".into(),
@@ -2089,6 +2099,7 @@ mod tests {
         assert!(s.load_history_index("codex").unwrap().is_empty());
 
         let entry = HistoryEntry {
+            agent: None,
             tool: ToolKind::Antigravity,
             id: "agy-1".into(),
             cwd: "/repo/b".into(),
@@ -2161,5 +2172,59 @@ mod tests {
         let atomic_evs = s.events_since("atomic-1", 0, 10).unwrap();
         assert_eq!(atomic_evs.len(), 2);
         assert_eq!(atomic_evs[0].ts, 999000);
+    }
+
+    #[test]
+    fn tool_external_cwds_matches_v2_agent_and_legacy_custom_acp_json() {
+        let s = Store::open_memory().unwrap();
+        // 1. v2 dual-written custom ACP session (`agent: "acp:copilot"`, `tool: "acp"`, `acpAgentId: "copilot"`)
+        let mut custom = info("s-custom");
+        custom.tool = ToolKind::Acp;
+        custom.acp_agent_id = Some("copilot".into());
+        custom.external_id = Some("ext-copilot-1".into());
+        custom.cwd = "/repo/copilot".into();
+        s.save_session(&custom).unwrap();
+
+        // 2. Legacy v1-only JSON blob on disk (no `$.agent` field, only `$.tool` + `$.acpAgentId`)
+        let legacy_v1 = serde_json::json!({
+            "id": "s-legacy",
+            "tool": "acp",
+            "acpAgentId": "kimi",
+            "mode": "structured",
+            "cwd": "/repo/kimi",
+            "title": "legacy",
+            "status": "idle",
+            "externalId": "ext-kimi-1",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "lastSeq": 0,
+            "pendingPermissions": 0,
+            "usage": {}
+        });
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions (id, info) VALUES (?1, ?2)",
+                params!["s-legacy", legacy_v1.to_string()],
+            )
+            .unwrap();
+
+        let copilot_cwds = s.tool_external_cwds("acp:copilot").unwrap();
+        assert_eq!(copilot_cwds.get("ext-copilot-1").map(String::as_str), Some("/repo/copilot"));
+        let kimi_cwds = s.tool_external_cwds("acp:kimi").unwrap();
+        assert_eq!(kimi_cwds.get("ext-kimi-1").map(String::as_str), Some("/repo/kimi"));
+
+        // 3. Verify stored JSON dual-writes `tool` + `acpAgentId` for zero-loss v1 rollback
+        let raw: String = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT info FROM sessions WHERE id = 's-custom'", [], |r| r.get(0))
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["agent"], "acp:copilot");
+        assert_eq!(parsed["tool"], "acp");
+        assert_eq!(parsed["acpAgentId"], "copilot");
     }
 }

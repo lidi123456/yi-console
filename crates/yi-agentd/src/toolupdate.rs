@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use yi_proto::{error_codes, methods, AppError, ErrorDetail, ToolKind};
+use yi_proto::{error_codes, methods, AgentId, AppError, ErrorDetail};
 
 /// An update command still running after this long is ended
 const MAX_RUN: Duration = Duration::from_secs(600);
@@ -21,33 +21,15 @@ const KEEP_LINES: usize = 200;
 /// How long a latest-version lookup is reused
 const LATEST_TTL_MS: i64 = 10 * 60_000;
 
-/// The tool's own update subcommand
-fn update_args(kind: ToolKind) -> Option<&'static [&'static str]> {
-    Some(match kind {
-        ToolKind::Claude
-        | ToolKind::Codex
-        | ToolKind::Cursor
-        | ToolKind::Qoder
-        | ToolKind::Codebuddy
-        | ToolKind::Antigravity
-        | ToolKind::Pi => &["update"],
-        ToolKind::Opencode => &["upgrade"],
-        // Without it Kiro asks for confirmation on stdin
-        ToolKind::Kiro => &["update", "--non-interactive"],
-        ToolKind::Acp | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => return None,
-    })
+fn jobs() -> &'static Mutex<HashMap<AgentId, ToolJob>> {
+    static J: OnceLock<Mutex<HashMap<AgentId, ToolJob>>> = OnceLock::new();
+    J.get_or_init(Default::default)
 }
 
-/// npm package, for tools published there
-fn npm_package(kind: ToolKind) -> Option<&'static str> {
-    match kind {
-        ToolKind::Claude => Some("@anthropic-ai/claude-code"),
-        ToolKind::Codex => Some("@openai/codex"),
-        ToolKind::Codebuddy => Some("@tencent-ai/codebuddy-code"),
-        ToolKind::Opencode => Some("@opencode/cli"),
-        ToolKind::Pi => Some("@earendil-works/pi-coding-agent"),
-        _ => None,
-    }
+type Latest = (i64, Result<String, (String, ErrorDetail)>);
+fn latest_cache() -> &'static Mutex<HashMap<AgentId, Latest>> {
+    static C: OnceLock<Mutex<HashMap<AgentId, Latest>>> = OnceLock::new();
+    C.get_or_init(Default::default)
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -65,17 +47,6 @@ pub struct ToolJob {
     pub started_at: i64,
     pub finished_at: Option<i64>,
     pub output: VecDeque<String>,
-}
-
-fn jobs() -> &'static Mutex<HashMap<ToolKind, ToolJob>> {
-    static J: OnceLock<Mutex<HashMap<ToolKind, ToolJob>>> = OnceLock::new();
-    J.get_or_init(Default::default)
-}
-
-type Latest = (i64, Result<String, (String, ErrorDetail)>);
-fn latest_cache() -> &'static Mutex<HashMap<ToolKind, Latest>> {
-    static C: OnceLock<Mutex<HashMap<ToolKind, Latest>>> = OnceLock::new();
-    C.get_or_init(Default::default)
 }
 
 /// "npm" when the executable lives in (or links into) an npm global install, else "native"
@@ -122,40 +93,52 @@ fn npm_latest(pkg: &str) -> Result<String, (String, ErrorDetail)> {
     })
 }
 
-/// `tools.latest`
+/// `agents.latest` (and legacy `tools.latest`)
 pub fn latest(hub: &Hub, refresh: bool) -> Value {
-    let tools = crate::server::tools(hub, false);
+    let settings = hub.settings.read().unwrap().clone();
+    let agents = hub.agents.detect(&settings, &hub.accounts, false);
     let now = crate::util::now_ms();
-    // Look up the npm tools in parallel; each is one small HTTPS request
-    let lookups: Vec<_> = tools
+    // Look up npm-published agents in parallel; each is one small HTTPS request
+    let lookups: Vec<_> = agents
         .iter()
-        .filter(|t| t.available)
-        .filter_map(|t| npm_package(t.kind).map(|p| (t.kind, p)))
-        .filter(|(k, _)| {
-            refresh || latest_cache().lock().unwrap().get(k).map_or(true, |(at, _)| now - at > LATEST_TTL_MS)
+        .filter(|a| a.available && a.capabilities.update.can_update)
+        .filter_map(|a| {
+            a.capabilities
+                .update
+                .npm_package
+                .clone()
+                .map(|pkg| (a.id.clone(), pkg))
         })
-        .map(|(k, p)| (k, std::thread::spawn(move || npm_latest(p))))
+        .filter(|(id, _)| {
+            refresh || latest_cache().lock().unwrap().get(id).map_or(true, |(at, _)| now - at > LATEST_TTL_MS)
+        })
+        .map(|(id, pkg)| (id, std::thread::spawn(move || npm_latest(&pkg))))
         .collect();
-    for (k, h) in lookups {
+    for (id, h) in lookups {
         let r = h.join().unwrap_or_else(|_| {
             Err((
                 "Failed to check latest version".into(),
                 ErrorDetail::new("toolUpdate.checkLatestPanicked"),
             ))
         });
-        latest_cache().lock().unwrap().insert(k, (now, r));
+        latest_cache().lock().unwrap().insert(id, (now, r));
     }
+    // Re-read current agent detection AFTER blocking npm lookups finish so any custom ACP
+    // additions/removals or tool path changes saved while lookups ran are never rolled back.
+    let settings = hub.settings.read().unwrap().clone();
+    let agents = hub.agents.detect(&settings, &hub.accounts, false);
+    let legacy_tools = hub.agents.legacy_tools(&settings, &hub.accounts, false);
     let cache = latest_cache().lock().unwrap();
     let mut out = serde_json::Map::new();
-    for t in &tools {
-        if update_args(t.kind).is_none() {
+    for a in &agents {
+        if !a.capabilities.update.can_update {
             continue;
         }
-        let mut v = json!({ "canUpdate": t.available });
-        if let Some(p) = &t.path {
+        let mut v = json!({ "canUpdate": a.available });
+        if let Some(p) = &a.path {
             v["via"] = json!(install_via(Path::new(p)));
         }
-        match cache.get(&t.kind).filter(|_| t.available) {
+        match cache.get(&a.id).filter(|_| a.available) {
             Some((_, Ok(l))) => v["latest"] = json!(l),
             Some((_, Err((e, d)))) => {
                 v["error"] = json!(e);
@@ -163,7 +146,7 @@ pub fn latest(hub: &Hub, refresh: bool) -> Value {
             }
             None => {}
         }
-        out.insert(t.kind.as_str().into(), v);
+        out.insert(a.id.as_str().into(), v);
     }
     let jobs: serde_json::Map<String, Value> = jobs()
         .lock()
@@ -171,46 +154,64 @@ pub fn latest(hub: &Hub, refresh: bool) -> Value {
         .iter()
         .map(|(k, j)| (k.as_str().to_string(), serde_json::to_value(j).unwrap_or(Value::Null)))
         .collect();
-    // `info`: the daemon's current detection, which the client's cached hello misses after an upgrade
-    json!({ "tools": out, "jobs": jobs, "info": tools })
+    json!({
+        "agents": out,
+        "tools": out,
+        "jobs": jobs,
+        "agentsInfo": agents,
+        "info": legacy_tools,
+    })
 }
 
-/// `tools.update`: checks, then runs the update in the background and returns at once
-pub async fn start(hub: &Arc<Hub>, kind: ToolKind) -> Result<Value> {
-    let args = update_args(kind).ok_or_else(|| {
-        AppError::unsupported("toolUpdate.notUpgradable", "This tool cannot be upgraded")
+/// `agents.update` (and legacy `tools.update`): checks, then runs the update in the background and returns at once
+pub async fn start_agent(hub: &Arc<Hub>, agent_id: AgentId) -> Result<Value> {
+    let settings = hub.settings.read().unwrap().clone();
+    let agent = hub.agents.resolve(&agent_id, &settings).ok_or_else(|| {
+        AppError::unsupported("toolUpdate.notUpgradable", "This agent cannot be upgraded")
     })?;
-    let info = crate::server::tools(hub, false).into_iter().find(|t| t.kind == kind);
-    let Some(path) = info.as_ref().and_then(|t| t.path.clone()).filter(|_| info.as_ref().is_some_and(|t| t.available)) else {
+    let update = agent.capabilities(&settings).update;
+    if !update.can_update || update.args.is_empty() {
+        return Err(AppError::unsupported("toolUpdate.notUpgradable", "This agent cannot be upgraded").into());
+    }
+    let info = hub
+        .agents
+        .detect(&settings, &hub.accounts, false)
+        .into_iter()
+        .find(|a| a.id == agent_id);
+    let Some(path) = info
+        .as_ref()
+        .and_then(|t| t.path.clone())
+        .filter(|_| info.as_ref().is_some_and(|t| t.available))
+    else {
         bail!(
             AppError::coded(
                 error_codes::NOT_FOUND,
                 "toolUpdate.notInstalled",
-                format!("{} is not installed on this machine", kind.as_str()),
+                format!("{} is not installed on this machine", agent_id.as_str()),
             )
-            .param("tool", kind.as_str())
+            .param("tool", agent_id.as_str())
+            .param("agent", agent_id.as_str())
         );
     };
     if jobs().lock().unwrap().values().any(|j| j.running) {
         bail!(AppError::busy(
             "toolUpdate.anotherRunning",
-            "Another tool upgrade is in progress; try again after it finishes",
+            "Another agent upgrade is in progress; try again after it finishes",
         ));
     }
-    // Windows won't replace a running .exe, so idle sessions' processes are ended first (they restart on the next
-    // message, like the idle release); sessions in a turn block the upgrade on every system
-    let (busy, released) = hub.tool_in_use(kind, cfg!(windows));
+    let (busy, released) = hub.agent_in_use(&agent_id, cfg!(windows));
     if busy > 0 {
         bail!(
             AppError::busy(
                 "toolUpdate.sessionsInUse",
                 format!(
                     "{busy} {} session(s) are currently in use; try again after they finish",
-                    kind.as_str()
+                    agent_id.as_str()
                 ),
             )
             .param("count", busy)
-            .param("tool", kind.as_str())
+            .param("tool", agent_id.as_str())
+            .param("agent", agent_id.as_str())
         );
     }
     for _ in 0..50 {
@@ -224,11 +225,11 @@ pub async fn start(hub: &Arc<Hub>, kind: ToolKind) -> Result<Value> {
         if g.values().any(|j| j.running) {
             bail!(AppError::busy(
                 "toolUpdate.anotherRunning",
-                "Another tool upgrade is in progress; try again after it finishes",
+                "Another agent upgrade is in progress; try again after it finishes",
             ));
         }
         g.insert(
-            kind,
+            agent_id.clone(),
             ToolJob {
                 running: true,
                 from: info.and_then(|t| t.version),
@@ -237,10 +238,11 @@ pub async fn start(hub: &Arc<Hub>, kind: ToolKind) -> Result<Value> {
             },
         );
     }
-    publish(hub, kind, None, None);
+    publish(hub, &agent_id, None, None, None);
     let hub2 = hub.clone();
+    let args = update.args;
     tokio::spawn(async move {
-        let (ok, error, error_detail) = match run(&hub2, kind, Path::new(&path), args).await {
+        let (ok, error, error_detail) = match run(&hub2, &agent_id, Path::new(&path), &args).await {
             Ok(true) => (true, None, None),
             Ok(false) => (false, None, None),
             Err(e) => {
@@ -253,48 +255,64 @@ pub async fn start(hub: &Arc<Hub>, kind: ToolKind) -> Result<Value> {
         };
         let hub3 = hub2.clone();
         // Re-detect: the update may have moved the executable or changed its version
-        let tools = tokio::task::spawn_blocking(move || {
+        let (agents, tools) = tokio::task::spawn_blocking(move || {
             crate::tools::fix_path();
             crate::tools::forget_probes();
-            crate::server::tools(&hub3, true)
+            let s = hub3.settings.read().unwrap().clone();
+            let a = hub3.agents.detect(&s, &hub3.accounts, true);
+            let t = hub3.agents.legacy_tools(&s, &hub3.accounts, false);
+            (a, t)
         })
         .await
         .unwrap_or_default();
         {
             let mut g = jobs().lock().unwrap();
-            if let Some(j) = g.get_mut(&kind) {
+            if let Some(j) = g.get_mut(&agent_id) {
                 j.running = false;
                 j.ok = Some(ok);
                 j.error = error;
                 j.error_detail = error_detail;
-                j.to = tools.iter().find(|t| t.kind == kind).and_then(|t| t.version.clone());
+                j.to = agents.iter().find(|a| a.id == agent_id).and_then(|a| a.version.clone());
                 j.finished_at = Some(crate::util::now_ms());
             }
         }
-        latest_cache().lock().unwrap().remove(&kind);
-        publish(&hub2, kind, None, Some(serde_json::to_value(&tools).unwrap_or(Value::Null)));
+        latest_cache().lock().unwrap().remove(&agent_id);
+        publish(
+            &hub2,
+            &agent_id,
+            None,
+            Some(serde_json::to_value(&agents).unwrap_or(Value::Null)),
+            Some(serde_json::to_value(&tools).unwrap_or(Value::Null)),
+        );
     });
     Ok(json!({ "started": true }))
 }
 
-fn publish(hub: &Hub, kind: ToolKind, line: Option<&str>, tools: Option<Value>) {
+fn publish(hub: &Hub, agent_id: &AgentId, line: Option<&str>, agents: Option<Value>, tools: Option<Value>) {
     let job = {
         let g = jobs().lock().unwrap();
-        let mut j = g.get(&kind).cloned().unwrap_or_default();
-        // Lines are sent one by one; the full output only goes with the start / end
+        let mut j = g.get(agent_id).cloned().unwrap_or_default();
         if line.is_some() {
             j.output.clear();
         }
         j
     };
-    let mut p = json!({ "tool": kind.as_str(), "job": job });
+    let (legacy_tool, _) = agent_id.to_legacy_pair();
+    let mut p = json!({
+        "agent": agent_id.as_str(),
+        "tool": legacy_tool,
+        "job": job,
+    });
     if let Some(l) = line {
         p["line"] = json!(l);
+    }
+    if let Some(a) = agents {
+        p["agents"] = a;
     }
     if let Some(t) = tools {
         p["tools"] = t;
     }
-    hub.publish(None, methods::EV_TOOLS_UPDATING, p);
+    hub.publish(None, methods::EV_AGENTS_UPDATING, p);
 }
 
 /// Spinners redraw with \r and colour codes; keep the readable text
@@ -304,10 +322,9 @@ fn clean(s: &str) -> String {
     re.replace_all(s, "").trim().to_string()
 }
 
-async fn run(hub: &Arc<Hub>, kind: ToolKind, path: &Path, args: &[&str]) -> Result<bool> {
+async fn run(hub: &Arc<Hub>, agent_id: &AgentId, path: &Path, args: &[String]) -> Result<bool> {
     use tokio::io::AsyncReadExt;
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let mut cmd: tokio::process::Command = crate::adapters::std_command(path, &args).into();
+    let mut cmd: tokio::process::Command = crate::adapters::std_command(path, args).into();
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -323,8 +340,7 @@ async fn run(hub: &Arc<Hub>, kind: ToolKind, path: &Path, args: &[&str]) -> Resu
         }
         {
             let mut g = jobs().lock().unwrap();
-            let Some(j) = g.get_mut(&kind) else { return };
-            // A spinner repeating the same text
+            let Some(j) = g.get_mut(agent_id) else { return };
             if j.output.back() == Some(&l) {
                 return;
             }
@@ -333,7 +349,7 @@ async fn run(hub: &Arc<Hub>, kind: ToolKind, path: &Path, args: &[&str]) -> Resu
                 j.output.pop_front();
             }
         }
-        publish(hub, kind, Some(&l), None);
+        publish(hub, agent_id, Some(&l), None, None);
     };
     line(&format!("$ {} {}", path.display(), args.join(" ")));
     let mut child = cmd.spawn().map_err(|e| {

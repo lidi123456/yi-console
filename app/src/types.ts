@@ -5,6 +5,142 @@ import type { ErrorDetail } from './rpcError';
 export type { ErrorDetail };
 
 export type ToolKind = 'claude' | 'codex' | 'cursor' | 'kiro' | 'qoder' | 'codebuddy' | 'antigravity' | 'opencode' | 'pi' | 'acp' | 'shell' | 'files' | 'browser';
+/** Canonical v2 AI Agent identifier (`"claude"`, `"codex"`, ..., or `"acp:<slug>"` for custom ACP agents). */
+export type AgentId = string;
+/** Canonical v2 session kind: either an AI `AgentId` or a non-AI workspace session (`shell` / `files` / `browser`). */
+export type SessionKind = AgentId | 'shell' | 'files' | 'browser';
+
+export interface PermissionModesSpec {
+  structured: string[];
+  terminal: string[];
+}
+
+export type BypassRestartPolicy = 'never' | 'onEnter' | 'onToggle';
+
+export interface SteerCapability {
+  supported: boolean;
+  allowWhileWaitingPerm: boolean;
+  allowSlash: boolean;
+  allowImages: boolean;
+}
+
+export type AgentAuthMode = 'none' | 'accounts' | 'providerAuth';
+
+export interface HistoryCapability {
+  supported: boolean;
+  /** Can list local history metadata from disk without the CLI installed (e.g. Cursor, Kiro). */
+  localListable?: boolean;
+  /** Can read full conversation transcripts directly from local disk. */
+  localReadable: boolean;
+}
+
+export interface CompactCapability {
+  hideUserBubble: boolean;
+  allowIdleActive: boolean;
+}
+
+export interface SlashCommandCapability {
+  skillAtZero: boolean;
+  supportsBuiltinReview: boolean;
+}
+
+export interface UpdateCapability {
+  canUpdate: boolean;
+  displayCommand?: string | null;
+  args?: string[];
+  npmPackage?: string | null;
+}
+
+export type SessionUsageMode = 'tokens' | 'credits' | 'none';
+
+export interface AgentCapabilities {
+  structured: boolean;
+  terminal: boolean;
+  permissionModes: PermissionModesSpec;
+  bypassRestart: BypassRestartPolicy;
+  midTurnSteer: SteerCapability;
+  effort: boolean;
+  modelConfig: boolean;
+  nativeFork: boolean;
+  mcp: boolean;
+  authMode: AgentAuthMode;
+  providerMultiCredential: boolean;
+  quota: boolean;
+  sessionUsageMode?: SessionUsageMode;
+  subagentLogReplay?: boolean;
+  nativeStatusline?: boolean;
+  history: HistoryCapability;
+  compact: CompactCapability;
+  slashCommands: SlashCommandCapability;
+  update: UpdateCapability;
+  resumeCliTemplate?: string | null;
+  handoffFormatHintKey?: string | null;
+}
+
+export interface AgentInfo {
+  id: AgentId;
+  displayName: string;
+  custom: boolean;
+  enabled: boolean;
+  available: boolean;
+  path?: string | null;
+  version?: string | null;
+  color?: string | null;
+  loginHint?: string | null;
+  oauthIsolation?: AccountIsolation;
+  accountCount?: number;
+  activeAccountId?: string | null;
+  activeAccountLabel?: string | null;
+  capabilities: AgentCapabilities;
+}
+
+export type LoginDialogKind = 'device' | 'link' | 'paste' | 'terminal';
+
+export interface AgentLoginFlowSpec {
+  id: string;
+  mode?: string | null;
+  dialogKind: LoginDialogKind;
+  titleKey: string;
+  subtitleKey?: string | null;
+  icon: string;
+  localOnly: boolean;
+  terminalCommand?: string | null;
+  terminalTitleKey?: string | null;
+  terminalStepKey?: string | null;
+  terminalNoteKey?: string | null;
+}
+
+export interface ApiKeyFieldSpec {
+  env?: string | null;
+  label?: string | null;
+  titleKey?: string | null;
+  placeholder?: string | null;
+  advanced: boolean;
+}
+
+export interface ApiKeyFormSpec {
+  key: ApiKeyFieldSpec;
+  baseUrl?: ApiKeyFieldSpec | null;
+  model?: ApiKeyFieldSpec | null;
+  authToken?: ApiKeyFieldSpec | null;
+  supportsProvider: boolean;
+  keyOnly: boolean;
+  hintKey?: string | null;
+  nameTitleKey?: string | null;
+  addTitleKey?: string | null;
+  addSubtitleKey?: string | null;
+}
+
+export interface AgentAuthSchema {
+  oauthLabelKey: string;
+  apiKeyLabelKey: string;
+  isolationChipKey?: string | null;
+  loginFlows: AgentLoginFlowSpec[];
+  reloginMode?: string | null;
+  apiKeyForm?: ApiKeyFormSpec | null;
+  supportsConvert: boolean;
+  supportsEndpointTest: boolean;
+}
 export type BrowserEngine = 'native' | 'cdp';
 
 export interface BrowserTabState {
@@ -82,6 +218,8 @@ export interface Usage {
 
 export interface SessionInfo {
   id: string;
+  /** Canonical v2 session kind (`"claude"`, `"acp:copilot"`, `"shell"`, `"files"`, `"browser"`). */
+  agent?: SessionKind;
   tool: ToolKind;
   mode: SessionMode;
   cwd: string;
@@ -312,6 +450,7 @@ export interface BackgroundTask {
 
 export interface TaskEventsResponse {
   taskId: string;
+  agent?: AgentId;
   tool: ToolKind;
   status: 'running' | 'completed' | 'failed' | 'stopped' | 'unknown' | string;
   description?: string;
@@ -445,6 +584,7 @@ export interface ApiKeyConfig {
 
 export interface AccountProfileView {
   id: string;
+  agent?: AgentId;
   tool: ToolKind;
   label: string;
   authKind: AccountAuthKind;
@@ -488,6 +628,7 @@ export interface ToolNativeStatus {
 }
 
 export interface ToolAccountsSummary {
+  agent?: AgentId;
   tool: ToolKind;
   oauthIsolation: AccountIsolation;
   supportsOauth: boolean;
@@ -498,10 +639,12 @@ export interface ToolAccountsSummary {
   activeAccountId?: string | null;
   nativeStatus?: ToolNativeStatus | null;
   accounts: AccountProfileView[];
+  authSchema?: AgentAuthSchema | null;
 }
 
 export interface AccountLoginUpdate {
   jobId: string;
+  agent?: AgentId;
   tool: ToolKind;
   accountId?: string | null;
   mode: string;
@@ -532,6 +675,7 @@ export interface AccountQuotaEntry {
 }
 
 export interface ToolQuotasGroup {
+  agent?: AgentId;
   tool: ToolKind;
   oauthIsolation: AccountIsolation;
   activeAccountId?: string | null;
@@ -542,6 +686,7 @@ export interface ToolQuotasGroup {
 }
 
 export interface ToolsQuotasResponse {
+  agents?: ToolQuotasGroup[];
   tools: ToolQuotasGroup[];
 }
 
@@ -723,8 +868,8 @@ export type EventBody =
   | { kind: 'cleared' }
   /** session.rewind: events from toSeq onward were truncated; optional filesRestored & undoRef */
   | { kind: 'rewound'; toSeq: number; turn: number; filesRestored: boolean; undoRef?: string | null }
-  /** Continue with another tool: `to` in the original session (the work went to sessionId), else in the new one */
-  | { kind: 'handoff'; sessionId: string; tool: ToolKind; to: boolean }
+  /** Continue with another AI agent: `to` in the original session (the work went to sessionId), else in the new one */
+  | { kind: 'handoff'; sessionId: string; agent?: AgentId; tool: ToolKind; acpAgentId?: string | null; to: boolean }
   | {
       kind: 'account_switched';
       fromId?: string | null;
@@ -824,12 +969,20 @@ export interface ProviderCatalogEntry {
   envVars?: string[];
 }
 
+export interface ProviderAuthUiHints {
+  emptyDescKey?: string | null;
+  importPlaceholderKey?: string | null;
+  cliLoginCommand?: string | null;
+}
+
 export interface ProviderAuthSummary {
+  agent?: AgentId;
   tool: ToolKind;
   credentials: ProviderCredentialView[];
   catalog: ProviderCatalogEntry[];
   detectedEnvVars?: string[];
   logins?: AccountLoginUpdate[];
+  uiHints?: ProviderAuthUiHints | null;
 }
 
 /** A tool upgrade on a host (`tools.update`); versions are what `--version` printed before and after */
@@ -906,11 +1059,14 @@ export interface AcpTestResult {
 
 export interface Hello {
   protocol: number;
+  protocolVersion?: number;
   daemonVersion: string;
   hostname: string;
   os: string;
   arch: string;
   home: string;
+  /** Unified v2 detected AI Agents (built-in + custom ACP) with declarative `capabilities`. */
+  agents?: AgentInfo[];
   tools: ToolInfo[];
   acpAgents?: AcpAgentInfo[];
 }
@@ -957,6 +1113,7 @@ export interface HostStatus {
 }
 
 export interface HistoryEntry {
+  agent?: AgentId;
   tool: ToolKind;
   id: string;
   cwd: string;
@@ -987,6 +1144,7 @@ export interface HistoryReadResponse {
 }
 
 export interface HistoryImportItem {
+  agent?: AgentId;
   tool: ToolKind;
   id: string;
   cwd: string;
@@ -997,6 +1155,7 @@ export interface HistoryImportItem {
 }
 
 export interface HistoryImportResultItem {
+  agent?: AgentId;
   tool: ToolKind;
   externalId: string;
   sessionId: string;
@@ -1056,12 +1215,14 @@ export interface McpServerConfig {
   env: Record<string, string>;
   url: string;
   headers: Record<string, string>;
+  agents?: AgentId[];
   tools: ToolKind[];
 }
 
 export interface DaemonSettings {
   mcpServers?: McpServerConfig[];
   acpAgents?: AcpAgentConfig[];
+  agents?: Record<string, { command: string; extraArgs: string[] }>;
   tools: Record<string, { command: string; extraArgs: string[] }>;
   statusLine: StatusLineSettings;
   snippets: Snippet[];
@@ -1335,31 +1496,344 @@ export const TOOL_LABEL: Record<ToolKind, string> = new Proxy(TOOL_LABEL_BASE, {
 
 /** Look up the live detected custom ACP agent info for a session, if configured on the host. */
 export function sessionAcpAgent(
-  session: Pick<SessionInfo, 'tool' | 'acpAgentId'> | null | undefined,
+  session: Pick<SessionInfo, 'tool' | 'acpAgentId' | 'agent'> | null | undefined,
   acpAgents?: readonly AcpAgentInfo[],
 ): AcpAgentInfo | undefined {
-  if (!session || session.tool !== 'acp' || !session.acpAgentId) return undefined;
-  return acpAgents?.find((a) => a.id === session.acpAgentId);
+  if (!session) return undefined;
+  const slug = session.acpAgentId || (session.agent?.startsWith('acp:') ? session.agent.slice(4) : undefined);
+  if ((session.tool !== 'acp' && !session.agent?.startsWith('acp:')) || !slug) return undefined;
+  return acpAgents?.find((a) => a.id === slug);
 }
 
-/** Human-readable tool label for a session, resolving custom ACP agent names with snapshot fallback. */
+/** Canonical AI `AgentId` for a session (`"claude"`, `"acp:copilot"`, ...), or `null` for non-AI sessions (`shell`/`files`/`browser`). */
+export function sessionAgentId(
+  session: Pick<SessionInfo, 'agent' | 'tool' | 'acpAgentId'> | null | undefined,
+): AgentId | null {
+  if (!session) return null;
+  const raw = session.agent || (session.tool === 'acp' && session.acpAgentId ? `acp:${session.acpAgentId}` : session.tool);
+  if (!raw || raw === 'shell' || raw === 'files' || raw === 'browser' || raw === 'acp') return null;
+  return raw;
+}
+
+/** True when a session (or session kind string) is backed by an AI Agent rather than Shell / Files / Browser. */
+export function isAiSession(
+  session: Pick<SessionInfo, 'agent' | 'tool' | 'acpAgentId'> | string | null | undefined,
+): boolean {
+  if (!session) return false;
+  if (typeof session === 'string') {
+    return session !== 'shell' && session !== 'files' && session !== 'browser';
+  }
+  return sessionAgentId(session) !== null || session.tool === 'acp';
+}
+
+/** Split an `AgentId` into legacy `(tool, acpAgentId?)` for backwards-compatible payload dual-write. */
+export function splitAgentId(id: string): { tool: ToolKind; acpAgentId?: string } {
+  if (id.startsWith('acp:') && id.length > 4) {
+    return { tool: 'acp', acpAgentId: id.slice(4) };
+  }
+  return { tool: id as ToolKind };
+}
+
+/** Look up an `AgentInfo` descriptor from `hello.agents` by `AgentId` or `SessionInfo`. */
+export function findAgentInfo(
+  agents: readonly AgentInfo[] | undefined,
+  idOrSession: string | Pick<SessionInfo, 'agent' | 'tool' | 'acpAgentId'> | null | undefined,
+): AgentInfo | undefined {
+  if (!agents || !idOrSession) return undefined;
+  const id = typeof idOrSession === 'string' ? idOrSession : sessionAgentId(idOrSession);
+  if (!id) return undefined;
+  return agents.find((a) => a.id === id);
+}
+
+const DEFAULT_AGENT_CAPS_EMPTY: AgentCapabilities = {
+  structured: true,
+  terminal: false,
+  permissionModes: { structured: ['default', 'acceptEdits', 'plan', 'bypass'], terminal: [] },
+  bypassRestart: 'never',
+  midTurnSteer: { supported: false, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+  effort: true,
+  modelConfig: false,
+  nativeFork: false,
+  mcp: true,
+  authMode: 'none',
+  providerMultiCredential: false,
+  quota: false,
+  sessionUsageMode: 'tokens',
+  subagentLogReplay: false,
+  nativeStatusline: false,
+  history: { supported: false, localListable: false, localReadable: false },
+  compact: { hideUserBubble: false, allowIdleActive: false },
+  slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+  update: { canUpdate: false },
+  resumeCliTemplate: null,
+  handoffFormatHintKey: null,
+};
+
+const OFFLINE_BUILTIN_CAPS: Record<string, AgentCapabilities> = {
+  claude: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'auto', 'plan', 'bypass'],
+      terminal: ['default', 'acceptEdits', 'auto', 'plan', 'bypass'],
+    },
+    bypassRestart: 'onEnter',
+    midTurnSteer: { supported: true, allowWhileWaitingPerm: true, allowSlash: true, allowImages: true },
+    effort: true,
+    modelConfig: false,
+    nativeFork: true,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    subagentLogReplay: true,
+    nativeStatusline: true,
+    history: { supported: true, localListable: true, localReadable: true },
+    compact: { hideUserBubble: true, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'claude update', npmPackage: '@anthropic-ai/claude-code' },
+    resumeCliTemplate: 'claude --resume {id}',
+    handoffFormatHintKey: 'jsonlOneJsonObjectPer',
+  },
+  codex: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'auto', 'plan', 'bypass'],
+      terminal: ['default', 'auto', 'plan', 'bypass'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: true, allowWhileWaitingPerm: true, allowSlash: true, allowImages: true },
+    effort: true,
+    modelConfig: false,
+    nativeFork: true,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    subagentLogReplay: true,
+    nativeStatusline: false,
+    history: { supported: true, localListable: true, localReadable: true },
+    compact: { hideUserBubble: true, allowIdleActive: false },
+    slashCommands: { skillAtZero: false, supportsBuiltinReview: true },
+    update: { canUpdate: true, displayCommand: 'codex update', npmPackage: '@openai/codex' },
+    resumeCliTemplate: 'codex resume {id}',
+    handoffFormatHintKey: 'jsonlOneJsonObjectPer2',
+  },
+  cursor: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'plan', 'bypass'],
+      terminal: ['default', 'plan', 'bypass'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: false, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+    effort: false,
+    modelConfig: true,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    sessionUsageMode: 'none',
+    history: { supported: true, localListable: true, localReadable: false },
+    compact: { hideUserBubble: true, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'cursor-agent update' },
+    resumeCliTemplate: 'cursor-agent --resume {id}',
+    handoffFormatHintKey: null,
+  },
+  kiro: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'plan', 'bypass'],
+      terminal: ['default', 'bypass'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: true, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+    effort: false,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    sessionUsageMode: 'credits',
+    history: { supported: true, localListable: true, localReadable: false },
+    compact: { hideUserBubble: false, allowIdleActive: true },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'kiro-cli update' },
+    resumeCliTemplate: 'kiro-cli chat --resume-id {id}',
+    handoffFormatHintKey: 'jsonlOneJsonObjectPer3',
+  },
+  qoder: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'bypass'],
+      terminal: ['default', 'acceptEdits', 'bypass'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: true, allowWhileWaitingPerm: false, allowSlash: false, allowImages: true },
+    effort: false,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    sessionUsageMode: 'credits',
+    history: { supported: true, localListable: false, localReadable: true },
+    compact: { hideUserBubble: false, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'qodercli update' },
+    resumeCliTemplate: 'qodercli --resume {id}',
+    handoffFormatHintKey: 'jsonlOneJsonObjectPer',
+  },
+  codebuddy: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'plan', 'bypass'],
+      terminal: ['default', 'acceptEdits', 'plan', 'bypass'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: true, allowWhileWaitingPerm: false, allowSlash: false, allowImages: true },
+    effort: false,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    history: { supported: true, localListable: false, localReadable: false },
+    compact: { hideUserBubble: false, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'codebuddy update', npmPackage: '@tencent-ai/codebuddy-code' },
+    resumeCliTemplate: 'codebuddy --resume {id}',
+    handoffFormatHintKey: 'jsonlOneJsonObjectPer4',
+  },
+  antigravity: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'auto', 'plan', 'bypass'],
+      terminal: ['default', 'acceptEdits', 'auto', 'plan', 'bypass'],
+    },
+    bypassRestart: 'onToggle',
+    midTurnSteer: { supported: true, allowWhileWaitingPerm: false, allowSlash: false, allowImages: true },
+    effort: true,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    subagentLogReplay: true,
+    nativeStatusline: false,
+    history: { supported: true, localListable: false, localReadable: false },
+    compact: { hideUserBubble: true, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'agy update' },
+    resumeCliTemplate: 'agy --conversation {id}',
+    handoffFormatHintKey: null,
+  },
+  opencode: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'plan', 'bypass'],
+      terminal: ['default', 'bypass'],
+    },
+    bypassRestart: 'onToggle',
+    midTurnSteer: { supported: false, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+    effort: true,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'providerAuth',
+    providerMultiCredential: true,
+    quota: true,
+    sessionUsageMode: 'tokens',
+    history: { supported: true, localListable: true, localReadable: true },
+    compact: { hideUserBubble: false, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'opencode upgrade', npmPackage: '@opencode/cli' },
+    resumeCliTemplate: 'opencode -s {id}',
+    handoffFormatHintKey: null,
+  },
+  pi: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'plan', 'bypass'],
+      terminal: ['default', 'plan'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: true, allowWhileWaitingPerm: false, allowSlash: false, allowImages: true },
+    effort: true,
+    modelConfig: false,
+    nativeFork: true,
+    mcp: true,
+    authMode: 'providerAuth',
+    providerMultiCredential: false,
+    quota: true,
+    sessionUsageMode: 'tokens',
+    history: { supported: true, localListable: true, localReadable: true },
+    compact: { hideUserBubble: true, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'pi update', npmPackage: '@earendil-works/pi-coding-agent' },
+    resumeCliTemplate: 'pi --session {id}',
+    handoffFormatHintKey: 'jsonlOneJsonObjectPer5',
+  },
+  shell: { ...DEFAULT_AGENT_CAPS_EMPTY, structured: false, terminal: true, permissionModes: { structured: [], terminal: [] }, effort: false, mcp: false },
+  files: { ...DEFAULT_AGENT_CAPS_EMPTY, structured: false, terminal: false, permissionModes: { structured: [], terminal: [] }, effort: false, mcp: false },
+  browser: { ...DEFAULT_AGENT_CAPS_EMPTY, structured: false, terminal: false, permissionModes: { structured: [], terminal: [] }, effort: false, mcp: false },
+};
+
+/** Offline fallback capabilities used only when the host is disconnected or lacks `hello.agents`. */
+export function defaultCapabilitiesFor(id: string | null | undefined): AgentCapabilities {
+  if (!id) return DEFAULT_AGENT_CAPS_EMPTY;
+  return OFFLINE_BUILTIN_CAPS[id] ?? DEFAULT_AGENT_CAPS_EMPTY;
+}
+
+/** Resolve live `AgentCapabilities` from `hello.agents` with safe offline fallback. */
+export function agentCaps(
+  idOrSession: string | Pick<SessionInfo, 'agent' | 'tool' | 'acpAgentId'> | null | undefined,
+  agents?: readonly AgentInfo[],
+): AgentCapabilities {
+  const live = findAgentInfo(agents, idOrSession);
+  if (live?.capabilities) return live.capabilities;
+  const id = typeof idOrSession === 'string' ? idOrSession : (sessionAgentId(idOrSession) ?? idOrSession?.tool);
+  return defaultCapabilitiesFor(id);
+}
+
+/** Human-readable AI agent / session label, resolving live `hello.agents` + custom ACP snapshot fallback. */
 export function sessionToolLabel(
-  session: Pick<SessionInfo, 'tool' | 'acpAgentId' | 'acpAgentName'> | null | undefined,
+  session: Pick<SessionInfo, 'agent' | 'tool' | 'acpAgentId' | 'acpAgentName'> | null | undefined,
   acpAgents?: readonly AcpAgentInfo[],
+  agents?: readonly AgentInfo[],
 ): string {
   if (!session) return '';
-  if (session.tool === 'acp') {
+  const liveAgent = findAgentInfo(agents, session);
+  if (liveAgent?.displayName) return liveAgent.displayName;
+  if (session.tool === 'acp' || session.agent?.startsWith('acp:')) {
     const live = sessionAcpAgent(session, acpAgents);
-    return live?.name || session.acpAgentName || session.acpAgentId || TOOL_LABEL.acp;
+    const slug = session.acpAgentId || (session.agent?.startsWith('acp:') ? session.agent.slice(4) : undefined);
+    return live?.name || session.acpAgentName || slug || TOOL_LABEL.acp;
   }
-  return TOOL_LABEL[session.tool] ?? session.tool;
+  return TOOL_LABEL[session.tool] ?? session.agent ?? session.tool;
 }
 
-/** Resolve a usage_log tool bucket key (e.g. `"claude"` or `"acp:copilot"`) into display metadata. */
+/** Resolve a usage_log agent/tool bucket key (e.g. `"claude"` or `"acp:copilot"`) into display metadata. */
 export function parseUsageToolKey(
   key: string,
   acpAgents?: readonly AcpAgentInfo[],
+  agents?: readonly AgentInfo[],
 ): { tool: ToolKind; acpId?: string; acpAgent?: AcpAgentInfo; label: string; color?: string } {
+  const liveAgent = agents?.find((a) => a.id === key);
   if (key.startsWith('acp:')) {
     const acpId = key.slice(4);
     const acpAgent = acpAgents?.find((a) => a.id === acpId);
@@ -1367,12 +1841,12 @@ export function parseUsageToolKey(
       tool: 'acp',
       acpId,
       acpAgent,
-      label: acpAgent?.name || acpId || TOOL_LABEL.acp,
-      color: acpAgent?.color || undefined,
+      label: liveAgent?.displayName || acpAgent?.name || acpId || TOOL_LABEL.acp,
+      color: liveAgent?.color || acpAgent?.color || undefined,
     };
   }
   const tool = key as ToolKind;
-  return { tool, label: TOOL_LABEL[tool] ?? key };
+  return { tool, label: liveAgent?.displayName || TOOL_LABEL[tool] || key, color: liveAgent?.color || undefined };
 }
 
 type LocalHostLabelResolver = () => string | undefined;

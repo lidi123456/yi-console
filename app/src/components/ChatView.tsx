@@ -15,7 +15,7 @@ import { sessionImageCache } from '../imageCache';
 import { getT, trErr, trKey, useLang } from '../i18n';
 import { rpcErrorDetail, rpcErrorKey, rpcErrorMessage, type ErrorDetail } from '../rpcError';
 import { rpc } from '../transport';
-import { sessionToolLabel as formatSessionToolLabel, TOOL_LABEL, type BotInteractionEvent, type ConsoleActionEvent, type FileDiff, type HostStatus, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
+import { agentCaps, sessionToolLabel as formatSessionToolLabel, TOOL_LABEL, type BotInteractionEvent, type ConsoleActionEvent, type FileDiff, type HostStatus, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
 import { isMobile } from '../util';
 import { writeClipboard } from '../clipboard';
 import {
@@ -1060,9 +1060,13 @@ function LimitNote({ it, live, hostId, info }: { it: Extract<Item, { k: 'limit' 
 /** Continue with another tool: in the original session where the work went, in the new one where it came from */
 function HandoffNote({ ev, hostId }: { ev: HubEvent & { kind: 'handoff' }; hostId?: string }) {
   const target = useStore((s) => (hostId ? (s.sessions[hostId] ?? []).find((x) => x.id === ev.sessionId) : undefined));
-  const acpAgents = useStore((s) => (hostId ? s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents : undefined));
+  const hello = useStore((s) => (hostId ? s.hosts.find((h) => h.config.id === hostId)?.status.hello : undefined));
+  const agents = hello?.agents;
+  const acpAgents = hello?.acpAgents;
   const exists = !!target;
-  const tool = target ? formatSessionToolLabel(target, acpAgents) : (TOOL_LABEL[ev.tool] ?? ev.tool);
+  const tool = target
+    ? formatSessionToolLabel(target, acpAgents, agents)
+    : formatSessionToolLabel({ agent: ev.agent, tool: ev.tool, acpAgentId: ev.acpAgentId }, acpAgents, agents);
   return (
     <div className="note note-muted handoff-note">
       <Icon name="forward" size={13} />
@@ -1885,7 +1889,8 @@ type SubagentInspectTarget = {
 /** 3A wrapper mounted ONLY for parent Task/Agent/spawn_agent/invoke_subagent rows (outside SubagentView) so ordinary tools never subscribe to backgroundTasks. */
 function ModernTaskTool({ it, active, cwd }: { it: Item & { k: 'tool' }; active: boolean; cwd?: string }) {
   const { hostId, sessionId, tool } = useContext(SubagentCtx);
-  const staticId = resolveToolSubagentId(it, null, tool);
+  const agents = useStore((st) => (hostId ? st.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents : undefined));
+  const staticId = resolveToolSubagentId(it, null, tool, agents);
   const liveMatchId = useStore((st) => {
     if (!hostId || !sessionId) return '';
     const bg = st.sessions[hostId]?.find((s) => s.id === sessionId)?.backgroundTasks;
@@ -1895,7 +1900,7 @@ function ModernTaskTool({ it, active, cwd }: { it: Item & { k: 'tool' }; active:
     );
     return matches.length === 1 ? matches[0].id : '';
   });
-  const subTaskId = resolveToolSubagentId(it, liveMatchId || null, tool);
+  const subTaskId = resolveToolSubagentId(it, liveMatchId || null, tool, agents);
   const subInspect: SubagentInspectTarget | null =
     subTaskId && hostId && sessionId ? { hostId, sessionId, taskId: subTaskId, tool, live: !!liveMatchId } : null;
   return <ModernToolBody it={it} active={active} cwd={cwd} subInspect={subInspect} />;
@@ -2829,7 +2834,10 @@ export const ChatView = memo(function ChatView({
   /** True when rendering inside a subagent inspector pane (disables nested subagent jumps and redundant subagent badges) */
   inSubagentView?: boolean;
 }) {
-  const hideCompactCmd = info?.tool === 'claude' || info?.tool === 'codex' || info?.tool === 'cursor' || info?.tool === 'antigravity' || info?.tool === 'pi';
+  const hostAgentsList = useStore((s) => (hostId ? s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents : undefined));
+  const caps = useMemo(() => agentCaps(info, hostAgentsList), [info, hostAgentsList]);
+  const hideCompactCmd = caps.compact.hideUserBubble;
+  const allowIdleCompact = caps.compact.allowIdleActive;
   const [, lang] = useLang();
   const [copiedUserKey, setCopiedUserKey] = useState<string | null>(null);
   const [rewindTarget, setRewindTarget] = useState<RewindTarget | null>(null);
@@ -2850,8 +2858,8 @@ export const ChatView = memo(function ChatView({
     copyUserTimer.current = setTimeout(() => setCopiedUserKey(null), 1500);
   };
   const { items, activeCompactKey } = useMemo(
-    () => buildItems(events, hideCompactCmd, info?.tool === 'kiro'),
-    [events, events.length, hideCompactCmd, info?.tool, lang],
+    () => buildItems(events, hideCompactCmd, allowIdleCompact),
+    [events, events.length, hideCompactCmd, allowIdleCompact, lang],
   );
   const ckptByEndSeq = useMemo(() => {
     const byEnd = new Map<number, TurnCheckpoint>();
@@ -3807,7 +3815,7 @@ export const ChatView = memo(function ChatView({
                 <CompactNote
                   key={it.key}
                   ev={it.ev}
-                  live={isCompactLive(it.key, activeCompactKey, info?.tool, info?.status)}
+                  live={isCompactLive(it.key, activeCompactKey, allowIdleCompact, info?.status)}
                 />
               );
             case 'limit':

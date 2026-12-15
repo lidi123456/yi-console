@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { getT, useLang } from '../i18n';
 import { fmtAt, fmtLeft, limitName, limitResumeAt } from '../limit';
-import { errorToast, toast } from '../store';
+import { agentCapsOf, errorToast, toast } from '../store';
 import { rpc } from '../transport';
-import { supportsAccountsTool, type SessionInfo, type ToolAccountsSummary } from '../types';
+import { sessionAgentId, type SessionInfo, type ToolAccountsSummary, type ToolKind } from '../types';
 import { openAccountManager } from './AccountManagerModal';
 import { Icon } from './Icon';
 import { openMenu } from './Overlay';
@@ -42,11 +42,12 @@ export function LimitDock({ hostId, info, connected }: { hostId: string; info: S
   const openBackupAccounts = async (e: React.MouseEvent<HTMLButtonElement>) => {
     const coords = { clientX: e.clientX, clientY: e.clientY };
     try {
-      const res = await rpc<{ tools: ToolAccountsSummary[] }>(hostId, 'tools.accounts.list', {
+      const res = await rpc<{ agents?: ToolAccountsSummary[]; tools: ToolAccountsSummary[] }>(hostId, 'agents.accounts.list', {
+        agent: sessionAgentId(info) ?? info.tool,
         tool: info.tool,
         checkNative: false,
       });
-      const accounts = res.tools?.[0]?.accounts ?? [];
+      const accounts = (res.agents ?? res.tools)?.[0]?.accounts ?? [];
       openMenu(coords, [
         ...accounts.map((acc) => ({
           label: acc.label,
@@ -78,7 +79,13 @@ export function LimitDock({ hostId, info, connected }: { hostId: string; info: S
         {
           label: t('manageAccounts'),
           icon: 'key',
-          run: () => openAccountManager({ hostId, tool: info.tool, sessionId: info.id, accountId: info.accountId }),
+          run: () =>
+            openAccountManager({
+              hostId,
+              tool: (sessionAgentId(info) ?? info.tool) as ToolKind,
+              sessionId: info.id,
+              accountId: info.accountId,
+            }),
         },
       ]);
     } catch (err) {
@@ -86,7 +93,7 @@ export function LimitDock({ hostId, info, connected }: { hostId: string; info: S
     }
   };
 
-  const switchAccountBtn = supportsAccountsTool(info.tool) && (
+  const switchAccountBtn = agentCapsOf(hostId, info).authMode === 'accounts' && (
     <button
       className="btn small"
       disabled={!connected || busy}

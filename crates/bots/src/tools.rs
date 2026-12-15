@@ -143,7 +143,8 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
                 "mode": {"type": "string", "enum": ["worktree", "repo", "scratch"], "description": "Isolation mode: worktree (git branch for code edits), repo (read-only inspection), or scratch (isolated directory outside any repo)"},
                 "workspace": {"type": ["string", "integer"], "description": "Workspace name, path, or index from your configuration (omit for scratch)"},
                 "cwd": {"type": "string", "description": "Ad-hoc directory path (owner turns only)"},
-                "tool": {"type": "string", "description": "AI tool for this task; omit for default"},
+                "agent": {"type": "string", "description": "AI agent for this task (e.g. claude, codex, acp:<slug>); omit for default"},
+                "tool": {"type": "string", "description": "Legacy alias for `agent`"},
                 "model": {"type": "string"},
                 "sop": {"type": "string", "description": "SOP id or exact name when matched"},
                 "branch_slug": {"type": "string", "description": "Optional semantic Git branch name for worktree mode"},
@@ -323,9 +324,9 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
             json!({"rules": {"type": "array", "description": "Optional candidate rules; omit to test current saved rules"}, "limit": {"type": "integer"}}),
             &[],
         ),
-        bot_action("config", "list_host_info", "Inspect local host OS, arch, home directory, computerUse/browserUse support, and installed AI tools.", json!({}), &[]),
-        bot_action("config", "list_tools", "List installed AI tools on this host.", json!({}), &[]),
-        bot_action("config", "list_models", "List available models for an AI tool on this host.", json!({"tool": {"type": "string"}}), &["tool"]),
+        bot_action("config", "list_host_info", "Inspect local host OS, arch, home directory, computerUse/browserUse support, and installed AI agents.", json!({}), &[]),
+        bot_action("config", "list_tools", "List installed AI agents on this host.", json!({}), &[]),
+        bot_action("config", "list_models", "List available models for an AI agent on this host.", json!({"agent": {"type": "string"}, "tool": {"type": "string", "description": "Legacy alias for `agent`"}}), &[]),
         bot_action("config", "list_connectors", "List built-in and external connectors, their live status, capabilities, and bound Bots.", json!({}), &[]),
     ]
 }
@@ -406,9 +407,10 @@ pub fn render_bot_action_guide(action: Option<&str>, group: Option<&str>, topics
                 .collect();
             return Ok(json!({ "actions": list }));
         }
+        let lookup = if a == "list_agents" { "list_tools" } else { a };
         let found = defs
             .iter()
-            .find(|d| d.name == a)
+            .find(|d| d.name == lookup)
             .ok_or_else(|| anyhow::anyhow!("Unknown yi_bot action `{a}`. Call bot_guide() to list actions."))?;
         return Ok(json!({ "action": found.schema }));
     }
@@ -465,9 +467,9 @@ pub fn draft_schema() -> Value {
         "enabled": true,
         "dryRun": false,
         "workspaces": [{"host": "", "cwd": "", "name": "", "about": ""}],
-        "bot": {"host": "", "cwd": "", "tool": "", "model": "", "effort": "", "permissionMode": "", "accountId": ""},
+        "bot": {"host": "", "cwd": "", "agent": "", "tool": "", "model": "", "effort": "", "permissionMode": "", "accountId": ""},
         "task": {
-            "tool": "", "tools": [""], "model": "", "effort": "", "accountId": "",
+            "agent": "", "agents": [""], "tool": "", "tools": [""], "model": "", "effort": "", "accountId": "",
             "permissionMode": "", "computerUse": false, "browserUse": true,
             "maxConcurrent": 3, "timeoutMinutes": 120, "keepDays": 7
         },

@@ -5,8 +5,16 @@
 
 import { useSyncExternalStore } from 'react';
 import { hubCall, rpc } from './transport';
-import type { SessionClientMcp, SessionInfo } from './types';
+import { agentCaps, type AgentInfo, type SessionClientMcp, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
+
+type HostAgentsLookup = (hostId: string) => readonly AgentInfo[] | undefined;
+let hostAgentsLookup: HostAgentsLookup | null = null;
+
+/** Registered by store.ts at startup so notes.ts can check live agent MCP capabilities without a circular import. */
+export function registerNotesHostAgentsLookup(fn: HostAgentsLookup) {
+  hostAgentsLookup = fn;
+}
 
 export interface RemoteDesktopClient {
   key: string;
@@ -551,13 +559,14 @@ export function hasCurrentNotesMcp(
  * preserving all other client MCP servers. Returns `null` when no update is needed or session is ineligible.
  */
 export function mergeSessionNotesMcp(
-  info: Pick<SessionInfo, 'mode' | 'tool' | 'bot' | 'clientMcp'> | null | undefined,
+  info: Pick<SessionInfo, 'mode' | 'tool' | 'bot' | 'clientMcp'> & Partial<Pick<SessionInfo, 'agent' | 'acpAgentId'>> | null | undefined,
   spec: ClientMcpSpec | null,
-  opts?: { onCite?: boolean },
+  opts?: { onCite?: boolean; supportsMcp?: boolean },
 ): SessionClientMcp[] | null {
   if (!info || !spec) return null;
   if (info.mode !== 'structured') return null;
   if (info.tool === 'shell' || info.tool === 'files' || info.tool === 'browser') return null;
+  if (opts?.supportsMcp === false) return null;
   if (info.bot && !opts?.onCite) return null;
   if (hasCurrentNotesMcp(info, spec)) return null;
   const existing = info.clientMcp ?? [];
@@ -571,19 +580,20 @@ export function mergeSessionNotesMcp(
  */
 export async function ensureSessionNotesMcp(
   hostId: string,
-  info: Pick<SessionInfo, 'id' | 'mode' | 'tool' | 'bot' | 'clientMcp'> | null | undefined,
-  opts?: { onCite?: boolean },
+  info: (Pick<SessionInfo, 'id' | 'mode' | 'tool' | 'bot' | 'clientMcp'> & Partial<Pick<SessionInfo, 'agent' | 'acpAgentId'>>) | null | undefined,
+  opts?: { onCite?: boolean; supportsMcp?: boolean },
 ): Promise<boolean> {
   if (!hostId || !info?.id) return false;
   const spec = getNotesClientMcpSpec();
   if (!spec) return false;
+  const supportsMcp = opts?.supportsMcp ?? agentCaps(info, hostAgentsLookup?.(hostId)).mcp;
   const key = `${hostId}|${info.id}`;
   const sig = `${spec.clientId}|${JSON.stringify(spec.tools)}`;
   if (hasCurrentNotesMcp(info, spec)) {
     syncedNotesMcp.set(key, sig);
     return false;
   }
-  const next = mergeSessionNotesMcp(info, spec, opts);
+  const next = mergeSessionNotesMcp(info, spec, { ...opts, supportsMcp });
   if (!next) {
     return false;
   }

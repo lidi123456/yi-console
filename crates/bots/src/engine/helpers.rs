@@ -569,6 +569,67 @@ pub fn resolve_spawn_location(c: &BotConfig, a: &Value, restricted: bool) -> Res
     Ok((requested_mode.unwrap_or("worktree").into(), "local".into(), first.cwd.clone()))
 }
 
+fn normalize_patch_alias_pair(
+    obj: &mut serde_json::Map<String, Value>,
+    section: &str,
+    canonical: &str,
+    alias: &str,
+) -> Result<()> {
+    let Some(alias_val) = obj.remove(alias) else {
+        return Ok(());
+    };
+    match obj.get(canonical) {
+        None => {
+            obj.insert(canonical.to_string(), alias_val);
+            Ok(())
+        }
+        Some(canon_val) => {
+            let same = match (canon_val, &alias_val) {
+                (Value::String(a), Value::String(b)) => a.trim() == b.trim(),
+                (Value::Array(a), Value::Array(b)) => {
+                    a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
+                            (Value::String(sx), Value::String(sy)) => sx.trim() == sy.trim(),
+                            _ => x == y,
+                        })
+                }
+                _ => canon_val == &alias_val,
+            };
+            if same {
+                Ok(())
+            } else {
+                bail!(
+                    "Conflicting keys in `changes.{section}`: `{alias}` and `{canonical}` cannot have different values"
+                );
+            }
+        }
+    }
+}
+
+/// Canonicalize v2 Bot config patch aliases (`bot.agent` -> `bot.tool`, `task.agent` -> `task.tool`,
+/// `task.agents` -> `task.tools`) before JSON merge-patching onto serialized `BotConfig` so Serde
+/// never encounters duplicate aliased fields, while honoring `null` deletions and rejecting conflicts.
+pub fn normalize_config_patch_aliases(patch: &Value) -> Result<Value> {
+    let mut normalized = patch.clone();
+    if let Some(root) = normalized.as_object_mut() {
+        if let Some(bot) = root.get_mut("bot").and_then(Value::as_object_mut) {
+            normalize_patch_alias_pair(bot, "bot", "tool", "agent")?;
+        }
+        if let Some(task) = root.get_mut("task").and_then(Value::as_object_mut) {
+            normalize_patch_alias_pair(task, "task", "tool", "agent")?;
+            normalize_patch_alias_pair(task, "task", "tools", "agents")?;
+        }
+    }
+    Ok(normalized)
+}
+
+/// Deserialize a `BotConfig` after normalizing dual-written v1/v2 alias keys (`agent`/`tool`,
+/// `agents`/`tools`) so clients that send both keys never trigger Serde duplicate-field errors.
+pub fn parse_bot_config(raw: &Value) -> Result<crate::config::BotConfig> {
+    let normalized = normalize_config_patch_aliases(raw)?;
+    Ok(serde_json::from_value(normalized)?)
+}
+
 pub fn merge_patch(target: &mut Value, patch: &Value) {
     if let (Some(to), Some(po)) = (target.as_object_mut(), patch.as_object()) {
         for (k, v) in po {

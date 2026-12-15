@@ -2,9 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT } from '../i18n';
-import { errorToast } from '../store';
+import { errorToast, useStore } from '../store';
 import { rpc } from '../transport';
-import type { ModelConfigOption, ModelOption, SessionInfo, ToolKind } from '../types';
+import { agentCaps, sessionAgentId, type AgentInfo, type ModelConfigOption, type ModelOption, type SessionInfo, type ToolKind } from '../types';
 import { Icon } from './Icon';
 import { isMobile } from '../util';
 
@@ -187,9 +187,12 @@ export function ModelPicker({ hostId, info }: { hostId: string; info: SessionInf
     // Removed models or changed thinking levels count as a change too
     return { added: r.models.filter((m) => !before.has(m.id)).length, changed: JSON.stringify(r.models) !== JSON.stringify(models ?? []) };
   }, [hostId, info.id, models]);
+  const hostAgentsList = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
+  const supportsModelConfig = agentCaps(info, hostAgentsList).modelConfig;
   return (
     <ModelMenu
-      tool={info.tool}
+      tool={sessionAgentId(info) ?? info.tool}
+      agents={hostAgentsList}
       model={info.model}
       effort={info.effort ?? ''}
       models={models}
@@ -200,7 +203,7 @@ export function ModelPicker({ hostId, info }: { hostId: string; info: SessionInf
       openEventIgnoreGeneric={!!info.sideChat}
       resetKey={`${hostId}/${info.id}/${info.model ?? ''}`}
       configOptions={info.modelConfigOptions}
-      configPending={info.tool === 'cursor' && !!info.modelConfigPending}
+      configPending={supportsModelConfig && !!info.modelConfigPending}
       onModel={(model) => rpc(hostId, 'session.setModel', { sessionId: info.id, model })}
       onEffort={(effort) => rpc(hostId, 'session.setEffort', { sessionId: info.id, effort })}
       onConfig={(configId, value) => rpc(hostId, 'session.setModelConfig', { sessionId: info.id, configId, value })}
@@ -214,6 +217,7 @@ export function ModelPicker({ hostId, info }: { hostId: string; info: SessionInf
  */
 export function ModelMenu({
   tool,
+  agents,
   model: cur,
   effort: effortValue,
   models,
@@ -231,7 +235,8 @@ export function ModelMenu({
   onCustom,
   onRefresh,
 }: {
-  tool: ToolKind;
+  tool: ToolKind | string;
+  agents?: readonly AgentInfo[];
   model: string | null | undefined;
   /** '' = the tool's default */
   effort: string;
@@ -363,7 +368,8 @@ export function ModelMenu({
   const pickEffort = (effort: string) => run('effort', () => onEffort(effort), back);
   const pickConfig = (configId: string, value: string) =>
     run(configId, () => onConfig?.(configId, value), configId !== 'fast' ? back : undefined);
-  const cursorOptions = tool === 'cursor' ? (configOptions ?? []).filter((o) => o.options.length > 1) : [];
+  const supportsModelConfig = agentCaps(tool, agents).modelConfig;
+  const cursorOptions = supportsModelConfig ? (configOptions ?? []).filter((o) => o.options.length > 1) : [];
   const fastOption = cursorOptions.find((o) => o.id === 'fast' && ['true', 'false'].every((v) => o.options.some((o) => o.value === v)));
   const reasoningOption = cursorOptions.find(isReasoningOption);
   const contextOption = cursorOptions.find((o) => o.id === 'context');
@@ -378,8 +384,8 @@ export function ModelMenu({
       : '';
   const effort = reasoningOption?.currentValue ?? supportedEffort;
   const hasEffort = !!reasoningOption || efforts.length > 0;
-  // Cursor always uses the settings menu, also before a model or its parameters are known, so it never falls back to the bare list
-  const hasControls = tool === 'cursor' || configPending || !!fastOption || !!contextOption || hasEffort;
+  // Agents with dynamic per-model parameters always use the settings menu, even before a model's parameters arrive
+  const hasControls = supportsModelConfig || configPending || !!fastOption || !!contextOption || hasEffort;
   const list = (models ?? []).filter((m) => !q.trim() || `${m.name} ${m.id}`.toLowerCase().includes(q.trim().toLowerCase()));
   const sectionLabel = section === 'effort' ? t('reasoningEffort') : section === 'context' ? t('contextWindow') : t('chooseModel');
   const contextLabel = contextOption?.options.find((o) => o.value === contextOption.currentValue)?.name || contextOption?.currentValue || t('default');

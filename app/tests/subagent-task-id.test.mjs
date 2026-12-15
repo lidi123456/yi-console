@@ -184,4 +184,47 @@ describe('subagentTaskId resolution', () => {
       'live-sub-3',
     );
   });
+
+  test('honors live capabilities.subagentLogReplay for open agents', () => {
+    const syntheticAgents = [
+      {
+        id: 'acme-agent',
+        displayName: 'Acme Agent',
+        custom: false,
+        enabled: true,
+        available: true,
+        capabilities: {
+          structured: true,
+          terminal: false,
+          permissionModes: { structured: ['default'], terminal: [] },
+          bypassRestart: 'never',
+          midTurnSteer: { supported: false, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+          effort: false,
+          modelConfig: false,
+          nativeFork: false,
+          mcp: true,
+          authMode: 'none',
+          providerMultiCredential: false,
+          quota: false,
+          subagentLogReplay: true,
+          nativeStatusline: false,
+          history: { supported: false, localListable: false, localReadable: false },
+          compact: { hideUserBubble: false, allowIdleActive: false },
+          slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+          update: { canUpdate: false },
+        },
+      },
+    ];
+    assert.equal(supportsSubagentReplay('acme-agent'), false);
+    assert.equal(supportsSubagentReplay('acme-agent', syntheticAgents), true);
+    assert.equal(
+      resolveToolSubagentId(
+        { name: 'Agent', input: { prompt: 'Check' }, result: { output: 'agentId: acme_sub_1', isError: false } },
+        null,
+        'acme-agent',
+        syntheticAgents,
+      ),
+      'acme_sub_1',
+    );
+  });
 });

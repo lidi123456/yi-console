@@ -72,7 +72,7 @@
   "copilotNeedsCdpTitle": "Enable Ask AI",
   "copilotNeedsCdpDesc": "Ask AI drives the page through Host Chrome (CDP). Switching migrates your logged-in cookies into the CDP container automatically.",
   "migrateAndSwitchToCdp": "Migrate Cookies & Switch to Chrome (CDP)",
-  "copilotNoAiToolTitle": "No AI Tool Installed",
+  "copilotNoAiToolTitle": "No AI Agent Installed",
   "copilotNoAiToolDesc": "Install a supported AI coding assistant on this host first to use Ask AI.",
   "copilotSelect": "Select chat",
   "copilotTitle": "Ask AI",

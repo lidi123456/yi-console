@@ -1,13 +1,30 @@
 import { useState } from 'react';
 import { useBack } from '../back';
 import { getT } from '../i18n';
-import { TOOL_LABEL, type McpServerConfig, type ToolKind } from '../types';
+import { TOOL_LABEL, type AgentInfo, type McpServerConfig, type ToolKind } from '../types';
 import { Icon } from './Icon';
 import { askConfirm } from './Overlay';
 import { Segmented, Switch } from './settings/primitives';
 
 const t = getT('mcpSettings');
-const tools: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity', 'opencode', 'pi', 'acp'];
+const BUILTIN_MCP_TOOLS: ToolKind[] = [
+  'claude',
+  'codex',
+  'cursor',
+  'kiro',
+  'qoder',
+  'codebuddy',
+  'antigravity',
+  'opencode',
+  'pi',
+];
+const BUILTIN_MCP_TOOL_SET = new Set<string>(BUILTIN_MCP_TOOLS);
+
+export interface McpAcpAgentRef {
+  id: string;
+  name: string;
+}
+
 export const blankMcpServer = (): McpServerConfig => ({
   name: '',
   enabled: true,
@@ -17,10 +34,80 @@ export const blankMcpServer = (): McpServerConfig => ({
   env: {},
   url: '',
   headers: {},
+  agents: [],
   tools: [],
 });
 
-export function McpSettingsCard({ servers, onChange }: { servers: McpServerConfig[]; onChange: (servers: McpServerConfig[]) => void }) {
+/**
+ * Effective scope IDs for display/editing: exact agent IDs (`"claude"`, `"acp:foo"`, ...)
+ * plus `"acp"` only when the explicit all-custom-ACP wildcard is present in `tools`.
+ */
+export function effectiveMcpScopes(server: McpServerConfig): string[] {
+  const out: string[] = [];
+  const push = (id: string) => {
+    if (id && !out.includes(id)) out.push(id);
+  };
+  const agents = server.agents ?? [];
+  if (agents.length > 0) {
+    for (const a of agents) push(a);
+    if (server.tools.includes('acp')) push('acp');
+    return out;
+  }
+  for (const tk of server.tools) push(tk);
+  return out;
+}
+
+/**
+ * Build synchronized `(agents, tools)` fields from exact scope IDs without widening
+ * specific custom ACP IDs (`"acp:<slug>"`) into the legacy all-ACP wildcard `"acp"`.
+ */
+export function buildMcpSelectionFields(
+  all: boolean,
+  selected: string[],
+): { agents: string[]; tools: ToolKind[] } {
+  if (all || selected.length === 0) {
+    return { agents: [], tools: [] };
+  }
+  const uniq = Array.from(new Set(selected.filter(Boolean)));
+  const agents = uniq.filter((s) => s !== 'acp');
+  const tools: ToolKind[] = [];
+  for (const s of uniq) {
+    if (s === 'acp' || BUILTIN_MCP_TOOL_SET.has(s)) {
+      tools.push(s as ToolKind);
+    }
+  }
+  return { agents, tools };
+}
+
+/** Human-readable display label for an MCP scope ID (`"claude"`, `"acp"`, `"acp:<slug>"`, etc.). */
+export function mcpScopeLabel(
+  scope: string,
+  acpAgents?: readonly McpAcpAgentRef[],
+  agents?: readonly AgentInfo[],
+): string {
+  if (scope === 'acp') return t('allAcp');
+  const live = agents?.find((a) => a.id === scope);
+  if (live?.displayName) return live.displayName;
+  if (scope.startsWith('acp:')) {
+    const slug = scope.slice(4);
+    return acpAgents?.find((a) => a.id === slug)?.name || slug;
+  }
+  return TOOL_LABEL[scope as ToolKind] ?? scope;
+}
+
+export function McpSettingsCard({
+  servers,
+  agents,
+  acpAgents,
+  supportsPerAcp = true,
+  onChange,
+}: {
+  servers: McpServerConfig[];
+  agents?: readonly AgentInfo[];
+  acpAgents?: readonly McpAcpAgentRef[];
+  supportsPerAcp?: boolean;
+  onChange: (servers: McpServerConfig[]) => void;
+}) {
   const [editing, setEditing] = useState<number | null>(null);
   return (
     <div className="card">
@@ -64,6 +151,9 @@ export function McpSettingsCard({ servers, onChange }: { servers: McpServerConfi
       {editing !== null && (
         <McpEditorModal
           initial={editing < 0 ? blankMcpServer() : servers[editing]}
+          agents={agents}
+          acpAgents={acpAgents}
+          supportsPerAcp={supportsPerAcp}
           close={() => setEditing(null)}
           save={(server) => {
             if (servers.some((s, i) => i !== editing && s.name === server.name)) throw new Error(t('duplicate'));
@@ -76,14 +166,49 @@ export function McpSettingsCard({ servers, onChange }: { servers: McpServerConfi
   );
 }
 
-export function McpEditorModal({ initial, close, save }: { initial: McpServerConfig; close: () => void; save: (server: McpServerConfig) => void }) {
-  const [draft, setDraft] = useState(initial);
+export function McpEditorModal({
+  initial,
+  agents,
+  acpAgents,
+  supportsPerAcp = true,
+  close,
+  save,
+}: {
+  initial: McpServerConfig;
+  agents?: readonly AgentInfo[];
+  acpAgents?: readonly McpAcpAgentRef[];
+  supportsPerAcp?: boolean;
+  close: () => void;
+  save: (server: McpServerConfig) => void;
+}) {
+  const initialScopes = effectiveMcpScopes(initial);
+  const [selectedScopes, setSelectedScopes] = useState<string[]>(initialScopes);
+  const [draft, setDraft] = useState<McpServerConfig>(() => ({
+    ...initial,
+    ...buildMcpSelectionFields(initialScopes.length === 0, initialScopes),
+  }));
   const [args, setArgs] = useState(JSON.stringify(initial.args, null, 2));
   const [env, setEnv] = useState(JSON.stringify(initial.env, null, 2));
   const [headers, setHeaders] = useState(JSON.stringify(initial.headers, null, 2));
-  const [all, setAll] = useState(!initial.tools.length);
+  const [all, setAll] = useState(initialScopes.length === 0);
   const [error, setError] = useState('');
   useBack(true, close);
+
+  const builtinOptions: string[] =
+    agents && agents.some((a) => !a.custom)
+      ? agents.filter((a) => !a.custom && a.capabilities.mcp).map((a) => a.id)
+      : [...BUILTIN_MCP_TOOLS];
+  const scopeOptions: string[] = [...builtinOptions, 'acp'];
+  if (supportsPerAcp && acpAgents) {
+    for (const a of acpAgents) {
+      const id = `acp:${a.id}`;
+      if (!scopeOptions.includes(id)) scopeOptions.push(id);
+    }
+  }
+  for (const s of selectedScopes) {
+    if (!scopeOptions.includes(s)) scopeOptions.push(s);
+  }
+
   const stringMap = (text: string): Record<string, string> => {
     const value = JSON.parse(text);
     if (!value || Array.isArray(value) || typeof value !== 'object' || Object.values(value).some((v) => typeof v !== 'string'))
@@ -96,12 +221,12 @@ export function McpEditorModal({ initial, close, save }: { initial: McpServerCon
       if (!/^[a-zA-Z0-9_-]{1,64}$/.test(draft.name) || reserved.has(draft.name)) throw new Error(t('invalidName'));
       if (draft.transport === 'stdio' && !draft.command.trim()) throw new Error(t('commandRequired'));
       if (draft.transport === 'http' && !/^https?:\/\//.test(draft.url)) throw new Error(t('urlRequired'));
-      if (!all && !draft.tools.length) throw new Error(t('chooseTool'));
+      if (!all && !selectedScopes.length) throw new Error(t('chooseTool'));
       const parsedArgs: unknown = JSON.parse(args);
       if (!Array.isArray(parsedArgs) || parsedArgs.some((value) => typeof value !== 'string')) throw new Error(t('stringArray'));
       save({
         ...draft,
-        tools: all ? [] : draft.tools,
+        ...buildMcpSelectionFields(all, selectedScopes),
         args: parsedArgs as string[],
         env: stringMap(env),
         headers: stringMap(headers),
@@ -201,23 +326,25 @@ export function McpEditorModal({ initial, close, save }: { initial: McpServerCon
             </div>
             {!all && (
               <div className="mcp-tool-scopes">
-                {tools.map((tool) => {
-                  const on = draft.tools.includes(tool);
+                {scopeOptions.map((scope) => {
+                  const on = selectedScopes.includes(scope);
                   return (
                     <button
-                      key={tool}
+                      key={scope}
                       type="button"
                       aria-pressed={on}
                       className={`ui-chip ${on ? 'active' : ''}`}
-                      onClick={() =>
+                      onClick={() => {
+                        const nextScopes = on ? selectedScopes.filter((v) => v !== scope) : [...selectedScopes, scope];
+                        setSelectedScopes(nextScopes);
                         setDraft({
                           ...draft,
-                          tools: on ? draft.tools.filter((v) => v !== tool) : [...draft.tools, tool],
-                        })
-                      }
+                          ...buildMcpSelectionFields(false, nextScopes),
+                        });
+                      }}
                     >
                       {on && <Icon name="check" size={11} />}
-                      <span>{TOOL_LABEL[tool]}</span>
+                      <span>{mcpScopeLabel(scope, acpAgents, agents)}</span>
                     </button>
                   );
                 })}

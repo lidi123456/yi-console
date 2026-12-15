@@ -114,19 +114,7 @@ pub fn is_builtin_server(name: &str) -> bool {
 }
 
 pub fn supported(tool: ToolKind) -> bool {
-    matches!(
-        tool,
-        ToolKind::Claude
-            | ToolKind::Codex
-            | ToolKind::Cursor
-            | ToolKind::Kiro
-            | ToolKind::Qoder
-            | ToolKind::Codebuddy
-            | ToolKind::Antigravity
-            | ToolKind::Opencode
-            | ToolKind::Pi
-            | ToolKind::Acp
-    )
+    tool.has_process() && tool != ToolKind::Shell
 }
 
 pub fn validate(settings: &DaemonSettings) -> Result<()> {
@@ -275,15 +263,29 @@ pub fn keep_secrets(settings: &mut DaemonSettings, old: &DaemonSettings) -> Resu
     Ok(())
 }
 
+pub fn selected_for_agent(settings: &DaemonSettings, agent_id: &yi_proto::AgentId) -> Vec<McpServerConfig> {
+    settings
+        .mcp_servers
+        .iter()
+        .filter(|s| s.enabled && s.matches_agent(agent_id))
+        .cloned()
+        .collect()
+}
+
 pub fn selected(settings: &DaemonSettings, tool: ToolKind) -> Vec<McpServerConfig> {
     if !supported(tool) {
         return vec![];
+    }
+    if let Some(agent_id) = yi_proto::AgentId::from_tool_kind(tool, None) {
+        return selected_for_agent(settings, &agent_id);
     }
     settings
         .mcp_servers
         .iter()
         .filter(|server| {
-            server.enabled && (server.tools.is_empty() || server.tools.contains(&tool))
+            server.enabled
+                && ((server.agents.is_empty() && server.tools.is_empty())
+                    || server.tools.contains(&tool))
         })
         .cloned()
         .collect()
@@ -493,6 +495,10 @@ pub fn fingerprint(servers: &[McpServerConfig]) -> String {
     )
 }
 
+pub(crate) fn cli_config_entry(server: &McpServerConfig, codex: bool) -> Value {
+    cli_config(server, codex)
+}
+
 fn cli_config(server: &McpServerConfig, codex: bool) -> Value {
     match server.transport {
         McpTransport::Stdio => {
@@ -501,6 +507,10 @@ fn cli_config(server: &McpServerConfig, codex: bool) -> Value {
         McpTransport::Http if codex => json!({"url":server.url,"http_headers":server.headers}),
         McpTransport::Http => json!({"type":"http","url":server.url,"headers":server.headers}),
     }
+}
+
+pub(crate) fn toml_value(value: &Value) -> String {
+    toml(value)
 }
 
 fn toml(value: &Value) -> String {

@@ -20,6 +20,7 @@
   "headers": "Headers (JSON string map)",
   "secrets": "Saved environment variables and headers appear as ********. Keep the placeholder to preserve the existing value.",
   "allTools": "Use with all AI chat tools",
+  "allAcp": "All custom ACP",
   "cancel": "Cancel",
   "apply": "Apply to host settings",
   "stringMap": "Environment variables and headers must be JSON objects containing only string values.",

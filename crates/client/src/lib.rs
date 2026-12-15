@@ -1,6 +1,7 @@
 //! Yi Console client core, shared by the Tauri app and the web mode.
 
 pub mod api;
+pub mod compat;
 pub mod deploy;
 pub mod devtools;
 pub mod ext;

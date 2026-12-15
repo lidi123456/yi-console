@@ -1,7 +1,7 @@
 //! Claude Code adapter: `claude -p --input-format stream-json --output-format stream-json`
 //! plus `--permission-prompt-tool stdio`, so permission requests come back over stdin/stdout as control_request(can_use_tool).
 
-use super::{summarize_input, AdapterCmd, JsonProc, Prompt, StartSpec};
+use crate::adapters::{summarize_input, AdapterCmd, JsonProc, Prompt, StartSpec};
 use crate::hub::Emitter;
 use crate::util::now_ms;
 use yi_proto::*;
@@ -46,7 +46,7 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
     // Don't add it if the user already set it in extra args, otherwise it's unclear which of two identical flags wins
     if !spec.extra_args.iter().any(|x| x == "--append-system-prompt" || x.starts_with("--append-system-prompt=")) {
         a.push("--append-system-prompt".into());
-        a.push(super::system_text(spec));
+        a.push(crate::adapters::system_text(spec));
     }
     // Isolated multi-account sessions load user config from `CLAUDE_CONFIG_DIR`. When cwd is `~`,
     // Claude would otherwise treat `~/.claude/settings.json` as project scope and override account env.
@@ -508,7 +508,7 @@ fn permission_response(st: &mut State, request_id: &str, option_id: &str, answer
         QUESTION_ANSWER if !pp.questions.is_empty() => {
             let mut map = serde_json::Map::new();
             for q in &pp.questions {
-                let a = super::answer_text(q, answers);
+                let a = crate::adapters::answer_text(q, answers);
                 if !a.is_empty() {
                     map.insert(q.question.clone(), json!(a));
                 }
@@ -932,7 +932,7 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                         title: "Claude has a question for you".into(),
                         title_detail: Some(ErrorDetail::new("question.promptTitle").param("name", "Claude")),
                         input,
-                        options: super::question_options(),
+                        options: crate::adapters::question_options(),
                         questions,
                     });
                 }
@@ -1055,10 +1055,10 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                     .unwrap_or("Execution error")
                     .to_string();
                 let rejected = st.rejected.take();
-                if rejected.is_some() || super::is_usage_limit_text(&msg) {
+                if rejected.is_some() || crate::adapters::is_usage_limit_text(&msg) {
                     let (resets_at, limit) = rejected.unwrap_or_default();
                     em.event(EventBody::error(msg));
-                    em.event(super::limit_hit(resets_at, limit));
+                    em.event(crate::adapters::limit_hit(resets_at, limit));
                 } else {
                     em.event(EventBody::error(msg));
                 }
@@ -1338,7 +1338,7 @@ fn set_output_files(st: &mut State, content: &Value, em: &Emitter) -> bool {
             && (st.agent_calls.contains_key(tuid) || st.tool_to_task.contains_key(tuid));
         let agent_id = extract_field_token(&text, "agentId:")
             .or_else(|| extract_field_token(&text, "agent_id:"))
-            .filter(|id| super::is_valid_task_id(id));
+            .filter(|id| crate::adapters::is_valid_task_id(id));
         if let Some(aid) = agent_id {
             let matches_known_agent = st.tasks.iter().any(|t| {
                 t.id == aid
@@ -1409,7 +1409,7 @@ fn task_notice(st: &State, v: &Value) -> Option<EventBody> {
         .unwrap_or_else(|| id.to_string());
     let status = v["status"].as_str().unwrap_or("");
     let subagent = is_claude_subagent_task(st, id, v);
-    Some(super::bg_task_event_with_id(status, &what, subagent, subagent.then_some(id)))
+    Some(crate::adapters::bg_task_event_with_id(status, &what, subagent, subagent.then_some(id)))
 }
 
 /// One content block in an assistant message -> unified events (also reused by history import)
@@ -1622,6 +1622,7 @@ mod tests {
     fn isolated_home_cwd_sets_setting_sources_user() {
         let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
         let mk = |cwd: std::path::PathBuf, data_dir: Option<std::path::PathBuf>| StartSpec {
+            agent: Some(AgentId::builtin(agent_ids::CLAUDE)),
             tool: ToolKind::Claude,
             mode: SessionMode::Structured,
             cwd,
@@ -1660,6 +1661,8 @@ mod tests {
             acp_pass_mcp: true,
             acp_bypass_args: vec![],
             acp_bypass_env: Default::default(),
+            display_name: "Claude Code".into(),
+            sample_process_tree: false,
         };
         let args_home = build_args(&mk(home.clone(), Some("/tmp/acc1".into())));
         assert!(args_home.windows(2).any(|w| w == ["--setting-sources", "user"]));

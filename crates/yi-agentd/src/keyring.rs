@@ -1,15 +1,16 @@
-//! Cross-platform OS keyring snapshot / restore helpers for tool OAuth credentials.
+//! Cross-platform OS keyring snapshot / restore primitives for credential management.
 //!
-//! Used primarily for HostActive tools (such as Antigravity / Cursor / Kiro / Qoder / CodeBuddy)
-//! whose native CLI stores credentials in the platform keyring in addition to config files.
+//! Each agent declares its own `KeyringSpec` via `AgentAccountDriver::keyring_spec()`.
 //! On headless Linux without a running D-Bus Secret Service session, operations degrade safely
-//! to empty snapshots and no-op restores so CLI file-based credentials remain authoritative.
+//! to empty snapshots and no-op restores so file-based credentials remain authoritative.
+//!
+//! Production code in this module MUST remain 100% free of concrete AI agent branches
+//! (guarded by `keyring::tests::keyring_contains_zero_concrete_agent_branches`).
 
 use anyhow::{anyhow, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use yi_proto::ToolKind;
 
 /// Serializable snapshot of a single OS keyring entry belonging to a tool.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,68 +73,15 @@ impl KeyringEntry {
     }
 }
 
-struct KeyringSpec {
-    prefixes: &'static [&'static str],
-    known_pairs: &'static [(&'static str, &'static str)],
-    /// Services shared with a broader ecosystem (e.g. `agy` stores under service `"gemini"`
-    /// with the account set to `<appDataDir>/antigravity-oauth-token`); match only when the
-    /// account itself identifies the tool.
-    scoped_services: &'static [&'static str],
-}
-
-fn spec_for(tool: ToolKind) -> Option<KeyringSpec> {
-    match tool {
-        ToolKind::Antigravity => Some(KeyringSpec {
-            prefixes: &["antigravity", "gemini-cli", "google.antigravity", "jetski"],
-            known_pairs: &[
-                ("antigravity-oauth-token", "oauth-token"),
-                ("antigravity-oauth-token", "default"),
-                ("antigravity-cli", "oauth-token"),
-                ("antigravity-cli", "default"),
-                ("antigravity", "oauth-token"),
-                ("antigravity", "default"),
-                ("gemini-cli-oauth", "main-account"),
-            ],
-            scoped_services: &["gemini"],
-        }),
-        ToolKind::Cursor => Some(KeyringSpec {
-            prefixes: &["cursor"],
-            known_pairs: &[
-                ("cursor-access-token", "cursor-user"),
-                ("cursor-refresh-token", "cursor-user"),
-                ("cursor-api-key", "cursor-user"),
-                ("Cursor", "cursor-access-token"),
-                ("cursor", "default"),
-            ],
-            scoped_services: &[],
-        }),
-        ToolKind::Kiro => Some(KeyringSpec {
-            prefixes: &["kiro", "q-cli", "amazon-q"],
-            known_pairs: &[("kiro-cli", "default"), ("kiro", "default")],
-            scoped_services: &[],
-        }),
-        ToolKind::Qoder => Some(KeyringSpec {
-            prefixes: &["qoder"],
-            known_pairs: &[("qoder", "default"), ("qodercli", "default")],
-            scoped_services: &[],
-        }),
-        ToolKind::Codebuddy => Some(KeyringSpec {
-            prefixes: &["codebuddy", "cbc"],
-            known_pairs: &[("codebuddy", "default"), ("codebuddy-code", "default")],
-            scoped_services: &[],
-        }),
-        ToolKind::Claude => Some(KeyringSpec {
-            prefixes: &["claude code", "claude-code", "claude"],
-            known_pairs: &[("Claude Code-credentials", "")],
-            scoped_services: &[],
-        }),
-        ToolKind::Codex => Some(KeyringSpec {
-            prefixes: &["codex auth", "codex", "openai-codex"],
-            known_pairs: &[("Codex Auth", "default"), ("Codex Auth", "")],
-            scoped_services: &[],
-        }),
-        ToolKind::Opencode | ToolKind::Pi | ToolKind::Acp | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => None,
-    }
+/// Declarative OS keyring entry matching rules supplied by an agent's account driver.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyringSpec {
+    pub prefixes: &'static [&'static str],
+    pub known_pairs: &'static [(&'static str, &'static str)],
+    /// Services shared with a broader ecosystem (e.g. a shared service name where
+    /// the account field identifies the specific tool); match only when the account
+    /// itself matches one of `prefixes`.
+    pub scoped_services: &'static [&'static str],
 }
 
 fn matches_spec(spec: &KeyringSpec, service: &str, account: &str, label: Option<&str>) -> bool {
@@ -175,29 +123,64 @@ fn matches_spec(spec: &KeyringSpec, service: &str, account: &str, label: Option<
     false
 }
 
-/// Snapshot all OS keyring entries belonging to `tool`.
-pub fn snapshot_tool(tool: ToolKind) -> Result<Vec<KeyringEntry>> {
-    let Some(spec) = spec_for(tool) else {
-        return Ok(vec![]);
-    };
-    platform::snapshot(&spec)
+/// Check whether a `KeyringEntry` matches `spec` (using platform-consistent matching rules).
+pub fn entry_matches_spec(spec: &KeyringSpec, e: &KeyringEntry) -> bool {
+    if matches_spec(spec, &e.service, &e.account, e.label.as_deref()) {
+        return true;
+    }
+    if let Some((svc, target_user)) = e.service.split_once(':') {
+        let acct = if e.account.is_empty() { target_user } else { &e.account };
+        if matches_spec(spec, svc, acct, e.label.as_deref()) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Replace OS keyring entries belonging to `tool` with `entries`.
-pub fn restore_tool(tool: ToolKind, entries: &[KeyringEntry]) -> Result<()> {
-    let Some(spec) = spec_for(tool) else {
-        return Ok(());
-    };
-    platform::restore(&spec, entries)
+/// Validate a `KeyringEntry` before importing or restoring it to the host OS keyring:
+/// rejects entries outside `spec` and rejects unsafe attribute keys (empty, NUL, or `-`-prefixed
+/// which could inject CLI flags into `secret-tool store`).
+pub fn validate_entry_for_spec(spec: &KeyringSpec, e: &KeyringEntry) -> Result<()> {
+    if !entry_matches_spec(spec, e) {
+        return Err(yi_proto::AppError::coded(
+            yi_proto::error_codes::INVALID_PARAMS,
+            "account.snapshotInvalidKeyring",
+            format!("Keyring entry is not allowed for this agent: {}", e.service),
+        )
+        .param("service", e.service.as_str())
+        .into());
+    }
+    for k in e.attrs.keys() {
+        if k.is_empty() || k.starts_with('-') || k.contains('\0') {
+            return Err(yi_proto::AppError::coded(
+                yi_proto::error_codes::INVALID_PARAMS,
+                "account.snapshotInvalidKeyring",
+                format!("Invalid keyring attribute key: {k}"),
+            )
+            .param("key", k.as_str())
+            .into());
+        }
+    }
+    Ok(())
 }
 
-/// Delete all OS keyring entries belonging to `tool`.
+/// Snapshot all OS keyring entries matching `spec`.
+pub fn snapshot(spec: &KeyringSpec) -> Result<Vec<KeyringEntry>> {
+    platform::snapshot(spec)
+}
+
+/// Replace OS keyring entries matching `spec` with `entries`.
+pub fn restore(spec: &KeyringSpec, entries: &[KeyringEntry]) -> Result<()> {
+    for e in entries {
+        validate_entry_for_spec(spec, e)?;
+    }
+    platform::restore(spec, entries)
+}
+
+/// Delete all OS keyring entries matching `spec`.
 #[allow(dead_code)]
-pub fn clear_tool(tool: ToolKind) -> Result<()> {
-    let Some(spec) = spec_for(tool) else {
-        return Ok(());
-    };
-    platform::restore(&spec, &[])
+pub fn clear(spec: &KeyringSpec) -> Result<()> {
+    platform::restore(spec, &[])
 }
 
 /// Parse `security dump-keychain` text into `(service, account, label)` tuples for `genp` items.
@@ -526,7 +509,7 @@ mod platform {
                 cmd.args(["service", &e.service, "username", &e.account]);
             } else {
                 for (k, v) in &e.attrs {
-                    if k != "xdg:schema" {
+                    if k != "xdg:schema" && !k.is_empty() && !k.starts_with('-') && !k.contains('\0') {
                         cmd.arg(k).arg(v);
                     }
                 }
@@ -701,32 +684,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keyring_contains_zero_concrete_agent_branches() {
+        let full = include_str!("keyring.rs").replace("\r\n", "\n");
+        let (prod, _) = full
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .expect("keyring.rs has #[cfg(test)] mod tests");
+        assert!(
+            prod.lines().count() > 600,
+            "keyring.rs guard must cover full production code"
+        );
+        for forbidden in [
+            "ToolKind",
+            "agent_ids::",
+            "spec_for",
+            "antigravity",
+            "cursor",
+            "kiro",
+            "qoder",
+            "codebuddy",
+            "claude",
+            "codex",
+        ] {
+            assert!(
+                !prod.to_ascii_lowercase().contains(&forbidden.to_ascii_lowercase()),
+                "keyring.rs production code must not contain concrete agent reference `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
     fn spec_matching_excludes_self_and_matches_tool_prefixes() {
-        let agy = spec_for(ToolKind::Antigravity).unwrap();
-        assert!(matches_spec(&agy, "antigravity-oauth-token", "oauth-token", None));
-        assert!(matches_spec(&agy, "gemini-cli-oauth", "main-account", None));
-        assert!(matches_spec(&agy, "antigravity:user@example.com", "user", None));
+        let scoped = KeyringSpec {
+            prefixes: &["antigravity", "gemini-cli", "google.antigravity", "jetski"],
+            known_pairs: &[
+                ("antigravity-oauth-token", "oauth-token"),
+                ("gemini-cli-oauth", "main-account"),
+            ],
+            scoped_services: &["gemini"],
+        };
+        assert!(matches_spec(&scoped, "antigravity-oauth-token", "oauth-token", None));
+        assert!(matches_spec(&scoped, "gemini-cli-oauth", "main-account", None));
+        assert!(matches_spec(&scoped, "antigravity:user@example.com", "user", None));
         assert!(matches_spec(
-            &agy,
+            &scoped,
             "gemini",
             "/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token",
             None
         ));
         assert!(windows_entry_target_matches(
-            &agy,
+            &scoped,
             r"gemini:C:\Users\di3.li\.gemini\antigravity-cli\antigravity-oauth-token",
             r"C:\Users\di3.li\.gemini\antigravity-cli\antigravity-oauth-token",
         ));
         assert!(windows_entry_target_matches(
-            &agy,
+            &scoped,
             r"gemini:C:\Users\di3.li\.gemini\antigravity-cli\antigravity-oauth-token",
             "",
         ));
-        assert!(!matches_spec(&agy, "gemini", "unrelated-account", None));
-        assert!(!matches_spec(&agy, "yi-console-antigravity", "user", None));
+        assert!(!matches_spec(&scoped, "gemini", "unrelated-account", None));
+        assert!(!matches_spec(&scoped, "yi-console-antigravity", "user", None));
 
-        let claude = spec_for(ToolKind::Claude).unwrap();
-        assert!(matches_spec(&claude, "Claude Code-credentials", "alice", None));
+        let simple = KeyringSpec {
+            prefixes: &["claude code", "claude-code", "claude"],
+            known_pairs: &[("Claude Code-credentials", "")],
+            scoped_services: &[],
+        };
+        assert!(matches_spec(&simple, "Claude Code-credentials", "alice", None));
     }
 
     #[test]

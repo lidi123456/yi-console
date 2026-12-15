@@ -20,7 +20,9 @@ import {
 import { permModes } from '../../perm';
 import { defaultSidePerm, deriveSideTitle, sideChatTools } from '../../sideChat';
 import {
+  agentCapsOf,
   errorToast,
+  hostAgents,
   loadOlder,
   hydrateSessionFromCache,
   loadSession,
@@ -35,8 +37,9 @@ import {
 } from '../../store';
 import { rpc } from '../../transport';
 import {
+  agentCaps,
   isHostSession,
-  supportsAccountsTool,
+  sessionAgentId,
   TOOL_LABEL,
   type ModelConfigOption,
   type ModelOption,
@@ -183,7 +186,7 @@ export function NoteAiSidePane({
   // Pre-session & live session AI tool configuration: approval mode, model/effort, Cursor config, and account
   const [accountSummary, setAccountSummary] = useState<ToolAccountsSummary | null>(null);
   const [accountId, setAccountId] = useState<string>('');
-  const [perm, setPerm] = useState<string>(() => (tool ? defaultSidePerm(tool) : 'default'));
+  const [perm, setPerm] = useState<string>(() => (tool ? defaultSidePerm(tool, hostId ? hostAgents(hostId) : undefined) : 'default'));
   const [permOpen, setPermOpen] = useState(false);
   const [model, setModel] = useState<string>('');
   const [effort, setEffort] = useState<string>('');
@@ -195,11 +198,11 @@ export function NoteAiSidePane({
   useEffect(() => {
     if (!tool) return;
     const p = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {})[tool] ?? {};
-    setPerm(defaultSidePerm(tool));
+    setPerm(defaultSidePerm(tool, hostId ? hostAgents(hostId) : undefined));
     setModel(prefModel(p));
     setEffort(p.effort ?? '');
     setConfig(p.config ?? {});
-  }, [tool]);
+  }, [tool, hostId]);
 
   const noteKeyRef = useRef(`${detail.meta.vaultId}::${detail.meta.path}`);
   noteKeyRef.current = `${detail.meta.vaultId}::${detail.meta.path}`;
@@ -302,23 +305,26 @@ export function NoteAiSidePane({
   }, [activeRef, activeInfo, connected, notesMcpSpec]);
 
   const effectiveHostId = activeRef ? activeRef.hostId : hostId;
-  const effectiveTool: ToolKind | '' = activeInfo ? activeInfo.tool : tool;
-  const canPickAccount = !!effectiveHostId && !!effectiveTool && supportsAccountsTool(effectiveTool);
+  const effectiveAgentsList = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.agents : undefined));
+  const effectiveTool: ToolKind | '' = activeInfo ? ((sessionAgentId(activeInfo) ?? activeInfo.tool) as ToolKind) : tool;
+  const effectiveCaps = useMemo(() => agentCaps(activeInfo ?? (effectiveTool || null), effectiveAgentsList), [activeInfo, effectiveTool, effectiveAgentsList]);
+  const canPickAccount = !!effectiveHostId && !!effectiveTool && effectiveCaps.authMode === 'accounts';
 
-  // Load tool accounts (matches NewSession & SessionView) and stay synced on account manager changes
+  // Load agent accounts (matches NewSession & SessionView) and stay synced on account manager changes
   useEffect(() => {
     setAccountSummary(null);
     setAccountId('');
-    if (!effectiveHostId || !connected || !effectiveTool || !supportsAccountsTool(effectiveTool)) return;
+    if (!effectiveHostId || !connected || !effectiveTool || effectiveCaps.authMode !== 'accounts') return;
     let alive = true;
     const loadAccs = () => {
-      rpc<{ tools: ToolAccountsSummary[] }>(effectiveHostId, 'tools.accounts.list', {
+      rpc<{ agents?: ToolAccountsSummary[]; tools: ToolAccountsSummary[] }>(effectiveHostId, 'agents.accounts.list', {
+        agent: effectiveTool,
         tool: effectiveTool,
         checkNative: false,
       })
         .then((r) => {
           if (!alive) return;
-          const sum = r.tools?.[0] ?? null;
+          const sum = (r.agents ?? r.tools)?.[0] ?? null;
           setAccountSummary(sum);
           setAccountId((cur) => {
             if (cur && sum?.accounts.some((a) => a.id === cur)) return cur;
@@ -335,15 +341,15 @@ export function NoteAiSidePane({
       alive = false;
       off();
     };
-  }, [effectiveHostId, effectiveTool, connected]);
+  }, [effectiveHostId, effectiveTool, effectiveCaps.authMode, connected]);
 
-  // Pre-session available models for the chosen tool & account
+  // Pre-session available models for the chosen agent & account
   const modelAccount = accountId || undefined;
   useEffect(() => {
     setModels(null);
     if (activeInfo || !hostId || !tool || !connected) return;
     let alive = true;
-    rpc<ModelOption[]>(hostId, 'tools.models', { tool, accountId: modelAccount })
+    rpc<ModelOption[]>(hostId, 'agents.models', { agent: tool, tool, accountId: modelAccount })
       .then((m) => alive && setModels(m))
       .catch(() => alive && setModels([]));
     return () => {
@@ -351,15 +357,17 @@ export function NoteAiSidePane({
     };
   }, [activeInfo, hostId, tool, connected, modelAccount]);
 
-  // Pre-session Cursor model parameters (matches NewSession)
+  // Pre-session dynamic model parameters (e.g. Cursor, matches NewSession)
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
-  const cursorModel = !activeInfo && tool === 'cursor' && connected ? model : '';
+  const cursorModel = !activeInfo && effectiveCaps.modelConfig && connected ? model : '';
   useEffect(() => {
     setCfgOptions(null);
     if (!hostId || !cursorModel) return;
     let alive = true;
-    rpc<ModelConfigOption[]>(hostId, 'tools.modelConfig', {
+    rpc<ModelConfigOption[]>(hostId, 'agents.modelConfig', {
+      agent: tool,
+      tool,
       model: cursorModel,
       cwd: cwdRef.current.trim(),
       accountId: accountId || undefined,
@@ -369,7 +377,7 @@ export function NoteAiSidePane({
     return () => {
       alive = false;
     };
-  }, [hostId, cursorModel, accountId]);
+  }, [hostId, tool, cursorModel, accountId]);
 
   const shownConfig = useMemo(() => {
     if (!cursorModel || !cfgOptions) return undefined;
@@ -499,15 +507,19 @@ export function NoteAiSidePane({
     draftDropGenRef.current += 1;
     setCreating(true);
     try {
-      const mcpSpec = getNotesClientMcpSpec();
+      const targetAgents = hostAgents(targetHost);
+      const mcpSpec = agentCapsOf(targetHost, tool).mcp ? getNotesClientMcpSpec() : null;
       const fullPrompt = formatPromptWithSelection(clean);
       const created = await rpc<SessionInfo>(targetHost, 'session.create', {
+        agent: tool,
         tool,
         mode: 'structured',
         cwd,
         sideChat: true,
         accountId: accountId || undefined,
-        permissionMode: permModes(tool, 'structured').some((m) => m[0] === perm) ? perm : defaultSidePerm(tool),
+        permissionMode: permModes(tool, 'structured', targetAgents).some((m) => m[0] === perm)
+          ? perm
+          : defaultSidePerm(tool, targetAgents),
         model: model || undefined,
         effort: sendEffort || undefined,
         modelConfig: cursorModel ? pickConfig(cfgOptions, config) : undefined,
@@ -530,6 +542,7 @@ export function NoteAiSidePane({
           sessionId: created.id,
           role: 'copilot',
           title: created.title || originTitle,
+          agent: sessionAgentId(created) ?? created.tool,
           tool: created.tool,
         },
         targetSrc,
@@ -1084,7 +1097,7 @@ export function NoteAiSidePane({
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Tab' && e.shiftKey && tool) {
                   e.preventDefault();
-                  setPerm(nextPerm(tool, 'structured', perm));
+                  setPerm(nextPerm(tool, 'structured', perm, effectiveAgentsList));
                   return;
                 }
                 if (e.key === 'Enter' && !e.shiftKey && !mobile) {
@@ -1097,6 +1110,7 @@ export function NoteAiSidePane({
               {tool && (
                 <PermPicker
                   tool={tool}
+                  agents={effectiveAgentsList}
                   mode="structured"
                   value={perm}
                   onChange={setPerm}
@@ -1108,6 +1122,7 @@ export function NoteAiSidePane({
               {tool && (
                 <ModelMenu
                   tool={tool}
+                  agents={effectiveAgentsList}
                   model={model}
                   effort={sendEffort}
                   models={modelList}

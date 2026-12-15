@@ -150,31 +150,32 @@ pub(super) struct AgyRefreshBatch {
     pub(super) subs: Vec<(String, AgyTranscriptDelta)>,
 }
 
-pub(super) fn snapshot_agy_refresh(st: &State, idle: bool) -> Option<AgyRefreshRequest> {
-    snapshot_agy_refresh_with_dir(st, idle, agy_brain_dir())
+pub(super) fn snapshot_agy_refresh(agy: &AgyState, st: &State, idle: bool) -> Option<AgyRefreshRequest> {
+    snapshot_agy_refresh_with_dir(agy, st, idle, agy_brain_dir())
 }
 
 pub(super) fn snapshot_agy_refresh_with_dir(
+    agy: &AgyState,
     st: &State,
     idle: bool,
     brain_dir: PathBuf,
 ) -> Option<AgyRefreshRequest> {
-    if !st.agy.enabled {
+    if !agy.enabled {
         return None;
     }
     let parent_sid = st.session_id.clone()?;
     if idle {
         return Some(AgyRefreshRequest {
             kind: AgyRefreshKind::Idle,
-            prompt_gen: st.agy.prompt_gen,
-            watch_gen: st.agy.watch_gen,
+            prompt_gen: agy.prompt_gen,
+            watch_gen: agy.watch_gen,
             brain_dir,
             parent_sid,
-            parent: st.agy.parent_transcript.idle_cursor(),
+            parent: agy.parent_transcript.idle_cursor(),
             subs: Vec::new(),
         });
     }
-    if let Some(watch) = st.agy.watch.as_ref() {
+    if let Some(watch) = agy.watch.as_ref() {
         let subs = watch
             .subagent_order
             .iter()
@@ -187,8 +188,8 @@ pub(super) fn snapshot_agy_refresh_with_dir(
             .collect();
         return Some(AgyRefreshRequest {
             kind: AgyRefreshKind::Watch,
-            prompt_gen: st.agy.prompt_gen,
-            watch_gen: st.agy.watch_gen,
+            prompt_gen: agy.prompt_gen,
+            watch_gen: agy.watch_gen,
             brain_dir: watch.brain_dir.clone(),
             parent_sid: watch.parent_sid.clone(),
             parent: watch.parent.loaded_cursor(),
@@ -197,25 +198,25 @@ pub(super) fn snapshot_agy_refresh_with_dir(
     }
     let mut subs = Vec::new();
     let mut seen = HashSet::new();
-    for id in &st.agy.prompt_sub_order {
-        if let Some(tracker) = st.agy.prompt_subs.get(id).filter(|t| !t.done) {
+    for id in &agy.prompt_sub_order {
+        if let Some(tracker) = agy.prompt_subs.get(id).filter(|t| !t.done) {
             if seen.insert(id.clone()) {
                 subs.push((id.clone(), tracker.transcript.loaded_cursor()));
             }
         }
     }
-    for (id, tracker) in &st.agy.carry.subs {
+    for (id, tracker) in &agy.carry.subs {
         if !tracker.done && seen.insert(id.clone()) {
             subs.push((id.clone(), tracker.transcript.loaded_cursor()));
         }
     }
     Some(AgyRefreshRequest {
         kind: AgyRefreshKind::PromptBg,
-        prompt_gen: st.agy.prompt_gen,
-        watch_gen: st.agy.watch_gen,
+        prompt_gen: agy.prompt_gen,
+        watch_gen: agy.watch_gen,
         brain_dir,
         parent_sid,
-        parent: st.agy.parent_transcript.loaded_cursor(),
+        parent: agy.parent_transcript.loaded_cursor(),
         subs,
     })
 }
@@ -242,58 +243,58 @@ pub(super) fn run_agy_refresh(req: AgyRefreshRequest) -> AgyRefreshBatch {
 }
 
 /// Antigravity: record the `thought_level` option from a configOptions list (absent: the model has no levels)
-pub(super) fn read_thought_level(st: &mut State, v: &Value) {
+pub(super) fn read_thought_level(agy: &mut AgyState, v: &Value) {
     let Some(options) = v["configOptions"].as_array() else { return };
     if let Some(model) = options.iter().find(|o| o["id"] == "model").and_then(|o| o["currentValue"].as_str()) {
-        st.agy.model = Some(model.to_string());
+        agy.model = Some(model.to_string());
     }
     let option = options.iter().find(|o| o["category"] == "thought_level");
-    st.agy.thought_levels = option.and_then(|o| o["options"].as_array()).into_iter().flatten()
+    agy.thought_levels = option.and_then(|o| o["options"].as_array()).into_iter().flatten()
         .filter_map(|o| o["value"].as_str().map(str::to_string)).collect();
-    st.agy.thought_current = option.and_then(|o| o["currentValue"].as_str()).map(str::to_string);
+    agy.thought_current = option.and_then(|o| o["currentValue"].as_str()).map(str::to_string);
 }
 
 /// Antigravity: true unless the active model is known in `agy_models` and does not offer `effort`
-pub(super) fn agy_model_supports_effort(st: &State, effort: &str) -> bool {
-    let Some(model) = st.agy.model.as_deref() else { return true };
-    let Some(opt) = st.agy.models.iter().find(|m| m.id == model) else { return true };
+pub(super) fn agy_model_supports_effort(agy: &AgyState, effort: &str) -> bool {
+    let Some(model) = agy.model.as_deref() else { return true };
+    let Some(opt) = agy.models.iter().find(|m| m.id == model) else { return true };
     opt.efforts.iter().any(|e| e == effort)
 }
 
 /// Antigravity: one-shot reset back to the active model's default level when the user clears thinking level
-pub(super) fn reset_effort_to_default(st: &mut State) -> Option<Value> {
+pub(super) fn reset_effort_to_default(agy: &mut AgyState, st: &mut State) -> Option<Value> {
     if st.loading || st.session_id.is_none() || st.pending.values().any(|p| matches!(p, Pending::SetModel | Pending::SetEffort)) {
         return None;
     }
-    let default = st
-        .agy.model
+    let default = agy
+        .model
         .as_deref()
-        .and_then(|id| st.agy.models.iter().find(|m| m.id == id))
+        .and_then(|id| agy.models.iter().find(|m| m.id == id))
         .map(|m| m.default_effort.as_str())
         .filter(|d| !d.is_empty())
         .unwrap_or("medium")
         .to_string();
-    if st.agy.thought_current.as_deref() == Some(default.as_str())
-        || !st.agy.thought_levels.contains(&default)
-        || !agy_model_supports_effort(st, &default)
+    if agy.thought_current.as_deref() == Some(default.as_str())
+        || !agy.thought_levels.contains(&default)
+        || !agy_model_supports_effort(agy, &default)
     {
         return None;
     }
-    st.agy.thought_current = Some(default.clone());
+    agy.thought_current = Some(default.clone());
     Some(st.req(Pending::SetEffort, "session/set_config_option",
         json!({"sessionId":st.session_id,"configId":"thought_level","value":default})))
 }
 
 /// Antigravity: set the chosen thinking level when the tool is on another one and the current model offers it
-pub(super) fn next_effort(st: &mut State) -> Option<Value> {
-    let want = st.agy.effort.clone()?;
+pub(super) fn next_effort(agy: &mut AgyState, st: &mut State) -> Option<Value> {
+    let want = agy.effort.clone()?;
     if st.loading || st.session_id.is_none() || st.pending.values().any(|p| matches!(p, Pending::SetModel | Pending::SetEffort))
-        || st.agy.thought_current.as_deref() == Some(want.as_str())
-        || !st.agy.thought_levels.contains(&want)
-        || !agy_model_supports_effort(st, &want) {
+        || agy.thought_current.as_deref() == Some(want.as_str())
+        || !agy.thought_levels.contains(&want)
+        || !agy_model_supports_effort(agy, &want) {
         return None;
     }
-    st.agy.thought_current = Some(want.clone());
+    agy.thought_current = Some(want.clone());
     Some(st.req(Pending::SetEffort, "session/set_config_option",
         json!({"sessionId":st.session_id,"configId":"thought_level","value":want})))
 }
@@ -711,20 +712,26 @@ pub(super) fn agy_post_checkpoint_tokens(after: &[Value]) -> Option<u64> {
 
 /// Inspect Antigravity transcript steps appended during this prompt for `CHECKPOINT` compaction steps
 /// (both manual `/compact` and automatic compaction) and settle any in-progress manual compaction
-pub(super) fn settle_agy_compactions(st: &mut State, spec: &StartSpec, em: &Emitter, steps: &[Value]) {
-    let manual_started = st.agy.compact.take();
+pub(super) fn settle_agy_compactions(
+    agy: &mut AgyState,
+    st: &mut State,
+    spec: &StartSpec,
+    em: &Emitter,
+    steps: &[Value],
+) {
+    let manual_started = agy.compact.take();
     let is_manual_cmd = std::mem::take(&mut st.compact_manual);
     let checkpoints: Vec<usize> = steps
         .iter()
         .enumerate()
-        .skip(st.agy.pre_turn_steps)
-        .filter(|(idx, step)| is_agy_checkpoint(step) && !st.agy.seen_checkpoints.contains(idx))
+        .skip(agy.pre_turn_steps)
+        .filter(|(idx, step)| is_agy_checkpoint(step) && !agy.seen_checkpoints.contains(idx))
         .map(|(idx, _)| idx)
         .collect();
     if !checkpoints.is_empty() {
         let mut last_post = None;
         for (pos, idx) in checkpoints.into_iter().enumerate() {
-            st.agy.seen_checkpoints.insert(idx);
+            agy.seen_checkpoints.insert(idx);
             let step = &steps[idx];
             let manual = pos == 0 && (is_manual_cmd || manual_started.is_some());
             let pre_tokens = agy_last_step_tokens(&steps[..idx])
@@ -747,7 +754,7 @@ pub(super) fn settle_agy_compactions(st: &mut State, spec: &StartSpec, em: &Emit
         // Bare `/compact` emits only the summarizer call's pre-compact `usage_update` with no follow-up turn.
         // Clear the gauge so the UI and Bot auto-compact don't see stale pre-compaction context usage.
         if last_post.is_none() {
-            st.agy.context_tokens = None;
+            agy.context_tokens = None;
             em.context(0.0);
         }
     } else if let Some(m) = manual_started {
@@ -1204,15 +1211,15 @@ impl AgyTranscript {
     }
 }
 
-pub(super) fn mark_agy_prompt_error(st: &mut State, brain_dir: &std::path::Path) {
-    if !st.agy.enabled {
+pub(super) fn mark_agy_prompt_error(agy: &mut AgyState, st: &State, brain_dir: &std::path::Path) {
+    if !agy.enabled {
         return;
     }
     if let Some(sid) = st.session_id.as_deref() {
-        st.agy.parent_transcript.seed_stamp(brain_dir, sid);
-        st.agy.wake_from = st.agy.wake_from.max(count_agy_transcript_steps(brain_dir, sid));
+        agy.parent_transcript.seed_stamp(brain_dir, sid);
+        agy.wake_from = agy.wake_from.max(count_agy_transcript_steps(brain_dir, sid));
     }
-    st.agy.pending_flush = None;
+    agy.pending_flush = None;
 }
 
 pub(super) fn agy_recipient(v: &Value) -> Option<&str> {
@@ -1335,16 +1342,16 @@ pub(super) fn agy_prompt_boundary(steps: &[Value], pre_prompt: usize, reply: &st
     steps.len().max(pre_prompt)
 }
 
-pub(super) fn record_agy_prompt_end(st: &mut State, steps: &[Value]) {
-    let reply_trimmed = st.agy.last_reply.trim();
+pub(super) fn record_agy_prompt_end(agy: &mut AgyState, steps: &[Value]) {
+    let reply_trimmed = agy.last_reply.trim();
     if !reply_trimmed.is_empty() {
-        if let Some(boundary) = find_agy_prompt_reply(steps, st.agy.pre_turn_steps, reply_trimmed) {
-            st.agy.wake_from = boundary;
-            st.agy.pending_flush = None;
+        if let Some(boundary) = find_agy_prompt_reply(steps, agy.pre_turn_steps, reply_trimmed) {
+            agy.wake_from = boundary;
+            agy.pending_flush = None;
         } else {
-            st.agy.wake_from = agy_prompt_boundary(steps, st.agy.pre_turn_steps, reply_trimmed);
-            st.agy.pending_flush = Some(AgyPendingPromptFlush {
-                pre_turn_steps: st.agy.pre_turn_steps,
+            agy.wake_from = agy_prompt_boundary(steps, agy.pre_turn_steps, reply_trimmed);
+            agy.pending_flush = Some(AgyPendingPromptFlush {
+                pre_turn_steps: agy.pre_turn_steps,
                 reply: reply_trimmed.to_string(),
                 finished_at: tokio::time::Instant::now(),
                 needs_usage: false,
@@ -1352,20 +1359,20 @@ pub(super) fn record_agy_prompt_end(st: &mut State, steps: &[Value]) {
             });
         }
     } else {
-        st.agy.wake_from = agy_prompt_boundary(steps, st.agy.pre_turn_steps, "");
-        if steps.len() <= st.agy.pre_turn_steps {
-            st.agy.pending_flush = Some(AgyPendingPromptFlush {
-                pre_turn_steps: st.agy.pre_turn_steps,
+        agy.wake_from = agy_prompt_boundary(steps, agy.pre_turn_steps, "");
+        if steps.len() <= agy.pre_turn_steps {
+            agy.pending_flush = Some(AgyPendingPromptFlush {
+                pre_turn_steps: agy.pre_turn_steps,
                 reply: String::new(),
                 finished_at: tokio::time::Instant::now(),
                 needs_usage: false,
                 emitted_usage_steps: HashSet::new(),
             });
         } else {
-            st.agy.pending_flush = None;
+            agy.pending_flush = None;
         }
     }
-    st.agy.last_streamed_steps = st.agy.wake_from;
+    agy.last_streamed_steps = agy.wake_from;
 }
 
 fn finish_prompt_flush(
@@ -1464,8 +1471,13 @@ pub(super) fn reconcile_agy_prompt_flush(
 
 /// Newer agy sends parent updates outside session/prompt too. Use them to start or keep
 /// the transcript watch alive. The watch owns these steps, including the final reply.
-pub(super) fn agy_detached_update(st: &mut State, params: &Value, brain_dir: impl FnOnce() -> PathBuf) -> bool {
-    if !st.agy.enabled || st.prompting || st.loading {
+pub(super) fn agy_detached_update(
+    agy: &mut AgyState,
+    st: &mut State,
+    params: &Value,
+    brain_dir: impl FnOnce() -> PathBuf,
+) -> bool {
+    if !agy.enabled || st.prompting || st.loading {
         return false;
     }
     let Some(sid) = st.session_id.as_deref() else { return false };
@@ -1481,16 +1493,16 @@ pub(super) fn agy_detached_update(st: &mut State, params: &Value, brain_dir: imp
         }
         Some("tool_call" | "tool_call_update") => {
             let Some(id) = update["toolCallId"].as_str() else { return true };
-            if st.tools.get(id).is_some_and(|tool| !tool.agy_detached) {
+            if st.tools.get(id).is_some_and(|tool| !tool.detached_watch) {
                 // The watch will publish the real result for asynchronous calls it took over.
-                return st.agy.watch.as_ref().is_some_and(|watch| {
+                return agy.watch.as_ref().is_some_and(|watch| {
                     watch.pending_calls.contains_key(id)
                         || watch.open_bg_calls.iter().any(|(call, _)| call == id)
                         || watch.bg_tasks.iter().any(|task| task.tc_id.as_deref() == Some(id))
                 });
             }
             let tool = st.tools.entry(id.to_string()).or_default();
-            tool.agy_detached = true;
+            tool.detached_watch = true;
             // Keep the metadata for permission and elicitation requests that refer to this id.
             if let Some(title) = update["title"].as_str() {
                 tool.title = title.to_string();
@@ -1511,37 +1523,41 @@ pub(super) fn agy_detached_update(st: &mut State, params: &Value, brain_dir: imp
         }
         _ => return false,
     }
-    note_agy_detached_activity(st, brain_dir);
+    note_agy_detached_activity(agy, st, brain_dir);
     true
 }
 
-pub(super) fn agy_detached_permission(st: &mut State, params: &Value) {
-    if st.agy.enabled && !st.prompting && !st.loading
+pub(super) fn agy_detached_permission(agy: &mut AgyState, st: &mut State, params: &Value) {
+    if agy.enabled && !st.prompting && !st.loading
         && params["sessionId"].as_str().is_none_or(|sid| st.session_id.as_deref() == Some(sid))
     {
-        if let Some(watch) = note_agy_detached_activity(st, agy_brain_dir) {
+        if let Some(watch) = note_agy_detached_activity(agy, st, agy_brain_dir) {
             // The permission event itself puts the session in WaitingPermission.
             watch.reopened = true;
         }
     }
 }
 
-pub(super) fn note_agy_detached_activity(st: &mut State, brain_dir: impl FnOnce() -> PathBuf) -> Option<&mut AgyWatch> {
+pub(super) fn note_agy_detached_activity<'a>(
+    agy: &'a mut AgyState,
+    st: &State,
+    brain_dir: impl FnOnce() -> PathBuf,
+) -> Option<&'a mut AgyWatch> {
     let sid = st.session_id.as_deref()?;
-    if st.agy.watch.is_none() {
+    if agy.watch.is_none() {
         let mut watch = AgyWatch::new(
-            sid.to_string(), brain_dir(), st.agy.wake_from, st.agy.wake_from, None,
-            std::mem::take(&mut st.agy.pending_calls), std::mem::take(&mut st.agy.send_baselines),
+            sid.to_string(), brain_dir(), agy.wake_from, agy.wake_from, None,
+            std::mem::take(&mut agy.pending_calls), std::mem::take(&mut agy.send_baselines),
             st.perm != "bypass",
         )
-        .with_open_bg_calls(std::mem::take(&mut st.agy.open_bg_calls))
-        .with_pending_flush(st.agy.pending_flush.take());
-        watch.adopt(std::mem::take(&mut st.agy.carry));
-        watch.adopt_bg(std::mem::take(&mut st.agy.bg_tasks), std::mem::take(&mut st.agy.seen_system_steps));
+        .with_open_bg_calls(std::mem::take(&mut agy.open_bg_calls))
+        .with_pending_flush(agy.pending_flush.take());
+        watch.adopt(std::mem::take(&mut agy.carry));
+        watch.adopt_bg(std::mem::take(&mut agy.bg_tasks), std::mem::take(&mut agy.seen_system_steps));
         watch.detached = true;
-        st.agy.install_watch(watch);
+        agy.install_watch(watch);
     }
-    let watch = st.agy.watch.as_mut()?;
+    let watch = agy.watch.as_mut()?;
     watch.last_acp_activity = Some(tokio::time::Instant::now());
     Some(watch)
 }
@@ -2890,8 +2906,8 @@ pub(super) fn finish_agy_watch(watch: &mut AgyWatch) {
 }
 
 /// Stop following the subagents and background tasks (the adapter exits)
-pub(super) fn drop_agy_watch(st: &mut State, em: &Emitter) {
-    if let Some(mut watch) = st.agy.watch.take() {
+pub(super) fn drop_agy_watch(agy: &mut AgyState, em: &Emitter) {
+    if let Some(mut watch) = agy.watch.take() {
         finish_agy_watch(&mut watch);
         for body in watch.out {
             em.exit_cleanup_event(body);
@@ -2901,10 +2917,10 @@ pub(super) fn drop_agy_watch(st: &mut State, em: &Emitter) {
     }
 }
 
-/// End the watch but keep its running subagents and background tasks in `st.agy.carry`:
+/// End the watch but keep its running subagents and background tasks in `agy.carry`:
 /// a new prompt is going out (the parent's own steps would confuse the watch), or the wakeup turn was interrupted
-pub(super) fn carry_agy_watch(st: &mut State, em: &Emitter) {
-    let Some(mut watch) = st.agy.watch.take() else {
+pub(super) fn carry_agy_watch(agy: &mut AgyState, st: &mut State, em: &Emitter) {
+    let Some(mut watch) = agy.watch.take() else {
         return;
     };
     let parent_steps = watch.parent.refresh(&watch.brain_dir, &watch.parent_sid);
@@ -2915,11 +2931,11 @@ pub(super) fn carry_agy_watch(st: &mut State, em: &Emitter) {
     }
     for id in watch.running_subagents() {
         if let Some(t) = watch.subagents.remove(&id) {
-            st.agy.carry.subs.push((id, t));
+            agy.carry.subs.push((id, t));
         }
     }
     watch.subagent_order.retain(|id| watch.subagents.contains_key(id));
-    let carried: Vec<String> = st.agy.carry.subs.iter().map(|(id, _)| id.clone()).collect();
+    let carried: Vec<String> = agy.carry.subs.iter().map(|(id, _)| id.clone()).collect();
     let calls: Vec<String> = watch
         .pending_calls
         .iter()
@@ -2928,29 +2944,35 @@ pub(super) fn carry_agy_watch(st: &mut State, em: &Emitter) {
         .collect();
     for k in calls {
         if let Some(c) = watch.pending_calls.remove(&k) {
-            st.agy.carry.calls.insert(k, c);
+            agy.carry.calls.insert(k, c);
         }
     }
     for b in watch.bg_tasks.drain(..) {
         if !b.done && !b.is_daemon {
-            st.agy.carry.bg_tasks.push(b);
+            agy.carry.bg_tasks.push(b);
         }
     }
-    st.agy.carry.unresumed_items.extend(watch.unresumed_items.drain(..));
+    agy.carry.unresumed_items.extend(watch.unresumed_items.drain(..));
     finish_agy_watch(&mut watch);
     watch.flush_out(em);
-    mark_watch_settled(st, None, em, &mut watch);
-    st.agy.preserve_parent_from(&mut watch);
+    mark_watch_settled(agy, st, None, em, &mut watch);
+    agy.preserve_parent_from(&mut watch);
     em.watch_active(false);
-    em.background_tasks(current_agy_tasks(st));
+    em.background_tasks(current_agy_tasks(agy));
 }
 
-pub(super) fn mark_watch_settled(st: &mut State, spec: Option<&StartSpec>, em: &Emitter, watch: &mut AgyWatch) {
+pub(super) fn mark_watch_settled(
+    agy: &mut AgyState,
+    st: &mut State,
+    spec: Option<&StartSpec>,
+    em: &Emitter,
+    watch: &mut AgyWatch,
+) {
     for id in watch.settled_tc_ids.drain(..) {
         if let Some(t) = st.tools.get_mut(&id) {
             t.done = true;
         }
-        st.agy.open_bg_calls.retain(|(x, _)| x != &id);
+        agy.open_bg_calls.retain(|(x, _)| x != &id);
     }
     if std::mem::take(&mut watch.compacted) {
         rearm_memory_notice(st, spec, em);
@@ -2958,21 +2980,21 @@ pub(super) fn mark_watch_settled(st: &mut State, spec: Option<&StartSpec>, em: &
 }
 
 /// session/cancel for a subagent stopped from the background task list (session/close doesn't stop it)
-pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Option<Value> {
-    let in_watch = st.agy.watch.as_mut().is_some_and(|w| w.stop(id));
-    let stopped = match st.agy.watch.as_mut() {
+pub(super) fn stop_agy_subagent(agy: &mut AgyState, st: &mut State, em: &Emitter, id: &str) -> Option<Value> {
+    let in_watch = agy.watch.as_mut().is_some_and(|w| w.stop(id));
+    let stopped = match agy.watch.as_mut() {
         Some(w) if in_watch => {
             w.flush_out(em);
             em.background_tasks(w.tasks());
             true
         }
         _ => {
-            if let Some(t) = st.agy.prompt_subs.get_mut(id).filter(|t| !t.done) {
+            if let Some(t) = agy.prompt_subs.get_mut(id).filter(|t| !t.done) {
                 t.done = true;
                 t.stopped = true;
                 t.announced = true;
                 if t.desc.is_empty() {
-                    if let Some(c) = st.agy.pending_calls.values().find(|c| c.target_subagent.as_deref() == Some(id)) {
+                    if let Some(c) = agy.pending_calls.values().find(|c| c.target_subagent.as_deref() == Some(id)) {
                         t.desc = c.desc.clone();
                     }
                 }
@@ -2981,8 +3003,7 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                 let mut sub_out = vec![];
                 t.lane.close_all(&mut sub_out);
                 let mut out = vec![];
-                let mut calls: Vec<String> = st
-                    .agy
+                let mut calls: Vec<String> = agy
                     .pending_calls
                     .iter()
                     .filter(|(_, c)| c.target_subagent.as_deref() == Some(id))
@@ -2990,7 +3011,7 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                     .collect();
                 calls.sort();
                 for k in calls {
-                    if let Some(call) = st.agy.pending_calls.remove(&k) {
+                    if let Some(call) = agy.pending_calls.remove(&k) {
                         emit_agy_bound_call(&k, &call, id, &mut out);
                     }
                     if let Some(tool) = st.tools.get_mut(&k) {
@@ -3002,16 +3023,16 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                     em.event(e);
                 }
                 em.event(crate::adapters::bg_task_event_with_id("stopped", &name, true, Some(id)));
-                em.background_tasks(current_agy_tasks(st));
+                em.background_tasks(current_agy_tasks(agy));
                 true
             } else {
-                let pos = st.agy.carry.subs.iter().position(|(sid, t)| sid == id && !t.done)?;
-                let (_, mut t) = st.agy.carry.subs.remove(pos);
+                let pos = agy.carry.subs.iter().position(|(sid, t)| sid == id && !t.done)?;
+                let (_, mut t) = agy.carry.subs.remove(pos);
                 t.done = true;
                 t.stopped = true;
                 t.announced = true;
                 if t.desc.is_empty() {
-                    if let Some(c) = st.agy.carry.calls.values().find(|c| c.target_subagent.as_deref() == Some(id)) {
+                    if let Some(c) = agy.carry.calls.values().find(|c| c.target_subagent.as_deref() == Some(id)) {
                         t.desc = c.desc.clone();
                     }
                 }
@@ -3019,7 +3040,7 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                 let mut sub_out = vec![];
                 t.lane.close_all(&mut sub_out);
                 let mut out = vec![];
-                st.agy.carry.calls.retain(|k, c| {
+                agy.carry.calls.retain(|k, c| {
                     let mine = c.target_subagent.as_deref() == Some(id);
                     if mine {
                         if let Some(tool) = st.tools.get_mut(k) {
@@ -3035,7 +3056,7 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                 }
                 let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc };
                 em.event(crate::adapters::bg_task_event_with_id("stopped", &name, true, Some(id)));
-                em.background_tasks(current_agy_tasks(st));
+                em.background_tasks(current_agy_tasks(agy));
                 true
             }
         }
@@ -3065,14 +3086,13 @@ pub(super) fn em_carry_tasks(c: &AgyCarry) -> Vec<BackgroundTask> {
     v
 }
 
-pub(super) fn current_agy_tasks(st: &State) -> Vec<BackgroundTask> {
-    let mut v = em_carry_tasks(&st.agy.carry);
+pub(super) fn current_agy_tasks(agy: &AgyState) -> Vec<BackgroundTask> {
+    let mut v = em_carry_tasks(&agy.carry);
     let mut seen: HashSet<String> = v.iter().map(|t| t.id.clone()).collect();
-    for id in &st.agy.prompt_sub_order {
-        let Some(t) = st.agy.prompt_subs.get(id) else { continue };
+    for id in &agy.prompt_sub_order {
+        let Some(t) = agy.prompt_subs.get(id) else { continue };
         if !t.done && seen.insert(id.clone()) {
-            let matched = st
-                .agy
+            let matched = agy
                 .pending_calls
                 .iter()
                 .find(|(_, c)| c.target_subagent.as_deref() == Some(id.as_str()));
@@ -3085,7 +3105,7 @@ pub(super) fn current_agy_tasks(st: &State) -> Vec<BackgroundTask> {
             }
         }
     }
-    for b in &st.agy.bg_tasks {
+    for b in &agy.bg_tasks {
         if !b.done && !b.is_daemon && seen.insert(b.id.clone()) {
             v.push(b.to_proto());
         }
@@ -3094,12 +3114,12 @@ pub(super) fn current_agy_tasks(st: &State) -> Vec<BackgroundTask> {
 }
 
 #[cfg(test)]
-pub(super) fn settle_agy_bg_from_steps(st: &mut State, steps: &[Value], em: &Emitter) {
+pub(super) fn settle_agy_bg_from_steps(agy: &mut AgyState, st: &mut State, steps: &[Value], em: &Emitter) {
     let mut out = vec![];
-    for (idx, step) in steps.iter().enumerate().skip(st.agy.pre_turn_steps) {
-        if is_agy_system(step) && step["status"].as_str() == Some("DONE") && st.agy.seen_system_steps.insert(idx) {
-            settle_bg_tasks_with_system(&mut st.agy.bg_tasks, idx, step, &mut out, true);
-            settle_bg_tasks_with_system(&mut st.agy.carry.bg_tasks, idx, step, &mut out, true);
+    for (idx, step) in steps.iter().enumerate().skip(agy.pre_turn_steps) {
+        if is_agy_system(step) && step["status"].as_str() == Some("DONE") && agy.seen_system_steps.insert(idx) {
+            settle_bg_tasks_with_system(&mut agy.bg_tasks, idx, step, &mut out, true);
+            settle_bg_tasks_with_system(&mut agy.carry.bg_tasks, idx, step, &mut out, true);
         }
     }
     if !out.is_empty() {
@@ -3108,12 +3128,12 @@ pub(super) fn settle_agy_bg_from_steps(st: &mut State, steps: &[Value], em: &Emi
                 if let Some(t) = st.tools.get_mut(id) {
                     t.done = true;
                 }
-                st.agy.open_bg_calls.retain(|(x, _)| x != id);
+                agy.open_bg_calls.retain(|(x, _)| x != id);
             }
             em.event(body);
         }
-        st.agy.carry.bg_tasks.retain(|b| !b.done);
-        em.background_tasks(current_agy_tasks(st));
+        agy.carry.bg_tasks.retain(|b| !b.done);
+        em.background_tasks(current_agy_tasks(agy));
     }
 }
 
@@ -3144,10 +3164,10 @@ pub(super) fn take_agy_open_bg_call(
         .map(|(id, _)| id)
 }
 
-pub(super) fn discover_agy_bg_from_steps(st: &mut State, steps: &[Value]) -> bool {
+pub(super) fn discover_agy_bg_from_steps(agy: &mut AgyState, st: &State, steps: &[Value]) -> bool {
     let mut added = false;
     let mut open_calls: VecDeque<(String, Value)> = VecDeque::new();
-    for step in steps.iter().skip(st.agy.pre_turn_steps) {
+    for step in steps.iter().skip(agy.pre_turn_steps) {
         if !agy_step_settled(step) {
             if step["type"].as_str() == Some("GENERIC") {
                 let _ = open_calls.pop_front();
@@ -3168,7 +3188,7 @@ pub(super) fn discover_agy_bg_from_steps(st: &mut State, steps: &[Value]) -> boo
                     && call.as_ref().is_none_or(|(n, _)| is_agy_bg_tool(n))
                 {
                     if let Some(parsed) = parse_agy_bg_task(step["content"].as_str().unwrap_or("")) {
-                        if !st.agy.bg_tasks.iter().any(|b| b.id == parsed.id) {
+                        if !agy.bg_tasks.iter().any(|b| b.id == parsed.id) {
                             let call_name = call.as_ref().map(|(n, _)| n.clone());
                             let call_args = call.as_ref().map(|(_, a)| a.clone());
                             let (kind, is_daemon, timer_cond, desc) = match call {
@@ -3176,13 +3196,13 @@ pub(super) fn discover_agy_bg_from_steps(st: &mut State, steps: &[Value]) -> boo
                                 None => agy_bg_meta("", &Value::Null, &parsed.description),
                             };
                             let tc_id = take_agy_open_bg_call(
-                                &mut st.agy.open_bg_calls,
+                                &mut agy.open_bg_calls,
                                 Some(&st.tools),
                                 call_name.as_deref(),
                                 call_args.as_ref(),
                             );
                             if !is_daemon {
-                                st.agy.bg_tasks.push(AgyBgTask {
+                                agy.bg_tasks.push(AgyBgTask {
                                     id: parsed.id,
                                     kind,
                                     description: desc,
@@ -3208,13 +3228,18 @@ pub(super) fn discover_agy_bg_from_steps(st: &mut State, steps: &[Value]) -> boo
     added
 }
 
-pub(super) fn discover_agy_prompt_subagents(st: &mut State, steps: &[Value], brain_dir: &std::path::Path) -> bool {
+pub(super) fn discover_agy_prompt_subagents(
+    agy: &mut AgyState,
+    st: &State,
+    steps: &[Value],
+    brain_dir: &std::path::Path,
+) -> bool {
     let Some(parent_sid) = st.session_id.clone() else {
         return false;
     };
     let mut added = false;
-    let start = st.agy.prompt_discover_step.max(st.agy.pre_turn_steps);
-    let mut open_calls = st.agy.prompt_discover_open.clone();
+    let start = agy.prompt_discover_step.max(agy.pre_turn_steps);
+    let mut open_calls = agy.prompt_discover_open.clone();
     let mut all_settled = true;
     for (idx, step) in steps.iter().enumerate().skip(start) {
         if !agy_step_settled(step) {
@@ -3232,18 +3257,18 @@ pub(super) fn discover_agy_prompt_subagents(st: &mut State, steps: &[Value], bra
                     let name = tc["name"].as_str().unwrap_or("");
                     if name == "send_message" {
                         if let Some(recip) = agy_recipient(&tc["args"]) {
-                            let explicit = st.agy.send_baselines.remove(recip);
-                            if let Some((_, t)) = st.agy.carry.subs.iter_mut().find(|(id, _)| id == recip) {
+                            let explicit = agy.send_baselines.remove(recip);
+                            if let Some((_, t)) = agy.carry.subs.iter_mut().find(|(id, _)| id == recip) {
                                 if reopen_subagent_for_send(t, idx, explicit) {
                                     added = true;
                                 }
-                            } else if let Some(t) = st.agy.prompt_subs.get_mut(recip) {
+                            } else if let Some(t) = agy.prompt_subs.get_mut(recip) {
                                 if reopen_subagent_for_send(t, idx, explicit) {
                                     added = true;
                                 }
                             } else if add_subagent_to_map(
-                                &mut st.agy.prompt_sub_order,
-                                &mut st.agy.prompt_subs,
+                                &mut agy.prompt_sub_order,
+                                &mut agy.prompt_subs,
                                 brain_dir,
                                 &parent_sid,
                                 recip.to_string(),
@@ -3261,10 +3286,10 @@ pub(super) fn discover_agy_prompt_subagents(st: &mut State, steps: &[Value], bra
                 let content = step["content"].as_str().unwrap_or("");
                 if call.as_ref().is_none_or(|(n, a)| is_agy_spawn_tool(n, a)) {
                     for sub_id in extract_created_subagent_ids(content) {
-                        if !st.agy.carry.subs.iter().any(|(id, _)| id == &sub_id)
+                        if !agy.carry.subs.iter().any(|(id, _)| id == &sub_id)
                             && add_subagent_to_map(
-                                &mut st.agy.prompt_sub_order,
-                                &mut st.agy.prompt_subs,
+                                &mut agy.prompt_sub_order,
+                                &mut agy.prompt_subs,
                                 brain_dir,
                                 &parent_sid,
                                 sub_id.clone(),
@@ -3273,7 +3298,7 @@ pub(super) fn discover_agy_prompt_subagents(st: &mut State, steps: &[Value], bra
                         {
                             added = true;
                             bind_agy_pending_subagent_call(
-                                &mut st.agy.pending_calls,
+                                &mut agy.pending_calls,
                                 &sub_id,
                                 call.as_ref().map(|(n, _)| n.as_str()),
                                 call.as_ref().map(|(_, a)| a),
@@ -3285,14 +3310,15 @@ pub(super) fn discover_agy_prompt_subagents(st: &mut State, steps: &[Value], bra
             _ => {}
         }
         if all_settled {
-            st.agy.prompt_discover_step = idx + 1;
-            st.agy.prompt_discover_open = open_calls.clone();
+            agy.prompt_discover_step = idx + 1;
+            agy.prompt_discover_open = open_calls.clone();
         }
     }
     added
 }
 
 pub(super) fn poll_agy_prompt_bg_loaded(
+    agy: &mut AgyState,
     st: &mut State,
     em: &Emitter,
     brain_dir: &std::path::Path,
@@ -3301,32 +3327,32 @@ pub(super) fn poll_agy_prompt_bg_loaded(
     let Some(parent_sid) = st.session_id.clone() else {
         return;
     };
-    let steps = st.agy.parent_transcript.steps.clone();
-    let bg_added = discover_agy_bg_from_steps(st, &steps);
-    let sub_added = discover_agy_prompt_subagents(st, &steps, brain_dir);
+    let steps = agy.parent_transcript.steps.clone();
+    let bg_added = discover_agy_bg_from_steps(agy, st, &steps);
+    let sub_added = discover_agy_prompt_subagents(agy, st, &steps, brain_dir);
 
     let mut out = vec![];
     let mut sub_progressed = false;
     let stall_check = st.perm != "bypass";
-    for sub_id in st.agy.prompt_sub_order.clone() {
-        if let Some(tracker) = st.agy.prompt_subs.get_mut(&sub_id) {
+    for sub_id in agy.prompt_sub_order.clone() {
+        if let Some(tracker) = agy.prompt_subs.get_mut(&sub_id) {
             let preloaded = preloaded_subs.is_some_and(|set| set.contains(&sub_id));
             sub_progressed |= poll_agy_subagent_tracker(tracker, &sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
         }
     }
-    for (sub_id, tracker) in &mut st.agy.carry.subs {
+    for (sub_id, tracker) in &mut agy.carry.subs {
         let preloaded = preloaded_subs.is_some_and(|set| set.contains(sub_id));
         sub_progressed |= poll_agy_subagent_tracker(tracker, sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
     }
 
-    for (idx, step) in steps.iter().enumerate().skip(st.agy.pre_turn_steps) {
+    for (idx, step) in steps.iter().enumerate().skip(agy.pre_turn_steps) {
         if !is_agy_system(step) || step["status"].as_str() != Some("DONE") {
             continue;
         }
         let content = step["content"].as_str().unwrap_or("");
-        for sub_id in &st.agy.prompt_sub_order {
+        for sub_id in &agy.prompt_sub_order {
             if content.contains(&format!("sender={sub_id} ")) || content.contains(&format!("sender={sub_id}\n")) {
-                if let Some(tracker) = st.agy.prompt_subs.get_mut(sub_id) {
+                if let Some(tracker) = agy.prompt_subs.get_mut(sub_id) {
                     if !tracker.stopped {
                         tracker.done = true;
                     }
@@ -3337,7 +3363,7 @@ pub(super) fn poll_agy_prompt_bg_loaded(
                 }
             }
         }
-        for (sub_id, tracker) in &mut st.agy.carry.subs {
+        for (sub_id, tracker) in &mut agy.carry.subs {
             if content.contains(&format!("sender={sub_id} ")) || content.contains(&format!("sender={sub_id}\n")) {
                 if !tracker.stopped {
                     tracker.done = true;
@@ -3348,16 +3374,16 @@ pub(super) fn poll_agy_prompt_bg_loaded(
                 }
             }
         }
-        if st.agy.seen_system_steps.insert(idx) {
-            settle_bg_tasks_with_system(&mut st.agy.bg_tasks, idx, step, &mut out, true);
-            settle_bg_tasks_with_system(&mut st.agy.carry.bg_tasks, idx, step, &mut out, true);
+        if agy.seen_system_steps.insert(idx) {
+            settle_bg_tasks_with_system(&mut agy.bg_tasks, idx, step, &mut out, true);
+            settle_bg_tasks_with_system(&mut agy.carry.bg_tasks, idx, step, &mut out, true);
         }
     }
 
-    for sub_id in &st.agy.prompt_sub_order {
-        if let Some(tracker) = st.agy.prompt_subs.get_mut(sub_id) {
+    for sub_id in &agy.prompt_sub_order {
+        if let Some(tracker) = agy.prompt_subs.get_mut(sub_id) {
             if tracker.desc.is_empty() {
-                if let Some(c) = st.agy.pending_calls.values().find(|c| c.target_subagent.as_deref() == Some(sub_id.as_str())) {
+                if let Some(c) = agy.pending_calls.values().find(|c| c.target_subagent.as_deref() == Some(sub_id.as_str())) {
                     tracker.desc = c.desc.clone();
                 }
             }
@@ -3369,9 +3395,9 @@ pub(super) fn poll_agy_prompt_bg_loaded(
             sync_agy_subagent_meta(em, sub_id, tracker);
         }
     }
-    for (sub_id, tracker) in &mut st.agy.carry.subs {
+    for (sub_id, tracker) in &mut agy.carry.subs {
         if tracker.desc.is_empty() {
-            if let Some(c) = st.agy.carry.calls.values().find(|c| c.target_subagent.as_deref() == Some(sub_id.as_str())) {
+            if let Some(c) = agy.carry.calls.values().find(|c| c.target_subagent.as_deref() == Some(sub_id.as_str())) {
                 tracker.desc = c.desc.clone();
             }
         }
@@ -3384,18 +3410,18 @@ pub(super) fn poll_agy_prompt_bg_loaded(
     }
 
     flush_ready_calls_with(
-        &st.agy.prompt_sub_order,
-        |sid| st.agy.prompt_subs.get(sid),
-        &mut st.agy.pending_calls,
+        &agy.prompt_sub_order,
+        |sid| agy.prompt_subs.get(sid),
+        &mut agy.pending_calls,
         &mut out,
         false,
     );
-    if !st.agy.carry.calls.is_empty() {
-        let carry_order: Vec<String> = st.agy.carry.subs.iter().map(|(id, _)| id.clone()).collect();
+    if !agy.carry.calls.is_empty() {
+        let carry_order: Vec<String> = agy.carry.subs.iter().map(|(id, _)| id.clone()).collect();
         flush_ready_calls_with(
             &carry_order,
-            |sid| st.agy.carry.subs.iter().find(|(id, _)| id == sid).map(|(_, t)| t),
-            &mut st.agy.carry.calls,
+            |sid| agy.carry.subs.iter().find(|(id, _)| id == sid).map(|(_, t)| t),
+            &mut agy.carry.calls,
             &mut out,
             false,
         );
@@ -3407,53 +3433,59 @@ pub(super) fn poll_agy_prompt_bg_loaded(
                 if let Some(t) = st.tools.get_mut(id) {
                     t.done = true;
                 }
-                st.agy.open_bg_calls.retain(|(x, _)| x != id);
+                agy.open_bg_calls.retain(|(x, _)| x != id);
             }
             em.event(body);
         }
-        st.agy.carry.bg_tasks.retain(|b| !b.done);
-        em.background_tasks(current_agy_tasks(st));
+        agy.carry.bg_tasks.retain(|b| !b.done);
+        em.background_tasks(current_agy_tasks(agy));
     }
 }
 
-pub(super) fn apply_agy_prompt_bg_batch(st: &mut State, em: &Emitter, batch: AgyRefreshBatch) -> bool {
-    if !st.prompting || st.agy.watch.is_some() || st.agy.prompt_gen != batch.prompt_gen {
+pub(super) fn apply_agy_prompt_bg_batch(
+    agy: &mut AgyState,
+    st: &mut State,
+    em: &Emitter,
+    batch: AgyRefreshBatch,
+) -> bool {
+    if !st.prompting || agy.watch.is_some() || agy.prompt_gen != batch.prompt_gen {
         return false;
     }
     let now = tokio::time::Instant::now();
-    st.agy.parent_transcript.apply_delta(batch.parent, now);
+    agy.parent_transcript.apply_delta(batch.parent, now);
     let mut preloaded_subs = HashSet::new();
     for (sub_id, delta) in batch.subs {
-        if let Some(tracker) = st.agy.prompt_subs.get_mut(&sub_id) {
+        if let Some(tracker) = agy.prompt_subs.get_mut(&sub_id) {
             if tracker.transcript.apply_delta_checked(delta, now).1 {
                 preloaded_subs.insert(sub_id);
             }
-        } else if let Some((_, tracker)) = st.agy.carry.subs.iter_mut().find(|(id, _)| id == &sub_id) {
+        } else if let Some((_, tracker)) = agy.carry.subs.iter_mut().find(|(id, _)| id == &sub_id) {
             if tracker.transcript.apply_delta_checked(delta, now).1 {
                 preloaded_subs.insert(sub_id);
             }
         }
     }
-    poll_agy_prompt_bg_loaded(st, em, &batch.brain_dir, Some(&preloaded_subs));
+    poll_agy_prompt_bg_loaded(agy, st, em, &batch.brain_dir, Some(&preloaded_subs));
     true
 }
 
 pub(super) fn apply_agy_watch_batch(
+    agy: &mut AgyState,
     st: &mut State,
     spec: &StartSpec,
     em: &Emitter,
     batch: AgyRefreshBatch,
 ) -> (bool, Option<Value>) {
-    if st.agy.watch.is_none()
-        || st.agy.prompt_gen != batch.prompt_gen
-        || st.agy.watch_gen != batch.watch_gen
+    if agy.watch.is_none()
+        || agy.prompt_gen != batch.prompt_gen
+        || agy.watch_gen != batch.watch_gen
     {
         return (false, None);
     }
     let now = tokio::time::Instant::now();
     let mut preloaded_subs = HashSet::new();
     let preloaded_parent = {
-        let Some(watch) = st.agy.watch.as_mut() else {
+        let Some(watch) = agy.watch.as_mut() else {
             return (false, None);
         };
         let (_, parent_ok) = watch.parent.apply_delta_checked(batch.parent, now);
@@ -3466,92 +3498,95 @@ pub(super) fn apply_agy_watch_batch(
         }
         parent_ok
     };
-    let req = poll_agy_watch_with_cache(st, spec, em, preloaded_parent, Some(&preloaded_subs));
+    let req = poll_agy_watch_with_cache(agy, st, spec, em, preloaded_parent, Some(&preloaded_subs));
     (true, req)
 }
 
 pub(super) fn apply_agy_idle_batch(
+    agy: &mut AgyState,
     st: &mut State,
     spec: &StartSpec,
     em: &Emitter,
     batch: AgyRefreshBatch,
 ) -> Option<Value> {
-    if !st.agy.enabled
+    if !agy.enabled
         || st.prompting
         || st.loading
-        || st.agy.watch.is_some()
+        || agy.watch.is_some()
         || !st.queue.is_empty()
-        || st.agy.prompt_gen != batch.prompt_gen
-        || st.agy.watch_gen != batch.watch_gen
+        || agy.prompt_gen != batch.prompt_gen
+        || agy.watch_gen != batch.watch_gen
         || st.pending.values().any(|p| {
             matches!(
                 p,
-                Pending::AgyResume | Pending::Session | Pending::Load | Pending::Resume | Pending::Prompt
+                Pending::PostWatchSync | Pending::Session | Pending::Load | Pending::Resume | Pending::Prompt
             )
         })
     {
         return None;
     }
     let now = tokio::time::Instant::now();
-    let changed = st.agy.parent_transcript.apply_delta(batch.parent, now);
-    poll_agy_idle_transcript_with_change(st, spec, em, &batch.brain_dir, changed)
+    let changed = agy.parent_transcript.apply_delta(batch.parent, now);
+    poll_agy_idle_transcript_with_change(agy, st, spec, em, &batch.brain_dir, changed)
 }
 
-pub(super) fn poll_agy_prompt_bg(st: &mut State, em: &Emitter) {
+pub(super) fn poll_agy_prompt_bg(agy: &mut AgyState, st: &mut State, em: &Emitter) {
     let Some(sid) = st.session_id.as_deref() else {
         return;
     };
     let dir = agy_brain_dir();
-    let _ = st.agy.parent_transcript.refresh(&dir, sid);
-    poll_agy_prompt_bg_loaded(st, em, &dir, None);
+    let _ = agy.parent_transcript.refresh(&dir, sid);
+    poll_agy_prompt_bg_loaded(agy, st, em, &dir, None);
 }
 
-pub(super) fn settle_agy_prompt_bg(st: &mut State, em: &Emitter) {
-    settle_agy_prompt_bg_with_dir(st, em, &agy_brain_dir());
+pub(super) fn settle_agy_prompt_bg(agy: &mut AgyState, st: &mut State, em: &Emitter) {
+    settle_agy_prompt_bg_with_dir(agy, st, em, &agy_brain_dir());
 }
 
-pub(super) fn settle_agy_prompt_bg_with_dir(st: &mut State, em: &Emitter, brain_dir: &std::path::Path) {
+pub(super) fn settle_agy_prompt_bg_with_dir(
+    agy: &mut AgyState,
+    st: &mut State,
+    em: &Emitter,
+    brain_dir: &std::path::Path,
+) {
     let Some(sid) = st.session_id.as_deref() else {
         return;
     };
-    let _ = st.agy.parent_transcript.refresh(brain_dir, sid);
-    poll_agy_prompt_bg_loaded(st, em, brain_dir, None);
-    st.agy.carry.bg_tasks.retain(|b| !b.done);
-    em.background_tasks(current_agy_tasks(st));
+    let _ = agy.parent_transcript.refresh(brain_dir, sid);
+    poll_agy_prompt_bg_loaded(agy, st, em, brain_dir, None);
+    agy.carry.bg_tasks.retain(|b| !b.done);
+    em.background_tasks(current_agy_tasks(agy));
 }
 
 pub(super) fn agy_needs_watch_after_prompt(
-    st: &mut State,
+    agy: &mut AgyState,
     steps: &[Value],
     meta_err: bool,
     limit_left: bool,
     cancelled: bool,
 ) -> bool {
-    let wake_from = st.agy.wake_from;
-    st.agy.carry.subs.retain(|(_, t)| !t.done || (!t.stopped && !agy_step_handled_before(steps, t.reported_at_step, wake_from)));
-    st.agy
-        .carry
+    let wake_from = agy.wake_from;
+    agy.carry.subs.retain(|(_, t)| !t.done || (!t.stopped && !agy_step_handled_before(steps, t.reported_at_step, wake_from)));
+    agy.carry
         .bg_tasks
         .retain(|b| !b.done || (!b.is_daemon && b.timer_cond.is_none() && !agy_step_handled_before(steps, b.reported_at_step, wake_from)));
-    if !st.agy.carry.is_empty() {
+    if !agy.carry.is_empty() {
         return true;
     }
     if meta_err || limit_left || cancelled {
         return false;
     }
-    if !st.agy.pending_calls.is_empty() || !st.agy.open_bg_calls.is_empty() {
+    if !agy.pending_calls.is_empty() || !agy.open_bg_calls.is_empty() {
         return true;
     }
-    if st
-        .agy
+    if agy
         .prompt_subs
         .values()
         .any(|t| !t.done || (!t.stopped && !agy_step_handled_before(steps, t.reported_at_step, wake_from)))
     {
         return true;
     }
-    if st
-        .agy
+    if agy
         .bg_tasks
         .iter()
         .any(|b| !b.is_daemon && (!b.done || (b.timer_cond.is_none() && !agy_step_handled_before(steps, b.reported_at_step, wake_from))))
@@ -3561,26 +3596,25 @@ pub(super) fn agy_needs_watch_after_prompt(
     if steps.iter().skip(wake_from).any(is_agy_wakeup) {
         return true;
     }
-    let mut stopped_subs: HashSet<String> = st
-        .agy
+    let mut stopped_subs: HashSet<String> = agy
         .prompt_subs
         .iter()
         .filter(|(_, t)| t.stopped)
         .map(|(id, _)| id.clone())
         .collect();
-    for (id, t) in &st.agy.carry.subs {
+    for (id, t) in &agy.carry.subs {
         if t.stopped {
             stopped_subs.insert(id.clone());
         }
     }
-    has_pending_agy_async_steps_with_stopped(steps, st.agy.pre_turn_steps, &stopped_subs)
+    has_pending_agy_async_steps_with_stopped(steps, agy.pre_turn_steps, &stopped_subs)
 }
 
 pub(super) fn agy_resume_req(watch: &AgyWatch, spec: &StartSpec, next_id: &mut u64, pending: &mut HashMap<u64, Pending>) -> Value {
     // agy only marks steps it streamed as seen; resuming moves that mark past the wakeup turn, so the
     // next prompt doesn't replay it (session/resume sends no history)
     *next_id += 1;
-    pending.insert(*next_id, Pending::AgyResume);
+    pending.insert(*next_id, Pending::PostWatchSync);
     json!({
         "jsonrpc": "2.0",
         "id": *next_id,
@@ -3589,13 +3623,13 @@ pub(super) fn agy_resume_req(watch: &AgyWatch, spec: &StartSpec, next_id: &mut u
     })
 }
 
-pub(super) fn remember_agy_wake_progress(st: &mut State, watch: &AgyWatch) {
-    st.agy.wake_from = st.agy.wake_from.max(watch.wake_from).max(watch.emitted_until);
-    st.agy.last_streamed_steps = st.agy.last_streamed_steps.max(watch.prompt_flushed_until);
-    st.agy.pending_flush = watch.pending_flush.clone();
+pub(super) fn remember_agy_wake_progress(agy: &mut AgyState, watch: &AgyWatch) {
+    agy.wake_from = agy.wake_from.max(watch.wake_from).max(watch.emitted_until);
+    agy.last_streamed_steps = agy.last_streamed_steps.max(watch.prompt_flushed_until);
+    agy.pending_flush = watch.pending_flush.clone();
     if watch.grace_expired {
         if let Some(wi) = watch.wakeup_msg_idx {
-            st.agy.wake_from = st.agy.wake_from.max(wi + 1);
+            agy.wake_from = agy.wake_from.max(wi + 1);
         }
     }
 }
@@ -3605,19 +3639,20 @@ pub(super) fn agy_wake_end(watch: &AgyWatch) -> EventBody {
     EventBody::TurnEnd { stop_reason: Some(reason.into()), model: None }
 }
 
-pub(super) fn poll_agy_watch(st: &mut State, spec: &StartSpec, em: &Emitter) -> Option<Value> {
-    poll_agy_watch_with_cache(st, spec, em, false, None)
+pub(super) fn poll_agy_watch(agy: &mut AgyState, st: &mut State, spec: &StartSpec, em: &Emitter) -> Option<Value> {
+    poll_agy_watch_with_cache(agy, st, spec, em, false, None)
 }
 
 pub(super) fn poll_agy_watch_with_cache(
+    agy: &mut AgyState,
     st: &mut State,
     spec: &StartSpec,
     em: &Emitter,
     preloaded_parent: bool,
     preloaded_subs: Option<&HashSet<String>>,
 ) -> Option<Value> {
-    let mut watch = st.agy.watch.take()?;
-    if !st.perms.is_empty() || !st.cursor.asks.is_empty() || !st.elicits.is_empty() {
+    let mut watch = agy.watch.take()?;
+    if !st.perms.is_empty() || !st.elicits.is_empty() {
         watch.started_at = tokio::time::Instant::now();
         watch.all_subagents_done_at = None;
         if watch.wakeup_seen_at.is_some() {
@@ -3626,39 +3661,36 @@ pub(super) fn poll_agy_watch_with_cache(
         watch.reopened |= watch.detached;
     }
     let step = step_agy_watch_with_cache(&mut watch, spec, em, &mut st.next_id, &mut st.pending, preloaded_parent, preloaded_subs);
-    mark_watch_settled(st, Some(spec), em, &mut watch);
+    mark_watch_settled(agy, st, Some(spec), em, &mut watch);
     match step {
         AgyStep::Wait => {
-            st.agy.watch = Some(watch);
+            agy.watch = Some(watch);
             None
         }
         AgyStep::CycleEnd => {
-            remember_agy_wake_progress(st, &watch);
+            remember_agy_wake_progress(agy, &watch);
             if watch.reopened {
                 watch.reopened = false;
-                st.end_subagents();
                 if st.queue.is_empty() {
                     em.event(agy_wake_end(&watch));
                 }
             }
             watch.wake = false;
             watch.wake_failed = false;
-            st.agy.watch = Some(watch);
+            agy.watch = Some(watch);
             None
         }
         AgyStep::Done(req) => {
-            remember_agy_wake_progress(st, &watch);
-            st.agy.preserve_parent_from(&mut watch);
+            remember_agy_wake_progress(agy, &watch);
+            agy.preserve_parent_from(&mut watch);
             // A queued prompt can start before the resume RPC is acknowledged or after it fails.
-            st.agy.carry.unresumed_items.append(&mut watch.unresumed_items);
+            agy.carry.unresumed_items.append(&mut watch.unresumed_items);
             if !watch.detached {
                 st.prompting = false;
-                st.end_subagents();
                 if st.queue.is_empty() {
                     em.event(EventBody::TurnEnd { stop_reason: watch.stop_reason, model: None });
                 }
             } else if watch.reopened {
-                st.end_subagents();
                 if st.queue.is_empty() {
                     em.event(agy_wake_end(&watch));
                 }
@@ -3672,20 +3704,21 @@ pub(super) fn poll_agy_watch_with_cache(
 /// detached cron wakeups, late daemon exit wakeups, or delayed replies on agy 1.5.7.
 #[cfg(test)]
 pub(super) fn poll_agy_idle_transcript(
+    agy: &mut AgyState,
     st: &mut State,
     spec: &StartSpec,
     em: &Emitter,
     brain_dir: impl FnOnce() -> PathBuf,
 ) -> Option<Value> {
-    if !st.agy.enabled
+    if !agy.enabled
         || st.prompting
         || st.loading
-        || st.agy.watch.is_some()
+        || agy.watch.is_some()
         || !st.queue.is_empty()
         || st.pending.values().any(|p| {
             matches!(
                 p,
-                Pending::AgyResume | Pending::Session | Pending::Load | Pending::Resume | Pending::Prompt
+                Pending::PostWatchSync | Pending::Session | Pending::Load | Pending::Resume | Pending::Prompt
             )
         })
     {
@@ -3693,55 +3726,56 @@ pub(super) fn poll_agy_idle_transcript(
     }
     let sid = st.session_id.as_deref()?;
     let dir = brain_dir();
-    let changed = st.agy.parent_transcript.has_changed(&dir, sid);
-    let flush_expired = st
-        .agy.pending_flush
+    let changed = agy.parent_transcript.has_changed(&dir, sid);
+    let flush_expired = agy
+        .pending_flush
         .as_ref()
         .is_some_and(|pf| pf.finished_at.elapsed() >= AGY_PROMPT_FLUSH_GRACE);
     if !changed && !flush_expired {
         return None;
     }
     if changed {
-        let _ = st.agy.parent_transcript.refresh(&dir, sid);
+        let _ = agy.parent_transcript.refresh(&dir, sid);
     }
-    poll_agy_idle_transcript_with_change(st, spec, em, &dir, changed)
+    poll_agy_idle_transcript_with_change(agy, st, spec, em, &dir, changed)
 }
 
 pub(super) fn poll_agy_idle_transcript_with_change(
+    agy: &mut AgyState,
     st: &mut State,
     spec: &StartSpec,
     em: &Emitter,
     dir: &std::path::Path,
     changed: bool,
 ) -> Option<Value> {
-    if !st.agy.enabled
+    if !agy.enabled
         || st.prompting
         || st.loading
-        || st.agy.watch.is_some()
+        || agy.watch.is_some()
         || !st.queue.is_empty()
         || st.pending.values().any(|p| {
             matches!(
                 p,
-                Pending::AgyResume | Pending::Session | Pending::Load | Pending::Resume | Pending::Prompt
+                Pending::PostWatchSync | Pending::Session | Pending::Load | Pending::Resume | Pending::Prompt
             )
         })
     {
         return None;
     }
     let sid = st.session_id.as_deref()?;
-    let flush_expired = st
-        .agy.pending_flush
+    let flush_expired = agy
+        .pending_flush
         .as_ref()
         .is_some_and(|pf| pf.finished_at.elapsed() >= AGY_PROMPT_FLUSH_GRACE);
     if !changed && !flush_expired {
         return None;
     }
-    let steps = st.agy.parent_transcript.steps.clone();
+    let steps = agy.parent_transcript.steps.clone();
     let (waiting, late_usage) = reconcile_agy_prompt_flush(
-        &mut st.agy.pending_flush,
+        &mut agy.pending_flush,
         &steps,
-        &mut st.agy.wake_from,
-        Some(&mut st.agy.last_streamed_steps),
+        &mut agy.wake_from,
+        Some(&mut agy.last_streamed_steps),
     );
     if let Some(usage) = late_usage {
         em.event(EventBody::Usage { usage });
@@ -3749,7 +3783,7 @@ pub(super) fn poll_agy_idle_transcript_with_change(
     if waiting {
         return None;
     }
-    let tail = steps.get(st.agy.wake_from..)?;
+    let tail = steps.get(agy.wake_from..)?;
     let has_activity = tail.iter().any(|s| {
         s["type"].as_str() == Some("PLANNER_RESPONSE")
             || (is_agy_wakeup(s) && s["status"].as_str() == Some("DONE") && !is_agy_low_priority_system(s))
@@ -3760,24 +3794,24 @@ pub(super) fn poll_agy_idle_transcript_with_change(
     let mut watch = AgyWatch::new(
         sid.to_string(),
         dir.to_path_buf(),
-        st.agy.wake_from,
-        st.agy.wake_from,
+        agy.wake_from,
+        agy.wake_from,
         None,
-        std::mem::take(&mut st.agy.pending_calls),
-        std::mem::take(&mut st.agy.send_baselines),
+        std::mem::take(&mut agy.pending_calls),
+        std::mem::take(&mut agy.send_baselines),
         st.perm != "bypass",
     )
-    .with_open_bg_calls(std::mem::take(&mut st.agy.open_bg_calls))
-    .with_pending_flush(st.agy.pending_flush.take())
-    .with_parent_transcript(st.agy.parent_transcript.clone());
-    watch.adopt(std::mem::take(&mut st.agy.carry));
+    .with_open_bg_calls(std::mem::take(&mut agy.open_bg_calls))
+    .with_pending_flush(agy.pending_flush.take())
+    .with_parent_transcript(agy.parent_transcript.clone());
+    watch.adopt(std::mem::take(&mut agy.carry));
     watch.adopt_bg(
-        std::mem::take(&mut st.agy.bg_tasks),
-        std::mem::take(&mut st.agy.seen_system_steps),
+        std::mem::take(&mut agy.bg_tasks),
+        std::mem::take(&mut agy.seen_system_steps),
     );
     watch.detached = true;
-    st.agy.install_watch(watch);
-    poll_agy_watch_with_cache(st, spec, em, true, None)
+    agy.install_watch(watch);
+    poll_agy_watch_with_cache(agy, st, spec, em, true, None)
 }
 
 /// Advance the Antigravity subagent + background-task + parent-wakeup watch by one tick
@@ -4473,3 +4507,1006 @@ pub(super) fn read_agy_subagent_log_in(
         source,
     })
 }
+
+/// Google Antigravity (`agy acp`) ACP dialect with non-blocking dual timers and `spawn_blocking`
+/// transcript refresh handle.
+pub struct AntigravityDialect {
+    pub(super) state: AgyState,
+    tick: Option<tokio::time::Interval>,
+    idle_tick: Option<tokio::time::Interval>,
+    refresh: Option<tokio::task::JoinHandle<AgyRefreshBatch>>,
+}
+
+impl Default for AntigravityDialect {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AntigravityDialect {
+    pub fn new() -> Self {
+        Self {
+            state: AgyState {
+                enabled: true,
+                ..Default::default()
+            },
+            tick: None,
+            idle_tick: None,
+            refresh: None,
+        }
+    }
+}
+
+impl super::dialect::AcpDialect for AntigravityDialect {
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    #[cfg(test)]
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn build_args(&self, spec: &StartSpec) -> Vec<String> {
+        let mut a = vec![self.acp_arg().to_string()];
+        // Allow-all: agy never sends its subagents' approval requests over ACP, so only this flag lets them run commands
+        if spec.permission_mode == "bypass" {
+            a.push("--dangerously-skip-permissions".into());
+        }
+        a.extend(spec.extra_args.iter().cloned());
+        a
+    }
+
+    fn display_name<'a>(&self, _spec: &'a StartSpec) -> &'a str {
+        "antigravity"
+    }
+
+    fn init_state(&mut self, st: &mut State, spec: &StartSpec) {
+        st.native_modes = true;
+        self.state.enabled = true;
+        self.state.effort = spec.effort.clone().filter(|e| !e.is_empty());
+    }
+
+    fn client_capabilities(&self) -> Value {
+        json!({
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            "elicitation": {"form": {}}
+        })
+    }
+
+    fn can_start_prompt(&self, st: &State) -> bool {
+        !st.pending.values().any(|p| matches!(p, Pending::PostWatchSync))
+            && self.state.watch.as_ref().is_none_or(|watch| !watch.reopened)
+    }
+
+    fn can_enqueue_steer(&self, _st: &State) -> bool {
+        self.state.compact.is_none()
+    }
+
+    fn drain_outbound(&mut self, st: &mut State) -> Vec<Value> {
+        next_effort(&mut self.state, st).into_iter().collect()
+    }
+
+    fn poll_background(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+    ) -> std::task::Poll<super::dialect::DialectBackgroundResult> {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::Poll;
+
+        loop {
+            if let Some(handle) = self.refresh.as_mut() {
+                match Pin::new(handle).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(res) => {
+                        self.refresh = None;
+                        if let Ok(batch) = res {
+                            if st.session_id.as_deref() == Some(batch.parent_sid.as_str()) {
+                                let mut out = super::dialect::DialectBackgroundResult::default();
+                                match batch.kind {
+                                    AgyRefreshKind::Watch => {
+                                        let (applied, req) = apply_agy_watch_batch(
+                                            &mut self.state,
+                                            st,
+                                            spec,
+                                            em,
+                                            batch,
+                                        );
+                                        if applied {
+                                            if let Some(m) = req {
+                                                out.outbound.push(m);
+                                            }
+                                            out.drain_prompt = true;
+                                        }
+                                    }
+                                    AgyRefreshKind::PromptBg => {
+                                        if apply_agy_prompt_bg_batch(&mut self.state, st, em, batch) {
+                                            out.drain_prompt = true;
+                                        }
+                                    }
+                                    AgyRefreshKind::Idle => {
+                                        if let Some(m) = apply_agy_idle_batch(
+                                            &mut self.state,
+                                            st,
+                                            spec,
+                                            em,
+                                            batch,
+                                        ) {
+                                            out.outbound.push(m);
+                                        }
+                                    }
+                                }
+                                if !out.outbound.is_empty() || out.drain_prompt {
+                                    return Poll::Ready(out);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let active_watch = self.state.watch.is_some()
+                || (self.state.enabled
+                    && st.prompting
+                    && (!self.state.open_bg_calls.is_empty()
+                        || !self.state.bg_tasks.is_empty()
+                        || !self.state.carry.bg_tasks.is_empty()
+                        || !self.state.pending_calls.is_empty()
+                        || !self.state.prompt_subs.is_empty()
+                        || !self.state.carry.subs.is_empty()));
+            if active_watch {
+                let tick = self.tick.get_or_insert_with(|| {
+                    let mut iv = tokio::time::interval(std::time::Duration::from_millis(250));
+                    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    iv
+                });
+                if tick.poll_tick(cx).is_ready() {
+                    if let Some(req) = snapshot_agy_refresh(&self.state, st, false) {
+                        self.refresh = Some(tokio::task::spawn_blocking(move || run_agy_refresh(req)));
+                        continue;
+                    } else if self.state.watch.is_some() {
+                        let mut out = super::dialect::DialectBackgroundResult {
+                            outbound: vec![],
+                            drain_prompt: true,
+                        };
+                        if let Some(m) = poll_agy_watch(&mut self.state, st, spec, em) {
+                            out.outbound.push(m);
+                        }
+                        return Poll::Ready(out);
+                    }
+                    continue;
+                }
+            }
+
+            let idle_watch = self.state.enabled
+                && st.session_id.is_some()
+                && !st.loading
+                && !st.prompting
+                && self.state.watch.is_none()
+                && st.queue.is_empty();
+            if idle_watch {
+                let idle_tick = self.idle_tick.get_or_insert_with(|| {
+                    let mut iv = tokio::time::interval(std::time::Duration::from_millis(500));
+                    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    iv
+                });
+                if idle_tick.poll_tick(cx).is_ready() {
+                    if let Some(req) = snapshot_agy_refresh(&self.state, st, true) {
+                        self.refresh = Some(tokio::task::spawn_blocking(move || run_agy_refresh(req)));
+                        continue;
+                    }
+                    continue;
+                }
+            }
+
+            return Poll::Pending;
+        }
+    }
+
+    fn supports_mid_turn_steer(&self, _st: &State, _prompt: &crate::adapters::Prompt) -> bool {
+        true
+    }
+
+    fn send_mid_turn_steer(
+        &mut self,
+        st: &mut State,
+        em: &Emitter,
+        sid: String,
+        seq: u64,
+        next: crate::adapters::Prompt,
+    ) -> Option<Value> {
+        // Concurrent `session/prompt`: Antigravity yields the earlier prompt and transfers live
+        // turn ownership without cancelling running tools. Do NOT reset active turn / AgyWatch / background tracking.
+        let blocks = super::build_prompt_blocks(st, em, &next, false);
+        let req = st.req(
+            Pending::Prompt,
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": blocks}),
+        );
+        st.concurrent_prompts.insert(st.next_id, (seq, next));
+        Some(req)
+    }
+
+    fn on_prepare_prompt(
+        &mut self,
+        st: &mut State,
+        em: &Emitter,
+        p: &crate::adapters::Prompt,
+        brain_dir_override: Option<&std::path::Path>,
+    ) -> Option<Value> {
+        self.state.prompt_gen = self.state.prompt_gen.wrapping_add(1);
+        self.state.last_reply.clear();
+        self.state.compact = None;
+        self.state.pending_calls.clear();
+        self.state.send_baselines.clear();
+        self.state.prompt_subs.clear();
+        self.state.prompt_sub_order.clear();
+        self.state.prompt_discover_open.clear();
+        self.state.open_bg_calls.clear();
+        self.state.bg_tasks.clear();
+        self.state.seen_system_steps.clear();
+        // The watch can't run during a prompt (the parent's own steps would look like a wakeup): its running subagents
+        // wait in carry for this prompt's watch. A report arriving meanwhile is handed to this turn by agy itself
+        carry_agy_watch(&mut self.state, st, em);
+        if self.state.enabled {
+            st.tools.retain(|_, tool| !tool.detached_watch);
+        }
+        self.state.replay_hidden.clear();
+        let unresumed = std::mem::take(&mut self.state.carry.unresumed_items);
+        let default_dir = (self.state.enabled && brain_dir_override.is_none()).then(agy_brain_dir);
+        let brain_dir = brain_dir_override.or(default_dir.as_deref());
+        let pre_steps = match (st.session_id.as_deref(), brain_dir) {
+            (Some(sid), Some(dir)) if self.state.enabled => {
+                self.state.parent_transcript.refresh(dir, sid)
+            }
+            _ => std::sync::Arc::new(vec![]),
+        };
+        let pre_turn_steps = if self.state.enabled
+            && (self.state.parent_transcript.seeded
+                || (self.state.parent_transcript.stamp.is_none() && pre_steps.is_empty()))
+        {
+            // Transient read error on a baseline-seeded or unloaded transcript: keep known watermark instead of rewinding to 0.
+            self.state.wake_from.max(pre_steps.len())
+        } else {
+            pre_steps.len()
+        };
+        self.state.pre_turn_steps = pre_turn_steps;
+        self.state.prompt_discover_step = pre_turn_steps;
+        self.state.wake_from = pre_turn_steps;
+        if let Some(mut pf) = self.state.pending_flush.take() {
+            if let Some(usage) = flush_agy_pending_usage(&mut pf, &pre_steps, pre_steps.len()) {
+                em.event(EventBody::Usage { usage });
+            }
+        }
+        self.state.replay = if self.state.enabled {
+            let history = if self.state.last_streamed_steps < pre_steps.len() {
+                extract_agy_history(&pre_steps[self.state.last_streamed_steps..])
+            } else {
+                vec![]
+            };
+            AgyReplayGuard::new(&p.text, unresumed, history)
+        } else {
+            None
+        };
+        if self.state.enabled && st.compact_manual && !pre_steps.is_empty() {
+            let pre_tokens = agy_last_step_tokens(&pre_steps).or(self.state.context_tokens);
+            self.state.compact = Some(AgyCompact {
+                started: now_ms(),
+                pre_tokens,
+            });
+            em.event(EventBody::Compact {
+                phase: "start".into(),
+                trigger: Some("manual".into()),
+                pre_tokens: None,
+                post_tokens: None,
+                duration_ms: None,
+            });
+        }
+        None
+    }
+
+    fn handle_set_model(&mut self, st: &mut State, model: String) -> Option<Value> {
+        if let Some(opt) = self.state.models.iter().find(|m| m.id == model) {
+            if self
+                .state
+                .effort
+                .as_deref()
+                .is_some_and(|e| !opt.efforts.iter().any(|l| l == e))
+            {
+                self.state.effort = None;
+            }
+        }
+        if st.session_id.is_some() {
+            super::request_model_with_dialect(st, self, model)
+        } else {
+            st.want_model = Some(model);
+            None
+        }
+    }
+
+    fn on_before_set_model(&mut self) {
+        // Clear the previous model's thinking levels so next_effort waits for the new model's configOptions
+        self.state.thought_levels.clear();
+        self.state.thought_current = None;
+    }
+
+    fn on_set_effort(&mut self, st: &mut State, effort: String) -> Option<Value> {
+        if effort.is_empty() {
+            // Back to "default": clear the override and reset the current model once if it offers a default level
+            self.state.effort = None;
+            reset_effort_to_default(&mut self.state, st)
+        } else {
+            self.state.effort = Some(effort);
+            next_effort(&mut self.state, st)
+        }
+    }
+
+    fn map_native_mode(&self, perm: &str) -> &'static str {
+        antigravity_mode(perm)
+    }
+
+    fn open_session_request(&mut self, st: &mut State, spec: &StartSpec, em: &Emitter) -> Value {
+        let mcp = self.filter_mcp_servers(st, spec, em);
+        match &spec.resume {
+            Some(sid) if self.state.enabled && !spec.replay && st.can_resume => {
+                super::resume_session(st, spec, mcp, sid)
+            }
+            Some(sid) => super::load_session(st, spec, mcp, sid),
+            None => super::new_session(st, spec, mcp),
+        }
+    }
+
+    fn on_interrupt_prepare(
+        &mut self,
+        _st: &mut State,
+        _em: &Emitter,
+    ) -> super::dialect::DialectInterruptEffect {
+        let watch_reopened = self.state.watch.as_ref().is_some_and(|w| w.reopened);
+        super::dialect::DialectInterruptEffect {
+            outbound: vec![],
+            had_active_state: watch_reopened,
+            had_clearing_steer: false,
+            emitted_turn_end: false,
+        }
+    }
+
+    fn on_interrupt_finish(&mut self, st: &mut State, em: &Emitter) {
+        // The watch's turn is only open while the parent's wakeup runs. Interrupting that stops the parent;
+        // subagents still running stay background tasks (stopped one by one from the list)
+        if self.state.watch.as_ref().is_some_and(|w| w.reopened) {
+            carry_agy_watch(&mut self.state, st, em);
+            if let Some(sid) = st.session_id.as_deref() {
+                let dir = agy_brain_dir();
+                self.state.parent_transcript.seed_stamp(&dir, sid);
+                self.state.wake_from = self.state.wake_from.max(count_agy_transcript_steps(&dir, sid));
+            }
+            self.state.pending_flush = None;
+            st.prompting = false;
+            let keep_watch = !self.state.carry.is_empty() && st.session_id.is_some();
+            if keep_watch {
+                if let Some(sid) = st.session_id.clone() {
+                    let steps = self.state.wake_from;
+                    let mut w = AgyWatch::new(
+                        sid,
+                        agy_brain_dir(),
+                        steps,
+                        steps,
+                        None,
+                        HashMap::new(),
+                        HashMap::new(),
+                        st.perm != "bypass",
+                    );
+                    w.adopt(std::mem::take(&mut self.state.carry));
+                    w.detached = true;
+                    self.state.install_watch(w);
+                }
+            }
+            em.watch_active(keep_watch);
+            em.event(EventBody::TurnEnd {
+                stop_reason: Some("cancelled".into()),
+                model: None,
+            });
+        }
+    }
+
+    fn on_stop_task(&mut self, st: &mut State, em: &Emitter, task: &str) -> Option<Value> {
+        // Background task ids are subagent conversation ids
+        stop_agy_subagent(&mut self.state, st, em, task)
+    }
+
+    fn on_exit_cleanup(&mut self, _st: &mut State, em: &Emitter) {
+        drop_agy_watch(&mut self.state, em);
+    }
+
+    fn login_command(&self) -> &'static str {
+        "agy acp --login"
+    }
+
+    fn on_flush_segment(&mut self, _st: &mut State, seg: Seg, text: &mut String) -> bool {
+        if !self.state.enabled {
+            return true;
+        }
+        if let Some(guard) = self.state.replay.as_mut() {
+            match guard.consume_text(seg, text) {
+                AgyReplayAction::Drop => return false,
+                AgyReplayAction::StripPrefix(rest) => {
+                    self.state.replay = None;
+                    *text = rest;
+                }
+                AgyReplayAction::Pass => {
+                    self.state.replay = None;
+                }
+            }
+        }
+        true
+    }
+
+    fn on_agent_reply_flushed(&mut self, text: &str) {
+        self.state.last_reply = text.to_string();
+    }
+
+    fn on_user_chunk(&mut self, text: &str) {
+        if self.state.enabled {
+            if let Some(guard) = self.state.replay.as_mut() {
+                if guard.on_user_chunk(text) {
+                    self.state.replay = None;
+                }
+            }
+        }
+    }
+
+    fn on_chunk_delta(&mut self, seg: Seg, id: &str, buf: &str, em: &Emitter) -> bool {
+        if !self.state.enabled {
+            return true;
+        }
+        if let Some(guard) = self.state.replay.as_mut() {
+            guard.clear_user_buf();
+            if guard.might_match_prefix(seg, buf) {
+                return false;
+            }
+            // Diverged from pre-turn history: disarm guard and emit the buffered text as the first delta.
+            self.state.replay = None;
+            match seg {
+                Seg::Agent => em.event(EventBody::assistant_delta(id.to_string(), buf.to_string())),
+                Seg::Thought => em.event(EventBody::thinking_delta(id.to_string(), buf.to_string())),
+                Seg::User => {}
+            }
+            return false;
+        }
+        true
+    }
+
+    fn on_set_effort_error(&mut self, _st: &mut State, em: &Emitter, msg: String) {
+        self.state.effort = None;
+        self.state.thought_current = None;
+        em.event(EventBody::error_coded(
+            ErrorDetail::new("model.effortFailed").param("cause", msg.clone()),
+            format!("Failed to set thinking level: {msg}"),
+        ));
+    }
+
+    fn allow_implicit_auth_method(&self) -> bool {
+        false
+    }
+
+    fn on_session_result_ready(&mut self, st: &mut State, kind: Pending) {
+        if !self.state.enabled {
+            return;
+        }
+        if let Some(sid) = st.session_id.as_deref() {
+            let dir = agy_brain_dir();
+            self.state.parent_transcript.seed_stamp(&dir, sid);
+            self.state.wake_from = count_agy_transcript_steps(&dir, sid);
+        }
+        self.state.pending_flush = None;
+        if matches!(kind, Pending::Load | Pending::Resume) {
+            // Guard the first prompt after resume against any pre-turn history agy may still replay.
+            self.state.last_streamed_steps = 0;
+        }
+    }
+
+    fn on_session_models(
+        &mut self,
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        r: &Value,
+        _is_new: bool,
+        out: &mut Vec<Value>,
+    ) {
+        let models = antigravity_models(r);
+        read_thought_level(&mut self.state, r);
+        // Antigravity's currentModelId is a model+level variant
+        let current = super::config_params(r)
+            .and_then(|(m, _)| m)
+            .or_else(|| r["models"]["currentModelId"].as_str().map(str::to_string));
+        let want = st
+            .want_model
+            .take()
+            .or_else(|| spec.model.clone())
+            .filter(|m| !m.is_empty());
+        let listed = |m: &str| models.len() <= 1 || models.iter().any(|o| o.id == m);
+        self.state.models = models.clone();
+        self.state.model = current.clone();
+        let active = want.as_deref().filter(|w| listed(w)).or(current.as_deref());
+        if let Some(m) = active.and_then(|id| self.state.models.iter().find(|o| o.id == id)) {
+            if self
+                .state
+                .effort
+                .as_deref()
+                .is_some_and(|e| !m.efforts.iter().any(|l| l == e))
+            {
+                self.state.effort = None;
+            }
+        }
+        let wanted = want.filter(|w| listed(w));
+        em.models(models);
+        st.model_current = current.clone();
+        match (wanted, &current) {
+            (Some(w), c) if c.as_deref() != Some(w.as_str()) => {
+                out.push(super::set_model_with_dialect(st, self, &w))
+            }
+            (_, Some(c)) => em.model(c),
+            _ => {}
+        }
+    }
+
+    fn on_concurrent_prompt_done(&mut self, _st: &mut State, em: &Emitter, r: &Value) {
+        if let Some(usage) = super::prompt_usage(&r["usage"]) {
+            em.event(EventBody::Usage { usage });
+        }
+    }
+
+    fn on_prompt_error(&mut self, st: &mut State, em: &Emitter, _out: &mut Vec<Value>) {
+        self.state.replay = None;
+        self.state.replay_hidden.clear();
+        self.state.prompt_subs.clear();
+        self.state.prompt_sub_order.clear();
+        self.state.prompt_discover_open.clear();
+        mark_agy_prompt_error(&mut self.state, st, &agy_brain_dir());
+        if let Some(m) = self.state.compact.take() {
+            st.compact_manual = false;
+            let duration_ms = u64::try_from((now_ms() - m.started).max(0)).ok();
+            em.event(EventBody::Compact {
+                phase: "failed".into(),
+                trigger: Some("manual".into()),
+                pre_tokens: m.pre_tokens,
+                post_tokens: None,
+                duration_ms,
+            });
+        }
+    }
+
+    fn on_prompt_before_flush(&mut self, st: &mut State, em: &Emitter) {
+        if self.state.enabled {
+            settle_agy_prompt_bg(&mut self.state, st, em);
+        }
+    }
+
+    fn check_turn_limit_ms(&self, _st: &State) -> Option<i64> {
+        antigravity_limit(&self.state.last_reply)
+    }
+
+    fn on_prompt_done_usage(&mut self, st: &mut State, spec: &StartSpec, em: &Emitter, r: &Value) {
+        let steps_ref = if self.state.enabled {
+            self.state.replay = None;
+            self.state.replay_hidden.clear();
+            let steps = self.state.parent_transcript.steps.clone();
+            settle_agy_compactions(&mut self.state, st, spec, em, &steps);
+            record_agy_prompt_end(&mut self.state, &steps);
+            Some(steps)
+        } else {
+            None
+        };
+        if let Some(usage) = super::prompt_usage(&r["usage"]) {
+            em.event(EventBody::Usage { usage });
+        } else if r["usage"].is_null() {
+            if let Some(steps) = steps_ref.as_deref() {
+                let end = self.state.wake_from.min(steps.len());
+                let mut emitted = HashSet::new();
+                if self.state.pre_turn_steps < end {
+                    let mut sum = Usage::default();
+                    let mut any = false;
+                    for (idx, step) in steps
+                        .iter()
+                        .enumerate()
+                        .take(end)
+                        .skip(self.state.pre_turn_steps)
+                    {
+                        if let Some(u) = agy_step_usage(step) {
+                            emitted.insert(idx);
+                            sum.add(&u);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        em.event(EventBody::Usage { usage: sum });
+                    }
+                }
+                if let Some(pf) = self.state.pending_flush.as_mut() {
+                    pf.needs_usage = true;
+                    pf.emitted_usage_steps = emitted;
+                }
+            }
+        }
+    }
+
+    fn on_prompt_done_post(
+        &mut self,
+        st: &mut State,
+        spec: &StartSpec,
+        em: &Emitter,
+        stop_reason: &Option<String>,
+        meta_err: bool,
+        limit_hit: bool,
+        aborted: bool,
+        out: &mut Vec<Value>,
+    ) -> bool {
+        if !self.state.enabled {
+            return false;
+        }
+        let steps = self.state.parent_transcript.steps.clone();
+        let should_watch = agy_needs_watch_after_prompt(
+            &mut self.state,
+            &steps,
+            meta_err,
+            limit_hit,
+            stop_reason.as_deref() == Some("cancelled"),
+        );
+        if should_watch {
+            if let Some(sid) = st.session_id.clone() {
+                let mut watch = AgyWatch::new(
+                    sid,
+                    agy_brain_dir(),
+                    self.state.pre_turn_steps,
+                    self.state.wake_from,
+                    stop_reason.clone(),
+                    std::mem::take(&mut self.state.pending_calls),
+                    std::mem::take(&mut self.state.send_baselines),
+                    st.perm != "bypass",
+                )
+                .with_open_bg_calls(std::mem::take(&mut self.state.open_bg_calls))
+                .with_pending_flush(self.state.pending_flush.take())
+                .with_parent_transcript(self.state.parent_transcript.clone());
+                watch.adopt_prompt_subs(
+                    std::mem::take(&mut self.state.prompt_sub_order),
+                    std::mem::take(&mut self.state.prompt_subs),
+                    self.state.prompt_discover_step,
+                    std::mem::take(&mut self.state.prompt_discover_open),
+                );
+                watch.adopt(std::mem::take(&mut self.state.carry));
+                watch.adopt_bg(
+                    std::mem::take(&mut self.state.bg_tasks),
+                    std::mem::take(&mut self.state.seen_system_steps),
+                );
+                // The turn ends now; subagents and background tasks go on in the background
+                watch.detached = true;
+                // One pass right away, so tasks that already finished are picked up without waiting for a tick
+                let step = step_agy_watch(&mut watch, spec, em, &mut st.next_id, &mut st.pending);
+                mark_watch_settled(&mut self.state, st, Some(spec), em, &mut watch);
+                st.prompting = false;
+                // A wakeup already seen in this pass reopened the turn: that one ends it.
+                // If fallback prompts are queued in `st.queue`, hold TurnEnd so `drain_queued_prompt`
+                // continues the turn without triggering premature Idle or `restart_pending` teardown.
+                let reopened = watch.reopened;
+                let has_queued = !aborted && !st.queue.is_empty();
+                if !reopened && !has_queued {
+                    em.event(EventBody::TurnEnd {
+                        stop_reason: watch.stop_reason.clone(),
+                        model: None,
+                    });
+                }
+                match step {
+                    AgyStep::Done(req) => {
+                        remember_agy_wake_progress(&mut self.state, &watch);
+                        self.state.preserve_parent_from(&mut watch);
+                        self.state
+                            .carry
+                            .unresumed_items
+                            .append(&mut watch.unresumed_items);
+                        out.extend(req);
+                        if reopened && !has_queued {
+                            em.event(agy_wake_end(&watch));
+                        }
+                    }
+                    AgyStep::CycleEnd => {
+                        remember_agy_wake_progress(&mut self.state, &watch);
+                        if reopened {
+                            watch.reopened = false;
+                            if !has_queued {
+                                em.event(agy_wake_end(&watch));
+                            }
+                        }
+                        watch.wake = false;
+                        watch.wake_failed = false;
+                        self.state.install_watch(watch);
+                    }
+                    AgyStep::Wait => {
+                        self.state.install_watch(watch);
+                    }
+                }
+                return true;
+            }
+        }
+        for (_, mut t) in self.state.prompt_subs.drain() {
+            let mut close_out = vec![];
+            t.lane.close_all(&mut close_out);
+            for body in close_out {
+                em.event(body);
+            }
+        }
+        self.state.prompt_sub_order.clear();
+        self.state.prompt_discover_open.clear();
+        for (id, _) in self.state.pending_calls.drain() {
+            em.event(EventBody::ToolResult {
+                id,
+                output: String::new(),
+                is_error: false,
+            });
+        }
+        for mut t in self.state.bg_tasks.drain(..) {
+            if !t.done {
+                if let Some(id) = t.tc_id.take() {
+                    if let Some(tool) = st.tools.get_mut(&id) {
+                        tool.done = true;
+                    }
+                    em.event(EventBody::ToolResult {
+                        id,
+                        output: String::new(),
+                        is_error: false,
+                    });
+                }
+            }
+        }
+        self.state.open_bg_calls.clear();
+        self.state.seen_system_steps.clear();
+        em.background_tasks(current_agy_tasks(&self.state));
+        false
+    }
+
+    fn on_model_switch_pre_replace(&mut self, _st: &mut State, _em: &Emitter, model: &str, r: &Value) {
+        if !self.state.enabled {
+            return;
+        }
+        self.state.model = Some(model.to_string());
+        read_thought_level(&mut self.state, r);
+        if self
+            .state
+            .effort
+            .as_deref()
+            .is_some_and(|e| !agy_model_supports_effort(&self.state, e))
+        {
+            self.state.effort = None;
+        }
+    }
+
+    fn on_set_effort_result(&mut self, _st: &mut State, r: &Value) {
+        read_thought_level(&mut self.state, r);
+    }
+
+    fn on_post_watch_sync_result(&mut self) {
+        self.state.carry.unresumed_items.clear();
+        self.state.last_streamed_steps = self.state.last_streamed_steps.max(self.state.wake_from);
+    }
+
+    fn on_permission_queued(&mut self, st: &mut State, em: &Emitter, params: &Value) {
+        agy_detached_permission(&mut self.state, st, params);
+        if self.state.watch.is_some() {
+            em.watch_active(true);
+        }
+    }
+
+    fn on_session_update_pre(&mut self, st: &mut State, em: &Emitter, params: &Value) -> bool {
+        if agy_detached_update(&mut self.state, st, params, agy_brain_dir) {
+            if self.state.watch.is_some() {
+                em.watch_active(true);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn on_config_option_update(&mut self, _st: &mut State, _em: &Emitter, u: &Value) {
+        read_thought_level(&mut self.state, u);
+    }
+
+    fn on_usage_update(&mut self, _st: &State, _u: &Value, used: Option<f64>) {
+        if self.state.enabled {
+            if let Some(u) = used {
+                self.state.context_tokens = Some(u.round() as u64);
+            }
+        }
+    }
+
+    fn is_tool_call_hidden(&self, id: &str) -> bool {
+        self.state.replay_hidden.contains(id)
+    }
+
+    fn on_tool_call_filter(
+        &mut self,
+        st: &State,
+        known: bool,
+        id: &str,
+        u: &Value,
+        t: &ToolState,
+    ) -> bool {
+        if !known && self.state.enabled && !st.loading && u["sessionUpdate"] == "tool_call" {
+            if let Some(guard) = self.state.replay.as_mut() {
+                let agy_name = if t.name == "other" || t.name.is_empty() {
+                    t.title.as_str()
+                } else {
+                    t.name.as_str()
+                };
+                if guard.consume_tool(agy_name, &t.input) {
+                    if !id.is_empty() {
+                        self.state.replay_hidden.insert(id.to_string());
+                    }
+                    return false;
+                }
+                // An unmatched new tool call means the live turn has started.
+                self.state.replay = None;
+            }
+        }
+        true
+    }
+
+    fn format_command_text(&self, raw: &str) -> Option<String> {
+        antigravity_command_text(raw)
+    }
+
+    fn on_tool_call_emitted(&mut self, st: &State, id: &str, t: &ToolState) {
+        if !self.state.enabled || st.loading {
+            return;
+        }
+        let agy_tool = if t.name == "other" || t.name.is_empty() {
+            t.title.as_str()
+        } else {
+            t.name.as_str()
+        };
+        if is_agy_subagent_tool(agy_tool, &t.input) {
+            let target = agy_recipient(&t.input).map(str::to_string);
+            if agy_tool.eq_ignore_ascii_case("send_message") {
+                if let Some(recip) = target.as_deref() {
+                    self.state
+                        .send_baselines
+                        .entry(recip.to_string())
+                        .or_insert_with(|| count_agy_transcript_steps(&agy_brain_dir(), recip));
+                }
+            }
+            let seq = self.state.next_call_seq();
+            self.state.pending_calls.insert(
+                id.to_string(),
+                AgyPendingCall {
+                    seq,
+                    name: agy_tool.to_string(),
+                    target_subagent: target,
+                    desc: agy_task_desc(&t.input),
+                    input: t.input.clone(),
+                },
+            );
+        } else if !t.done
+            && is_agy_bg_tool(agy_tool)
+            && !self.state.open_bg_calls.iter().any(|(x, _)| x == id)
+        {
+            self.state
+                .open_bg_calls
+                .push_back((id.to_string(), agy_tool.to_string()));
+        }
+    }
+
+    fn on_tool_call_done(
+        &mut self,
+        st: &mut State,
+        em: &Emitter,
+        id: &str,
+        status: &str,
+        command_text: bool,
+        _u: &Value,
+        t: &ToolState,
+        output: &mut String,
+        _is_error: &mut bool,
+    ) -> bool {
+        // `agy acp` reports invoke_subagent / send_message completed immediately after spawning, with empty output,
+        // and background run_command / schedule / run_workflow with a "Tool is running as a background task" notice.
+        // Hold the ToolResult until the background work finishes and produces its real result.
+        let agy_tool = if t.name == "other" || t.name.is_empty() {
+            t.title.as_str()
+        } else {
+            t.name.as_str()
+        };
+        let bg_parsed = (self.state.enabled
+            && !st.loading
+            && status == "completed"
+            && !command_text
+            && is_agy_bg_tool(agy_tool))
+        .then(|| parse_agy_bg_task(output))
+        .flatten();
+        let mut already_settled = false;
+        if self.state.enabled
+            && !st.loading
+            && bg_parsed.is_none()
+            && !command_text
+            && (output.is_empty() || output == "{}")
+            && is_agy_bg_tool(agy_tool)
+            && !self.state.open_bg_calls.is_empty()
+        {
+            poll_agy_prompt_bg(&mut self.state, st, em);
+            already_settled = st.tools.get(id).is_some_and(|existing| existing.done);
+        }
+        self.state.open_bg_calls.retain(|(x, _)| x != id);
+        let mut defer_agy = already_settled
+            || (self.state.enabled
+                && !st.loading
+                && status == "completed"
+                && output.is_empty()
+                && self.state.pending_calls.contains_key(id));
+        if let Some(parsed) = bg_parsed {
+            let (kind, is_daemon, timer_cond, meta_desc) =
+                agy_bg_meta(agy_tool, &t.input, &parsed.description);
+            if !is_daemon {
+                defer_agy = true;
+                if let Some(existing) = self.state.bg_tasks.iter_mut().find(|b| b.id == parsed.id) {
+                    if !existing.done {
+                        existing.tc_id.get_or_insert_with(|| id.to_string());
+                    }
+                } else {
+                    let desc = if !meta_desc.is_empty() {
+                        meta_desc
+                    } else {
+                        parsed.id.clone()
+                    };
+                    self.state.bg_tasks.push(AgyBgTask {
+                        id: parsed.id,
+                        kind,
+                        description: desc,
+                        started_at: now_ms(),
+                        output_file: parsed.output_file,
+                        tc_id: Some(id.to_string()),
+                        is_daemon: false,
+                        timer_cond,
+                        done: false,
+                        announced: false,
+                        result: None,
+                        reported_at_step: None,
+                    });
+                    em.background_tasks(current_agy_tasks(&self.state));
+                }
+            }
+        } else if self.state.enabled
+            && !st.loading
+            && (status == "failed" || status == "completed")
+            && (output.is_empty() || output == "{}")
+            && self
+                .state
+                .bg_tasks
+                .iter()
+                .chain(&self.state.carry.bg_tasks)
+                .chain(self.state.watch.as_ref().into_iter().flat_map(|w| w.bg_tasks.iter()))
+                .any(|b| !b.done && b.tc_id.as_deref() == Some(id))
+        {
+            defer_agy = true;
+        }
+        if !defer_agy {
+            self.state.pending_calls.remove(id);
+            for b in self
+                .state
+                .bg_tasks
+                .iter_mut()
+                .chain(self.state.carry.bg_tasks.iter_mut())
+            {
+                if b.tc_id.as_deref() == Some(id) {
+                    b.tc_id = None;
+                }
+            }
+        }
+        defer_agy
+    }
+}
+

@@ -7,16 +7,15 @@ import { getActiveReviewId, setActiveReviewId } from '../reviewState';
 import {
   bringSideChatToMain,
   isSideChatBusy,
-  sideChatAcpAgents,
+  sideChatAgents,
   sideChatMenuHint,
   sideChatNeedsDeleteConfirm,
   sideChatTitle,
-  sideChatTools,
 } from '../sideChat';
 import { resolveChatSyncState } from '../sessionStream';
 import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, retrySessionSync, skey, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
-import { sessionAcpAgent, sessionToolLabel, TOOL_LABEL, type QuestionAnswer, type SessionInfo, type ToolKind } from '../types';
+import { sessionAcpAgent, sessionAgentId, sessionToolLabel, type QuestionAnswer, type SessionInfo } from '../types';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { BgTasks } from './BgTasks';
 import { Composer, startReeditToComposer } from './Composer';
@@ -65,7 +64,7 @@ export interface SideChatsMenuProps {
   anchor: { right: number; bottom: number };
   onClose: () => void;
   onOpenSideChat: (sc: SessionInfo) => void;
-  onCreateSideChat: (tool?: ToolKind, acpAgentId?: string) => void;
+  onCreateSideChat: (agent?: string) => void;
 }
 
 /** Reactive dropdown menu for topbar "Side · N": supports opening, creating, and inline quick-deleting side chats */
@@ -233,9 +232,11 @@ export function SideChatsMenu({
     }
   };
 
-  const otherTools = sideChatTools(hostId).filter((tk) => tk !== parent.tool);
-  const otherAcpAgents = sideChatAcpAgents(hostId).filter((a) => !(parent.tool === 'acp' && parent.acpAgentId === a.id));
-  const hostAcpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
+  const parentAgent = sessionAgentId(parent);
+  const otherAgents = sideChatAgents(hostId).filter((a) => a.id !== parentAgent);
+  const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
+  const hostAcpAgents = hostHello?.acpAgents;
+  const hostAgentsList = hostHello?.agents;
 
   return createPortal(
     <div
@@ -354,42 +355,24 @@ export function SideChatsMenu({
             <Icon name="plus" size={14} />
           </span>
           <span className="grow">{tsv('newSideChat')}</span>
-          <span className="ctx-hint">{sessionToolLabel(parent, hostAcpAgents)}</span>
+          <span className="ctx-hint">{sessionToolLabel(parent, hostAcpAgents, hostAgentsList)}</span>
         </button>
-        {otherTools.map((tk) => (
+        {otherAgents.map((a) => (
           <button
-            key={tk}
+            key={a.id}
             type="button"
             role="menuitem"
             disabled={!connected}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
               onClose();
-              onCreateSideChat(tk);
+              onCreateSideChat(a.id);
             }}
           >
             <span className="ctx-icon">
-              <Icon name="sideChat" size={14} />
+              {a.custom ? <ToolBadge tool={a.id} size={14} label={a.displayName} color={a.color} /> : <Icon name="sideChat" size={14} />}
             </span>
-            <span className="grow">{tsv('newSideChatWithTool', { tool: TOOL_LABEL[tk] })}</span>
-          </button>
-        ))}
-        {otherAcpAgents.map((a) => (
-          <button
-            key={`acp:${a.id}`}
-            type="button"
-            role="menuitem"
-            disabled={!connected}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              onClose();
-              onCreateSideChat('acp', a.id);
-            }}
-          >
-            <span className="ctx-icon">
-              <ToolBadge tool="acp" size={14} label={a.name} color={a.color} />
-            </span>
-            <span className="grow">{tsv('newSideChatWithTool', { tool: a.name })}</span>
+            <span className="grow">{tsv('newSideChatWithTool', { tool: a.displayName })}</span>
           </button>
         ))}
       </div>
@@ -475,9 +458,10 @@ function RegularSideChatPane({
   const info = useStore((s) => s.sessions[hostId]?.find((x) => x.id === sideSessionId));
   const hasInfo = !!info;
   const hostState = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status);
-  const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
-  const acpAgent = info?.tool === 'acp' ? sessionAcpAgent(info, acpAgents) : undefined;
-  const infoToolLabel = info ? sessionToolLabel(info, acpAgents) : '';
+  const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
+  const acpAgents = hostHello?.acpAgents;
+  const acpAgent = sessionAcpAgent(info, acpAgents);
+  const infoToolLabel = info ? sessionToolLabel(info, acpAgents, hostHello?.agents) : '';
   const connected = hostState === 'connected';
   const prevLoadCtxRef = useRef('');
 

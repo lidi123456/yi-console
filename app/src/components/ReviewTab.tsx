@@ -33,9 +33,14 @@ import { unmapHost } from '../bots';
 import { effectiveNotesSrc, openQuickCapture } from '../notes';
 import { rpc } from '../transport';
 import {
+  agentCaps,
+  defaultCapabilitiesFor,
   sessionAcpAgent,
   sessionToolLabel,
+  splitAgentId,
   TOOL_LABEL,
+  type AgentId,
+  type AgentInfo,
   type CommitInfo,
   type HubEvent,
   type ModelConfigOption,
@@ -250,24 +255,29 @@ function statusBadge(status: string): [string, string] {
   return ['M', 'st-m'];
 }
 
+/** Default reviewer agent id: prefer a different installed AI agent than the current session's agent (Claude <-> Codex first) */
+export function pickReviewerAgent(hostId: string, currentAgent?: string | null): AgentId | null {
+  const hello = hostStatus(hostId).hello;
+  const available: AgentId[] =
+    hello?.agents && hello.agents.length > 0
+      ? hello.agents.filter((a) => a.enabled && a.available && a.capabilities.structured).map((a) => a.id)
+      : [
+          ...(hello?.tools ?? [])
+            .filter((t) => t.available && t.kind !== 'shell' && t.kind !== 'files' && t.kind !== 'browser' && t.kind !== 'acp')
+            .map((t) => t.kind as AgentId),
+          ...(hello?.acpAgents ?? []).filter((a) => a.enabled && a.available).map((a) => `acp:${a.id}`),
+        ];
+  if (!available.length) return null;
+  if (currentAgent === 'claude' && available.includes('codex')) return 'codex';
+  if (currentAgent === 'codex' && available.includes('claude')) return 'claude';
+  const other = available.find((id) => id !== currentAgent);
+  return other ?? available[0];
+}
+
 /** Default reviewer tool: prefer a different installed AI tool than the current session's tool (Claude <-> Codex first) */
 export function pickReviewerTool(hostId: string, currentTool?: ToolKind): ToolKind | null {
-  const hello = hostStatus(hostId).hello;
-  const tools = (hello?.tools ?? []).filter(
-    (t) => t.available && t.kind !== 'shell' && t.kind !== 'files' && t.kind !== 'browser' && t.kind !== 'acp',
-  );
-  const acpAgents = (hello?.acpAgents ?? []).filter((a) => a.enabled && a.available);
-  if (!tools.length) return acpAgents.length > 0 ? 'acp' : null;
-  if (currentTool === 'claude') {
-    const codex = tools.find((t) => t.kind === 'codex');
-    if (codex) return codex.kind;
-  }
-  if (currentTool === 'codex') {
-    const claude = tools.find((t) => t.kind === 'claude');
-    if (claude) return claude.kind;
-  }
-  const other = tools.find((t) => t.kind !== currentTool);
-  return (other ?? tools[0]).kind;
+  const picked = pickReviewerAgent(hostId, currentTool);
+  return picked ? splitAgentId(picked).tool : null;
 }
 
 /** Build the structured read-only code review prompt sent to the reviewer session */
@@ -409,6 +419,7 @@ export function ReviewLaunchDialog({
   hostId,
   cwd,
   parentSessionId,
+  currentAgent,
   currentTool,
   parentPermissionMode,
   currentBranch,
@@ -425,6 +436,7 @@ export function ReviewLaunchDialog({
   hostId: string;
   cwd: string;
   parentSessionId: string;
+  currentAgent?: AgentId | null;
   currentTool?: ToolKind;
   parentPermissionMode?: string | null;
   currentBranch?: string;
@@ -442,26 +454,61 @@ export function ReviewLaunchDialog({
   useBack(true, onClose);
   const hostStatusObj = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status);
   const connected = hostStatusObj?.status === 'connected';
-  const tools = useMemo(
-    () => (hostStatusObj?.hello?.tools ?? []).filter((t) => t.available && t.kind !== 'shell' && t.kind !== 'files' && t.kind !== 'browser' && t.kind !== 'acp'),
-    [hostStatusObj?.hello?.tools],
+  const hostAgentsList = hostStatusObj?.hello?.agents;
+  const availableAgents = useMemo<AgentInfo[]>(() => {
+    if (hostAgentsList && hostAgentsList.length > 0) {
+      return hostAgentsList.filter((a) => a.enabled && a.available && a.capabilities.structured);
+    }
+    const out: AgentInfo[] = [];
+    for (const t of hostStatusObj?.hello?.tools ?? []) {
+      if (!t.available || t.kind === 'shell' || t.kind === 'files' || t.kind === 'browser' || t.kind === 'acp') continue;
+      out.push({
+        id: t.kind,
+        displayName: TOOL_LABEL[t.kind] || t.kind,
+        custom: false,
+        enabled: true,
+        available: true,
+        path: t.path,
+        version: t.version,
+        capabilities: defaultCapabilitiesFor(t.kind),
+      });
+    }
+    for (const a of hostStatusObj?.hello?.acpAgents ?? []) {
+      if (!a.enabled || !a.available) continue;
+      out.push({
+        id: `acp:${a.id}`,
+        displayName: a.name,
+        custom: true,
+        enabled: true,
+        available: true,
+        path: a.path,
+        version: a.version,
+        color: a.color,
+        loginHint: a.loginHint,
+        capabilities: defaultCapabilitiesFor('acp'),
+      });
+    }
+    return out;
+  }, [hostAgentsList, hostStatusObj?.hello?.tools, hostStatusObj?.hello?.acpAgents]);
+  const effectiveCurrentAgent =
+    currentAgent ??
+    (currentTool && currentTool !== 'shell' && currentTool !== 'files' && currentTool !== 'browser' && currentTool !== 'acp'
+      ? currentTool
+      : null);
+  const [initialAgent] = useState<AgentId>(
+    () => pickReviewerAgent(hostId, effectiveCurrentAgent) ?? availableAgents[0]?.id ?? 'claude',
   );
-  const acpAgents = useMemo(
-    () => (hostStatusObj?.hello?.acpAgents ?? []).filter((a) => a.enabled && a.available),
-    [hostStatusObj?.hello?.acpAgents],
-  );
-  const [initialTool] = useState<ToolKind>(() => pickReviewerTool(hostId, currentTool) ?? (tools[0]?.kind ?? (acpAgents.length > 0 ? 'acp' : 'claude')));
-  const [acpAgentId, setAcpAgentId] = useState<string>(() => (initialTool === 'acp' ? acpAgents[0]?.id ?? '' : ''));
-  const prefKeyFor = (t: ToolKind, aid?: string) => (t === 'acp' && aid ? `acp:${aid}` : t);
-  const readSavedPref = (t: ToolKind, aid?: string): ReviewModelPref =>
-    lsGet<Record<string, ReviewModelPref>>(REVIEW_MODEL_PREFS_KEY, {})[`${hostId}::${prefKeyFor(t, aid)}`] ?? {};
-  const [tool, setTool] = useState<ToolKind>(initialTool);
-  const [perm, setPerm] = useState<string>(() => inheritPermMode(initialTool, parentPermissionMode));
+  const readSavedPref = (aid: AgentId): ReviewModelPref =>
+    lsGet<Record<string, ReviewModelPref>>(REVIEW_MODEL_PREFS_KEY, {})[`${hostId}::${aid}`] ?? {};
+  const [agentId, setAgentId] = useState<AgentId>(initialAgent);
+  const { tool, acpAgentId } = splitAgentId(agentId);
+  const selectedAgent = availableAgents.find((a) => a.id === agentId);
+  const [perm, setPerm] = useState<string>(() => inheritPermMode(initialAgent, parentPermissionMode, 'structured', hostAgentsList));
   const [permTouched, setPermTouched] = useState(false);
   const [permOpen, setPermOpen] = useState(false);
-  const [model, setModel] = useState<string>(() => (readSavedPref(initialTool, initialTool === 'acp' ? acpAgents[0]?.id : undefined).model ?? '').split('[')[0]);
-  const [effort, setEffort] = useState<string>(() => readSavedPref(initialTool, initialTool === 'acp' ? acpAgents[0]?.id : undefined).effort ?? '');
-  const [config, setConfig] = useState<Record<string, string>>(() => readSavedPref(initialTool, initialTool === 'acp' ? acpAgents[0]?.id : undefined).config ?? {});
+  const [model, setModel] = useState<string>(() => (readSavedPref(initialAgent).model ?? '').split('[')[0]);
+  const [effort, setEffort] = useState<string>(() => readSavedPref(initialAgent).effort ?? '');
+  const [config, setConfig] = useState<Record<string, string>>(() => readSavedPref(initialAgent).config ?? {});
   const [models, setModels] = useState<ModelOption[] | null>(null);
   const [modelsRetry, setModelsRetry] = useState(0);
   const [cfgOptions, setCfgOptions] = useState<ModelConfigOption[] | null>(null);
@@ -515,46 +562,50 @@ export function ReviewLaunchDialog({
     }
   }, [base, branchesInfo?.defaultBranch]);
 
-  const readModelPref = (t: ToolKind, aid?: string): ReviewModelPref => {
-    const pk = prefKeyFor(t, aid);
-    return draftPrefsRef.current[pk] ?? lsGet<Record<string, ReviewModelPref>>(REVIEW_MODEL_PREFS_KEY, {})[`${hostId}::${pk}`] ?? {};
+  const readModelPref = (aid: AgentId): ReviewModelPref => {
+    return draftPrefsRef.current[aid] ?? lsGet<Record<string, ReviewModelPref>>(REVIEW_MODEL_PREFS_KEY, {})[`${hostId}::${aid}`] ?? {};
   };
 
-  const selectTool = (nextTool: ToolKind, nextAcpId = '') => {
-    if (nextTool === tool && (nextTool !== 'acp' || nextAcpId === acpAgentId)) return;
-    draftPrefsRef.current[prefKeyFor(tool, acpAgentId)] = { model, effort, config };
-    const next = readModelPref(nextTool, nextAcpId);
-    setTool(nextTool);
-    setAcpAgentId(nextTool === 'acp' ? nextAcpId : '');
+  const selectAgent = (nextAgent: AgentId) => {
+    if (nextAgent === agentId) return;
+    draftPrefsRef.current[agentId] = { model, effort, config };
+    const next = readModelPref(nextAgent);
+    setAgentId(nextAgent);
     setModel((next.model ?? '').split('[')[0]);
     setEffort(next.effort ?? '');
     setConfig(next.config ?? {});
-    setPerm((cur) => inheritPermMode(nextTool, permTouched ? cur : parentPermissionMode));
+    setPerm((cur) => inheritPermMode(nextAgent, permTouched ? cur : parentPermissionMode, 'structured', hostAgentsList));
   };
 
-  // Load available models for the chosen reviewer tool
-  const activeAcp = tool === 'acp' ? acpAgents.find((a) => a.id === acpAgentId) : undefined;
+  // Load available models for the chosen reviewer agent
   useEffect(() => {
     setModels(null);
-    if (!hostId || !connected || (tools.length === 0 && acpAgents.length === 0)) return;
-    if (tool === 'acp' && !acpAgentId) return;
+    if (!hostId || !connected || availableAgents.length === 0) return;
     let alive = true;
-    rpc<ModelOption[]>(hostId, 'tools.models', { tool, acpAgentId: tool === 'acp' ? acpAgentId : undefined })
+    rpc<ModelOption[]>(hostId, 'agents.models', {
+      agent: agentId,
+      tool,
+      ...(acpAgentId ? { acpAgentId } : {}),
+    })
       .then((m) => alive && setModels(m))
       .catch(() => alive && setModels([]));
     return () => {
       alive = false;
     };
-  }, [hostId, tool, acpAgentId, connected, tools.length, acpAgents.length, modelsRetry]);
+  }, [hostId, agentId, tool, acpAgentId, connected, availableAgents.length, modelsRetry]);
 
-  // Load Cursor model-specific parameters (reasoning effort, context window, fast mode)
-  const cursorModel = tool === 'cursor' && connected ? model : '';
+  // Load dynamic model parameters for agents declaring `modelConfig` capability
+  const supportsModelConfig = agentCaps(agentId, hostAgentsList).modelConfig;
+  const configModel = supportsModelConfig && connected ? model : '';
   useEffect(() => {
     setCfgOptions(null);
-    if (!hostId || !cursorModel) return;
+    if (!hostId || !configModel) return;
     let alive = true;
-    rpc<ModelConfigOption[]>(hostId, 'tools.modelConfig', {
-      model: cursorModel,
+    rpc<ModelConfigOption[]>(hostId, 'agents.modelConfig', {
+      agent: agentId,
+      tool,
+      ...(acpAgentId ? { acpAgentId } : {}),
+      model: configModel,
       cwd: cwdRef.current.trim(),
     })
       .then((o) => alive && setCfgOptions(o))
@@ -562,13 +613,13 @@ export function ReviewLaunchDialog({
     return () => {
       alive = false;
     };
-  }, [hostId, cursorModel]);
+  }, [hostId, agentId, tool, acpAgentId, configModel]);
 
   const shownConfig = useMemo(() => {
-    if (!cursorModel || !cfgOptions) return undefined;
+    if (!configModel || !cfgOptions) return undefined;
     const chosen = pickModelConfig(cfgOptions, config);
     return cfgOptions.map((o) => (chosen[o.id] ? { ...o, currentValue: chosen[o.id] } : o));
-  }, [cursorModel, cfgOptions, config]);
+  }, [configModel, cfgOptions, config]);
 
   const modelList = useMemo(() => {
     if (!models) return null;
@@ -753,7 +804,7 @@ export function ReviewLaunchDialog({
 
   const canStart =
     !starting &&
-    tools.length > 0 &&
+    availableAgents.length > 0 &&
     !scopeLoading &&
     !rangePending &&
     !scopeRes?.error &&
@@ -850,7 +901,7 @@ export function ReviewLaunchDialog({
           ? 'branch'
           : 'uncommitted'
         : scope;
-      const effectivePerm = inheritPermMode(tool, perm);
+      const effectivePerm = inheritPermMode(agentId, perm, 'structured', hostAgentsList);
       const resolvedBase = scopeRes?.base || base || branchBase;
       const resolvedTarget = scopeRes?.target || target || headTarget;
       const resolvedCommits = scopeRes?.commits?.length ? scopeRes.commits.map((c) => c.hash) : selectedCommits;
@@ -940,11 +991,12 @@ export function ReviewLaunchDialog({
         ...(!legacyDaemon ? { totalFilesCount: scopeFiles.length } : {}),
       };
 
-      const chosenModelConfig = cursorModel ? pickModelConfig(cfgOptions, config) : undefined;
-      const reviewerLabel = tool === 'acp' ? activeAcp?.name || TOOL_LABEL.acp : TOOL_LABEL[tool];
+      const chosenModelConfig = configModel ? pickModelConfig(cfgOptions, config) : undefined;
+      const reviewerLabel = selectedAgent?.displayName || TOOL_LABEL[tool] || agentId;
       const created = await rpc<SessionInfo>(hostId, 'session.create', {
+        agent: agentId,
         tool,
-        acpAgentId: tool === 'acp' ? acpAgentId || undefined : undefined,
+        ...(acpAgentId ? { acpAgentId } : {}),
         cwd,
         mode: 'structured',
         parentId: parentSessionId,
@@ -958,10 +1010,10 @@ export function ReviewLaunchDialog({
       });
 
       const savedPrefs = lsGet<Record<string, ReviewModelPref>>(REVIEW_MODEL_PREFS_KEY, {});
-      savedPrefs[`${hostId}::${prefKeyFor(tool, acpAgentId)}`] = {
+      savedPrefs[`${hostId}::${agentId}`] = {
         model,
         effort: sendEffort,
-        ...(cursorModel ? { config: cfgOptions ? chosenModelConfig : config } : {}),
+        ...(configModel ? { config: cfgOptions ? chosenModelConfig : config } : {}),
       };
       lsSet(REVIEW_MODEL_PREFS_KEY, savedPrefs);
 
@@ -969,8 +1021,8 @@ export function ReviewLaunchDialog({
         sessionId: created.id,
         parentSessionId,
         tool,
-        acpAgentId: tool === 'acp' ? acpAgentId || undefined : undefined,
-        acpAgentName: tool === 'acp' ? activeAcp?.name : undefined,
+        acpAgentId,
+        acpAgentName: selectedAgent?.custom ? selectedAgent.displayName : undefined,
         scope: effScope,
         uncommittedFilter: effScope === 'uncommitted' ? uncommittedFilter : undefined,
         base: resolvedBase,
@@ -1045,28 +1097,16 @@ export function ReviewLaunchDialog({
           <div className="wp-review-field">
             <span>{tx('reviewToolLabel')}</span>
             <div className="wp-review-tools">
-              {tools.map((t) => (
+              {availableAgents.map((a) => (
                 <button
-                  key={t.kind}
+                  key={a.id}
                   type="button"
-                  className={`wp-review-tool ${tool === t.kind ? 'active' : ''}`}
-                  onClick={() => selectTool(t.kind)}
+                  className={`wp-review-tool ${agentId === a.id ? 'active' : ''}`}
+                  onClick={() => selectAgent(a.id)}
                 >
-                  <ToolBadge tool={t.kind} size={15} />
-                  <span>{TOOL_LABEL[t.kind]}</span>
-                  {currentTool && t.kind !== currentTool && <span className="wp-review-badge">{tx('crossToolBadge')}</span>}
-                </button>
-              ))}
-              {acpAgents.map((a) => (
-                <button
-                  key={`acp:${a.id}`}
-                  type="button"
-                  className={`wp-review-tool ${tool === 'acp' && acpAgentId === a.id ? 'active' : ''}`}
-                  onClick={() => selectTool('acp', a.id)}
-                >
-                  <ToolBadge tool="acp" size={15} label={a.name} color={a.color} />
-                  <span>{a.name}</span>
-                  {currentTool && currentTool !== 'acp' && <span className="wp-review-badge">{tx('crossToolBadge')}</span>}
+                  <ToolBadge tool={a.id} size={15} label={a.displayName} color={a.color} />
+                  <span>{a.displayName}</span>
+                  {effectiveCurrentAgent && a.id !== effectiveCurrentAgent && <span className="wp-review-badge">{tx('crossToolBadge')}</span>}
                 </button>
               ))}
             </div>
@@ -1077,11 +1117,12 @@ export function ReviewLaunchDialog({
               <span>{tx('reviewModelLabel')}</span>
               <div className="wp-review-model-row">
                 <ModelMenu
-                  tool={tool}
+                  tool={agentId}
+                  agents={hostAgentsList}
                   model={model}
                   effort={sendEffort}
                   models={modelList}
-                  resetKey={`${hostId}/${prefKeyFor(tool, acpAgentId)}`}
+                  resetKey={`${hostId}/${agentId}`}
                   portal
                   onOpen={() => {
                     if (models && models.length === 0) setModelsRetry((n) => n + 1);
@@ -1093,14 +1134,14 @@ export function ReviewLaunchDialog({
                   }}
                   onEffort={setEffort}
                   configOptions={shownConfig}
-                  configPending={!!cursorModel && cfgOptions === null}
+                  configPending={!!configModel && cfgOptions === null}
                   onConfig={(id, value) => setConfig((c) => ({ ...c, [id]: value }))}
                   onCustom={async () => {
                     const v = (await askText({ title: tn('model'), value: model, placeholder: tn('leaveEmptyForToolDefault') }))?.trim();
                     if (v !== undefined) setModel(v);
                   }}
                 />
-                {models === null && connected && tools.length > 0 && (
+                {models === null && connected && availableAgents.length > 0 && (
                   <span className="wp-review-model-loading muted small">
                     <span className="spinner mini" />
                     <span>{tx('reviewLoadingModels')}</span>
@@ -1113,7 +1154,8 @@ export function ReviewLaunchDialog({
               <span>{tx('reviewPermLabel')}</span>
               <div className="wp-review-perm-row">
                 <PermPicker
-                  tool={tool}
+                  tool={agentId}
+                  agents={hostAgentsList}
                   mode="structured"
                   value={perm}
                   onChange={(m) => {
@@ -1778,13 +1820,15 @@ export function ReviewSidePane({
   const alive = !!info && info.status !== 'exited' && info.status !== 'error';
   const tool: ToolKind = inMemMeta?.tool ?? info?.tool ?? 'claude';
   const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
-  const acpAgent =
-    tool === 'acp'
-      ? info
-        ? sessionAcpAgent(info, acpAgents)
-        : acpAgents?.find((a) => a.id === inMemMeta?.acpAgentId)
+  const hostAgentsList = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
+  const acpAgent = info
+    ? sessionAcpAgent(info, acpAgents)
+    : inMemMeta?.acpAgentId
+      ? acpAgents?.find((a) => a.id === inMemMeta.acpAgentId)
       : undefined;
-  const toolDisplayLabel = info ? sessionToolLabel(info, acpAgents) : (acpAgent?.name || inMemMeta?.acpAgentName || TOOL_LABEL[tool]);
+  const toolDisplayLabel = info
+    ? sessionToolLabel(info, acpAgents, hostAgentsList)
+    : acpAgent?.name || inMemMeta?.acpAgentName || TOOL_LABEL[tool];
   const effCwd = info?.cwd ?? inMemMeta?.cwd;
 
   useLayoutEffect(() => {

@@ -2,9 +2,9 @@ import { getComposerSnapshot } from './composerState';
 import { addContextRefToChat, type ContextRefInput } from './contextRefs';
 import { getT } from './i18n';
 import { inheritPermMode, permModes } from './perm';
-import { getSession, hostStatus, loadSession, peekSession, skey, toast } from './store';
+import { getSession, hostAgents, hostStatus, loadSession, peekSession, skey, toast } from './store';
 import { rpc } from './transport';
-import { sessionToolLabel, type AcpAgentInfo, type HubEvent, type SessionInfo, type ToolKind } from './types';
+import { defaultCapabilitiesFor, isAiSession, sessionAgentId, sessionToolLabel, splitAgentId, TOOL_LABEL, type AcpAgentInfo, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from './types';
 import { STATUS_LABEL } from './util';
 import { openFileInPanel } from './components/SessionActions';
 
@@ -16,8 +16,8 @@ export const sideTabSession = (t: string) => t.slice(SIDE_PREFIX.length);
 export const sideTabPath = (sid: string) => SIDE_PREFIX + sid;
 
 /** Fallback permission mode for standalone side chats without a parent session (e.g. Notes AI side chat) */
-export function defaultSidePerm(tool: ToolKind): string {
-  return permModes(tool, 'structured').some((m) => m[0] === 'plan') ? 'plan' : 'default';
+export function defaultSidePerm(tool: ToolKind | string, agents?: readonly AgentInfo[]): string {
+  return permModes(tool, 'structured', agents).some((m) => m[0] === 'plan') ? 'plan' : 'default';
 }
 
 /** Short title derived from the first question sent into a side chat */
@@ -33,8 +33,14 @@ export function sideChatTitle(info?: Pick<SessionInfo, 'title'> | null): string 
   return title || tx('sideChatDefaultTitle');
 }
 
-/** Installed built-in AI chat tools on a host that can back a side chat */
+/** Installed built-in AI agents on a host that can back a side chat */
 export function sideChatTools(hostId: string): ToolKind[] {
+  const agents = hostAgents(hostId);
+  if (agents.length > 0) {
+    return agents
+      .filter((a) => !a.custom && a.enabled && a.available && a.capabilities.structured)
+      .map((a) => a.id as ToolKind);
+  }
   return (hostStatus(hostId).hello?.tools ?? [])
     .filter((t) => t.available && t.kind !== 'shell' && t.kind !== 'files' && t.kind !== 'browser' && t.kind !== 'acp')
     .map((t) => t.kind);
@@ -42,7 +48,61 @@ export function sideChatTools(hostId: string): ToolKind[] {
 
 /** Enabled and available custom ACP agents on a host that can back a side chat */
 export function sideChatAcpAgents(hostId: string): AcpAgentInfo[] {
+  const agents = hostAgents(hostId);
+  if (agents.length > 0) {
+    return agents
+      .filter((a) => a.custom && a.enabled && a.available)
+      .map((a) => ({
+        id: a.id.startsWith('acp:') ? a.id.slice(4) : a.id,
+        name: a.displayName,
+        enabled: a.enabled,
+        available: a.available,
+        path: a.path,
+        version: a.version,
+        color: a.color,
+        loginHint: a.loginHint,
+      }));
+  }
   return (hostStatus(hostId).hello?.acpAgents ?? []).filter((a) => a.enabled && a.available);
+}
+
+/** Unified available AI agents (built-in + custom ACP) on a host that can back a side chat */
+export function sideChatAgents(hostId: string): AgentInfo[] {
+  const agents = hostAgents(hostId);
+  if (agents.length > 0) {
+    return agents.filter((a) => a.enabled && a.available && a.capabilities.structured);
+  }
+  const hello = hostStatus(hostId).hello;
+  const out: AgentInfo[] = [];
+  for (const t of hello?.tools ?? []) {
+    if (!t.available || t.kind === 'shell' || t.kind === 'files' || t.kind === 'browser' || t.kind === 'acp') continue;
+    out.push({
+      id: t.kind,
+      displayName: TOOL_LABEL[t.kind] || t.kind,
+      custom: false,
+      enabled: true,
+      available: true,
+      path: t.path,
+      version: t.version,
+      capabilities: defaultCapabilitiesFor(t.kind),
+    });
+  }
+  for (const a of hello?.acpAgents ?? []) {
+    if (!a.enabled || !a.available) continue;
+    out.push({
+      id: `acp:${a.id}`,
+      displayName: a.name,
+      custom: true,
+      enabled: true,
+      available: true,
+      path: a.path,
+      version: a.version,
+      color: a.color,
+      loginHint: a.loginHint,
+      capabilities: defaultCapabilitiesFor('acp'),
+    });
+  }
+  return out;
 }
 
 /** Create a hidden side chat attached to `parent` and open it as a tab in the right workspace panel */
@@ -50,37 +110,46 @@ export async function startSideChat(opts: {
   hostId: string;
   parent: SessionInfo;
   prompt?: string;
+  agent?: string;
   tool?: ToolKind;
   acpAgentId?: string;
   permissionMode?: string;
 }): Promise<SessionInfo | null> {
   const { hostId, parent } = opts;
   const prompt = opts.prompt?.trim() ?? '';
-  let tool = opts.tool ?? (parent.tool !== 'shell' && parent.tool !== 'files' && parent.tool !== 'browser' ? parent.tool : sideChatTools(hostId)[0]);
-  let acpAgentId = opts.acpAgentId ?? (tool === 'acp' && parent.tool === 'acp' ? parent.acpAgentId : undefined);
-  if (!tool) {
+  const agents = hostAgents(hostId);
+  let targetAgent =
+    opts.agent ??
+    (opts.tool
+      ? opts.tool === 'acp' && opts.acpAgentId
+        ? `acp:${opts.acpAgentId}`
+        : opts.tool
+      : isAiSession(parent)
+        ? sessionAgentId(parent) ?? undefined
+        : sideChatAgents(hostId)[0]?.id ?? sideChatTools(hostId)[0]);
+  if (!targetAgent) {
     const firstAcp = sideChatAcpAgents(hostId)[0];
-    if (firstAcp) {
-      tool = 'acp';
-      acpAgentId = firstAcp.id;
-    }
+    if (firstAcp) targetAgent = `acp:${firstAcp.id}`;
   }
-  if (!tool) {
+  if (!targetAgent) {
     toast(tx('sideChatNoToolAvailable'), 'error');
     return null;
   }
-  const sameTool = tool === parent.tool && (tool !== 'acp' || acpAgentId === parent.acpAgentId);
+  const { tool, acpAgentId } = splitAgentId(targetAgent);
+  const parentAgent = sessionAgentId(parent);
+  const sameAgent = targetAgent === parentAgent;
   const created = await rpc<SessionInfo>(hostId, 'session.create', {
+    agent: targetAgent,
     tool,
-    ...(tool === 'acp' && acpAgentId ? { acpAgentId } : {}),
+    ...(acpAgentId ? { acpAgentId } : {}),
     mode: 'structured',
     cwd: parent.cwd,
     parentId: parent.id,
     sideChat: true,
-    permissionMode: inheritPermMode(tool, opts.permissionMode ?? parent.permissionMode, 'structured'),
-    ...(sameTool && parent.model ? { model: parent.model } : {}),
-    ...(sameTool && parent.effort ? { effort: parent.effort } : {}),
-    ...(sameTool && parent.accountId ? { accountId: parent.accountId } : {}),
+    permissionMode: inheritPermMode(targetAgent, opts.permissionMode ?? parent.permissionMode, 'structured', agents),
+    ...(sameAgent && parent.model ? { model: parent.model } : {}),
+    ...(sameAgent && parent.effort ? { effort: parent.effort } : {}),
+    ...(sameAgent && parent.accountId ? { accountId: parent.accountId } : {}),
     ...(prompt ? { prompt } : {}),
   });
   openFileInPanel(hostId, parent.id, sideTabPath(created.id));

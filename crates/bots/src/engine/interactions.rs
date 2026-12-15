@@ -717,9 +717,10 @@ impl Engine {
             }
             "config_change" => {
                 if let Some(patch) = p.get("changes").filter(|v| v.is_object()).cloned() {
+                    let normalized = super::helpers::normalize_config_patch_aliases(&patch)?;
                     self.save_mut_with(&inter.bot_id, "bot", true, |latest| {
                         let mut merged = serde_json::to_value(&*latest)?;
-                        super::helpers::merge_patch(&mut merged, &patch);
+                        super::helpers::merge_patch(&mut merged, &normalized);
                         let mut next: BotConfig = serde_json::from_value(merged)
                             .map_err(|e| anyhow!("Merged configuration is invalid: {e}"))?;
                         next.id = latest.id.clone();
@@ -728,7 +729,7 @@ impl Engine {
                     })
                     .await?;
                 } else {
-                    let next: BotConfig = serde_json::from_value(p["config"].clone())?;
+                    let next = super::helpers::parse_bot_config(&p["config"])?;
                     self.save_with(next, "bot", true).await?;
                 }
                 Ok("configuration updated".into())

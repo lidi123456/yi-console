@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, trErr } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
-import { errorToast, hostStatus, onAccountsUpdated, toast } from '../store';
+import { agentCapsOf, errorToast, hostAgents, hostStatus, onAccountsUpdated, toast } from '../store';
 import { rpc } from '../transport';
-import { sessionAcpAgent, sessionToolLabel, supportsAccountsTool, supportsProviderAuthTool, type Quota, type SessionInfo, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
+import { isAiSession, sessionAcpAgent, sessionAgentId, sessionToolLabel, type Quota, type SessionInfo, type ToolKind, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
 import { fmtTokens } from '../util';
 import { isAccountManagerOpen, openAccountManager } from './AccountManagerModal';
 import { Icon, ToolBadge } from './Icon';
@@ -23,8 +23,10 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
     (refresh: boolean, refreshInactive = false) => {
       const reqId = ++reqRef.current;
       const stale = () => reqRef.current !== reqId;
+      const agentId = sessionAgentId(info) ?? info.tool;
+      const caps = agentCapsOf(hostId, info);
       const loadSingle = () => {
-        rpc<Quota>(hostId, 'tools.quota', { tool: info.tool, accountId: info.accountId ?? undefined, refresh })
+        rpc<Quota>(hostId, 'agents.quota', { agent: agentId, tool: info.tool, accountId: info.accountId ?? undefined, refresh })
           .then((q) => {
             if (!stale()) setQuota(q);
           })
@@ -33,20 +35,20 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
           });
       };
       setQuota(undefined);
-      if (info.tool === 'acp') {
+      if (!caps.quota) {
         setAllGroup(null);
         setQuota(null);
         return;
       }
-      if (!supportsAccountsTool(info.tool)) {
+      if (caps.authMode !== 'accounts') {
         setAllGroup(null);
         loadSingle();
         return;
       }
-      rpc<ToolsQuotasResponse>(hostId, 'tools.quotas', { tool: info.tool, refresh, refreshInactive })
+      rpc<ToolsQuotasResponse>(hostId, 'agents.quotas', { agent: agentId, tool: info.tool, refresh, refreshInactive })
         .then((r) => {
           if (stale()) return;
-          const group = r.tools?.[0] ?? null;
+          const group = (r.agents ?? r.tools)?.[0] ?? null;
           setAllGroup(group);
           if (!group) {
             loadSingle();
@@ -81,15 +83,16 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
           else setQuota(errText(e));
         });
     },
-    [hostId, info.tool, info.accountId],
+    [hostId, info.agent, info.tool, info.acpAgentId, info.accountId],
   );
   useEffect(() => load(false, false), [load]);
   useEffect(() => {
+    const agentId = sessionAgentId(info) ?? info.tool;
     const off = onAccountsUpdated((h, updatedTool) => {
-      if (h === hostId && (!updatedTool || updatedTool === info.tool)) load(false, false);
+      if (h === hostId && (!updatedTool || updatedTool === agentId || updatedTool === info.tool)) load(false, false);
     });
     return off;
-  }, [hostId, info.tool, load]);
+  }, [hostId, info.agent, info.tool, info.acpAgentId, load]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented && !isAccountManagerOpen()) {
@@ -103,8 +106,13 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
 
   const u = info.usage;
   const total = u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
-  const noTokens = total === 0 && u.credits === 0 && (info.tool === 'cursor' || info.mode === 'terminal');
-  const creditsOnly = !noTokens && total === 0 && (u.credits > 0 || info.tool === 'kiro' || info.tool === 'qoder');
+  const caps = agentCapsOf(hostId, info);
+  const usageMode = caps.sessionUsageMode ?? 'tokens';
+  const agentsList = hostAgents(hostId);
+  const acpAgents = hostStatus(hostId).hello?.acpAgents;
+  const agentLabel = sessionToolLabel(info, acpAgents, agentsList);
+  const noTokens = total === 0 && u.credits === 0 && (usageMode === 'none' || info.mode === 'terminal');
+  const creditsOnly = !noTokens && total === 0 && (u.credits > 0 || usageMode === 'credits');
   const rows: [string, string][] = creditsOnly
     ? []
     : [
@@ -133,7 +141,7 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
           <div className="muted small">
             {info.mode === 'terminal'
               ? t('terminalModeDoesNotReport')
-              : t('cursorDoesNotReportPer')}
+              : t('agentDoesNotReportPerTurn', { agent: agentLabel })}
           </div>
         ) : (
           <>
@@ -154,7 +162,7 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
             )}
           </>
         )}
-        {info.tool !== 'shell' && (() => {
+        {isAiSession(info) && (() => {
           const quotaObj = typeof quota === 'object' ? quota : null;
           const accountBadge =
             info.accountLabel ||
@@ -168,20 +176,25 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
             allGroup?.accounts[0]?.accountId ??
             null;
           const otherAccounts = allGroup ? allGroup.accounts.filter((acc) => acc.accountId !== shownAccountId) : [];
-          const acpAgents = hostStatus(hostId).hello?.acpAgents;
-          const acp = info.tool === 'acp' ? sessionAcpAgent(info, acpAgents) : undefined;
+          const acp = sessionAcpAgent(info, acpAgents);
+          const authMode = caps.authMode;
           return (
             <>
               <div className="card-title row usage-quota-head">
                 <ToolBadge tool={info.tool} size={16} label={acp?.name || info.acpAgentName} color={acp?.color} />
-                <span style={{ whiteSpace: 'nowrap' }}>{sessionToolLabel(info, acpAgents)} {t('quota')}</span>
+                <span style={{ whiteSpace: 'nowrap' }}>{agentLabel} {t('quota')}</span>
                 <span className="grow" />
                 <span className="usage-quota-acts">
-                  {(supportsAccountsTool(info.tool) || supportsProviderAuthTool(info.tool)) && (
+                  {authMode !== 'none' && (
                     <button
                       className="btn xs"
                       onClick={() =>
-                        openAccountManager({ hostId, tool: info.tool, sessionId: info.id, accountId: info.accountId })
+                        openAccountManager({
+                          hostId,
+                          tool: (sessionAgentId(info) ?? info.tool) as ToolKind,
+                          sessionId: info.id,
+                          accountId: info.accountId,
+                        })
                       }
                     >
                       <Icon name="key" size={12} /> {t('manageAccounts')}

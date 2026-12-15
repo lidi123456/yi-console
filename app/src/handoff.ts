@@ -1,32 +1,19 @@
 import { getT } from './i18n';
-import { sessionToolLabel, type SessionInfo, type ToolKind } from './types';
+import { agentCaps, sessionToolLabel, type AgentInfo, type SessionInfo, type ToolKind } from './types';
 import { lsGet, lsSet } from './util';
 
 const t = getT('handoff');
 
-// Continue with another tool. The new session is granted yi_session read access to the original one (`Hub::create` with
-// `handoffFrom`), so the default first message gives the original session's title and id and asks the new tool to read
-// it with session_read instead of finding or parsing another tool's log (`{digest}` remains available for custom
+// Continue with another AI agent. The new session is granted yi_session read access to the original one (`Hub::create` with
+// `handoffFrom`), so the default first message gives the original session's title and id and asks the new agent to read
+// it with session_read instead of finding or parsing another agent's log (`{digest}` remains available for custom
 // templates). In the first turn it only reports back, without continuing the work.
-// Terminal sessions whose tool log the daemon can't parse (typed input isn't in our events) keep the log-file template
+// Terminal sessions whose native log the daemon can't parse (typed input isn't in our events) keep the log-file template
 
-/** Format notes for each tool's session files, so the new tool doesn't waste time guessing the format */
-function formatHint(tool: ToolKind): string {
-  switch (tool) {
-    case 'claude':
-    case 'qoder':
-      return t('jsonlOneJsonObjectPer');
-    case 'codex':
-      return t('jsonlOneJsonObjectPer2');
-    case 'kiro':
-      return t('jsonlOneJsonObjectPer3');
-    case 'codebuddy':
-      return t('jsonlOneJsonObjectPer4');
-    case 'pi':
-      return t('jsonlOneJsonObjectPer5');
-    default:
-      return '';
-  }
+/** Format notes for each agent's session files, driven by `AgentCapabilities.handoffFormatHintKey`. */
+function formatHint(info: SessionInfo | ToolKind, agents?: readonly AgentInfo[]): string {
+  const key = agentCaps(info, agents).handoffFormatHintKey;
+  return key ? String(t(key as never)) : '';
 }
 
 /** Placeholders usable in the template; system settings shows this list to the user as help */
@@ -40,12 +27,9 @@ export const HANDOFF_VARS: [string, () => string][] = [
   ['{digest}', () => t('digestOfTheOriginalSession')],
 ];
 
-/** Terminal-mode tools whose own log the daemon turns into a timeline for session_read (`history::read`) */
-const NATIVE_LOG_TOOLS: readonly ToolKind[] = ['claude', 'codex', 'qoder', 'opencode', 'pi'];
-
 /** Whether session_read sees the whole original conversation, so the session-id template can be used */
-export function handoffViaSessionRead(info: SessionInfo): boolean {
-  return info.mode !== 'terminal' || NATIVE_LOG_TOOLS.includes(info.tool);
+export function handoffViaSessionRead(info: SessionInfo, agents?: readonly AgentInfo[]): boolean {
+  return info.mode !== 'terminal' || agentCaps(info, agents).history.localReadable;
 }
 
 /** The default template follows the UI language; a user-edited one is stored in local localStorage, and leaving it empty restores the default */
@@ -58,8 +42,8 @@ export function defaultHandoffTemplate(viaSessionRead = true): string {
 
 /** The template a hand-off from `info` will use. supported false: the host's daemon predates session read grants
  *  (no `session.readGrants` / `session.digest`), so the new session couldn't call session_read and the log-file template is used */
-export function handoffTemplate(info: SessionInfo, supported = true): string {
-  return customHandoffTemplate() ?? defaultHandoffTemplate(supported && handoffViaSessionRead(info));
+export function handoffTemplate(info: SessionInfo, supported = true, agents?: readonly AgentInfo[]): string {
+  return customHandoffTemplate() ?? defaultHandoffTemplate(supported && handoffViaSessionRead(info, agents));
 }
 
 /** Whether the template needs the log file path ({path} / {format}) */
@@ -82,10 +66,13 @@ export function setHandoffTemplate(v: string | null) {
 
 /** The first message. path is the log file (empty when the template doesn't need it); exported means it is the Markdown
  *  exported by Yi Console because the tool has no log file of its own */
-export function handoffPrompt(info: SessionInfo, opts: { path?: string; exported?: boolean; digest?: string; supported?: boolean }): string {
-  const fmt = opts.exported ? t('markdownExportedByYiConsole') : formatHint(info.tool);
+export function handoffPrompt(
+  info: SessionInfo,
+  opts: { path?: string; exported?: boolean; digest?: string; supported?: boolean; agents?: readonly AgentInfo[] },
+): string {
+  const fmt = opts.exported ? t('markdownExportedByYiConsole') : formatHint(info, opts.agents);
   const vars: Record<string, string> = {
-    tool: sessionToolLabel(info),
+    tool: sessionToolLabel(info, undefined, opts.agents),
     title: info.title.trim() || t('untitledSession'),
     cwd: info.cwd,
     path: opts.path ?? '',
@@ -94,5 +81,5 @@ export function handoffPrompt(info: SessionInfo, opts: { path?: string; exported
     digest: opts.digest?.trim() || t('noDigestAvailable'),
   };
   // Unrecognized {xxx} are left as is, so braces in the user's template aren't swallowed
-  return handoffTemplate(info, opts.supported ?? true).replace(/\{(tool|title|cwd|path|format|sessionId|digest)\}/g, (_, k: string) => vars[k]);
+  return handoffTemplate(info, opts.supported ?? true, opts.agents).replace(/\{(tool|title|cwd|path|format|sessionId|digest)\}/g, (_, k: string) => vars[k]);
 }

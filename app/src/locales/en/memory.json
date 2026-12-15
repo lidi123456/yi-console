@@ -78,7 +78,7 @@
   "importOverwrite": "Overwrite existing memories with the same id",
   "sourceLabel": "Source: {{source}}",
   "sessionDrawerTitle": "Active session memories",
-  "sessionDrawerDesc": "Global and current-project memories available to this session across all 7 AI tools.",
+  "sessionDrawerDesc": "Global and current-project memories available to this session across all AI Agents.",
   "manageAll": "Manage all memories",
   "scopeGlobalShort": "Global",
   "scopeProjectShort": "Project",

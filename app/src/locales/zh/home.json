@@ -9,7 +9,7 @@
   "runningCount": "{{n}} 个在运行",
   "attnCount": "{{n}} 个等你处理",
   "accounts": "账号",
-  "accountsTip": "管理各主机 AI 工具多账号与 API Key",
+  "accountsTip": "管理各主机 AI Agent 多账号与 API Key",
   "quota": "额度",
   "aToolHitItsLimit": "有工具的额度用完了",
   "toolQuota": "工具额度",

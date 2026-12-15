@@ -4,8 +4,7 @@ import { errorToast, onAccountLogin, onAccountsUpdated, toast, useStore } from '
 import { rpc } from '../transport';
 import {
   TOOL_LABEL,
-  supportsAccountsTool,
-  supportsProviderAuthTool,
+  agentCaps,
   type AccountLoginUpdate,
   type AccountProfileView,
   type AccountQuotaEntry,
@@ -59,10 +58,19 @@ function stateChip(state: AccountState): { cls: string; text: string } {
   }
 }
 
-function authChip(tool: ToolKind, acc: AccountProfileView) {
+function authChip(_tool: ToolKind, acc: AccountProfileView, summary?: ToolAccountsSummary) {
   if (acc.actual) return actualMethodLabel(acc.actual);
-  if (acc.authKind === 'apiKey') return tool === 'cursor' ? 'CURSOR_API_KEY' : tx('authApiKey');
-  return tool === 'codex' ? tx('authChatgpt') : tool === 'antigravity' ? tx('authGoogle') : tx('authOauth');
+  const schema = summary?.authSchema;
+  if (acc.authKind === 'apiKey') {
+    if (schema?.apiKeyLabelKey) {
+      return schema.apiKeyLabelKey === 'CURSOR_API_KEY' ? 'CURSOR_API_KEY' : String(tx(schema.apiKeyLabelKey as never));
+    }
+    return tx('authApiKey');
+  }
+  if (schema?.oauthLabelKey) {
+    return String(tx(schema.oauthLabelKey as never));
+  }
+  return tx('authOauth');
 }
 
 const AVATAR_COLORS = ['#0969da', '#8250df', '#bf8700', '#1a7f37', '#cf222e', '#6e7781', '#bc4c00', '#1b7c83'];
@@ -147,11 +155,29 @@ export function AccountManagerModal({
   const connectedHosts = useMemo(() => hosts.filter((h) => h.status.status === 'connected'), [hosts]);
   const [hostId, setHostId] = useState(initialHostId);
   const activeHost = hosts.find((h) => h.config.id === hostId);
+  const hostAgents = activeHost?.status.hello?.agents;
+  const accountTools = useMemo<ToolKind[]>(() => {
+    const fromHello = (hostAgents ?? [])
+      .filter((a) => a.capabilities.authMode !== 'none')
+      .map((a) => a.id as ToolKind);
+    return fromHello.length > 0 ? fromHello : ACCOUNT_TOOLS;
+  }, [hostAgents]);
+  const isProviderToolOf = useCallback(
+    (k: ToolKind) => agentCaps(k, hostAgents).authMode === 'providerAuth',
+    [hostAgents],
+  );
+  const supportsQuotaOf = useCallback(
+    (k: ToolKind) => agentCaps(k, hostAgents).quota,
+    [hostAgents],
+  );
   const isLocal = activeHost?.config.kind === 'local';
   const canSwitchHost = !sessionId && connectedHosts.some((h) => h.config.id !== hostId);
   const [tool, setTool] = useState<ToolKind>(() =>
-    initialTool && (supportsAccountsTool(initialTool) || supportsProviderAuthTool(initialTool)) ? initialTool : 'claude',
+    initialTool && agentCaps(initialTool, activeHost?.status.hello?.agents).authMode !== 'none'
+      ? initialTool
+      : (accountTools[0] ?? 'claude'),
   );
+  const activeAgentName = hostAgents?.find((a) => a.id === tool)?.displayName || TOOL_LABEL[tool] || tool;
   const [summaries, setSummaries] = useState<Record<string, ToolAccountsSummary>>({});
   const [providerCounts, setProviderCounts] = useState<Record<string, number>>({});
   const [providerLayerOpen, setProviderLayerOpen] = useState(false);
@@ -195,17 +221,17 @@ export function AccountManagerModal({
 
   const loadToolQuotas = useCallback(
     async (targetTool: ToolKind, refresh: boolean, refreshInactive: boolean): Promise<boolean> => {
-      if (supportsProviderAuthTool(targetTool)) return false;
+      if (isProviderToolOf(targetTool) || !supportsQuotaOf(targetTool)) return false;
       if (hostIdRef.current !== hostId || !mountedRef.current) return false;
       const epoch = hostEpochRef.current;
       const isProbe = refresh || refreshInactive;
       const probeId = isProbe ? ++probeReqRef.current : 0;
       if (isProbe) setProbing(true);
       try {
-        const res = await rpc<ToolsQuotasResponse>(hostId, 'tools.quotas', { tool: targetTool, refresh, refreshInactive });
+        const res = await rpc<ToolsQuotasResponse>(hostId, 'agents.quotas', { agent: targetTool, tool: targetTool, refresh, refreshInactive });
         if (hostEpochRef.current !== epoch || hostIdRef.current !== hostId || !mountedRef.current) return false;
         const next: Record<string, AccountQuotaEntry> = {};
-        for (const grp of res.tools ?? []) for (const entry of grp.accounts ?? []) next[entry.accountId] = entry;
+        for (const grp of res.agents ?? res.tools ?? []) for (const entry of grp.accounts ?? []) next[entry.accountId] = entry;
         setQuotasByAcc((prev) => ({ ...prev, ...next }));
         return true;
       } catch (e) {
@@ -225,34 +251,43 @@ export function AccountManagerModal({
         }
       }
     },
-    [hostId],
+    [hostId, isProviderToolOf, supportsQuotaOf],
   );
 
   const loadAccounts = useCallback(
     async (targetTool?: ToolKind) => {
-      if (targetTool && supportsProviderAuthTool(targetTool)) return;
+      if (targetTool && isProviderToolOf(targetTool)) return;
       if (hostIdRef.current !== hostId || !mountedRef.current) return;
       const epoch = hostEpochRef.current;
       setLoading(true);
       try {
-        const r = await rpc<{ tools: ToolAccountsSummary[]; logins?: AccountLoginUpdate[] }>(hostId, 'tools.accounts.list', {
+        const r = await rpc<{ agents?: ToolAccountsSummary[]; tools: ToolAccountsSummary[]; logins?: AccountLoginUpdate[] }>(hostId, 'agents.accounts.list', {
+          agent: targetTool,
           tool: targetTool,
           checkNative: true,
         });
         if (hostEpochRef.current !== epoch || hostIdRef.current !== hostId || !mountedRef.current) return;
+        const list = r.agents ?? r.tools ?? [];
         setSummaries((prev) => {
           const next = { ...prev };
-          for (const s of r.tools ?? []) next[s.tool] = s;
+          for (const s of list) {
+            const key = s.agent ?? s.tool;
+            next[key] = s;
+            if (s.tool && s.tool !== key) next[s.tool] = s;
+          }
           return next;
         });
         setOrder(null);
         // A sign-in still running from before (the window was closed meanwhile): show it again
-        const active = (r.logins ?? []).find(
-          (j) => !supportsProviderAuthTool(j.tool) && j.tool === (targetTool ?? tool) && j.running,
-        );
+        const active = (r.logins ?? []).find((j) => {
+          const jAgent = (j.agent ?? j.tool) as ToolKind;
+          return !isProviderToolOf(jAgent) && jAgent === (targetTool ?? tool) && j.running;
+        });
         if (active) {
+          const activeAgent = (active.agent ?? active.tool) as ToolKind;
+          const matchedSum = list.find((s) => (s.agent ?? s.tool) === activeAgent);
           setLoginJob(active);
-          setLayer((l) => l ?? { k: 'login', mode: active.mode, loginKind: loginKindOf(active.tool, active.mode) });
+          setLayer((l) => l ?? { k: 'login', mode: active.mode, loginKind: loginKindOf(activeAgent, active.mode, matchedSum) });
         }
       } catch (e) {
         if (hostEpochRef.current === epoch && hostIdRef.current === hostId && mountedRef.current) errorToast(e);
@@ -260,7 +295,7 @@ export function AccountManagerModal({
         if (hostEpochRef.current === epoch && hostIdRef.current === hostId && mountedRef.current) setLoading(false);
       }
     },
-    [hostId, tool],
+    [hostId, tool, isProviderToolOf],
   );
   const reloadTool = useCallback(() => void loadAccounts(tool), [loadAccounts, tool]);
 
@@ -280,12 +315,13 @@ export function AccountManagerModal({
   useEffect(() => {
     const offAcc = onAccountsUpdated((h, updatedTool) => {
       if (h !== hostId) return;
-      if (updatedTool && supportsProviderAuthTool(updatedTool)) return;
+      if (updatedTool && isProviderToolOf(updatedTool)) return;
       void loadAccounts(updatedTool);
       if (!updatedTool || updatedTool === tool) void loadToolQuotas(tool, false, false);
     });
     const offLogin = onAccountLogin((h, upd) => {
-      if (h !== hostId || upd.tool !== tool || supportsProviderAuthTool(upd.tool)) return;
+      const updAgent = (upd.agent ?? upd.tool) as ToolKind;
+      if (h !== hostId || updAgent !== tool || isProviderToolOf(updAgent)) return;
       setLoginJob((cur) => (cur && cur.jobId !== upd.jobId && cur.running ? cur : upd));
       if (!upd.running) {
         void loadAccounts(tool);
@@ -296,7 +332,7 @@ export function AccountManagerModal({
       offAcc();
       offLogin();
     };
-  }, [hostId, tool, loadAccounts, loadToolQuotas]);
+  }, [hostId, tool, loadAccounts, loadToolQuotas, isProviderToolOf]);
 
   const summary = summaries[tool];
   const isolation = summary?.oauthIsolation;
@@ -324,9 +360,10 @@ export function AccountManagerModal({
 
   const startLogin = async (mode?: string, relogin?: AccountProfileView) => {
     setLoginJob(null);
-    setLayer({ k: 'login', mode, loginKind: loginKindOf(tool, mode), relogin });
+    setLayer({ k: 'login', mode, loginKind: loginKindOf(tool, mode, summary), relogin });
     try {
-      const upd = await rpc<AccountLoginUpdate>(hostId, 'tools.accounts.loginStart', {
+      const upd = await rpc<AccountLoginUpdate>(hostId, 'agents.accounts.loginStart', {
+        agent: tool,
         tool,
         mode,
         accountId: relogin?.id,
@@ -342,13 +379,13 @@ export function AccountManagerModal({
   const capture = async (source?: 'oauth' | 'apiKey') => {
     const ns = summary?.nativeStatus;
     const suggested =
-      tool === 'codex' && source !== 'oauth' && ns?.actual?.method === 'providerApiKey'
-        ? `codex (${ns.actual.provider})`
-        : nativeWho(summary) || `${TOOL_LABEL[tool]} ${source === 'apiKey' ? 'API Key' : ''}`.trim();
+      source !== 'oauth' && ns?.actual?.method === 'providerApiKey' && ns.actual.provider
+        ? `${tool} (${ns.actual.provider})`
+        : nativeWho(summary) || `${activeAgentName} ${source === 'apiKey' ? 'API Key' : ''}`.trim();
     const label = await askText({ title: tx('captureNameTitle'), label: tx('captureNameLabel'), value: suggested, okText: tx('save') });
     if (label === null) return;
     await run(async () => {
-      const view = await rpc<AccountProfileView>(hostId, 'tools.accounts.capture', { tool, source, label: label.trim() || undefined });
+      const view = await rpc<AccountProfileView>(hostId, 'agents.accounts.capture', { agent: tool, tool, source, label: label.trim() || undefined });
       toast(tx('capturedToast', { label: view.label }), 'info');
       setLayer(null);
       await loadAccounts(tool);
@@ -383,14 +420,14 @@ export function AccountManagerModal({
       if (running > 0) {
         const ok = await askConfirm({
           title: tx('activateConfirmTitle'),
-          message: tx('activateConfirm', { count: running, tool: TOOL_LABEL[tool], label: acc.label }),
+          message: tx('activateConfirm', { count: running, tool: activeAgentName, label: acc.label }),
           okText: tx('setDefault'),
         });
         if (!ok) return;
       }
     }
     await run(async () => {
-      await rpc(hostId, 'tools.accounts.activate', { tool, accountId: acc.id });
+      await rpc(hostId, 'agents.accounts.activate', { agent: tool, tool, accountId: acc.id });
       toast(tx('activatedToast', { label: acc.label }), 'info');
       await loadAccounts(tool);
       void loadToolQuotas(tool, false, false);
@@ -408,13 +445,13 @@ export function AccountManagerModal({
 
   const setFailover = (acc: AccountProfileView, allow: boolean) =>
     run(async () => {
-      await rpc(hostId, 'tools.accounts.save', { tool, id: acc.id, allowAutoFailover: allow });
+      await rpc(hostId, 'agents.accounts.save', { agent: tool, tool, id: acc.id, allowAutoFailover: allow });
       await loadAccounts(tool);
     });
 
   const exportAcc = (acc: AccountProfileView) =>
     run(async () => {
-      const bundle = await rpc<unknown>(hostId, 'tools.accounts.export', { tool, accountId: acc.id });
+      const bundle = await rpc<unknown>(hostId, 'agents.accounts.export', { agent: tool, tool, accountId: acc.id });
       const text = JSON.stringify(bundle, null, 2);
       setLayer({ k: 'export', text });
       try {
@@ -429,7 +466,7 @@ export function AccountManagerModal({
     const ok = await askConfirm({ title: tx('delete'), message: tx('deleteConfirm', { label: acc.label }), okText: tx('delete'), danger: true });
     if (!ok) return;
     await run(async () => {
-      await rpc(hostId, 'tools.accounts.delete', { tool, accountId: acc.id });
+      await rpc(hostId, 'agents.accounts.delete', { agent: tool, tool, accountId: acc.id });
       toast(tx('deletedToast', { label: acc.label }), 'info');
       await loadAccounts(tool);
     });
@@ -447,7 +484,7 @@ export function AccountManagerModal({
     });
     if (!ok) return;
     await run(async () => {
-      const view = await rpc<AccountProfileView>(hostId, 'tools.accounts.convert', { tool, accountId: acc.id, to });
+      const view = await rpc<AccountProfileView>(hostId, 'agents.accounts.convert', { agent: tool, tool, accountId: acc.id, to });
       toast(tx('convertedToast', { label: view.label }), 'info');
       await loadAccounts(tool);
       void loadToolQuotas(tool, false, false);
@@ -457,7 +494,7 @@ export function AccountManagerModal({
   const saveOrder = (ids: string[]) =>
     run(async () => {
       setOrder(ids);
-      await rpc(hostId, 'tools.accounts.reorder', { tool, ids });
+      await rpc(hostId, 'agents.accounts.reorder', { agent: tool, tool, ids });
       await loadAccounts(tool);
     });
   const move = (acc: AccountProfileView, d: -1 | 1) => {
@@ -480,10 +517,13 @@ export function AccountManagerModal({
     setOrder(ids);
   };
 
-  // Kiro's in-app sign-in is Builder ID only: re-signing a Google / GitHub / Identity Center account would replace it
+  // Agents with an external terminal-only identity (e.g. non-Builder-ID Kiro workspaces) should not be overwritten by in-app device login.
+  const hasMixedTerminalFlow = !!summary?.authSchema?.loginFlows.some((f) => f.dialogKind === 'terminal');
   const canRelogin = (acc: AccountProfileView) =>
-    acc.authKind === 'oauth' && canLogin && (tool !== 'kiro' || acc.identity.workspace === 'Builder ID');
-  const reloginMode = tool === 'codex' ? 'device_auth' : undefined;
+    acc.authKind === 'oauth' &&
+    canLogin &&
+    (!hasMixedTerminalFlow || !acc.identity.workspace || acc.identity.workspace === 'Builder ID');
+  const reloginMode = summary?.authSchema?.reloginMode ?? undefined;
 
   const primaryAction = (acc: AccountProfileView) => {
     if (acc.state === 'needsLogin' && canRelogin(acc)) return 'relogin';
@@ -535,13 +575,13 @@ export function AccountManagerModal({
     ? null
     : ns.actual
       ? ns.loggedIn
-        ? tx('nativeLoggedIn', { tool: TOOL_LABEL[tool], method: actualMethodLabel(ns.actual) })
-        : tx('nativeKeyMissing', { tool: TOOL_LABEL[tool], method: actualMethodLabel(ns.actual) })
+        ? tx('nativeLoggedIn', { tool: activeAgentName, method: actualMethodLabel(ns.actual) })
+        : tx('nativeKeyMissing', { tool: activeAgentName, method: actualMethodLabel(ns.actual) })
       : ns.loggedIn
         ? nativeWho(summary)
-          ? tx('nativeLoggedInWho', { tool: TOOL_LABEL[tool], who: nativeWho(summary) })
-          : tx('nativeLoggedIn', { tool: TOOL_LABEL[tool], method: ns.authMethod ?? 'OAuth' })
-        : tx('nativeNotLoggedIn', { tool: TOOL_LABEL[tool] });
+          ? tx('nativeLoggedInWho', { tool: activeAgentName, who: nativeWho(summary) })
+          : tx('nativeLoggedIn', { tool: activeAgentName, method: ns.authMethod ?? 'OAuth' })
+        : tx('nativeNotLoggedIn', { tool: activeAgentName });
   const hasDetails = !!(ns?.actual || ns?.envOverride || ns?.detail);
   const captureOpt = options.find((o) => o.kind === 'capture');
   const captureSource = captureOpt?.kind === 'capture' ? captureOpt.source : undefined;
@@ -577,10 +617,10 @@ export function AccountManagerModal({
     setLoginJob(null);
     setDetails(false);
     setOrder(null);
-    if (!supportsProviderAuthTool(k) && !summaries[k]) void loadAccounts(k);
+    if (!isProviderToolOf(k) && !summaries[k]) void loadAccounts(k);
   };
 
-  const isProviderTool = supportsProviderAuthTool(tool);
+  const isProviderTool = isProviderToolOf(tool);
 
   return (
     <div className="modal-bg" onMouseDown={() => { if (!layer && !providerLayerOpen) onClose(); }}>
@@ -598,10 +638,14 @@ export function AccountManagerModal({
                 openMenu(
                   { clientX: r.left, clientY: r.bottom + 4 },
                   connectedHosts.map((h) => {
-                    const cnt = (h.status.hello?.tools ?? []).reduce(
-                      (sum, ti) => sum + (supportsAccountsTool(ti.kind) || supportsProviderAuthTool(ti.kind) ? (ti.accountCount ?? 0) : 0),
-                      0,
-                    );
+                    const hAgents = h.status.hello?.agents;
+                    const cnt =
+                      hAgents && hAgents.length > 0
+                        ? hAgents.reduce((sum, ai) => sum + (ai.capabilities.authMode !== 'none' ? (ai.accountCount ?? 0) : 0), 0)
+                        : (h.status.hello?.tools ?? []).reduce(
+                            (sum, ti) => sum + (agentCaps(ti.kind).authMode !== 'none' ? (ti.accountCount ?? 0) : 0),
+                            0,
+                          );
                     return {
                       label: h.config.name,
                       hint: cnt > 0 ? tx('hostAccountCount', { count: cnt }) : undefined,
@@ -617,16 +661,17 @@ export function AccountManagerModal({
               <Icon name="down" size={11} />
             </button>
           )}
-          {ACCOUNT_TOOLS.map((k) => {
-            const isProv = supportsProviderAuthTool(k);
+          {accountTools.map((k) => {
+            const isProv = isProviderToolOf(k);
             const s = summaries[k];
-            const helloCnt = activeHost?.status.hello?.tools.find((t) => t.kind === k)?.accountCount ?? 0;
+            const helloAgent = hostAgents?.find((a) => a.id === k);
+            const helloCnt = helloAgent?.accountCount ?? activeHost?.status.hello?.tools.find((t) => t.kind === k)?.accountCount ?? 0;
             const n = isProv ? (providerCounts[k] ?? helloCnt) : (s?.accounts.length ?? 0);
             const dot = isProv ? (n > 0 ? 'ok' : '') : toolDot(s);
             return (
               <button key={k} type="button" className={`acc2-ti ${tool === k ? 'on' : ''}`} onClick={() => switchTool(k)}>
                 <ToolBadge tool={k} size={18} />
-                <span className="acc2-ti-name">{TOOL_LABEL[k]}</span>
+                <span className="acc2-ti-name">{helloAgent?.displayName || TOOL_LABEL[k]}</span>
                 <span className="acc2-ti-n">
                   {dot && <span className={`acc-dot ${dot}`} />}
                   {n > 0 ? n : '—'}
@@ -654,13 +699,17 @@ export function AccountManagerModal({
         <div className="acc2-main">
           <div className="acc2-head">
             <ToolBadge tool={tool} size={22} />
-            <h3>{TOOL_LABEL[tool]}</h3>
+            <h3>{activeAgentName}</h3>
             {isolation && (
               <span
                 className={`acc-chip ${isolation === 'hostActive' ? 'warn' : ''}`}
                 title={isolation === 'hostActive' ? tx('chipHostActiveTip') : tx('chipIsolatedTip')}
               >
-                {tool === 'codebuddy' ? tx('chipSharedIde') : isolation === 'hostActive' ? tx('chipHostActive') : tx('chipIsolated')}
+                {summary?.authSchema?.isolationChipKey
+                  ? String(tx(summary.authSchema.isolationChipKey as never))
+                  : isolation === 'hostActive'
+                    ? tx('chipHostActive')
+                    : tx('chipIsolated')}
               </span>
             )}
             <span className="grow" />
@@ -672,7 +721,7 @@ export function AccountManagerModal({
                   disabled={busy}
                   onChange={(e) =>
                     void run(async () => {
-                      await rpc(hostId, 'tools.accounts.setPolicy', { tool, autoFailover: e.target.checked });
+                      await rpc(hostId, 'agents.accounts.setPolicy', { agent: tool, tool, autoFailover: e.target.checked });
                       await loadAccounts(tool);
                     })
                   }
@@ -681,9 +730,11 @@ export function AccountManagerModal({
                 <span className="acc2-hide-sm">{tx('autoFailover')}</span>
               </label>
             )}
-            <button className="icon-btn" title={tx('refreshQuotas')} disabled={probing} onClick={refreshClick}>
-              <Icon name="refresh" size={15} />
-            </button>
+            {supportsQuotaOf(tool) && (
+              <button className="icon-btn" title={tx('refreshQuotas')} disabled={probing} onClick={refreshClick}>
+                <Icon name="refresh" size={15} />
+              </button>
+            )}
             <button className="btn small primary" onClick={() => setLayer({ k: 'add' })}>
               <Icon name="plus" size={12} /> <span className="acc2-hide-sm">{tx('addAccount')}</span>
               <span className="acc2-show-sm">{tx('addShort')}</span>
@@ -716,7 +767,7 @@ export function AccountManagerModal({
           )}
           {accounts.length > 0 && (isolation === 'hostActive' || accounts.length > 1) && (
             <div className="acc-hint">
-              {isolation === 'hostActive' && <span>{tx('hostActiveHint', { tool: TOOL_LABEL[tool] })} </span>}
+              {isolation === 'hostActive' && <span>{tx('hostActiveHint', { tool: activeAgentName })} </span>}
               {accounts.length > 1 && <span>{tx('orderHint')}</span>}
             </div>
           )}
@@ -726,7 +777,7 @@ export function AccountManagerModal({
               <div className="muted small acc2-empty">…</div>
             ) : accounts.length === 0 ? (
               <div className="acc2-empty">
-                <b>{tx('emptyTitle', { tool: TOOL_LABEL[tool] })}</b>
+                <b>{tx('emptyTitle', { tool: activeAgentName })}</b>
                 {ns?.loggedIn && !matched && nativeWho(summary) && <span className="acc-sub">{tx('emptyNative', { who: nativeWho(summary) })}</span>}
                 {ns?.loggedIn && !matched ? (
                   <>
@@ -809,7 +860,7 @@ export function AccountManagerModal({
                         {acc.active && <span className="acc-chip dark">{tx('activeBadge')}</span>}
                         {isSessionAcc && <span className="acc-chip ok">{tx('sessionCurrentBadge')}</span>}
                         <span className="acc-chip" title={mismatch ? tx('savedAsOauth') : undefined}>
-                          {authChip(tool, acc)}
+                          {authChip(tool, acc, summary)}
                         </span>
                         {acc.identity.plan &&
                           !mismatch &&
@@ -872,11 +923,15 @@ export function AccountManagerModal({
         </div>
         )}
 
-        {layer?.k === 'add' && <AddChooser tool={tool} options={options} onPick={pick} onClose={() => setLayer(null)} />}
+        {layer?.k === 'add' && (
+          <AddChooser tool={tool} agentLabel={activeAgentName} options={options} onPick={pick} onClose={() => setLayer(null)} />
+        )}
         {layer?.k === 'login' && (
           <LoginDialog
             hostId={hostId}
             tool={tool}
+            agentLabel={activeAgentName}
+            mode={layer.mode}
             job={loginJob}
             loginKind={layer.loginKind}
             relogin={layer.relogin}
@@ -899,6 +954,7 @@ export function AccountManagerModal({
         {layer?.k === 'terminal' && (
           <TerminalGuide
             tool={tool}
+            agentLabel={activeAgentName}
             summary={summary}
             onRecheck={() => loadAccounts(tool)}
             onCapture={() => void capture()}
@@ -913,6 +969,7 @@ export function AccountManagerModal({
           <AccountDrawer
             hostId={hostId}
             tool={tool}
+            summary={summary}
             target={{ acc: layer.acc }}
             onClose={() => setLayer(null)}
             onSaved={() => {
@@ -927,9 +984,10 @@ export function AccountManagerModal({
             hostId={hostId}
             onClose={() => setLayer(null)}
             onDone={(v) => {
+              const nextTool = (v.agent ?? v.tool) as ToolKind;
               setLayer(null);
-              setTool(v.tool);
-              void loadAccounts(v.tool);
+              setTool(nextTool);
+              void loadAccounts(nextTool);
             }}
           />
         )}

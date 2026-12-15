@@ -25,7 +25,7 @@ const SMALL_FILE_THRESHOLD: u64 = 256 * 1024;
 const HEAD_SCAN_BUDGET: u64 = 512 * 1024;
 const HEAD_FALLBACK_BUDGET: u64 = 2 * 1024 * 1024;
 const TAIL_SCAN_WINDOWS: &[u64] = &[64 * 1024, 256 * 1024, 1024 * 1024];
-const ACP_CACHE_TTL_MS: i64 = 60_000;
+pub(crate) const ACP_CACHE_TTL_MS: i64 = 60_000;
 const GIT_META_CACHE_TTL: Duration = Duration::from_secs(60);
 
 type AcpWaitResult = std::result::Result<Vec<HistoryEntry>, String>;
@@ -49,6 +49,7 @@ static ACP_INFLIGHT: OnceLock<Mutex<HashMap<(ToolKind, String), AcpInflightRx>>>
 
 #[derive(Debug, Clone, Default)]
 pub struct HistoryListOpts {
+    pub agent: Option<AgentId>,
     pub tool: Option<ToolKind>,
     pub cwd: Option<String>,
     pub since_ms: Option<i64>,
@@ -57,6 +58,55 @@ pub struct HistoryListOpts {
     pub refresh: bool,
     pub cached_first: bool,
     pub local_only: bool,
+}
+
+/// Shared execution context passed into each agent's `AgentHistory::list_history`.
+pub struct HistoryListContext<'a> {
+    pub opts: &'a HistoryListOpts,
+    pub store: Option<&'a Store>,
+    pub settings: &'a DaemonSettings,
+    pub accounts: Option<&'a crate::accounts::AccountManager>,
+}
+
+/// Entries and cache/sync metadata contributed by one `AgentHistory::list_history` call.
+#[derive(Debug, Default)]
+pub struct HistoryListContribution {
+    pub entries: Vec<(HistoryEntry, Option<PathBuf>)>,
+    pub from_cache: bool,
+    pub syncing: bool,
+}
+
+/// Shared helper for file-backed agents that scan local logs via SQLite incremental index.
+pub(crate) async fn list_indexed_files<F>(
+    tool_key: &'static str,
+    ctx: &HistoryListContext<'_>,
+    scan: F,
+) -> HistoryListContribution
+where
+    F: FnOnce(
+            HashMap<String, CachedHistoryRow>,
+            Option<i64>,
+        ) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool)
+        + Send
+        + 'static,
+{
+    let index = ctx
+        .store
+        .and_then(|s| s.load_history_index(tool_key).ok())
+        .unwrap_or_default();
+    let since = ctx.opts.since_ms;
+    let (entries, upserts, stale, hit_cache) =
+        tokio::task::spawn_blocking(move || scan(index, since))
+            .await
+            .unwrap_or_default();
+    if let Some(s) = ctx.store {
+        let _ = s.upsert_history_index_batch(tool_key, &upserts, &stale);
+    }
+    HistoryListContribution {
+        entries: entries.into_iter().map(|(e, p)| (e, Some(p))).collect(),
+        from_cache: hit_cache,
+        syncing: false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -105,13 +155,16 @@ fn lookup_cached_path(tool: ToolKind, id: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Legacy signature preserved for terminal session inference (`hub/terminal.rs`).
-pub async fn list(
+/// List history entries using the supplied `AgentRegistry` (used by `hub/terminal.rs`).
+pub async fn list_with_registry(
+    agent: Option<AgentId>,
     tool: Option<ToolKind>,
+    registry: &crate::agents::AgentRegistry,
     settings: &DaemonSettings,
     accounts: Option<&crate::accounts::AccountManager>,
 ) -> Vec<HistoryEntry> {
     let opts = HistoryListOpts {
+        agent,
         tool,
         include_noise: true,
         refresh: true,
@@ -119,302 +172,53 @@ pub async fn list(
         ..Default::default()
     };
     let imported = HashMap::new();
-    list_query_with_store(opts, None, settings, accounts, &imported)
+    list_query_with_registry(opts, None, registry, settings, accounts, &imported)
         .await
         .entries
 }
 
-/// Full 3-tier history query used by `history.list` RPC.
-pub async fn list_query(
-    opts: HistoryListOpts,
-    store: &Store,
-    settings: &DaemonSettings,
-    accounts: Option<&crate::accounts::AccountManager>,
-    imported_map: &HashMap<(ToolKind, Option<String>, String), String>,
-) -> HistoryListResponse {
-    list_query_with_store(opts, Some(store), settings, accounts, imported_map).await
-}
-
-async fn list_query_with_store(
+/// Full 3-tier history query driven by registered `AgentHistory` implementations.
+pub async fn list_query_with_registry(
     opts: HistoryListOpts,
     store: Option<&Store>,
+    registry: &crate::agents::AgentRegistry,
     settings: &DaemonSettings,
     accounts: Option<&crate::accounts::AccountManager>,
-    imported_map: &HashMap<(ToolKind, Option<String>, String), String>,
+    imported_map: &HashMap<(String, String), String>,
 ) -> HistoryListResponse {
     let t0 = Instant::now();
-    let want = |t: ToolKind| opts.tool.map(|x| x == t).unwrap_or(true);
+    let ctx = HistoryListContext {
+        opts: &opts,
+        store,
+        settings,
+        accounts,
+    };
     let mut raw: Vec<(HistoryEntry, Option<PathBuf>)> = vec![];
     let mut from_cache = false;
     let mut syncing = false;
 
-    // File-backed local tools (Claude, Codex, Qoder, CodeBuddy, Kiro, Cursor local)
-    let want_claude = want(ToolKind::Claude);
-    let want_codex = want(ToolKind::Codex);
-    let want_qoder = want(ToolKind::Qoder) && crate::tools::resolve(ToolKind::Qoder, settings).is_some();
-    let want_codebuddy = want(ToolKind::Codebuddy) && crate::tools::resolve(ToolKind::Codebuddy, settings).is_some();
-    let want_kiro = want(ToolKind::Kiro);
-    let want_cursor = want(ToolKind::Cursor);
-    let want_agy = want(ToolKind::Antigravity);
-    let want_opencode = want(ToolKind::Opencode);
-    let want_pi = want(ToolKind::Pi);
+    let candidates: Vec<std::sync::Arc<dyn crate::agents::AiAgent>> = if let Some(ref aid) = opts.agent {
+        registry.resolve(aid, settings).into_iter().collect()
+    } else if let Some(tool) = opts.tool {
+        AgentId::from_tool_kind(tool, None)
+            .and_then(|aid| registry.resolve(&aid, settings))
+            .into_iter()
+            .collect()
+    } else {
+        registry.builtins().to_vec()
+    };
 
-    if want_claude {
-        let index = store
-            .and_then(|s| s.load_history_index(ToolKind::Claude.as_str()).ok())
-            .unwrap_or_default();
-        let since = opts.since_ms;
-        let (entries, upserts, stale, hit_cache) =
-            tokio::task::spawn_blocking(move || scan_claude_indexed(index, since))
-                .await
-                .unwrap_or_default();
-        if let Some(s) = store {
-            let _ = s.upsert_history_index_batch(ToolKind::Claude.as_str(), &upserts, &stale);
-        }
-        from_cache |= hit_cache;
-        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
+    for agent in candidates {
+        let Some(hist) = agent.history() else {
+            continue;
+        };
+        let contrib = hist.list_history(&ctx).await;
+        from_cache |= contrib.from_cache;
+        syncing |= contrib.syncing;
+        raw.extend(contrib.entries);
     }
 
-    if want_codex {
-        let index = store
-            .and_then(|s| s.load_history_index(ToolKind::Codex.as_str()).ok())
-            .unwrap_or_default();
-        let since = opts.since_ms;
-        let (entries, upserts, stale, hit_cache) =
-            tokio::task::spawn_blocking(move || scan_codex_indexed(index, since))
-                .await
-                .unwrap_or_default();
-        if let Some(s) = store {
-            let _ = s.upsert_history_index_batch(ToolKind::Codex.as_str(), &upserts, &stale);
-        }
-        from_cache |= hit_cache;
-        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
-    }
-
-    if want_qoder {
-        let index = store
-            .and_then(|s| s.load_history_index(ToolKind::Qoder.as_str()).ok())
-            .unwrap_or_default();
-        let since = opts.since_ms;
-        let (entries, upserts, stale, hit_cache) =
-            tokio::task::spawn_blocking(move || scan_qoder_indexed(index, since))
-                .await
-                .unwrap_or_default();
-        if let Some(s) = store {
-            let _ = s.upsert_history_index_batch(ToolKind::Qoder.as_str(), &upserts, &stale);
-        }
-        from_cache |= hit_cache;
-        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
-    }
-
-    if want_codebuddy {
-        let index = store
-            .and_then(|s| s.load_history_index(ToolKind::Codebuddy.as_str()).ok())
-            .unwrap_or_default();
-        let since = opts.since_ms;
-        let (entries, upserts, stale, hit_cache) =
-            tokio::task::spawn_blocking(move || scan_codebuddy_indexed(index, since))
-                .await
-                .unwrap_or_default();
-        if let Some(s) = store {
-            let _ = s.upsert_history_index_batch(ToolKind::Codebuddy.as_str(), &upserts, &stale);
-        }
-        from_cache |= hit_cache;
-        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
-    }
-
-    if want_kiro {
-        let index = store
-            .and_then(|s| s.load_history_index(ToolKind::Kiro.as_str()).ok())
-            .unwrap_or_default();
-        let has_local_dir = kiro_cli_dir().is_dir();
-        if has_local_dir {
-            let since = opts.since_ms;
-            let (entries, upserts, stale, hit_cache) =
-                tokio::task::spawn_blocking(move || scan_kiro_indexed(index, since))
-                    .await
-                    .unwrap_or_default();
-            if let Some(s) = store {
-                let _ = s.upsert_history_index_batch(ToolKind::Kiro.as_str(), &upserts, &stale);
-            }
-            from_cache |= hit_cache;
-            if !entries.is_empty() || opts.local_only || !opts.refresh {
-                raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
-            } else if let Some(p) = crate::tools::resolve(ToolKind::Kiro, settings) {
-                raw.extend(
-                    list_kiro(&p)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|e| (e, None)),
-                );
-            }
-        } else if !opts.local_only {
-            if let Some(p) = crate::tools::resolve(ToolKind::Kiro, settings) {
-                raw.extend(
-                    list_kiro(&p)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|e| (e, None)),
-                );
-            }
-        }
-    }
-
-    if want_cursor {
-        let mut local_entries = tokio::task::spawn_blocking(list_cursor_local)
-            .await
-            .unwrap_or_default();
-        let resolved = accounts.and_then(|a| a.resolve(ToolKind::Cursor, None));
-        let account_key = resolved
-            .as_ref()
-            .map(|r| r.id.clone())
-            .unwrap_or_else(|| "default".to_string());
-        let cached_acp = store.and_then(|s| {
-            s.load_history_acp_cache(ToolKind::Cursor.as_str(), &account_key)
-                .ok()
-                .flatten()
-        });
-        let now = now_ms();
-        let cache_fresh = cached_acp
-            .as_ref()
-            .is_some_and(|(ts, _)| now.saturating_sub(*ts) < ACP_CACHE_TTL_MS);
-        if let Some((_, acp_entries)) = cached_acp {
-            merge_cursor_acp_metadata(&mut local_entries, &acp_entries);
-            from_cache = true;
-        }
-        if !opts.local_only {
-            if let Some(p) = crate::tools::resolve(ToolKind::Cursor, settings) {
-                if opts.refresh || !opts.cached_first {
-                    if let (Some(mgr), Some(res)) = (accounts, &resolved) {
-                        if res.auth_kind == AccountAuthKind::Oauth {
-                            mgr.restore_cursor_oauth_if_api_key_polluted(&res.id);
-                        }
-                    }
-                    let env = resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default();
-                    let unset = resolved.as_ref().map(|r| r.env_unset.clone()).unwrap_or_default();
-                    if let Ok(acp_entries) = list_acp_singleflight(
-                        ToolKind::Cursor,
-                        &account_key,
-                        &p,
-                        &env,
-                        &unset,
-                        None,
-                        store,
-                    )
-                    .await
-                    {
-                        merge_cursor_acp_metadata(&mut local_entries, &acp_entries);
-                    }
-                } else if !cache_fresh {
-                    syncing = true;
-                }
-            }
-        }
-        raw.extend(local_entries.into_iter().map(|e| (e, None)));
-    }
-
-    if want_agy {
-        if let Some(p) = crate::tools::resolve(ToolKind::Antigravity, settings) {
-            let resolved = accounts.and_then(|a| a.resolve(ToolKind::Antigravity, None));
-            let account_key = resolved
-                .as_ref()
-                .map(|r| r.id.clone())
-                .unwrap_or_else(|| "default".to_string());
-            let cached_acp = store.and_then(|s| {
-                s.load_history_acp_cache(ToolKind::Antigravity.as_str(), &account_key)
-                    .ok()
-                    .flatten()
-            });
-            let now = now_ms();
-            let cache_fresh = cached_acp
-                .as_ref()
-                .is_some_and(|(ts, _)| now.saturating_sub(*ts) < ACP_CACHE_TTL_MS);
-
-            if opts.local_only {
-                if let Some((_, entries)) = cached_acp {
-                    raw.extend(entries.into_iter().map(|e| (e, None)));
-                    from_cache = true;
-                }
-            } else if opts.cached_first && !opts.refresh {
-                if let Some((_, entries)) = cached_acp {
-                    raw.extend(entries.into_iter().map(|e| (e, None)));
-                    from_cache = true;
-                    if !cache_fresh {
-                        syncing = true;
-                    }
-                } else {
-                    syncing = true;
-                }
-            } else {
-                let env = resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default();
-                let unset = resolved.as_ref().map(|r| r.env_unset.clone()).unwrap_or_default();
-                let auth_method = resolved.and_then(|r| r.auth_method);
-                if let Ok(entries) = list_acp_singleflight(
-                    ToolKind::Antigravity,
-                    &account_key,
-                    &p,
-                    &env,
-                    &unset,
-                    auth_method.as_deref(),
-                    store,
-                )
-                .await
-                {
-                    raw.extend(entries.into_iter().map(|e| (e, None)));
-                } else if let Some((_, entries)) = cached_acp {
-                    raw.extend(entries.into_iter().map(|e| (e, None)));
-                    from_cache = true;
-                }
-            }
-        }
-    }
-
-    if want_opencode {
-        if let Some(db_path) = crate::adapters::acp::opencode::opencode_db_path() {
-            let since = opts.since_ms;
-            let entries = tokio::task::spawn_blocking(move || list_opencode_db(&db_path, since))
-                .await
-                .unwrap_or_default();
-            raw.extend(entries.into_iter().map(|e| (e, None)));
-        } else if !opts.local_only {
-            if let Some(p) = crate::tools::resolve(ToolKind::Opencode, settings) {
-                let account_key = "default".to_string();
-                if let Ok(entries) = list_acp_singleflight(
-                    ToolKind::Opencode,
-                    &account_key,
-                    &p,
-                    &Default::default(),
-                    &[],
-                    None,
-                    store,
-                )
-                .await
-                {
-                    raw.extend(entries.into_iter().map(|e| (e, None)));
-                }
-            }
-        }
-    }
-
-    if want_pi {
-        let index = store
-            .and_then(|s| s.load_history_index(ToolKind::Pi.as_str()).ok())
-            .unwrap_or_default();
-        let since = opts.since_ms;
-        let (entries, upserts, stale, hit_cache) =
-            tokio::task::spawn_blocking(move || scan_pi_indexed(index, since))
-                .await
-                .unwrap_or_default();
-        if let Some(s) = store {
-            let _ = s.upsert_history_index_batch(ToolKind::Pi.as_str(), &upserts, &stale);
-        }
-        from_cache |= hit_cache;
-        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
-    }
-
-    // Deduplicate same (tool, id) entries if multiple roots/sources surfaced the same id,
+    // Deduplicate same (agent/tool, id) entries if multiple roots/sources surfaced the same id,
     // carrying along the winning source path so PATH_CACHE points to the selected copy.
     let deduped = deduplicate_history_entries(raw);
 
@@ -440,7 +244,12 @@ async fn list_query_with_store(
             e.project_root = root;
             e.branch = branch;
         }
-        if let Some(sid) = imported_map.get(&(e.tool, None, e.id.clone())) {
+        let entry_agent_key = e
+            .agent
+            .as_ref()
+            .map(|a| a.as_str().to_string())
+            .unwrap_or_else(|| e.tool.as_str().to_string());
+        if let Some(sid) = imported_map.get(&(entry_agent_key, e.id.clone())) {
             e.imported_session_id = Some(sid.clone());
         }
         if let Some(ref fc) = filter_cwd {
@@ -483,14 +292,21 @@ async fn list_query_with_store(
     }
 }
 
-/// Deduplicate same `(tool, id)` entries across roots/accounts, keeping the newest entry and source path.
+/// Deduplicate same `(agent/tool, id)` entries across roots/accounts, keeping the newest entry and source path.
 fn deduplicate_history_entries(
     raw: Vec<(HistoryEntry, Option<PathBuf>)>,
 ) -> Vec<(HistoryEntry, Option<PathBuf>)> {
-    let mut seen: HashMap<(ToolKind, String), usize> = HashMap::new();
+    let mut seen: HashMap<(String, String), usize> = HashMap::new();
     let mut deduped: Vec<(HistoryEntry, Option<PathBuf>)> = Vec::with_capacity(raw.len());
     for (entry, path) in raw {
-        let key = (entry.tool, entry.id.clone());
+        let key = (
+            entry
+                .agent
+                .as_ref()
+                .map(|a| a.as_str().to_string())
+                .unwrap_or_else(|| entry.tool.as_str().to_string()),
+            entry.id.clone(),
+        );
         if let Some(&idx) = seen.get(&key) {
             let (existing, existing_path) = &mut deduped[idx];
             if entry.updated_at > existing.updated_at {
@@ -517,7 +333,7 @@ fn deduplicate_history_entries(
     deduped
 }
 
-fn session_not_found(tool: &str, id: &str) -> anyhow::Error {
+pub(crate) fn session_not_found(tool: &str, id: &str) -> anyhow::Error {
     AppError::coded(
         error_codes::NOT_FOUND,
         "history.sessionNotFound",
@@ -526,78 +342,6 @@ fn session_not_found(tool: &str, id: &str) -> anyhow::Error {
     .param("tool", tool)
     .param("id", id)
     .into()
-}
-
-/// Read conversation events using `data_dir` first when targeting an isolated account profile.
-pub fn read_in(tool: ToolKind, id: &str, data_dir: Option<&Path>) -> Result<Vec<EventBody>> {
-    match tool {
-        ToolKind::Claude => {
-            let p = find_tool_file_in(tool, id, data_dir)
-                .ok_or_else(|| session_not_found("Claude", id))?;
-            read_claude_limited(&p, None).map(|(evs, _)| evs)
-        }
-        ToolKind::Codex => {
-            let p = find_tool_file_in(tool, id, data_dir)
-                .ok_or_else(|| session_not_found("Codex", id))?;
-            read_codex_limited(&p, None).map(|(evs, _)| evs)
-        }
-        ToolKind::Qoder => {
-            let p = find_tool_file_in(tool, id, data_dir)
-                .ok_or_else(|| session_not_found("Qoder", id))?;
-            read_claude_limited(&p, None).map(|(evs, _)| evs)
-        }
-        _ => read(tool, id),
-    }
-}
-
-pub fn read(tool: ToolKind, id: &str) -> Result<Vec<EventBody>> {
-    read_limited(tool, id, None).map(|(evs, _, _)| evs)
-}
-
-/// Read conversation events for preview or import, with an optional event cap to protect large logs.
-pub fn read_limited(
-    tool: ToolKind,
-    id: &str,
-    max_events: Option<usize>,
-) -> Result<(Vec<EventBody>, bool, Option<u64>)> {
-    match tool {
-        ToolKind::Claude => {
-            let p = find_claude_file(id).ok_or_else(|| session_not_found("Claude", id))?;
-            let size = std::fs::metadata(&p).ok().map(|m| m.len());
-            let (evs, truncated) = read_claude_limited(&p, max_events)?;
-            Ok((evs, truncated, size))
-        }
-        ToolKind::Codex => {
-            let p = find_codex_file(id).ok_or_else(|| session_not_found("Codex", id))?;
-            let size = std::fs::metadata(&p).ok().map(|m| m.len());
-            let (evs, truncated) = read_codex_limited(&p, max_events)?;
-            Ok((evs, truncated, size))
-        }
-        ToolKind::Qoder => {
-            let p = find_qoder_file(id).ok_or_else(|| session_not_found("Qoder", id))?;
-            let size = std::fs::metadata(&p).ok().map(|m| m.len());
-            let (evs, truncated) = read_claude_limited(&p, max_events)?;
-            Ok((evs, truncated, size))
-        }
-        ToolKind::Opencode => {
-            let db = crate::adapters::acp::opencode::opencode_db_path()
-                .ok_or_else(|| session_not_found("OpenCode", id))?;
-            let size = std::fs::metadata(&db).ok().map(|m| m.len());
-            let (evs, truncated) = read_opencode_db_limited(&db, id, max_events)?;
-            Ok((evs, truncated, size))
-        }
-        ToolKind::Pi => {
-            let p = find_pi_file(id).ok_or_else(|| session_not_found("Pi", id))?;
-            let size = std::fs::metadata(&p).ok().map(|m| m.len());
-            let (evs, truncated) = read_pi_limited(&p, max_events)?;
-            Ok((evs, truncated, size))
-        }
-        _ => Err(AppError::unsupported(
-            "history.resumeRequiredToView",
-            "Resume this session to view history for this tool",
-        )
-        .into()),
-    }
 }
 
 // ---------------- Path normalization, Git project resolution, noise filter ----------------
@@ -792,6 +536,7 @@ where
                 if cached_row.valid {
                     entries.push((
                         HistoryEntry {
+                            agent: None,
                             tool,
                             id: cached_row.id,
                             cwd: cached_row.cwd,
@@ -967,6 +712,9 @@ pub fn claude_session_exists(id: &str) -> bool {
 /// If a tool was opened in the terminal and exited without anything said, it leaves no session record, so --resume won't work and a new session must be started with the same id.
 /// Claude, Qoder and CodeBuddy all store sessions as `<config dir>/projects/<dir>/<id>.jsonl`
 pub fn tool_session_exists(tool: ToolKind, id: &str) -> bool {
+    if !crate::agents::common::is_safe_session_id(id) {
+        return false;
+    }
     let dir = match tool {
         ToolKind::Claude => return claude_session_exists(id),
         ToolKind::Qoder => return find_qoder_file(id).is_some(),
@@ -1107,7 +855,7 @@ pub(crate) fn find_projects_file_in(projects_dir: &Path, id: &str) -> Option<Pat
     )
 }
 
-fn scan_qoder_indexed(
+pub(crate) fn scan_qoder_indexed(
     index: HashMap<String, CachedHistoryRow>,
     since_ms: Option<i64>,
 ) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
@@ -1119,7 +867,7 @@ fn scan_qoder_indexed(
     })
 }
 
-fn scan_codebuddy_indexed(
+pub(crate) fn scan_codebuddy_indexed(
     index: HashMap<String, CachedHistoryRow>,
     since_ms: Option<i64>,
 ) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
@@ -1235,6 +983,7 @@ fn scan_codebuddy_fast(p: &Path, mtime: i64, size: u64) -> Option<HistoryEntry> 
         return None;
     }
     Some(HistoryEntry {
+        agent: None,
         tool: ToolKind::Codebuddy,
         id,
         cwd,
@@ -1307,14 +1056,6 @@ pub fn session_file(tool: ToolKind, id: &str) -> Option<PathBuf> {
         ToolKind::Pi => find_pi_file(id),
         _ => None,
     }
-}
-
-/// Tools whose session id is set with --session-id on the first terminal-mode launch
-pub fn pins_session_id(tool: ToolKind) -> bool {
-    matches!(
-        tool,
-        ToolKind::Claude | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Pi
-    )
 }
 
 /// A tool session that a terminal-mode process may have created, for `Hub::guess_terminal_session`
@@ -1393,18 +1134,12 @@ pub fn kiro_term_candidates(pids: &std::collections::HashSet<u32>) -> Vec<TermCa
     .collect()
 }
 
-/// Whether the tool's own session log has a user message
-pub fn has_user(tool: ToolKind, id: &str, path: &Path) -> bool {
-    match tool {
-        ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder | ToolKind::Opencode | ToolKind::Pi => read(tool, id)
-            .map(|evs| evs.iter().any(|e| matches!(e, EventBody::UserMessage { .. })))
-            .unwrap_or(false),
-        _ => {
-            let Ok(f) = File::open(path) else { return false };
-            let needle = if tool == ToolKind::Kiro { "\"kind\":\"Prompt\"" } else { "\"role\":\"user\"" };
-            BufReader::new(f).lines().map_while(Result::ok).any(|l| l.contains(needle))
-        }
-    }
+pub(crate) fn file_contains_needle(path: &Path, needle: &str) -> bool {
+    let Ok(f) = File::open(path) else { return false };
+    BufReader::new(f)
+        .lines()
+        .map_while(Result::ok)
+        .any(|l| l.contains(needle))
 }
 
 pub(crate) fn find_claude_file(id: &str) -> Option<PathBuf> {
@@ -1420,7 +1155,7 @@ pub(crate) fn find_claude_file(id: &str) -> Option<PathBuf> {
     Some(p)
 }
 
-fn scan_claude_indexed(
+pub(crate) fn scan_claude_indexed(
     index: HashMap<String, CachedHistoryRow>,
     since_ms: Option<i64>,
 ) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
@@ -1554,6 +1289,7 @@ fn scan_claude_fast(p: &Path, mtime: i64, size: u64) -> Option<HistoryEntry> {
         return None;
     }
     Some(HistoryEntry {
+        agent: None,
         tool: ToolKind::Claude,
         id,
         cwd,
@@ -1569,7 +1305,7 @@ fn scan_claude_fast(p: &Path, mtime: i64, size: u64) -> Option<HistoryEntry> {
     })
 }
 
-fn read_claude_limited(p: &Path, max_events: Option<usize>) -> Result<(Vec<EventBody>, bool)> {
+pub(crate) fn read_claude_limited(p: &Path, max_events: Option<usize>) -> Result<(Vec<EventBody>, bool)> {
     let f = File::open(p)?;
     let mut out = vec![];
     let mut n: HashMap<String, u32> = HashMap::new();
@@ -1694,7 +1430,7 @@ pub(crate) fn find_codex_file_in(sessions_dir: &Path, id: &str) -> Option<PathBu
     )
 }
 
-fn find_codex_file(id: &str) -> Option<PathBuf> {
+pub(crate) fn find_codex_file(id: &str) -> Option<PathBuf> {
     if let Some(p) = lookup_cached_path(ToolKind::Codex, id) {
         return Some(p);
     }
@@ -1707,7 +1443,7 @@ fn find_codex_file(id: &str) -> Option<PathBuf> {
     Some(p)
 }
 
-fn scan_codex_indexed(
+pub(crate) fn scan_codex_indexed(
     index: HashMap<String, CachedHistoryRow>,
     since_ms: Option<i64>,
 ) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
@@ -1813,6 +1549,7 @@ fn scan_codex_fast(p: &Path, mtime: i64, size: u64) -> Option<HistoryEntry> {
         return None;
     }
     Some(HistoryEntry {
+        agent: None,
         tool: ToolKind::Codex,
         id,
         cwd,
@@ -1880,7 +1617,7 @@ fn rollout_item_to_thread_item(item: &Value) -> Value {
     out
 }
 
-fn read_codex_limited(p: &Path, max_events: Option<usize>) -> Result<(Vec<EventBody>, bool)> {
+pub(crate) fn read_codex_limited(p: &Path, max_events: Option<usize>) -> Result<(Vec<EventBody>, bool)> {
     let f = File::open(p)?;
     let mut out = vec![];
     let mut legacy = vec![];
@@ -1995,6 +1732,7 @@ fn scan_kiro_json(p: &Path, mtime: i64, _size: u64) -> Option<HistoryEntry> {
         .or_else(|| meta.created_at.as_deref().and_then(parse_iso))
         .unwrap_or(mtime);
     Some(HistoryEntry {
+        agent: None,
         tool: ToolKind::Kiro,
         id,
         cwd,
@@ -2010,7 +1748,7 @@ fn scan_kiro_json(p: &Path, mtime: i64, _size: u64) -> Option<HistoryEntry> {
     })
 }
 
-fn scan_kiro_indexed(
+pub(crate) fn scan_kiro_indexed(
     index: HashMap<String, CachedHistoryRow>,
     since_ms: Option<i64>,
 ) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
@@ -2023,7 +1761,7 @@ fn scan_kiro_indexed(
     )
 }
 
-async fn list_kiro(program: &Path) -> Result<Vec<HistoryEntry>> {
+pub(crate) async fn list_kiro(program: &Path) -> Result<Vec<HistoryEntry>> {
     let mut cmd: tokio::process::Command = crate::adapters::std_command(
         program,
         &[
@@ -2047,6 +1785,7 @@ async fn list_kiro(program: &Path) -> Result<Vec<HistoryEntry>> {
             .to_string();
         for s in group["sessions"].as_array().into_iter().flatten() {
             res.push(HistoryEntry {
+                agent: None,
                 tool: ToolKind::Kiro,
                 id: s["sessionId"].as_str().unwrap_or("").to_string(),
                 cwd: cwd.clone(),
@@ -2067,7 +1806,7 @@ async fn list_kiro(program: &Path) -> Result<Vec<HistoryEntry>> {
 
 // ---------------- Cursor & ACP ----------------
 
-async fn list_acp_singleflight(
+pub(crate) async fn list_acp_singleflight(
     tool: ToolKind,
     account_key: &str,
     program: &Path,
@@ -2173,6 +1912,7 @@ async fn list_acp(
                     let r = &v["result"];
                     for s in r["sessions"].as_array().into_iter().flatten() {
                         entries.push(HistoryEntry {
+                            agent: None,
                             tool,
                             id: s["sessionId"].as_str().unwrap_or("").to_string(),
                             cwd: s["cwd"].as_str().unwrap_or("").to_string(),
@@ -2358,6 +2098,7 @@ fn read_cursor_session_dir(dir: &Path, id: String) -> Option<HistoryEntry> {
         .unwrap_or("");
     let file_size = std::fs::metadata(&db_path).ok().map(|m| m.len());
     Some(HistoryEntry {
+        agent: None,
         tool: ToolKind::Cursor,
         id,
         cwd,
@@ -2374,7 +2115,7 @@ fn read_cursor_session_dir(dir: &Path, id: String) -> Option<HistoryEntry> {
 }
 
 /// Fast local metadata reader for Cursor (`acp-sessions/*/meta.json` + `chats/*/*/meta.json`).
-fn list_cursor_local() -> Vec<HistoryEntry> {
+pub(crate) fn list_cursor_local() -> Vec<HistoryEntry> {
     let mut by_id: HashMap<String, HistoryEntry> = HashMap::new();
     let mut insert_entry = |e: HistoryEntry| {
         if let Some(prev) = by_id.get_mut(&e.id) {
@@ -2432,7 +2173,7 @@ fn list_cursor_local() -> Vec<HistoryEntry> {
     by_id.into_values().collect()
 }
 
-fn merge_cursor_acp_metadata(local: &mut Vec<HistoryEntry>, acp: &[HistoryEntry]) {
+pub(crate) fn merge_cursor_acp_metadata(local: &mut Vec<HistoryEntry>, acp: &[HistoryEntry]) {
     let mut idx: HashMap<String, usize> = local
         .iter()
         .enumerate()
@@ -2977,7 +2718,7 @@ fn collect_pi_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn find_pi_file(id: &str) -> Option<PathBuf> {
+pub(crate) fn find_pi_file(id: &str) -> Option<PathBuf> {
     if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
         return None;
     }
@@ -2996,7 +2737,7 @@ fn find_pi_file(id: &str) -> Option<PathBuf> {
     None
 }
 
-fn scan_pi_indexed(
+pub(crate) fn scan_pi_indexed(
     index: HashMap<String, CachedHistoryRow>,
     since_ms: Option<i64>,
 ) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
@@ -3080,6 +2821,7 @@ fn scan_pi_file(path: &Path, mtime_ms: i64, size: u64) -> Option<HistoryEntry> {
         first_user
     };
     Some(HistoryEntry {
+        agent: None,
         tool: ToolKind::Pi,
         id,
         cwd,
@@ -3095,7 +2837,7 @@ fn scan_pi_file(path: &Path, mtime_ms: i64, size: u64) -> Option<HistoryEntry> {
     })
 }
 
-fn read_pi_limited(path: &Path, max_events: Option<usize>) -> Result<(Vec<EventBody>, bool)> {
+pub(crate) fn read_pi_limited(path: &Path, max_events: Option<usize>) -> Result<(Vec<EventBody>, bool)> {
     let text = std::fs::read_to_string(path)?;
     let mut entries: Vec<Value> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
@@ -3279,7 +3021,7 @@ fn sqlite_table_exists(con: &rusqlite::Connection, table: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn list_opencode_db(db_path: &Path, since_ms: Option<i64>) -> Vec<HistoryEntry> {
+pub(crate) fn list_opencode_db(db_path: &Path, since_ms: Option<i64>) -> Vec<HistoryEntry> {
     let Some(con) = open_opencode_db_ro(db_path) else {
         return vec![];
     };
@@ -3307,6 +3049,7 @@ fn list_opencode_db(db_path: &Path, since_ms: Option<i64>) -> Vec<HistoryEntry> 
                     let msg_count = ucnt.max(0) as u32;
                     let is_default_title = title.starts_with("New session - ");
                     out.push(HistoryEntry {
+                        agent: None,
                         tool: ToolKind::Opencode,
                         id,
                         cwd,
@@ -3339,6 +3082,7 @@ fn list_opencode_db(db_path: &Path, since_ms: Option<i64>) -> Vec<HistoryEntry> 
             }) {
                 for (id, cwd, title, updated_at) in rows.flatten() {
                     out.push(HistoryEntry {
+                        agent: None,
                         tool: ToolKind::Opencode,
                         id,
                         cwd,
@@ -3444,7 +3188,7 @@ fn push_opencode_part(evs: &mut Vec<EventBody>, seg_n: &mut u64, part_type: &str
     }
 }
 
-fn read_opencode_db_limited(
+pub(crate) fn read_opencode_db_limited(
     db_path: &Path,
     id: &str,
     max_events: Option<usize>,
@@ -3778,6 +3522,7 @@ mod tests {
         std::fs::write(&decoy_p, "{}\n").unwrap();
 
         let mk = |updated_at: i64, title: &str| HistoryEntry {
+            agent: None,
             tool: ToolKind::Codex,
             id: "tid-1".into(),
             cwd: "/repo/app".into(),
@@ -3882,6 +3627,7 @@ mod tests {
         });
 
         let entry = HistoryEntry {
+            agent: None,
             tool: ToolKind::Antigravity,
             id: "shared-1".into(),
             cwd: "/repo/shared".into(),
@@ -4114,5 +3860,40 @@ mod codebuddy_tests {
         assert!(evs.iter().any(|e| matches!(e, super::EventBody::AssistantText { text, .. } if text == "DONE")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_list_query_with_registry_contains_zero_concrete_agent_branches() {
+        let normalized = include_str!("history.rs").replace("\r\n", "\n");
+        let (_, after_sig) = normalized
+            .split_once("pub async fn list_query_with_registry(")
+            .expect("list_query_with_registry function must exist");
+        let (body, _) = after_sig
+            .split_once("\n/// Deduplicate same")
+            .expect("deduplicate_history_entries marker must follow list_query_with_registry");
+        for forbidden in [
+            "ToolKind::Claude",
+            "ToolKind::Codex",
+            "ToolKind::Cursor",
+            "ToolKind::Kiro",
+            "ToolKind::Qoder",
+            "ToolKind::Codebuddy",
+            "ToolKind::Antigravity",
+            "ToolKind::Opencode",
+            "ToolKind::Pi",
+            "scan_claude_indexed",
+            "scan_codex_indexed",
+            "scan_qoder_indexed",
+            "scan_codebuddy_indexed",
+            "scan_kiro_indexed",
+            "scan_pi_indexed",
+            "list_cursor_local",
+            "list_opencode_db",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "history::list_query_with_registry must dispatch via AgentHistory::list_history, found `{forbidden}`"
+            );
+        }
     }
 }

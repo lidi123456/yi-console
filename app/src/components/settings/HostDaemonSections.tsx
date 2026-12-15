@@ -8,7 +8,6 @@ import {
 } from '../../namingDefaults';
 import { navigate, openSettings, type HostEntry } from '../../store';
 import {
-  TOOL_LABEL,
   type BrowserSettings,
   type ConsoleMcpSettings,
   type McpServerConfig,
@@ -20,7 +19,7 @@ import {
 } from '../../types';
 import { Icon } from '../Icon';
 import { openBrowserProfileModal } from '../BrowserProfileModal';
-import { blankMcpServer, McpEditorModal } from '../McpSettingsCard';
+import { blankMcpServer, effectiveMcpScopes, McpEditorModal, mcpScopeLabel } from '../McpSettingsCard';
 import { askConfirm } from '../Overlay';
 import { getStatusFields, TEMPLATE_VARS } from '../StatusLine';
 import { DirtySaveBar, Segmented, SettingPageHeader, SettingRow, SettingSection, StatusPill, Switch } from './primitives';
@@ -408,6 +407,13 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
   const browser: BrowserSettings = draft.browser ?? {};
   const denied = new Set(browser.deniedActions ?? []);
   const servers: McpServerConfig[] = draft.mcpServers ?? [];
+  const acpAgents = (() => {
+    const byId = new Map<string, { id: string; name: string }>();
+    for (const a of host.status.hello?.acpAgents ?? []) byId.set(a.id, { id: a.id, name: a.name });
+    for (const a of draft.acpAgents ?? []) byId.set(a.id, { id: a.id, name: a.name });
+    return Array.from(byId.values());
+  })();
+  const supportsPerAcp = (host.status.hello?.protocol ?? 2) >= 2;
 
   const denyLabels: Record<(typeof DENIABLE)[number], string> = {
     eval: tb('catEval'),
@@ -635,12 +641,12 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
                   <>
                     <span>{server.name}</span>
                     <StatusPill>{server.transport === 'http' ? tmcp('http') : tmcp('stdio')}</StatusPill>
-                    {server.tools.length === 0 ? (
+                    {effectiveMcpScopes(server).length === 0 ? (
                       <StatusPill>{tmcp('allTools')}</StatusPill>
                     ) : (
-                      server.tools.map((tk) => (
-                        <StatusPill key={tk} tone="info">
-                          {TOOL_LABEL[tk]}
+                      effectiveMcpScopes(server).map((scope) => (
+                        <StatusPill key={scope} tone="info">
+                          {mcpScopeLabel(scope, acpAgents, host.status.hello?.agents)}
                         </StatusPill>
                       ))
                     )}
@@ -684,6 +690,9 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
       {editingMcp !== null && (
         <McpEditorModal
           initial={editingMcp < 0 ? blankMcpServer() : servers[editingMcp]}
+          agents={host.status.hello?.agents}
+          acpAgents={acpAgents}
+          supportsPerAcp={supportsPerAcp}
           close={() => setEditingMcp(null)}
           save={(server) => {
             const editIdx = editingMcp;

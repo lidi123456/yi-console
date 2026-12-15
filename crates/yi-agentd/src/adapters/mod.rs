@@ -2,14 +2,14 @@
 //! receives commands on `rx`, and translates tool output into unified events for the `Emitter`.
 
 pub mod acp;
-pub mod claude;
-pub mod codex;
-pub mod pi;
 pub mod pty;
 pub(crate) mod qoder_tasks;
+pub use crate::agents::claude::adapter as claude;
+pub use crate::agents::codex::adapter as codex;
+pub use crate::agents::pi::adapter as pi;
 
 use crate::hub::Emitter;
-use yi_proto::{QuestionAnswer, SessionMode, ToolKind};
+use yi_proto::{AgentId, QuestionAnswer, SessionMode, ToolKind};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -123,6 +123,8 @@ pub enum AdapterCmd {
 
 #[derive(Debug, Clone)]
 pub struct StartSpec {
+    /// Canonical v2 AI agent id (`"claude"`, `"acp:<slug>"`, or open built-in id); `None` for non-AI sessions (`shell`/`files`/`browser`).
+    pub agent: Option<AgentId>,
     pub tool: ToolKind,
     pub mode: SessionMode,
     pub cwd: PathBuf,
@@ -188,25 +190,44 @@ pub struct StartSpec {
     pub acp_bypass_args: Vec<String>,
     /// Advanced bypass-mode env overrides for `ToolKind::Acp`
     pub acp_bypass_env: std::collections::BTreeMap<String, String>,
+    /// Human-readable agent display name for elicitations and diagnostics.
+    pub display_name: String,
+    /// Sample descendant PIDs of the PTY process tree so terminal tracking can match lockfiles.
+    pub sample_process_tree: bool,
 }
 
-pub fn start(spec: StartSpec, em: Emitter, rx: mpsc::UnboundedReceiver<AdapterCmd>) {
-    match (spec.mode, spec.tool) {
-        (SessionMode::Terminal, _) | (_, ToolKind::Shell) => pty::start(spec, em, rx),
-        (SessionMode::Structured, ToolKind::Claude) => {
-            tokio::spawn(claude::run(spec, em, rx));
-        }
-        (SessionMode::Structured, ToolKind::Codex) => {
-            tokio::spawn(codex::run(spec, em, rx));
-        }
-        (SessionMode::Structured, ToolKind::Cursor | ToolKind::Kiro | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Antigravity | ToolKind::Opencode | ToolKind::Acp) => {
-            tokio::spawn(acp::run(spec, em, rx));
-        }
-        (SessionMode::Structured, ToolKind::Pi) => {
-            tokio::spawn(pi::run(spec, em, rx));
-        }
-        // Files and Browser sessions have no coding-tool process; Hub::launch never gets here
-        (SessionMode::Structured, ToolKind::Files | ToolKind::Browser) => {}
+/// Start a session adapter using `AgentRegistry` (zero concrete agent matching).
+pub fn start_with_registry(
+    registry: &crate::agents::AgentRegistry,
+    settings: &yi_proto::DaemonSettings,
+    spec: StartSpec,
+    em: Emitter,
+    rx: mpsc::UnboundedReceiver<AdapterCmd>,
+) {
+    if spec.mode == SessionMode::Terminal || (spec.tool == ToolKind::Shell && spec.agent.is_none()) {
+        pty::start_with_registry(registry, settings, spec, em, rx);
+        return;
+    }
+    let resolved = spec
+        .agent
+        .as_ref()
+        .and_then(|id| registry.resolve(id, settings))
+        .or_else(|| registry.resolve_legacy(spec.tool, spec.acp_agent_id.as_deref(), settings));
+    if let Some(agent) = resolved {
+        agent.start_structured(spec, em, rx);
+    } else if spec.tool.has_process() || spec.agent.is_some() {
+        let name = spec
+            .agent
+            .as_ref()
+            .map(|id| id.as_str().to_string())
+            .or_else(|| spec.acp_agent_id.clone())
+            .unwrap_or_else(|| spec.tool.as_str().to_string());
+        em.exited_coded(
+            yi_proto::ErrorDetail::new("session.unknownTool")
+                .param("tool", name.as_str())
+                .param("agent", name.as_str()),
+            format!("AI agent is not registered or was removed: {name}"),
+        );
     }
 }
 

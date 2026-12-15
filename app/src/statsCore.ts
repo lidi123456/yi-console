@@ -1,7 +1,7 @@
 // Pure statistics, date-range, unit-formatting, multi-host merge, chart & heatmap helpers.
 // Kept free of DOM/React/i18n imports so Node unit tests can import it directly.
 
-import type { AcpAgentInfo, Usage } from './types';
+import type { AcpAgentInfo, AgentInfo, Usage } from './types';
 
 export type StatsRangePreset = 'today' | '7d' | '30d' | '90d' | '365d' | 'all' | 'custom';
 
@@ -21,6 +21,7 @@ export interface StatsSummary {
   activeDays: number;
   cacheHitRate: number | null;
   topModel: string | null;
+  topModelAgent?: string | null;
   topModelTool: string | null;
 }
 
@@ -30,7 +31,7 @@ export interface StatsProjectRaw {
 }
 
 export interface HostStatsData {
-  daily: { day: string; tool: string; usage: Usage }[];
+  daily: { day: string; agent?: string; tool: string; usage: Usage }[];
   totals: Record<string, Usage>;
   models?: Record<string, Record<string, number>>;
   modelUnits?: Record<string, Record<string, 'tokens' | 'credits'>>;
@@ -131,7 +132,9 @@ export const TOOL_VAR: Record<string, string> = {
   shell: 'var(--c-shell)',
 };
 
-export function usageToolColor(key: string, acpAgents?: readonly AcpAgentInfo[]): string {
+export function usageToolColor(key: string, acpAgents?: readonly AcpAgentInfo[], agents?: readonly AgentInfo[]): string {
+  const live = agents?.find((a) => a.id === key);
+  if (live?.color) return live.color;
   if (key.startsWith('acp:')) {
     const id = key.slice(4);
     const agent = acpAgents?.find((a) => a.id === id);
@@ -314,7 +317,8 @@ export function normalizeHostStats(
   const daily = raw.daily.filter((r) => r.day >= b.from! && r.day <= b.to);
   const totals: Record<string, Usage> = {};
   for (const r of daily) {
-    totals[r.tool] = addUsage(totals[r.tool] ?? ZERO_USAGE, r.usage);
+    const key = r.agent || r.tool;
+    totals[key] = addUsage(totals[key] ?? ZERO_USAGE, r.usage);
   }
   return { ...raw, daily, totals };
 }
@@ -413,8 +417,9 @@ export function mergeHostStats(
     else hasLegacyDaemon = true;
 
     for (const r of data.daily) {
+      const key = r.agent || r.tool;
       const dayMap = (byDayTool[r.day] ??= {});
-      dayMap[r.tool] = addUsage(dayMap[r.tool] ?? ZERO_USAGE, r.usage);
+      dayMap[key] = addUsage(dayMap[key] ?? ZERO_USAGE, r.usage);
     }
     for (const [tool, u] of Object.entries(data.totals ?? {})) {
       totals[tool] = addUsage(totals[tool] ?? ZERO_USAGE, u);
@@ -510,7 +515,7 @@ export function mergeHostStats(
     for (const entry of entries) {
       if (entry.data.summary?.topModel) {
         topModel = entry.data.summary.topModel;
-        topModelTool = entry.data.summary.topModelTool ?? null;
+        topModelTool = entry.data.summary.topModelAgent ?? entry.data.summary.topModelTool ?? null;
         break;
       }
     }

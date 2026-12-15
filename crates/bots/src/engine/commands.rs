@@ -9,7 +9,7 @@ use super::helpers::{
 };
 use super::{Engine, TurnTrust, GATEWAY_KV_NS};
 use crate::builtin;
-use crate::config::{BotConfig, SessionSpec, TaskDefaults, AI_TOOLS};
+use crate::config::{BotConfig, SessionSpec, TaskDefaults};
 use crate::store::{
     BuiltinInstance, ConnectorBindingRow, EventDisposition, ExternalConnectorRow, InteractionState, TaskRow, TaskState,
 };
@@ -71,21 +71,33 @@ fn opt_str<'a>(a: &'a Value, key: &str) -> Option<&'a str> {
     a[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn default_tool(installed: &[Value]) -> String {
-    for v in installed {
+fn default_tool(info: &crate::backend::HostInfo, allowed: &[String]) -> String {
+    for a in &info.agents {
+        if a["enabled"].as_bool().unwrap_or(true)
+            && a["available"].as_bool().unwrap_or(false)
+            && a["capabilities"]["mcp"].as_bool().unwrap_or(false)
+        {
+            if let Some(id) = a["id"].as_str() {
+                if crate::config::is_valid_bot_agent_for(id, Some(allowed)) {
+                    return id.to_string();
+                }
+            }
+        }
+    }
+    for v in &info.tools {
         if let Some(s) = v.as_str() {
-            if AI_TOOLS.contains(&s) {
+            if crate::config::is_valid_bot_agent_for(s, Some(allowed)) {
                 return s.to_string();
             }
-        } else if v["installed"].as_bool().unwrap_or(true) {
+        } else if v["installed"].as_bool().unwrap_or(true) && v["available"].as_bool().unwrap_or(true) {
             if let Some(s) = v["kind"].as_str().or_else(|| v["tool"].as_str()).or_else(|| v["name"].as_str()) {
-                if AI_TOOLS.contains(&s) {
+                if crate::config::is_valid_bot_agent_for(s, Some(allowed)) {
                     return s.to_string();
                 }
             }
         }
     }
-    "claude".into()
+    allowed.first().cloned().unwrap_or_else(|| "claude".into())
 }
 
 impl Engine {
@@ -96,7 +108,8 @@ impl Engine {
             methods::BOTS_GET => self.cmd_bots_get(req_str(&a, "id")?),
             methods::BOTS_DEFAULTS => {
                 let info = self.backend.host_info();
-                let tool = default_tool(&info.tools);
+                let supported = self.backend.mcp_supported_agents();
+                let tool = default_tool(&info, &supported);
                 let cfg = BotConfig {
                     id: String::new(),
                     name: String::new(),
@@ -134,11 +147,12 @@ impl Engine {
                 Ok(json!({
                     "config": cfg,
                     "host": info,
-                    "aiTools": AI_TOOLS,
+                    "aiAgents": supported,
+                    "aiTools": supported,
                 }))
             }
             methods::BOTS_PREVIEW => {
-                let mut c: BotConfig = serde_json::from_value(a["config"].clone())?;
+                let mut c = super::helpers::parse_bot_config(&a["config"])?;
                 c.normalize();
                 let bot_p = self.bot_prompt(&c);
                 let task_p = crate::prompt::task_prompt(&c);
@@ -166,7 +180,7 @@ impl Engine {
             methods::BOTS_CREATE => self.cmd_bots_create(a).await,
             methods::BOTS_SAVE => {
                 // Defer normalize/validate into save_bot_tx so persisted SopHistory protects SOP IDs.
-                let c: BotConfig = serde_json::from_value(a["config"].clone())?;
+                let c = super::helpers::parse_bot_config(&a["config"])?;
                 let saved = self.save(c, "user").await?;
                 let session = self.store.bot(&saved.id).ok().and_then(|r| r.session);
                 Ok(json!({ "config": saved, "session": session }))
@@ -1124,12 +1138,14 @@ impl Engine {
     async fn cmd_bots_create(&self, a: Value) -> Result<Value> {
         let from_config = a.get("config").is_some_and(Value::is_object);
         let mut cfg: BotConfig = if from_config {
-            serde_json::from_value(a["config"].clone())?
+            super::helpers::parse_bot_config(&a["config"])?
         } else {
             let info = self.backend.host_info();
-            let tool = opt_str(&a, "tool")
+            let supported = self.backend.mcp_supported_agents();
+            let tool = opt_str(&a, "agent")
+                .or_else(|| opt_str(&a, "tool"))
                 .map(str::to_string)
-                .unwrap_or_else(|| default_tool(&info.tools));
+                .unwrap_or_else(|| default_tool(&info, &supported));
             let role = a["role"].as_str().unwrap_or("").trim().to_string();
             let name = opt_str(&a, "name")
                 .map(str::to_string)
@@ -1182,7 +1198,8 @@ impl Engine {
             cfg.id = short_id("bot");
         }
         cfg.normalize();
-        cfg.validate()?;
+        let allowed = self.backend.mcp_supported_agents();
+        cfg.validate_with_allowed(Some(&allowed))?;
         let initial_role = a["role"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let lang = opt_str(&a, "lang").unwrap_or("zh").to_string();
         let onboard = a["onboard"].as_bool().unwrap_or(!from_config);
@@ -1818,9 +1835,19 @@ impl Engine {
         if info["mode"].as_str().unwrap_or("structured") != "structured" {
             bail!("Only structured AI chat sessions can be handed over to a Bot.");
         }
-        let tool = info["tool"].as_str().unwrap_or("claude");
-        if matches!(tool, "files" | "browser" | "shell") {
+        let Some(agent_id) = super::session_agent_id(&info) else {
             bail!("Only AI coding sessions can be handed over to a Bot.");
+        };
+        let allowed = self.backend.mcp_supported_agents();
+        if !crate::config::is_valid_bot_agent_for(&agent_id, Some(&allowed)) {
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "bots.toolUnsupported",
+                format!("Only AI agents with MCP enabled can be handed over to a Bot: {agent_id}"),
+            )
+            .param("tool", agent_id.as_str())
+            .param("agent", agent_id.as_str())
+            .into());
         }
 
         let cwd = info["cwd"].as_str().unwrap_or("").to_string();
@@ -1864,7 +1891,8 @@ impl Engine {
                 "adopted": true,
                 "adoptedSessionId": session_id,
                 "mode": mode,
-                "tool": tool,
+                "agent": agent_id,
+                "tool": agent_id,
                 "goal": goal,
                 "notifyOnDone": notify_on_done,
             }),
@@ -1914,7 +1942,7 @@ impl Engine {
             task.id,
             attr(session_id),
             attr(&title),
-            attr(tool),
+            attr(&agent_id),
             attr(&cwd),
         );
         self.push_trusted(bot_id, note, true, TurnTrust::Owner);
