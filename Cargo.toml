@@ -18,7 +18,7 @@ base64 = "0.22"
 dirs = "6"
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 strip = true
-codegen-units = 4
+codegen-units = 1

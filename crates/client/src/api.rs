@@ -3394,11 +3394,10 @@ impl ClientHub {
                 let me = self.clone();
                 let hid = id.to_string();
                 let last = std::sync::atomic::AtomicU64::new(0);
+                let last_total = std::sync::atomic::AtomicU64::new(0);
                 let staged = deploy::stage_upload(&s, &p, &bin, move |sent: u64, total: u64| {
-                    // Report every 5% to avoid flooding
-                    let pct = sent * 100 / total.max(1);
-                    if pct >= last.load(Ordering::Relaxed) + 5 || sent == total {
-                        last.store(pct, Ordering::Relaxed);
+                    // Report every 5% to avoid flooding, and immediately reset when a fallback upload starts.
+                    if should_report_upload_progress(&last, &last_total, sent, total) {
                         let sent_mb = format!("{:.1}", sent as f64 / 1048576.0);
                         let total_mb = format!("{:.1}", total as f64 / 1048576.0);
                         me.set_upgrade_progress(
@@ -4571,12 +4570,40 @@ pub fn device_name() -> String {
     if h.is_empty() || h == "localhost" { "Unnamed Device".into() } else { h }
 }
 
+fn should_report_upload_progress(
+    last_pct: &std::sync::atomic::AtomicU64,
+    last_total: &std::sync::atomic::AtomicU64,
+    sent: u64,
+    total: u64,
+) -> bool {
+    let pct = sent * 100 / total.max(1);
+    let prev_pct = last_pct.load(Ordering::Relaxed);
+    let prev_total = last_total.load(Ordering::Relaxed);
+    if prev_total != total || pct < prev_pct || pct >= prev_pct + 5 || sent == total {
+        last_total.store(total, Ordering::Relaxed);
+        last_pct.store(pct, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 fn local_yi_agentd_sync(yi_agentd_dir: Option<&std::path::Path>) -> Result<PathBuf> {
     let bundled = bundled_yi_agentd_from(yi_agentd_dir)?;
     if let Some(dir) = yi_agentd_dir {
         crate::localbin::sync_extras(dir);
     }
     crate::localbin::sync(&bundled).or_else(|e| {
+        if crate::localbin::is_gzip_path(&bundled) {
+            let installed = crate::localbin::installed_path();
+            if installed.is_file() {
+                eprintln!(
+                    "failed to sync local yi-agentd from gzip archive, using existing installed binary: {e:#}"
+                );
+                return Ok(installed);
+            }
+            return Err(e);
+        }
         eprintln!("failed to sync local yi-agentd, falling back to bundled binary: {e:#}");
         Ok(bundled)
     })
@@ -4594,6 +4621,7 @@ fn bundled_yi_agentd_from(yi_agentd_dir: Option<&std::path::Path>) -> Result<Pat
     }
     if let Some(d) = yi_agentd_dir {
         cands.push(d.join(exe));
+        cands.push(d.join(format!("{exe}.gz")));
     }
     if let Ok(me) = std::env::current_exe() {
         if let Some(d) = me.parent() {
@@ -6278,6 +6306,7 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
             os: "linux".into(),
             arch: "x86_64".into(),
             yi_agentd_present: true,
+            remote_gzip: true,
         };
         let ssh_restart = (ssh_sess.clone(), platform.clone());
 
@@ -7744,5 +7773,31 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         assert!(conn.apply_latest_agents_snapshot(ver_fresh, &mut fresh_resp));
         assert!(fresh_resp.get("agentsInfo").is_some());
         assert_eq!(conn.status.lock().unwrap()["hello"]["agents"][0]["version"], "2.4.0");
+    }
+
+    #[test]
+    fn upload_progress_resets_on_fallback_upload() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let last_pct = AtomicU64::new(0);
+        let last_total = AtomicU64::new(0);
+
+        // First (.gz) upload: 8 MiB total
+        assert!(super::should_report_upload_progress(&last_pct, &last_total, 100_000, 8_000_000));
+        assert!(!super::should_report_upload_progress(&last_pct, &last_total, 200_000, 8_000_000));
+        assert!(super::should_report_upload_progress(&last_pct, &last_total, 8_000_000, 8_000_000));
+        assert_eq!(last_pct.load(Ordering::Relaxed), 100);
+
+        // Fallback raw upload (20 MiB total) starts from 0% and must immediately reset progress.
+        assert!(super::should_report_upload_progress(&last_pct, &last_total, 128_000, 20_000_000));
+        assert_eq!(last_pct.load(Ordering::Relaxed), 0);
+        assert!(!super::should_report_upload_progress(&last_pct, &last_total, 400_000, 20_000_000));
+        assert!(super::should_report_upload_progress(&last_pct, &last_total, 1_000_000, 20_000_000));
+        assert_eq!(last_pct.load(Ordering::Relaxed), 5);
+        assert!(super::should_report_upload_progress(&last_pct, &last_total, 20_000_000, 20_000_000));
+
+        // Even with an identical total size, a lower percentage triggers reset.
+        assert!(super::should_report_upload_progress(&last_pct, &last_total, 200_000, 20_000_000));
+        assert_eq!(last_pct.load(Ordering::Relaxed), 1);
     }
 }
