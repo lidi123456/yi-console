@@ -134,34 +134,73 @@ fn norm_arch(a: &str) -> String {
     }
 }
 
-pub async fn detect(s: &SshSession) -> Result<Platform> {
-    let out = s.exec_timeout(UNIX_DETECT_CMD, DETECT_TIMEOUT).await?;
-    let first = out.stdout.lines().next().unwrap_or("").trim().to_string();
+fn parse_unix_detect(stdout: &str) -> Option<Platform> {
+    let first = stdout.lines().next().unwrap_or("").trim();
     let mut parts = first.split_whitespace();
     let (sys, mach) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     if sys == "Linux" || sys == "Darwin" {
-        return Ok(Platform {
+        return Some(Platform {
             os: if sys == "Linux" { "linux" } else { "macos" }.into(),
             arch: norm_arch(mach),
-            yi_agentd_present: has_marker(&out.stdout, "YI_AGENTD_OK"),
-            remote_gzip: has_marker(&out.stdout, "YI_GZIP_OK"),
+            yi_agentd_present: has_marker(stdout, "YI_AGENTD_OK"),
+            remote_gzip: has_marker(stdout, "YI_GZIP_OK"),
         });
     }
+    None
+}
+
+fn parse_win_detect(stdout: &str) -> Option<Platform> {
+    let arch = stdout.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("WIN ")?;
+        let mut parts = rest.split_whitespace();
+        let token = parts.next()?;
+        if parts.next().is_some() || token.is_empty() || token.contains('%') {
+            return None;
+        }
+        Some(norm_arch(token))
+    })?;
+    Some(Platform {
+        os: "windows".into(),
+        arch,
+        yi_agentd_present: has_marker(stdout, "YI_AGENTD_OK"),
+        remote_gzip: has_marker(stdout, "YI_GZIP_OK"),
+    })
+}
+
+pub async fn detect(s: &SshSession) -> Result<Platform> {
+    detect_with_hint(s, None).await
+}
+
+/// Detect the remote OS/arch and yi-agentd presence. When `os_hint` is `"windows"` (from persisted
+/// `HostConfig.remote_os`), tries the Windows cmd probe first to avoid wasting an SSH exec RTT on `uname`.
+pub async fn detect_with_hint(s: &SshSession, os_hint: Option<&str>) -> Result<Platform> {
+    if os_hint == Some("windows") {
+        let win_out = s.exec_timeout(WIN_DETECT_CMD, DETECT_TIMEOUT).await?;
+        if let Some(p) = parse_win_detect(&win_out.stdout) {
+            return Ok(p);
+        }
+        let unix_out = s.exec_timeout(UNIX_DETECT_CMD, DETECT_TIMEOUT).await?;
+        if let Some(p) = parse_unix_detect(&unix_out.stdout) {
+            return Ok(p);
+        }
+        let first = unix_out.stdout.lines().next().unwrap_or("").trim().to_string();
+        return Err(AppError::unsupported(
+            "deploy.unknownRemoteOs",
+            format!("Unable to recognize remote OS (uname output: {first})"),
+        )
+        .param("output", first)
+        .into());
+    }
+
+    let out = s.exec_timeout(UNIX_DETECT_CMD, DETECT_TIMEOUT).await?;
+    if let Some(p) = parse_unix_detect(&out.stdout) {
+        return Ok(p);
+    }
+    let first = out.stdout.lines().next().unwrap_or("").trim().to_string();
     // The default shell of Windows OpenSSH is cmd
     let out = s.exec_timeout(WIN_DETECT_CMD, DETECT_TIMEOUT).await?;
-    if out.stdout.contains("WIN ") {
-        let arch = out
-            .stdout
-            .split_whitespace()
-            .nth(1)
-            .map(norm_arch)
-            .unwrap_or_else(|| "x86_64".into());
-        return Ok(Platform {
-            os: "windows".into(),
-            arch,
-            yi_agentd_present: has_marker(&out.stdout, "YI_AGENTD_OK"),
-            remote_gzip: has_marker(&out.stdout, "YI_GZIP_OK"),
-        });
+    if let Some(p) = parse_win_detect(&out.stdout) {
+        return Ok(p);
     }
     Err(AppError::unsupported(
         "deploy.unknownRemoteOs",
@@ -509,8 +548,9 @@ pub async fn install_service(s: &SshSession, p: &Platform) -> Result<String> {
 mod tests {
     use super::{
         classify_win_rollback, gunzip_bytes, gzip_bytes, has_marker, local_binary,
-        win_decompress_cmd, WinRollback, SFTP_WRITE_CHUNK_SIZE, UNIX_ATOMIC_REPLACE_CMD,
-        UNIX_DECOMPRESS_CMD, UNIX_DETECT_CMD, WIN_DECOMPRESS_PS, WIN_DETECT_CMD, WIN_ROLLBACK_CMD,
+        parse_win_detect, win_decompress_cmd, WinRollback, SFTP_WRITE_CHUNK_SIZE,
+        UNIX_ATOMIC_REPLACE_CMD, UNIX_DECOMPRESS_CMD, UNIX_DETECT_CMD, WIN_DECOMPRESS_PS,
+        WIN_DETECT_CMD, WIN_ROLLBACK_CMD,
     };
     use base64::Engine;
 
@@ -595,5 +635,27 @@ mod tests {
             local_binary(Some(tmp.path()), "windows", "x86_64"),
             Some(win_gz)
         );
+    }
+
+    #[test]
+    fn parse_win_detect_is_line_anchored_and_rejects_unexpanded_vars() {
+        // Real Windows cmd output (including trailing space before `&` and optional MOTD banner).
+        let p = parse_win_detect("Welcome banner\r\nWIN AMD64 \r\nYI_AGENTD_OK\r\nYI_GZIP_OK\r\n")
+            .expect("valid windows output");
+        assert_eq!(p.os, "windows");
+        assert_eq!(p.arch, "x86_64");
+        assert!(p.yi_agentd_present);
+        assert!(p.remote_gzip);
+
+        let arm = parse_win_detect("WIN ARM64\r\n").expect("valid windows arm64");
+        assert_eq!(arm.arch, "aarch64");
+        assert!(!arm.yi_agentd_present);
+
+        // Unix shell running `WIN_DETECT_CMD` echoes literal `%PROCESSOR_ARCHITECTURE%` -> must return None to fall back.
+        assert!(parse_win_detect("WIN %PROCESSOR_ARCHITECTURE%\n").is_none());
+        // Substring `"WIN "` inside a MOTD sentence or multi-word line must not match.
+        assert!(parse_win_detect("Welcome to WIN server\n").is_none());
+        assert!(parse_win_detect("WIN some banner text\n").is_none());
+        assert!(parse_win_detect("WIN \n").is_none());
     }
 }

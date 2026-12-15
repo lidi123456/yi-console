@@ -167,6 +167,10 @@ fn config() -> Arc<client::Config> {
         keepalive_interval: keepalive_interval,
         keepalive_max: keepalive_max,
         inactivity_timeout: None,
+        // Larger SSH channel flow-control window and receive queue keep multi-MB history pulls
+        // saturated on high-BDP links without stalling on window-adjust round trips.
+        window_size: 4 * 1024 * 1024,
+        channel_buffer_size: 256,
         // Streaming replies are a series of small packets; with Nagle on they'd be held back waiting for the peer's ACK
         nodelay: true,
         // Session backlogs are JSON that compresses ~5-10x, which matters on slow links (multi-MB subscribes used to time out).

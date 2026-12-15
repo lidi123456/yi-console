@@ -333,8 +333,18 @@ async fn ws(s: TcpStream, hub: Arc<ClientHub>, tx: broadcast::Sender<Value>, tok
         tokio::spawn(async move {
             let id = req["id"].clone();
             let cmd = req["cmd"].as_str().unwrap_or("").to_string();
-            let resp = match hub.call(&cmd, req["args"].clone()).await {
-                Ok(r) => json!({ "id": id, "result": r }),
+            let line = match hub.call_raw(&cmd, req["args"].clone()).await {
+                Ok(raw) => {
+                    // Stitch the pre-serialized JSON response directly without building a `Value` DOM.
+                    let id_str = serde_json::to_string(&id).unwrap_or_else(|_| "null".into());
+                    let mut s = String::with_capacity(id_str.len() + raw.len() + 24);
+                    s.push_str(r#"{"id":"#);
+                    s.push_str(&id_str);
+                    s.push_str(r#","result":"#);
+                    s.push_str(&raw);
+                    s.push('}');
+                    s
+                }
                 Err(e) => {
                     let mut obj = json!({ "id": id, "error": format!("{e:#}") });
                     if let Some(code) = yi_client::error_code(&e) {
@@ -343,18 +353,8 @@ async fn ws(s: TcpStream, hub: Arc<ClientHub>, tx: broadcast::Sender<Value>, tok
                     if let Some(detail) = yi_client::error_detail(&e) {
                         obj["errorDetail"] = json!(detail);
                     }
-                    obj
+                    obj.to_string()
                 }
-            };
-            let line = if matches!(
-                cmd.as_str(),
-                "rpc"
-            ) {
-                tokio::task::spawn_blocking(move || resp.to_string())
-                    .await
-                    .unwrap_or_default()
-            } else {
-                resp.to_string()
             };
             if !line.is_empty() {
                 let _ = out.send(line).await;

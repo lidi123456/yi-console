@@ -17,6 +17,7 @@ import { rpcErrorDetail, rpcErrorKey, rpcErrorMessage, type ErrorDetail } from '
 import { rpc } from '../transport';
 import { agentCaps, sessionToolLabel as formatSessionToolLabel, TOOL_LABEL, type BotInteractionEvent, type ConsoleActionEvent, type FileDiff, type HostStatus, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
 import { isMobile } from '../util';
+import { isToolFailed, parseOutput } from '../toolOutput';
 import { writeClipboard } from '../clipboard';
 import {
   MAX_STICK_CHAT_LIMIT,
@@ -45,7 +46,8 @@ import { unmapHost } from '../bots';
 import { effectiveNotesSrc, openQuickCapture } from '../notes';
 import { handoffSession } from './SessionActions';
 import { MemoryEditorModal, type MemoryEditorInit } from './MemoryView';
-import { DiffView, diffLines } from './DiffView';
+import { countDiffLines } from '../diffLines';
+import { DiffView } from './DiffView';
 import { openImage } from './Lightbox';
 import { imageMenu } from './ImageMenu';
 import { openMenu } from './Overlay';
@@ -932,53 +934,27 @@ function toolArg(it: Item & { k: 'tool' }, shown: string, cwd?: string) {
   return t;
 }
 
-/** Normalize tool output: Cursor wraps results in JSON (sometimes inside another string); split into text, exit code and match count */
-interface ParsedOut {
-  text: string;
-  exitCode?: number;
-  count?: number;
-  tasks?: { done: boolean; text: string }[];
-}
-
-function parseOutput(raw: string): ParsedOut {
-  let v: unknown = raw;
-  for (let i = 0; i < 2 && typeof v === 'string' && /^\s*["{]/.test(v); i++) {
-    try {
-      v = JSON.parse(v);
-    } catch {
-      break;
-    }
+function formatToolInput(it: Item & { k: 'tool' }, kind: string, shown: string): string {
+  const inputObj = it.input && typeof it.input === 'object' ? (it.input as { command?: unknown; CommandLine?: unknown }) : undefined;
+  const bashCmd = kind === 'bash' ? inputObj?.command ?? inputObj?.CommandLine : undefined;
+  if (typeof bashCmd === 'string') return bashCmd;
+  const taskDetail =
+    shown === 'Task'
+      ? formatTaskPrompt(it.input).detail
+      : shown === 'AskUserQuestion'
+        ? formatQuestionPrompt(it.input).detail
+        : '';
+  if (taskDetail) return taskDetail;
+  const rawInput =
+    it.input && typeof it.input === 'object' && !Array.isArray(it.input) && '_yiTaskId' in (it.input as Record<string, unknown>)
+      ? Object.fromEntries(Object.entries(it.input as Record<string, unknown>).filter(([k]) => k !== '_yiTaskId'))
+      : it.input;
+  if (rawInput === undefined || rawInput === null) return '';
+  if (typeof rawInput === 'string') return rawInput;
+  if (typeof rawInput === 'object' && !Array.isArray(rawInput) && Object.keys(rawInput as Record<string, unknown>).length === 0) {
+    return '';
   }
-  if (typeof v === 'string') {
-    // A failed Kiro command only returns one line, "exit code: N"
-    const ec = /^exit code: (-?\d+)\s*/.exec(v);
-    if (ec) return { text: v.slice(ec[0].length), exitCode: +ec[1] };
-    // OpenCode appends a trailing "exit code: N" line on non-zero shell exits
-    const tailEc = /(?:^|\n)exit code: (-?\d+)\s*$/.exec(v);
-    if (tailEc) return { text: v.slice(0, tailEc.index), exitCode: +tailEc[1] };
-    // Claude's Grep / Glob: no results, or "Found N files" at the start in files_with_matches mode
-    if (/^No (files|matches) found/i.test(v)) return { text: v, count: 0 };
-    const m = /^Found (\d+) (files?|matches?|lines?)/i.exec(v);
-    return { text: v, count: m ? +m[1] : undefined };
-  }
-  if (!v || typeof v !== 'object') return { text: raw };
-  let o = v as Record<string, unknown>;
-  // Kiro: {"items":[{"Json":{…}}]} or {"items":[{"Text":"…"}]}
-  const first = Array.isArray(o.items) ? (o.items[0] as Record<string, unknown> | undefined) : undefined;
-  if (first && typeof first.Text === 'string') return parseOutput(first.Text);
-  if (first?.Json && typeof first.Json === 'object') o = first.Json as Record<string, unknown>;
-  if (typeof o.content === 'string') return { text: o.content };
-  if (Array.isArray(o.tasks)) {
-    const tasks = (o.tasks as Record<string, unknown>[]).map((t) => ({ done: !!t.completed, text: String(t.task_description ?? t.content ?? '') }));
-    return { text: raw, tasks };
-  }
-  if ('exitCode' in o || 'stdout' in o) {
-    const text = [o.stdout, o.stderr].filter((x) => typeof x === 'string' && x).join('\n');
-    return { text, exitCode: typeof o.exitCode === 'number' ? o.exitCode : undefined };
-  }
-  const n = o.totalMatches ?? o.numMatches ?? o.totalFiles ?? o.numFiles;
-  if (typeof n === 'number') return { text: raw, count: n };
-  return { text: raw };
+  return JSON.stringify(rawInput, null, 2);
 }
 
 /** Zero-width characters: models occasionally emit a long run of them; invisible, so they don't count as "a reply has arrived" */
@@ -1934,27 +1910,18 @@ function ModernToolBody({
   const desc = v.kind === 'read' || v.kind === 'edit' ? baseName(v.arg) : v.arg;
   const stat = useMemo(() => {
     if (v.kind !== 'edit' || !it.diffs.length) return null;
-    const all = it.diffs.flatMap((d) => diffLines(d));
-    return { add: all.filter((l) => l.t === 'add').length, del: all.filter((l) => l.t === 'del').length };
+    let add = 0;
+    let del = 0;
+    for (const d of it.diffs) {
+      const c = countDiffLines(d);
+      add += c.add;
+      del += c.del;
+    }
+    return { add, del };
   }, [v.kind, it.diffs]);
   const out = v.parsed.text;
-  const inputObj = it.input && typeof it.input === 'object' ? (it.input as { command?: unknown; CommandLine?: unknown }) : undefined;
-  const bashCmd = v.kind === 'bash' ? inputObj?.command ?? inputObj?.CommandLine : undefined;
-  const taskDetail = v.shown === 'Task' ? formatTaskPrompt(it.input).detail : v.shown === 'AskUserQuestion' ? formatQuestionPrompt(it.input).detail : '';
-  const rawInput =
-    it.input && typeof it.input === 'object' && !Array.isArray(it.input) && '_yiTaskId' in (it.input as Record<string, unknown>)
-      ? Object.fromEntries(Object.entries(it.input as Record<string, unknown>).filter(([k]) => k !== '_yiTaskId'))
-      : it.input;
-  const input =
-    typeof bashCmd === 'string'
-      ? bashCmd
-      : taskDetail
-        ? taskDetail
-        : rawInput === undefined || rawInput === null || JSON.stringify(rawInput) === '{}'
-          ? ''
-          : typeof rawInput === 'string'
-            ? rawInput
-            : JSON.stringify(rawInput, null, 2);
+  // Format pretty-printed tool input only when expanded so collapsed rows skip expensive `JSON.stringify`.
+  const input = useMemo(() => (open ? formatToolInput(it, v.kind, v.shown) : ''), [open, it, v.kind, v.shown]);
   const baseTitle = v.arg || it.title || it.name;
   const openSubagent = () => {
     if (!subInspect) return;
@@ -1967,12 +1934,13 @@ function ModernToolBody({
           : running
             ? 'running'
             : 'completed';
+    const fallbackInput = open ? input : formatToolInput(it, v.kind, v.shown);
     openSubagentInspector(subInspect.hostId, subInspect.sessionId, {
       taskId: subInspect.taskId,
       title: desc || it.title || v.label,
       tool: subInspect.tool,
       status: subStatus,
-      fallbackInput: input || undefined,
+      fallbackInput: fallbackInput || undefined,
       fallbackOutput: out || undefined,
       fallbackError: v.err || undefined,
     });
@@ -2116,8 +2084,12 @@ function ActGroup({
   const { inSubagentView } = useContext(SubagentCtx);
   const [toggled, setToggled] = useState<boolean | null>(null);
   const open = toggled ?? running;
-  const tools = items.filter((x): x is Item & { k: 'tool' } => x.k === 'tool');
-  const failed = tools.filter((t) => toolView(t, cwd).err).length;
+  const tools = useMemo(() => items.filter((x): x is Item & { k: 'tool' } => x.k === 'tool'), [items]);
+  const failed = useMemo(() => {
+    let n = 0;
+    for (const tool of tools) if (isToolFailed(tool)) n++;
+    return n;
+  }, [tools]);
   const allSubagentTools = !inSubagentView && tools.length > 0 && tools.every(isSubagentTool);
   const rawStart = items[0]?.ts;
   const now = useNow(running);

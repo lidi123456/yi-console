@@ -4459,10 +4459,27 @@ impl Hub {
         self.store.events_since(id, since, 20_000)
     }
 
-    /// The latest limit events (before empty) or the limit events before before, so long sessions don't have to be sent all at once on open
+    pub fn append_backlog_json(&self, id: &str, since: i64, out: &mut String) -> Result<i64> {
+        self.get(id)?;
+        self.store.append_events_since_json(id, since, 20_000, out)
+    }
+
+    /// The latest limit events (before empty) or the limit events before `before`, so long sessions don't have to be sent all at once on open.
+    /// `limit == 0` returns an empty list plus whether any matching events exist (`hasMore`).
     pub fn backlog_tail(&self, id: &str, before: Option<i64>, limit: usize) -> Result<(Vec<Event>, bool)> {
         self.get(id)?;
-        self.store.events_tail(id, before, limit.clamp(1, 20_000))
+        self.store.events_tail(id, before, limit.min(20_000))
+    }
+
+    pub fn append_backlog_tail_json(
+        &self,
+        id: &str,
+        before: Option<i64>,
+        limit: usize,
+        out: &mut String,
+    ) -> Result<(bool, i64)> {
+        self.get(id)?;
+        self.store.append_events_tail_json(id, before, limit.min(20_000), out)
     }
 
     pub fn user_messages(&self, id: &str) -> Result<Vec<UserMessageSummary>> {

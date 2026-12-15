@@ -43,7 +43,7 @@ function hydrateCopyBlocks(root: HTMLElement, copiedUntil: Map<string, number>) 
       wrap.append(anchor, pre);
     }
   }
-  enhanceTables(root, copiedUntil);
+  enhanceTables(root, copiedUntil, true, false);
 }
 
 export const ChatMarkdown = memo(function ChatMarkdown({
@@ -56,7 +56,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   ctx?: ImgCtx | null;
 }) {
   const [, lang] = useLang();
-  const model = useMemo(() => renderDiagramMarkdown(text), [text]);
+  const model = useMemo(() => renderDiagramMarkdown(text, { cache: !streaming }), [text, streaming]);
   const ref = useRef<HTMLDivElement>(null);
   const previous = useRef<HTMLElement[]>([]);
   const copiedUntil = useRef<Map<string, number>>(new Map());
@@ -116,14 +116,15 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   useLayoutEffect(() => {
     const root = ref.current;
     if (!root) return;
-    const template = document.createElement('template');
-    template.innerHTML = model.html;
-    for (const placeholder of template.content.querySelectorAll<HTMLElement>(`[data-diagram="${model.marker}"]`)) {
-      const target = targets[Number(placeholder.dataset.index)];
-      if (target) placeholder.replaceWith(target);
+    const frag = model.cloneContent();
+    if (model.diagrams.length > 0) {
+      for (const placeholder of frag.querySelectorAll<HTMLElement>(`[data-diagram="${model.marker}"]`)) {
+        const target = targets[Number(placeholder.dataset.index)];
+        if (target) placeholder.replaceWith(target);
+      }
     }
     // Move existing portal targets into the new tree: completed diagrams keep their React state while text streams.
-    root.replaceChildren(template.content);
+    root.replaceChildren(frag);
     previous.current = targets;
     hydrateImages(root, ctx);
     hydrateFileLinks(root, ctx);
@@ -134,6 +135,14 @@ export const ChatMarkdown = memo(function ChatMarkdown({
       withCopy: true,
     });
     hydrateCopyBlocks(root, copiedUntil.current);
+  }, [model, targets, ctx, lang, streaming, katexTick]);
+
+  // Defer synchronous table width measurements (`getComputedStyle` / `clientWidth`) out of `useLayoutEffect`
+  // so mounting many Markdown bubbles in one frame doesn't cause repeated forced layout reflows.
+  useEffect(() => {
+    const root = ref.current;
+    if (!root || !root.querySelector('.md-table-wrap')) return;
+    fitTables(root);
   }, [model, targets, ctx, lang, streaming, katexTick]);
 
   return (

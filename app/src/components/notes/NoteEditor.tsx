@@ -307,10 +307,10 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     invalidRegex: false,
   });
   const readRenderedRef = useRef<{
-    html: string;
-    diagrams: { source: string; closed: boolean }[];
-    maths: { tex: string; display: boolean }[];
-    marker: string;
+    readonly html: string;
+    readonly diagrams: readonly { readonly source: string; readonly closed: boolean }[];
+    readonly maths: readonly { readonly tex: string; readonly display: boolean }[];
+    readonly marker: string;
   }>({ html: '', diagrams: [], maths: [], marker: '' });
   const viewRef = useRef<EditorView | null>(null);
   const richRef = useRef<RichNoteEditorHandle>(null);

@@ -543,24 +543,21 @@ where
             let tx = resp_tx.clone();
             tokio::spawn(async move {
                 let id = req.id;
-                let r = subscribe_backlog(&hub, &req.params).await;
-                if let Err(ref e) = r {
-                    if let (Some(sid), Some((gen, prev))) = (sid_opt, sub_entry) {
-                        let is_not_found = to_rpc_error(e).code == error_codes::NOT_FOUND;
-                        rollback_failed_subscribe(&mut subs.lock().unwrap(), &sid, gen, prev, is_not_found);
+                let line = match subscribe_backlog_line(&hub, id, &req.params).await {
+                    Ok(line) => line,
+                    Err(e) => {
+                        if let (Some(sid), Some((gen, prev))) = (sid_opt, sub_entry) {
+                            let is_not_found = to_rpc_error(&e).code == error_codes::NOT_FOUND;
+                            rollback_failed_subscribe(&mut subs.lock().unwrap(), &sid, gen, prev, is_not_found);
+                        }
+                        let resp = Response {
+                            id,
+                            result: None,
+                            error: Some(to_rpc_error(&e)),
+                        };
+                        serde_json::to_string(&resp).unwrap_or_default()
                     }
-                }
-                let resp = match r {
-                    Ok(result) => Response { id, result: Some(result), error: None },
-                    Err(e) => Response {
-                        id,
-                        result: None,
-                        error: Some(to_rpc_error(&e)),
-                    },
                 };
-                let line = tokio::task::spawn_blocking(move || serde_json::to_string(&resp).unwrap())
-                    .await
-                    .unwrap_or_default();
                 if !line.is_empty() {
                     let _ = tx.send(line).await;
                 }
@@ -741,6 +738,38 @@ where
                         .param("param", "path")
                         .into()),
                 }
+            } else if req.method == methods::SESSION_HISTORY {
+                let line = match history_backlog_line(&hub, id, &req.params).await {
+                    Ok(line) => line,
+                    Err(e) => {
+                        let resp = Response {
+                            id,
+                            result: None,
+                            error: Some(to_rpc_error(&e)),
+                        };
+                        serde_json::to_string(&resp).unwrap_or_default()
+                    }
+                };
+                if !line.is_empty() {
+                    let _ = tx.send(line).await;
+                }
+                return;
+            } else if req.method == methods::SESSION_USER_MESSAGES {
+                let line = match user_messages_line(&hub, id, &req.params).await {
+                    Ok(line) => line,
+                    Err(e) => {
+                        let resp = Response {
+                            id,
+                            result: None,
+                            error: Some(to_rpc_error(&e)),
+                        };
+                        serde_json::to_string(&resp).unwrap_or_default()
+                    }
+                };
+                if !line.is_empty() {
+                    let _ = tx.send(line).await;
+                }
+                return;
             } else {
                 dispatch_inner(&hub, None, local, &req.method, req.params).await
             };
@@ -772,6 +801,7 @@ where
                     | methods::GIT_BRANCH_DIFF
                     | methods::GIT_REF_DIFF
                     | methods::GIT_REVIEW_SCOPE
+                    | methods::HISTORY_LIST
                     | methods::HISTORY_READ
                     | methods::REVIEW_MCP
             ) {
@@ -1200,6 +1230,93 @@ fn parse_review_target(p: &Value) -> Result<(Option<ToolKind>, Option<String>)> 
     let final_acp = slug.or_else(|| raw_acp.map(str::to_string));
     let final_tool = tool.or_else(|| final_acp.as_ref().map(|_| ToolKind::Acp));
     Ok((final_tool, final_acp))
+}
+
+#[derive(serde::Serialize)]
+struct RawRpcResponse<T: serde::Serialize> {
+    id: u64,
+    result: T,
+}
+
+#[derive(serde::Serialize)]
+struct UserMessagesRawResult {
+    items: Vec<UserMessageSummary>,
+}
+
+/// Wire-ready `session.subscribe` response written directly into a single contiguous `String`
+/// from SQLite raw event JSON without `EventBody` deserialization or `RawValue` re-lexing.
+async fn subscribe_backlog_line(hub: &Arc<Hub>, id: u64, p: &Value) -> Result<String> {
+    use std::fmt::Write as _;
+    let sid = s(p, "sessionId")?.to_string();
+    let since = p["sinceSeq"].as_i64().unwrap_or(0);
+    let tail = p["tail"].as_u64().filter(|_| since == 0);
+    let hub2 = hub.clone();
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        let info = hub2.subscription_info(&sid)?;
+        let info_json = serde_json::to_string(&info)?;
+        let mut out = String::with_capacity(info_json.len() + 256);
+        let _ = write!(&mut out, "{{\"id\":{id},\"result\":{{\"info\":{info_json},\"events\":");
+        let (has_more, max_seq) = match tail {
+            Some(n) => {
+                let (more, max_s) = hub2.append_backlog_tail_json(&sid, None, n as usize, &mut out)?;
+                (Some(more), max_s)
+            }
+            None => (None, hub2.append_backlog_json(&sid, since, &mut out)?),
+        };
+        if let Some(more) = has_more {
+            let _ = write!(&mut out, ",\"hasMore\":{more}");
+        }
+        let server_now = crate::util::now_ms();
+        let _ = write!(&mut out, ",\"serverNow\":{server_now}");
+        if info.mode == SessionMode::Structured {
+            let live = hub2.live_snapshot(&sid)?;
+            let live_json = serde_json::to_string(&live)?;
+            out.push_str(",\"live\":");
+            out.push_str(&live_json);
+        } else if info.mode == SessionMode::Terminal {
+            let snap = hub2.term_snapshot(&sid)?;
+            let term_b64 = base64::engine::general_purpose::STANDARD.encode(snap);
+            let term_json = serde_json::to_string(&term_b64)?;
+            out.push_str(",\"terminal\":");
+            out.push_str(&term_json);
+        }
+        // Trailing `maxSeq` (with any future `reset` placed immediately before it) lets `ClientHub`
+        // extract subscription watermarks in O(1) without scanning `events` or `live`/`terminal`.
+        let _ = write!(&mut out, ",\"maxSeq\":{max_seq}}}}}");
+        Ok(out)
+    })
+    .await?
+}
+
+async fn history_backlog_line(hub: &Arc<Hub>, id: u64, p: &Value) -> Result<String> {
+    use std::fmt::Write as _;
+    let sid = s(p, "sessionId")?.to_string();
+    let before = p["beforeSeq"].as_i64();
+    let limit = p["limit"].as_u64().unwrap_or(500) as usize;
+    let hub2 = hub.clone();
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        let mut out = String::with_capacity(256);
+        let _ = write!(&mut out, "{{\"id\":{id},\"result\":{{\"events\":");
+        let (has_more, max_seq) = hub2.append_backlog_tail_json(&sid, before, limit, &mut out)?;
+        // Trailing `hasMore` + `maxSeq` let `ClientHub` splice `events` into `subscribe` with zero JSON parsing.
+        let _ = write!(&mut out, ",\"hasMore\":{has_more},\"maxSeq\":{max_seq}}}}}");
+        Ok(out)
+    })
+    .await?
+}
+
+async fn user_messages_line(hub: &Arc<Hub>, id: u64, p: &Value) -> Result<String> {
+    let sid = s(p, "sessionId")?.to_string();
+    let hub2 = hub.clone();
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        let items = hub2.user_messages(&sid)?;
+        let resp = RawRpcResponse {
+            id,
+            result: UserMessagesRawResult { items },
+        };
+        Ok(serde_json::to_string(&resp)?)
+    })
+    .await?
 }
 
 async fn subscribe_backlog(hub: &Arc<Hub>, p: &Value) -> Result<Value> {

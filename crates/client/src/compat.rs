@@ -1251,7 +1251,19 @@ pub fn normalize_response(method: &str, r: Value) -> Value {
 /// custom ACP agents when upgrading v1 `tools.latest` replies that only contain built-in tools).
 pub fn normalize_response_with_context(
     method: &str,
+    r: Value,
+    cached_hello_acp: Option<&Value>,
+) -> Value {
+    normalize_response_for_proto(method, r, 1, cached_hello_acp)
+}
+
+/// Protocol-aware variant of [`normalize_response_with_context`]. When `peer_proto >= 2`, the daemon
+/// already emits canonical v2 `Event` arrays (including upgraded legacy `handoff` rows), so we skip
+/// scanning potentially multi-hundred-element `events` arrays.
+pub fn normalize_response_for_proto(
+    method: &str,
     mut r: Value,
+    peer_proto: u32,
     cached_hello_acp: Option<&Value>,
 ) -> Value {
     match method {
@@ -1265,18 +1277,22 @@ pub fn normalize_response_with_context(
             r
         }
         methods::SESSION_SUBSCRIBE | methods::SESSION_HISTORY => {
-            if let Some(info) = r.get_mut("info") {
-                ensure_agent_field(info);
+            if peer_proto < 2 {
+                if let Some(info) = r.get_mut("info") {
+                    ensure_agent_field(info);
+                }
+                if let Some(sess) = r.get_mut("session") {
+                    ensure_agent_field(sess);
+                }
+                normalize_events_field(&mut r);
             }
-            if let Some(sess) = r.get_mut("session") {
-                ensure_agent_field(sess);
-            }
-            normalize_events_field(&mut r);
             r
         }
         methods::SESSION_TASK_EVENTS => {
-            ensure_agent_field(&mut r);
-            normalize_events_field(&mut r);
+            if peer_proto < 2 {
+                ensure_agent_field(&mut r);
+                normalize_events_field(&mut r);
+            }
             r
         }
         methods::HISTORY_LIST => {
@@ -1998,5 +2014,18 @@ mod tests {
         assert_eq!(norm_prov["agent"], "opencode");
         assert_eq!(norm_prov["logins"][0]["agent"], "opencode");
         assert_eq!(norm_prov["summary"]["logins"][0]["agent"], "opencode");
+    }
+
+    #[test]
+    fn normalize_response_for_proto_skips_v2_event_scan_and_upgrades_v1() {
+        let payload = json!({
+            "info": {"id": "s1", "tool": "claude"},
+            "events": [{"seq": 1, "ts": 10, "kind": "handoff", "sessionId": "s2", "tool": "codex", "to": true}]
+        });
+        let v2 = normalize_response_for_proto(methods::SESSION_SUBSCRIBE, payload.clone(), 2, None);
+        assert!(v2["events"][0].get("agent").is_none(), "v2 skips per-event normalization");
+        let v1 = normalize_response_for_proto(methods::SESSION_SUBSCRIBE, payload, 1, None);
+        assert_eq!(v1["info"]["agent"], "claude");
+        assert_eq!(v1["events"][0]["agent"], "codex");
     }
 }

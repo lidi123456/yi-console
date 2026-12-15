@@ -152,9 +152,9 @@ chatPurify?.addHook('afterSanitizeAttributes', (node) => {
   el.setAttribute('data-yi-src', c.src);
 });
 
-/** Sanitize rendered chat Markdown (see chatPurify) */
-function sanitizeChat(html: string): string {
-  if (!chatPurify) return html;
+/** Sanitize rendered chat Markdown into a DocumentFragment (see chatPurify) */
+function sanitizeChatFragment(html: string): DocumentFragment | null {
+  if (!chatPurify || typeof document === 'undefined') return null;
   const frag = chatPurify.sanitize(html, {
     ALLOWED_TAGS: [...CHAT_ALLOWED_TAGS],
     ALLOWED_ATTR: [...CHAT_ALLOWED_ATTR],
@@ -181,6 +181,13 @@ function sanitizeChat(html: string): string {
     if (title) span.dataset.title = title;
     img.replaceWith(span);
   }
+  return frag;
+}
+
+/** Sanitize rendered chat Markdown (see chatPurify) */
+function sanitizeChat(html: string): string {
+  const frag = sanitizeChatFragment(html);
+  if (!frag) return html;
   const box = document.createElement('div');
   box.append(frag);
   return box.innerHTML;
@@ -190,43 +197,157 @@ export function renderMarkdown(src: string): string {
   return sanitizeChat(chatMarked.parse(src, { async: false }) as string);
 }
 
+export interface DiagramMarkdownResult {
+  readonly html: string;
+  readonly diagrams: readonly { readonly source: string; readonly closed: boolean }[];
+  readonly maths: readonly MathItem[];
+  readonly marker: string;
+  cloneContent(): DocumentFragment;
+}
+
+interface DiagramRenderCtx {
+  marker: string;
+  diagrams: { source: string; closed: boolean }[];
+  maths: MathItem[];
+}
+
+function makeDiagramCodeRenderer(getCtx: () => DiagramRenderCtx) {
+  return function code(token: Tokens.Code) {
+    const lang = token.lang?.trim().split(/\s+/)[0].toLowerCase() ?? '';
+    if (lang === 'mermaid') {
+      const lines = token.raw.trimEnd().split('\n');
+      const fence = /^ {0,3}(`{3,}|~{3,})/.exec(lines[0]);
+      const closed =
+        !!fence &&
+        lines.length > 1 &&
+        new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \t]*$`).test(lines[lines.length - 1]);
+      const ctx = getCtx();
+      const index = ctx.diagrams.push({ source: token.text, closed }) - 1;
+      return `<div data-diagram="${ctx.marker}" data-index="${index}"></div>`;
+    }
+    if (lang === 'math' && isClosedMathFence(token.raw)) {
+      const tex = token.text.trim();
+      if (!tex) return false;
+      const ctx = getCtx();
+      const index = ctx.maths.push({ tex, display: true, raw: token.raw.trimEnd() }) - 1;
+      return `<div class="md-math-block" data-math="${ctx.marker}" data-index="${index}"></div>\n`;
+    }
+    return false;
+  };
+}
+
+let activeDiagramCtx: DiagramRenderCtx | null = null;
+const diagramMarked = new Marked(
+  {
+    ...chatOptions,
+    renderer: {
+      ...chatOptions.renderer,
+      code: makeDiagramCodeRenderer(() => {
+        if (!activeDiagramCtx) throw new Error('diagramMarked invoked without active render context');
+        return activeDiagramCtx;
+      }),
+    },
+  },
+  createNoRawHtmlExtension(),
+  createMathMarkdownExtensions(() => {
+    if (!activeDiagramCtx) throw new Error('diagramMarked math extension invoked without active render context');
+    return activeDiagramCtx;
+  }),
+);
+
+const DIAGRAM_CACHE_MAX = 256;
+const DIAGRAM_CACHE_MAX_SRC = 64 * 1024;
+const diagramMarkdownCache = new Map<string, DiagramMarkdownResult>();
+
+function makeDiagramResult(
+  rawHtml: string,
+  diagrams: { source: string; closed: boolean }[],
+  maths: MathItem[],
+  marker: string,
+): DiagramMarkdownResult {
+  const frag = sanitizeChatFragment(rawHtml);
+  let tpl: HTMLTemplateElement | null = null;
+  let cachedHtml: string | null = null;
+  if (frag) {
+    tpl = document.createElement('template');
+    tpl.content.append(frag);
+  } else {
+    cachedHtml = rawHtml;
+  }
+  const frozenDiagrams = Object.freeze(diagrams.map((d) => Object.freeze({ ...d })));
+  const frozenMaths = Object.freeze(maths.map((m) => Object.freeze({ ...m })));
+  const result: DiagramMarkdownResult = {
+    get html() {
+      if (cachedHtml === null) cachedHtml = tpl ? tpl.innerHTML : rawHtml;
+      return cachedHtml;
+    },
+    diagrams: frozenDiagrams,
+    maths: frozenMaths,
+    marker,
+    cloneContent() {
+      if (tpl) return tpl.content.cloneNode(true) as DocumentFragment;
+      const fallback = document.createElement('template');
+      fallback.innerHTML = cachedHtml ?? rawHtml;
+      return fallback.content;
+    },
+  };
+  return Object.freeze(result);
+}
+
 /** Preserve code, diagram and math token boundaries (including fences/blocks nested in lists/quotes) during streaming. */
-export function renderDiagramMarkdown(src: string, opts?: { extraExtensions?: MarkedExtension[] }) {
+export function renderDiagramMarkdown(
+  src: string,
+  opts?: { extraExtensions?: MarkedExtension[]; cache?: boolean },
+): DiagramMarkdownResult {
+  const hasExtra = !!(opts?.extraExtensions && opts.extraExtensions.length > 0);
+  const useCache = !hasExtra && opts?.cache !== false && src.length <= DIAGRAM_CACHE_MAX_SRC;
+  if (useCache) {
+    const hit = diagramMarkdownCache.get(src);
+    if (hit) {
+      diagramMarkdownCache.delete(src);
+      diagramMarkdownCache.set(src, hit);
+      return hit;
+    }
+  }
+
   const diagrams: { source: string; closed: boolean }[] = [];
   const maths: MathItem[] = [];
   const marker = `yi-${Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join('')}`;
-  const parser = new Marked(
-    {
-      ...chatOptions,
-      renderer: {
-        ...chatOptions.renderer,
-        code(token: Tokens.Code) {
-          const lang = token.lang?.trim().split(/\s+/)[0].toLowerCase() ?? '';
-          if (lang === 'mermaid') {
-            const lines = token.raw.trimEnd().split('\n');
-            const fence = /^ {0,3}(`{3,}|~{3,})/.exec(lines[0]);
-            const closed =
-              !!fence &&
-              lines.length > 1 &&
-              new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \t]*$`).test(lines[lines.length - 1]);
-            const index = diagrams.push({ source: token.text, closed }) - 1;
-            return `<div data-diagram="${marker}" data-index="${index}"></div>`;
-          }
-          if (lang === 'math' && isClosedMathFence(token.raw)) {
-            const tex = token.text.trim();
-            if (!tex) return false;
-            const index = maths.push({ tex, display: true, raw: token.raw.trimEnd() }) - 1;
-            return `<div class="md-math-block" data-math="${marker}" data-index="${index}"></div>\n`;
-          }
-          return false;
+  let rawHtml: string;
+  if (hasExtra) {
+    const localCtx: DiagramRenderCtx = { marker, diagrams, maths };
+    const parser = new Marked(
+      {
+        ...chatOptions,
+        renderer: {
+          ...chatOptions.renderer,
+          code: makeDiagramCodeRenderer(() => localCtx),
         },
       },
-    },
-    createNoRawHtmlExtension(),
-    createMathMarkdownExtensions(marker, maths),
-    ...(opts?.extraExtensions ?? []),
-  );
-  return { html: sanitizeChat(parser.parse(src, { async: false }) as string), diagrams, maths, marker };
+      createNoRawHtmlExtension(),
+      createMathMarkdownExtensions(marker, maths),
+      ...(opts?.extraExtensions ?? []),
+    );
+    rawHtml = parser.parse(src, { async: false }) as string;
+  } else {
+    const prevCtx = activeDiagramCtx;
+    activeDiagramCtx = { marker, diagrams, maths };
+    try {
+      rawHtml = diagramMarked.parse(src, { async: false }) as string;
+    } finally {
+      activeDiagramCtx = prevCtx;
+    }
+  }
+
+  const res = makeDiagramResult(rawHtml, diagrams, maths, marker);
+  if (useCache) {
+    diagramMarkdownCache.set(src, res);
+    if (diagramMarkdownCache.size > DIAGRAM_CACHE_MAX) {
+      const oldest = diagramMarkdownCache.keys().next().value;
+      if (oldest !== undefined) diagramMarkdownCache.delete(oldest);
+    }
+  }
+  return res;
 }
 
 export function basename(p: string): string {

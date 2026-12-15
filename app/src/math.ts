@@ -69,7 +69,7 @@ function renderFormula(katex: KatexModule, tex: string, displayMode: boolean): R
 export function hydrateMath(
   root: HTMLElement,
   marker: string,
-  maths: MathItem[],
+  maths: readonly MathItem[],
   opts?: { streaming?: boolean; copiedUntil?: Map<string, number>; withCopy?: boolean },
 ): boolean {
   const nodes = root.querySelectorAll<HTMLElement>(`[data-math="${marker}"]`);

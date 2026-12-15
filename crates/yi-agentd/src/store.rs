@@ -2,10 +2,68 @@
 
 use anyhow::Result;
 use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SessionInfo, Usage, UserMessageSummary};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+#[cfg(test)]
+use serde_json::value::RawValue;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+
+const KIND_BACKFILLED_META_KEY: &str = "events.kind_backfilled_v1";
+const READ_POOL_SIZE: usize = 2;
+
+#[derive(serde::Deserialize)]
+struct KindOnly<'a> {
+    #[serde(borrow, default)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// Append a single serialized `Event` JSON object (`{"seq":N,"ts":T,...}`) directly into `out`
+/// without `EventBody` deserialization or `RawValue` re-lexing on already-validated single-line rows.
+/// Unbackfilled (`kind.is_empty()`), unrecognized (`kind == "unknown"`), `handoff` (needing v1->v2
+/// `agent` normalization), and multi-line (`\n`/`\r`) rows round-trip through `EventBody` so
+/// malformed rows are safely skipped and pretty-printed JSON never breaks line-delimited RPC framing.
+fn append_raw_event_json(out: &mut String, seq: i64, ts: i64, kind: &str, body_json: &str) -> bool {
+    let trimmed = body_json.trim();
+    let has_newline = trimmed.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r');
+    if !kind.is_empty()
+        && kind != "unknown"
+        && kind != "handoff"
+        && !has_newline
+        && trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+    {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        let _ = write!(out, "{{\"seq\":{seq},\"ts\":{ts}");
+        if !inner.is_empty() {
+            out.push(',');
+            out.push_str(inner);
+        }
+        out.push('}');
+        return true;
+    }
+    let Ok(body) = serde_json::from_str::<EventBody>(body_json) else {
+        return false;
+    };
+    let Ok(json) = serde_json::to_string(&Event { seq, ts, body }) else {
+        return false;
+    };
+    out.push_str(&json);
+    true
+}
+
+/// Assemble a wire-ready `Event` JSON fragment from SQLite `(seq, ts, kind, body)` without
+/// deserializing `EventBody` into Rust structs or `serde_json::Value`.
+#[cfg(test)]
+fn raw_event_json(seq: i64, ts: i64, kind: &str, body_json: &str) -> Option<Box<RawValue>> {
+    let mut s = String::with_capacity(body_json.len() + 36);
+    if !append_raw_event_json(&mut s, seq, ts, kind, body_json) {
+        return None;
+    }
+    RawValue::from_string(s).ok()
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedHistoryRow {
@@ -34,23 +92,180 @@ pub struct UsageRow {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// File-backed read-only connection pool so concurrent reads never block writes or each other.
+    /// Empty for in-memory stores (which fall back to `conn`).
+    read_pool: Vec<Mutex<Option<Connection>>>,
+    read_rr: AtomicUsize,
+    /// Set once every row in `events` has its `kind` column populated (avoids `body GLOB` fallback).
+    kind_backfilled: AtomicBool,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.close_readers();
+    }
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
-        Self::init(conn)
+        let read_path = (path != Path::new(":memory:")).then_some(path);
+        Self::init(conn, read_path)
     }
 
     #[cfg(test)]
     pub fn open_memory() -> Result<Store> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    /// Explicitly drop all read-only SQLite handles (important on Windows before removing/replacing DB files).
+    pub fn close_readers(&self) {
+        for slot in &self.read_pool {
+            if let Ok(mut g) = slot.lock() {
+                let _ = g.take();
+            }
+        }
+    }
+
+    fn open_read_conn(path: &Path) -> Result<Connection> {
+        let rc = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        rc.execute_batch(
+            "PRAGMA query_only=ON;
+             PRAGMA busy_timeout=5000;
+             PRAGMA cache_size=-16000;",
+        )?;
+        // mmap may fail on restricted filesystems/platforms; treat as best-effort.
+        let _ = rc.execute_batch("PRAGMA mmap_size=67108864;");
+        Ok(rc)
+    }
+
+    fn with_read_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if !self.read_pool.is_empty() {
+            let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
+            for offset in 0..self.read_pool.len() {
+                let idx = (start + offset) % self.read_pool.len();
+                if let Ok(guard) = self.read_pool[idx].try_lock() {
+                    if let Some(ref conn) = *guard {
+                        return f(conn);
+                    }
+                }
+            }
+            let guard = self.read_pool[start].lock().unwrap();
+            if let Some(ref conn) = *guard {
+                return f(conn);
+            }
+        }
+        let guard = self.conn.lock().unwrap();
+        f(&guard)
+    }
+
+    /// True if legacy rows in `events` still need their `kind` column populated in the background.
+    pub fn needs_kind_backfill(&self) -> bool {
+        !self.kind_backfilled.load(Ordering::Acquire)
+    }
+
+    /// Backfill up to `batch_size` rows in `events` whose `kind` is empty.
+    /// Reads on the read-only pool, extracts `kind` without holding any SQLite lock, then updates
+    /// in a short write transaction. Returns `Ok(true)` if more batches remain, `Ok(false)` when complete.
+    pub fn backfill_event_kinds_batch(
+        &self,
+        cursor: &mut Option<(String, i64)>,
+        batch_size: usize,
+    ) -> Result<bool> {
+        if self.kind_backfilled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let batch_size = batch_size.max(1);
+        let started_from_beginning = cursor.is_none();
+        let rows: Vec<(String, i64, String)> = self.with_read_conn(|c| {
+            if let Some((ref last_sid, last_seq)) = *cursor {
+                let mut st = c.prepare(
+                    "SELECT session_id, seq, body FROM events
+                     WHERE (session_id, seq) > (?1, ?2) AND kind = ''
+                     ORDER BY session_id ASC, seq ASC
+                     LIMIT ?3",
+                )?;
+                let mapped = st.query_map(params![last_sid, last_seq, batch_size as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                })?;
+                Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+            } else {
+                let mut st = c.prepare(
+                    "SELECT session_id, seq, body FROM events
+                     WHERE kind = ''
+                     ORDER BY session_id ASC, seq ASC
+                     LIMIT ?1",
+                )?;
+                let mapped = st.query_map(params![batch_size as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                })?;
+                Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+            }
+        })?;
+
+        let fetched = rows.len();
+        if let Some((sid, seq, _)) = rows.last() {
+            *cursor = Some((sid.clone(), *seq));
+        }
+
+        if !rows.is_empty() {
+            let updates: Vec<(String, i64, String)> = rows
+                .into_iter()
+                .map(|(sid, seq, body)| {
+                    let kind = serde_json::from_str::<KindOnly>(&body)
+                        .ok()
+                        .and_then(|k| k.kind)
+                        .filter(|k| !k.is_empty())
+                        .map(|k| k.into_owned())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    (sid, seq, kind)
+                })
+                .collect();
+
+            let mut c = self.conn.lock().unwrap();
+            let tx = c.transaction()?;
+            {
+                let mut st = tx.prepare(
+                    "UPDATE events SET kind = ?1 WHERE session_id = ?2 AND seq = ?3 AND kind = ''",
+                )?;
+                for (sid, seq, kind) in &updates {
+                    st.execute(params![kind, sid, seq])?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        if fetched < batch_size {
+            let has_more: bool = self.with_read_conn(|c| {
+                let exists: i64 = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE kind = '' LIMIT 1)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(exists != 0)
+            })?;
+            if has_more && !started_from_beginning {
+                *cursor = None;
+                return Ok(true);
+            }
+            if !has_more {
+                self.meta_set(KIND_BACKFILLED_META_KEY, "1")?;
+                self.kind_backfilled.store(true, Ordering::Release);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn init(conn: Connection, read_path: Option<&Path>) -> Result<Store> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA cache_size=-16000;
              CREATE TABLE IF NOT EXISTS sessions (
                  id TEXT PRIMARY KEY,
                  info TEXT NOT NULL
@@ -59,6 +274,7 @@ impl Store {
                  session_id TEXT NOT NULL,
                  seq INTEGER NOT NULL,
                  ts INTEGER NOT NULL,
+                 kind TEXT NOT NULL DEFAULT '',
                  body TEXT NOT NULL,
                  PRIMARY KEY (session_id, seq)
              );
@@ -233,38 +449,95 @@ impl Store {
                AND json_extract(info, '$.cwd') != ''",
             [],
         )?;
+        let event_cols: std::collections::HashSet<String> = {
+            let mut st = conn.prepare("PRAGMA table_info(events)")?;
+            let cols = st.query_map([], |r| r.get::<_, String>(1))?;
+            cols.filter_map(|r| r.ok()).collect()
+        };
+        if !event_cols.contains("kind") {
+            conn.execute("ALTER TABLE events ADD COLUMN kind TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS events_session_kind_seq ON events(session_id, kind, seq)",
+            [],
+        )?;
+        let _ = conn.execute_batch("PRAGMA mmap_size=67108864;");
+        let already_backfilled = conn
+            .query_row(
+                "SELECT value FROM daemon_meta WHERE key = ?1",
+                [KIND_BACKFILLED_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            == Some("1");
+        let kind_backfilled = if already_backfilled {
+            true
+        } else {
+            let has_missing: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE kind = '' LIMIT 1)",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(1)
+                != 0;
+            if !has_missing {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO daemon_meta(key, value) VALUES (?1, '1')",
+                    [KIND_BACKFILLED_META_KEY],
+                );
+                true
+            } else {
+                false
+            }
+        };
+        let mut read_pool = Vec::new();
+        if let Some(path) = read_path {
+            for _ in 0..READ_POOL_SIZE {
+                if let Ok(rc) = Self::open_read_conn(path) {
+                    read_pool.push(Mutex::new(Some(rc)));
+                }
+            }
+        }
         Ok(Store {
             conn: Mutex::new(conn),
+            read_pool,
+            read_rr: AtomicUsize::new(0),
+            kind_backfilled: AtomicBool::new(kind_backfilled),
         })
     }
 
     /// Host-wide Cursor parameter snapshots. An empty list is a cached unsupported model, not a miss.
     pub fn model_config(&self, model: &str) -> Result<Option<Vec<ModelConfigOption>>> {
-        let raw: Option<String> = self.conn.lock().unwrap().query_row(
-            "SELECT options FROM model_configs WHERE model = ?1", [model], |r| r.get(0),
-        ).optional()?;
+        let raw: Option<String> = self.with_read_conn(|c| {
+            Ok(c.query_row(
+                "SELECT options FROM model_configs WHERE model = ?1",
+                [model],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })?;
         Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
     pub fn save_model_config(&self, model: &str, options: &[ModelConfigOption]) -> Result<()> {
         // Capabilities are host-wide; selected values belong to a session and must never leak through the cache.
         let options = options.iter().cloned().map(|mut o| { o.current_value.clear(); o }).collect::<Vec<_>>();
+        let json = serde_json::to_string(&options)?;
         self.conn.lock().unwrap().execute(
             "INSERT OR REPLACE INTO model_configs(model, options) VALUES (?1, ?2)",
-            params![model, serde_json::to_string(&options)?],
+            params![model, json],
         )?;
         Ok(())
     }
 
     /// Small daemon-wide metadata key/value entries persisted across restarts.
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
-        let v: Option<String> = self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row("SELECT value FROM daemon_meta WHERE key = ?1", [key], |r| r.get(0))
-            .optional()?;
-        Ok(v)
+        self.with_read_conn(|c| {
+            Ok(c.query_row("SELECT value FROM daemon_meta WHERE key = ?1", [key], |r| r.get(0))
+                .optional()?)
+        })
     }
 
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
@@ -280,25 +553,37 @@ impl Store {
         if limit == 0 {
             return Ok(vec![]);
         }
-        let c = self.conn.lock().unwrap();
         let pat = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let sql_limit = limit.saturating_mul(2).max(limit.saturating_add(16)) as i64;
-        let mut st = c.prepare(
-            "SELECT e.session_id, e.seq, e.ts, e.body
-             FROM events e
-             JOIN sessions s ON s.id = e.session_id
-             WHERE (json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
-               AND json_extract(e.body, '$.kind') IN ('user_message', 'assistant_text')
-               AND json_extract(e.body, '$.text') LIKE ?1 ESCAPE '\\'
-             ORDER BY e.ts DESC LIMIT ?2",
-        )?;
-        let rows = st.query_map(params![pat, sql_limit], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+        let backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let raw_rows: Vec<(String, i64, i64, String)> = self.with_read_conn(|c| {
+            let sql = if backfilled {
+                "SELECT e.session_id, e.seq, e.ts, e.body
+                 FROM events e
+                 JOIN sessions s ON s.id = e.session_id
+                 WHERE (json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
+                   AND e.kind IN ('user_message', 'assistant_text')
+                   AND json_extract(e.body, '$.text') LIKE ?1 ESCAPE '\\'
+                 ORDER BY e.ts DESC LIMIT ?2"
+            } else {
+                "SELECT e.session_id, e.seq, e.ts, e.body
+                 FROM events e
+                 JOIN sessions s ON s.id = e.session_id
+                 WHERE (json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
+                   AND (e.kind IN ('user_message', 'assistant_text')
+                        OR (e.kind = '' AND json_extract(e.body, '$.kind') IN ('user_message', 'assistant_text')))
+                   AND json_extract(e.body, '$.text') LIKE ?1 ESCAPE '\\'
+                 ORDER BY e.ts DESC LIMIT ?2"
+            };
+            let mut st = c.prepare(sql)?;
+            let rows = st.query_map(params![pat, sql_limit], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         let ql = q.to_lowercase();
         let mut out = vec![];
-        for r in rows {
-            let (sid, seq, ts, body) = r?;
+        for (sid, seq, ts, body) in raw_rows {
             let Ok(b) = serde_json::from_str::<EventBody>(&body) else { continue };
             // LIKE matches the raw JSON and may hit escape sequences or field names, so confirm against the text again
             let text = match &b {
@@ -328,58 +613,69 @@ impl Store {
         if limit == 0 || session_ids.is_empty() {
             return Ok(vec![]);
         }
-        let c = self.conn.lock().unwrap();
         let pat = format!(
             "%{}%",
             q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
         );
         let sql_limit = limit.saturating_mul(2).max(limit.saturating_add(16)) as i64;
+        let backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let raw_rows: Vec<(String, i64, i64, String)> = self.with_read_conn(|c| {
+            let mut collected = Vec::new();
+            // Chunk IN-list below SQLite's variable limit (999) if a host ever has hundreds of granted sessions.
+            const CHUNK: usize = 400;
+            let kind_clause = if backfilled {
+                "e.kind IN ('user_message', 'assistant_text')"
+            } else {
+                "(e.kind IN ('user_message', 'assistant_text') OR (e.kind = '' AND json_extract(e.body, '$.kind') IN ('user_message', 'assistant_text')))"
+            };
+            for chunk in session_ids.chunks(CHUNK) {
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 3))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT e.session_id, e.seq, e.ts, e.body
+                     FROM events e
+                     WHERE e.session_id IN ({placeholders})
+                       AND {kind_clause}
+                       AND json_extract(e.body, '$.text') LIKE ?1 ESCAPE '\\'
+                     ORDER BY e.ts DESC LIMIT ?2"
+                );
+                let mut st = c.prepare(&sql)?;
+                let mut param_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+                param_vals.push(rusqlite::types::Value::Text(pat.clone()));
+                param_vals.push(rusqlite::types::Value::Integer(sql_limit));
+                for sid in chunk {
+                    param_vals.push(rusqlite::types::Value::Text(sid.clone()));
+                }
+                let rows = st.query_map(rusqlite::params_from_iter(param_vals.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                for r in rows {
+                    collected.push(r?);
+                }
+            }
+            Ok(collected)
+        })?;
         let ql = q.to_lowercase();
         let mut out = vec![];
-        // Chunk IN-list below SQLite's variable limit (999) if a host ever has hundreds of granted sessions.
-        const CHUNK: usize = 400;
-        for chunk in session_ids.chunks(CHUNK) {
-            let placeholders = (0..chunk.len())
-                .map(|i| format!("?{}", i + 3))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT e.session_id, e.seq, e.ts, e.body
-                 FROM events e
-                 WHERE e.session_id IN ({placeholders})
-                   AND json_extract(e.body, '$.kind') IN ('user_message', 'assistant_text')
-                   AND json_extract(e.body, '$.text') LIKE ?1 ESCAPE '\\'
-                 ORDER BY e.ts DESC LIMIT ?2"
-            );
-            let mut st = c.prepare(&sql)?;
-            let mut param_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
-            param_vals.push(rusqlite::types::Value::Text(pat.clone()));
-            param_vals.push(rusqlite::types::Value::Integer(sql_limit));
-            for sid in chunk {
-                param_vals.push(rusqlite::types::Value::Text(sid.clone()));
+        for (sid, seq, ts, body) in raw_rows {
+            let Ok(b) = serde_json::from_str::<EventBody>(&body) else {
+                continue;
+            };
+            let text = match &b {
+                EventBody::UserMessage { text, .. } | EventBody::AssistantText { text, .. } => text,
+                _ => continue,
+            };
+            if !text.to_lowercase().contains(&ql) {
+                continue;
             }
-            let rows = st.query_map(rusqlite::params_from_iter(param_vals.iter()), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for r in rows {
-                let (sid, seq, ts, body) = r?;
-                let Ok(b) = serde_json::from_str::<EventBody>(&body) else {
-                    continue;
-                };
-                let text = match &b {
-                    EventBody::UserMessage { text, .. } | EventBody::AssistantText { text, .. } => text,
-                    _ => continue,
-                };
-                if !text.to_lowercase().contains(&ql) {
-                    continue;
-                }
-                out.push((sid, seq, ts, b));
-            }
+            out.push((sid, seq, ts, b));
         }
         out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
         out.truncate(limit);
@@ -387,11 +683,12 @@ impl Store {
     }
 
     pub fn save_session(&self, info: &SessionInfo) -> Result<()> {
+        let info_json = serde_json::to_string(info)?;
         let c = self.conn.lock().unwrap();
         c.execute(
             "INSERT INTO sessions(id, info) VALUES(?1, ?2)
              ON CONFLICT(id) DO UPDATE SET info = excluded.info",
-            params![info.id, serde_json::to_string(info)?],
+            params![info.id, info_json],
         )?;
         if let Some(wt) = info.worktree.as_ref().filter(|w| !w.repo_root.is_empty()) {
             if !info.cwd.is_empty() {
@@ -405,12 +702,14 @@ impl Store {
     }
 
     pub fn load_sessions(&self) -> Result<Vec<SessionInfo>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare("SELECT info FROM sessions")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = vec![];
-        for r in rows {
-            if let Ok(info) = serde_json::from_str::<SessionInfo>(&r?) {
+        let raw_rows: Vec<String> = self.with_read_conn(|c| {
+            let mut st = c.prepare("SELECT info FROM sessions")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            if let Ok(info) = serde_json::from_str::<SessionInfo>(&raw) {
                 out.push(info);
             }
         }
@@ -433,67 +732,66 @@ impl Store {
     }
 
     pub fn list_browser_profiles(&self) -> Result<Vec<BrowserProfile>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT id, name, color, is_default, created_at, updated_at FROM browser_profiles ORDER BY is_default DESC, updated_at DESC, created_at DESC",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok(BrowserProfile {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                color: r.get(2)?,
-                is_default: r.get::<_, i64>(3).unwrap_or(0) != 0,
-                created_at: r.get(4)?,
-                updated_at: r.get(5)?,
-            })
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT id, name, color, is_default, created_at, updated_at FROM browser_profiles ORDER BY is_default DESC, updated_at DESC, created_at DESC",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok(BrowserProfile {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    color: r.get(2)?,
+                    is_default: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
     }
 
     pub fn get_browser_profile(&self, id: &str) -> Result<Option<BrowserProfile>> {
-        let row = self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT id, name, color, is_default, created_at, updated_at FROM browser_profiles WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok(BrowserProfile {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        color: r.get(2)?,
-                        is_default: r.get::<_, i64>(3).unwrap_or(0) != 0,
-                        created_at: r.get(4)?,
-                        updated_at: r.get(5)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
+        self.with_read_conn(|c| {
+            let row = c
+                .query_row(
+                    "SELECT id, name, color, is_default, created_at, updated_at FROM browser_profiles WHERE id = ?1",
+                    params![id],
+                    |r| {
+                        Ok(BrowserProfile {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            color: r.get(2)?,
+                            is_default: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                            created_at: r.get(4)?,
+                            updated_at: r.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
     }
 
     pub fn default_browser_profile(&self) -> Result<Option<BrowserProfile>> {
-        let row = self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT id, name, color, is_default, created_at, updated_at FROM browser_profiles WHERE is_default != 0 ORDER BY updated_at DESC LIMIT 1",
-                [],
-                |r| {
-                    Ok(BrowserProfile {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        color: r.get(2)?,
-                        is_default: r.get::<_, i64>(3).unwrap_or(0) != 0,
-                        created_at: r.get(4)?,
-                        updated_at: r.get(5)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
+        self.with_read_conn(|c| {
+            let row = c
+                .query_row(
+                    "SELECT id, name, color, is_default, created_at, updated_at FROM browser_profiles WHERE is_default != 0 ORDER BY updated_at DESC LIMIT 1",
+                    [],
+                    |r| {
+                        Ok(BrowserProfile {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            color: r.get(2)?,
+                            is_default: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                            created_at: r.get(4)?,
+                            updated_at: r.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
     }
 
     pub fn save_browser_profile(&self, p: &BrowserProfile) -> Result<()> {
@@ -528,50 +826,50 @@ impl Store {
     }
 
     pub fn list_browser_bookmarks(&self) -> Result<Vec<BrowserBookmark>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT id, kind, title, url, parent_id, position, created_at, updated_at
-             FROM browser_bookmarks
-             ORDER BY position ASC, created_at ASC",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok(BrowserBookmark {
-                id: r.get(0)?,
-                kind: r.get(1)?,
-                title: r.get(2)?,
-                url: r.get(3)?,
-                parent_id: r.get(4)?,
-                position: r.get(5)?,
-                created_at: r.get(6)?,
-                updated_at: r.get(7)?,
-            })
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT id, kind, title, url, parent_id, position, created_at, updated_at
+                 FROM browser_bookmarks
+                 ORDER BY position ASC, created_at ASC",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok(BrowserBookmark {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    title: r.get(2)?,
+                    url: r.get(3)?,
+                    parent_id: r.get(4)?,
+                    position: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
     }
 
     pub fn get_browser_bookmark(&self, id: &str) -> Result<Option<BrowserBookmark>> {
-        let row = self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT id, kind, title, url, parent_id, position, created_at, updated_at FROM browser_bookmarks WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok(BrowserBookmark {
-                        id: r.get(0)?,
-                        kind: r.get(1)?,
-                        title: r.get(2)?,
-                        url: r.get(3)?,
-                        parent_id: r.get(4)?,
-                        position: r.get(5)?,
-                        created_at: r.get(6)?,
-                        updated_at: r.get(7)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
+        self.with_read_conn(|c| {
+            let row = c
+                .query_row(
+                    "SELECT id, kind, title, url, parent_id, position, created_at, updated_at FROM browser_bookmarks WHERE id = ?1",
+                    params![id],
+                    |r| {
+                        Ok(BrowserBookmark {
+                            id: r.get(0)?,
+                            kind: r.get(1)?,
+                            title: r.get(2)?,
+                            url: r.get(3)?,
+                            parent_id: r.get(4)?,
+                            position: r.get(5)?,
+                            created_at: r.get(6)?,
+                            updated_at: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
     }
 
     pub fn save_browser_bookmark(&self, b: &BrowserBookmark) -> Result<()> {
@@ -618,22 +916,25 @@ impl Store {
     }
 
     pub fn has_session_read(&self, caller: &str, target: &str) -> Result<bool> {
-        let n: i64 = self.conn.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM session_read_grants WHERE caller = ?1 AND target = ?2",
-            params![caller, target],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
+        self.with_read_conn(|c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM session_read_grants WHERE caller = ?1 AND target = ?2",
+                params![caller, target],
+                |r| r.get(0),
+            )?;
+            Ok(n > 0)
+        })
     }
 
     /// Sessions `caller` may read: (target id, granted_at), newest grant first
     pub fn session_read_grants(&self, caller: &str) -> Result<Vec<(String, i64)>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT target, granted_at FROM session_read_grants WHERE caller = ?1 ORDER BY granted_at DESC",
-        )?;
-        let rows = st.query_map(params![caller], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT target, granted_at FROM session_read_grants WHERE caller = ?1 ORDER BY granted_at DESC",
+            )?;
+            let rows = st.query_map(params![caller], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
     }
 
     /// A session's queued messages (JSON array, written whole on every change); an empty queue removes the row
@@ -653,10 +954,11 @@ impl Store {
 
     /// All saved queues: (session id, JSON array)
     pub fn load_queues(&self) -> Result<Vec<(String, String)>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare("SELECT session_id, items FROM queues")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        self.with_read_conn(|c| {
+            let mut st = c.prepare("SELECT session_id, items FROM queues")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
     }
 
     /// Delete all of a session's events (/clear); the session itself is kept
@@ -681,36 +983,31 @@ impl Store {
 
     /// Read persisted events in ascending `seq` order up to an optional `up_to_seq` (inclusive).
     pub fn events_up_to(&self, session_id: &str, up_to_seq: Option<i64>, limit: usize) -> Result<Vec<Event>> {
-        let c = self.conn.lock().unwrap();
-        let mut out = Vec::new();
-        if let Some(max_s) = up_to_seq {
-            let mut st = c.prepare(
-                "SELECT seq, ts, body FROM events WHERE session_id = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
-            )?;
-            let rows = st.query_map(params![session_id, max_s, limit as i64], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
-            })?;
-            for row in rows {
-                let (seq, ts, raw) = row?;
-                if let Ok(body) = serde_json::from_str(&raw) {
-                    out.push(Event { seq, ts, body });
-                }
+        let raw_rows: Vec<(i64, i64, String)> = self.with_read_conn(|c| {
+            if let Some(max_s) = up_to_seq {
+                let mut st = c.prepare(
+                    "SELECT seq, ts, body FROM events WHERE session_id = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
+                )?;
+                let rows = st.query_map(params![session_id, max_s, limit as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            } else {
+                let mut st = c.prepare(
+                    "SELECT seq, ts, body FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+                )?;
+                let rows = st.query_map(params![session_id, limit as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             }
-        } else {
-            let mut st = c.prepare(
-                "SELECT seq, ts, body FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
-            )?;
-            let rows = st.query_map(params![session_id, limit as i64], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
-            })?;
-            for row in rows {
-                let (seq, ts, raw) = row?;
-                if let Ok(body) = serde_json::from_str(&raw) {
-                    out.push(Event { seq, ts, body });
-                }
+        })?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (seq, ts, raw) in raw_rows.into_iter().rev() {
+            if let Ok(body) = serde_json::from_str(&raw) {
+                out.push(Event { seq, ts, body });
             }
         }
-        out.reverse();
         Ok(out)
     }
 
@@ -747,27 +1044,41 @@ impl Store {
 
     /// Load all persisted pending `yi_console` L2 confirmation requests in creation order.
     pub fn load_console_pending_confirms(&self) -> Result<Vec<PendingConsoleConfirm>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT confirm_id, session_id, domain, action, summary, args_json, created_at
-             FROM console_pending_confirms
-             ORDER BY created_at ASC",
-        )?;
-        let rows = st.query_map([], |r| {
-            let args_raw: String = r.get(5)?;
-            let args: serde_json::Value =
-                serde_json::from_str(&args_raw).unwrap_or_else(|_| serde_json::json!({}));
-            Ok(PendingConsoleConfirm {
-                confirm_id: r.get(0)?,
-                session_id: r.get(1)?,
-                domain: r.get(2)?,
-                action: r.get(3)?,
-                summary: r.get(4)?,
-                args,
-                created_at: r.get(6)?,
-            })
+        let raw_rows: Vec<(String, String, String, String, String, String, i64)> = self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT confirm_id, session_id, domain, action, summary, args_json, created_at
+                 FROM console_pending_confirms
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(raw_rows
+            .into_iter()
+            .map(|(confirm_id, session_id, domain, action, summary, args_raw, created_at)| {
+                let args: serde_json::Value =
+                    serde_json::from_str(&args_raw).unwrap_or_else(|_| serde_json::json!({}));
+                PendingConsoleConfirm {
+                    confirm_id,
+                    session_id,
+                    domain,
+                    action,
+                    summary,
+                    args,
+                    created_at,
+                }
+            })
+            .collect())
     }
 
     /// Persist a structured set of code-review findings submitted via `review.submit_findings`
@@ -796,28 +1107,27 @@ impl Store {
         &self,
         session_id: &str,
     ) -> Result<Option<(u32, String, String, i64)>> {
-        let row = self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT round, prose, findings_json, created_at
-                 FROM review_submitted_findings
-                 WHERE session_id = ?1
-                 ORDER BY round DESC
-                 LIMIT 1",
-                params![session_id],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)? as u32,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
-        Ok(row)
+        self.with_read_conn(|c| {
+            let row = c
+                .query_row(
+                    "SELECT round, prose, findings_json, created_at
+                     FROM review_submitted_findings
+                     WHERE session_id = ?1
+                     ORDER BY round DESC
+                     LIMIT 1",
+                    params![session_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)? as u32,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
     }
 
     /// Save or clear a review finding's disposition (`open` removes the override row)
@@ -863,61 +1173,65 @@ impl Store {
 
     /// All persisted review finding dispositions for a review side chat
     pub fn review_dispositions(&self, session_id: &str) -> Result<HashMap<String, ReviewFindingDisposition>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT finding_id, status, note, ref_id, updated_by, updated_at
-             FROM review_dispositions
-             WHERE session_id = ?1",
-        )?;
-        let rows = st.query_map(params![session_id], |r| {
-            let fid = r.get::<_, String>(0)?;
-            let status = r.get::<_, String>(1)?;
-            let note = r.get::<_, String>(2)?;
-            let ref_id = r.get::<_, String>(3)?;
-            let updated_by = r.get::<_, String>(4)?;
-            let updated_at = r.get::<_, i64>(5)?;
-            Ok((
-                fid,
-                ReviewFindingDisposition {
-                    status,
-                    note,
-                    ref_id: (!ref_id.is_empty()).then_some(ref_id),
-                    updated_by,
-                    updated_at,
-                },
-            ))
-        })?;
-        let mut out = HashMap::new();
-        for r in rows {
-            if let Ok((k, v)) = r {
-                out.insert(k, v);
+        self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT finding_id, status, note, ref_id, updated_by, updated_at
+                 FROM review_dispositions
+                 WHERE session_id = ?1",
+            )?;
+            let rows = st.query_map(params![session_id], |r| {
+                let fid = r.get::<_, String>(0)?;
+                let status = r.get::<_, String>(1)?;
+                let note = r.get::<_, String>(2)?;
+                let ref_id = r.get::<_, String>(3)?;
+                let updated_by = r.get::<_, String>(4)?;
+                let updated_at = r.get::<_, i64>(5)?;
+                Ok((
+                    fid,
+                    ReviewFindingDisposition {
+                        status,
+                        note,
+                        ref_id: (!ref_id.is_empty()).then_some(ref_id),
+                        updated_by,
+                        updated_at,
+                    },
+                ))
+            })?;
+            let mut out = HashMap::new();
+            for r in rows {
+                if let Ok((k, v)) = r {
+                    out.insert(k, v);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn append_event(&self, session_id: &str, ev: &Event) -> Result<()> {
+        let kind = ev.body.kind_str();
+        let body_json = serde_json::to_string(&ev.body)?;
         let c = self.conn.lock().unwrap();
         c.execute(
-            "INSERT OR REPLACE INTO events(session_id, seq, ts, body) VALUES(?1, ?2, ?3, ?4)",
-            params![session_id, ev.seq, ev.ts, serde_json::to_string(&ev.body)?],
+            "INSERT OR REPLACE INTO events(session_id, seq, ts, kind, body) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![session_id, ev.seq, ev.ts, kind, body_json],
         )?;
         Ok(())
     }
 
     /// Events with seq > since, at most limit (ascending by seq)
     pub fn events_since(&self, session_id: &str, since: i64, limit: usize) -> Result<Vec<Event>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT seq, ts, body FROM events WHERE session_id = ?1 AND seq > ?2
-             ORDER BY seq ASC LIMIT ?3",
-        )?;
-        let rows = st.query_map(params![session_id, since, limit as i64], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        let raw_rows: Vec<(i64, i64, String)> = self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT seq, ts, body FROM events WHERE session_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC LIMIT ?3",
+            )?;
+            let rows = st.query_map(params![session_id, since, limit as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        let mut out = vec![];
-        for r in rows {
-            let (seq, ts, body) = r?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (seq, ts, body) in raw_rows {
             if let Ok(body) = serde_json::from_str::<EventBody>(&body) {
                 out.push(Event { seq, ts, body });
             }
@@ -925,33 +1239,100 @@ impl Store {
         Ok(out)
     }
 
+    /// Append a JSON array `[...]` of events with `seq > since` directly into `out`, returning the max `seq` emitted.
+    /// Zero per-event `String` allocations and zero `serde_json` lexing on non-handoff rows.
+    pub fn append_events_since_json(
+        &self,
+        session_id: &str,
+        since: i64,
+        limit: usize,
+        out: &mut String,
+    ) -> Result<i64> {
+        let raw_rows: Vec<(i64, i64, String, String)> = self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT seq, ts, kind, body FROM events WHERE session_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC LIMIT ?3",
+            )?;
+            let rows = st.query_map(params![session_id, since, limit as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let extra: usize = raw_rows.iter().map(|(_, _, _, b)| b.len() + 40).sum();
+        out.reserve(extra + 2);
+        out.push('[');
+        let mut first = true;
+        let mut max_seq = 0i64;
+        for (seq, ts, kind, body) in &raw_rows {
+            let mark = out.len();
+            if !first {
+                out.push(',');
+            }
+            if append_raw_event_json(out, *seq, *ts, kind, body) {
+                first = false;
+                if *seq > max_seq {
+                    max_seq = *seq;
+                }
+            } else {
+                out.truncate(mark);
+            }
+        }
+        out.push(']');
+        Ok(max_seq)
+    }
+
     pub fn last_plan(&self, session_id: &str) -> Result<Option<EventBody>> {
-        let body: Option<String> = self.conn.lock().unwrap().query_row(
-            "SELECT body FROM events WHERE session_id = ?1 AND json_extract(body, '$.kind') = 'plan'
-             ORDER BY seq DESC LIMIT 1",
-            [session_id],
-            |r| r.get(0),
-        ).optional()?;
+        let backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let body: Option<String> = self.with_read_conn(|c| {
+            let sql = if backfilled {
+                "SELECT body FROM events WHERE session_id = ?1 AND kind = 'plan'
+                 ORDER BY seq DESC LIMIT 1"
+            } else {
+                "SELECT body FROM events
+                 WHERE session_id = ?1 AND (kind = 'plan' OR (kind = '' AND json_extract(body, '$.kind') = 'plan'))
+                 ORDER BY seq DESC LIMIT 1"
+            };
+            Ok(c.query_row(sql, [session_id], |r| r.get(0)).optional()?)
+        })?;
         Ok(body.and_then(|body| serde_json::from_str(&body).ok()))
     }
 
-    /// The last limit events with seq < before (ascending by seq), and whether there are older ones. before=None means the latest
+    /// The last limit events with seq < before (ascending by seq), and whether there are older ones.
+    /// `before = None` means the latest; `limit = 0` checks whether any event exists without loading rows.
     pub fn events_tail(
         &self,
         session_id: &str,
         before: Option<i64>,
         limit: usize,
     ) -> Result<(Vec<Event>, bool)> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT seq, ts, body FROM events WHERE session_id = ?1 AND seq < ?2
-             ORDER BY seq DESC LIMIT ?3",
-        )?;
-        let rows = st.query_map(
-            params![session_id, before.unwrap_or(i64::MAX), limit as i64 + 1],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
-        )?;
-        let mut raw = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let before_seq = before.unwrap_or(i64::MAX);
+        if limit == 0 {
+            let more = self.with_read_conn(|c| {
+                let exists: i64 = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 AND seq < ?2 LIMIT 1)",
+                    params![session_id, before_seq],
+                    |r| r.get(0),
+                )?;
+                Ok(exists != 0)
+            })?;
+            return Ok((Vec::new(), more));
+        }
+        let mut raw = self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT seq, ts, body FROM events WHERE session_id = ?1 AND seq < ?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let rows = st.query_map(
+                params![session_id, before_seq, limit as i64 + 1],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+            )?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
         let more = raw.len() > limit;
         raw.truncate(limit);
         let mut out: Vec<Event> = raw
@@ -965,6 +1346,120 @@ impl Store {
         Ok((out, more))
     }
 
+    /// Append a JSON array `[...]` of the last `limit` events with `seq < before` directly into `out`.
+    /// Returns `(has_more, max_seq)`. `limit == 0` emits `[]` and checks existence without reading payloads.
+    pub fn append_events_tail_json(
+        &self,
+        session_id: &str,
+        before: Option<i64>,
+        limit: usize,
+        out: &mut String,
+    ) -> Result<(bool, i64)> {
+        let before_seq = before.unwrap_or(i64::MAX);
+        if limit == 0 {
+            let more = self.with_read_conn(|c| {
+                let exists: i64 = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 AND seq < ?2 LIMIT 1)",
+                    params![session_id, before_seq],
+                    |r| r.get(0),
+                )?;
+                Ok(exists != 0)
+            })?;
+            out.push_str("[]");
+            return Ok((more, 0));
+        }
+        let mut raw = self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT seq, ts, kind, body FROM events WHERE session_id = ?1 AND seq < ?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let rows = st.query_map(
+                params![session_id, before_seq, limit as i64 + 1],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let more = raw.len() > limit;
+        raw.truncate(limit);
+        let extra: usize = raw.iter().map(|(_, _, _, b)| b.len() + 40).sum();
+        out.reserve(extra + 2);
+        out.push('[');
+        let mut first = true;
+        let mut max_seq = 0i64;
+        for (seq, ts, kind, body) in raw.iter().rev() {
+            let mark = out.len();
+            if !first {
+                out.push(',');
+            }
+            if append_raw_event_json(out, *seq, *ts, kind, body) {
+                first = false;
+                if *seq > max_seq {
+                    max_seq = *seq;
+                }
+            } else {
+                out.truncate(mark);
+            }
+        }
+        out.push(']');
+        Ok((more, max_seq))
+    }
+
+    /// The last `limit` events with `seq < before` serialized directly as raw JSON objects.
+    /// `limit = 0` checks whether any event exists (`hasMore`) without reading row payloads.
+    #[cfg(test)]
+    pub fn events_tail_raw(
+        &self,
+        session_id: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<Box<RawValue>>, bool)> {
+        let before_seq = before.unwrap_or(i64::MAX);
+        if limit == 0 {
+            let more = self.with_read_conn(|c| {
+                let exists: i64 = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 AND seq < ?2 LIMIT 1)",
+                    params![session_id, before_seq],
+                    |r| r.get(0),
+                )?;
+                Ok(exists != 0)
+            })?;
+            return Ok((Vec::new(), more));
+        }
+        let mut raw = self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT seq, ts, kind, body FROM events WHERE session_id = ?1 AND seq < ?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let rows = st.query_map(
+                params![session_id, before_seq, limit as i64 + 1],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let more = raw.len() > limit;
+        raw.truncate(limit);
+        let out: Vec<Box<RawValue>> = raw
+            .into_iter()
+            .rev()
+            .filter_map(|(seq, ts, kind, body)| raw_event_json(seq, ts, &kind, &body))
+            .collect();
+        Ok((out, more))
+    }
+
     /// Return `(max_user_seq, max_turn_end_seq, max_error_seq)` strictly after `after_seq` for `session_id`.
     /// Used by `wait_until_settled` so startup `Idle` or earlier queued turns are never mistaken for completion.
     pub fn turn_settle_seqs(
@@ -972,38 +1467,54 @@ impl Store {
         session_id: &str,
         after_seq: i64,
     ) -> Result<(Option<i64>, Option<i64>, Option<i64>)> {
-        let c = self.conn.lock().unwrap();
-        let row = c.query_row(
-            "SELECT
-               MAX(CASE WHEN json_extract(body, '$.kind') = 'user_message' THEN seq END),
-               MAX(CASE WHEN json_extract(body, '$.kind') = 'turn_end' THEN seq END),
-               MAX(CASE WHEN json_extract(body, '$.kind') = 'error' THEN seq END)
-             FROM events
-             WHERE session_id = ?1 AND seq > ?2",
-            params![session_id, after_seq],
-            |r| {
+        let backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        self.with_read_conn(|c| {
+            let sql = if backfilled {
+                "SELECT
+                   (SELECT MAX(seq) FROM events WHERE session_id = ?1 AND kind = 'user_message' AND seq > ?2),
+                   (SELECT MAX(seq) FROM events WHERE session_id = ?1 AND kind = 'turn_end' AND seq > ?2),
+                   (SELECT MAX(seq) FROM events WHERE session_id = ?1 AND kind = 'error' AND seq > ?2)"
+            } else {
+                "SELECT
+                   MAX(CASE WHEN kind = 'user_message' OR (kind = '' AND json_extract(body, '$.kind') = 'user_message') THEN seq END),
+                   MAX(CASE WHEN kind = 'turn_end' OR (kind = '' AND json_extract(body, '$.kind') = 'turn_end') THEN seq END),
+                   MAX(CASE WHEN kind = 'error' OR (kind = '' AND json_extract(body, '$.kind') = 'error') THEN seq END)
+                 FROM events
+                 WHERE session_id = ?1 AND seq > ?2"
+            };
+            let row = c.query_row(sql, params![session_id, after_seq], |r| {
                 Ok((
                     r.get::<_, Option<i64>>(0)?,
                     r.get::<_, Option<i64>>(1)?,
                     r.get::<_, Option<i64>>(2)?,
                 ))
-            },
-        )?;
-        Ok(row)
+            })?;
+            Ok(row)
+        })
     }
 
     /// Return the newest non-empty `assistant_text` strictly after `after_seq` without forward-window truncation.
     pub fn latest_assistant_text_after(&self, session_id: &str, after_seq: i64) -> Result<Option<String>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT body FROM events
-             WHERE session_id = ?1 AND seq > ?2 AND json_extract(body, '$.kind') = 'assistant_text'
-             ORDER BY seq DESC
-             LIMIT 16",
-        )?;
-        let rows = st.query_map(params![session_id, after_seq], |r| r.get::<_, String>(0))?;
-        for r in rows {
-            if let Ok(EventBody::AssistantText { text, .. }) = serde_json::from_str::<EventBody>(&r?) {
+        let backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let raw_rows: Vec<String> = self.with_read_conn(|c| {
+            let sql = if backfilled {
+                "SELECT body FROM events
+                 WHERE session_id = ?1 AND kind = 'assistant_text' AND seq > ?2
+                 ORDER BY seq DESC
+                 LIMIT 16"
+            } else {
+                "SELECT body FROM events
+                 WHERE session_id = ?1 AND seq > ?2
+                   AND (kind = 'assistant_text' OR (kind = '' AND json_extract(body, '$.kind') = 'assistant_text'))
+                 ORDER BY seq DESC
+                 LIMIT 16"
+            };
+            let mut st = c.prepare(sql)?;
+            let rows = st.query_map(params![session_id, after_seq], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for raw in raw_rows {
+            if let Ok(EventBody::AssistantText { text, .. }) = serde_json::from_str::<EventBody>(&raw) {
                 let t = text.trim();
                 if !t.is_empty() {
                     return Ok(Some(t.to_string()));
@@ -1015,29 +1526,42 @@ impl Store {
 
     /// Number of user messages recorded in the session
     pub fn count_user_messages(&self, session_id: &str) -> Result<u32> {
-        let c = self.conn.lock().unwrap();
-        let n: i64 = c.query_row(
-            "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND body LIKE '{\"kind\":\"user_message\"%'",
-            params![session_id],
-            |r| r.get(0),
-        )?;
-        Ok(n as u32)
+        let backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        self.with_read_conn(|c| {
+            let sql = if backfilled {
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND kind = 'user_message'"
+            } else {
+                "SELECT COUNT(*) FROM events
+                 WHERE session_id = ?1
+                   AND (kind = 'user_message' OR (kind = '' AND json_extract(body, '$.kind') = 'user_message'))"
+            };
+            let n: i64 = c.query_row(sql, params![session_id], |r| r.get(0))?;
+            Ok(n as u32)
+        })
     }
 
     /// Lightweight summaries of all user messages in a session, in ascending seq order
     pub fn user_messages(&self, session_id: &str) -> Result<Vec<UserMessageSummary>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT seq, ts, body FROM events
-             WHERE session_id = ?1 AND json_extract(body, '$.kind') = 'user_message'
-             ORDER BY seq ASC",
-        )?;
-        let rows = st.query_map(params![session_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        let backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let raw_rows: Vec<(i64, i64, String)> = self.with_read_conn(|c| {
+            let sql = if backfilled {
+                "SELECT seq, ts, body FROM events
+                 WHERE session_id = ?1 AND kind = 'user_message'
+                 ORDER BY seq ASC"
+            } else {
+                "SELECT seq, ts, body FROM events
+                 WHERE session_id = ?1
+                   AND (kind = 'user_message' OR (kind = '' AND json_extract(body, '$.kind') = 'user_message'))
+                 ORDER BY seq ASC"
+            };
+            let mut st = c.prepare(sql)?;
+            let rows = st.query_map(params![session_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        let mut out = vec![];
-        for r in rows {
-            let (seq, ts, raw) = r?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (seq, ts, raw) in raw_rows {
             if let Ok(EventBody::UserMessage { text, images, origin }) = serde_json::from_str::<EventBody>(&raw) {
                 out.push(UserMessageSummary {
                     seq,
@@ -1052,16 +1576,17 @@ impl Store {
     }
 
     pub fn max_seq(&self, session_id: &str) -> Result<i64> {
-        let c = self.conn.lock().unwrap();
-        let v: Option<i64> = c
-            .query_row(
-                "SELECT MAX(seq) FROM events WHERE session_id = ?1",
-                params![session_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        Ok(v.unwrap_or(0))
+        self.with_read_conn(|c| {
+            let v: Option<i64> = c
+                .query_row(
+                    "SELECT MAX(seq) FROM events WHERE session_id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(v.unwrap_or(0))
+        })
     }
 
     /// Recompute the real last activity timestamp when trailing `account_switched` events inflated `updated_at`.
@@ -1071,50 +1596,51 @@ impl Store {
         created_at: i64,
         current_updated_at: i64,
     ) -> Result<Option<i64>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare("SELECT ts, body FROM events WHERE session_id = ?1 ORDER BY seq DESC")?;
-        let mut rows = st.query(params![session_id])?;
-        let mut saw_account_switch = false;
-        let mut saw_exit = false;
-        let mut exit_err_msg: Option<String> = None;
-        let mut last_real_ts: Option<i64> = None;
+        self.with_read_conn(|c| {
+            let mut st = c.prepare("SELECT ts, body FROM events WHERE session_id = ?1 ORDER BY seq DESC")?;
+            let mut rows = st.query(params![session_id])?;
+            let mut saw_account_switch = false;
+            let mut saw_exit = false;
+            let mut exit_err_msg: Option<String> = None;
+            let mut last_real_ts: Option<i64> = None;
 
-        while let Some(row) = rows.next()? {
-            let ts: i64 = row.get(0)?;
-            let raw: String = row.get(1)?;
-            let Ok(body) = serde_json::from_str::<EventBody>(&raw) else {
-                continue;
-            };
-            match body {
-                EventBody::AccountSwitched { .. } => {
-                    saw_account_switch = true;
-                }
-                EventBody::Status {
-                    status: yi_proto::SessionStatus::Exited | yi_proto::SessionStatus::Error,
-                    message,
-                    ..
-                } => {
-                    saw_exit = true;
-                    if let Some(m) = message {
-                        exit_err_msg = Some(m);
+            while let Some(row) = rows.next()? {
+                let ts: i64 = row.get(0)?;
+                let raw: String = row.get(1)?;
+                let Ok(body) = serde_json::from_str::<EventBody>(&raw) else {
+                    continue;
+                };
+                match body {
+                    EventBody::AccountSwitched { .. } => {
+                        saw_account_switch = true;
+                    }
+                    EventBody::Status {
+                        status: yi_proto::SessionStatus::Exited | yi_proto::SessionStatus::Error,
+                        message,
+                        ..
+                    } => {
+                        saw_exit = true;
+                        if let Some(m) = message {
+                            exit_err_msg = Some(m);
+                        }
+                    }
+                    EventBody::Error { message, .. } if exit_err_msg.as_deref() == Some(message.as_str()) => {
+                        exit_err_msg = None;
+                    }
+                    EventBody::PermissionResolved { option_id, .. } if saw_exit && option_id == "cancelled" => {}
+                    EventBody::Interrupted { reason } if reason == "restart" => {}
+                    _ => {
+                        last_real_ts = Some(ts);
+                        break;
                     }
                 }
-                EventBody::Error { message, .. } if exit_err_msg.as_deref() == Some(message.as_str()) => {
-                    exit_err_msg = None;
-                }
-                EventBody::PermissionResolved { option_id, .. } if saw_exit && option_id == "cancelled" => {}
-                EventBody::Interrupted { reason } if reason == "restart" => {}
-                _ => {
-                    last_real_ts = Some(ts);
-                    break;
-                }
             }
-        }
-        if !saw_account_switch {
-            return Ok(None);
-        }
-        let restored = last_real_ts.unwrap_or(created_at);
-        Ok((current_updated_at > restored).then_some(restored))
+            if !saw_account_switch {
+                return Ok(None);
+            }
+            let restored = last_real_ts.unwrap_or(created_at);
+            Ok((current_updated_at > restored).then_some(restored))
+        })
     }
 
     pub fn log_usage(
@@ -1163,108 +1689,111 @@ impl Store {
 
     /// Returns usage rows joined with session cwd/repoRoot and model within [since_ms, until_ms)
     pub fn usage_rows_range(&self, since_ms: i64, until_ms: Option<i64>) -> Result<Vec<UsageRow>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT u.ts, u.session_id, u.tool,
-                    COALESCE(NULLIF(u.cwd, ''), NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), ''),
-                    COALESCE(NULLIF(u.model, ''), json_extract(s.info, '$.model'), ''),
-                    COALESCE(NULLIF(u.external_id, ''), json_extract(s.info, '$.externalId'), ''),
-                    u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens,
-                    u.cost_usd, u.credits
-             FROM usage_log u
-             LEFT JOIN sessions s ON s.id = u.session_id
-             WHERE u.ts >= ?1 AND (?2 IS NULL OR u.ts < ?2)
-             ORDER BY u.ts",
-        )?;
-        let rows = st.query_map(params![since_ms, until_ms], |r| {
-            Ok(UsageRow {
-                ts: r.get(0)?,
-                session_id: r.get(1)?,
-                tool: r.get(2)?,
-                cwd: r.get(3)?,
-                model: r.get(4)?,
-                external_id: r.get(5)?,
-                usage: Usage {
-                    input_tokens: r.get::<_, i64>(6)? as u64,
-                    output_tokens: r.get::<_, i64>(7)? as u64,
-                    cache_read_tokens: r.get::<_, i64>(8)? as u64,
-                    cache_write_tokens: r.get::<_, i64>(9)? as u64,
-                    cost_usd: r.get(10)?,
-                    credits: r.get(11)?,
-                },
-            })
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT u.ts, u.session_id, u.tool,
+                        COALESCE(NULLIF(u.cwd, ''), NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), ''),
+                        COALESCE(NULLIF(u.model, ''), json_extract(s.info, '$.model'), ''),
+                        COALESCE(NULLIF(u.external_id, ''), json_extract(s.info, '$.externalId'), ''),
+                        u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens,
+                        u.cost_usd, u.credits
+                 FROM usage_log u
+                 LEFT JOIN sessions s ON s.id = u.session_id
+                 WHERE u.ts >= ?1 AND (?2 IS NULL OR u.ts < ?2)
+                 ORDER BY u.ts",
+            )?;
+            let rows = st.query_map(params![since_ms, until_ms], |r| {
+                Ok(UsageRow {
+                    ts: r.get(0)?,
+                    session_id: r.get(1)?,
+                    tool: r.get(2)?,
+                    cwd: r.get(3)?,
+                    model: r.get(4)?,
+                    external_id: r.get(5)?,
+                    usage: Usage {
+                        input_tokens: r.get::<_, i64>(6)? as u64,
+                        output_tokens: r.get::<_, i64>(7)? as u64,
+                        cache_read_tokens: r.get::<_, i64>(8)? as u64,
+                        cache_write_tokens: r.get::<_, i64>(9)? as u64,
+                        cost_usd: r.get(10)?,
+                        credits: r.get(11)?,
+                    },
+                })
+            })?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
     }
 
     /// Map managed worktree directories (session cwd) to their parent repository root
     pub fn worktree_roots(&self) -> Result<HashMap<String, String>> {
-        let c = self.conn.lock().unwrap();
-        let mut out = HashMap::new();
-        {
-            let mut st = c.prepare("SELECT worktree_cwd, repo_root FROM worktree_history")?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for r in rows.flatten() {
-                if !r.0.is_empty() && !r.1.is_empty() {
-                    out.insert(r.0, r.1);
+        self.with_read_conn(|c| {
+            let mut out = HashMap::new();
+            {
+                let mut st = c.prepare("SELECT worktree_cwd, repo_root FROM worktree_history")?;
+                let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for r in rows.flatten() {
+                    if !r.0.is_empty() && !r.1.is_empty() {
+                        out.insert(r.0, r.1);
+                    }
                 }
             }
-        }
-        let mut st = c.prepare(
-            "SELECT json_extract(info, '$.cwd'), json_extract(info, '$.worktree.repoRoot')
-             FROM sessions
-             WHERE json_extract(info, '$.worktree.repoRoot') IS NOT NULL
-               AND json_extract(info, '$.worktree.repoRoot') != ''
-               AND json_extract(info, '$.cwd') IS NOT NULL
-               AND json_extract(info, '$.cwd') != ''",
-        )?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        for r in rows.flatten() {
-            out.insert(r.0, r.1);
-        }
-        Ok(out)
+            let mut st = c.prepare(
+                "SELECT json_extract(info, '$.cwd'), json_extract(info, '$.worktree.repoRoot')
+                 FROM sessions
+                 WHERE json_extract(info, '$.worktree.repoRoot') IS NOT NULL
+                   AND json_extract(info, '$.worktree.repoRoot') != ''
+                   AND json_extract(info, '$.cwd') IS NOT NULL
+                   AND json_extract(info, '$.cwd') != ''",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows.flatten() {
+                out.insert(r.0, r.1);
+            }
+            Ok(out)
+        })
     }
 
     /// Map external agent conversation IDs to their project cwd (preserving deleted sessions from usage_log).
     /// Matches both v2 `$.agent` (`"claude"`, `"acp:copilot"`) and legacy `$.tool` + `$.acpAgentId` JSON blobs.
     pub fn tool_external_cwds(&self, tool: &str) -> Result<HashMap<String, String>> {
-        let c = self.conn.lock().unwrap();
-        let mut out = HashMap::new();
-        {
+        self.with_read_conn(|c| {
+            let mut out = HashMap::new();
+            {
+                let mut st = c.prepare(
+                    "SELECT external_id, cwd
+                     FROM usage_log
+                     WHERE tool = ?1 AND external_id != '' AND cwd != ''
+                     ORDER BY ts",
+                )?;
+                let rows = st.query_map(params![tool], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for r in rows.flatten() {
+                    out.insert(r.0, r.1);
+                }
+            }
             let mut st = c.prepare(
-                "SELECT external_id, cwd
-                 FROM usage_log
-                 WHERE tool = ?1 AND external_id != '' AND cwd != ''
-                 ORDER BY ts",
+                "SELECT json_extract(info, '$.externalId'),
+                        COALESCE(NULLIF(json_extract(info, '$.worktree.repoRoot'), ''), json_extract(info, '$.cwd'), '')
+                 FROM sessions
+                 WHERE COALESCE(
+                           NULLIF(json_extract(info, '$.agent'), ''),
+                           CASE
+                               WHEN json_extract(info, '$.tool') = 'acp'
+                                AND NULLIF(json_extract(info, '$.acpAgentId'), '') IS NOT NULL
+                               THEN 'acp:' || json_extract(info, '$.acpAgentId')
+                               ELSE json_extract(info, '$.tool')
+                           END
+                       ) = ?1
+                   AND json_extract(info, '$.externalId') IS NOT NULL
+                   AND json_extract(info, '$.externalId') != ''",
             )?;
             let rows = st.query_map(params![tool], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for r in rows.flatten() {
-                out.insert(r.0, r.1);
+                if !r.1.is_empty() {
+                    out.insert(r.0, r.1);
+                }
             }
-        }
-        let mut st = c.prepare(
-            "SELECT json_extract(info, '$.externalId'),
-                    COALESCE(NULLIF(json_extract(info, '$.worktree.repoRoot'), ''), json_extract(info, '$.cwd'), '')
-             FROM sessions
-             WHERE COALESCE(
-                       NULLIF(json_extract(info, '$.agent'), ''),
-                       CASE
-                           WHEN json_extract(info, '$.tool') = 'acp'
-                            AND NULLIF(json_extract(info, '$.acpAgentId'), '') IS NOT NULL
-                           THEN 'acp:' || json_extract(info, '$.acpAgentId')
-                           ELSE json_extract(info, '$.tool')
-                       END
-                   ) = ?1
-               AND json_extract(info, '$.externalId') IS NOT NULL
-               AND json_extract(info, '$.externalId') != ''",
-        )?;
-        let rows = st.query_map(params![tool], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        for r in rows.flatten() {
-            if !r.1.is_empty() {
-                out.insert(r.0, r.1);
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Count user_message + assistant_text events per session within [since_ms, until_ms)
@@ -1274,42 +1803,49 @@ impl Store {
         until_ms: Option<i64>,
         session_ids: &[String],
     ) -> Result<HashMap<String, u64>> {
-        let mut out = HashMap::new();
         if session_ids.is_empty() {
-            return Ok(out);
+            return Ok(HashMap::new());
         }
-        let c = self.conn.lock().unwrap();
-        for chunk in session_ids.chunks(200) {
-            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
-            let since_idx = chunk.len() + 1;
-            let until_idx = chunk.len() + 2;
-            let sql = format!(
-                "SELECT session_id, COUNT(*)
-                 FROM events
-                 WHERE session_id IN ({placeholders})
-                   AND ts >= ?{since_idx}
-                   AND (?{until_idx} IS NULL OR ts < ?{until_idx})
-                   AND json_extract(body, '$.kind') IN ('user_message', 'assistant_text')
-                 GROUP BY session_id"
-            );
-            let mut st = c.prepare(&sql)?;
-            let mut bind_vals: Vec<rusqlite::types::Value> = chunk
-                .iter()
-                .map(|s| rusqlite::types::Value::Text(s.clone()))
-                .collect();
-            bind_vals.push(rusqlite::types::Value::Integer(since_ms));
-            bind_vals.push(match until_ms {
-                Some(v) => rusqlite::types::Value::Integer(v),
-                None => rusqlite::types::Value::Null,
-            });
-            let rows = st.query_map(rusqlite::params_from_iter(bind_vals), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
-            })?;
-            for r in rows.flatten() {
-                out.insert(r.0, r.1);
+        let backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let kind_clause = if backfilled {
+            "kind IN ('user_message', 'assistant_text')"
+        } else {
+            "(kind IN ('user_message', 'assistant_text') OR (kind = '' AND json_extract(body, '$.kind') IN ('user_message', 'assistant_text')))"
+        };
+        self.with_read_conn(|c| {
+            let mut out = HashMap::new();
+            for chunk in session_ids.chunks(200) {
+                let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                let since_idx = chunk.len() + 1;
+                let until_idx = chunk.len() + 2;
+                let sql = format!(
+                    "SELECT session_id, COUNT(*)
+                     FROM events
+                     WHERE session_id IN ({placeholders})
+                       AND ts >= ?{since_idx}
+                       AND (?{until_idx} IS NULL OR ts < ?{until_idx})
+                       AND {kind_clause}
+                     GROUP BY session_id"
+                );
+                let mut st = c.prepare(&sql)?;
+                let mut bind_vals: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|s| rusqlite::types::Value::Text(s.clone()))
+                    .collect();
+                bind_vals.push(rusqlite::types::Value::Integer(since_ms));
+                bind_vals.push(match until_ms {
+                    Some(v) => rusqlite::types::Value::Integer(v),
+                    None => rusqlite::types::Value::Null,
+                });
+                let rows = st.query_map(rusqlite::params_from_iter(bind_vals), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                })?;
+                for r in rows.flatten() {
+                    out.insert(r.0, r.1);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Inspect the latest rate-limit episode before any subsequent user turn, handoff, account switch, or clear.
@@ -1319,86 +1855,88 @@ impl Store {
         &self,
         session_id: &str,
     ) -> Result<Option<(Option<i64>, Option<String>, String)>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare("SELECT body FROM events WHERE session_id = ?1 ORDER BY seq DESC")?;
-        let mut rows = st.query(params![session_id])?;
-        let mut candidate: Option<(Option<i64>, Option<String>, String)> = None;
+        self.with_read_conn(|c| {
+            let mut st = c.prepare("SELECT body FROM events WHERE session_id = ?1 ORDER BY seq DESC")?;
+            let mut rows = st.query(params![session_id])?;
+            let mut candidate: Option<(Option<i64>, Option<String>, String)> = None;
 
-        while let Some(row) = rows.next()? {
-            let raw: String = row.get(0)?;
-            let Ok(body) = serde_json::from_str::<EventBody>(&raw) else {
-                continue;
-            };
-            match body {
-                EventBody::UserMessage { .. }
-                | EventBody::Handoff(_)
-                | EventBody::AccountSwitched { .. }
-                | EventBody::Cleared { .. }
-                | EventBody::Rewound { .. } => break,
-                EventBody::RateLimit {
-                    phase,
-                    resets_at,
-                    limit,
-                    reason,
-                    ..
-                } => {
-                    if let Some((ref mut c_resets, ref mut c_limit, _)) = candidate {
-                        if phase == "hit" {
-                            if c_resets.is_none() {
-                                *c_resets = resets_at;
-                            }
-                            if c_limit.is_none() {
-                                *c_limit = limit;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                let Ok(body) = serde_json::from_str::<EventBody>(&raw) else {
+                    continue;
+                };
+                match body {
+                    EventBody::UserMessage { .. }
+                    | EventBody::Handoff(_)
+                    | EventBody::AccountSwitched { .. }
+                    | EventBody::Cleared { .. }
+                    | EventBody::Rewound { .. } => break,
+                    EventBody::RateLimit {
+                        phase,
+                        resets_at,
+                        limit,
+                        reason,
+                        ..
+                    } => {
+                        if let Some((ref mut c_resets, ref mut c_limit, _)) = candidate {
+                            if phase == "hit" {
+                                if c_resets.is_none() {
+                                    *c_resets = resets_at;
+                                }
+                                if c_limit.is_none() {
+                                    *c_limit = limit;
+                                }
+                                break;
                             }
                             break;
                         }
-                        break;
+                        let src = match (phase.as_str(), reason.as_deref()) {
+                            ("skipped", Some("repeated")) => "repeated",
+                            ("cancelled", Some("user")) => "cancelled_user",
+                            _ => return Ok(None),
+                        };
+                        candidate = Some((resets_at, limit, src.to_string()));
+                        if candidate
+                            .as_ref()
+                            .is_some_and(|(r, l, _)| r.is_some() && l.is_some())
+                        {
+                            break;
+                        }
                     }
-                    let src = match (phase.as_str(), reason.as_deref()) {
-                        ("skipped", Some("repeated")) => "repeated",
-                        ("cancelled", Some("user")) => "cancelled_user",
-                        _ => return Ok(None),
-                    };
-                    candidate = Some((resets_at, limit, src.to_string()));
-                    if candidate
-                        .as_ref()
-                        .is_some_and(|(r, l, _)| r.is_some() && l.is_some())
-                    {
-                        break;
-                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        Ok(candidate)
+            Ok(candidate)
+        })
     }
 
     /// Load persistent per-file history metadata index for a tool.
     pub fn load_history_index(&self, tool: &str) -> Result<HashMap<String, CachedHistoryRow>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT path, mtime_ms, size, valid, id, cwd, title, updated_at, message_count, readable
-             FROM history_index WHERE tool = ?1",
-        )?;
-        let rows = st.query_map(params![tool], |r| {
-            Ok(CachedHistoryRow {
-                path: r.get(0)?,
-                mtime_ms: r.get(1)?,
-                size: r.get::<_, i64>(2)?.max(0) as u64,
-                valid: r.get::<_, i64>(3)? != 0,
-                id: r.get(4)?,
-                cwd: r.get(5)?,
-                title: r.get(6)?,
-                updated_at: r.get(7)?,
-                message_count: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
-                readable: r.get::<_, i64>(9)? != 0,
-            })
-        })?;
-        let mut out = HashMap::new();
-        for r in rows.flatten() {
-            out.insert(r.path.clone(), r);
-        }
-        Ok(out)
+        self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT path, mtime_ms, size, valid, id, cwd, title, updated_at, message_count, readable
+                 FROM history_index WHERE tool = ?1",
+            )?;
+            let rows = st.query_map(params![tool], |r| {
+                Ok(CachedHistoryRow {
+                    path: r.get(0)?,
+                    mtime_ms: r.get(1)?,
+                    size: r.get::<_, i64>(2)?.max(0) as u64,
+                    valid: r.get::<_, i64>(3)? != 0,
+                    id: r.get(4)?,
+                    cwd: r.get(5)?,
+                    title: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    message_count: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+                    readable: r.get::<_, i64>(9)? != 0,
+                })
+            })?;
+            let mut out = HashMap::new();
+            for r in rows.flatten() {
+                out.insert(r.path.clone(), r);
+            }
+            Ok(out)
+        })
     }
 
     /// Persist scanned/updated history metadata rows and prune deleted paths in one transaction.
@@ -1456,16 +1994,14 @@ impl Store {
 
     /// Load cached ACP `session/list` snapshot for a tool/account key.
     pub fn load_history_acp_cache(&self, tool: &str, account_key: &str) -> Result<Option<(i64, Vec<HistoryEntry>)>> {
-        let row: Option<(i64, String)> = self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
+        let row: Option<(i64, String)> = self.with_read_conn(|c| {
+            Ok(c.query_row(
                 "SELECT fetched_at, entries FROM history_acp_cache WHERE tool = ?1 AND account_key = ?2",
                 params![tool, account_key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?;
+            .optional()?)
+        })?;
         Ok(row.and_then(|(ts, raw)| serde_json::from_str::<Vec<HistoryEntry>>(&raw).ok().map(|e| (ts, e))))
     }
 
@@ -1492,17 +2028,20 @@ impl Store {
         if bodies.is_empty() {
             return Ok(0);
         }
+        let mut event_rows = Vec::with_capacity(bodies.len());
+        for (i, body) in bodies.iter().enumerate() {
+            event_rows.push(((i as i64) + 1, body.kind_str(), serde_json::to_string(body)?));
+        }
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
         let mut last_seq = 0i64;
         {
             let mut st = tx.prepare(
-                "INSERT OR REPLACE INTO events(session_id, seq, ts, body) VALUES(?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO events(session_id, seq, ts, kind, body) VALUES(?1, ?2, ?3, ?4, ?5)",
             )?;
-            for (i, body) in bodies.iter().enumerate() {
-                let seq = (i as i64) + 1;
-                st.execute(params![session_id, seq, ts, serde_json::to_string(body)?])?;
-                last_seq = seq;
+            for (seq, kind, json) in &event_rows {
+                st.execute(params![session_id, seq, ts, kind, json])?;
+                last_seq = *seq;
             }
         }
         tx.commit()?;
@@ -1515,7 +2054,7 @@ impl Store {
         let info_json = serde_json::to_string(info)?;
         let mut event_rows = Vec::with_capacity(bodies.len());
         for (i, body) in bodies.iter().enumerate() {
-            event_rows.push(((i as i64) + 1, serde_json::to_string(body)?));
+            event_rows.push(((i as i64) + 1, body.kind_str(), serde_json::to_string(body)?));
         }
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
@@ -1527,10 +2066,10 @@ impl Store {
         let mut last_seq = 0i64;
         if !event_rows.is_empty() {
             let mut st = tx.prepare(
-                "INSERT OR REPLACE INTO events(session_id, seq, ts, body) VALUES(?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO events(session_id, seq, ts, kind, body) VALUES(?1, ?2, ?3, ?4, ?5)",
             )?;
-            for (seq, json) in &event_rows {
-                st.execute(params![info.id, seq, ts, json])?;
+            for (seq, kind, json) in &event_rows {
+                st.execute(params![info.id, seq, ts, kind, json])?;
                 last_seq = *seq;
             }
         }
@@ -2226,5 +2765,245 @@ mod tests {
         assert_eq!(parsed["agent"], "acp:copilot");
         assert_eq!(parsed["tool"], "acp");
         assert_eq!(parsed["acpAgentId"], "copilot");
+    }
+
+    #[test]
+    fn events_kind_migration_transitional_queries_and_batched_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-events.db");
+
+        // Build a legacy DB without `events.kind` and populate rows directly.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, info TEXT NOT NULL);
+                 CREATE TABLE events (
+                     session_id TEXT NOT NULL,
+                     seq INTEGER NOT NULL,
+                     ts INTEGER NOT NULL,
+                     body TEXT NOT NULL,
+                     PRIMARY KEY (session_id, seq)
+                 );",
+            )
+            .unwrap();
+            let si = info("s1");
+            conn.execute(
+                "INSERT INTO sessions(id, info) VALUES (?1, ?2)",
+                params![si.id, serde_json::to_string(&si).unwrap()],
+            )
+            .unwrap();
+            let rows: Vec<(i64, i64, String)> = vec![
+                (1, 100, serde_json::json!({"kind": "user_message", "text": "hello needle"}).to_string()),
+                (2, 110, serde_json::json!({"kind": "plan", "entries": [{"content": "step1", "status": "pending"}]}).to_string()),
+                (3, 120, serde_json::json!({"kind": "assistant_text", "id": "a1", "text": "reply body"}).to_string()),
+                (4, 130, serde_json::json!({"kind": "turn_end", "stopReason": "end_turn"}).to_string()),
+                // Legacy v1 handoff without `"agent"` field
+                (5, 140, serde_json::json!({"kind": "handoff", "sessionId": "s2", "tool": "acp", "acpAgentId": "copilot", "to": true}).to_string()),
+                (6, 150, serde_json::json!({"kind": "error", "message": "oops"}).to_string()),
+            ];
+            for (seq, ts, body) in rows {
+                conn.execute(
+                    "INSERT INTO events(session_id, seq, ts, body) VALUES ('s1', ?1, ?2, ?3)",
+                    params![seq, ts, body],
+                )
+                .unwrap();
+            }
+        }
+
+        // Open with Store::open: must NOT block rewriting rows, must flag `needs_kind_backfill() == true`,
+        // and all transitional queries must work accurately before backfill completes.
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.needs_kind_backfill());
+        assert_eq!(store.read_pool.len(), READ_POOL_SIZE);
+
+        assert_eq!(store.count_user_messages("s1").unwrap(), 1);
+        assert_eq!(store.user_messages("s1").unwrap().len(), 1);
+        assert_eq!(store.user_messages("s1").unwrap()[0].text, "hello needle");
+        assert!(matches!(store.last_plan("s1").unwrap(), Some(EventBody::Plan { .. })));
+        assert_eq!(store.turn_settle_seqs("s1", 0).unwrap(), (Some(1), Some(4), Some(6)));
+        assert_eq!(store.latest_assistant_text_after("s1", 0).unwrap().as_deref(), Some("reply body"));
+        assert_eq!(store.search("needle", 10).unwrap().len(), 1);
+        assert_eq!(
+            store.message_counts_by_session(0, None, &["s1".to_string()]).unwrap().get("s1"),
+            Some(&2)
+        );
+
+        // `events_tail_raw` with `limit == 0` checks existence without fetching rows.
+        let (empty_ev, has_more) = store.events_tail_raw("s1", None, 0).unwrap();
+        assert!(empty_ev.is_empty());
+        assert!(has_more);
+        let (empty_other, other_more) = store.events_tail_raw("missing", None, 0).unwrap();
+        assert!(empty_other.is_empty());
+        assert!(!other_more);
+
+        // `events_tail_raw` and `append_events_tail_json` / `append_events_since_json` preserve exact order
+        // and upgrade legacy v1 `handoff` rows to v2 `agent`.
+        let (raw_events, more) = store.events_tail_raw("s1", None, 10).unwrap();
+        assert!(!more);
+        assert_eq!(raw_events.len(), 6);
+        let handoff_val: serde_json::Value = serde_json::from_str(raw_events[4].get()).unwrap();
+        assert_eq!(handoff_val["seq"], 5);
+        assert_eq!(handoff_val["kind"], "handoff");
+        assert_eq!(handoff_val["agent"], "acp:copilot");
+
+        let mut tail_json = String::new();
+        let (tail_more, tail_max) = store.append_events_tail_json("s1", None, 10, &mut tail_json).unwrap();
+        assert!(!tail_more);
+        assert_eq!(tail_max, 6);
+        let parsed_tail: serde_json::Value = serde_json::from_str(&tail_json).unwrap();
+        assert_eq!(parsed_tail.as_array().unwrap().len(), 6);
+        assert_eq!(parsed_tail[4]["agent"], "acp:copilot");
+
+        let mut zero_json = String::new();
+        let (zero_more, zero_max) = store.append_events_tail_json("s1", None, 0, &mut zero_json).unwrap();
+        assert!(zero_more);
+        assert_eq!(zero_max, 0);
+        assert_eq!(zero_json, "[]");
+
+        let mut since_json = String::new();
+        let since_max = store.append_events_since_json("s1", 4, 10, &mut since_json).unwrap();
+        assert_eq!(since_max, 6);
+        let parsed_since: serde_json::Value = serde_json::from_str(&since_json).unwrap();
+        assert_eq!(parsed_since.as_array().unwrap().len(), 2);
+        assert_eq!(parsed_since[0]["agent"], "acp:copilot");
+
+        // Run batched backfill in small chunks (batch_size = 2) until complete.
+        let mut cursor = None;
+        let mut batches = 0;
+        while store.backfill_event_kinds_batch(&mut cursor, 2).unwrap() {
+            batches += 1;
+            assert!(batches < 10, "backfill cursor must make forward progress");
+        }
+        assert!(!store.needs_kind_backfill());
+        assert_eq!(store.meta_get(KIND_BACKFILLED_META_KEY).unwrap().as_deref(), Some("1"));
+
+        // Re-verify all indexed queries after backfill flipped to pure `kind = ...`.
+        assert_eq!(store.count_user_messages("s1").unwrap(), 1);
+        assert_eq!(store.user_messages("s1").unwrap().len(), 1);
+        assert!(matches!(store.last_plan("s1").unwrap(), Some(EventBody::Plan { .. })));
+        assert_eq!(store.turn_settle_seqs("s1", 0).unwrap(), (Some(1), Some(4), Some(6)));
+        assert_eq!(store.latest_assistant_text_after("s1", 0).unwrap().as_deref(), Some("reply body"));
+        assert_eq!(store.search("needle", 10).unwrap().len(), 1);
+        assert_eq!(
+            store.message_counts_by_session(0, None, &["s1".to_string()]).unwrap().get("s1"),
+            Some(&2)
+        );
+
+        // Clean handle release on drop + reopen sees `needs_kind_backfill() == false` immediately.
+        store.close_readers();
+        drop(store);
+        let store2 = Store::open(&db_path).unwrap();
+        assert!(!store2.needs_kind_backfill());
+        store2.close_readers();
+        drop(store2);
+    }
+
+    #[test]
+    fn append_raw_event_json_compacts_multiline_and_skips_corrupt_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("safety.db");
+        let store = Store::open(&db_path).unwrap();
+        store.save_session(&info("s1")).unwrap();
+        {
+            let c = store.conn.lock().unwrap();
+            // 1. Pretty-printed valid JSON containing raw newlines with populated `kind`.
+            c.execute(
+                "INSERT INTO events(session_id, seq, ts, kind, body) VALUES(?1, 1, 10, 'user_message', ?2)",
+                params!["s1", "{\n  \"kind\": \"user_message\",\n  \"text\": \"pretty\"\n}"],
+            )
+            .unwrap();
+            // 2. Corrupt row with `{...}` framing and `kind = ''` (unbackfilled).
+            c.execute(
+                "INSERT INTO events(session_id, seq, ts, kind, body) VALUES(?1, 2, 20, '', '{broken}')",
+                params!["s1"],
+            )
+            .unwrap();
+            // 3. Corrupt row with `{...}` framing and `kind = 'unknown'` (post-backfill).
+            c.execute(
+                "INSERT INTO events(session_id, seq, ts, kind, body) VALUES(?1, 3, 30, 'unknown', '{corrupt}')",
+                params!["s1"],
+            )
+            .unwrap();
+            // 4. Normal valid single-line row.
+            c.execute(
+                "INSERT INTO events(session_id, seq, ts, kind, body) VALUES(?1, 4, 40, 'user_message', '{\"kind\":\"user_message\",\"text\":\"ok\"}')",
+                params!["s1"],
+            )
+            .unwrap();
+        }
+
+        let mut out = String::new();
+        let (more, max_seq) = store.append_events_tail_json("s1", None, 10, &mut out).unwrap();
+        assert!(!more);
+        assert_eq!(max_seq, 4);
+        assert!(!out.contains('\n') && !out.contains('\r'), "wire JSON must stay single-line");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["seq"], 1);
+        assert_eq!(arr[0]["text"], "pretty");
+        assert_eq!(arr[1]["seq"], 4);
+        assert_eq!(arr[1]["text"], "ok");
+    }
+
+    #[test]
+    fn read_pool_concurrent_reads_with_writes_and_clean_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("concurrent.db");
+        let store = std::sync::Arc::new(Store::open(&db_path).unwrap());
+        assert_eq!(store.read_pool.len(), READ_POOL_SIZE);
+        store.save_session(&info("s1")).unwrap();
+        for seq in 1..=20 {
+            store
+                .append_event(
+                    "s1",
+                    &Event {
+                        seq,
+                        ts: seq * 10,
+                        body: EventBody::UserMessage {
+                            text: format!("msg {seq}"),
+                            images: vec![],
+                            origin: None,
+                        },
+                    },
+                )
+                .unwrap();
+        }
+
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let s = store.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    let (evs, _) = s.events_tail_raw("s1", None, 10).unwrap();
+                    assert!(evs.len() >= 10);
+                    let ums = s.user_messages("s1").unwrap();
+                    assert!(ums.len() >= 20);
+                    if tid == 0 {
+                        let seq = 21 + i;
+                        s.append_event(
+                            "s1",
+                            &Event {
+                                seq,
+                                ts: seq * 10,
+                                body: EventBody::AssistantText {
+                                    id: format!("a{seq}"),
+                                    text: format!("reply {seq}"),
+                                },
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(store.max_seq("s1").unwrap(), 45);
+        store.close_readers();
+        drop(store);
+        // Ensure DB file can be removed without sharing violation.
+        std::fs::remove_file(&db_path).unwrap();
     }
 }

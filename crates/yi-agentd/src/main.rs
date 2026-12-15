@@ -297,6 +297,43 @@ fn serve(foreground: bool) -> Result<()> {
         tokio::spawn(relay::run(hub.clone()));
         hub.reattach_terminals();
         hub.arm_pending_resumes();
+        if hub.store.needs_kind_backfill() {
+            let hub_bf = hub.clone();
+            tokio::spawn(async move {
+                let mut cursor: Option<(String, i64)> = None;
+                loop {
+                    let h = hub_bf.clone();
+                    let cur_in = cursor.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut cur = cur_in;
+                        let more = h.store.backfill_event_kinds_batch(&mut cur, 2000)?;
+                        Ok::<_, anyhow::Error>((more, cur))
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok((true, next_cursor))) => {
+                            cursor = next_cursor;
+                        }
+                        Ok(Ok((false, _))) => {
+                            info!("events.kind background backfill complete");
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            crate::warn!("events.kind backfill failed: {e:#}");
+                            break;
+                        }
+                        Err(e) => {
+                            crate::warn!("events.kind backfill task aborted: {e}");
+                            break;
+                        }
+                    }
+                    tokio::select! {
+                        _ = hub_bf.shutdown.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+            });
+        }
         {
             let hub = hub.clone();
             tokio::spawn(async move {
@@ -321,6 +358,7 @@ fn serve(foreground: bool) -> Result<()> {
         if let Some(engine) = bots {
             engine.shutdown();
         }
+        hub.store.close_readers();
         // Leaving the select! dropped the listener: the socket is gone and the single-instance lock released
         Ok::<_, anyhow::Error>(())
     })?;
@@ -425,36 +463,146 @@ fn bridge(local: bool) -> Result<()> {
                 }
             }
         };
-        let (mut r, mut w) = tokio::io::split(conn);
+        let (r, mut w) = tokio::io::split(conn);
         if !local {
             use tokio::io::AsyncWriteExt;
             w.write_all(format!("{}\n", yi_proto::BRIDGE_REMOTE_MARK).as_bytes()).await?;
         }
         let mut stdin = tokio::io::stdin();
-        let mut stdout = tokio::io::stdout();
+        let stdout = tokio::io::stdout();
         let up = async {
             let _ = tokio::io::copy(&mut stdin, &mut w).await;
         };
-        let down = async {
-            use tokio::io::AsyncWriteExt;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                use tokio::io::AsyncReadExt;
-                match r.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if stdout.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                        let _ = stdout.flush().await;
-                    }
-                }
-            }
-        };
+        let down = bridge_copy_buffered(r, stdout);
         tokio::select! { _ = up => {}, _ = down => {} }
         Ok::<(), anyhow::Error>(())
     })?;
     // The stdin reader thread is still blocked, and runtime shutdown would wait on it forever; once the daemon disconnects we must exit immediately
     // so the client notices and reconnects (reconnecting starts the daemon with the new yi-agentd)
     std::process::exit(0)
+}
+
+/// Copy bytes from daemon IPC to bridge stdout with 128 KiB read/write buffers.
+/// Flushes `w` whenever `r` returns `Poll::Pending` (idle) or EOF, so multi-chunk bursts batch
+/// without per-chunk flush overhead while binary tunnels (`port.connect`/`proxy.connect`) never
+/// stall with unflushed bytes buffered in `BufWriter`.
+async fn bridge_copy_buffered<R, W>(r: R, w: W)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use std::pin::Pin;
+    use std::task::Poll;
+    use tokio::io::{AsyncBufRead, AsyncWrite, BufReader, BufWriter};
+
+    const BRIDGE_BUF_CAP: usize = 128 * 1024;
+    let mut br = BufReader::with_capacity(BRIDGE_BUF_CAP, r);
+    let mut bw = BufWriter::with_capacity(BRIDGE_BUF_CAP, w);
+    let mut need_flush = false;
+
+    let _ = std::future::poll_fn(|cx| loop {
+        match Pin::new(&mut br).poll_fill_buf(cx) {
+            Poll::Ready(Ok([])) => {
+                if need_flush {
+                    match Pin::new(&mut bw).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => return Poll::Ready(Ok::<(), std::io::Error>(())),
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Ready(Ok(buf)) => {
+                let n = match Pin::new(&mut bw).poll_write(cx, buf) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "bridge write zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => n,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                };
+                Pin::new(&mut br).consume(n);
+                need_flush = true;
+            }
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if need_flush {
+                    match Pin::new(&mut bw).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => need_flush = false,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                return Poll::Pending;
+            }
+        }
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::bridge_copy_buffered;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    /// Sink wrapper that caps every `poll_write` to `max_chunk` bytes (simulating a 64 KiB pipe short write).
+    struct ShortWriter<W> {
+        inner: W,
+        max_chunk: usize,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for ShortWriter<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let cap = buf.len().min(self.max_chunk);
+            Pin::new(&mut self.inner).poll_write(cx, &buf[..cap])
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_flushes_exact_128k_binary_frame_without_newline_on_short_write() {
+        let (mut src_tx, src_rx) = tokio::io::duplex(256 * 1024);
+        let (dst_tx, mut dst_rx) = tokio::io::duplex(256 * 1024);
+        let short_dst = ShortWriter {
+            inner: dst_tx,
+            max_chunk: 64 * 1024,
+        };
+
+        let task = tokio::spawn(bridge_copy_buffered(src_rx, short_dst));
+
+        // Send an exact 128 KiB binary frame with zero `0x0a` bytes, then keep `src_tx` open (idle),
+        // mimicking a binary port/proxy tunnel waiting for the peer's response before sending more data.
+        let payload = vec![0x42u8; 128 * 1024];
+        src_tx.write_all(&payload).await.unwrap();
+
+        let mut received = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(2), dst_rx.read_exact(&mut received))
+            .await
+            .expect("all 128 KiB must be flushed before src closes")
+            .unwrap();
+        assert_eq!(received, payload);
+
+        drop(src_tx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

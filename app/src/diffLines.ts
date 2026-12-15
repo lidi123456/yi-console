@@ -112,3 +112,87 @@ export function diffLines(d: FileDiff): DiffLine[] {
   }
   return numbered(out);
 }
+
+function countTextLines(text: string): number {
+  if (!text) return 0;
+  let nl = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) nl++;
+  }
+  return text.charCodeAt(text.length - 1) === 10 ? nl : nl + 1;
+}
+
+/** Fast `+add` / `-del` line counts matching `diffLines(d)` without allocating `DiffLine[]`, numbering lines,
+ *  or running Myers diff for pure file creations / deletions / unified patches. */
+export function countDiffLines(d: FileDiff): { add: number; del: number } {
+  if (d.unified) {
+    let add = 0;
+    let del = 0;
+    let oldRem = 0;
+    let newRem = 0;
+    let inHunk = false;
+    const normalized = d.unified.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const hasHunkHeader = /(?:^|\n)@@/.test(normalized);
+    for (const l of normalized.replace(/\n$/, '').split('\n')) {
+      if (l.startsWith('\\')) continue;
+      if (inHunk) {
+        if (l.startsWith('+') && newRem > 0) {
+          add++;
+          newRem--;
+          if (oldRem === 0 && newRem === 0) inHunk = false;
+          continue;
+        }
+        if (l.startsWith('-') && oldRem > 0) {
+          del++;
+          oldRem--;
+          if (oldRem === 0 && newRem === 0) inHunk = false;
+          continue;
+        }
+        if ((l.startsWith(' ') || l === '') && oldRem > 0 && newRem > 0) {
+          oldRem--;
+          newRem--;
+          if (oldRem === 0 && newRem === 0) inHunk = false;
+          continue;
+        }
+        inHunk = false;
+        oldRem = 0;
+        newRem = 0;
+      }
+      const hm = HUNK_HEAD_RE.exec(l);
+      if (hm) {
+        oldRem = hm[2] !== undefined ? +hm[2] : 1;
+        newRem = hm[4] !== undefined ? +hm[4] : 1;
+        inHunk = oldRem > 0 || newRem > 0;
+        continue;
+      }
+      if (l.startsWith('@@')) {
+        oldRem = Number.POSITIVE_INFINITY;
+        newRem = Number.POSITIVE_INFINITY;
+        inHunk = true;
+        continue;
+      }
+      if (DIFF_HEADER_RE.test(l)) continue;
+      if (!hasHunkHeader) {
+        if (l.startsWith('+')) add++;
+        else if (l.startsWith('-')) del++;
+      }
+    }
+    return { add, del };
+  }
+  const oldText = d.oldText ?? '';
+  const newText = d.newText ?? '';
+  if (oldText === newText) return { add: 0, del: 0 };
+  if (!oldText) return { add: countTextLines(newText), del: 0 };
+  if (!newText) return { add: 0, del: countTextLines(oldText) };
+  const p = structuredPatch(d.path, d.path, oldText, newText, '', '', { context: 3 });
+  let add = 0;
+  let del = 0;
+  for (const h of p.hunks) {
+    for (const l of h.lines) {
+      if (l.startsWith('\\')) continue;
+      if (l.charCodeAt(0) === 43) add++;
+      else if (l.charCodeAt(0) === 45) del++;
+    }
+  }
+  return { add, del };
+}

@@ -6,6 +6,11 @@ export interface MathItem {
   raw: string;
 }
 
+export interface MathRenderTarget {
+  marker: string;
+  maths: MathItem[];
+}
+
 interface MathBlockToken extends Tokens.Generic {
   type: 'mathBlock';
   tex: string;
@@ -258,7 +263,15 @@ export function isClosedMathFence(raw: string): boolean {
 }
 
 /** Build marked extensions and hooks for LaTeX math ($...$, $$...$$) and CJK bold punctuation (**“...”**) */
-export function createMathMarkdownExtensions(marker: string, maths: MathItem[]): MarkedExtension {
+export function createMathMarkdownExtensions(
+  markerOrCtx: string | (() => MathRenderTarget),
+  maths?: MathItem[],
+): MarkedExtension {
+  const getTarget: () => MathRenderTarget =
+    typeof markerOrCtx === 'function'
+      ? markerOrCtx
+      : () => ({ marker: markerOrCtx, maths: maths! });
+
   const mathBlock: TokenizerAndRendererExtension = {
     name: 'mathBlock',
     level: 'block',
@@ -277,7 +290,8 @@ export function createMathMarkdownExtensions(marker: string, maths: MathItem[]):
     },
     renderer(token) {
       const t = token as MathBlockToken;
-      const index = maths.push({ tex: t.tex, display: true, raw: t.raw.trim() }) - 1;
+      const { marker, maths: list } = getTarget();
+      const index = list.push({ tex: t.tex, display: true, raw: t.raw.trim() }) - 1;
       return `<div class="md-math-block" data-math="${marker}" data-index="${index}"></div>\n`;
     },
   };
@@ -310,7 +324,8 @@ export function createMathMarkdownExtensions(marker: string, maths: MathItem[]):
     },
     renderer(token) {
       const t = token as MathInlineToken;
-      const index = maths.push({ tex: t.tex, display: t.display, raw: t.raw.trim() }) - 1;
+      const { marker, maths: list } = getTarget();
+      const index = list.push({ tex: t.tex, display: t.display, raw: t.raw.trim() }) - 1;
       const cls = t.display ? 'md-math-block' : 'md-math-inline';
       return `<span class="${cls}" data-math="${marker}" data-index="${index}"></span>`;
     },

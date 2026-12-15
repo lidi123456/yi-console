@@ -18,6 +18,7 @@ use crate::settings::ClientSettings;
 use crate::ssh::{self, KnownHosts, SshSession};
 use anyhow::{bail, Result};
 use yi_proto::{error_codes, AppError, ErrorDetail, Notification, DAEMON_VERSION};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio::time::Instant;
 
 pub type Sink = Arc<dyn Fn(Value) + Send + Sync>;
@@ -186,6 +187,10 @@ struct HostConn {
     ssh: Mutex<Option<BoundSsh>>,
     child: Mutex<Option<tokio::process::Child>>,
     bulk: tokio::sync::Mutex<Bulk>,
+    /// Per-lane open locks so opening `io_bulk` never stalls `session_bulk` (and vice versa),
+    /// while concurrent callers on the same lane coalesce into a single channel open.
+    bulk_session_open: tokio::sync::Mutex<()>,
+    bulk_io_open: tokio::sync::Mutex<()>,
     client_state_lock: tokio::sync::Mutex<()>,
     config_ver: AtomicU64,
     stream_ctrl: Mutex<Option<yi_link::StreamCtrl>>,
@@ -270,9 +275,20 @@ impl HostConn {
     }
 }
 
-/// SSH hosts: a second `yi-agentd bridge` channel on the same SSH connection for large responses.
-/// Each SSH channel has its own flow-control window, so a multi-MB backlog on this one doesn't hold up
-/// requests and live events on the main channel. Opened on first use; reset whenever the transport is reopened
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BulkLane {
+    /// Latency-sensitive session history/message reads (`session.history`, `session.userMessages`, `session.taskEvents`).
+    Session,
+    /// Large file/git/CLI-history reads (`history.*`, `fs.*`, `git.*`, `nav.*`).
+    Io,
+}
+
+/// SSH hosts: dedicated `yi-agentd bridge` channels on the same SSH connection for large responses.
+/// Each SSH channel has its own flow-control window, so multi-MB payloads don't stall live events on
+/// the main channel, and file/git reads (`io_rpc`) don't head-of-line block session history (`rpc`).
+/// `rpc` (Session lane) is prewarmed in the background after SSH `hello`; `io_rpc` is opened lazily.
+/// If opening an extra channel fails (e.g. sshd `MaxSessions` limit), that lane is negatively cached
+/// for the lifetime of `conn_id` so subsequent calls fall back to the main channel immediately.
 #[derive(Default)]
 struct Bulk {
     /// Host attempt generation that owns this bulk config (`0` for unassociated / legacy defaults)
@@ -281,14 +297,63 @@ struct Bulk {
     cmd: Option<String>,
     /// Local host uses direct local IPC sockets/pipes for bulk requests once connected
     local: bool,
+    /// Session-history bulk lane (kept as `rpc` for clarity & test compatibility)
     rpc: Option<Arc<RpcConn>>,
+    /// Dedicated file/git/CLI-history bulk lane (opened lazily)
+    io_rpc: Option<Arc<RpcConn>>,
+    /// Negative cache flags per lane for the current `conn_id`
+    session_disabled: bool,
+    io_disabled: bool,
 }
 
-/// Read-only methods whose replies can be large; they go over `Bulk` when there is one
-const BULK_METHODS: &[&str] = &[
+impl Bulk {
+    fn close_all(&mut self) {
+        if let Some(r) = self.rpc.take() {
+            r.close();
+        }
+        if let Some(r) = self.io_rpc.take() {
+            r.close();
+        }
+    }
+
+    fn slot(&self, lane: BulkLane) -> &Option<Arc<RpcConn>> {
+        match lane {
+            BulkLane::Session => &self.rpc,
+            BulkLane::Io => &self.io_rpc,
+        }
+    }
+
+    fn slot_mut(&mut self, lane: BulkLane) -> &mut Option<Arc<RpcConn>> {
+        match lane {
+            BulkLane::Session => &mut self.rpc,
+            BulkLane::Io => &mut self.io_rpc,
+        }
+    }
+
+    fn is_disabled(&self, lane: BulkLane) -> bool {
+        match lane {
+            BulkLane::Session => self.session_disabled,
+            BulkLane::Io => self.io_disabled,
+        }
+    }
+
+    fn set_disabled(&mut self, lane: BulkLane, v: bool) {
+        match lane {
+            BulkLane::Session => self.session_disabled = v,
+            BulkLane::Io => self.io_disabled = v,
+        }
+    }
+}
+
+/// Session-history read methods routed to the prewarmed `Session` bulk lane.
+const SESSION_BULK_METHODS: &[&str] = &[
     "session.history",
     "session.userMessages",
     "session.taskEvents",
+];
+
+/// File/git/CLI-history bulk methods routed to the lazy `Io` bulk lane.
+const IO_BULK_METHODS: &[&str] = &[
     "history.read",
     "history.list",
     "fs.read",
@@ -301,6 +366,254 @@ const BULK_METHODS: &[&str] = &[
     "git.refDiff",
     "git.reviewScope",
 ];
+
+fn bulk_lane_for(method: &str) -> Option<BulkLane> {
+    if SESSION_BULK_METHODS.contains(&method) {
+        Some(BulkLane::Session)
+    } else if IO_BULK_METHODS.contains(&method) {
+        Some(BulkLane::Io)
+    } else {
+        None
+    }
+}
+
+/// Pure read-only methods on v2 daemons whose replies can pass through `ClientHub` as a
+/// pre-serialized `Box<RawValue>` without building an intermediate `serde_json::Value` tree.
+fn is_v2_raw_passthrough_method(method: &str) -> bool {
+    matches!(
+        method,
+        "session.history"
+            | "session.userMessages"
+            | "session.taskEvents"
+            | "history.list"
+            | "history.read"
+            | "fs.read"
+            | "fs.list"
+            | "fs.grep"
+            | "fs.search"
+            | "git.changes"
+            | "git.show"
+            | "git.blob"
+            | "git.branchDiff"
+            | "git.refDiff"
+            | "git.reviewScope"
+            | "nav.references"
+    )
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SubscribeRawEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    info: Option<Box<RawValue>>,
+    #[serde(default)]
+    events: Vec<Box<RawValue>>,
+    #[serde(rename = "hasMore", default, skip_serializing_if = "Option::is_none")]
+    has_more: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset: Option<bool>,
+    #[serde(rename = "serverNow", default, skip_serializing_if = "Option::is_none")]
+    server_now: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<Box<RawValue>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryRawEnvelope {
+    #[serde(default)]
+    events: Vec<Box<RawValue>>,
+    #[serde(default)]
+    has_more: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct InfoLastSeqOnly {
+    #[serde(rename = "lastSeq", default)]
+    last_seq: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct EventSeqOnly {
+    #[serde(default)]
+    seq: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct EventSeqKindOnly {
+    #[serde(default)]
+    seq: i64,
+    #[serde(default)]
+    kind: String,
+}
+
+fn raw_event_seq(ev: &RawValue) -> i64 {
+    serde_json::from_str::<EventSeqOnly>(ev.get()).map(|e| e.seq).unwrap_or(0)
+}
+
+/// Extract maximum `seq` from a `RawValue` event list without constructing `serde_json::Value`.
+/// Events returned by `yi-agentd` are strictly ascending by `seq`, so checking ends is O(1);
+/// falls back to a full scan only if ends are out of order (e.g. synthetic test input).
+#[derive(serde::Deserialize)]
+struct SubscribeMetaOnly {
+    #[serde(default)]
+    events: Vec<EventSeqOnly>,
+    #[serde(default)]
+    reset: Option<bool>,
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// O(1) fast extraction of `(max_seq, reset)` from canonical `yi-agentd` `session.subscribe`
+/// responses ending with optional `,"reset":<bool>` immediately before `,"maxSeq":<i64>}`
+/// without scanning `events`, `live`, or `terminal` payloads.
+fn try_extract_subscribe_tail_meta(raw: &str) -> Option<(i64, bool)> {
+    let body = raw.strip_suffix('}')?;
+    let max_start = floor_char_boundary(body, body.len().saturating_sub(48));
+    let max_tail = &body[max_start..];
+    let rel = max_tail.rfind(",\"maxSeq\":")?;
+    let max_seq: i64 = max_tail[rel + ",\"maxSeq\":".len()..].parse().ok()?;
+    let before_max = &body[..max_start + rel];
+    let reset = before_max.ends_with(",\"reset\":true");
+    Some((max_seq, reset))
+}
+
+const SUBSCRIBE_OFFLOAD_BYTES: usize = 64 * 1024;
+
+async fn extract_subscribe_meta_async(raw: String) -> Result<(String, i64, bool)> {
+    if let Some((max_seq, reset)) = try_extract_subscribe_tail_meta(&raw) {
+        return Ok((raw, max_seq, reset));
+    }
+    if raw.len() > SUBSCRIBE_OFFLOAD_BYTES {
+        let res = tokio::task::spawn_blocking(move || {
+            let meta = serde_json::from_str::<SubscribeMetaOnly>(&raw)
+                .map(|m| {
+                    let max_seq = m.events.iter().map(|e| e.seq).max().unwrap_or(0);
+                    (max_seq, m.reset == Some(true))
+                })
+                .unwrap_or((0, false));
+            (raw, meta.0, meta.1)
+        })
+        .await?;
+        return Ok(res);
+    }
+    let meta = serde_json::from_str::<SubscribeMetaOnly>(&raw)
+        .map(|m| {
+            let max_seq = m.events.iter().map(|e| e.seq).max().unwrap_or(0);
+            (max_seq, m.reset == Some(true))
+        })
+        .unwrap_or((0, false));
+    Ok((raw, meta.0, meta.1))
+}
+
+async fn parse_json_offload<T: serde::de::DeserializeOwned + Send + 'static>(raw: String) -> Result<T> {
+    if raw.len() > SUBSCRIBE_OFFLOAD_BYTES {
+        Ok(tokio::task::spawn_blocking(move || serde_json::from_str::<T>(&raw)).await??)
+    } else {
+        Ok(serde_json::from_str::<T>(&raw)?)
+    }
+}
+
+async fn serialize_subscribe_offload(sub: SubscribeRawEnvelope) -> Result<String> {
+    let approx_bytes: usize = sub.events.iter().map(|e| e.get().len()).sum();
+    if approx_bytes > SUBSCRIBE_OFFLOAD_BYTES {
+        Ok(tokio::task::spawn_blocking(move || serde_json::to_string(&sub)).await??)
+    } else {
+        Ok(serde_json::to_string(&sub)?)
+    }
+}
+
+/// O(1) zero-parse splitter for canonical `yi-agentd` `session.history` replies of the shape
+/// `{"events":[...],"hasMore":<bool>,"maxSeq":<i64>}`. Returns `(events_array_slice, has_more, max_seq)`.
+fn split_history_fast(raw: &str) -> Option<(&str, bool, i64)> {
+    if !raw.starts_with("{\"events\":[") {
+        return None;
+    }
+    let body = raw.strip_suffix('}')?;
+    let search_from = floor_char_boundary(body, body.len().saturating_sub(64));
+    let rel = body[search_from..].rfind("],\"hasMore\":")?;
+    let arr_end = search_from + rel + 1;
+    let tail = &body[arr_end + ",\"hasMore\":".len()..];
+    let (has_more, rest) = if let Some(r) = tail.strip_prefix("true") {
+        (true, r)
+    } else if let Some(r) = tail.strip_prefix("false") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let max_seq: i64 = rest.strip_prefix(",\"maxSeq\":")?.parse().ok()?;
+    let events_slice = &raw["{\"events\":".len()..arr_end];
+    Some((events_slice, has_more, max_seq))
+}
+
+/// Splice a borrowed `[...]` events JSON array into a small `SubscribeRawEnvelope` into a single
+/// contiguous `String` without parsing or re-validating `events_array_json`.
+fn build_merged_subscribe_json(
+    sub: &SubscribeRawEnvelope,
+    events_array_json: &str,
+    has_more: bool,
+    max_seq: i64,
+) -> String {
+    use std::fmt::Write as _;
+    let extra = sub.info.as_deref().map_or(0, |v| v.get().len())
+        + sub.live.as_deref().map_or(0, |v| v.get().len())
+        + sub.terminal.as_deref().map_or(0, |v| v.get().len());
+    let mut out = String::with_capacity(events_array_json.len() + extra + 128);
+    out.push('{');
+    let mut need_comma = false;
+    if let Some(info) = sub.info.as_deref() {
+        out.push_str("\"info\":");
+        out.push_str(info.get());
+        need_comma = true;
+    }
+    if need_comma {
+        out.push(',');
+    }
+    out.push_str("\"events\":");
+    out.push_str(events_array_json);
+    let _ = write!(&mut out, ",\"hasMore\":{has_more}");
+    if let Some(now) = sub.server_now {
+        let _ = write!(&mut out, ",\"serverNow\":{now}");
+    }
+    if let Some(live) = sub.live.as_deref() {
+        out.push_str(",\"live\":");
+        out.push_str(live.get());
+    }
+    if let Some(term) = sub.terminal.as_deref() {
+        out.push_str(",\"terminal\":");
+        out.push_str(term.get());
+    }
+    // Emit `reset` immediately before trailing `maxSeq` so `try_extract_subscribe_tail_meta`
+    // can check an exact anchored suffix regardless of `live`/`terminal` size.
+    if let Some(reset) = sub.reset {
+        let _ = write!(&mut out, ",\"reset\":{reset}");
+    }
+    let _ = write!(&mut out, ",\"maxSeq\":{max_seq}}}");
+    out
+}
+
+fn raw_events_max_seq(events: &[Box<RawValue>]) -> i64 {
+    match events {
+        [] => 0,
+        [only] => raw_event_seq(only),
+        [first, .., last] => {
+            let f = raw_event_seq(first);
+            let l = raw_event_seq(last);
+            if l >= f {
+                l
+            } else {
+                events.iter().map(|e| raw_event_seq(e)).max().unwrap_or(0)
+            }
+        }
+    }
+}
 
 /// The local host's id (the daemon on this machine)
 const LOCAL_ID: &str = "local";
@@ -845,6 +1158,39 @@ impl ClientHub {
         found.into_iter().next()
     }
 
+    /// Like [`Self::call`], but returns a pre-serialized JSON `String` so large read-only
+    /// v2 RPC responses (`session.subscribe`, `session.history`, `session.userMessages`, `history.*`,
+    /// `fs.*`, `git.*`, etc.) flow straight from `yi-agentd` to Tauri / `yi-web` without intermediate
+    /// `serde_json::Value` DOM parsing or re-serialization.
+    pub async fn call_raw(self: &Arc<Self>, cmd: &str, args: Value) -> Result<String> {
+        if cmd == "rpc" {
+            let id = args["id"]
+                .as_str()
+                .or(args["hostId"].as_str())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing parameter: hostId",
+                    )
+                    .param("param", "hostId")
+                })?;
+            let method = args["method"].as_str().ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "common.missingParam",
+                    "Missing parameter: method",
+                )
+                .param("param", "method")
+            })?;
+            let params = args["params"].clone();
+            return self.rpc_raw(&id, method, params).await;
+        }
+        let v = self.call(cmd, args).await?;
+        Ok(serde_json::to_string(&v)?)
+    }
+
     pub async fn call(self: &Arc<Self>, cmd: &str, args: Value) -> Result<Value> {
         let id = || -> Result<String> {
             args["id"]
@@ -1369,7 +1715,7 @@ impl ClientHub {
                 match h.kind {
                     HostKind::Ssh => {
                         let s = self.ssh_session(&h).await?;
-                        let p = deploy::detect(&s).await?;
+                        let p = deploy::detect_with_hint(&s, h.remote_os.as_deref()).await?;
                         json!(deploy::install_service(&s, &p).await?)
                     }
                     HostKind::Local => {
@@ -1572,6 +1918,68 @@ impl ClientHub {
                 .any(|h| h.id == host_id && h.kind == HostKind::Local)
     }
 
+    fn peer_proto(c: &HostConn) -> u32 {
+        let v = c.protocol_version.load(Ordering::SeqCst);
+        if v > 0 {
+            v
+        } else {
+            c.status
+                .lock()
+                .unwrap()
+                .get("hello")
+                .and_then(|h| h.get("protocol"))
+                .and_then(Value::as_u64)
+                .unwrap_or(yi_proto::PROTOCOL_VERSION as u64) as u32
+        }
+    }
+
+    async fn rpc_raw(&self, id: &str, method: &str, params: Value) -> Result<String> {
+        let c = self.conn(id);
+        let peer_proto = Self::peer_proto(&c);
+        if peer_proto >= 2 && method == "session.subscribe" {
+            let sid = params["sessionId"].as_str().map(str::to_string);
+            let since_seq = params["sinceSeq"].as_i64().unwrap_or(0);
+            let _sub_guard = match sid.as_deref() {
+                Some(s) => Some(c.sub_lock(s).lock_owned().await),
+                None => None,
+            };
+            let rpc = c
+                .rpc()
+                .filter(|r| !r.is_closed())
+                .ok_or_else(|| AppError::disconnected("host.notConnected", "Host is not connected"))?;
+            let (raw, mut cur, reset) = self.subscribe_raw(&c, &rpc, params, peer_proto).await?;
+            if let Some(sid) = sid {
+                let mut subs = c.subs.lock().unwrap();
+                let e = subs.entry(sid).or_insert(0);
+                if reset && cur > 0 {
+                    *e = cur;
+                } else {
+                    cur = cur.max(since_seq).max(*e);
+                    *e = cur;
+                }
+            }
+            return Ok(raw);
+        }
+        if peer_proto >= 2 && is_v2_raw_passthrough_method(method) {
+            let rpc = c
+                .rpc()
+                .filter(|r| !r.is_closed())
+                .ok_or_else(|| AppError::disconnected("host.notConnected", "Host is not connected"))?;
+            return match bulk_lane_for(method) {
+                Some(lane) => match self.bulk_rpc(&c, lane).await {
+                    Some(b) => match b.call_raw(method, params.clone()).await {
+                        Err(_) if b.is_closed() => rpc.call_raw(method, params).await,
+                        r => r,
+                    },
+                    None => rpc.call_raw(method, params).await,
+                },
+                None => rpc.call_raw(method, params).await,
+            };
+        }
+        let v = self.rpc(id, method, params).await?;
+        Ok(serde_json::to_string(&v)?)
+    }
+
     async fn rpc(&self, id: &str, method: &str, params: Value) -> Result<Value> {
         let c = self.conn(id);
         let sid = params["sessionId"].as_str().map(str::to_string);
@@ -1588,20 +1996,7 @@ impl ClientHub {
             .rpc()
             .filter(|r| !r.is_closed())
             .ok_or_else(|| AppError::disconnected("host.notConnected", "Host is not connected"))?;
-        let peer_proto = {
-            let v = c.protocol_version.load(Ordering::SeqCst);
-            if v > 0 {
-                v
-            } else {
-                c.status
-                    .lock()
-                    .unwrap()
-                    .get("hello")
-                    .and_then(|h| h.get("protocol"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(yi_proto::PROTOCOL_VERSION as u64) as u32
-            }
-        };
+        let peer_proto = Self::peer_proto(&c);
         // Compound v1 downgrade for `agents.detect`: query legacy `tools.detect` + `acp.agents`
         // and synthesize the unified v2 `Vec<AgentInfo>` array.
         if method == yi_proto::methods::AGENTS_DETECT && peer_proto < 2 {
@@ -1630,15 +2025,18 @@ impl ClientHub {
             (method, params)
         };
         let raw = match wire_method {
-            "session.subscribe" => self.subscribe(&c, &rpc, wire_params).await?,
-            m if BULK_METHODS.contains(&m) => match self.bulk_rpc(&c).await {
-                Some(b) => match b.call(wire_method, wire_params.clone()).await {
-                    // The bulk channel dropped on its own: the main channel still works
-                    Err(_) if b.is_closed() => rpc.call(wire_method, wire_params).await?,
-                    r => r?,
-                },
-                None => rpc.call(wire_method, wire_params).await?,
-            },
+            "session.subscribe" => self.subscribe(&c, &rpc, wire_params, peer_proto).await?,
+            m if bulk_lane_for(m).is_some() => {
+                let lane = bulk_lane_for(m).unwrap();
+                match self.bulk_rpc(&c, lane).await {
+                    Some(b) => match b.call(wire_method, wire_params.clone()).await {
+                        // The bulk channel dropped on its own: the main channel still works
+                        Err(_) if b.is_closed() => rpc.call(wire_method, wire_params).await?,
+                        r => r?,
+                    },
+                    None => rpc.call(wire_method, wire_params).await?,
+                }
+            }
             _ => rpc.call(wire_method, wire_params).await?,
         };
         let cached_acp = if matches!(
@@ -1649,7 +2047,8 @@ impl ClientHub {
         } else {
             None
         };
-        let mut r = crate::compat::normalize_response_with_context(method, raw, cached_acp.as_ref());
+        let mut r =
+            crate::compat::normalize_response_for_proto(method, raw, peer_proto, cached_acp.as_ref());
         match (method, sid) {
             ("session.subscribe", Some(sid)) => {
                 let mut cur = r["events"]
@@ -1710,72 +2109,316 @@ impl ClientHub {
         Ok(r)
     }
 
-    /// The bulk RPC channel (direct local IPC on Local hosts, extra SSH exec stream on SSH hosts), opened on first use.
-    async fn bulk_rpc(&self, c: &HostConn) -> Option<Arc<RpcConn>> {
-        let mut b = c.bulk.lock().await;
-        if let Some(r) = b.rpc.as_ref().filter(|r| !r.is_closed()) {
-            return Some(r.clone());
+    /// Obtain or lazily open the requested bulk RPC lane (direct local IPC on Local hosts,
+    /// dedicated SSH exec stream on SSH hosts). Concurrent callers on the same lane coalesce via the
+    /// per-lane open lock without holding `c.bulk` across network I/O; SSH channel-open failures are
+    /// negatively cached for `conn_id` so constrained `MaxSessions` servers fall back immediately.
+    async fn bulk_rpc(&self, c: &HostConn, lane: BulkLane) -> Option<Arc<RpcConn>> {
+        {
+            let b = c.bulk.lock().await;
+            if let Some(r) = b.slot(lane).as_ref().filter(|r| !r.is_closed()) {
+                return Some(r.clone());
+            }
+            if b.is_disabled(lane) || (!b.local && b.cmd.is_none()) {
+                return None;
+            }
         }
-        if let Some(stale) = b.rpc.take() {
-            stale.close();
-        }
-        if b.local {
-            let stream = tokio::time::timeout(Duration::from_secs(5), crate::localipc::connect())
-                .await
-                .ok()?
-                .ok()?;
+        let _open_guard = match lane {
+            BulkLane::Session => c.bulk_session_open.lock().await,
+            BulkLane::Io => c.bulk_io_open.lock().await,
+        };
+        let (conn_id, is_local, cmd) = {
+            let mut b = c.bulk.lock().await;
+            if let Some(r) = b.slot(lane).as_ref().filter(|r| !r.is_closed()) {
+                return Some(r.clone());
+            }
+            if let Some(stale) = b.slot_mut(lane).take() {
+                stale.close();
+            }
+            if b.is_disabled(lane) {
+                return None;
+            }
+            if !b.local && b.cmd.is_none() {
+                return None;
+            }
+            (b.conn_id, b.local, b.cmd.clone())
+        };
+
+        if is_local {
+            let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_secs(5), crate::localipc::connect()).await
+            else {
+                return None;
+            };
             let (r, w) = tokio::io::split(stream);
             let rpc = RpcConn::start(r, w, Arc::new(|_| {}));
-            b.rpc = Some(rpc.clone());
+            let mut b = c.bulk.lock().await;
+            if b.conn_id != conn_id || !b.local {
+                rpc.close();
+                return None;
+            }
+            *b.slot_mut(lane) = Some(rpc.clone());
             return Some(rpc);
         }
-        let cmd = b.cmd.clone()?;
+
+        let cmd = cmd?;
         let s = c.ssh_session().filter(|s| !s.is_closed())?;
-        let stream = s.exec_stream_timeout(&cmd, Duration::from_secs(15)).await.ok()?;
-        let (r, w) = tokio::io::split(stream);
-        // Notifications are already delivered on the main channel, and nothing subscribes here
-        let rpc = RpcConn::start(r, w, Arc::new(|_| {}));
-        b.rpc = Some(rpc.clone());
-        Some(rpc)
+        let opened = s.exec_stream_timeout(&cmd, Duration::from_secs(15)).await;
+        match opened {
+            Ok(stream) => {
+                let (r, w) = tokio::io::split(stream);
+                // Notifications are already delivered on the main channel, and nothing subscribes here
+                let rpc = RpcConn::start(r, w, Arc::new(|_| {}));
+                let mut b = c.bulk.lock().await;
+                if b.conn_id != conn_id {
+                    rpc.close();
+                    return None;
+                }
+                *b.slot_mut(lane) = Some(rpc.clone());
+                Some(rpc)
+            }
+            Err(_) => {
+                // If the underlying SSH session is still open, opening an extra channel failed
+                // (commonly sshd `MaxSessions`); cache the failure for this `conn_id` to avoid
+                // repeating 15s timeouts on every subsequent read.
+                if !s.is_closed() {
+                    let mut b = c.bulk.lock().await;
+                    if b.conn_id == conn_id {
+                        b.set_disabled(lane, true);
+                    }
+                }
+                None
+            }
+        }
     }
 
-    /// session.subscribe. For initial window loads (`sinceSeq == 0`) with a bulk channel, the subscription is made on
-    /// the main channel with only the newest event (registers it and fixes the cursor), and the backlog window up to
-    /// that event is fetched over the bulk channel with session.history. Incremental catch-up (`sinceSeq > 0`) calls
-    /// the main channel directly without locking or opening the bulk channel.
-    async fn subscribe(&self, c: &HostConn, rpc: &RpcConn, mut params: Value) -> Result<Value> {
+    /// `session.subscribe` returning `(raw_json, max_seq, reset)`.
+    /// - Incremental catch-up (`sinceSeq > 0`) or Local hosts: single RPC on the main channel with O(1)
+    ///   watermark extraction (zero parsing of `events`).
+    /// - Remote v2 hosts with `session_bulk`: concurrent `session.subscribe(tail: 0)` on main +
+    ///   `session.history(limit: tail)` on `session_bulk` (1 RTT), splicing the borrowed `[...]` events
+    ///   slice in one allocation when `hist_max == anchor`, and reconciling forward deltas / `/clear` /
+    ///   `rewind` skew cleanly.
+    /// - Legacy v1 hosts: serial `session.subscribe(tail: 1)` then `session.history`.
+    async fn subscribe_raw(
+        &self,
+        c: &HostConn,
+        rpc: &RpcConn,
+        mut params: Value,
+        peer_proto: u32,
+    ) -> Result<(String, i64, bool)> {
         let since = params["sinceSeq"].as_i64().unwrap_or(0);
         if since > 0 {
-            return rpc.call("session.subscribe", params).await;
+            let raw = rpc.call_raw("session.subscribe", params).await?;
+            return extract_subscribe_meta_async(raw).await;
         }
-        let Some(bulk) = self.bulk_rpc(c).await else {
-            return rpc.call("session.subscribe", params).await;
+        // Local IPC has sub-millisecond latency and no SSH flow-control window contention.
+        if c.bulk.lock().await.local {
+            let raw = rpc.call_raw("session.subscribe", params).await?;
+            return extract_subscribe_meta_async(raw).await;
+        }
+        let Some(bulk) = self.bulk_rpc(c, BulkLane::Session).await else {
+            let raw = rpc.call_raw("session.subscribe", params).await?;
+            return extract_subscribe_meta_async(raw).await;
         };
         let tail = params["tail"].as_u64().unwrap_or(200);
-        params["tail"] = json!(1);
-        let mut r = rpc.call("session.subscribe", params.clone()).await?;
-        // A window (rather than the events after sinceSeq) comes back for sinceSeq 0, or when the daemon reports a reset; older daemons have no `reset`
-        let window = since == 0 || r["reset"].as_bool() == Some(true);
-        let last = r["events"].as_array().and_then(|a| a.last()).and_then(|e| e["seq"].as_i64());
-        if let (true, true, Some(last)) = (window, r["hasMore"].as_bool() == Some(true), last) {
-            let hp = json!({"sessionId": params["sessionId"], "beforeSeq": last + 1, "limit": tail});
-            let mut h = match bulk.call("session.history", hp.clone()).await {
-                Err(_) if bulk.is_closed() => rpc.call("session.history", hp).await?,
-                h => h?,
-            };
-            r["events"] = h["events"].take();
-            r["hasMore"] = h["hasMore"].take();
+        if tail == 0 {
+            let raw = rpc.call_raw("session.subscribe", params).await?;
+            return extract_subscribe_meta_async(raw).await;
         }
-        Ok(r)
+        if peer_proto < 2 {
+            params["tail"] = json!(1);
+            let mut r = rpc.call("session.subscribe", params.clone()).await?;
+            // A window (rather than the events after sinceSeq) comes back for sinceSeq 0, or when the daemon reports a reset; older daemons have no `reset`
+            let window = since == 0 || r["reset"].as_bool() == Some(true);
+            let last = r["events"].as_array().and_then(|a| a.last()).and_then(|e| e["seq"].as_i64());
+            if let (true, true, Some(last)) = (window, r["hasMore"].as_bool() == Some(true), last) {
+                let hp = json!({"sessionId": params["sessionId"], "beforeSeq": last + 1, "limit": tail});
+                let mut h = match bulk.call("session.history", hp.clone()).await {
+                    Err(_) if bulk.is_closed() => rpc.call("session.history", hp).await?,
+                    h => h?,
+                };
+                r["events"] = h["events"].take();
+                r["hasMore"] = h["hasMore"].take();
+            }
+            let max_seq = r["events"]
+                .as_array()
+                .and_then(|a| a.iter().filter_map(|e| e["seq"].as_i64()).max())
+                .unwrap_or(0);
+            let reset = r["reset"].as_bool() == Some(true);
+            return Ok((serde_json::to_string(&r)?, max_seq, reset));
+        }
+
+        let sid_val = params["sessionId"].clone();
+        let mut sub_params = params;
+        sub_params["tail"] = json!(0);
+        let hist_params = json!({ "sessionId": sid_val, "limit": tail });
+        let (sub_res, hist_res) = tokio::join!(
+            rpc.call_raw("session.subscribe", sub_params),
+            bulk.call_raw("session.history", hist_params),
+        );
+        let sub_raw = sub_res?;
+        let mut sub: SubscribeRawEnvelope = serde_json::from_str(&sub_raw)?;
+        let sub_ev_max = raw_events_max_seq(&sub.events);
+        let info_last_seq = sub
+            .info
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<InfoLastSeqOnly>(raw.get()).ok())
+            .and_then(|i| i.last_seq);
+        let anchor_opt = match info_last_seq {
+            Some(ls) => Some(ls.max(sub_ev_max)),
+            None if sub_ev_max > 0 => Some(sub_ev_max),
+            None => None,
+        };
+        let mut sub_reset = sub.reset == Some(true);
+
+        // Session genuinely has no persisted events at all.
+        if sub.has_more == Some(false) && sub.events.is_empty() {
+            return Ok((sub_raw, 0, sub_reset));
+        }
+
+        // Fast zero-parse 1-RTT splice when concurrent `session.history` matches `anchor_opt`.
+        if let Ok(ref hist_raw) = hist_res {
+            if let Some((events_slice, has_more, hist_max)) = split_history_fast(hist_raw) {
+                if anchor_opt.is_none_or(|anchor| hist_max == anchor) {
+                    let merged = build_merged_subscribe_json(&sub, events_slice, has_more, hist_max);
+                    return Ok((merged, hist_max, sub_reset));
+                }
+            }
+        }
+
+        let mut refetch_anchor = anchor_opt.unwrap_or(0);
+        let mut merged = false;
+        let mut final_max = sub_ev_max;
+        if let Ok(hist_raw) = hist_res {
+            if let Ok(mut hist) = parse_json_offload::<HistoryRawEnvelope>(hist_raw).await {
+                let hist_max = raw_events_max_seq(&hist.events);
+                match anchor_opt {
+                    None => {
+                        sub.events = hist.events;
+                        sub.has_more = Some(hist.has_more);
+                        final_max = hist_max;
+                        merged = true;
+                    }
+                    Some(anchor) if hist_max == anchor => {
+                        sub.events = hist.events;
+                        sub.has_more = Some(hist.has_more);
+                        final_max = hist_max;
+                        merged = true;
+                    }
+                    Some(anchor)
+                        if hist_max > 0
+                            && hist_max < anchor
+                            && (anchor - hist_max) <= (tail as i64).min(64) =>
+                    {
+                        let delta_params = json!({ "sessionId": sid_val, "sinceSeq": hist_max });
+                        if let Ok(delta_raw) = rpc.call_raw("session.subscribe", delta_params).await {
+                            if let Ok(delta_env) = parse_json_offload::<SubscribeRawEnvelope>(delta_raw).await {
+                                let delta_max = raw_events_max_seq(&delta_env.events);
+                                let delta_info_last = delta_env
+                                    .info
+                                    .as_deref()
+                                    .and_then(|raw| serde_json::from_str::<InfoLastSeqOnly>(raw.get()).ok())
+                                    .and_then(|i| i.last_seq)
+                                    .unwrap_or(0);
+                                refetch_anchor = refetch_anchor.max(delta_max).max(delta_info_last);
+                                // Always synchronize session metadata from the newer `delta_env` (even when
+                                // `invalidated == true` and we refetch `events`), overwriting both `live` and
+                                // `terminal` whenever `info` is present so Structured<->Terminal switches never
+                                // leave stale mode-specific fields behind.
+                                if delta_env.info.is_some() {
+                                    sub.info = delta_env.info;
+                                    sub.live = delta_env.live;
+                                    sub.terminal = delta_env.terminal;
+                                } else {
+                                    if delta_env.live.is_some() {
+                                        sub.live = delta_env.live;
+                                    }
+                                    if delta_env.terminal.is_some() {
+                                        sub.terminal = delta_env.terminal;
+                                    }
+                                }
+                                if delta_env.server_now.is_some() {
+                                    sub.server_now = delta_env.server_now;
+                                }
+                                if delta_env.reset.is_some() {
+                                    sub.reset = delta_env.reset;
+                                    sub_reset = delta_env.reset == Some(true);
+                                }
+                                let mut invalidated = delta_env.reset == Some(true);
+                                let mut append = Vec::new();
+                                for ev in delta_env.events {
+                                    if let Ok(meta) = serde_json::from_str::<EventSeqKindOnly>(ev.get()) {
+                                        if matches!(meta.kind.as_str(), "cleared" | "rewound") {
+                                            invalidated = true;
+                                            break;
+                                        }
+                                        if meta.seq > hist_max {
+                                            append.push(ev);
+                                        }
+                                    }
+                                }
+                                if !invalidated {
+                                    hist.events.extend(append);
+                                    let tail_usize = tail as usize;
+                                    if hist.events.len() > tail_usize {
+                                        let drop_n = hist.events.len() - tail_usize;
+                                        hist.events.drain(..drop_n);
+                                        hist.has_more = true;
+                                    }
+                                    final_max = raw_events_max_seq(&hist.events);
+                                    sub.events = hist.events;
+                                    sub.has_more = Some(hist.has_more);
+                                    merged = true;
+                                }
+                            }
+                        }
+                    }
+                    // `hist_max > anchor` (concurrent /clear, rewind, or history raced ahead of subscribe),
+                    // or gap exceeded delta threshold: discard concurrent history and refetch anchored at `anchor + 1`.
+                    _ => {}
+                }
+            }
+        }
+
+        if !merged && (refetch_anchor > 0 || sub.has_more == Some(true)) {
+            let hp = if refetch_anchor > 0 {
+                json!({ "sessionId": sid_val, "beforeSeq": refetch_anchor + 1, "limit": tail })
+            } else {
+                json!({ "sessionId": sid_val, "limit": tail })
+            };
+            let h_raw = if bulk.is_closed() {
+                rpc.call_raw("session.history", hp).await?
+            } else {
+                match bulk.call_raw("session.history", hp.clone()).await {
+                    Err(_) if bulk.is_closed() => rpc.call_raw("session.history", hp).await?,
+                    r => r?,
+                }
+            };
+            if let Some((events_slice, has_more, hist_max)) = split_history_fast(&h_raw) {
+                let out = build_merged_subscribe_json(&sub, events_slice, has_more, hist_max);
+                return Ok((out, hist_max, sub_reset));
+            }
+            let h: HistoryRawEnvelope = parse_json_offload(h_raw).await?;
+            final_max = raw_events_max_seq(&h.events);
+            sub.events = h.events;
+            sub.has_more = Some(h.has_more);
+        }
+
+        let reset = sub.reset == Some(true);
+        Ok((serialize_subscribe_offload(sub).await?, final_max, reset))
+    }
+
+    async fn subscribe(&self, c: &HostConn, rpc: &RpcConn, params: Value, peer_proto: u32) -> Result<Value> {
+        let (raw, _, _) = self.subscribe_raw(c, rpc, params, peer_proto).await?;
+        Ok(serde_json::from_str(&raw)?)
     }
 
     async fn clear_bulk_if_unowned(c: &HostConn, target_conn_id: Option<u64>) {
         let mut b = c.bulk.lock().await;
         let matches_conn = target_conn_id.is_none_or(|cid| b.conn_id == 0 || b.conn_id == cid);
         if c.rpc.lock().unwrap().is_none() && matches_conn {
-            if let Some(brpc) = b.rpc.take() {
-                brpc.close();
-            }
+            b.close_all();
             *b = Bulk::default();
         }
     }
@@ -1788,9 +2431,7 @@ impl ClientHub {
         drop(ssh);
         {
             let mut b = c.bulk.lock().await;
-            if let Some(brpc) = b.rpc.take() {
-                brpc.close();
-            }
+            b.close_all();
             *b = Bulk::default();
         }
         if let Some(bound) = bound {
@@ -2636,6 +3277,21 @@ impl ClientHub {
             HostKind::Relay => {
                 tokio::spawn(self.clone().discover_proxies(id.to_string()));
             }
+            HostKind::Ssh => {
+                // Prewarm only the single session-history bulk channel in the background so the
+                // first session click doesn't pay SSH channel-open + `yi-agentd bridge` startup.
+                // `io_bulk` stays lazy to respect constrained sshd `MaxSessions`.
+                let me = self.clone();
+                let conn = c.clone();
+                let expected_rpc = rpc.clone();
+                tokio::spawn(async move {
+                    if !expected_rpc.is_closed()
+                        && conn.rpc().is_some_and(|cur| Arc::ptr_eq(&cur, &expected_rpc))
+                    {
+                        let _ = me.bulk_rpc(&conn, BulkLane::Session).await;
+                    }
+                });
+            }
             _ => {}
         }
         match self.evaluate_reconnect_upgrade(id, conn_id, config_ver, mismatch) {
@@ -3382,7 +4038,7 @@ impl ClientHub {
                 // Always open a dedicated SSH session for upgrades so SFTP traffic never contends with live RPC/bulk channels or hangs on a wedged main connection.
                 let s = self.ssh_session(&h).await?;
                 *upgrade_ssh_slot.lock().unwrap() = Some(s.clone());
-                let p = deploy::detect(&s).await?;
+                let p = deploy::detect_with_hint(&s, h.remote_os.as_deref()).await?;
                 let bin = deploy::local_binary(self.yi_agentd_dir.as_deref(), &p.os, &p.arch).ok_or_else(|| {
                     AppError::unsupported(
                         "upgrade.missingBundledBinary",
@@ -3614,16 +4270,103 @@ impl ClientHub {
         }
     }
 
-    async fn resubscribe_once(
+    async fn resubscribe_one(
         &self,
         id: &str,
         c: &HostConn,
         rpc: &Arc<RpcConn>,
+        sid: String,
+    ) -> Result<Option<(String, i64)>, ()> {
+        let _sub_guard = c.sub_lock(&sid).lock_owned().await;
+        if rpc.is_closed()
+            || !c.rpc().is_some_and(|cur| Arc::ptr_eq(&cur, rpc))
+            || !self.lifecycle.lock().unwrap().foreground
+            || self.is_attempt_aborted(c)
+        {
+            return Err(());
+        }
+        let Some(since) = c.subs.lock().unwrap().get(&sid).copied() else {
+            // Unsubscribed or removed while waiting: do not resurrect the subscription on the daemon.
+            return Ok(None);
+        };
+        let peer_proto = Self::peer_proto(c);
+        match self
+            .subscribe(c, rpc, json!({"sessionId": sid, "sinceSeq": since}), peer_proto)
+            .await
+        {
+            Ok(raw) => {
+                let mut r = crate::compat::normalize_response_for_proto(
+                    yi_proto::methods::SESSION_SUBSCRIBE,
+                    raw,
+                    peer_proto,
+                    None,
+                );
+                if let Some(max) = r["events"]
+                    .as_array()
+                    .and_then(|a| a.iter().filter_map(|e| e["seq"].as_i64()).max())
+                {
+                    if let Some(v) = c.subs.lock().unwrap().get_mut(&sid) {
+                        if r["reset"].as_bool() == Some(true) {
+                            *v = max;
+                        } else {
+                            *v = (*v).max(max).max(since);
+                        }
+                    }
+                }
+                r["sessionId"] = json!(sid);
+                r["sinceSeq"] = json!(since);
+                self.emit(json!({"type":"notification","hostId":id,
+                    "method":"session.backlog","params":r}));
+                Ok(None)
+            }
+            Err(e) => {
+                if error_code(&e) == Some(error_codes::NOT_FOUND)
+                    || error_detail(&e).is_some_and(|d| d.key == "session.notFound")
+                    || e.to_string().contains("Session not found")
+                {
+                    c.subs.lock().unwrap().remove(&sid);
+                    Ok(None)
+                } else if !rpc.is_closed() && error_code(&e) != Some(error_codes::DISCONNECTED) {
+                    Ok(Some((sid, since)))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    async fn resubscribe_once(
+        self: &Arc<Self>,
+        id: &str,
+        c: &Arc<HostConn>,
+        rpc: &Arc<RpcConn>,
         subs: Vec<(String, i64)>,
     ) -> Vec<(String, i64)> {
+        if subs.is_empty() {
+            return Vec::new();
+        }
+        let mut iter = subs.into_iter();
         let mut retry: Vec<(String, i64)> = Vec::new();
-        for (sid, _) in subs {
-            let _sub_guard = c.sub_lock(&sid).lock_owned().await;
+        // Recover the first session (sorted to the active session by `resubscribe`) first with full bandwidth.
+        if let Some((first_sid, _)) = iter.next() {
+            match self.resubscribe_one(id, c, rpc, first_sid).await {
+                Ok(Some(item)) => retry.push(item),
+                Ok(None) => {}
+                Err(()) => return Vec::new(),
+            }
+        }
+        let rest: Vec<(String, i64)> = iter.collect();
+        if rest.is_empty() {
+            return retry;
+        }
+        // Recover remaining background sessions with bounded concurrency (4) to cut multi-session reconnect RTTs.
+        let sem = Arc::new(Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for (sid, _) in rest {
+            let permit = match sem.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
             if rpc.is_closed()
                 || !c.rpc().is_some_and(|cur| Arc::ptr_eq(&cur, rpc))
                 || !self.lifecycle.lock().unwrap().foreground
@@ -3631,45 +4374,24 @@ impl ClientHub {
             {
                 return Vec::new();
             }
-            let Some(since) = c.subs.lock().unwrap().get(&sid).copied() else {
-                // Unsubscribed or removed while waiting: do not resurrect the subscription on the daemon.
-                continue;
-            };
-            match self
-                .subscribe(c, rpc, json!({"sessionId": sid, "sinceSeq": since}))
-                .await
-            {
-                Ok(raw) => {
-                    let mut r = crate::compat::normalize_response(yi_proto::methods::SESSION_SUBSCRIBE, raw);
-                    if let Some(max) = r["events"]
-                        .as_array()
-                        .and_then(|a| a.iter().filter_map(|e| e["seq"].as_i64()).max())
-                    {
-                        if let Some(v) = c.subs.lock().unwrap().get_mut(&sid) {
-                            if r["reset"].as_bool() == Some(true) {
-                                *v = max;
-                            } else {
-                                *v = (*v).max(max).max(since);
-                            }
-                        }
-                    }
-                    r["sessionId"] = json!(sid);
-                    r["sinceSeq"] = json!(since);
-                    self.emit(json!({"type":"notification","hostId":id,
-                        "method":"session.backlog","params":r}));
+            let me = self.clone();
+            let hid = id.to_string();
+            let conn = c.clone();
+            let r = rpc.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                me.resubscribe_one(&hid, &conn, &r, sid).await
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(Some(item))) => retry.push(item),
+                Ok(Ok(None)) => {}
+                Ok(Err(())) => {
+                    set.abort_all();
+                    return Vec::new();
                 }
-                Err(e) => {
-                    if error_code(&e) == Some(error_codes::NOT_FOUND)
-                        || error_detail(&e).is_some_and(|d| d.key == "session.notFound")
-                        || e.to_string().contains("Session not found")
-                    {
-                        c.subs.lock().unwrap().remove(&sid);
-                    } else if !rpc.is_closed()
-                        && error_code(&e) != Some(error_codes::DISCONNECTED)
-                    {
-                        retry.push((sid, since));
-                    }
-                }
+                Err(_) => {}
             }
         }
         retry
@@ -4120,7 +4842,7 @@ impl ClientHub {
                     }
                     // When sshd doesn't allow TCP forwarding, go through yi-agentd bridge
                     Err(_) => {
-                        let p = deploy::detect(&s).await?;
+                        let p = deploy::detect_with_hint(&s, h.remote_os.as_deref()).await?;
                         let st = s.exec_stream(&p.command("bridge")).await?;
                         let (r, w) = tokio::io::split(st);
                         handshake(Box::new(r), Box::new(w), &req, &h.name).await
@@ -4139,9 +4861,7 @@ impl ClientHub {
     async fn open_transport(&self, h: &HostConfig, c: &HostConn, conn_id: u64, config_ver: u64) -> Result<(BoxR, BoxW)> {
         {
             let mut b = c.bulk.lock().await;
-            if let Some(brpc) = b.rpc.take() {
-                brpc.close();
-            }
+            b.close_all();
             *b = Bulk {
                 conn_id,
                 ..Bulk::default()
@@ -4234,7 +4954,7 @@ impl ClientHub {
             HostKind::Ssh => {
                 *c.ssh.lock().unwrap() = None;
                 let s = self.ssh_session(h).await?;
-                let p = deploy::detect(&s).await?;
+                let p = deploy::detect_with_hint(&s, h.remote_os.as_deref()).await?;
                 if !p.yi_agentd_present {
                     let bin = deploy::local_binary(self.yi_agentd_dir.as_deref(), &p.os, &p.arch)
                         .ok_or_else(|| {
@@ -5994,6 +6714,7 @@ mod tests {
             cmd: None,
             local: true,
             rpc: Some(bulk1.clone()),
+            ..super::Bulk::default()
         };
         let bulk_guard = conn.bulk.lock().await;
         let td1 = tokio::spawn({
@@ -6025,6 +6746,7 @@ mod tests {
             cmd: None,
             local: true,
             rpc: Some(bulk2.clone()),
+            ..super::Bulk::default()
         };
         let mut bulk_guard2 = conn.bulk.lock().await;
         let td2 = tokio::spawn({
@@ -6049,6 +6771,7 @@ mod tests {
             cmd: None,
             local: true,
             rpc: Some(bulk3.clone()),
+            ..super::Bulk::default()
         };
         drop(bulk_guard2);
 
@@ -7424,6 +8147,7 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
             cmd: None,
             local: false,
             rpc: Some(bulk_rpc),
+            ..super::Bulk::default()
         };
 
         let seen_main = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
@@ -7799,5 +8523,464 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         // Even with an identical total size, a lower percentage triggers reset.
         assert!(super::should_report_upload_progress(&last_pct, &last_total, 200_000, 20_000_000));
         assert_eq!(last_pct.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn local_subscribe_uses_single_main_rpc_without_bulk_split() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new(dir.path().to_path_buf(), None, false, std::sync::Arc::new(|_| {}));
+        let conn = hub.conn("local");
+        conn.protocol_version.store(2, std::sync::atomic::Ordering::SeqCst);
+
+        let (main_c, main_s) = tokio::io::duplex(16384);
+        let (mr, mw) = tokio::io::split(main_c);
+        let main_rpc = crate::rpc::RpcConn::start(mr, mw, std::sync::Arc::new(|_| {}));
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc { conn_id: 1, config_ver: 0, rpc: main_rpc.clone() });
+
+        let (bulk_c, _bulk_s) = tokio::io::duplex(16384);
+        let (br, bw) = tokio::io::split(bulk_c);
+        let bulk_rpc = crate::rpc::RpcConn::start(br, bw, std::sync::Arc::new(|_| {}));
+        *conn.bulk.lock().await = super::Bulk {
+            conn_id: 1,
+            cmd: None,
+            local: true,
+            rpc: Some(bulk_rpc),
+            ..super::Bulk::default()
+        };
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let seen_srv = seen.clone();
+        let main_srv = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(main_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                seen_srv.lock().unwrap().push((req.method.clone(), req.params.clone()));
+                let resp = serde_json::json!({
+                    "id": req.id,
+                    "result": {
+                        "info": {"id": "s1", "lastSeq": 3, "agent": "claude", "tool": "claude"},
+                        "events": [
+                            {"seq": 1, "ts": 10, "kind": "user_message", "text": "a"},
+                            {"seq": 2, "ts": 20, "kind": "assistant_text", "id": "m1", "text": "b"},
+                            {"seq": 3, "ts": 30, "kind": "turn_end"}
+                        ],
+                        "hasMore": false
+                    }
+                });
+                sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                sw.flush().await.unwrap();
+            }
+        });
+
+        let raw = hub
+            .call_raw("rpc", serde_json::json!({"id": "local", "method": "session.subscribe", "params": {"sessionId": "s1", "sinceSeq": 0, "tail": 200}}))
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["events"].as_array().unwrap().len(), 3);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "session.subscribe");
+        assert_eq!(calls[0].1["tail"], 200);
+        assert_eq!(conn.subs.lock().unwrap().get("s1").copied(), Some(3));
+        main_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ssh_v2_concurrent_subscribe_fast_path_delta_and_rewind_skew() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        async fn run_case(
+            sub_last_seq: i64,
+            concurrent_hist_seqs: Vec<i64>,
+            delta_events: Vec<serde_json::Value>,
+            refetch_seqs: Vec<i64>,
+        ) -> (serde_json::Value, Vec<(String, serde_json::Value)>, Vec<(String, serde_json::Value)>) {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = super::ClientHub::new(dir.path().to_path_buf(), None, false, std::sync::Arc::new(|_| {}));
+            add_ssh_host(&hub, "ssh1", 22).await;
+            let conn = hub.conn("ssh1");
+            conn.protocol_version.store(2, std::sync::atomic::Ordering::SeqCst);
+
+            let (main_c, main_s) = tokio::io::duplex(32768);
+            let (mr, mw) = tokio::io::split(main_c);
+            let main_rpc = crate::rpc::RpcConn::start(mr, mw, std::sync::Arc::new(|_| {}));
+            *conn.rpc.lock().unwrap() = Some(super::BoundRpc { conn_id: 1, config_ver: 0, rpc: main_rpc.clone() });
+
+            let (bulk_c, bulk_s) = tokio::io::duplex(32768);
+            let (br, bw) = tokio::io::split(bulk_c);
+            let bulk_rpc = crate::rpc::RpcConn::start(br, bw, std::sync::Arc::new(|_| {}));
+            *conn.bulk.lock().await = super::Bulk {
+                conn_id: 1,
+                cmd: None,
+                local: false,
+                rpc: Some(bulk_rpc),
+                ..super::Bulk::default()
+            };
+
+            let main_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let bulk_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mc = main_calls.clone();
+            let bc = bulk_calls.clone();
+
+            let main_srv = tokio::spawn(async move {
+                let (sr, mut sw) = tokio::io::split(main_s);
+                let mut lines = tokio::io::BufReader::new(sr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                    mc.lock().unwrap().push((req.method.clone(), req.params.clone()));
+                    let result = if req.params["sinceSeq"].as_i64().unwrap_or(0) > 0 {
+                        serde_json::json!({
+                            "info": {"id": "s1", "lastSeq": sub_last_seq},
+                            "events": delta_events,
+                            "serverNow": 2000
+                        })
+                    } else {
+                        serde_json::json!({
+                            "info": {"id": "s1", "lastSeq": sub_last_seq},
+                            "events": [],
+                            "hasMore": sub_last_seq > 0,
+                            "serverNow": 1000
+                        })
+                    };
+                    let resp = serde_json::json!({"id": req.id, "result": result});
+                    sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    sw.flush().await.unwrap();
+                }
+            });
+
+            let bulk_srv = tokio::spawn(async move {
+                let (sr, mut sw) = tokio::io::split(bulk_s);
+                let mut lines = tokio::io::BufReader::new(sr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                    bc.lock().unwrap().push((req.method.clone(), req.params.clone()));
+                    let seqs = if req.params.get("beforeSeq").is_some() {
+                        &refetch_seqs
+                    } else {
+                        &concurrent_hist_seqs
+                    };
+                    let events: Vec<serde_json::Value> = seqs
+                        .iter()
+                        .map(|&s| serde_json::json!({"seq": s, "ts": s * 10, "kind": "user_message", "text": format!("m{s}")}))
+                        .collect();
+                    let resp = serde_json::json!({"id": req.id, "result": {"events": events, "hasMore": false}});
+                    sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    sw.flush().await.unwrap();
+                }
+            });
+
+            let raw = hub
+                .call_raw("rpc", serde_json::json!({"id": "ssh1", "method": "session.subscribe", "params": {"sessionId": "s1", "sinceSeq": 0, "tail": 200}}))
+                .await
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            main_rpc.close();
+            main_srv.abort();
+            bulk_srv.abort();
+            let m = main_calls.lock().unwrap().clone();
+            let b = bulk_calls.lock().unwrap().clone();
+            (parsed, m, b)
+        }
+
+        // Case A: exact match -> 1 RTT (1 subscribe(tail: 0) + 1 history(limit: 200), zero extra calls).
+        let (res_a, main_a, bulk_a) = run_case(5, vec![3, 4, 5], vec![], vec![]).await;
+        assert_eq!(main_a.len(), 1);
+        assert_eq!(main_a[0].1["tail"], 0);
+        assert_eq!(bulk_a.len(), 1);
+        assert!(bulk_a[0].1.get("beforeSeq").is_none());
+        let seqs_a: Vec<i64> = res_a["events"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs_a, vec![3, 4, 5]);
+
+        // Case B: forward delta (new event seq 6 arrived between concurrent history & subscribe).
+        let (res_b, main_b, bulk_b) = run_case(
+            6,
+            vec![3, 4, 5],
+            vec![serde_json::json!({"seq": 6, "ts": 60, "kind": "assistant_text", "id": "a6", "text": "hi"})],
+            vec![],
+        )
+        .await;
+        assert_eq!(main_b.len(), 2);
+        assert_eq!(main_b[1].1["sinceSeq"], 5);
+        assert_eq!(bulk_b.len(), 1);
+        let seqs_b: Vec<i64> = res_b["events"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs_b, vec![3, 4, 5, 6]);
+
+        // Case C: reverse skew (`hist_max 6 > anchor 4` from /clear or rewind) -> discards & refetches anchored at `beforeSeq: 5`.
+        let (res_c, _main_c, bulk_c) = run_case(4, vec![3, 4, 5, 6], vec![], vec![3, 4]).await;
+        assert_eq!(bulk_c.len(), 2);
+        assert_eq!(bulk_c[1].1["beforeSeq"], 5);
+        let seqs_c: Vec<i64> = res_c["events"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs_c, vec![3, 4]);
+
+        // Case D: forward delta contains `rewound` marker -> discards concurrent history, still refreshes
+        // metadata (`serverNow`) from the delta response, and refetches cleanly.
+        let (res_d, _main_d, bulk_d) = run_case(
+            7,
+            vec![1, 2, 3, 4, 5, 6],
+            vec![serde_json::json!({"seq": 7, "ts": 70, "kind": "rewound", "toSeq": 3, "turn": 1})],
+            vec![1, 2, 7],
+        )
+        .await;
+        assert_eq!(bulk_d.len(), 2);
+        assert_eq!(bulk_d[1].1["beforeSeq"], 8);
+        assert_eq!(res_d["serverNow"], 2000);
+        let seqs_d: Vec<i64> = res_d["events"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs_d, vec![1, 2, 7]);
+    }
+
+    #[tokio::test]
+    async fn ssh_v2_subscribe_syncs_mode_switch_on_delta_and_recovers_when_anchor_zero_bulk_fails() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        // 1. Mode switch (Structured -> Terminal) + delta invalidation updates `info`, clears `live`, sets `terminal`,
+        //    and includes `delta_env.info.lastSeq` in `refetch_anchor`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = super::ClientHub::new(dir.path().to_path_buf(), None, false, std::sync::Arc::new(|_| {}));
+            add_ssh_host(&hub, "ssh-mode", 22).await;
+            let conn = hub.conn("ssh-mode");
+            conn.protocol_version.store(2, std::sync::atomic::Ordering::SeqCst);
+
+            let (main_c, main_s) = tokio::io::duplex(32768);
+            let (mr, mw) = tokio::io::split(main_c);
+            let main_rpc = crate::rpc::RpcConn::start(mr, mw, std::sync::Arc::new(|_| {}));
+            *conn.rpc.lock().unwrap() = Some(super::BoundRpc { conn_id: 1, config_ver: 0, rpc: main_rpc.clone() });
+
+            let (bulk_c, bulk_s) = tokio::io::duplex(32768);
+            let (br, bw) = tokio::io::split(bulk_c);
+            let bulk_rpc = crate::rpc::RpcConn::start(br, bw, std::sync::Arc::new(|_| {}));
+            *conn.bulk.lock().await = super::Bulk {
+                conn_id: 1,
+                cmd: None,
+                local: false,
+                rpc: Some(bulk_rpc),
+                ..super::Bulk::default()
+            };
+
+            let bulk_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let bc = bulk_calls.clone();
+
+            let main_srv = tokio::spawn(async move {
+                let (sr, mut sw) = tokio::io::split(main_s);
+                let mut lines = tokio::io::BufReader::new(sr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                    let result = if req.params["sinceSeq"].as_i64().unwrap_or(0) > 0 {
+                        serde_json::json!({
+                            "info": {"id": "s1", "mode": "terminal", "lastSeq": 9},
+                            "events": [{"seq": 7, "ts": 70, "kind": "cleared"}],
+                            "serverNow": 2222,
+                            "terminal": "dGVybQ=="
+                        })
+                    } else {
+                        serde_json::json!({
+                            "info": {"id": "s1", "mode": "structured", "lastSeq": 7},
+                            "events": [],
+                            "hasMore": true,
+                            "serverNow": 1111,
+                            "live": {"text": "stale"}
+                        })
+                    };
+                    let resp = serde_json::json!({"id": req.id, "result": result});
+                    sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    sw.flush().await.unwrap();
+                }
+            });
+
+            let bulk_srv = tokio::spawn(async move {
+                let (sr, mut sw) = tokio::io::split(bulk_s);
+                let mut lines = tokio::io::BufReader::new(sr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                    bc.lock().unwrap().push(req.params.clone());
+                    let resp = if req.params.get("beforeSeq").is_some() {
+                        serde_json::json!({"id": req.id, "result": {"events": [{"seq": 9, "ts": 90, "kind": "user_message", "text": "after"}], "hasMore": false, "maxSeq": 9}})
+                    } else {
+                        serde_json::json!({"id": req.id, "result": {"events": [{"seq": 5, "ts": 50, "kind": "user_message", "text": "old"}], "hasMore": false, "maxSeq": 5}})
+                    };
+                    sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    sw.flush().await.unwrap();
+                }
+            });
+
+            let raw = hub
+                .call_raw("rpc", serde_json::json!({"id": "ssh-mode", "method": "session.subscribe", "params": {"sessionId": "s1", "sinceSeq": 0, "tail": 200}}))
+                .await
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            main_rpc.close();
+            main_srv.abort();
+            bulk_srv.abort();
+
+            let b = bulk_calls.lock().unwrap().clone();
+            assert_eq!(b.len(), 2);
+            // `delta_env.info.lastSeq` (9) must advance `refetch_anchor` so `beforeSeq` is 10.
+            assert_eq!(b[1]["beforeSeq"], 10);
+            assert_eq!(parsed["info"]["mode"], "terminal");
+            assert_eq!(parsed["serverNow"], 2222);
+            assert_eq!(parsed["terminal"], "dGVybQ==");
+            assert!(parsed.get("live").is_none());
+            assert_eq!(parsed["events"][0]["seq"], 9);
+        }
+
+        // 2. When `info.lastSeq` is missing (anchor == 0), `hasMore == true`, and concurrent bulk history
+        //    drops, `subscribe_raw` must fall back to refetching `session.history` without `beforeSeq` on main.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = super::ClientHub::new(dir.path().to_path_buf(), None, false, std::sync::Arc::new(|_| {}));
+            add_ssh_host(&hub, "ssh-zero", 22).await;
+            let conn = hub.conn("ssh-zero");
+            conn.protocol_version.store(2, std::sync::atomic::Ordering::SeqCst);
+
+            let (main_c, main_s) = tokio::io::duplex(32768);
+            let (mr, mw) = tokio::io::split(main_c);
+            let main_rpc = crate::rpc::RpcConn::start(mr, mw, std::sync::Arc::new(|_| {}));
+            *conn.rpc.lock().unwrap() = Some(super::BoundRpc { conn_id: 1, config_ver: 0, rpc: main_rpc.clone() });
+
+            let (bulk_c, bulk_s) = tokio::io::duplex(4096);
+            let (br, bw) = tokio::io::split(bulk_c);
+            let bulk_rpc = crate::rpc::RpcConn::start(br, bw, std::sync::Arc::new(|_| {}));
+            *conn.bulk.lock().await = super::Bulk {
+                conn_id: 1,
+                cmd: None,
+                local: false,
+                rpc: Some(bulk_rpc),
+                ..super::Bulk::default()
+            };
+
+            let main_srv = tokio::spawn(async move {
+                let (sr, mut sw) = tokio::io::split(main_s);
+                let mut lines = tokio::io::BufReader::new(sr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                    let result = if req.method == "session.subscribe" {
+                        serde_json::json!({
+                            "info": {"id": "s1"},
+                            "events": [],
+                            "hasMore": true,
+                            "serverNow": 3000
+                        })
+                    } else {
+                        assert_eq!(req.method, "session.history");
+                        assert!(req.params.get("beforeSeq").is_none());
+                        serde_json::json!({
+                            "events": [{"seq": 12, "ts": 120, "kind": "user_message", "text": "recovered"}],
+                            "hasMore": false,
+                            "maxSeq": 12
+                        })
+                    };
+                    let resp = serde_json::json!({"id": req.id, "result": result});
+                    sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    sw.flush().await.unwrap();
+                }
+            });
+
+            // Drop bulk server immediately so the concurrent `session.history` call fails with disconnect.
+            drop(bulk_s);
+
+            let raw = hub
+                .call_raw("rpc", serde_json::json!({"id": "ssh-zero", "method": "session.subscribe", "params": {"sessionId": "s1", "sinceSeq": 0, "tail": 200}}))
+                .await
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            main_rpc.close();
+            main_srv.abort();
+
+            assert_eq!(parsed["events"][0]["seq"], 12);
+            assert_eq!(parsed["events"][0]["text"], "recovered");
+            assert_eq!(parsed["hasMore"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_lane_negative_cache_falls_back_to_main_immediately() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new(dir.path().to_path_buf(), None, false, std::sync::Arc::new(|_| {}));
+        add_ssh_host(&hub, "ssh-max", 22).await;
+        let conn = hub.conn("ssh-max");
+        conn.protocol_version.store(2, std::sync::atomic::Ordering::SeqCst);
+
+        let (main_c, main_s) = tokio::io::duplex(16384);
+        let (mr, mw) = tokio::io::split(main_c);
+        let main_rpc = crate::rpc::RpcConn::start(mr, mw, std::sync::Arc::new(|_| {}));
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc { conn_id: 1, config_ver: 0, rpc: main_rpc.clone() });
+        *conn.bulk.lock().await = super::Bulk {
+            conn_id: 1,
+            cmd: Some("exec yi-agentd bridge".into()),
+            local: false,
+            rpc: None,
+            io_rpc: None,
+            session_disabled: true,
+            io_disabled: true,
+        };
+
+        let main_srv = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(main_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                let resp = serde_json::json!({"id": req.id, "result": {"events": [], "hasMore": false}});
+                sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                sw.flush().await.unwrap();
+            }
+        });
+
+        assert!(hub.bulk_rpc(&conn, super::BulkLane::Session).await.is_none());
+        assert!(hub.bulk_rpc(&conn, super::BulkLane::Io).await.is_none());
+        let raw = hub
+            .call_raw("rpc", serde_json::json!({"id": "ssh-max", "method": "session.history", "params": {"sessionId": "s1"}}))
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["hasMore"], false);
+        main_srv.await.unwrap();
+    }
+
+    #[test]
+    fn fast_subscribe_and_history_helpers_handle_utf8_boundaries() {
+        let utf8 = "\u{4e2d}\u{6587}\u{6d4b}\u{8bd5}\u{1f680}".repeat(30);
+        // History payload with multi-byte UTF-8 right across the 64-byte tail window.
+        let hist = format!(
+            "{{\"events\":[{{\"seq\":41,\"ts\":1,\"kind\":\"assistant_text\",\"text\":\"{utf8}\"}}],\"hasMore\":true,\"maxSeq\":41}}"
+        );
+        let (events_slice, has_more, max_seq) =
+            super::split_history_fast(&hist).expect("split_history_fast should match");
+        assert!(has_more);
+        assert_eq!(max_seq, 41);
+        let parsed_events: serde_json::Value = serde_json::from_str(events_slice).unwrap();
+        assert_eq!(parsed_events[0]["text"].as_str(), Some(utf8.as_str()));
+
+        // Subscribe payload with multi-byte UTF-8 right across the 48/128-byte tail windows.
+        let sub_raw = format!(
+            "{{\"info\":{{\"id\":\"s1\",\"lastSeq\":41}},\"events\":[],\"hasMore\":true,\"serverNow\":123,\"live\":{{\"text\":\"{utf8}\"}},\"maxSeq\":41}}"
+        );
+        assert_eq!(super::try_extract_subscribe_tail_meta(&sub_raw), Some((41, false)));
+
+        let sub_env: super::SubscribeRawEnvelope = serde_json::from_str(&sub_raw).unwrap();
+        let merged = super::build_merged_subscribe_json(&sub_env, events_slice, has_more, max_seq);
+        let merged_val: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(merged_val["events"][0]["seq"], 41);
+        assert_eq!(merged_val["hasMore"], true);
+        assert_eq!(merged_val["maxSeq"], 41);
+        assert_eq!(merged_val["live"]["text"].as_str(), Some(utf8.as_str()));
+
+        // Nested `"reset":true` inside an event body near the tail must NOT false-positive top-level `reset`.
+        let nested_reset = r#"{"info":{"id":"s1"},"events":[{"seq":9,"ts":1,"kind":"tool_call","input":{"reset":true}}],"serverNow":1,"live":{},"maxSeq":9}"#;
+        assert_eq!(super::try_extract_subscribe_tail_meta(nested_reset), Some((9, false)));
+
+        // Top-level `reset: true` emitted by `build_merged_subscribe_json` must be detected even when `live` > 256 bytes.
+        let reset_sub_raw = format!(
+            "{{\"info\":{{\"id\":\"s1\"}},\"events\":[],\"reset\":true,\"serverNow\":123,\"live\":{{\"text\":\"{}\"}},\"maxSeq\":41}}",
+            "a".repeat(512)
+        );
+        let reset_sub_env: super::SubscribeRawEnvelope = serde_json::from_str(&reset_sub_raw).unwrap();
+        let merged_reset = super::build_merged_subscribe_json(&reset_sub_env, events_slice, false, 41);
+        assert_eq!(super::try_extract_subscribe_tail_meta(&merged_reset), Some((41, true)));
     }
 }

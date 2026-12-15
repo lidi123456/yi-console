@@ -179,11 +179,14 @@ enum HubBackend {
 }
 
 impl HubBackend {
-    async fn call(&self, cmd: &str, args: Value) -> Result<Value, HubCallError> {
+    async fn call_raw(&self, cmd: &str, args: Value) -> Result<String, HubCallError> {
         let res = match self {
-            Self::Local(h) => h.call(cmd, args).await,
+            Self::Local(h) => h.call_raw(cmd, args).await,
             #[cfg(target_os = "android")]
-            Self::Proxy(p) => p.call(cmd, args).await,
+            Self::Proxy(p) => p
+                .call(cmd, args)
+                .await
+                .and_then(|v| Ok(serde_json::to_string(&v)?)),
         };
         res.map_err(|e| HubCallError {
             message: format!("{e:#}"),
@@ -245,9 +248,13 @@ impl From<String> for HubCallError {
 }
 
 #[tauri::command]
-async fn hub_call(hub: State<'_, Hub>, cmd: String, args: Value) -> Result<Value, HubCallError> {
+async fn hub_call(
+    hub: State<'_, Hub>,
+    cmd: String,
+    args: Value,
+) -> Result<tauri::ipc::Response, HubCallError> {
     let hub = hub.0.clone();
-    hub.call(&cmd, args).await
+    Ok(tauri::ipc::Response::new(hub.call_raw(&cmd, args).await?))
 }
 
 /// Open the native OS folder picker (used to mount local Markdown / Obsidian vaults); returns null on cancel

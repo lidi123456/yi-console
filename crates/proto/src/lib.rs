@@ -1546,6 +1546,42 @@ pub struct BotInteractionOption {
 }
 
 impl EventBody {
+    /// Wire `"kind"` discriminator matching `#[serde(tag = "kind", rename_all = "snake_case")]`.
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            EventBody::UserMessage { .. } => "user_message",
+            EventBody::AssistantText { .. } => "assistant_text",
+            EventBody::AsyncQuestion { .. } => "async_question",
+            EventBody::AssistantDelta { .. } => "assistant_delta",
+            EventBody::Thinking { .. } => "thinking",
+            EventBody::ThinkingDelta { .. } => "thinking_delta",
+            EventBody::ComputerUse { .. } => "computer_use",
+            EventBody::BrowserUse { .. } => "browser_use",
+            EventBody::Memory { .. } => "memory",
+            EventBody::ConsoleAction { .. } => "console_action",
+            EventBody::ToolCall { .. } => "tool_call",
+            EventBody::ToolResult { .. } => "tool_result",
+            EventBody::PermissionRequest { .. } => "permission_request",
+            EventBody::PermissionResolved { .. } => "permission_resolved",
+            EventBody::Plan { .. } => "plan",
+            EventBody::Status { .. } => "status",
+            EventBody::TurnEnd { .. } => "turn_end",
+            EventBody::Usage { .. } => "usage",
+            EventBody::Error { .. } => "error",
+            EventBody::System { .. } => "system",
+            EventBody::Compact { .. } => "compact",
+            EventBody::RateLimit { .. } => "rate_limit",
+            EventBody::Interrupted { .. } => "interrupted",
+            EventBody::Handoff(_) => "handoff",
+            EventBody::Cleared {} => "cleared",
+            EventBody::Rewound { .. } => "rewound",
+            EventBody::AccountSwitched { .. } => "account_switched",
+            EventBody::ConnectorOffer { .. } => "connector_offer",
+            EventBody::BotMemoryReceipt { .. } => "bot_memory_receipt",
+            EventBody::BotInteraction { .. } => "bot_interaction",
+        }
+    }
+
     pub fn is_ephemeral(&self) -> bool {
         matches!(self, EventBody::AssistantDelta { .. } | EventBody::ThinkingDelta { .. })
     }
@@ -3703,6 +3739,53 @@ mod tests {
             "sessionId": "s-bad", "agent": "BAD!ID", "to": true
         });
         assert!(serde_json::from_value::<Event>(invalid).is_err());
+    }
+
+    #[test]
+    fn event_body_kind_str_matches_serde_tag() {
+        let samples = vec![
+            EventBody::UserMessage { text: "hi".into(), images: vec![], origin: None },
+            EventBody::AssistantText { id: "a".into(), text: "ok".into() },
+            EventBody::AsyncQuestion { id: "q".into(), questions: vec![] },
+            EventBody::assistant_delta("a", "d"),
+            EventBody::Thinking { id: "t".into(), text: "hmm".into() },
+            EventBody::thinking_delta("t", "d"),
+            EventBody::ComputerUse { action_id: "1".into(), tool: "click".into(), status: "ok".into(), message: "".into(), duration_ms: 1, images: vec![] },
+            EventBody::BrowserUse { action_id: "1".into(), tool: "open".into(), status: "ok".into(), message: "".into(), duration_ms: 1, url: "".into(), images: vec![] },
+            EventBody::Memory { action: "saved".into(), scope: MemoryScope::Global, project_key: None, project_name: None, id: "m".into(), title: "t".into(), description: "".into(), mode: MemoryMode::OnDemand, undo_id: None, pending_id: None },
+            EventBody::ConsoleAction { confirm_id: "c".into(), status: "pending".into(), domain: "d".into(), action: "a".into(), summary: "s".into(), args: Value::Null, result_summary: None, result_detail: None },
+            EventBody::ToolCall { id: "1".into(), name: "Bash".into(), title: "ls".into(), input: Value::Null, diffs: vec![] },
+            EventBody::ToolResult { id: "1".into(), output: "ok".into(), is_error: false },
+            EventBody::PermissionRequest { request_id: "r".into(), tool_name: "Bash".into(), title: "ls".into(), title_detail: None, input: Value::Null, options: vec![], questions: vec![] },
+            EventBody::PermissionResolved { request_id: "r".into(), option_id: "allow".into(), answers: vec![] },
+            EventBody::Plan { entries: vec![], session_scoped: false },
+            EventBody::Status { status: SessionStatus::Idle, message: None, detail: None },
+            EventBody::TurnEnd { stop_reason: None, model: None },
+            EventBody::Usage { usage: Usage::default() },
+            EventBody::error("boom"),
+            EventBody::system("note"),
+            EventBody::Compact { phase: "done".into(), trigger: None, pre_tokens: None, post_tokens: None, duration_ms: None },
+            EventBody::RateLimit { phase: "hit".into(), resets_at: None, limit: None, resume_at: None, reason: None },
+            EventBody::Interrupted { reason: "restart".into() },
+            EventBody::handoff("s1", AgentId::builtin(agent_ids::CLAUDE), true),
+            EventBody::Cleared {},
+            EventBody::Rewound { to_seq: 1, turn: 1, files_restored: false, undo_ref: None },
+            EventBody::AccountSwitched { from_id: None, from_label: None, to_id: "a".into(), to_label: "A".into(), reason: "manual".into(), context_carried: "fresh".into() },
+            EventBody::ConnectorOffer { offer_id: "o".into(), bot_id: "b".into(), app: "feishu".into(), manifest_id: None, title: None, reason: None },
+            EventBody::BotMemoryReceipt { bot_id: "b".into(), action: "saved".into(), summary: "s".into(), undo_id: None, added: None, removed: None, merged: None, archived: None },
+            EventBody::BotInteraction {
+                interaction_id: "i".into(), bot_id: "b".into(), task_id: None, interaction_kind: "reply".into(),
+                state: "pending".into(), title: "t".into(), summary: "s".into(), details: None, draft_text: None,
+                meta: None, options: vec![], allow_edit: false, allow_always: false, created_at: None,
+                expires_at: None, decision: None, option_id: None, edited_text: None, comment: None,
+                resolved_by: None, result: None, resolved_at: None,
+            },
+        ];
+        assert_eq!(samples.len(), 30);
+        for body in samples {
+            let v = serde_json::to_value(&body).unwrap();
+            assert_eq!(v["kind"].as_str(), Some(body.kind_str()));
+        }
     }
 
     #[test]

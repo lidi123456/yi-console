@@ -442,7 +442,7 @@ export function fitTable(table: HTMLTableElement, availW: number, hostRoot: HTML
 }
 
 /** Wrap tables in `.md-table-wrap > .md-table-scroll` with floating Expand + Copy actions and fit column widths */
-export function enhanceTables(root: HTMLElement, copiedUntil?: Map<string, number>, withActions = true) {
+export function enhanceTables(root: HTMLElement, copiedUntil?: Map<string, number>, withActions = true, fit = true) {
   const now = Date.now();
   let tableIdx = 0;
   for (const table of Array.from(root.querySelectorAll<HTMLTableElement>('table'))) {
@@ -481,7 +481,7 @@ export function enhanceTables(root: HTMLElement, copiedUntil?: Map<string, numbe
       }
     }
   }
-  fitTables(root);
+  if (fit) fitTables(root);
 }
 
 /** Recompute adaptive widths and scroll hints for every enhanced table in `root` */

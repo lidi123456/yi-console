@@ -305,7 +305,7 @@ export function getHostClockOffset(hostId: string | undefined): number | undefin
 }
 
 /** Max recently visited inactive sessions kept warm in `sessionData` before LRU eviction. */
-const MAX_INACTIVE_SESSIONS = 8;
+const MAX_INACTIVE_SESSIONS = 16;
 /** Grace period before unsubscribing an unmounted session so quick switches / StrictMode don't thrash. */
 const INACTIVE_UNSUBSCRIBE_DELAY_MS = 5_000;
 /** Max buffered events retained on an inactive cached session after it unsubscribes. */
@@ -878,7 +878,7 @@ export async function loadUserMessages(hostId: string, sid: string, force = fals
     d.userMessages = mergeUserMessages(d.userMessages, r.items ?? [], d.clearSeq);
     d.userMessagesLoaded = true;
     d.userMessagesUnsupported = false;
-    if (d.loaded) schedulePersistSessionCache(hostId, sid, true);
+    if (d.loaded) schedulePersistSessionCache(hostId, sid, false);
   } catch (e) {
     if (isUnknownMethod(e)) {
       d.userMessagesUnsupported = true;
@@ -1015,7 +1015,8 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     } else {
       loadUserMessages(hostId, sid).catch(() => {});
     }
-    schedulePersistSessionCache(hostId, sid, true);
+    // Debounce disk-cache persistence after initial load so first-frame rendering isn't competing with a large IPC write.
+    schedulePersistSessionCache(hostId, sid, false);
   } catch (err) {
     if (sessionData.get(key) === d) {
       d.pendingLiveDeltas = [];
@@ -1129,7 +1130,7 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
       if (nextBo) staleBackoff.set(key, nextBo);
       else staleBackoff.delete(key);
       if (snap.changed || clearHistoryBeforeApply) {
-        schedulePersistSessionCache(hostId, sid, true);
+        schedulePersistSessionCache(hostId, sid, false);
       }
     } catch (err) {
       if (sessionData.get(key) === d) {
