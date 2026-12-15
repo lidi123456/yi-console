@@ -1,1 +1,1 @@
-yi-agentd builds for every platform (`yi-agentd-<os>-<arch>[.exe].gz`, or uncompressed `yi-agentd-<os>-<arch>[.exe]` in local dev builds), used for automatic deployment to SSH hosts; filled in by CI, not checked in.
+yi-agentd builds for every platform (`yi-agentd-<os>-<arch>[.exe]`, with `.gz` also supported by `yi-client`), used for automatic deployment to SSH hosts; filled in by CI, not checked in. Kept uncompressed in installer bundles so outer LZMA/DMG/AppImage/deb/rpm compression and NSIS sidecar deduplication stay optimal while SSH deploys compress on the fly.

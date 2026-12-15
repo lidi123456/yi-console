@@ -5335,30 +5335,34 @@ fn bundled_yi_agentd_from(yi_agentd_dir: Option<&std::path::Path>) -> Result<Pat
         "macos" => "macos",
         o => o,
     };
-    let mut cands = vec![];
     if let Ok(p) = std::env::var("YI_CONSOLE_AGENTD") {
-        cands.push(PathBuf::from(p));
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Ok(p);
+        }
     }
     if let Some(d) = yi_agentd_dir {
-        cands.push(d.join(exe));
-        cands.push(d.join(format!("{exe}.gz")));
+        if let Some(p) = deploy::pick_newest_in_dir(d, exe) {
+            return Ok(p);
+        }
     }
     if let Ok(me) = std::env::current_exe() {
         if let Some(d) = me.parent() {
-            cands.push(d.join(exe));
+            let p = d.join(exe);
+            if p.is_file() {
+                return Ok(p);
+            }
         }
     }
     if let Some(p) = deploy::local_binary(yi_agentd_dir, os, std::env::consts::ARCH) {
-        cands.push(p);
+        return Ok(p);
     }
-    cands.into_iter().find(|p| p.is_file()).ok_or_else(|| {
-        AppError::coded(
-            error_codes::NOT_FOUND,
-            "deploy.localBinaryNotFound",
-            "Local yi-agentd binary not found (you can set the YI_CONSOLE_AGENTD environment variable)",
-        )
-        .into()
-    })
+    Err(AppError::coded(
+        error_codes::NOT_FOUND,
+        "deploy.localBinaryNotFound",
+        "Local yi-agentd binary not found (you can set the YI_CONSOLE_AGENTD environment variable)",
+    )
+    .into())
 }
 
 #[derive(Debug)]

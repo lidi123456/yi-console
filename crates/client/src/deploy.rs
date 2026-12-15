@@ -210,26 +210,49 @@ pub async fn detect_with_hint(s: &SshSession, os_hint: Option<&str>) -> Result<P
     .into())
 }
 
+/// Pick `<dir>/<name>` or `<dir>/<name>.gz` when present.
+///
+/// If both exist in the same directory (for example after an in-place upgrade that switched
+/// packaging format without removing stale files), prefer whichever has the newer modification
+/// time so an older leftover binary never shadows a newly installed one. Ties prefer the
+/// uncompressed binary to avoid redundant local decompression.
+pub(crate) fn pick_newest_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    let raw = dir.join(name);
+    let gz = dir.join(format!("{name}.gz"));
+    match (raw.is_file(), gz.is_file()) {
+        (true, false) => Some(raw),
+        (false, true) => Some(gz),
+        (false, false) => None,
+        (true, true) => {
+            let raw_mtime = std::fs::metadata(&raw).and_then(|m| m.modified()).ok();
+            let gz_mtime = std::fs::metadata(&gz).and_then(|m| m.modified()).ok();
+            match (raw_mtime, gz_mtime) {
+                (Some(r), Some(g)) if g > r => Some(gz),
+                (None, Some(_)) => Some(gz),
+                _ => Some(raw),
+            }
+        }
+    }
+}
+
 /// yi-agentd binaries shipped with the client:
-/// `<dir>/yi-agentd-<os>-<arch>[.exe]` (uncompressed, e.g. dev builds) or
-/// `<dir>/yi-agentd-<os>-<arch>[.exe].gz` (gzip-compressed, shipped in release installers).
+/// `<dir>/yi-agentd-<os>-<arch>[.exe]` (or `<dir>/yi-agentd-<os>-<arch>[.exe].gz`).
 pub fn local_binary(dir: Option<&Path>, os: &str, arch: &str) -> Option<PathBuf> {
     let name = format!(
         "yi-agentd-{os}-{arch}{}",
         if os == "windows" { ".exe" } else { "" }
     );
-    let gz_name = format!("{name}.gz");
-    let mut cands = vec![];
     if let Some(d) = dir {
-        cands.push(d.join(&name));
-        cands.push(d.join(&gz_name));
+        if let Some(p) = pick_newest_in_dir(d, &name) {
+            return Some(p);
+        }
     }
     if let Ok(d) = std::env::var("YI_CONSOLE_AGENTD_DIR") {
-        let d = PathBuf::from(d);
-        cands.push(d.join(&name));
-        cands.push(d.join(&gz_name));
+        if let Some(p) = pick_newest_in_dir(&PathBuf::from(d), &name) {
+            return Some(p);
+        }
     }
-    cands.into_iter().find(|p| p.is_file())
+    None
 }
 
 enum UploadPayload {
@@ -613,7 +636,9 @@ mod tests {
     }
 
     #[test]
-    fn local_binary_finds_gzip_and_prefers_raw_when_both_exist() {
+    fn local_binary_picks_newer_when_raw_and_gzip_coexist() {
+        use std::time::{Duration, SystemTime};
+
         let tmp = tempfile::tempdir().unwrap();
         let gz_path = tmp.path().join("yi-agentd-linux-x86_64.gz");
         std::fs::write(&gz_path, b"gz").unwrap();
@@ -622,8 +647,30 @@ mod tests {
             Some(gz_path.clone())
         );
 
+        let now = SystemTime::now();
+        let older = now - Duration::from_secs(120);
+        let newer = now - Duration::from_secs(10);
+
+        // Stale uncompressed binary + newer .gz (e.g. upgrading from raw installer to .gz installer)
         let raw_path = tmp.path().join("yi-agentd-linux-x86_64");
-        std::fs::write(&raw_path, b"raw").unwrap();
+        std::fs::write(&raw_path, b"raw-old").unwrap();
+        std::fs::File::options().write(true).open(&raw_path).unwrap().set_modified(older).unwrap();
+        std::fs::File::options().write(true).open(&gz_path).unwrap().set_modified(newer).unwrap();
+        assert_eq!(
+            local_binary(Some(tmp.path()), "linux", "x86_64"),
+            Some(gz_path.clone())
+        );
+
+        // Newer uncompressed binary + stale .gz (e.g. upgrading from .gz build back to raw installer)
+        std::fs::File::options().write(true).open(&gz_path).unwrap().set_modified(older).unwrap();
+        std::fs::File::options().write(true).open(&raw_path).unwrap().set_modified(newer).unwrap();
+        assert_eq!(
+            local_binary(Some(tmp.path()), "linux", "x86_64"),
+            Some(raw_path.clone())
+        );
+
+        // Exact mtime tie prefers uncompressed binary
+        std::fs::File::options().write(true).open(&gz_path).unwrap().set_modified(newer).unwrap();
         assert_eq!(
             local_binary(Some(tmp.path()), "linux", "x86_64"),
             Some(raw_path)

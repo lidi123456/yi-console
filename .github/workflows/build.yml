@@ -144,15 +144,15 @@ jobs:
         shell: bash
         run: |
           mkdir -p app/src-tauri/resources/yi-agentd app/src-tauri/binaries
-          # Ship all five platform daemons gzip-compressed in yi-agentd-dist/ to cut installed
-          # disk footprint and speed up SSH deployment (yi-client decompresses locally or on the
-          # remote host, falling back automatically to raw SFTP if gzip is unavailable remotely).
-          for f in daemons/yi-agentd-*; do
-            gzip -9 -n -c "$f" > "app/src-tauri/resources/yi-agentd/$(basename "$f").gz"
-          done
+          rm -f app/src-tauri/resources/yi-agentd/yi-agentd-*
+          # Keep bundled daemons uncompressed inside yi-agentd-dist/ so outer installer
+          # compression (NSIS solid LZMA, DMG, AppImage, deb/rpm) avoids double-compression
+          # bloat and deduplicates the host-platform sidecar; deploy::stage_upload() still
+          # gzip-compresses on the fly for fast SSH transfers.
+          cp daemons/yi-agentd-* app/src-tauri/resources/yi-agentd/
           # The local sidecar reuses the build for the same platform
           cp daemons/yi-agentd-${{ matrix.daemon }}${{ matrix.ext }} app/src-tauri/binaries/yi-agentd-${{ matrix.target }}${{ matrix.ext }}
-          chmod +x app/src-tauri/binaries/* || true
+          chmod +x app/src-tauri/binaries/* app/src-tauri/resources/yi-agentd/* || true
       # CuaDriver.app for computer use: only the macOS installer carries it, next to yi-agentd (see docs/internals/computer-use.md)
       - name: prepare macOS Computer Use driver
         if: runner.os == 'macOS'

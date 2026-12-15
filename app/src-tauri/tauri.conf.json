@@ -58,6 +58,11 @@
     "resources": {
       "resources/yi-agentd/": "yi-agentd-dist/"
     },
+    "windows": {
+      "nsis": {
+        "installerHooks": "./nsis/hooks.nsh"
+      }
+    },
     "category": "DeveloperTool",
     "shortDescription": "Use and manage all your AI coding tools in one place"
   },
