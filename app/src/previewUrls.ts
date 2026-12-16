@@ -11,12 +11,15 @@ import { hubCall, isTauri, onHubEvent } from './transport';
 const tx = getT('browser');
 
 const tokens = new Map<string, Promise<string>>();
+const inlineUrlCache = new Map<string, string>();
+const MAX_INLINE_URL_CACHE = 32;
 let transportGen = 0;
 const transportSubs = new Set<() => void>();
 
 onHubEvent((ev) => {
   if (ev?.type === 'transport' && (ev.status === 'closed' || ev.status === 'open')) {
     tokens.clear();
+    inlineUrlCache.clear();
     if (ev.status === 'open') {
       transportGen++;
       for (const fn of transportSubs) fn();
@@ -114,16 +117,49 @@ export async function previewFileUrl(
   return { ...r, url: `${base}${r.token}/${encodeURIComponent(name)}${q}` };
 }
 
+function inlineCacheKey(html: string, kind: 'html' | 'svg', allowExternal: boolean): string {
+  return `${kind}:${allowExternal ? '1' : '0'}:${html}`;
+}
+
+/** Synchronous lookup of a recently issued `preview.inline` URL (cleared automatically on transport reset),
+ *  avoiding a spinner flash when a streaming `LiveMarkdown` hands off to the finalized message item. */
+export function getCachedPreviewInlineUrl(
+  html: string,
+  kind: 'html' | 'svg' = 'html',
+  allowExternal = false,
+): string | null {
+  const key = inlineCacheKey(html, kind, allowExternal);
+  const hit = inlineUrlCache.get(key);
+  if (!hit) return null;
+  inlineUrlCache.delete(key);
+  inlineUrlCache.set(key, hit);
+  return hit;
+}
+
 export async function previewInlineUrl(
   html: string,
   kind: 'html' | 'svg' = 'html',
   allowExternal = false,
 ): Promise<string> {
+  const key = inlineCacheKey(html, kind, allowExternal);
+  const cached = inlineUrlCache.get(key);
+  if (cached) {
+    inlineUrlCache.delete(key);
+    inlineUrlCache.set(key, cached);
+    return cached;
+  }
   const r = await hubCall<{ token: string }>('preview.inline', {
     html,
     kind,
     allowExternal,
   });
   const base = await previewBaseUrl();
-  return `${base}${r.token}/index.html`;
+  const url = `${base}${r.token}/index.html`;
+  inlineUrlCache.set(key, url);
+  while (inlineUrlCache.size > MAX_INLINE_URL_CACHE) {
+    const oldest = inlineUrlCache.keys().next().value;
+    if (oldest === undefined) break;
+    inlineUrlCache.delete(oldest);
+  }
+  return url;
 }

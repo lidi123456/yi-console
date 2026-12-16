@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { hydrateImages, type ImgCtx } from '../chatImages';
 import { hydrateFileLinks, hydratePaths, openFileLink } from '../chatFiles';
 import type { EmbedSpec } from '../embedMarkdown';
+import { reconcileMarkdownWithPortals } from '../embedDomReconcile';
 import { useLang } from '../i18n';
 import { getKatexSync, hydrateMath, loadKatex } from '../math';
 import { enhanceTables, fitTables, handleBlockActionClick, makeCopyBtn } from '../tableEnhance';
@@ -24,7 +25,7 @@ function hydrateCopyBlocks(root: HTMLElement, copiedUntil: Map<string, number>) 
   const now = Date.now();
   let codeIdx = 0;
   for (const pre of Array.from(root.querySelectorAll<HTMLPreElement>('pre'))) {
-    if (pre.closest('.mermaid-block, .embed-slot-box, .md-embed-slot, table') || pre.parentElement?.classList.contains('md-code-wrap')) continue;
+    if (pre.closest('.mermaid-block, .embed-slot-box, .md-embed-slot, .md-embed-portal, table') || pre.parentElement?.classList.contains('md-code-wrap')) continue;
     const key = `code:${codeIdx++}`;
     const lang = codeBlockLang(pre);
     const wrap = document.createElement('div');
@@ -170,19 +171,24 @@ export const ChatMarkdown = memo(function ChatMarkdown({
     if (!root) return;
     const frag = model.cloneContent();
     if (embedsEnabled && model.embeds.length > 0) {
-      for (const placeholder of frag.querySelectorAll<HTMLElement>(`[data-embed="${model.marker}"]`)) {
-        const slot = placeholder.dataset.slot;
-        const target = slot ? embedTargets.get(slot) : undefined;
-        if (target) placeholder.replaceWith(target);
-      }
+      reconcileMarkdownWithPortals(
+        root,
+        frag,
+        `[data-embed="${model.marker}"]`,
+        (ph) => ph.dataset.slot,
+        embedTargets,
+      );
     } else if (!embedsEnabled && model.diagrams.length > 0) {
-      for (const placeholder of frag.querySelectorAll<HTMLElement>(`[data-diagram="${model.marker}"]`)) {
-        const target = embedTargets.get(`mermaid:${placeholder.dataset.index}`);
-        if (target) placeholder.replaceWith(target);
-      }
+      reconcileMarkdownWithPortals(
+        root,
+        frag,
+        `[data-diagram="${model.marker}"]`,
+        (ph) => `mermaid:${ph.dataset.index}`,
+        embedTargets,
+      );
+    } else {
+      root.replaceChildren(frag);
     }
-    // Move existing portal targets into the new tree: completed diagrams, playing videos, and running sandboxes keep state across redraws.
-    root.replaceChildren(frag);
     // Prune stale portal nodes no longer present in the document
     for (const key of Array.from(targetMapRef.current.keys())) {
       if (!embedTargets.has(key)) targetMapRef.current.delete(key);

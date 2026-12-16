@@ -446,7 +446,7 @@ export function enhanceTables(root: HTMLElement, copiedUntil?: Map<string, numbe
   const now = Date.now();
   let tableIdx = 0;
   for (const table of Array.from(root.querySelectorAll<HTMLTableElement>('table'))) {
-    if (table.closest('.mermaid-block') || table.parentElement?.closest('table')) continue;
+    if (table.closest('.mermaid-block, .embed-slot-box, .md-embed-portal') || table.parentElement?.closest('table')) continue;
     let wrap = table.closest<HTMLElement>('.md-table-wrap');
     const key = `table:${tableIdx++}`;
     if (!wrap) {

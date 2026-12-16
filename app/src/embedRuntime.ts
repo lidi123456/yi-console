@@ -1,7 +1,8 @@
 // Shared runtime coordination for chat embeds:
 // - Global audio/video playback mutual exclusion (playing a new media pauses all others)
 // - Public web media & remote host media session-scoped consent caches
-// - Bounded active HTML iframe sandbox pool (max 4 concurrent iframes to cap CPU/GPU usage)
+// - Bounded active HTML iframe sandbox pool (max 16 concurrent resident iframes; only off-screen
+//   sandboxes beyond the cap are evicted and auto-resume when scrolled back into view)
 // - DOMPurify v3 declarative SVG sanitizer preserving CSS/SMIL animations while blocking scripts & external refs
 import DOMPurify from 'dompurify';
 import { isUnsafeCssStyle, SVG_URL_ATTRS } from './cssFilter';
@@ -53,8 +54,8 @@ export function allowRemoteMedia(hostId: string, path: string): void {
 
 // ---------- Bounded Active Sandbox Pool ----------
 
-const MAX_ACTIVE_SANDBOXES = 4;
-const activeSandboxes = new Map<string, { onSuspend: () => void; pinned: boolean }>();
+const MAX_ACTIVE_SANDBOXES = 16;
+const activeSandboxes = new Map<string, { onSuspend: () => void; pinned: boolean; visible: boolean }>();
 let sandboxSeq = 0;
 
 export function nextSandboxId(): string {
@@ -62,24 +63,46 @@ export function nextSandboxId(): string {
 }
 
 export function activateSandbox(id: string, onSuspend: () => void, pinned = false): void {
-  if (activeSandboxes.has(id)) {
+  const prev = activeSandboxes.get(id);
+  const visible = prev ? prev.visible : true;
+  if (prev) {
     activeSandboxes.delete(id);
-    activeSandboxes.set(id, { onSuspend, pinned });
+    activeSandboxes.set(id, { onSuspend, pinned, visible });
     return;
   }
-  activeSandboxes.set(id, { onSuspend, pinned });
+  activeSandboxes.set(id, { onSuspend, pinned, visible });
   while (activeSandboxes.size > MAX_ACTIVE_SANDBOXES) {
     let victim: string | undefined;
+    // Prefer evicting the oldest off-screen non-pinned sandbox first
     for (const [k, v] of activeSandboxes) {
-      if (k !== id && !v.pinned) {
+      if (k !== id && !v.pinned && !v.visible) {
         victim = k;
         break;
+      }
+    }
+    if (victim === undefined) {
+      for (const [k, v] of activeSandboxes) {
+        if (k !== id && !v.pinned) {
+          victim = k;
+          break;
+        }
       }
     }
     if (victim === undefined) break;
     const entry = activeSandboxes.get(victim);
     activeSandboxes.delete(victim);
     entry?.onSuspend();
+  }
+}
+
+export function setSandboxVisible(id: string, visible: boolean): void {
+  const entry = activeSandboxes.get(id);
+  if (!entry) return;
+  entry.visible = visible;
+  if (visible) {
+    // Refresh LRU order when scrolled back into view
+    activeSandboxes.delete(id);
+    activeSandboxes.set(id, entry);
   }
 }
 

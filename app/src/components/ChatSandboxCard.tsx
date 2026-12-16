@@ -7,9 +7,11 @@ import {
   deactivateSandbox,
   nextSandboxId,
   sanitizeDeclarativeSvg,
+  setSandboxVisible,
 } from '../embedRuntime';
 import { getT, trErr, useLang } from '../i18n';
 import {
+  getCachedPreviewInlineUrl,
   getPreviewTransportGen,
   isPathInsideRoot,
   onPreviewTransportOpen,
@@ -74,7 +76,9 @@ export function ChatSandboxCodeCard({
   const [height, setHeight] = useState(360);
   const [hibernated, setHibernated] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [iframeUrl, setIframeUrl] = useState<string | null>(null);
+  const [iframeUrl, setIframeUrl] = useState<string | null>(() =>
+    closed && !svgHasScripts(source) && isSvg ? null : closed ? getCachedPreviewInlineUrl(source, isSvg ? 'svg' : 'html', false) : null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [tGen, setTGen] = useState(getPreviewTransportGen);
   const sandboxIdRef = useRef<string | null>(null);
@@ -109,7 +113,7 @@ export function ChatSandboxCodeCard({
   const inFrameMode = shouldAutoShow || previewOpen;
   const needsIframe = inFrameMode && activeTab === 'preview' && closed && !useSvgImg && !hibernated;
 
-  // Bounded active sandbox pool (max 4 concurrent iframes; fullscreen sandboxes stay pinned)
+  // Bounded resident sandbox pool (up to 16 concurrent iframes; fullscreen sandboxes stay pinned)
   useEffect(() => {
     if (!needsIframe) {
       if (sandboxIdRef.current) {
@@ -127,36 +131,26 @@ export function ChatSandboxCodeCard({
     };
   }, [needsIframe, isFullscreen]);
 
-  // Hibernate off-screen HTML/SVG iframes after 3s out of viewport to save CPU/GPU (never while fullscreen)
+  // Sandboxes stay resident when scrolled off-screen (browsers natively throttle off-screen rAF/timers).
+  // Track visibility for LRU eviction priority (>16 cap) and seamlessly auto-resume if ever evicted.
   useEffect(() => {
     const el = hostRef.current;
-    if (!el || !needsIframe || isFullscreen || typeof IntersectionObserver === 'undefined') return;
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (!el || (!needsIframe && !hibernated) || typeof IntersectionObserver === 'undefined') return;
     const io = new IntersectionObserver(
       (entries) => {
         const visible = entries.some((e) => e.isIntersecting);
-        if (visible) {
-          if (timer) {
-            clearTimeout(timer);
-            timer = null;
-          }
-        } else if (!timer) {
-          timer = setTimeout(() => {
-            timer = null;
-            setHibernated(true);
-          }, 3000);
-        }
+        if (sandboxIdRef.current) setSandboxVisible(sandboxIdRef.current, visible);
+        if (visible && hibernated) setHibernated(false);
       },
       { rootMargin: '200px' },
     );
     io.observe(el);
     return () => {
-      if (timer) clearTimeout(timer);
       io.disconnect();
     };
-  }, [needsIframe, isFullscreen]);
+  }, [needsIframe, hibernated]);
 
-  // Issue preview.inline token for sandbox iframe
+  // Issue preview.inline token for sandbox iframe (synchronous cache hit avoids spinner flash across Live -> Final handoff)
   useEffect(() => {
     if (!needsIframe) {
       setIframeUrl(null);
@@ -164,7 +158,13 @@ export function ChatSandboxCodeCard({
     }
     let alive = true;
     setError(null);
-    previewInlineUrl(source, isSvg ? 'svg' : 'html', allowExternal)
+    const kindParam = isSvg ? 'svg' : 'html';
+    const cached = getCachedPreviewInlineUrl(source, kindParam, allowExternal);
+    if (cached) {
+      setIframeUrl(`${cached}${reloadTick ? `?r=${reloadTick}` : ''}`);
+      return;
+    }
+    previewInlineUrl(source, kindParam, allowExternal)
       .then((u) => {
         if (!alive) return;
         setIframeUrl(`${u}${reloadTick ? `?r=${reloadTick}` : ''}`);
@@ -360,7 +360,7 @@ export function ChatSandboxCodeCard({
             style={{ height }}
           />
         ) : (
-          <div className="embed-status" role="status">
+          <div className="embed-status" role="status" style={{ minHeight: height }}>
             <span className="spinner mini" />
             <span>{t('loadingPreview')}</span>
           </div>
@@ -426,31 +426,20 @@ export function ChatHtmlFileCard({
 
   useEffect(() => {
     const el = hostRef.current;
-    if (!el || !active || isFullscreen || typeof IntersectionObserver === 'undefined') return;
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (!el || (!active && !hibernated) || typeof IntersectionObserver === 'undefined') return;
     const io = new IntersectionObserver(
       (entries) => {
         const visible = entries.some((e) => e.isIntersecting);
-        if (visible) {
-          if (timer) {
-            clearTimeout(timer);
-            timer = null;
-          }
-        } else if (!timer) {
-          timer = setTimeout(() => {
-            timer = null;
-            setHibernated(true);
-          }, 3000);
-        }
+        if (sandboxIdRef.current) setSandboxVisible(sandboxIdRef.current, visible);
+        if (visible && hibernated) setHibernated(false);
       },
       { rootMargin: '200px' },
     );
     io.observe(el);
     return () => {
-      if (timer) clearTimeout(timer);
       io.disconnect();
     };
-  }, [active, isFullscreen]);
+  }, [active, hibernated]);
 
   useEffect(() => {
     if (!active || !ctx) {
@@ -639,7 +628,7 @@ export function ChatHtmlFileCard({
         ) : iframeUrl ? (
           <iframe className="embed-iframe" src={iframeUrl} sandbox="allow-scripts" title={label} style={{ height }} />
         ) : (
-          <div className="embed-status" role="status">
+          <div className="embed-status" role="status" style={{ minHeight: height }}>
             <span className="spinner mini" />
             <span>{t('loadingPreview')}</span>
           </div>

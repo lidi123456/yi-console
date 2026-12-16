@@ -11,6 +11,7 @@ import {
   resolveRelativeInsideRoot,
   svgHasScripts,
 } from '../src/embedMarkdown.ts';
+import { reconcileMarkdownWithPortals } from '../src/embedDomReconcile.ts';
 import {
   isCacheableDiskFile,
   isDiskFileTab,
@@ -123,5 +124,253 @@ describe('fileTabPredicates: OpenMediaFile invariants', () => {
       assert.equal(isDiskFileTab(f), true);
       assert.equal(isReloadableTextDiskTab(f), false);
     }
+  });
+});
+
+// Minimal DOM implementation that counts every detach from a connected root to prove
+// `reconcileMarkdownWithPortals` never disconnects live iframe/video portal hosts during streaming.
+function createMockDom() {
+  class MockNode {
+    constructor(nodeType, ownerDocument) {
+      this.nodeType = nodeType;
+      this.ownerDocument = ownerDocument;
+      this.parentNode = null;
+      this.childNodes = [];
+      this.detachCount = 0;
+    }
+    get firstChild() {
+      return this.childNodes[0] ?? null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    _isConnected() {
+      let cur = this;
+      while (cur.parentNode) cur = cur.parentNode;
+      return cur === this.ownerDocument._root;
+    }
+    _detach() {
+      if (!this.parentNode) return;
+      const wasConnected = this._isConnected();
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+      if (wasConnected) {
+        const mark = (n) => {
+          n.detachCount++;
+          for (const c of n.childNodes) mark(c);
+        };
+        mark(this);
+      }
+    }
+    remove() {
+      this._detach();
+    }
+    insertBefore(node, refNode) {
+      if (node.nodeType === 11) {
+        for (const c of [...node.childNodes]) this.insertBefore(c, refNode);
+        return node;
+      }
+      node._detach();
+      const idx = refNode ? this.childNodes.indexOf(refNode) : -1;
+      if (idx >= 0) this.childNodes.splice(idx, 0, node);
+      else this.childNodes.push(node);
+      node.parentNode = this;
+      return node;
+    }
+    append(...nodes) {
+      for (const n of nodes) this.insertBefore(n, null);
+    }
+    replaceWith(node) {
+      const parent = this.parentNode;
+      if (!parent) return;
+      parent.insertBefore(node, this);
+      this._detach();
+    }
+    replaceChildren(...nodes) {
+      for (const c of [...this.childNodes]) c._detach();
+      this.append(...nodes);
+    }
+  }
+
+  class MockText extends MockNode {
+    constructor(text, doc) {
+      super(3, doc);
+      this.textContent = text;
+    }
+  }
+
+  class MockElement extends MockNode {
+    constructor(tag, doc, attrs = {}) {
+      super(1, doc);
+      this.tagName = tag.toUpperCase();
+      this._attrs = new Map(Object.entries(attrs));
+      this.dataset = {};
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k.startsWith('data-')) this.dataset[k.slice(5)] = v;
+      }
+    }
+    get attributes() {
+      return Array.from(this._attrs.entries(), ([name, value]) => ({ name, value }));
+    }
+    getAttribute(k) {
+      return this._attrs.get(k) ?? null;
+    }
+    setAttribute(k, v) {
+      this._attrs.set(k, String(v));
+      if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v);
+    }
+    removeAttribute(k) {
+      this._attrs.delete(k);
+      if (k.startsWith('data-')) delete this.dataset[k.slice(5)];
+    }
+    querySelectorAll(sel) {
+      const m = /^\[data-embed="([^"]+)"\]$/.exec(sel);
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.childNodes) {
+          if (c.nodeType === 1) {
+            if (m && c.getAttribute('data-embed') === m[1]) out.push(c);
+            walk(c);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  class MockFragment extends MockNode {
+    constructor(doc) {
+      super(11, doc);
+    }
+    querySelectorAll(sel) {
+      return MockElement.prototype.querySelectorAll.call(this, sel);
+    }
+  }
+
+  const doc = {
+    _root: null,
+    createElement: (tag, attrs) => new MockElement(tag, doc, attrs),
+    createTextNode: (text) => new MockText(text, doc),
+    createDocumentFragment: () => new MockFragment(doc),
+  };
+  doc._root = doc.createElement('div', { class: 'md' });
+  return { doc, root: doc._root };
+}
+
+describe('embedDomReconcile: zero-detach streaming portal preservation', () => {
+  test('never detaches live top-level iframe portal hosts across 20 streaming updates', () => {
+    const { doc, root } = createMockDom();
+    const target0 = doc.createElement('div', { class: 'md-embed-portal' });
+    const iframe0 = doc.createElement('iframe', { src: 'http://127.0.0.1/fsv/tok0/index.html' });
+    target0.append(iframe0);
+    const target1 = doc.createElement('div', { class: 'md-embed-portal' });
+    const iframe1 = doc.createElement('iframe', { src: 'http://127.0.0.1/fsv/tok1/index.html' });
+    target1.append(iframe1);
+
+    const targets = new Map([['html-code:0', target0]]);
+
+    const buildFrag = (marker, trailingText, includeSecond) => {
+      const f = doc.createDocumentFragment();
+      const p1 = doc.createElement('p');
+      p1.append(doc.createTextNode('Plan 1 intro'));
+      const ph0 = doc.createElement('div', { 'data-embed': marker, 'data-slot': 'html-code:0' });
+      const p2 = doc.createElement('p');
+      p2.append(doc.createTextNode(trailingText));
+      f.append(p1, ph0, p2);
+      if (includeSecond) {
+        const ph1 = doc.createElement('div', { 'data-embed': marker, 'data-slot': 'html-code:1' });
+        const p3 = doc.createElement('p');
+        p3.append(doc.createTextNode('Plan 3 streaming...'));
+        f.append(ph1, p3);
+      }
+      return f;
+    };
+
+    // Initial mount
+    reconcileMarkdownWithPortals(root, buildFrag('m0', 'Plan 2...', false), '[data-embed="m0"]', (p) => p.dataset.slot, targets);
+    assert.equal(root.contains(iframe0), true);
+    assert.equal(iframe0.detachCount, 0);
+
+    // 20 consecutive streaming deltas appending text after target0
+    for (let i = 1; i <= 20; i++) {
+      const m = `m${i}`;
+      reconcileMarkdownWithPortals(root, buildFrag(m, `Plan 2 streaming chunk ${i}`, false), `[data-embed="${m}"]`, (p) => p.dataset.slot, targets);
+    }
+    assert.equal(target0.detachCount, 0, 'target0 must never be detached during streaming');
+    assert.equal(iframe0.detachCount, 0, 'iframe0 must never be detached/reloaded during streaming');
+    assert.equal(root.childNodes[1], target0);
+    assert.equal(root.childNodes[2].firstChild.textContent, 'Plan 2 streaming chunk 20');
+
+    // A second HTML preview appears below target0 while streaming continues
+    targets.set('html-code:1', target1);
+    for (let i = 21; i <= 30; i++) {
+      const m = `m${i}`;
+      reconcileMarkdownWithPortals(root, buildFrag(m, `Plan 2 done ${i}`, true), `[data-embed="${m}"]`, (p) => p.dataset.slot, targets);
+    }
+    assert.equal(iframe0.detachCount, 0, 'iframe0 must stay attached when iframe1 mounts below it');
+    assert.equal(iframe1.detachCount, 0, 'iframe1 must stay attached across subsequent streaming chunks');
+    assert.equal(root.childNodes[1], target0);
+    assert.equal(root.childNodes[3], target1);
+  });
+
+  test('preserves live portal targets nested inside lists/paragraphs without detaching', () => {
+    const { doc, root } = createMockDom();
+    const target0 = doc.createElement('div', { class: 'md-embed-portal' });
+    const iframe0 = doc.createElement('iframe');
+    target0.append(iframe0);
+    const targets = new Map([['html-code:0', target0]]);
+
+    const makeNested = (marker, afterText) => {
+      const f = doc.createDocumentFragment();
+      const ul = doc.createElement('ul');
+      const li = doc.createElement('li');
+      const ph0 = doc.createElement('div', { 'data-embed': marker, 'data-slot': 'html-code:0' });
+      const tail = doc.createElement('p');
+      tail.append(doc.createTextNode(afterText));
+      li.append(doc.createTextNode('Item 1'), ph0, tail);
+      ul.append(li);
+      f.append(ul);
+      return f;
+    };
+
+    reconcileMarkdownWithPortals(root, makeNested('n0', 'chunk 0'), '[data-embed="n0"]', (p) => p.dataset.slot, targets);
+    for (let i = 1; i <= 5; i++) {
+      reconcileMarkdownWithPortals(root, makeNested(`n${i}`, `chunk ${i}`), `[data-embed="n${i}"]`, (p) => p.dataset.slot, targets);
+    }
+    assert.equal(iframe0.detachCount, 0, 'nested iframe must never detach during streaming');
+    assert.equal(root.firstChild.firstChild.childNodes[1], target0);
+    assert.equal(root.firstChild.firstChild.childNodes[2].firstChild.textContent, 'chunk 5');
+  });
+
+  test('falls back cleanly when a live target changes nesting depth', () => {
+    const { doc, root } = createMockDom();
+    const target0 = doc.createElement('div', { class: 'md-embed-portal' });
+    const targets = new Map([['html-code:0', target0]]);
+
+    const f1 = doc.createDocumentFragment();
+    f1.append(doc.createElement('div', { 'data-embed': 's1', 'data-slot': 'html-code:0' }));
+    reconcileMarkdownWithPortals(root, f1, '[data-embed="s1"]', (p) => p.dataset.slot, targets);
+    assert.equal(root.firstChild, target0);
+
+    // Move into a blockquote in the next render
+    const f2 = doc.createDocumentFragment();
+    const bq = doc.createElement('blockquote');
+    bq.append(doc.createElement('div', { 'data-embed': 's2', 'data-slot': 'html-code:0' }));
+    f2.append(bq);
+    reconcileMarkdownWithPortals(root, f2, '[data-embed="s2"]', (p) => p.dataset.slot, targets);
+    assert.equal(root.firstChild.tagName, 'BLOCKQUOTE');
+    assert.equal(root.firstChild.firstChild, target0);
   });
 });
