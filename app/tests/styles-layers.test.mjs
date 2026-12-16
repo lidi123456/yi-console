@@ -289,4 +289,37 @@ describe('CSS layer structure and cascade guardrails', () => {
       }
     }
   });
+
+  test('desktop FilePanel width rules cap chat reservation at 50% and workbench.css does not conflict with file-panel-workspace.css', () => {
+    const fpwRaw = fs.readFileSync(path.join(stylesDir, 'file-panel-workspace.css'), 'utf8');
+    const fpwRules = parseRules(stripComments(fpwRaw), [], 'file-panel-workspace.css');
+    let desktopMax = null;
+    let narrowDesktopMax = null;
+    let browseMin = null;
+    for (const r of fpwRules) {
+      const media = r.ctx.join(' ');
+      for (const sel of splitTopSelectors(r.hdr)) {
+        if (sel === '.file-panel:not(.full):not(.standalone)' && 'max-width' in r.decls) {
+          if (media.includes('max-width: 1100px')) narrowDesktopMax = r.decls['max-width'];
+          else if (media.includes('min-width: 761px')) desktopMax = r.decls['max-width'];
+        }
+        if (sel === '.file-panel.browse' && media.includes('min-width: 761px') && 'min-width' in r.decls) {
+          browseMin = r.decls['min-width'];
+        }
+      }
+    }
+    assert.equal(desktopMax, 'calc(100% - min(420px, 50%))');
+    assert.equal(narrowDesktopMax, 'calc(100% - min(380px, 50%))');
+    assert.equal(browseMin, 'min(240px, 50%)');
+
+    const wbRaw = fs.readFileSync(path.join(stylesDir, 'workbench.css'), 'utf8');
+    const wbRules = parseRules(stripComments(wbRaw), [], 'workbench.css');
+    for (const r of wbRules) {
+      for (const sel of splitTopSelectors(r.hdr)) {
+        if (sel.includes('.file-panel')) {
+          assert.equal('max-width' in r.decls, false, `workbench.css must not override ${sel} max-width`);
+        }
+      }
+    }
+  });
 });

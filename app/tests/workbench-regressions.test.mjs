@@ -147,9 +147,14 @@ describe('workbench regression guards', () => {
     // Queue tray must have positive bottom gap (never -8px overlapping composer focus ring)
     assert.equal(/composer-sheets[\s\S]{0,120}-8px/.test(crCss), false);
 
-    // Shared terminal stays anchored to Worktree cwd and narrow viewports guard main chat width
+    // Shared terminal stays anchored to Worktree cwd; opening the right panel never auto-hides the left sidebar and falls back to overlay mode on narrow desktop splits
     assert.match(svSrc, /key=\{`term-\$\{hostId\}-\$\{normDirPath\(info\.cwd\)\}`\}/);
-    assert.match(svSrc, /guardChatWidthForRightPane/);
+    assert.equal(svSrc.includes('guardChatWidthForRightPane'), false);
+    assert.equal(svSrc.includes('sidebarHidden'), false);
+    assert.match(svSrc, /const NARROW_SPLIT_OVERLAY_PX = 720;/);
+    assert.match(svSrc, /const shouldOpenPanelOverlay = \(\) =>/);
+    assert.match(svSrc, /setFull\(next && shouldOpenPanelOverlay\(\)\);/);
+    assert.match(svSrc, /minChat = Math\.min\(window\.innerWidth <= 1100 \? 380 : 420, Math\.floor\(splitW \/ 2\)\);/);
     assert.equal(svSrc.includes('CompareSessionPane'), false);
 
     // Combined Diff is localized in zh (not raw English) and renders PaneDiff + human-inline-review

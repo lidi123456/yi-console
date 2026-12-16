@@ -155,6 +155,17 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const filesOnly = info?.tool === 'files';
   // Browser session: persistent cookie-isolated web session with Cookie & AI Copilot drawer
   const browserOnly = info?.tool === 'browser';
+  // Minimum .session-split width (px) to show main chat + FilePanel side by side; narrower desktop splits open in overlay (full) mode so the sidebar stays open without collapsing the panel.
+  const NARROW_SPLIT_OVERLAY_PX = 720;
+  const split = useRef<HTMLDivElement>(null);
+  // Width of the workspace file panel (drag the left edge) and full screen
+  const [panelW, setPanelW] = useState(() => lsGet('file-panel-w', 640));
+  const [full, setFull] = useState(false);
+  const shouldOpenPanelOverlay = () => {
+    if (typeof window === 'undefined' || window.innerWidth <= 760) return false;
+    const w = split.current?.clientWidth ?? 0;
+    return w > 0 && w < NARROW_SPLIT_OVERLAY_PX;
+  };
   // Whether the file panel is open: remembered per session (like the bottom terminal), so opening it in one session doesn't open it in others
   const filesKey = `file-panel-${key}`;
   const [files, setFiles] = useState(() => lsGet(filesKey, false));
@@ -164,7 +175,14 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
     const f = lsGet(filesKey, false);
     setFiles(f);
     setFilesMounted(f);
+    setFull(!filesOnly && !browserOnly && f && shouldOpenPanelOverlay());
   }, [filesKey]);
+  const overlayInitKey = useRef('');
+  useEffect(() => {
+    if (!hasInfo || overlayInitKey.current === filesKey) return;
+    overlayInitKey.current = filesKey;
+    if (!filesOnly && !browserOnly && files && shouldOpenPanelOverlay()) setFull(true);
+  }, [hasInfo, filesKey, files, filesOnly, browserOnly]);
   // Lift Cmd/Ctrl+P QuickOpen globally inside SessionView when FilePanel is closed (FilePanel handles it when open)
   useEffect(() => {
     if (filesOnly || browserOnly || files) return;
@@ -177,13 +195,10 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
       const tgt = e.target as HTMLElement | null;
       if (tgt?.closest('.xterm, .term, .modal-bg, .dlg-bg, .palette, .qo')) return;
       e.preventDefault();
-      if (window.innerWidth > 760 && window.innerWidth < 1360 && !getState().sidebarHidden) {
-        setState({ sidebarHidden: true });
-      }
       lsSet(filesKey, true);
       setFiles(true);
       setFilesMounted(true);
-      setFull(false);
+      setFull(shouldOpenPanelOverlay());
       setTimeout(() => {
         window.dispatchEvent(new CustomEvent('yi-console:open-quick', { detail: { hostId, sessionId, mode: '' } }));
       }, 60);
@@ -219,20 +234,12 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
     setTempPanelCwd('');
   };
   const activeFileCwd = tempPanelCwd || panelCwd || info?.cwd || '';
-  const guardChatWidthForRightPane = () => {
-    if (typeof window !== 'undefined' && window.innerWidth > 760 && window.innerWidth < 1360 && !getState().sidebarHidden) {
-      setState({ sidebarHidden: true });
-    }
-  };
   const toggleFiles = () => {
     const next = !files;
     lsSet(filesKey, next);
     setFiles(next);
-    if (next) {
-      setFilesMounted(true);
-      guardChatWidthForRightPane();
-    }
-    setFull(false);
+    if (next) setFilesMounted(true);
+    setFull(next && shouldOpenPanelOverlay());
   };
   // "View changes" / a file link in a reply: open the file panel (which switches itself to "Changes" or opens the file)
   useEffect(() => {
@@ -245,11 +252,10 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
       } else {
         setTempPanelCwd('');
       }
-      guardChatWidthForRightPane();
       lsSet(filesKey, true);
       setFiles(true);
       setFilesMounted(true);
-      setFull(false);
+      setFull(shouldOpenPanelOverlay());
     };
     window.addEventListener(OPEN_CHANGES, on);
     window.addEventListener(OPEN_FILE, on);
@@ -269,9 +275,6 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   // Mobile back key: collapse the file panel and the bottom terminal first (last opened closes first)
   useBack(files && !filesOnly, toggleFiles);
   useBack(term, toggleTerm);
-  // Width of the workspace file panel (drag the left edge) and full screen
-  const [panelW, setPanelW] = useState(() => lsGet('file-panel-w', 640));
-  const [full, setFull] = useState(false);
   // A file is open in the panel: wider and resizable; with only the tree it's a narrow column
   const [fileOpen, setFileOpen] = useState(false);
   const [startingSide, setStartingSide] = useState(false);
@@ -291,14 +294,14 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   );
   useBack(notesOpen, () => setNotesOpen(false));
   const [recovering, setRecovering] = useState(false);
-  const split = useRef<HTMLDivElement>(null);
   const panelDragCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => panelDragCleanupRef.current?.(), []);
   const dragPanel = (e: React.PointerEvent<HTMLDivElement>) => {
     const panelEl = e.currentTarget.nextElementSibling as HTMLElement | null;
     const w0 = Math.round(panelEl?.getBoundingClientRect().width ?? panelW);
-    const minChat = window.innerWidth <= 1100 ? 380 : 420;
-    const max = Math.max(360, (split.current?.clientWidth ?? 1200) - minChat);
+    const splitW = split.current?.clientWidth ?? 1200;
+    const minChat = Math.min(window.innerWidth <= 1100 ? 380 : 420, Math.floor(splitW / 2));
+    const max = Math.max(0, splitW - minChat);
     const min = Math.min(420, max);
     beginWidthDrag(e, {
       initialWidth: w0,

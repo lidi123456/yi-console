@@ -426,13 +426,6 @@
   padding-left: 4px;
 }
 
-/* ---------- Responsive FilePanel width guard ---------- */
-@media (min-width: 761px) {
-  .file-panel:not(.full):not(.standalone) {
-    max-width: calc(100% - 420px);
-  }
-}
-
 /* ---------- Worktree Hook Chip & Space Manager Modal ---------- */
 .wt-hook-chip,
 .pr-chip {

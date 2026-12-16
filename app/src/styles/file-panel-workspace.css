@@ -2,12 +2,15 @@
    Workspace file panel (modeled on the VS Code / Cursor explorer):
    on desktop it's --panel-w (preview area, or a placeholder when no file is open, plus the tree);
    the single tree column (--tree-w, 300px by default) is only used on mobile,
-   editor on the left, tree on the right. The chat area keeps at least 420px
+   editor on the left, tree on the right. The chat area keeps up to 420px (380px <= 1100px),
+   capped at 50% of .session-split so the panel never collapses when the sidebar stays open.
    ====================================================================== */
 @media (min-width: 761px) {
   .file-panel {
-    max-width: calc(100% - 420px);
     border-left: 1px solid var(--border);
+  }
+  .file-panel:not(.full):not(.standalone) {
+    max-width: calc(100% - min(420px, 50%));
   }
 }
 .panel-resizer + .file-panel {
@@ -16,15 +19,15 @@
 @media (min-width: 761px) {
   .file-panel.browse {
     width: var(--tree-w, 300px);
-    min-width: 240px;
+    min-width: min(240px, 50%);
   }
 }
 .file-panel.browse .wp-side {
   flex: 1;
 }
-@media (max-width: 1100px) {
-  .file-panel {
-    max-width: calc(100% - 380px);
+@media (min-width: 761px) and (max-width: 1100px) {
+  .file-panel:not(.full):not(.standalone) {
+    max-width: calc(100% - min(380px, 50%));
   }
 }
 
