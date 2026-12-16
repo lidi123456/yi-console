@@ -674,6 +674,78 @@ enum AttemptOutcome {
     Aborted,
 }
 
+const LEGACY_MEDIA_CACHE_MAX_ENTRIES: usize = 2;
+const LEGACY_MEDIA_CACHE_MAX_BYTES: usize = 52 * 1024 * 1024;
+const LEGACY_MEDIA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+struct LegacyMediaEntry {
+    token: String,
+    content_type: String,
+    data: Arc<Vec<u8>>,
+    stored_at: Instant,
+}
+
+/// Bounded 2-entry LRU buffer for legacy remote daemons that lack byte-range `fs.read`, so
+/// repeated browser `Range` probes (`bytes=0-1`, `bytes=0-`, moov tail seek) slice from memory
+/// instead of re-downloading the whole file over SSH/Relay on every request.
+#[derive(Default)]
+struct LegacyMediaCache {
+    entries: std::collections::VecDeque<LegacyMediaEntry>,
+    total_bytes: usize,
+}
+
+impl LegacyMediaCache {
+    fn purge_expired(&mut self) {
+        let now = Instant::now();
+        while let Some(front) = self.entries.front() {
+            if now.duration_since(front.stored_at) > LEGACY_MEDIA_CACHE_TTL {
+                if let Some(old) = self.entries.pop_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn get(&mut self, token: &str) -> Option<(Arc<Vec<u8>>, String)> {
+        self.purge_expired();
+        let idx = self.entries.iter().position(|e| e.token == token)?;
+        let mut entry = self.entries.remove(idx)?;
+        entry.stored_at = Instant::now();
+        let res = (entry.data.clone(), entry.content_type.clone());
+        self.entries.push_back(entry);
+        Some(res)
+    }
+
+    fn insert(&mut self, token: String, content_type: String, data: Arc<Vec<u8>>) {
+        self.purge_expired();
+        if data.len() > LEGACY_MEDIA_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(idx) = self.entries.iter().position(|e| e.token == token) {
+            if let Some(old) = self.entries.remove(idx) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
+            }
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= LEGACY_MEDIA_CACHE_MAX_ENTRIES
+                || self.total_bytes + data.len() > LEGACY_MEDIA_CACHE_MAX_BYTES)
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
+            }
+        }
+        self.total_bytes += data.len();
+        self.entries.push_back(LegacyMediaEntry {
+            token,
+            content_type,
+            data,
+            stored_at: Instant::now(),
+        });
+    }
+}
+
 pub struct ClientHub {
     yi_agentd_dir: Option<PathBuf>,
     data_dir: PathBuf,
@@ -695,8 +767,12 @@ pub struct ClientHub {
     forwards: Mutex<HashMap<String, Arc<Forward>>>,
     /// Ephemeral authenticated Chrome DevTools proxies, keyed by `<host id>/<session id>`
     devtools: Mutex<HashMap<String, Arc<DevToolsProxy>>>,
-    /// File server for previewing HTML in browser tabs (see preview.rs)
+    /// File server for previewing HTML, media, and inline artifacts (see preview.rs)
     previews: crate::preview::Previews,
+    /// Per-host concurrency cap (`Semaphore(2)`) for remote media Range fetches so scrubbing never starves `BulkLane::Io`
+    media_sems: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// Bounded 2-entry in-memory buffer for legacy remote daemons that lack byte-range `fs.read`
+    legacy_media_cache: Mutex<LegacyMediaCache>,
     #[cfg(test)]
     test_cmd_hook: Mutex<Option<Arc<dyn Fn(&str, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>> + Send + Sync>>>,
     /// Local services of the desktop app (Notes, ...), see ext.rs
@@ -877,6 +953,8 @@ impl ClientHub {
             forwards: Mutex::new(HashMap::new()),
             devtools: Mutex::new(HashMap::new()),
             previews: Default::default(),
+            media_sems: Mutex::new(HashMap::new()),
+            legacy_media_cache: Mutex::new(LegacyMediaCache::default()),
             #[cfg(test)]
             test_cmd_hook: Mutex::new(None),
             exts: Mutex::new(Vec::new()),
@@ -1542,7 +1620,7 @@ impl ClientHub {
                 }
                 Value::Null
             }
-            // {id, root} -> {token}: lets browser tabs preview web pages in this directory
+            // {id, root, mode?} -> {token}: lets browser tabs or offline chat embeds preview HTML in this directory
             "preview.root" => {
                 let id = id()?;
                 let root = args["root"]
@@ -1556,9 +1634,31 @@ impl ClientHub {
                         )
                         .param("param", "root")
                     })?;
-                json!({ "token": self.previews.token(&id, root) })
+                let chat_embed = args["mode"].as_str() == Some("chat");
+                let token = if chat_embed {
+                    self.previews.chat_root_token(&id, root)
+                } else {
+                    self.previews.token(&id, root)
+                };
+                json!({ "token": token })
             }
-            // {id, path, kind?} -> {token, path, size?, modified?, mimeType?}: issues a streaming preview token for a file
+            // {html, kind?, allowExternal?} -> {token}: issues a sandboxed in-memory token for inline HTML / scripted SVG
+            "preview.inline" => {
+                let html = args["html"].as_str().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing parameter: html",
+                    )
+                    .param("param", "html")
+                })?;
+                let is_svg = args["kind"].as_str() == Some("svg");
+                let allow_external = args["allowExternal"].as_bool() == Some(true);
+                let token = self.previews.inline_token(html, is_svg, allow_external)?;
+                json!({ "token": token })
+            }
+            // {id, path, kind?, allowExternal?} -> {token, path, size?, modified?, mimeType?, rangeSupported?}:
+            // issues a streaming preview token for a file
             "preview.file" => {
                 let id = id()?;
                 let raw_path = args["path"]
@@ -1572,54 +1672,181 @@ impl ClientHub {
                         )
                         .param("param", "path")
                     })?;
-                let kind = args["kind"].as_str().unwrap_or("");
+                let kind_str = args["kind"].as_str().unwrap_or("");
+                let file_kind = crate::preview::PreviewFileKind::from_str_opt(kind_str);
+                let allow_external =
+                    matches!(file_kind, crate::preview::PreviewFileKind::Html) && args["allowExternal"].as_bool() == Some(true);
                 let h = self.host(&id)?;
-                let max_bytes = if kind == "image" { 10 * 1024 * 1024 } else { 50 * 1024 * 1024 };
+                let max_bytes: u64 = match file_kind {
+                    crate::preview::PreviewFileKind::Image => 10 * 1024 * 1024,
+                    crate::preview::PreviewFileKind::Video | crate::preview::PreviewFileKind::Audio => {
+                        4 * 1024 * 1024 * 1024
+                    }
+                    _ => 50 * 1024 * 1024,
+                };
                 if h.kind == HostKind::Local {
                     let p = crate::localipc::expand_path(raw_path);
-                    let strict_image = kind == "image";
-                    let (resolved, size, modified, identity) = tokio::task::spawn_blocking(move || -> Result<(String, u64, i64, crate::preview::FileIdentity)> {
-                        let file = open_local_preview_file(&p)?;
-                        let meta = file.metadata()?;
-                        if !meta.is_file() {
-                            return Err(AppError::coded(
-                                error_codes::INVALID_PARAMS,
-                                "preview.notAFile",
-                                "Not a valid file",
-                            )
-                            .into());
-                        }
-                        let size = meta.len();
-                        if size > max_bytes {
-                            return Err(if strict_image {
-                                AppError::coded(
+                    let (resolved, size, modified, identity, mime_opt) = tokio::task::spawn_blocking(
+                        move || -> Result<(String, u64, i64, crate::preview::FileIdentity, Option<&'static str>)> {
+                            use std::io::Read;
+                            let mut file = open_local_preview_file(&p)?;
+                            let meta = file.metadata()?;
+                            if !meta.is_file() {
+                                return Err(AppError::coded(
                                     error_codes::INVALID_PARAMS,
-                                    "preview.imageTooLarge",
-                                    "Image exceeds 10 MB and cannot be previewed",
+                                    "preview.notAFile",
+                                    "Not a valid file",
                                 )
-                            } else {
-                                AppError::coded(
-                                    error_codes::INVALID_PARAMS,
-                                    "preview.fileTooLarge50Mb",
-                                    "File exceeds 50 MB and is too large",
-                                )
+                                .into());
                             }
-                            .into());
-                        }
-                        let identity = local_file_identity(&file, &meta)?;
-                        let modified = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0);
-                        Ok((p.display().to_string(), size, modified, identity))
-                    })
+                            let size = meta.len();
+                            if size > max_bytes {
+                                return Err(match file_kind {
+                                    crate::preview::PreviewFileKind::Image => AppError::coded(
+                                        error_codes::INVALID_PARAMS,
+                                        "preview.imageTooLarge",
+                                        "Image exceeds 10 MB and cannot be previewed",
+                                    ),
+                                    crate::preview::PreviewFileKind::Video | crate::preview::PreviewFileKind::Audio => {
+                                        AppError::coded(
+                                            error_codes::INVALID_PARAMS,
+                                            "preview.fileTooLarge",
+                                            "File is too large and exceeds the limit",
+                                        )
+                                    }
+                                    _ => AppError::coded(
+                                        error_codes::INVALID_PARAMS,
+                                        "preview.fileTooLarge50Mb",
+                                        "File exceeds 50 MB and is too large",
+                                    ),
+                                }
+                                .into());
+                            }
+                            let sniffed_mime = match file_kind {
+                                crate::preview::PreviewFileKind::Video
+                                | crate::preview::PreviewFileKind::Audio
+                                | crate::preview::PreviewFileKind::Html => {
+                                    let mut head = Vec::new();
+                                    (&mut file)
+                                        .take(yi_proto::media::SNIFF_PREFIX_BYTES as u64)
+                                        .read_to_end(&mut head)?;
+                                    match file_kind {
+                                        crate::preview::PreviewFileKind::Video => {
+                                            let m = yi_proto::media::sniff_video(&head).ok_or_else(|| {
+                                                AppError::coded(
+                                                    error_codes::INVALID_PARAMS,
+                                                    "fs.notVideo",
+                                                    "File is not a supported video",
+                                                )
+                                            })?;
+                                            Some(m)
+                                        }
+                                        crate::preview::PreviewFileKind::Audio => {
+                                            let m = yi_proto::media::sniff_audio(&head).ok_or_else(|| {
+                                                AppError::coded(
+                                                    error_codes::INVALID_PARAMS,
+                                                    "fs.notAudio",
+                                                    "File is not a supported audio file",
+                                                )
+                                            })?;
+                                            Some(m)
+                                        }
+                                        crate::preview::PreviewFileKind::Html => {
+                                            if !yi_proto::media::sniff_html(&head) {
+                                                return Err(AppError::coded(
+                                                    error_codes::INVALID_PARAMS,
+                                                    "fs.notHtml",
+                                                    "File is not an HTML file",
+                                                )
+                                                .into());
+                                            }
+                                            Some("text/html; charset=utf-8")
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                            let identity = local_file_identity(&file, &meta)?;
+                            let modified = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            Ok((p.display().to_string(), size, modified, identity, sniffed_mime))
+                        },
+                    )
                     .await??;
-                    let token = self.previews.file_token(&id, &resolved, Some(identity), max_bytes);
-                    json!({ "token": token, "path": resolved, "size": size, "modified": modified })
-                } else if kind == "image" {
-                    let r = self.rpc(&id, "fs.read", json!({ "path": raw_path, "image": true, "probe": true })).await?;
+                    let token = self.previews.file_token_ext(
+                        &id,
+                        &resolved,
+                        Some(identity),
+                        max_bytes,
+                        file_kind,
+                        allow_external,
+                        true,
+                    );
+                    let mut out = json!({ "token": token, "path": resolved, "size": size, "modified": modified, "rangeSupported": true });
+                    if let Some(m) = mime_opt {
+                        out["mimeType"] = json!(m);
+                    }
+                    out
+                } else if matches!(
+                    file_kind,
+                    crate::preview::PreviewFileKind::Video
+                        | crate::preview::PreviewFileKind::Audio
+                        | crate::preview::PreviewFileKind::Html
+                ) {
+                    let r = self
+                        .rpc(
+                            &id,
+                            "fs.read",
+                            json!({ "path": raw_path, "media": kind_str, "strict": true, "probe": true }),
+                        )
+                        .await?;
+                    let range_supported = r["rangeSupported"].as_bool() == Some(true);
+                    let size = r["size"].as_u64();
+                    let modified = r["modified"].as_i64();
+                    let resolved = r["path"].as_str().unwrap_or(raw_path);
+                    let eff_max = if range_supported { max_bytes } else { 50 * 1024 * 1024 };
+                    if r["tooBig"].as_bool() == Some(true) || size.is_some_and(|sz| sz > eff_max) {
+                        return Err(if !range_supported {
+                            AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "preview.fileTooLarge50Mb",
+                                "File exceeds 50 MB and is too large",
+                            )
+                        } else {
+                            AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "preview.fileTooLarge",
+                                "File is too large and exceeds the limit",
+                            )
+                        }
+                        .into());
+                    }
+                    let token = self.previews.file_token_ext(
+                        &id,
+                        resolved,
+                        None,
+                        eff_max,
+                        file_kind,
+                        allow_external,
+                        range_supported,
+                    );
+                    json!({
+                        "token": token,
+                        "path": resolved,
+                        "size": size,
+                        "modified": modified,
+                        "mimeType": r["mimeType"],
+                        "rangeSupported": range_supported,
+                    })
+                } else if matches!(file_kind, crate::preview::PreviewFileKind::Image) {
+                    let r = self
+                        .rpc(&id, "fs.read", json!({ "path": raw_path, "image": true, "probe": true }))
+                        .await?;
                     if r["tooBig"].as_bool() == Some(true) {
                         return Err(AppError::coded(
                             error_codes::INVALID_PARAMS,
@@ -1629,10 +1856,26 @@ impl ClientHub {
                         .into());
                     }
                     let resolved = r["path"].as_str().unwrap_or(raw_path);
-                    let token = self.previews.file_token(&id, resolved, None, max_bytes);
+                    let token = self.previews.file_token_ext(
+                        &id,
+                        resolved,
+                        None,
+                        max_bytes,
+                        file_kind,
+                        false,
+                        false,
+                    );
                     json!({ "token": token, "path": resolved, "size": r["size"], "mimeType": r["mimeType"] })
                 } else {
-                    let token = self.previews.file_token(&id, raw_path, None, max_bytes);
+                    let token = self.previews.file_token_ext(
+                        &id,
+                        raw_path,
+                        None,
+                        max_bytes,
+                        file_kind,
+                        false,
+                        false,
+                    );
                     json!({ "token": token, "path": raw_path })
                 }
             }
@@ -4758,57 +5001,702 @@ impl ClientHub {
         Ok(Arc::new(ssh::connect(&t, jump.as_ref(), self.known.clone()).await?))
     }
 
-    /// Preview files: `<token>/<relative path>` -> (content, MIME). Both Tauri's ahfs protocol and yi-web's /fsv/ go through here
+    fn media_semaphore(&self, host: &str) -> Arc<tokio::sync::Semaphore> {
+        let mut map = self.media_sems.lock().unwrap();
+        map.entry(host.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(2)))
+            .clone()
+    }
+
+    /// Legacy non-range wrapper over `serve_preview_range` (used by tests / simple callers).
     pub async fn serve_preview(&self, url_path: &str) -> Result<(Vec<u8>, &'static str)> {
+        let resp = self.serve_preview_range(url_path, None, false).await?;
+        let mime: &'static str = match resp.content_type.as_str() {
+            "text/html; charset=utf-8" => "text/html; charset=utf-8",
+            "text/css; charset=utf-8" => "text/css; charset=utf-8",
+            "text/javascript; charset=utf-8" => "text/javascript; charset=utf-8",
+            "application/json" => "application/json",
+            "image/svg+xml" => "image/svg+xml",
+            "image/png" => "image/png",
+            "image/jpeg" => "image/jpeg",
+            "image/gif" => "image/gif",
+            "image/webp" => "image/webp",
+            "image/x-icon" => "image/x-icon",
+            "image/bmp" => "image/bmp",
+            "image/avif" => "image/avif",
+            "video/mp4" => "video/mp4",
+            "video/webm" => "video/webm",
+            "video/quicktime" => "video/quicktime",
+            "video/ogg" => "video/ogg",
+            "video/x-matroska" => "video/x-matroska",
+            "video/x-msvideo" => "video/x-msvideo",
+            "audio/mpeg" => "audio/mpeg",
+            "audio/wav" => "audio/wav",
+            "audio/ogg" => "audio/ogg",
+            "audio/mp4" => "audio/mp4",
+            "audio/flac" => "audio/flac",
+            "audio/aac" => "audio/aac",
+            "audio/webm" => "audio/webm",
+            "application/pdf" => "application/pdf",
+            "text/plain; charset=utf-8" => "text/plain; charset=utf-8",
+            "application/xml" => "application/xml",
+            _ => "application/octet-stream",
+        };
+        Ok((resp.body, mime))
+    }
+
+    /// Preview files and sandboxed inline artifacts with full HTTP `HEAD` / `Range` (`206` / `416`)
+    /// and unified CSP headers. Both Tauri `ahfs`, Android `ipc_bridge`, and `yi-web` `/fsv/` go through here.
+    pub async fn serve_preview_range(
+        &self,
+        url_path: &str,
+        range_header: Option<&str>,
+        head_only: bool,
+    ) -> Result<crate::preview::PreviewResponse> {
         use base64::Engine;
+        use crate::preview::{
+            browser_root_header_csp, inject_meta_csp, media_header_csp, parse_range_header, pdf_header_csp,
+            resolve_byte_range, sandbox_header_csp, sandbox_meta_csp, PreviewFileKind, PreviewResponse,
+            ResolvedTarget,
+        };
+
+        const LOCAL_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
+        const REMOTE_RANGE_CHUNK: u64 = 1024 * 1024;
+        const MAX_FULL_SERVE: u64 = 50 * 1024 * 1024;
+
+        let parsed_range = range_header.and_then(parse_range_header);
         let resolved = self.previews.resolve(url_path)?;
-        if self.host(&resolved.host).is_ok_and(|h| h.kind == HostKind::Local) {
-            if resolved.is_file_token && resolved.identity.is_none() {
-                self.previews.invalidate_file_token(&resolved.token);
-                return Err(AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "preview.expired",
-                    "Preview URL has expired",
-                )
-                .into());
-            }
-            let path_c = resolved.path.clone();
-            let root_c = resolved.root.clone();
-            let expected_id = resolved.identity;
-            let max_bytes = resolved.max_bytes.unwrap_or(50 * 1024 * 1024);
-            let res = tokio::task::spawn_blocking(move || {
-                read_local_preview(&path_c, root_c.as_deref(), expected_id, max_bytes)
-            })
-            .await?;
-            let data = match res {
-                Ok(d) => d,
-                Err(LocalPreviewErr::IdentityChanged) => {
-                    if resolved.is_file_token {
-                        self.previews.invalidate_file_token(&resolved.token);
-                    }
-                    return Err(AppError::coded(
-                        error_codes::NOT_FOUND,
-                        "preview.expired",
-                        "Preview URL has expired",
-                    )
-                    .into());
+
+        match resolved {
+            ResolvedTarget::Inline {
+                html,
+                content_type,
+                allow_external,
+                ..
+            } => {
+                let total = html.len() as u64;
+                let csp = Some(sandbox_header_csp(allow_external, false).to_string());
+                if let Some(r) = parsed_range {
+                    let Ok((start, end)) = resolve_byte_range(r, total, LOCAL_RANGE_CHUNK) else {
+                        return Ok(PreviewResponse {
+                            status: 416,
+                            content_type: content_type.into(),
+                            body: Vec::new(),
+                            content_length: 0,
+                            accept_ranges: true,
+                            content_range: Some(format!("bytes */{total}")),
+                            csp,
+                        });
+                    };
+                    let slice = if head_only {
+                        Vec::new()
+                    } else {
+                        html[start as usize..=end as usize].to_vec()
+                    };
+                    return Ok(PreviewResponse {
+                        status: 206,
+                        content_type: content_type.into(),
+                        content_length: end - start + 1,
+                        body: slice,
+                        accept_ranges: true,
+                        content_range: Some(format!("bytes {start}-{end}/{total}")),
+                        csp,
+                    });
                 }
-                Err(LocalPreviewErr::Other(e)) => return Err(e),
-            };
-            return Ok((data, crate::preview::mime(&resolved.path)));
+                Ok(PreviewResponse {
+                    status: 200,
+                    content_type: content_type.into(),
+                    content_length: total,
+                    body: if head_only { Vec::new() } else { html },
+                    accept_ranges: true,
+                    content_range: None,
+                    csp,
+                })
+            }
+
+            ResolvedTarget::RootFile {
+                host,
+                root,
+                path,
+                chat_embed,
+                ..
+            } => {
+                let ctype = crate::preview::mime(&path);
+                let is_html = ctype.starts_with("text/html");
+                let is_pdf = ctype.starts_with("application/pdf");
+                let csp = Some(if chat_embed {
+                    sandbox_header_csp(false, true).to_string()
+                } else if is_pdf {
+                    pdf_header_csp().to_string()
+                } else {
+                    browser_root_header_csp().to_string()
+                });
+
+                if self.host(&host).is_ok_and(|h| h.kind == HostKind::Local) {
+                    // For chat-embedded HTML documents, inject `<meta>` CSP on full non-range responses.
+                    let want_meta = chat_embed && is_html && parsed_range.is_none();
+                    let path_c = path.clone();
+                    let root_c = root.clone();
+                    let slice = tokio::task::spawn_blocking(move || {
+                        read_local_preview_slice(
+                            &path_c,
+                            Some(&root_c),
+                            None,
+                            if parsed_range.is_some() || head_only {
+                                4 * 1024 * 1024 * 1024
+                            } else {
+                                MAX_FULL_SERVE
+                            },
+                            if want_meta { None } else { parsed_range },
+                            head_only,
+                            LOCAL_RANGE_CHUNK,
+                        )
+                    })
+                    .await?
+                    .map_err(|e| match e {
+                        LocalPreviewErr::IdentityChanged => AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "preview.expired",
+                            "Preview URL has expired",
+                        )
+                        .into(),
+                        LocalPreviewErr::Other(err) => err,
+                    })?;
+                    return Ok(build_local_slice_response(
+                        slice,
+                        ctype,
+                        csp,
+                        if want_meta { Some(sandbox_meta_csp(false, true)) } else { None },
+                        head_only,
+                    ));
+                }
+
+                // Remote RootFile
+                if let Some(r) = parsed_range {
+                    let _permit = self.media_semaphore(&host).acquire_owned().await?;
+                    if let Ok(resp) = self
+                        .serve_remote_raw_range(&host, &path, Some(&root), r, head_only, ctype, csp.clone())
+                        .await
+                    {
+                        return Ok(resp);
+                    }
+                }
+                let r = self
+                    .rpc(&host, "fs.read", json!({ "path": path, "raw": true, "root": root }))
+                    .await?;
+                let b64 = r["base64"]
+                    .as_str()
+                    .ok_or_else(|| AppError::i18n("preview.readFailed", "Failed to read preview file"))?;
+                let mut data = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                if chat_embed && is_html && parsed_range.is_none() {
+                    if let Ok(s) = std::str::from_utf8(&data) {
+                        data = inject_meta_csp(s, sandbox_meta_csp(false, true)).into_bytes();
+                    }
+                }
+                let full_chunk = (data.len() as u64).max(1);
+                Ok(slice_in_memory_response(&data, ctype, csp, parsed_range, head_only, full_chunk))
+            }
+
+            ResolvedTarget::SingleFile {
+                host,
+                path,
+                token,
+                identity,
+                max_bytes,
+                kind,
+                allow_external,
+                range_supported,
+            } => {
+                let ctype = match kind {
+                    PreviewFileKind::Html => "text/html; charset=utf-8",
+                    _ => crate::preview::mime(&path),
+                };
+                let csp = match kind {
+                    PreviewFileKind::Html => Some(sandbox_header_csp(allow_external, false).to_string()),
+                    PreviewFileKind::Pdf => Some(pdf_header_csp().to_string()),
+                    PreviewFileKind::Video | PreviewFileKind::Audio => Some(media_header_csp().to_string()),
+                    _ => None,
+                };
+
+                if self.host(&host).is_ok_and(|h| h.kind == HostKind::Local) {
+                    if identity.is_none() {
+                        self.previews.invalidate_file_token(&token);
+                        return Err(AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "preview.expired",
+                            "Preview URL has expired",
+                        )
+                        .into());
+                    }
+                    let want_meta = matches!(kind, PreviewFileKind::Html);
+                    let path_c = path.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        read_local_preview_slice(
+                            &path_c,
+                            None,
+                            identity,
+                            max_bytes,
+                            if want_meta { None } else { parsed_range },
+                            head_only,
+                            LOCAL_RANGE_CHUNK,
+                        )
+                    })
+                    .await?;
+                    let slice = match res {
+                        Ok(s) => s,
+                        Err(LocalPreviewErr::IdentityChanged) => {
+                            self.previews.invalidate_file_token(&token);
+                            return Err(AppError::coded(
+                                error_codes::NOT_FOUND,
+                                "preview.expired",
+                                "Preview URL has expired",
+                            )
+                            .into());
+                        }
+                        Err(LocalPreviewErr::Other(e)) => return Err(e),
+                    };
+                    if want_meta && !head_only && !yi_proto::media::sniff_html(&slice.data) {
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "fs.notHtml",
+                            "File is not an HTML file",
+                        )
+                        .into());
+                    }
+                    return Ok(build_local_slice_response(
+                        slice,
+                        ctype,
+                        csp,
+                        if want_meta {
+                            Some(sandbox_meta_csp(allow_external, false))
+                        } else {
+                            None
+                        },
+                        head_only,
+                    ));
+                }
+
+                // Remote SingleFile
+                if matches!(kind, PreviewFileKind::Html) {
+                    let data = if range_supported {
+                        let r = self
+                            .rpc(&host, "fs.read", json!({ "path": path, "media": "html", "strict": true }))
+                            .await?;
+                        let b64 = r["base64"]
+                            .as_str()
+                            .ok_or_else(|| AppError::i18n("preview.readFailed", "Failed to read preview file"))?;
+                        base64::engine::general_purpose::STANDARD.decode(b64)?
+                    } else {
+                        let r = self.rpc(&host, "fs.read", json!({ "path": path, "raw": true })).await?;
+                        let b64 = r["base64"]
+                            .as_str()
+                            .ok_or_else(|| AppError::i18n("preview.readFailed", "Failed to read preview file"))?;
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                        if !yi_proto::media::sniff_html(&bytes) {
+                            return Err(AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "fs.notHtml",
+                                "File is not an HTML file",
+                            )
+                            .into());
+                        }
+                        bytes
+                    };
+                    let injected = match std::str::from_utf8(&data) {
+                        Ok(s) => inject_meta_csp(s, sandbox_meta_csp(allow_external, false)).into_bytes(),
+                        Err(_) => data,
+                    };
+                    let total = injected.len() as u64;
+                    return Ok(PreviewResponse {
+                        status: 200,
+                        content_type: ctype.into(),
+                        content_length: total,
+                        body: if head_only { Vec::new() } else { injected },
+                        accept_ranges: false,
+                        content_range: None,
+                        csp,
+                    });
+                }
+
+                if kind.is_stream_media() {
+                    if !range_supported {
+                        if let Some((cached, eff_ctype)) = self.legacy_media_cache.lock().unwrap().get(&token) {
+                            return Ok(slice_in_memory_response(
+                                &cached,
+                                &eff_ctype,
+                                csp,
+                                parsed_range,
+                                head_only,
+                                LOCAL_RANGE_CHUNK,
+                            ));
+                        }
+                    }
+                    let _permit = self.media_semaphore(&host).acquire_owned().await?;
+                    let media_name = if matches!(kind, PreviewFileKind::Video) {
+                        "video"
+                    } else {
+                        "audio"
+                    };
+                    if range_supported {
+                        return self
+                            .serve_remote_media_range(
+                                &host,
+                                &path,
+                                media_name,
+                                parsed_range,
+                                head_only,
+                                ctype,
+                                csp,
+                                REMOTE_RANGE_CHUNK,
+                            )
+                            .await;
+                    }
+                    // Re-check cache after acquiring semaphore in case a concurrent request just populated it
+                    if let Some((cached, eff_ctype)) = self.legacy_media_cache.lock().unwrap().get(&token) {
+                        return Ok(slice_in_memory_response(
+                            &cached,
+                            &eff_ctype,
+                            csp,
+                            parsed_range,
+                            head_only,
+                            LOCAL_RANGE_CHUNK,
+                        ));
+                    }
+                    // Legacy remote daemon fallback: fetch raw once (<= 50 MiB), ALWAYS validate magic bytes locally,
+                    // and buffer in `legacy_media_cache` so subsequent Range probes/seeks never re-download the file.
+                    let r = self.rpc(&host, "fs.read", json!({ "path": path, "raw": true })).await?;
+                    let b64 = r["base64"]
+                        .as_str()
+                        .ok_or_else(|| AppError::i18n("preview.readFailed", "Failed to read preview file"))?;
+                    let data = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                    let sniff_kind = if matches!(kind, PreviewFileKind::Video) {
+                        yi_proto::media::MediaKind::Video
+                    } else {
+                        yi_proto::media::MediaKind::Audio
+                    };
+                    let sniffed = yi_proto::media::sniff_media(sniff_kind, &data).ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            if matches!(kind, PreviewFileKind::Video) {
+                                "fs.notVideo"
+                            } else {
+                                "fs.notAudio"
+                            },
+                            "File is not a supported media file",
+                        )
+                    })?;
+                    let eff_ctype = if ctype == "application/octet-stream" { sniffed } else { ctype };
+                    let data_arc = Arc::new(data);
+                    let cached = data_arc.len() <= LEGACY_MEDIA_CACHE_MAX_BYTES;
+                    if cached {
+                        self.legacy_media_cache.lock().unwrap().insert(
+                            token.clone(),
+                            eff_ctype.to_string(),
+                            data_arc.clone(),
+                        );
+                    }
+                    let max_chunk = if cached {
+                        LOCAL_RANGE_CHUNK
+                    } else {
+                        (data_arc.len() as u64).max(1)
+                    };
+                    return Ok(slice_in_memory_response(
+                        &data_arc,
+                        eff_ctype,
+                        csp,
+                        parsed_range,
+                        head_only,
+                        max_chunk,
+                    ));
+                }
+
+                // Remote Image / Pdf / Generic
+                let r = self.rpc(&host, "fs.read", json!({ "path": path, "raw": true })).await?;
+                let b64 = r["base64"]
+                    .as_str()
+                    .ok_or_else(|| AppError::i18n("preview.readFailed", "Failed to read preview file"))?;
+                let data = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                let full_chunk = (data.len() as u64).max(1);
+                Ok(slice_in_memory_response(&data, ctype, csp, parsed_range, head_only, full_chunk))
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_remote_media_range(
+        &self,
+        host: &str,
+        path: &str,
+        media_name: &str,
+        parsed_range: Option<crate::preview::ByteRange>,
+        head_only: bool,
+        fallback_ctype: &'static str,
+        csp: Option<String>,
+        max_chunk: u64,
+    ) -> Result<crate::preview::PreviewResponse> {
+        use base64::Engine;
+        use crate::preview::{resolve_byte_range, ByteRange, PreviewResponse};
+
+        if head_only || matches!(parsed_range, Some(ByteRange::Suffix(_))) {
+            let probe = self
+                .rpc(
+                    host,
+                    "fs.read",
+                    json!({ "path": path, "media": media_name, "strict": true, "probe": true }),
+                )
+                .await?;
+            let total = probe["size"].as_u64().unwrap_or(0);
+            let ctype = probe["mimeType"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_ctype)
+                .to_string();
+            if let Some(r) = parsed_range {
+                let Ok((start, end)) = resolve_byte_range(r, total, max_chunk) else {
+                    return Ok(PreviewResponse {
+                        status: 416,
+                        content_type: ctype,
+                        body: Vec::new(),
+                        content_length: 0,
+                        accept_ranges: true,
+                        content_range: Some(format!("bytes */{total}")),
+                        csp,
+                    });
+                };
+                if head_only {
+                    return Ok(PreviewResponse {
+                        status: 206,
+                        content_type: ctype,
+                        body: Vec::new(),
+                        content_length: end - start + 1,
+                        accept_ranges: true,
+                        content_range: Some(format!("bytes {start}-{end}/{total}")),
+                        csp,
+                    });
+                }
+                let want = end - start + 1;
+                let chunk_r = self
+                    .rpc(
+                        host,
+                        "fs.read",
+                        json!({ "path": path, "media": media_name, "strict": true, "offset": start, "length": want }),
+                    )
+                    .await?;
+                let b64 = chunk_r["base64"]
+                    .as_str()
+                    .ok_or_else(|| AppError::i18n("preview.readFailed", "Failed to read preview file"))?;
+                let body = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                let got_end = start + (body.len() as u64).saturating_sub(1);
+                return Ok(PreviewResponse {
+                    status: 206,
+                    content_type: ctype,
+                    content_length: body.len() as u64,
+                    body,
+                    accept_ranges: true,
+                    content_range: Some(format!("bytes {start}-{got_end}/{total}")),
+                    csp,
+                });
+            }
+            return Ok(PreviewResponse {
+                status: 200,
+                content_type: ctype,
+                body: Vec::new(),
+                content_length: total,
+                accept_ranges: true,
+                content_range: None,
+                csp,
+            });
+        }
+
+        // Single-RTT path for Bounded / FromStart Range requests
+        if let Some(r) = parsed_range {
+            let (start, want) = match r {
+                ByteRange::Bounded { start, end } => {
+                    if start > end {
+                        return Ok(PreviewResponse {
+                            status: 416,
+                            content_type: fallback_ctype.into(),
+                            body: Vec::new(),
+                            content_length: 0,
+                            accept_ranges: true,
+                            content_range: Some("bytes */*".into()),
+                            csp,
+                        });
+                    }
+                    (start, (end - start + 1).min(max_chunk))
+                }
+                ByteRange::FromStart(start) => (start, max_chunk),
+                ByteRange::Suffix(_) => unreachable!(),
+            };
+            let res = self
+                .rpc(
+                    host,
+                    "fs.read",
+                    json!({ "path": path, "media": media_name, "strict": true, "offset": start, "length": want }),
+                )
+                .await;
+            match res {
+                Ok(chunk_r) => {
+                    let total = chunk_r["size"].as_u64().unwrap_or(0);
+                    let ctype = chunk_r["mimeType"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback_ctype)
+                        .to_string();
+                    if total == 0 || start >= total {
+                        return Ok(PreviewResponse {
+                            status: 416,
+                            content_type: ctype,
+                            body: Vec::new(),
+                            content_length: 0,
+                            accept_ranges: true,
+                            content_range: Some(format!("bytes */{total}")),
+                            csp,
+                        });
+                    }
+                    let b64 = chunk_r["base64"]
+                        .as_str()
+                        .ok_or_else(|| AppError::i18n("preview.readFailed", "Failed to read preview file"))?;
+                    let body = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                    if body.is_empty() {
+                        return Ok(PreviewResponse {
+                            status: 416,
+                            content_type: ctype,
+                            body: Vec::new(),
+                            content_length: 0,
+                            accept_ranges: true,
+                            content_range: Some(format!("bytes */{total}")),
+                            csp,
+                        });
+                    }
+                    let end = start + body.len() as u64 - 1;
+                    return Ok(PreviewResponse {
+                        status: 206,
+                        content_type: ctype,
+                        content_length: body.len() as u64,
+                        body,
+                        accept_ranges: true,
+                        content_range: Some(format!("bytes {start}-{end}/{total}")),
+                        csp,
+                    });
+                }
+                Err(e) if error_detail(&e).is_some_and(|d| d.key == "fs.invalidRange") => {
+                    let total = self
+                        .rpc(
+                            host,
+                            "fs.read",
+                            json!({ "path": path, "media": media_name, "strict": true, "probe": true }),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|p| p["size"].as_u64())
+                        .unwrap_or(0);
+                    return Ok(PreviewResponse {
+                        status: 416,
+                        content_type: fallback_ctype.into(),
+                        body: Vec::new(),
+                        content_length: 0,
+                        accept_ranges: true,
+                        content_range: Some(format!("bytes */{total}")),
+                        csp,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Non-range full GET (<= 50 MiB, e.g. Blob fallback)
+        let r = self
+            .rpc(host, "fs.read", json!({ "path": path, "media": media_name, "strict": true }))
+            .await?;
+        let ctype = r["mimeType"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_ctype)
+            .to_string();
+        let b64 = r["base64"]
+            .as_str()
+            .ok_or_else(|| AppError::i18n("preview.readFailed", "Failed to read preview file"))?;
+        let body = base64::engine::general_purpose::STANDARD.decode(b64)?;
+        Ok(PreviewResponse {
+            status: 200,
+            content_type: ctype,
+            content_length: body.len() as u64,
+            body,
+            accept_ranges: true,
+            content_range: None,
+            csp,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_remote_raw_range(
+        &self,
+        host: &str,
+        path: &str,
+        root: Option<&str>,
+        range: crate::preview::ByteRange,
+        head_only: bool,
+        ctype: &'static str,
+        csp: Option<String>,
+    ) -> Result<crate::preview::PreviewResponse> {
+        use base64::Engine;
+        use crate::preview::{ByteRange, PreviewResponse};
+
+        let max_chunk: u64 = 1024 * 1024;
+        let (start, want) = match range {
+            ByteRange::Bounded { start, end } if start <= end => (start, (end - start + 1).min(max_chunk)),
+            ByteRange::FromStart(start) => (start, max_chunk),
+            _ => return Err(anyhow::anyhow!("unsupported suffix on remote raw range")),
+        };
         let r = self
             .rpc(
-                &resolved.host,
+                host,
                 "fs.read",
-                json!({ "path": resolved.path, "raw": true, "root": resolved.root }),
+                json!({ "path": path, "raw": true, "root": root, "offset": start, "length": want }),
             )
             .await?;
-        let b64 = r["base64"].as_str().ok_or_else(|| {
-            AppError::i18n("preview.readFailed", "Failed to read preview file")
-        })?;
-        let data = base64::engine::general_purpose::STANDARD.decode(b64)?;
-        Ok((data, crate::preview::mime(&resolved.path)))
+        if r["rangeSupported"].as_bool() != Some(true) {
+            return Err(anyhow::anyhow!("legacy daemon without range support"));
+        }
+        let total = r["size"].as_u64().unwrap_or(0);
+        if total == 0 || start >= total {
+            return Ok(PreviewResponse {
+                status: 416,
+                content_type: ctype.into(),
+                body: Vec::new(),
+                content_length: 0,
+                accept_ranges: true,
+                content_range: Some(format!("bytes */{total}")),
+                csp,
+            });
+        }
+        let b64 = r["base64"]
+            .as_str()
+            .ok_or_else(|| AppError::i18n("preview.readFailed", "Failed to read preview file"))?;
+        let body = base64::engine::general_purpose::STANDARD.decode(b64)?;
+        let len = body.len() as u64;
+        if len == 0 {
+            return Ok(PreviewResponse {
+                status: 416,
+                content_type: ctype.into(),
+                body: Vec::new(),
+                content_length: 0,
+                accept_ranges: true,
+                content_range: Some(format!("bytes */{total}")),
+                csp,
+            });
+        }
+        let end = start + len - 1;
+        Ok(PreviewResponse {
+            status: 206,
+            content_type: ctype.into(),
+            content_length: len,
+            body: if head_only { Vec::new() } else { body },
+            accept_ranges: true,
+            content_range: Some(format!("bytes {start}-{end}/{total}")),
+            csp,
+        })
     }
 
     /// One port-forward connection: connects to 127.0.0.1:port on the host
@@ -5428,13 +6316,121 @@ fn local_file_identity(file: &std::fs::File, meta: &std::fs::Metadata) -> Result
     }
 }
 
-fn read_local_preview(
+struct LocalPreviewSlice {
+    total: u64,
+    range: Option<(u64, u64)>,
+    unsatisfiable: bool,
+    data: Vec<u8>,
+}
+
+fn build_local_slice_response(
+    slice: LocalPreviewSlice,
+    ctype: &'static str,
+    csp: Option<String>,
+    inject_meta: Option<&'static str>,
+    head_only: bool,
+) -> crate::preview::PreviewResponse {
+    if slice.unsatisfiable {
+        return crate::preview::PreviewResponse {
+            status: 416,
+            content_type: ctype.into(),
+            body: Vec::new(),
+            content_length: 0,
+            accept_ranges: true,
+            content_range: Some(format!("bytes */{}", slice.total)),
+            csp,
+        };
+    }
+    if let Some((start, end)) = slice.range {
+        let len = end - start + 1;
+        return crate::preview::PreviewResponse {
+            status: 206,
+            content_type: ctype.into(),
+            content_length: len,
+            body: if head_only { Vec::new() } else { slice.data },
+            accept_ranges: true,
+            content_range: Some(format!("bytes {start}-{end}/{}", slice.total)),
+            csp,
+        };
+    }
+    let mut data = slice.data;
+    if let Some(meta_csp) = inject_meta {
+        if !head_only {
+            if let Ok(s) = std::str::from_utf8(&data) {
+                data = crate::preview::inject_meta_csp(s, meta_csp).into_bytes();
+            }
+        }
+    }
+    let content_length = if head_only { slice.total } else { data.len() as u64 };
+    crate::preview::PreviewResponse {
+        status: 200,
+        content_type: ctype.into(),
+        content_length,
+        body: if head_only { Vec::new() } else { data },
+        accept_ranges: inject_meta.is_none(),
+        content_range: None,
+        csp,
+    }
+}
+
+fn slice_in_memory_response(
+    data: &[u8],
+    ctype: &str,
+    csp: Option<String>,
+    parsed_range: Option<crate::preview::ByteRange>,
+    head_only: bool,
+    max_chunk: u64,
+) -> crate::preview::PreviewResponse {
+    let total = data.len() as u64;
+    if let Some(r) = parsed_range {
+        let Ok((start, end)) = crate::preview::resolve_byte_range(r, total, max_chunk) else {
+            return crate::preview::PreviewResponse {
+                status: 416,
+                content_type: ctype.into(),
+                body: Vec::new(),
+                content_length: 0,
+                accept_ranges: true,
+                content_range: Some(format!("bytes */{total}")),
+                csp,
+            };
+        };
+        let len = end - start + 1;
+        let body = if head_only {
+            Vec::new()
+        } else {
+            data[start as usize..=end as usize].to_vec()
+        };
+        return crate::preview::PreviewResponse {
+            status: 206,
+            content_type: ctype.into(),
+            content_length: len,
+            body,
+            accept_ranges: true,
+            content_range: Some(format!("bytes {start}-{end}/{total}")),
+            csp,
+        };
+    }
+    crate::preview::PreviewResponse {
+        status: 200,
+        content_type: ctype.into(),
+        content_length: total,
+        body: if head_only { Vec::new() } else { data.to_vec() },
+        accept_ranges: true,
+        content_range: None,
+        csp,
+    }
+}
+
+fn read_local_preview_slice(
     path: &str,
     root: Option<&str>,
     expected_id: Option<crate::preview::FileIdentity>,
     max_bytes: u64,
-) -> std::result::Result<Vec<u8>, LocalPreviewErr> {
-    use std::io::Read;
+    range: Option<crate::preview::ByteRange>,
+    head_only: bool,
+    max_chunk: u64,
+) -> std::result::Result<LocalPreviewSlice, LocalPreviewErr> {
+    use std::io::{Read, Seek, SeekFrom};
     let mut p = crate::localipc::expand_path(path);
     if let Some(root) = root {
         let root = std::fs::canonicalize(crate::localipc::expand_path(root)).map_err(|e| LocalPreviewErr::Other(e.into()))?;
@@ -5450,7 +6446,7 @@ fn read_local_preview(
         }
         p = real;
     }
-    let file = open_local_preview_file(&p).map_err(|e| {
+    let mut file = open_local_preview_file(&p).map_err(|e| {
         if expected_id.is_some() && e.kind() == std::io::ErrorKind::NotFound {
             LocalPreviewErr::IdentityChanged
         } else {
@@ -5478,7 +6474,8 @@ fn read_local_preview(
             return Err(LocalPreviewErr::IdentityChanged);
         }
     }
-    if meta.len() > max_bytes {
+    let total = meta.len();
+    if total > max_bytes {
         return Err(LocalPreviewErr::Other(
             AppError::coded(
                 error_codes::INVALID_PARAMS,
@@ -5488,11 +6485,71 @@ fn read_local_preview(
             .into(),
         ));
     }
-    let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1))
+    if let Some(r) = range {
+        let Ok((start, end)) = crate::preview::resolve_byte_range(r, total, max_chunk) else {
+            return Ok(LocalPreviewSlice {
+                total,
+                range: None,
+                unsatisfiable: true,
+                data: Vec::new(),
+            });
+        };
+        if head_only {
+            return Ok(LocalPreviewSlice {
+                total,
+                range: Some((start, end)),
+                unsatisfiable: false,
+                data: Vec::new(),
+            });
+        }
+        let want = end - start + 1;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| LocalPreviewErr::Other(e.into()))?;
+        let mut buf = Vec::with_capacity(want as usize);
+        file.take(want)
+            .read_to_end(&mut buf)
+            .map_err(|e| LocalPreviewErr::Other(e.into()))?;
+        let actual_end = if buf.is_empty() {
+            return Ok(LocalPreviewSlice {
+                total,
+                range: None,
+                unsatisfiable: true,
+                data: Vec::new(),
+            });
+        } else {
+            start + buf.len() as u64 - 1
+        };
+        return Ok(LocalPreviewSlice {
+            total,
+            range: Some((start, actual_end)),
+            unsatisfiable: false,
+            data: buf,
+        });
+    }
+    if head_only {
+        return Ok(LocalPreviewSlice {
+            total,
+            range: None,
+            unsatisfiable: false,
+            data: Vec::new(),
+        });
+    }
+    let full_cap = max_bytes.min(50 * 1024 * 1024);
+    if total > full_cap {
+        return Err(LocalPreviewErr::Other(
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "preview.fileTooLarge",
+                "File is too large and exceeds the limit",
+            )
+            .into(),
+        ));
+    }
+    let mut buf = Vec::with_capacity(total as usize);
+    file.take(full_cap.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| LocalPreviewErr::Other(e.into()))?;
-    if buf.len() as u64 > max_bytes {
+    if buf.len() as u64 > full_cap {
         return Err(LocalPreviewErr::Other(
             AppError::coded(
                 error_codes::INVALID_PARAMS,
@@ -5502,7 +6559,22 @@ fn read_local_preview(
             .into(),
         ));
     }
-    Ok(buf)
+    Ok(LocalPreviewSlice {
+        total,
+        range: None,
+        unsatisfiable: false,
+        data: buf,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_local_preview(
+    path: &str,
+    root: Option<&str>,
+    expected_id: Option<crate::preview::FileIdentity>,
+    max_bytes: u64,
+) -> std::result::Result<Vec<u8>, LocalPreviewErr> {
+    read_local_preview_slice(path, root, expected_id, max_bytes, None, false, 4 * 1024 * 1024).map(|s| s.data)
 }
 
 /// Advance a cached subscription watermark only across contiguous sequences (or explicit clear resets).
@@ -8986,5 +10058,101 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         let reset_sub_env: super::SubscribeRawEnvelope = serde_json::from_str(&reset_sub_raw).unwrap();
         let merged_reset = super::build_merged_subscribe_json(&reset_sub_env, events_slice, false, 41);
         assert_eq!(super::try_extract_subscribe_tail_meta(&merged_reset), Some((41, true)));
+    }
+
+    #[tokio::test]
+    async fn legacy_remote_media_range_caches_full_file_and_fetches_once() {
+        use base64::Engine;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new(dir.path().to_path_buf(), None, false, std::sync::Arc::new(|_| {}));
+        add_ssh_host(&hub, "ssh-legacy", 22).await;
+        let conn = hub.conn("ssh-legacy");
+        conn.protocol_version.store(2, Ordering::SeqCst);
+
+        let (main_c, main_s) = tokio::io::duplex(65536);
+        let (mr, mw) = tokio::io::split(main_c);
+        let main_rpc = crate::rpc::RpcConn::start(mr, mw, std::sync::Arc::new(|_| {}));
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc { conn_id: 1, config_ver: 0, rpc: main_rpc.clone() });
+        *conn.bulk.lock().await = super::Bulk {
+            conn_id: 1,
+            cmd: None,
+            local: false,
+            rpc: None,
+            io_rpc: None,
+            session_disabled: true,
+            io_disabled: true,
+        };
+
+        // Construct a valid MP4 payload (128 KiB) with `ftypisom` magic bytes
+        let mut mp4 = vec![0u8; 128 * 1024];
+        mp4[..12].copy_from_slice(&[0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm']);
+        for (i, b) in mp4[12..].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&mp4);
+        let rpc_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let rpc_calls_srv = rpc_calls.clone();
+        let b64_srv = b64.clone();
+
+        let main_srv = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(main_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: yi_proto::Request = serde_json::from_str(&line).unwrap();
+                rpc_calls_srv.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(req.method, "fs.read");
+                let resp = serde_json::json!({
+                    "id": req.id,
+                    "result": { "base64": b64_srv, "size": 128 * 1024 }
+                });
+                sw.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                sw.flush().await.unwrap();
+            }
+        });
+
+        let tok = hub.previews.file_token_ext(
+            "ssh-legacy",
+            "/remote/demo.mp4",
+            None,
+            50 * 1024 * 1024,
+            crate::preview::PreviewFileKind::Video,
+            false,
+            false, // legacy daemon without range support
+        );
+        let path = format!("{tok}/demo.mp4");
+
+        // 1. HEAD populates cache with 1 remote RPC
+        let r_head = hub.serve_preview_range(&path, None, true).await.unwrap();
+        assert_eq!(r_head.status, 200);
+        assert_eq!(r_head.content_length, 128 * 1024);
+        assert!(r_head.body.is_empty());
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Safari probe bytes=0-1 hits cache (0 extra RPCs) and returns exact 2 bytes
+        let r_probe = hub.serve_preview_range(&path, Some("bytes=0-1"), false).await.unwrap();
+        assert_eq!(r_probe.status, 206);
+        assert_eq!(r_probe.content_range.as_deref(), Some("bytes 0-1/131072"));
+        assert_eq!(r_probe.body, mp4[0..2]);
+
+        // 3. Open-ended bytes=0- hits cache (0 extra RPCs)
+        let r_open = hub.serve_preview_range(&path, Some("bytes=0-"), false).await.unwrap();
+        assert_eq!(r_open.status, 206);
+        assert_eq!(r_open.body.len(), 128 * 1024);
+
+        // 4. Mid-file bounded seek & suffix tail probe hit cache (0 extra RPCs)
+        let r_mid = hub.serve_preview_range(&path, Some("bytes=4096-4195"), false).await.unwrap();
+        assert_eq!(r_mid.status, 206);
+        assert_eq!(r_mid.body, mp4[4096..=4195]);
+
+        let r_tail = hub.serve_preview_range(&path, Some("bytes=-64"), false).await.unwrap();
+        assert_eq!(r_tail.status, 206);
+        assert_eq!(r_tail.body, mp4[128 * 1024 - 64..]);
+
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 1, "legacy remote media must only be fetched once across Range probes");
+        main_rpc.close();
+        main_srv.abort();
     }
 }

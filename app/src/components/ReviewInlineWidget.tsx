@@ -241,7 +241,7 @@ export function ReviewInlineWidget({
                         <div className="wp-inline-rev-user">{m.text}</div>
                       ) : (
                         <div className="wp-inline-rev-ai">
-                          <ChatMarkdown text={m.text} />
+                          <ChatMarkdown text={m.text} embedMode="manual" disableFullscreen />
                         </div>
                       )}
                     </div>
@@ -253,7 +253,7 @@ export function ReviewInlineWidget({
                           <span className="spinner mini" />
                           <span>{tx('reviewReplyStreaming', { tool: toolName })}</span>
                         </div>
-                        {streamingText?.trim() && <ChatMarkdown text={streamingText} streaming />}
+                        {streamingText?.trim() && <ChatMarkdown text={streamingText} streaming embedMode="manual" disableFullscreen />}
                       </div>
                     </div>
                   )}

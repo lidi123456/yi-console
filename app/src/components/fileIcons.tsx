@@ -37,13 +37,15 @@ export function gitText(code: string): string {
 
 // ---------- File icons: shape and color by extension ----------
 
-type Glyph = 'doc' | 'code' | 'term' | 'json' | 'image' | 'md' | 'gear' | 'table' | 'pdf';
+type Glyph = 'doc' | 'code' | 'term' | 'json' | 'image' | 'video' | 'audio' | 'md' | 'gear' | 'table' | 'pdf';
 const GLYPH: Record<Glyph, string> = {
   doc: 'M4 1.5h5.5L13 5v9.5H4zM9.5 1.5V5H13',
   code: 'M6 4.5L2.5 8 6 11.5M10 4.5L13.5 8 10 11.5',
   term: 'M2 3h12v10H2zM4.5 6.5L6.5 8l-2 1.5M8 10h3',
   json: 'M6 2.5C4.5 2.5 4.5 3.5 4.5 5S4 8 3 8c1 0 1.5 1.5 1.5 3s0 2.5 1.5 2.5M10 2.5c1.5 0 1.5 1 1.5 2.5S12 8 13 8c-1 0-1.5 1.5-1.5 3s0 2.5-1.5 2.5',
   image: 'M2 3h12v10H2zM2 11l3.5-3.5 3 3 2-2L14 12M10.5 6h.01',
+  video: 'M2 3.5h12v9H2zM6.5 6l4 2-4 2z',
+  audio: 'M6 12V4.5l7-1.5v7.5M4.5 12a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM11.5 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z',
   md: 'M1.5 4h13v8h-13zM3.5 10V6l2 2 2-2v4M11 6v4M9.5 8.5L11 10l1.5-1.5',
   table: 'M2 3h12v10H2zM2 6.5h12M2 10h12M6 3v10',
   pdf: 'M4 1.5h5.5L13 5v9.5H4zM9.5 1.5V5H13M6 11.5c1.5-1 2.5-3 2.5-5 0 2 1 4 2.5 4.5',
@@ -68,6 +70,8 @@ const KINDS: [RegExp, Glyph, string][] = [
   [/^(csv|tsv|xlsx|xls)$/, 'table', '#1f9d55'],
   [/^pdf$/, 'pdf', '#d1453b'],
   [/^(png|jpg|jpeg|gif|webp|bmp|ico|svg|avif)$/, 'image', '#a074c4'],
+  [/^(mp4|webm|mov|m4v|ogv|mkv|avi)$/, 'video', '#2563eb'],
+  [/^(mp3|wav|ogg|oga|m4a|flac|aac|opus|weba)$/, 'audio', '#0d9488'],
 ];
 
 function fileKind(name: string): [Glyph, string] {

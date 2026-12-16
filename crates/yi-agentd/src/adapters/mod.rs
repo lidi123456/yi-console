@@ -18,15 +18,18 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
-/// Tells the model in chat mode how to show diagrams and images: Yi Console displays Markdown images in replies that reference local files on the host.
+/// Tells the model in chat mode how to show diagrams, media, and interactive animations: Yi Console renders Markdown embeds in replies.
 /// Claude gets it via `--append-system-prompt`, Codex via `developerInstructions`; ACP has no system prompt entry point, so it's not added
 pub const IMAGE_HINT: &str = "Your replies are shown in the Yi Console app, which renders Markdown. \
-To show the user an image file on this machine (a screenshot, chart or generated picture), embed it with \
-Markdown image syntax and its absolute path, e.g. ![chart](/abs/path/chart.png); wrap a path containing \
-spaces in angle brackets: ![chart](</abs/path/my chart.png>). \
+To show the user an image, video, or audio file on this machine (a screenshot, chart, recording, or generated media), \
+embed it with Markdown image syntax and its absolute path, e.g. ![chart](/abs/path/chart.png) or ![demo](/abs/path/demo.mp4); \
+wrap a path containing spaces in angle brackets: ![demo](</abs/path/my demo.mp4>). \
 For flowcharts and other supported diagrams, use fenced code blocks with the language mermaid; \
 Yi Console renders them inline. Start with the diagram type, use plain text labels, close the code fence, \
-and omit configuration directives, HTML, external resources, click actions and custom style statements.";
+and omit configuration directives, HTML, external resources, click actions and custom style statements. \
+Only when the user explicitly asks for an interactive animation, live visualization, or runnable UI prototype, \
+use a closed fenced code block with `html preview` or `svg preview` (prefer self-contained code without external network dependencies); \
+keep ordinary HTML/SVG code examples in plain `html` / `svg` fences.";
 
 /// Everything we add to the system prompt of Claude (`--append-system-prompt`) and Codex (`developerInstructions`)
 pub fn system_text(spec: &StartSpec) -> String {

@@ -116,6 +116,16 @@ export interface OpenPdfFile {
   rev: number;
 }
 
+export interface OpenMediaFile {
+  kind: 'video' | 'audio';
+  path: string;
+  /** Streaming Range URL on ahfs / /fsv/ */
+  mediaSrc: string;
+  size: number;
+  modified: number;
+  rev: number;
+}
+
 export interface OpenDeletedFile {
   kind: 'deleted';
   path: string;
@@ -166,6 +176,7 @@ export type OpenFile =
   | OpenBinaryFile
   | OpenImageFile
   | OpenPdfFile
+  | OpenMediaFile
   | OpenDeletedFile
   | OpenUntitledFile
   | OpenCommitFile
@@ -175,7 +186,7 @@ export type OpenFile =
   | OpenSubagentTab;
 
 export type OpenEditableFile = OpenTextFile | OpenUntitledFile;
-export type OpenDiskFile = OpenTextFile | OpenBinaryFile | OpenImageFile | OpenPdfFile;
+export type OpenDiskFile = OpenTextFile | OpenBinaryFile | OpenImageFile | OpenPdfFile | OpenMediaFile;
 
 export interface OpenFileFlags {
   kind?: OpenFile['kind'];
@@ -233,7 +244,14 @@ export function isDirtyOpenFile(f: OpenFile | null | undefined): boolean {
 /** Disk-backed files eligible for in-memory LRU caching (excludes untitled/deleted/virtual tabs and truncated text). */
 export function isCacheableDiskFile(f: OpenFile | null | undefined): f is OpenDiskFile {
   if (!f) return false;
-  return f.kind === 'binary' || f.kind === 'image' || f.kind === 'pdf' || (f.kind === 'text' && !f.truncated);
+  return (
+    f.kind === 'binary' ||
+    f.kind === 'image' ||
+    f.kind === 'pdf' ||
+    f.kind === 'video' ||
+    f.kind === 'audio' ||
+    (f.kind === 'text' && !f.truncated)
+  );
 }
 
 /** Full UTF-8 on-disk text files eligible for unsaved draft persistence in `dirtyDraftCache`. */
@@ -242,7 +260,9 @@ export function isDraftRestorableFile(f: OpenFile | null | undefined): f is Open
 }
 
 /** A workspace or deleted file tab backed by a real repo/disk path (excludes web/commit/review/side virtual tabs). */
-export function isWorkspaceFileTab(f: OpenFile | null | undefined): f is OpenTextFile | OpenBinaryFile | OpenImageFile | OpenPdfFile | OpenDeletedFile | OpenUntitledFile;
+export function isWorkspaceFileTab(
+  f: OpenFile | null | undefined,
+): f is OpenTextFile | OpenBinaryFile | OpenImageFile | OpenPdfFile | OpenMediaFile | OpenDeletedFile | OpenUntitledFile;
 export function isWorkspaceFileTab<T extends OpenFileFlags>(f: T | null | undefined): f is T;
 export function isWorkspaceFileTab<T extends OpenFileFlags>(f: T | null | undefined): f is T {
   if (!f) return false;
@@ -252,6 +272,8 @@ export function isWorkspaceFileTab<T extends OpenFileFlags>(f: T | null | undefi
       f.kind === 'binary' ||
       f.kind === 'image' ||
       f.kind === 'pdf' ||
+      f.kind === 'video' ||
+      f.kind === 'audio' ||
       f.kind === 'deleted' ||
       f.kind === 'untitled'
     );
@@ -265,7 +287,14 @@ export function isDiskFileTab<T extends OpenFileFlags>(f: T | null | undefined):
 export function isDiskFileTab<T extends OpenFileFlags>(f: T | null | undefined): f is T {
   if (!f) return false;
   if (f.kind !== undefined) {
-    return f.kind === 'text' || f.kind === 'binary' || f.kind === 'image' || f.kind === 'pdf';
+    return (
+      f.kind === 'text' ||
+      f.kind === 'binary' ||
+      f.kind === 'image' ||
+      f.kind === 'pdf' ||
+      f.kind === 'video' ||
+      f.kind === 'audio'
+    );
   }
   return isWorkspaceFileTab(f) && !f.untitled && !f.deleted;
 }

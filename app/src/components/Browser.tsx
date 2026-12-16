@@ -28,9 +28,16 @@ import { canUseBrowser } from '../browserUse';
 import { clampZoom, isDefaultZoom } from '../browserZoom';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
-import { isHttpPreviewBase } from '../previewSupport';
+import {
+  getPreviewTransportGen,
+  onPreviewTransportOpen,
+  previewFileUrl,
+  previewUrl,
+  supportsStreamingFilePreview,
+} from '../previewUrls';
+export { previewFileUrl, previewUrl, supportsStreamingFilePreview };
 import { errorToast, hostStatus, sessionInfo, toast, useStore } from '../store';
-import { hubCall, isTauri, onHubEvent, rpc } from '../transport';
+import { hubCall, isTauri, rpc } from '../transport';
 import type { BrowserDownload, BrowserEngine, BrowserSessionMeta, BrowserViewStatus } from '../types';
 import { AI_PREFIX, handToAiBrowser, isAiTab, ratioSize } from './AiBrowser';
 import { BookmarkStarPopover, BrowserBookmarksBar } from './BrowserBookmarksBar';
@@ -116,71 +123,6 @@ export function normalizeUrl(s: string): string {
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1']);
 
-const tokens = new Map<string, Promise<string>>();
-let transportGen = 0;
-const transportSubs = new Set<() => void>();
-onHubEvent((ev) => {
-  if (ev?.type === 'transport' && (ev.status === 'closed' || ev.status === 'open')) {
-    tokens.clear();
-    if (ev.status === 'open') {
-      transportGen++;
-      for (const fn of transportSubs) fn();
-    }
-  }
-});
-let cachedPreviewBase: string | null = null;
-async function previewBaseUrl(): Promise<string> {
-  if (cachedPreviewBase) return cachedPreviewBase;
-  if (isTauri) {
-    const { convertFileSrc } = await import('@tauri-apps/api/core');
-    cachedPreviewBase = convertFileSrc('', 'ahfs').replace(/\/?$/, '/');
-  } else {
-    cachedPreviewBase = `${location.origin}/fsv/`;
-  }
-  return cachedPreviewBase;
-}
-
-export async function supportsStreamingFilePreview(): Promise<boolean> {
-  return isHttpPreviewBase(await previewBaseUrl());
-}
-
-export async function previewUrl(hostId: string, root: string, abs: string): Promise<string> {
-  const k = `${hostId}\n${root}`;
-  let t = tokens.get(k);
-  if (!t) {
-    const p = hubCall<{ token: string }>('preview.root', { id: hostId, root }).then((r) => r.token);
-    t = p;
-    tokens.set(k, p);
-    p.catch(() => {
-      if (tokens.get(k) === p) tokens.delete(k);
-    });
-  }
-  const token = await t;
-  const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
-  const r = norm(root);
-  const a = norm(abs);
-  if (a !== r && !a.toLowerCase().startsWith(r.toLowerCase() + '/')) throw new Error(tx('onlyFilesInsideTheWorkspace'));
-  const rel = a.slice(r.length + 1).split('/').map(encodeURIComponent).join('/');
-  const base = await previewBaseUrl();
-  return `${base}${token}/${rel}`;
-}
-
-export async function previewFileUrl(
-  hostId: string,
-  path: string,
-  kind?: 'image' | 'pdf',
-): Promise<{ url: string; path: string; size?: number; modified?: number; mimeType?: string }> {
-  const r = await hubCall<{ token: string; path: string; size?: number; modified?: number; mimeType?: string }>('preview.file', {
-    id: hostId,
-    path,
-    kind,
-  });
-  const base = await previewBaseUrl();
-  const name = (r.path || path).split(/[\\/]/).pop() || (kind === 'pdf' ? 'file.pdf' : 'file');
-  const q = r.modified != null ? `?v=${r.modified}` : '';
-  return { ...r, url: `${base}${r.token}/${encodeURIComponent(name)}${q}` };
-}
-
 type Resolved =
   | { src: string; sandboxed: boolean; via?: string; back?: string; forwardOrigin?: string; view?: string; navSeq?: number }
   | { error: string };
@@ -248,14 +190,8 @@ export function BrowserPane({
   const [input, setInput] = useState(file ?? url);
   const [res, setRes] = useState<Resolved | null>(null);
   const [n, setN] = useState(0);
-  const [tGen, setTGen] = useState(transportGen);
-  useEffect(() => {
-    const bump = () => setTGen(transportGen);
-    transportSubs.add(bump);
-    return () => {
-      transportSubs.delete(bump);
-    };
-  }, []);
+  const [tGen, setTGen] = useState(getPreviewTransportGen);
+  useEffect(() => onPreviewTransportOpen(() => setTGen(getPreviewTransportGen())), []);
   const [loading, setLoading] = useState(false);
   const [switchingEngine, setSwitchingEngine] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);

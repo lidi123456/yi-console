@@ -4,6 +4,7 @@
 //! and over the stdio of SSH exec `yi-agentd bridge` remotely.
 
 pub mod agent;
+pub mod media;
 pub use agent::*;
 
 use serde::{Deserialize, Serialize};

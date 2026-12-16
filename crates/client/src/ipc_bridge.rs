@@ -222,12 +222,19 @@ pub async fn serve_stream<R, W>(
         tokio::spawn(async move {
             let resp = if req.cmd == "__preview" {
                 let path = req.args["path"].as_str().unwrap_or("");
-                match hub.serve_preview(path).await {
-                    Ok((bytes, mime)) => WireResp {
+                let range = req.args["range"].as_str();
+                let head = req.args["head"].as_bool() == Some(true);
+                match hub.serve_preview_range(path, range, head).await {
+                    Ok(pr) => WireResp {
                         id: req.id,
                         result: Some(json!({
-                            "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
-                            "mime": mime,
+                            "status": pr.status,
+                            "data": base64::engine::general_purpose::STANDARD.encode(&pr.body),
+                            "mime": pr.content_type,
+                            "contentLength": pr.content_length,
+                            "acceptRanges": pr.accept_ranges,
+                            "contentRange": pr.content_range,
+                            "csp": pr.csp,
                         })),
                         error: None,
                         error_code: None,
@@ -526,13 +533,41 @@ impl HubProxy {
     }
 
     pub async fn serve_preview(&self, url_path: &str) -> Result<(Vec<u8>, String)> {
-        let r = self.call("__preview", json!({ "path": url_path })).await?;
+        let r = self.serve_preview_range(url_path, None, false).await?;
+        Ok((r.body, r.content_type))
+    }
+
+    pub async fn serve_preview_range(
+        &self,
+        url_path: &str,
+        range: Option<&str>,
+        head_only: bool,
+    ) -> Result<crate::preview::PreviewResponse> {
+        let r = self
+            .call(
+                "__preview",
+                json!({ "path": url_path, "range": range, "head": head_only }),
+            )
+            .await?;
         let b64 = r["data"].as_str().ok_or_else(|| {
             AppError::i18n("ipc.previewReadFailed", "Failed to read preview data")
         })?;
         let mime = r["mime"].as_str().unwrap_or("application/octet-stream").to_string();
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
-        Ok((bytes, mime))
+        let body = base64::engine::general_purpose::STANDARD.decode(b64)?;
+        let status = r["status"].as_u64().unwrap_or(200) as u16;
+        let content_length = r["contentLength"].as_u64().unwrap_or(body.len() as u64);
+        let accept_ranges = r["acceptRanges"].as_bool().unwrap_or(false);
+        let content_range = r["contentRange"].as_str().map(str::to_string);
+        let csp = r["csp"].as_str().map(str::to_string);
+        Ok(crate::preview::PreviewResponse {
+            status,
+            content_type: mime,
+            body,
+            content_length,
+            accept_ranges,
+            content_range,
+            csp,
+        })
     }
 
     pub fn close(&self) {

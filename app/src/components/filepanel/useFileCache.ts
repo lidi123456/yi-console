@@ -58,6 +58,11 @@ export function useFileCache() {
           bytes = (f.pdf?.length ?? 0) * 2 + (f.pdfSrc?.length ?? 0);
           stored = { ...f, path: cacheKey(f.path) };
           break;
+        case 'video':
+        case 'audio':
+          bytes = f.mediaSrc.length;
+          stored = { ...f, path: cacheKey(f.path) };
+          break;
         case 'binary':
           bytes = 0;
           stored = { ...f, path: cacheKey(f.path) };

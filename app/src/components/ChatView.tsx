@@ -1,4 +1,6 @@
 import { ChatMarkdown } from './ChatMarkdown';
+import { ChatMediaCard } from './ChatMediaCard';
+import { extractUserMediaPaths } from '../embedMarkdown';
 import { Fragment, createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
@@ -3545,13 +3547,13 @@ export const ChatView = memo(function ChatView({
       onClick={(e) => {
         // Click an image in a reply to enlarge it
         const t = e.target as HTMLElement;
-        if (t.tagName === 'IMG' && t.closest('.md') && !t.closest('.mermaid-block')) {
+        if (t.tagName === 'IMG' && t.closest('.md') && !t.closest('.mermaid-block, .embed-slot-box')) {
           openImage((t as HTMLImageElement).src, hostId && info?.id ? { hostId, sessionId: info.id } : undefined);
         }
       }}
       onContextMenu={(e) => {
         const t = e.target as HTMLElement;
-        if (t.tagName === 'IMG' && t.closest('.md') && !t.closest('.mermaid-block')) {
+        if (t.tagName === 'IMG' && t.closest('.md') && !t.closest('.mermaid-block, .embed-slot-box')) {
           imageMenu(e, (t as HTMLImageElement).src, hostId && info?.id ? { target: { hostId, sessionId: info.id } } : undefined);
         }
       }}
@@ -3648,6 +3650,7 @@ export const ChatView = memo(function ChatView({
               const parsed = parseContextMessage(userRawText);
               const followUp = parseFindingFollowUp(parsed.text);
               const shownText = followUp.text;
+              const userMediaRefs = imgCtx ? extractUserMediaPaths(shownText) : [];
               const canReedit = !!onReedit && !!(shownText.trim() || parsed.refs.length > 0 || it.images.length > 0);
               const canRewind = !busy && !inSubagentView && !!hostId && !!info && info.mode === 'structured' && !info.sideChat && !info.review && !info.bot;
               const isUserCopied = copiedUserKey === it.key;
@@ -3743,6 +3746,20 @@ export const ChatView = memo(function ChatView({
                     </div>
                   )}
                   {shownText.trim() && <div className="bubble">{shownText}</div>}
+                  {userMediaRefs.length > 0 && imgCtx && (
+                    <div className="msg-user-media">
+                      {userMediaRefs.map((m) => (
+                        <ChatMediaCard
+                          key={`${m.kind}:${m.path}`}
+                          kind={m.kind}
+                          sourceKind="file"
+                          src={m.path}
+                          ctx={imgCtx}
+                          compact
+                        />
+                      ))}
+                    </div>
+                  )}
                   <div className="msg-user-actions">
                     <span className="msg-time">{fullTime(it.ts)}</span>
                     {userActionButtons()}

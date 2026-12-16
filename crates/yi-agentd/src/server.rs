@@ -3537,11 +3537,26 @@ async fn dispatch_inner(
             let if_unchanged = p["ifModified"].as_i64().zip(p["ifSize"].as_u64());
             tokio::task::spawn_blocking(move || crate::fsapi::read_image_if_changed(&path, strict, probe, if_unchanged)).await??
         }
+        FS_READ if p["media"].is_string() => {
+            let path = s(&p, "path")?.to_string();
+            let media = p["media"].as_str().unwrap_or("").to_string();
+            let strict = p["strict"].as_bool() == Some(true);
+            let probe = p["probe"].as_bool() == Some(true);
+            let offset = p["offset"].as_u64();
+            let length = p["length"].as_u64();
+            tokio::task::spawn_blocking(move || crate::fsapi::read_media(&path, &media, strict, probe, offset, length)).await??
+        }
         FS_READ if p["raw"].as_bool() == Some(true) => {
             let path = s(&p, "path")?.to_string();
             let root = p["root"].as_str().map(str::to_string);
-            let if_unchanged = p["ifModified"].as_i64().zip(p["ifSize"].as_u64());
-            tokio::task::spawn_blocking(move || crate::fsapi::read_raw_if_changed(&path, root.as_deref(), if_unchanged)).await??
+            if p["offset"].is_u64() || p["length"].is_u64() {
+                let offset = p["offset"].as_u64().unwrap_or(0);
+                let length = p["length"].as_u64().unwrap_or(1024 * 1024);
+                tokio::task::spawn_blocking(move || crate::fsapi::read_raw_range(&path, root.as_deref(), offset, length)).await??
+            } else {
+                let if_unchanged = p["ifModified"].as_i64().zip(p["ifSize"].as_u64());
+                tokio::task::spawn_blocking(move || crate::fsapi::read_raw_if_changed(&path, root.as_deref(), if_unchanged)).await??
+            }
         }
         PORTS_LIST => tokio::task::spawn_blocking(crate::ports::list).await??,
         FS_GREP => {

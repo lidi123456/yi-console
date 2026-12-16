@@ -30,7 +30,7 @@
         "style-src": "'self' 'unsafe-inline'",
         "img-src": "'self' data: blob: ahfs: http://ahfs.localhost http: https:",
         "font-src": "'self' data:",
-        "media-src": "'self' blob: data:",
+        "media-src": "'self' blob: data: ahfs: http://ahfs.localhost http: https:",
         "connect-src": "'self' ipc: http://ipc.localhost ahfs: http://ahfs.localhost blob: data: http: https:",
         "frame-src": "'self' blob: ahfs: http://ahfs.localhost http: https:",
         "worker-src": "'none'",

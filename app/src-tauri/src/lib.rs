@@ -195,11 +195,16 @@ impl HubBackend {
         })
     }
 
-    async fn serve_preview(&self, path: &str) -> Result<(Vec<u8>, String), String> {
+    async fn serve_preview_range(
+        &self,
+        path: &str,
+        range: Option<&str>,
+        head_only: bool,
+    ) -> Result<yi_client::preview::PreviewResponse, String> {
         let res = match self {
-            Self::Local(h) => h.serve_preview(path).await.map(|(b, m)| (b, m.to_string())),
+            Self::Local(h) => h.serve_preview_range(path, range, head_only).await,
             #[cfg(target_os = "android")]
-            Self::Proxy(p) => p.serve_preview(path).await,
+            Self::Proxy(p) => p.serve_preview_range(path, range, head_only).await,
         };
         res.map_err(|e| format!("{e:#}"))
     }
@@ -475,23 +480,51 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updater::Pending::default());
     let builder = builder
-        // Browser tabs previewing web pages on the host: ahfs://localhost/<token>/<relative path> (http://ahfs.localhost/… on Windows / Android)
+        // Browser tabs, media streams, and sandboxed chat embeds: ahfs://localhost/<token>/<relative path> (http://ahfs.localhost/… on Windows / Android)
         .register_asynchronous_uri_scheme_protocol("ahfs", |ctx, req, responder| {
             let hub = ctx.app_handle().state::<Hub>().0.clone();
             let path = req.uri().path().to_string();
+            let head_only = req.method() == tauri::http::Method::HEAD;
+            let range = req
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             tauri::async_runtime::spawn(async move {
-                let (code, ctype, body) = match hub.serve_preview(&path).await {
-                    Ok((b, m)) => (200, m, b),
-                    Err(e) => (404, "text/plain; charset=utf-8".into(), e.into_bytes()),
+                let resp = match hub.serve_preview_range(&path, range.as_deref(), head_only).await {
+                    Ok(pr) => {
+                        let mut b = tauri::http::Response::builder()
+                            .status(pr.status)
+                            .header("Content-Type", pr.content_type)
+                            .header("Content-Length", pr.content_length.to_string())
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "no-cache")
+                            .header("Referrer-Policy", "no-referrer")
+                            .header("X-Content-Type-Options", "nosniff");
+                        if pr.accept_ranges {
+                            b = b.header("Accept-Ranges", "bytes");
+                        }
+                        if let Some(cr) = pr.content_range {
+                            b = b.header("Content-Range", cr);
+                        }
+                        if let Some(csp) = pr.csp {
+                            b = b.header("Content-Security-Policy", csp);
+                        }
+                        b.body(pr.body).unwrap()
+                    }
+                    Err(e) => {
+                        let body = if head_only { Vec::new() } else { e.into_bytes() };
+                        tauri::http::Response::builder()
+                            .status(404)
+                            .header("Content-Type", "text/plain; charset=utf-8")
+                            .header("Content-Length", body.len().to_string())
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "no-cache")
+                            .header("X-Content-Type-Options", "nosniff")
+                            .body(body)
+                            .unwrap()
+                    }
                 };
-                let resp = tauri::http::Response::builder()
-                    .status(code)
-                    .header("Content-Type", ctype)
-                    .header("Content-Length", body.len().to_string())
-                    .header("Access-Control-Allow-Origin", "*")
-                    .header("Cache-Control", "no-cache")
-                    .body(body)
-                    .unwrap();
                 responder.respond(resp);
             });
         })

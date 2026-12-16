@@ -19,6 +19,7 @@ import zhBrowserUse from './zh/browserUse.json';
 import zhMcpSettings from './zh/mcpSettings.json';
 import zhComposer from './zh/composer.json';
 import zhDiffView from './zh/diffView.json';
+import zhEmbeds from './zh/embeds.json';
 import zhErrors from './zh/errors.json';
 import zhFilePanel from './zh/filePanel.json';
 import zhFilePreview from './zh/filePreview.json';
@@ -83,6 +84,7 @@ import enBrowserUse from './en/browserUse.json';
 import enMcpSettings from './en/mcpSettings.json';
 import enComposer from './en/composer.json';
 import enDiffView from './en/diffView.json';
+import enEmbeds from './en/embeds.json';
 import enErrors from './en/errors.json';
 import enFilePanel from './en/filePanel.json';
 import enFilePreview from './en/filePreview.json';
@@ -150,6 +152,7 @@ export const resources = {
     mcpSettings: zhMcpSettings,
     composer: zhComposer,
     diffView: zhDiffView,
+    embeds: zhEmbeds,
     errors: zhErrors,
     filePanel: zhFilePanel,
     filePreview: zhFilePreview,
@@ -216,6 +219,7 @@ export const resources = {
     mcpSettings: enMcpSettings,
     composer: enComposer,
     diffView: enDiffView,
+    embeds: enEmbeds,
     errors: enErrors,
     filePanel: enFilePanel,
     filePreview: enFilePreview,

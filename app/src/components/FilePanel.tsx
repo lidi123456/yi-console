@@ -50,6 +50,8 @@ import { PaneDiff } from './DiffView';
 import { MergeDiff, oneSided, type MergeDiffHandle } from './MergeDiff';
 import type { DiffRulerStats } from '../diffOverviewModel';
 import { CsvView, ImageView, MdPreview, PdfView } from './FilePreview';
+import { ChatMediaCard } from './ChatMediaCard';
+import { AUDIO_EXTS, VIDEO_EXTS } from '../embedMarkdown';
 import { GrepPanel } from './GrepPanel';
 import { QuickOpen, type QuickMode } from './QuickOpen';
 import { OPEN_CHANGES, OPEN_FILE, takeOpenChanges, takeOpenFiles, takeOpenTurn } from './SessionActions';
@@ -557,6 +559,7 @@ export function FilePanel({
   const [dropDir, setDropDir] = useState<string | null>(null);
   const [uploading, setUploading] = useState(0);
   const isLocal = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind === 'local');
+  const hostName = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.name) || hostId;
   const connected = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
   const reviewVer = useReviewStoreVersion();
   const subagentUiVer = useSubagentUiVersion();
@@ -1004,6 +1007,49 @@ export function FilePanel({
           const r = await rpc<{ path: string; size: number; modified: number; base64: string }>(hostId, 'fs.read', { path: diskPath, raw: true });
           opened = { kind: 'pdf', path: unverbatim(r.path || diskPath), size: r.size, modified: r.modified, pdf: r.base64, rev: nextFileRev() };
         }
+      } else if (VIDEO_EXTS.has(extOf(diskPath)) || AUDIO_EXTS.has(extOf(diskPath))) {
+        const mediaKind = VIDEO_EXTS.has(extOf(diskPath)) ? 'video' : 'audio';
+        try {
+          const r = await previewFileUrl(hostId, diskPath, mediaKind);
+          opened = {
+            kind: mediaKind,
+            path: unverbatim(r.path || diskPath),
+            size: r.size ?? 0,
+            modified: r.modified ?? 0,
+            mediaSrc: r.url,
+            rev: nextFileRev(),
+          };
+        } catch (err) {
+          const errKey = (err as { detail?: { key?: string } } | null)?.detail?.key;
+          if (
+            errKey === 'fs.notVideo' ||
+            errKey === 'fs.notAudio' ||
+            errKey === 'fs.fileTooLarge' ||
+            errKey === 'fs.fileTooLargeWithSize' ||
+            errKey === 'fs.tooLarge'
+          ) {
+            try {
+              const r = await rpc<FsReadResult>(hostId, 'fs.read', { path: diskPath });
+              opened = {
+                kind: 'binary',
+                path: unverbatim(r.path || diskPath),
+                size: r.size,
+                modified: r.modified,
+                rev: nextFileRev(),
+              };
+            } catch {
+              opened = {
+                kind: 'binary',
+                path: unverbatim(diskPath),
+                size: 0,
+                modified: 0,
+                rev: nextFileRev(),
+              };
+            }
+          } else {
+            throw err;
+          }
+        }
       } else {
         const r = await rpc<FsReadResult>(hostId, 'fs.read', { path: diskPath });
         opened = openFileFromFsRead(r, nextFileRev());
@@ -1036,6 +1082,20 @@ export function FilePanel({
     const wantsDiff = isDiffTab(cached.path);
     const targetPath = stripDiffTabPrefix(reqPath ?? cached.path);
     const wrapTab = (f: OpenDiskFile): OpenDiskFile => (wantsDiff ? { ...f, path: diffTabPath(f.path) } : f);
+    if (cached.kind === 'video' || cached.kind === 'audio') {
+      const r = await previewFileUrl(hostId, targetPath, cached.kind);
+      if (r.modified === cached.modified && r.size === cached.size && r.url === cached.mediaSrc) return 'unchanged';
+      const fresh: OpenDiskFile = {
+        kind: cached.kind,
+        path: unverbatim(r.path || targetPath),
+        size: r.size ?? 0,
+        modified: r.modified ?? 0,
+        mediaSrc: r.url,
+        rev: nextFileRev(),
+      };
+      putCachedFile(fresh);
+      return wrapTab(fresh);
+    }
     const canStreamCached =
       isLocal &&
       ((cached.kind === 'image' && isStreamingImageSrc(cached.image)) || (cached.kind === 'pdf' && !!cached.pdfSrc)) &&
@@ -5559,6 +5619,18 @@ export function FilePanel({
     />
   ) : file.kind === 'pdf' ? (
     <PdfView key={`${file.path}#${file.rev}`} src={file.pdfSrc} base64={file.pdf} onDownload={() => download(file.path)} />
+  ) : file.kind === 'video' || file.kind === 'audio' ? (
+    <ChatMediaCard
+      key={`${file.path}#${file.rev}`}
+      kind={file.kind}
+      sourceKind="file"
+      src={file.path}
+      title={baseName(file.path)}
+      ctx={{ hostId, hostName, local: isLocal, cwd: root ?? undefined, sessionId }}
+      standalone
+      initialUrl={file.mediaSrc}
+      initialSize={file.size}
+    />
   ) : file.kind === 'binary' ? (
     <div className="wp-empty">
       <div className="wp-empty-title">{tx('cannotPreviewThisFile')}</div>

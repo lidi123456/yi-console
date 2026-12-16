@@ -3,6 +3,13 @@ import { Marked, marked, type MarkedExtension, type Tokens } from 'marked';
 import { CHAT_ALLOWED_ATTR, CHAT_ALLOWED_TAGS, CHAT_URI_SAFE_DATA_ATTR, createNoRawHtmlExtension } from './chatMarkdownHtml';
 import { formatLineRange, parseContextMessage } from './contextRefs';
 import { isUnsafeCssStyle, normalizeCssForFilter, SVG_URL_ATTRS } from './cssFilter';
+import {
+  classifyMediaExt,
+  isClosedCodeFence,
+  isUnfinishedStreamingLine,
+  parseFenceMeta,
+  type EmbedSpec,
+} from './embedMarkdown';
 import { getT } from './i18n';
 import { createMathMarkdownExtensions, isClosedMathFence, type MathItem } from './mathMarkdown';
 import { fmtTokens } from './statsCore';
@@ -200,6 +207,7 @@ export function renderMarkdown(src: string): string {
 export interface DiagramMarkdownResult {
   readonly html: string;
   readonly diagrams: readonly { readonly source: string; readonly closed: boolean }[];
+  readonly embeds: readonly EmbedSpec[];
   readonly maths: readonly MathItem[];
   readonly marker: string;
   cloneContent(): DocumentFragment;
@@ -207,30 +215,166 @@ export interface DiagramMarkdownResult {
 
 interface DiagramRenderCtx {
   marker: string;
+  src: string;
+  scanPos: number;
+  streaming: boolean;
   diagrams: { source: string; closed: boolean }[];
+  embeds: EmbedSpec[];
+  embedsEnabled: boolean;
+  slotCounts: Record<string, number>;
   maths: MathItem[];
+}
+
+function advanceScanPos(ctx: DiagramRenderCtx, raw: string) {
+  if (!raw) return;
+  const idx = ctx.src.indexOf(raw, ctx.scanPos);
+  if (idx >= 0) ctx.scanPos = idx + raw.length;
+}
+
+function nextSlotKey(ctx: DiagramRenderCtx, kind: EmbedSpec['kind']): string {
+  const idx = ctx.slotCounts[kind] ?? 0;
+  ctx.slotCounts[kind] = idx + 1;
+  return `${kind}:${idx}`;
 }
 
 function makeDiagramCodeRenderer(getCtx: () => DiagramRenderCtx) {
   return function code(token: Tokens.Code) {
-    const lang = token.lang?.trim().split(/\s+/)[0].toLowerCase() ?? '';
+    const ctx = getCtx();
+    advanceScanPos(ctx, token.raw);
+    const meta = parseFenceMeta(token.lang);
+    const lang = meta.lang;
     if (lang === 'mermaid') {
-      const lines = token.raw.trimEnd().split('\n');
-      const fence = /^ {0,3}(`{3,}|~{3,})/.exec(lines[0]);
-      const closed =
-        !!fence &&
-        lines.length > 1 &&
-        new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \t]*$`).test(lines[lines.length - 1]);
-      const ctx = getCtx();
+      const closed = isClosedCodeFence(token.raw);
       const index = ctx.diagrams.push({ source: token.text, closed }) - 1;
+      if (ctx.embedsEnabled) {
+        const slotKey = nextSlotKey(ctx, 'mermaid');
+        ctx.embeds.push({ slotKey, kind: 'mermaid', source: token.text, closed });
+        return `<div class="md-embed-slot" data-embed="${ctx.marker}" data-slot="${slotKey}"></div>`;
+      }
       return `<div data-diagram="${ctx.marker}" data-index="${index}"></div>`;
     }
     if (lang === 'math' && isClosedMathFence(token.raw)) {
       const tex = token.text.trim();
       if (!tex) return false;
-      const ctx = getCtx();
       const index = ctx.maths.push({ tex, display: true, raw: token.raw.trimEnd() }) - 1;
       return `<div class="md-math-block" data-math="${ctx.marker}" data-index="${index}"></div>\n`;
+    }
+    if (ctx.embedsEnabled && (lang === 'html' || lang === 'svg')) {
+      const closed = isClosedCodeFence(token.raw);
+      const kind = lang === 'html' ? 'html-code' : 'svg-code';
+      const slotKey = nextSlotKey(ctx, kind);
+      ctx.embeds.push({
+        slotKey,
+        kind,
+        source: token.text,
+        closed,
+        autoPreview: meta.preview,
+        lang,
+      });
+      return `<div class="md-embed-slot" data-embed="${ctx.marker}" data-slot="${slotKey}"></div>`;
+    }
+    return false;
+  };
+}
+
+function makeDiagramImageRenderer(getCtx: () => DiagramRenderCtx) {
+  return function image({ href, text, title }: Tokens.Image) {
+    const c = classifyImageSrc(href ?? '');
+    if (c.kind === 'data') return false;
+    if (c.kind === 'other') return escAttr(text || href || '');
+    const ctx = getCtx();
+    if (ctx.embedsEnabled) {
+      const mediaKind = classifyMediaExt(c.src);
+      // Only video and audio use Markdown image syntax `![desc](...)`; disk `.html` uses standalone link syntax.
+      if (mediaKind === 'video' || mediaKind === 'audio') {
+        const slotKey = nextSlotKey(ctx, mediaKind);
+        ctx.embeds.push({
+          slotKey,
+          kind: mediaKind,
+          sourceKind: c.kind === 'web' ? 'web' : 'file',
+          src: c.src,
+          title: text || title || basename(c.src) || c.src,
+        });
+        return `<span class="md-embed-slot md-embed-inline" data-embed="${ctx.marker}" data-slot="${slotKey}"></span>`;
+      }
+    }
+    const t = title ? ` data-title="${escAttr(title)}"` : '';
+    return `<span class="md-rimg" data-kind="${c.kind}" data-src="${escAttr(c.src)}" data-alt="${escAttr(text ?? '')}"${t}></span>`;
+  };
+}
+
+function makeDiagramParagraphRenderer(getCtx: () => DiagramRenderCtx) {
+  return function paragraph(this: { parser: { parseInline(tokens: Tokens.Generic[]): string } }, token: Tokens.Paragraph) {
+    const ctx = getCtx();
+    if (!ctx.embedsEnabled || !token.tokens?.length) return false;
+    // Recognize a standalone link paragraph: `[label](path_or_url)` with only optional whitespace around it
+    let linkTok: Tokens.Link | null = null;
+    for (const child of token.tokens) {
+      if (child.type === 'text' && !child.raw.trim()) continue;
+      if (child.type === 'link' && !linkTok) {
+        linkTok = child as Tokens.Link;
+        continue;
+      }
+      advanceScanPos(ctx, token.raw);
+      return false;
+    }
+    if (!linkTok || !linkTok.href) {
+      advanceScanPos(ctx, token.raw);
+      return false;
+    }
+    // While streaming, do not upgrade an unfinished trailing line (`[demo.mp4](/path)` with no newline yet)
+    // so mid-sentence links like `[demo.mp4](/path) has been generated` never flash as embed cards.
+    if (ctx.streaming) {
+      const check = isUnfinishedStreamingLine(ctx.src, token.raw, ctx.scanPos);
+      ctx.scanPos = check.nextPos;
+      if (check.unfinished) return false;
+    } else {
+      advanceScanPos(ctx, token.raw);
+    }
+    const rawHref = linkTok.href.trim();
+    const labelText = (linkTok.text || '').trim();
+
+    // Public direct video/audio URL on its own line
+    if (/^https?:\/\//i.test(rawHref)) {
+      const mediaKind = classifyMediaExt(rawHref);
+      if (mediaKind === 'video' || mediaKind === 'audio') {
+        const slotKey = nextSlotKey(ctx, mediaKind);
+        ctx.embeds.push({
+          slotKey,
+          kind: mediaKind,
+          sourceKind: 'web',
+          src: rawHref,
+          title: labelText || linkTok.title || basename(rawHref.split(/[?#]/)[0]) || rawHref,
+        });
+        return `<div class="md-embed-slot" data-embed="${ctx.marker}" data-slot="${slotKey}"></div>\n`;
+      }
+      return false;
+    }
+
+    // Host file link on its own line (video, audio, or disk `.html` preview card)
+    const f = parseFileHref(rawHref);
+    if (!f || f.line) return false;
+    const mediaKind = classifyMediaExt(f.path);
+    if (mediaKind === 'video' || mediaKind === 'audio') {
+      const slotKey = nextSlotKey(ctx, mediaKind);
+      ctx.embeds.push({
+        slotKey,
+        kind: mediaKind,
+        sourceKind: 'file',
+        src: f.path,
+        title: labelText || linkTok.title || basename(f.path) || f.path,
+      });
+      return `<div class="md-embed-slot" data-embed="${ctx.marker}" data-slot="${slotKey}"></div>\n`;
+    }
+    if (mediaKind === 'html') {
+      const slotKey = nextSlotKey(ctx, 'html-file');
+      ctx.embeds.push({
+        slotKey,
+        kind: 'html-file',
+        path: f.path,
+        title: labelText || linkTok.title || basename(f.path) || f.path,
+      });
+      return `<div class="md-embed-slot" data-embed="${ctx.marker}" data-slot="${slotKey}"></div>\n`;
     }
     return false;
   };
@@ -244,6 +388,14 @@ const diagramMarked = new Marked(
       ...chatOptions.renderer,
       code: makeDiagramCodeRenderer(() => {
         if (!activeDiagramCtx) throw new Error('diagramMarked invoked without active render context');
+        return activeDiagramCtx;
+      }),
+      image: makeDiagramImageRenderer(() => {
+        if (!activeDiagramCtx) throw new Error('diagramMarked image invoked without active render context');
+        return activeDiagramCtx;
+      }),
+      paragraph: makeDiagramParagraphRenderer(() => {
+        if (!activeDiagramCtx) throw new Error('diagramMarked paragraph invoked without active render context');
         return activeDiagramCtx;
       }),
     },
@@ -262,6 +414,7 @@ const diagramMarkdownCache = new Map<string, DiagramMarkdownResult>();
 function makeDiagramResult(
   rawHtml: string,
   diagrams: { source: string; closed: boolean }[],
+  embeds: EmbedSpec[],
   maths: MathItem[],
   marker: string,
 ): DiagramMarkdownResult {
@@ -275,6 +428,7 @@ function makeDiagramResult(
     cachedHtml = rawHtml;
   }
   const frozenDiagrams = Object.freeze(diagrams.map((d) => Object.freeze({ ...d })));
+  const frozenEmbeds = Object.freeze(embeds.map((e) => Object.freeze({ ...e })));
   const frozenMaths = Object.freeze(maths.map((m) => Object.freeze({ ...m })));
   const result: DiagramMarkdownResult = {
     get html() {
@@ -282,6 +436,7 @@ function makeDiagramResult(
       return cachedHtml;
     },
     diagrams: frozenDiagrams,
+    embeds: frozenEmbeds,
     maths: frozenMaths,
     marker,
     cloneContent() {
@@ -294,34 +449,50 @@ function makeDiagramResult(
   return Object.freeze(result);
 }
 
-/** Preserve code, diagram and math token boundaries (including fences/blocks nested in lists/quotes) during streaming. */
+/** Preserve code, diagram, embed, and math token boundaries (including fences/blocks nested in lists/quotes) during streaming. */
 export function renderDiagramMarkdown(
   src: string,
-  opts?: { extraExtensions?: MarkedExtension[]; cache?: boolean },
+  opts?: { extraExtensions?: MarkedExtension[]; cache?: boolean; embeds?: boolean; streaming?: boolean },
 ): DiagramMarkdownResult {
   const hasExtra = !!(opts?.extraExtensions && opts.extraExtensions.length > 0);
-  const useCache = !hasExtra && opts?.cache !== false && src.length <= DIAGRAM_CACHE_MAX_SRC;
+  const embedsEnabled = opts?.embeds === true;
+  const streaming = opts?.streaming === true;
+  const cacheKey = `${embedsEnabled ? 'E' : 'D'}:${src}`;
+  const useCache = !hasExtra && !streaming && opts?.cache !== false && src.length <= DIAGRAM_CACHE_MAX_SRC;
   if (useCache) {
-    const hit = diagramMarkdownCache.get(src);
+    const hit = diagramMarkdownCache.get(cacheKey);
     if (hit) {
-      diagramMarkdownCache.delete(src);
-      diagramMarkdownCache.set(src, hit);
+      diagramMarkdownCache.delete(cacheKey);
+      diagramMarkdownCache.set(cacheKey, hit);
       return hit;
     }
   }
 
   const diagrams: { source: string; closed: boolean }[] = [];
+  const embeds: EmbedSpec[] = [];
   const maths: MathItem[] = [];
   const marker = `yi-${Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join('')}`;
   let rawHtml: string;
   if (hasExtra) {
-    const localCtx: DiagramRenderCtx = { marker, diagrams, maths };
+    const localCtx: DiagramRenderCtx = {
+      marker,
+      src,
+      scanPos: 0,
+      streaming,
+      diagrams,
+      embeds,
+      embedsEnabled,
+      slotCounts: {},
+      maths,
+    };
     const parser = new Marked(
       {
         ...chatOptions,
         renderer: {
           ...chatOptions.renderer,
           code: makeDiagramCodeRenderer(() => localCtx),
+          image: makeDiagramImageRenderer(() => localCtx),
+          paragraph: makeDiagramParagraphRenderer(() => localCtx),
         },
       },
       createNoRawHtmlExtension(),
@@ -331,7 +502,17 @@ export function renderDiagramMarkdown(
     rawHtml = parser.parse(src, { async: false }) as string;
   } else {
     const prevCtx = activeDiagramCtx;
-    activeDiagramCtx = { marker, diagrams, maths };
+    activeDiagramCtx = {
+      marker,
+      src,
+      scanPos: 0,
+      streaming,
+      diagrams,
+      embeds,
+      embedsEnabled,
+      slotCounts: {},
+      maths,
+    };
     try {
       rawHtml = diagramMarked.parse(src, { async: false }) as string;
     } finally {
@@ -339,9 +520,9 @@ export function renderDiagramMarkdown(
     }
   }
 
-  const res = makeDiagramResult(rawHtml, diagrams, maths, marker);
+  const res = makeDiagramResult(rawHtml, diagrams, embeds, maths, marker);
   if (useCache) {
-    diagramMarkdownCache.set(src, res);
+    diagramMarkdownCache.set(cacheKey, res);
     if (diagramMarkdownCache.size > DIAGRAM_CACHE_MAX) {
       const oldest = diagramMarkdownCache.keys().next().value;
       if (oldest !== undefined) diagramMarkdownCache.delete(oldest);

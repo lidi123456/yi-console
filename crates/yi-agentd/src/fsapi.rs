@@ -236,6 +236,213 @@ fn sniff_image(h: &[u8]) -> Option<&'static str> {
 
 /// Limit for things that need the raw file content, like downloads and PDF previews: 50MB (about 67MB in JSON after base64)
 pub(crate) const MAX_RAW: u64 = 50 * 1024 * 1024;
+/// Defensive file size cap for streamed Range media previews (4 GiB)
+pub(crate) const MAX_MEDIA: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum single Range read chunk returned over JSON-RPC (4 MiB raw -> ~5.3 MiB base64)
+pub(crate) const MAX_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
+
+/// Probe or read a byte range of a video, audio, or HTML file with optional strict magic-byte validation.
+/// Returns `rangeSupported: true` so clients can distinguish upgraded daemons from legacy text-fallback responses.
+pub fn read_media(
+    path: &str,
+    media: &str,
+    strict: bool,
+    probe: bool,
+    offset: Option<u64>,
+    length: Option<u64>,
+) -> Result<Value> {
+    use base64::Engine;
+    let p = crate::paths::expand(path);
+    let mut f = std::fs::File::open(&p).map_err(|e| map_not_found(&p, e))?;
+    let meta = f.metadata()?;
+    if meta.is_dir() {
+        return Err(is_directory_err());
+    }
+    let size = meta.len();
+    let mod_ms = mtime(&meta);
+
+    let mut head = Vec::new();
+    (&mut f)
+        .take(yi_proto::media::SNIFF_PREFIX_BYTES as u64)
+        .read_to_end(&mut head)?;
+
+    let (mime, max_limit) = match media {
+        "video" => {
+            let m = yi_proto::media::sniff_video(&head);
+            if strict && m.is_none() {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "fs.notVideo",
+                    "File is not a supported video",
+                )
+                .into());
+            }
+            (m.unwrap_or(""), MAX_MEDIA)
+        }
+        "audio" => {
+            let m = yi_proto::media::sniff_audio(&head);
+            if strict && m.is_none() {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "fs.notAudio",
+                    "File is not a supported audio file",
+                )
+                .into());
+            }
+            (m.unwrap_or(""), MAX_MEDIA)
+        }
+        "html" => {
+            if strict && !yi_proto::media::sniff_html(&head) {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "fs.notHtml",
+                    "File is not an HTML file",
+                )
+                .into());
+            }
+            ("text/html; charset=utf-8", MAX_RAW)
+        }
+        _ => {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "fs.invalidMediaKind",
+                "Invalid media kind",
+            )
+            .into());
+        }
+    };
+
+    let too_big = size > max_limit;
+    if probe {
+        return Ok(json!({
+            "path": p.display().to_string(),
+            "size": size,
+            "modified": mod_ms,
+            "mimeType": mime,
+            "tooBig": too_big,
+            "rangeSupported": true,
+        }));
+    }
+    if too_big {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.fileTooLarge",
+            "File exceeds preview size limit",
+        )
+        .into());
+    }
+
+    if offset.is_some() || length.is_some() {
+        let off = offset.unwrap_or(0);
+        if off > size {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "fs.invalidRange",
+                "Byte range offset exceeds file size",
+            )
+            .into());
+        }
+        let avail = size - off;
+        let want = length.unwrap_or(1024 * 1024).min(MAX_RANGE_CHUNK).min(avail);
+        f.seek(SeekFrom::Start(off))?;
+        let mut buf = Vec::with_capacity(want as usize);
+        f.take(want).read_to_end(&mut buf)?;
+        return Ok(json!({
+            "path": p.display().to_string(),
+            "size": size,
+            "modified": mod_ms,
+            "mimeType": mime,
+            "offset": off,
+            "length": buf.len(),
+            "rangeSupported": true,
+            "base64": base64::engine::general_purpose::STANDARD.encode(buf),
+        }));
+    }
+
+    if size > MAX_RAW {
+        let size_mb = format!("{:.1}", size as f64 / 1048576.0);
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.fileTooLargeWithSize",
+            format!("File exceeds 50MB ({size_mb}MB)"),
+        )
+        .param("sizeMb", size_mb)
+        .into());
+    }
+    f.seek(SeekFrom::Start(0))?;
+    let mut buf = Vec::with_capacity(size as usize);
+    f.take(MAX_RAW + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_RAW {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.tooLarge",
+            "File exceeds the 50MB size limit",
+        )
+        .into());
+    }
+    Ok(json!({
+        "path": p.display().to_string(),
+        "size": size,
+        "modified": mod_ms,
+        "mimeType": mime,
+        "rangeSupported": true,
+        "base64": base64::engine::general_purpose::STANDARD.encode(buf),
+    }))
+}
+
+/// Read a byte range of a raw file (used by preview root serving for embedded media inside workspace HTML).
+pub fn read_raw_range(path: &str, root: Option<&str>, offset: u64, length: u64) -> Result<Value> {
+    use base64::Engine;
+    let mut p = crate::paths::expand(path);
+    if let Some(root) = root {
+        let root_path = crate::paths::expand(root);
+        let root = std::fs::canonicalize(&root_path).map_err(|e| map_not_found(&root_path, e))?;
+        let real = std::fs::canonicalize(&p).map_err(|e| map_not_found(&p, e))?;
+        if !real.starts_with(&root) {
+            return Err(AppError::forbidden(
+                "fs.outsidePreviewRoot",
+                "Cannot read files outside the preview root",
+            )
+            .into());
+        }
+        p = real;
+    }
+    let mut f = std::fs::File::open(&p).map_err(|e| map_not_found(&p, e))?;
+    let meta = f.metadata()?;
+    if meta.is_dir() {
+        return Err(is_directory_err());
+    }
+    let size = meta.len();
+    if size > MAX_MEDIA {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.fileTooLarge",
+            "File exceeds preview size limit",
+        )
+        .into());
+    }
+    if offset > size {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.invalidRange",
+            "Byte range offset exceeds file size",
+        )
+        .into());
+    }
+    let want = length.min(MAX_RANGE_CHUNK).min(size - offset);
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::with_capacity(want as usize);
+    f.take(want).read_to_end(&mut buf)?;
+    Ok(json!({
+        "path": p.display().to_string(),
+        "size": size,
+        "modified": mtime(&meta),
+        "offset": offset,
+        "length": buf.len(),
+        "rangeSupported": true,
+        "base64": base64::engine::general_purpose::STANDARD.encode(buf),
+    }))
+}
 
 /// Read a whole file as is and return base64 (downloads, PDF previews).
 /// With root (web previews), only files inside root may be read: compare after resolving symlinks,
@@ -2245,6 +2452,58 @@ mod tests {
             assert_eq!(res_sym["skipped"].as_array().unwrap().len(), 1);
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret foo\n");
         }
+    }
+
+    #[test]
+    fn read_media_validates_magic_bytes_and_reads_ranges() {
+        use base64::Engine;
+        let tmp = tempfile::tempdir().unwrap();
+        let mp4 = tmp.path().join("demo.mp4");
+        let mut payload = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".to_vec();
+        payload.extend_from_slice(b"VIDEO_BODY_0123456789");
+        std::fs::write(&mp4, &payload).unwrap();
+
+        let secret = tmp.path().join("fake.mp4");
+        std::fs::write(&secret, b"-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+
+        let mp4_path = mp4.display().to_string();
+        let secret_path = secret.display().to_string();
+
+        // Strict magic-byte check rejects secret masquerading as .mp4
+        assert!(read_media(&secret_path, "video", true, true, None, None).is_err());
+        assert!(read_media(&secret_path, "html", true, true, None, None).is_err());
+
+        // Probe reports rangeSupported + size + mimeType
+        let probed = read_media(&mp4_path, "video", true, true, None, None).unwrap();
+        assert_eq!(probed["rangeSupported"], true);
+        assert_eq!(probed["size"], payload.len() as u64);
+        assert_eq!(probed["mimeType"], "video/mp4");
+
+        // Exact bounded 2-byte Range probe (Safari/AVFoundation style)
+        let first2 = read_media(&mp4_path, "video", true, false, Some(0), Some(2)).unwrap();
+        let b2 = base64::engine::general_purpose::STANDARD
+            .decode(first2["base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(b2, &payload[..2]);
+
+        // Mid-file slice
+        let mid = read_media(&mp4_path, "video", true, false, Some(24), Some(10)).unwrap();
+        let bmid = base64::engine::general_purpose::STANDARD
+            .decode(mid["base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bmid, b"VIDEO_BODY");
+
+        // read_raw_range enforces root containment
+        let root_dir = tmp.path().join("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let inside = root_dir.join("clip.bin");
+        std::fs::write(&inside, b"0123456789abcdef").unwrap();
+        let slice = read_raw_range(&inside.display().to_string(), Some(&root_dir.display().to_string()), 4, 6).unwrap();
+        let dec = base64::engine::general_purpose::STANDARD
+            .decode(slice["base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(dec, b"456789");
+        assert!(read_raw_range(&mp4_path, Some(&root_dir.display().to_string()), 0, 4).is_err());
     }
 }
 

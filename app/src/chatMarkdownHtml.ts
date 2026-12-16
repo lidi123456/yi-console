@@ -163,6 +163,8 @@ export const CHAT_URI_SAFE_DATA_ATTR: readonly string[] = [
   'data-alt',
   'data-title',
   'data-diagram',
+  'data-embed',
+  'data-slot',
   'data-math',
   'data-index',
   'data-wikilink',

@@ -186,33 +186,95 @@ async fn handle(
     if path == "/ws" || path.starts_with("/ws?") || path.starts_with("/ws/") {
         return ws(s, hub, tx, token).await;
     }
-    // Browser tabs previewing web pages on the host (the token is the credential, see yi_client::preview)
+    // Browser tabs, media streams, and sandboxed chat embeds (the token is the credential, see yi_client::preview)
     if let Some(rest) = path.strip_prefix("/fsv/") {
         let mut s = s;
-        let mut buf = vec![0u8; 8192];
-        let _ = s.read(&mut buf).await?;
-        let (code, ctype, body) = match hub.serve_preview(rest).await {
-            Ok((b, m)) => (200, m, b),
-            Err(e) => (404, "text/plain; charset=utf-8", format!("{e:#}").into_bytes()),
-        };
-        // Isolate previewed workspace documents in an opaque origin so opening /fsv/ directly
-        // cannot access yi-web's sessionStorage token or same-origin WebSocket RPC.
-        let preview_csp = if ctype.starts_with("application/pdf") {
-            "default-src 'none'; script-src 'none'; object-src 'self'"
-        } else {
-            "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
-        };
-        let head = format!(
-            "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {preview_csp}\r\nConnection: close\r\n\r\n",
-            if code == 200 { "OK" } else { "Not Found" },
-            body.len()
+        let raw_head = read_http_request_head(&mut s).await?;
+        let head_str = String::from_utf8_lossy(&raw_head);
+        let mut lines = head_str.split("\r\n");
+        let req_line = lines.next().unwrap_or("");
+        let method = req_line.split_whitespace().next().unwrap_or("GET");
+        let head_only = method.eq_ignore_ascii_case("HEAD");
+        let range = lines.find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("range").then(|| v.trim().to_string())
+        });
+        let (code, reason, ctype, content_len, accept_ranges, content_range, csp, body) =
+            match hub.serve_preview_range(rest, range.as_deref(), head_only).await {
+                Ok(pr) => {
+                    let reason = match pr.status {
+                        200 => "OK",
+                        206 => "Partial Content",
+                        416 => "Range Not Satisfiable",
+                        _ => "OK",
+                    };
+                    (
+                        pr.status,
+                        reason,
+                        pr.content_type,
+                        pr.content_length,
+                        pr.accept_ranges,
+                        pr.content_range,
+                        pr.csp,
+                        pr.body,
+                    )
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}").into_bytes();
+                    let len = msg.len() as u64;
+                    (
+                        404,
+                        "Not Found",
+                        "text/plain; charset=utf-8".to_string(),
+                        len,
+                        false,
+                        None,
+                        None,
+                        if head_only { Vec::new() } else { msg },
+                    )
+                }
+            };
+        let mut head = format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {content_len}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"
         );
+        if accept_ranges {
+            head.push_str("Accept-Ranges: bytes\r\n");
+        }
+        if let Some(cr) = content_range {
+            head.push_str(&format!("Content-Range: {cr}\r\n"));
+        }
+        if let Some(csp) = csp {
+            head.push_str(&format!("Content-Security-Policy: {csp}\r\n"));
+        }
+        head.push_str("Connection: close\r\n\r\n");
         s.write_all(head.as_bytes()).await?;
-        s.write_all(&body).await?;
+        if !head_only && !body.is_empty() {
+            s.write_all(&body).await?;
+        }
         s.flush().await?;
         return Ok(());
     }
     serve_file(s, dist, &path).await
+}
+
+/// Read complete HTTP request headers up to `\r\n\r\n` (capped at 16 KiB) so TCP fragmentation never truncates `Range:`.
+async fn read_http_request_head(s: &mut TcpStream) -> Result<Vec<u8>> {
+    const MAX_HEAD: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    while buf.len() < MAX_HEAD {
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow!("HTTP header read timeout"))??;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
 }
 
 async fn ws(s: TcpStream, hub: Arc<ClientHub>, tx: broadcast::Sender<Value>, token: &str) -> Result<()> {
