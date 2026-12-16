@@ -727,6 +727,10 @@ pub struct Hub {
     pub(crate) fail_next_spec_for: AtomicBool,
     #[cfg(test)]
     pub(crate) after_user_emit_hook: Mutex<Option<Box<dyn FnOnce(&str) + Send>>>,
+    /// When set (see `test_hold_launches`), launches resolve the spec but park the command channel here
+    /// instead of starting an adapter, so tests never spawn (or race with) real or stub agent processes
+    #[cfg(test)]
+    pub(crate) held_launches: Mutex<Option<Vec<mpsc::UnboundedReceiver<AdapterCmd>>>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -879,6 +883,8 @@ impl Hub {
             fail_next_spec_for: AtomicBool::new(false),
             #[cfg(test)]
             after_user_emit_hook: Mutex::new(None),
+            #[cfg(test)]
+            held_launches: Mutex::new(None),
         });
         hub.collab.attach_hub(Arc::downgrade(&hub));
         hub.restore();
@@ -939,6 +945,8 @@ impl Hub {
             fail_next_spec_for: AtomicBool::new(false),
             #[cfg(test)]
             after_user_emit_hook: Mutex::new(None),
+            #[cfg(test)]
+            held_launches: Mutex::new(None),
         });
         hub.collab.attach_hub(Arc::downgrade(&hub));
         hub.restore();
@@ -2762,6 +2770,11 @@ impl Hub {
             gen,
         };
         em.status(SessionStatus::Starting, None);
+        #[cfg(test)]
+        if let Some(held) = self.held_launches.lock().unwrap().as_mut() {
+            held.push(rx);
+            return Ok(tx);
+        }
         if spec.mode == SessionMode::Terminal || spec.tool == ToolKind::Shell {
             if let Some((cols, rows)) = rt.proc.lock().unwrap().term_size {
                 spec.cols = cols;
@@ -5743,6 +5756,38 @@ pub(crate) fn test_attach_mock_adapter(
 }
 
 /// An emitter for a running chat session "s" in a fresh in-memory hub, for adapter tests; keep the receiver alive
+#[cfg(test)]
+/// Make agent launches offline for this hub: built-in agents resolve to stub executables and launches park
+/// their command channel instead of starting an adapter. Tests that need a session at a given status attach
+/// a mock adapter with `test_attach_mock_adapter`.
+pub(crate) fn test_hold_launches(hub: &Hub) {
+    test_stub_agent_binaries(&mut hub.settings.write().unwrap());
+    *hub.held_launches.lock().unwrap() = Some(Vec::new());
+}
+
+#[cfg(test)]
+/// Point every built-in agent without an explicit override at a stub executable so tests that resolve
+/// agent binaries (session create, collab spawn, deferred relaunch) never depend on CLIs installed on the
+/// machine. CI runners have none of them; developer machines would otherwise spawn the real CLIs.
+pub(crate) fn test_stub_agent_binaries(settings: &mut DaemonSettings) {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap().keep());
+    for agent in crate::agents::AgentRegistry::new(false).builtins() {
+        let id = agent.id().as_str();
+        if settings.effective_agent_override(id).is_some_and(|o| !o.command.is_empty()) {
+            continue;
+        }
+        let stub = dir.join(format!("stub-{id}"));
+        if !stub.exists() {
+            std::fs::write(&stub, b"").unwrap();
+        }
+        settings.tools.insert(
+            id.to_string(),
+            yi_proto::ToolOverride { command: stub.display().to_string(), ..Default::default() },
+        );
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_emitter() -> (Arc<Hub>, Emitter, mpsc::UnboundedReceiver<AdapterCmd>) {
     // Accounts of its own: the host's (`Hub::new` reads ~/.yi-console) would decide which account lists belong to

@@ -1195,7 +1195,9 @@ mod tests {
     use std::collections::HashSet;
 
     fn test_hub_with(settings: yi_proto::DaemonSettings) -> Arc<Hub> {
-        Hub::new(crate::store::Store::open_memory().unwrap(), settings)
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+        crate::hub::test_hold_launches(&hub);
+        hub
     }
 
     #[test]
@@ -1694,6 +1696,7 @@ mod tests {
         let mut settings = yi_proto::DaemonSettings::default();
         settings.console_mcp.external.enabled = true;
         let hub = Hub::new(store, settings.clone());
+        crate::hub::test_hold_launches(&hub);
         let rename_act = CONSOLE_SPEC.find_action(Some("worktree"), "rename").unwrap().1;
 
         // In-session: plain & attached rejected; managed allowed when switch is enabled, denied when disabled
@@ -1816,6 +1819,7 @@ mod tests {
             ..Default::default()
         }];
         let hub = Hub::new(store, settings.clone());
+        crate::hub::test_hold_launches(&hub);
 
         let cursor = crate::capabilities::policy::resolve_external_caller(
             &hub,
@@ -1958,6 +1962,8 @@ mod tests {
             assert!(st.success(), "git {args:?}");
         };
         run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
         std::fs::write(repo.join("hello.rs"), "line1\nfn needle() {}\nline3\n").unwrap();
         run_git(&["add", "."]);
         run_git(&["commit", "-m", "init"]);

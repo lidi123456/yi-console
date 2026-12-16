@@ -3148,6 +3148,8 @@ mod model_config_tests {
         let root = tempfile::tempdir().unwrap();
         let parent_id = "p-bg-restart";
         let (hub, em, mut rx) = crate::hub::test_emitter();
+        // The deferred relaunch resolves the agent binary; keep it offline so the test doesn't need the CLI installed
+        crate::hub::test_hold_launches(&hub);
         crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
         crate::hub::test_set_restart_pending(&hub, "s", true);
 

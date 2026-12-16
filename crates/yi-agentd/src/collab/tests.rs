@@ -16,7 +16,9 @@ use yi_proto::{CollabReadScope, SessionStatus, ToolKind};
 fn test_hub_enabled() -> Arc<Hub> {
     let mut settings = yi_proto::DaemonSettings::default();
     settings.console_mcp.external.enabled = true;
-    Hub::new(crate::store::Store::open_memory().unwrap(), settings)
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+    crate::hub::test_hold_launches(&hub);
+    hub
 }
 
 fn init_git_repo(repo: &Path) {
@@ -34,6 +36,8 @@ fn init_git_repo(repo: &Path) {
         assert!(st.success(), "git {args:?} failed");
     };
     run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "user.email", "test@example.com"]);
     std::fs::write(repo.join("base.txt"), "v1\n").unwrap();
     run(&["add", "."]);
     run(&["commit", "-m", "initial"]);
@@ -489,6 +493,8 @@ async fn event_driven_wait_ask_reply_cancel_stalled_all_and_stop_dedup() {
     let task_id = spawned["taskId"].as_str().unwrap().to_string();
     let sid = spawned["sessionId"].as_str().unwrap().to_string();
     let cursor0 = spawned["cursor"].as_u64().unwrap();
+    // Hold the Worker at Running with an in-memory adapter instead of depending on a real CLI process
+    let _worker_rx = crate::hub::test_attach_mock_adapter(&hub, &sid, SessionStatus::Running);
     let meta = hub.info(&sid).unwrap().collab.unwrap();
 
     // 1. Concurrent `wait` wakes immediately when Worker calls `collab.ask`
@@ -696,6 +702,7 @@ async fn worktree_snapshot_retry_preserves_perm_and_allowed_roots_and_safe_clean
         ..Default::default()
     }];
     let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings.clone());
+    crate::hub::test_hold_launches(&hub);
     let ext = resolve_external_caller(
         &hub,
         &settings,
@@ -844,6 +851,7 @@ async fn daemon_restart_reconciles_persisted_collab_runs_and_attempts() {
         settings.console_mcp.external.enabled = true;
         let store = crate::store::Store::open(&db_path).unwrap();
         let hub = Hub::new(store, settings.clone());
+        crate::hub::test_hold_launches(&hub);
         let ext = resolve_external_caller(
             &hub,
             &settings,
@@ -891,6 +899,7 @@ async fn daemon_restart_reconciles_persisted_collab_runs_and_attempts() {
     settings.console_mcp.external.enabled = true;
     let store = crate::store::Store::open(&db_path).unwrap();
     let hub = Hub::new(store, settings);
+    crate::hub::test_hold_launches(&hub);
 
     let task = hub.store.get_collab_task(&task_id).unwrap().unwrap();
     assert_eq!(task.status, CollabTaskStatus::Failed);
@@ -941,6 +950,7 @@ async fn collab_diff_and_three_way_apply_preserves_staged_unstaged_and_rolls_bac
         ..Default::default()
     }];
     let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings.clone());
+    crate::hub::test_hold_launches(&hub);
     let hint = ExternalConnectHint {
         principal_slug: Some("cursor".into()),
         client_name: Some("Cursor".into()),
@@ -979,6 +989,8 @@ async fn collab_diff_and_three_way_apply_preserves_staged_unstaged_and_rolls_bac
         .unwrap();
     let task1 = sp1["taskId"].as_str().unwrap().to_string();
     let wsid1 = sp1["sessionId"].as_str().unwrap().to_string();
+    // Hold Worker #1 at Running with an in-memory adapter instead of depending on a real CLI process
+    let _w1_rx = crate::hub::test_attach_mock_adapter(&hub, &wsid1, SessionStatus::Running);
     let wt1 = PathBuf::from(sp1["worktreePath"].as_str().unwrap());
 
     // Worker edits line 10 of `shared.txt` and creates an UNCOMMITTED untracked `worker_new.txt`
@@ -1342,6 +1354,7 @@ async fn review_fixes_collab_queueing_cursor_order_blocked_self_replace_and_run_
         ..Default::default()
     }];
     let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings.clone());
+    crate::hub::test_hold_launches(&hub);
 
     let ext_ops = resolve_external_caller(
         &hub,

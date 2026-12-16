@@ -4780,6 +4780,7 @@ mod tests {
     #[tokio::test]
     async fn session_create_concurrent_resume_agent_and_tool_share_dedup_lock() {
         let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        crate::hub::test_hold_launches(&hub);
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().display().to_string();
         let resume_id = "ext-concurrent-resume-1";

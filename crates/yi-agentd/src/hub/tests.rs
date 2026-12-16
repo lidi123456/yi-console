@@ -1660,6 +1660,8 @@ async fn switch_account_auto_continue_and_cancel_reason() {
 #[tokio::test]
 async fn watch_active_holds_deferred_restart_and_release_until_wakeup_settles() {
     let (hub, em, mut rx) = test_emitter();
+    // The deferred relaunch resolves the agent binary; keep it offline so the test doesn't need the CLI installed
+    crate::hub::test_hold_launches(&hub);
     let rt = hub.get("s").unwrap();
     {
         let mut i = rt.info.lock().unwrap();
