@@ -984,7 +984,13 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
           </div>
         </div>
       </header>
-      {info.bot && <SessionBotBar hostId={hostId} info={info} />}
+      {info.bot && (
+        <SessionBotBar
+          hostId={hostId}
+          info={info}
+          chatReady={connected && data.loaded && !data.syncError && (!isChatMode || data.subscribed)}
+        />
+      )}
 
       {browserOnly ? (
         connected || everConnected ? (

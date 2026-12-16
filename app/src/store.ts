@@ -46,7 +46,8 @@ import { fmtAt } from './limit';
 import { isUnknownMethod, rpcErrorDetail, type ErrorDetail } from './rpcError';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { forgetHost, forgetSessions, markSeen, pruneHostSessions, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
-import { dropHostBots, findBot, refreshBots } from './bots';
+import { dropHostBots, findBot, notifyBotsTransportReconnected, refreshBots } from './bots';
+import { isChatBackedAttention, isDocumentForeground } from './botAttention';
 import {
   dropRemoteDesktopHost,
   isOwnDesktopClient,
@@ -2561,6 +2562,7 @@ export function startEventLoop() {
             .catch(() => {});
           loadClientSettings();
           void refreshNotesBootstrap();
+          notifyBotsTransportReconnected();
         }
         break;
       case 'host.status': {
@@ -2708,16 +2710,50 @@ function taskUpgraded(ev: any, hostId: string) {
 
 /** A Bot notification or call for attention from any host's daemon */
 function botToast(ev: any, hostId: string) {
+  const botId: string | undefined = ev.botId;
+  const isChatAttention =
+    ev.type === 'bots.attention' &&
+    isChatBackedAttention({ taskId: ev.taskId, source: ev.source });
+  const chatSessionId = isChatAttention
+    ? findBot(botId ?? '', hostId)?.session?.sessionId ??
+      (typeof ev.sessionId === 'string' && ev.sessionId ? ev.sessionId : null)
+    : null;
+  const away = !isDocumentForeground();
+  const v = state.view;
+  const viewingChat =
+    isChatAttention &&
+    !!chatSessionId &&
+    !away &&
+    !state.sidebarOpen &&
+    !state.palette &&
+    v.kind === 'session' &&
+    v.hostId === hostId &&
+    v.sessionId === chatSessionId;
   const title: string = ev.type === 'bots.notify' ? ev.title : t('botNeedsYou');
   const body: string = (ev.type === 'bots.notify' ? ev.body : ev.text) ?? '';
   const prefs = state.client?.notify ?? DEFAULT_NOTIFY;
-  const away = document.hidden || !document.hasFocus();
+  const target: NotifyTarget | undefined = chatSessionId ? { hostId, sessionId: chatSessionId } : undefined;
   if (!hasAndroidBg() && prefs.enabled && (prefs.when === 'always' || away)) {
     const showPreview = prefs.showPreview ?? true;
-    systemNotify(showPreview ? title : t('botNeedsYou'), showPreview ? body : t('newBotMessageHidden'));
+    systemNotify(showPreview ? title : t('botNeedsYou'), showPreview ? body : t('newBotMessageHidden'), target);
   }
-  const botId: string | undefined = ev.botId;
-  const go = botId ? { label: t('view'), run: () => navigate({ kind: 'bot', botId, src: hostId }) } : undefined;
+  if (viewingChat) return;
+  const go = botId
+    ? {
+        label: t('view'),
+        run: () => {
+          const sid = isChatAttention
+            ? findBot(botId, hostId)?.session?.sessionId ?? chatSessionId
+            : null;
+          if (sid) {
+            requestChatScrollToBottom(skey(hostId, sid));
+            navigate({ kind: 'session', hostId, sessionId: sid });
+          } else {
+            navigate({ kind: 'bot', botId, src: hostId });
+          }
+        },
+      }
+    : undefined;
   toast(body ? `${title} · ${body}` : title, 'info', go);
 }
 

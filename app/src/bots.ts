@@ -6,6 +6,7 @@
 // A Bot source (`src`) is simply a `hostId` (defaulting to `'local'`).
 
 import { createContext, useContext, useSyncExternalStore } from 'react';
+import { createBotAttentionAutoResolver, type AutoResolveResult } from './botAttention';
 import { rpc } from './transport';
 import type { SessionInfo, ToolKind } from './types';
 
@@ -312,6 +313,7 @@ export interface Attention {
   id: string;
   botId: string;
   taskId?: string | null;
+  source?: string | null;
   text: string;
   urgency: string;
   at: number;
@@ -610,12 +612,18 @@ export function refreshBots(hostId = 'local'): Promise<void> {
     return running;
   }
   const myEpoch = epochOf(id);
+  const startedAt = Date.now();
   const p = rpc<{ bots: BotEntry[]; gateway?: GatewayStatus }>(id, 'bots.list', {})
     .then((r) => {
       if (epochOf(id) !== myEpoch) return;
+      const bots = (r.bots ?? []).map((b) => {
+        if (!b.attention?.length) return b;
+        const filtered = attentionAutoResolver.filterStaleAttention(id, startedAt, b.attention);
+        return filtered.length === b.attention.length ? b : { ...b, attention: filtered };
+      });
       set({
         ...st.byHost,
-        [id]: { hostId: id, list: r.bots ?? [], gateway: r.gateway ?? null },
+        [id]: { hostId: id, list: bots, gateway: r.gateway ?? null },
       });
     })
     .catch((e) => {
@@ -652,10 +660,34 @@ export function dropHostBots(hostId: string) {
   epochs.set(id, epochOf(id) + 1);
   again.delete(id);
   inflight.delete(id);
+  attentionAutoResolver.resetHost(id);
   if (!st.byHost[id]) return;
   const copy = { ...st.byHost };
   delete copy[id];
   set(copy);
+}
+
+/** Optimistically remove resolved attention IDs from local state before `bots.changed` refetches. */
+export function pruneBotAttentionLocal(hostId: string, botId: string, ids: readonly string[]) {
+  if (ids.length === 0) return;
+  const id = normSrc(hostId);
+  const host = st.byHost[id];
+  if (!host?.list?.length) return;
+  const drop = new Set(ids.map((x) => x.trim()).filter(Boolean));
+  if (drop.size === 0) return;
+  let changed = false;
+  const nextList = host.list.map((b) => {
+    if (b.config.id !== botId || !b.attention?.length) return b;
+    const nextAttn = b.attention.filter((a) => !drop.has(a.id.trim()));
+    if (nextAttn.length === b.attention.length) return b;
+    changed = true;
+    return { ...b, attention: nextAttn };
+  });
+  if (!changed) return;
+  set({
+    ...st.byHost,
+    [id]: { ...host, list: nextList },
+  });
 }
 
 export { mapHost, unmapHost } from './notes';
@@ -663,6 +695,56 @@ export { mapHost, unmapHost } from './notes';
 /** Run a Bot/Task/Interaction/Connector RPC directly against the target host's `yi-agentd`. */
 export function botCall<T = unknown>(cmd: string, args: Record<string, unknown> = {}, src = 'local'): Promise<T> {
   return rpc<T>(normSrc(src), cmd, args);
+}
+
+const attentionAutoResolver = createBotAttentionAutoResolver({
+  call: (cmd, args, src) => botCall(cmd, args, src),
+  onResolved: (hostId, botId, resolvedIds) => pruneBotAttentionLocal(hostId, botId, resolvedIds),
+});
+
+/** Auto-resolve chat-backed attention items once viewed in the Bot's active chat session. */
+export function autoResolveBotAttention(
+  hostId: string,
+  botId: string,
+  ids: readonly string[],
+  opts?: { force?: boolean },
+): Promise<AutoResolveResult> {
+  return attentionAutoResolver.resolve(normSrc(hostId), botId, ids, opts);
+}
+
+/**
+ * Manually resolve one attention item (`{ id }`) or all attention for a Bot (`{ botId }`),
+ * updating local state immediately and reconciling via `refreshBots` if the daemon already resolved
+ * it elsewhere (`resolved === 0`, which suppresses `bots.changed`).
+ */
+export async function resolveBotAttentionManual(
+  hostId: string,
+  botId: string,
+  args: { id?: string; botId?: string },
+): Promise<void> {
+  const src = normSrc(hostId);
+  // Snapshot targeted IDs *before* awaiting RPC so a brand-new alert arriving concurrently is never falsely pruned.
+  const ids = args.id
+    ? [args.id]
+    : (findBot(botId, src)?.attention ?? []).map((a) => a.id);
+  const res = await botCall<{ ok?: boolean; resolved?: number }>('bots.resolve', args, src);
+  if (ids.length > 0) {
+    attentionAutoResolver.recordResolved(src, ids);
+    pruneBotAttentionLocal(src, botId, ids);
+  }
+  if (res?.resolved === 0) {
+    void refreshBots(src);
+  }
+}
+
+export const BOTS_RECONNECT_EVENT = 'yi-bots-reconnect';
+
+/** Reset attention retry cooldowns and notify mounted Bot views after a transport reconnect (e.g. `yi-web` WS). */
+export function notifyBotsTransportReconnected() {
+  attentionAutoResolver.resetAll();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(BOTS_RECONNECT_EVENT));
+  }
 }
 
 /** Active host id for Bots components (`BotView`, `ConnectorsView`, `BotEventsView`). */

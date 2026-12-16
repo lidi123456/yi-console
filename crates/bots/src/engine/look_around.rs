@@ -354,9 +354,8 @@ impl Engine {
                         .is_ok()
                     {
                         let _ = self.store.kv_set(&ns, "look_around_failures", Some("0"));
-                        self.attention(
+                        self.system_attention(
                             bot_id,
-                            None,
                             "Look Around paused after 10 consecutive failures.",
                             "normal",
                         );

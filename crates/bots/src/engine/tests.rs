@@ -3818,3 +3818,198 @@ async fn bot_config_trims_agent_ids_and_update_config_accepts_v2_agent_aliases()
         "expected conflict error, got: {err_res}"
     );
 }
+
+#[tokio::test]
+async fn resolve_attention_ids_clears_only_requested_items_and_is_idempotent() {
+    let (engine, backend) = make_engine();
+    let (cfg, bot_sid) = create_bot(&engine, "DigestBot", json!({})).await;
+    let (other_cfg, _other_sid) = create_bot(&engine, "OtherBot", json!({})).await;
+
+    backend.events.lock().unwrap().clear();
+    engine.attention(&cfg.id, None, "Daily GitHub digest #1", "normal");
+    engine.attention(&cfg.id, None, "Daily GitHub digest #2", "normal");
+    engine.system_attention(&cfg.id, "Outbound reply failed on feishu", "low");
+    engine.attention(&cfg.id, Some("tk_keep"), "Task ready for review", "normal");
+    engine.attention(&other_cfg.id, None, "Other bot digest", "normal");
+
+    // Verify `source` tagging and `bots.attention` event payload (`sessionId` only for chat-backed notify).
+    let emitted_attn: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.attention" && e["botId"] == cfg.id)
+        .cloned()
+        .collect();
+    assert_eq!(emitted_attn.len(), 4);
+    assert_eq!(emitted_attn[0]["source"], "notify");
+    assert_eq!(emitted_attn[0]["sessionId"], bot_sid);
+    assert_eq!(emitted_attn[2]["source"], "system");
+    assert!(emitted_attn[2]["sessionId"].is_null());
+    assert_eq!(emitted_attn[3]["source"], "task");
+    assert!(emitted_attn[3]["sessionId"].is_null());
+
+    let initial = engine.store.attention(Some(&cfg.id)).unwrap();
+    assert_eq!(initial.len(), 4);
+    let notify_ids: Vec<String> = initial
+        .iter()
+        .filter(|a| a.task_id.is_none() && a.source == "notify")
+        .map(|a| a.id.clone())
+        .collect();
+    assert_eq!(notify_ids.len(), 2);
+    let system_id = initial
+        .iter()
+        .find(|a| a.source == "system")
+        .unwrap()
+        .id
+        .clone();
+
+    // Batch resolve with whitespace, duplicates, and a nonexistent ID resolves only requested items once.
+    backend.events.lock().unwrap().clear();
+    let res = engine
+        .command(
+            yi_proto::methods::BOTS_RESOLVE_ATTENTION,
+            json!({
+                "ids": [
+                    format!(" {} ", notify_ids[0]),
+                    notify_ids[0],
+                    "at_missing",
+                    notify_ids[1],
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["resolved"], 2);
+
+    // System alert, task-bound item, and the other Bot's item all remain untouched.
+    let remaining = engine.store.attention(Some(&cfg.id)).unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().any(|a| a.id == system_id && a.source == "system"));
+    assert!(remaining.iter().any(|a| a.task_id.as_deref() == Some("tk_keep") && a.source == "task"));
+    assert_eq!(engine.store.attention(Some(&other_cfg.id)).unwrap().len(), 1);
+
+    let changed_count = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.changed")
+        .count();
+    assert_eq!(changed_count, 1, "batch resolve should emit a single bots.changed");
+
+    // Re-resolving already-resolved IDs is a silent no-op (no duplicate bots.changed).
+    backend.events.lock().unwrap().clear();
+    let res_again = engine
+        .command(
+            yi_proto::methods::BOTS_RESOLVE_ATTENTION,
+            json!({ "ids": notify_ids }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_again["ok"], true);
+    assert_eq!(res_again["resolved"], 0);
+    assert!(
+        backend.events.lock().unwrap().is_empty(),
+        "idempotent re-resolve must not emit redundant bots.changed"
+    );
+
+    // Invalid `ids` shapes must reject and NEVER fall through to `botId`.
+    for bad in [
+        json!({ "ids": [], "botId": cfg.id }),
+        json!({ "ids": ["   "], "botId": cfg.id }),
+        json!({ "ids": "at_not_array", "botId": cfg.id }),
+        json!({ "ids": [123, system_id], "botId": cfg.id }),
+        json!({ "ids": (0..501).map(|i| format!("at_{i}")).collect::<Vec<_>>(), "botId": cfg.id }),
+    ] {
+        let err = engine
+            .command(yi_proto::methods::BOTS_RESOLVE_ATTENTION, bad)
+            .await
+            .unwrap_err();
+        let app_err = err.downcast_ref::<yi_proto::AppError>();
+        assert_eq!(
+            app_err.map(|e| e.code),
+            Some(yi_proto::error_codes::INVALID_PARAMS),
+            "expected INVALID_PARAMS error, got: {err:#}"
+        );
+    }
+    assert_eq!(
+        engine.store.attention(Some(&cfg.id)).unwrap().len(),
+        2,
+        "invalid `ids` payloads must never fall through to `botId`"
+    );
+
+    // Pre-existing migrated task-bound row (raw DB `source = 'notify'`) normalizes to `source = "task"` on read.
+    let migrated_id = "at_migrated_task";
+    engine
+        .store
+        .insert_attention_raw(&crate::store::Attention {
+            id: migrated_id.into(),
+            bot_id: cfg.id.clone(),
+            task_id: Some("tk_migrated".into()),
+            source: "notify".into(),
+            text: "Legacy task alert".into(),
+            urgency: "normal".into(),
+            at: now_ms(),
+        })
+        .unwrap();
+    let after_migrate = engine.store.attention(Some(&cfg.id)).unwrap();
+    let migrated_row = after_migrate.iter().find(|a| a.id == migrated_id).unwrap();
+    assert_eq!(migrated_row.source, "task");
+
+    // Single `{ "id": ... }` branch resolves that row and emits one bots.changed; repeat is silent no-op.
+    backend.events.lock().unwrap().clear();
+    let res_single = engine
+        .command(yi_proto::methods::BOTS_RESOLVE_ATTENTION, json!({ "id": migrated_id }))
+        .await
+        .unwrap();
+    assert_eq!(res_single["ok"], true);
+    assert_eq!(res_single["resolved"], 1);
+    assert_eq!(backend.events.lock().unwrap().len(), 1);
+
+    backend.events.lock().unwrap().clear();
+    let res_single_again = engine
+        .command(yi_proto::methods::BOTS_RESOLVE_ATTENTION, json!({ "id": migrated_id }))
+        .await
+        .unwrap();
+    assert_eq!(res_single_again["ok"], true);
+    assert_eq!(res_single_again["resolved"], 0);
+    assert!(backend.events.lock().unwrap().is_empty());
+
+    // Direct Store::resolve_attention_ids trims padded IDs and deduplicates.
+    let direct = engine
+        .store
+        .resolve_attention_ids(&[format!(" {system_id} "), system_id.clone()], now_ms())
+        .unwrap();
+    assert_eq!(direct, 1);
+
+    // Single `taskId` branch resolves remaining task item, then repeat is idempotent (resolved == 0).
+    backend.events.lock().unwrap().clear();
+    let res_task = engine
+        .command(yi_proto::methods::BOTS_RESOLVE_ATTENTION, json!({ "taskId": "tk_keep" }))
+        .await
+        .unwrap();
+    assert_eq!(res_task["resolved"], 1);
+    assert_eq!(backend.events.lock().unwrap().len(), 1);
+
+    backend.events.lock().unwrap().clear();
+    let res_task_again = engine
+        .command(yi_proto::methods::BOTS_RESOLVE_ATTENTION, json!({ "taskId": "tk_keep" }))
+        .await
+        .unwrap();
+    assert_eq!(res_task_again["resolved"], 0);
+    assert!(backend.events.lock().unwrap().is_empty());
+
+    // `botId` branch clears the other Bot's attention, then repeat is idempotent.
+    let res_bot = engine
+        .command(yi_proto::methods::BOTS_RESOLVE_ATTENTION, json!({ "botId": other_cfg.id }))
+        .await
+        .unwrap();
+    assert_eq!(res_bot["resolved"], 1);
+    let res_bot_again = engine
+        .command(yi_proto::methods::BOTS_RESOLVE_ATTENTION, json!({ "botId": other_cfg.id }))
+        .await
+        .unwrap();
+    assert_eq!(res_bot_again["resolved"], 0);
+}

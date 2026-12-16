@@ -431,6 +431,10 @@ impl TaskRow {
     }
 }
 
+fn default_attention_source() -> String {
+    "notify".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attention {
@@ -438,6 +442,9 @@ pub struct Attention {
     pub bot_id: String,
     #[serde(default)]
     pub task_id: Option<String>,
+    /// Origin category: `"notify"` (chat-backed `notify_human`), `"system"` (background engine alert), or `"task"`.
+    #[serde(default = "default_attention_source")]
+    pub source: String,
     pub text: String,
     pub urgency: String,
     pub at: i64,
@@ -669,6 +676,7 @@ impl Store {
             ("tasks", "ended_at", "INTEGER"),
             ("tasks", "cleaned_at", "INTEGER"),
             ("attention", "task_id", "TEXT"),
+            ("attention", "source", "TEXT NOT NULL DEFAULT 'notify'"),
             ("attention", "urgency", "TEXT NOT NULL DEFAULT 'normal'"),
             ("attention", "resolved_at", "INTEGER"),
             ("interactions", "task_id", "TEXT"),
@@ -847,6 +855,7 @@ impl Store {
                 id TEXT PRIMARY KEY,
                 bot_id TEXT NOT NULL,
                 task_id TEXT,
+                source TEXT NOT NULL DEFAULT 'notify',
                 text TEXT NOT NULL,
                 urgency TEXT NOT NULL DEFAULT 'normal',
                 at INTEGER NOT NULL,
@@ -1977,9 +1986,26 @@ impl Store {
 
     pub fn add_attention(&self, a: &Attention) -> Result<()> {
         let c = self.db.lock().unwrap();
+        let src = if a.task_id.is_some() {
+            "task"
+        } else if a.source.trim().is_empty() {
+            "notify"
+        } else {
+            a.source.as_str()
+        };
         c.execute(
-            "INSERT INTO attention (id, bot_id, task_id, text, urgency, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![a.id, a.bot_id, a.task_id, a.text, a.urgency, a.at],
+            "INSERT INTO attention (id, bot_id, task_id, source, text, urgency, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![a.id, a.bot_id, a.task_id, src, a.text, a.urgency, a.at],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn insert_attention_raw(&self, a: &Attention) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO attention (id, bot_id, task_id, source, text, urgency, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![a.id, a.bot_id, a.task_id, a.source, a.text, a.urgency, a.at],
         )?;
         Ok(())
     }
@@ -1987,41 +2013,121 @@ impl Store {
     pub fn attention(&self, bot_id: Option<&str>) -> Result<Vec<Attention>> {
         let c = self.db.lock().unwrap();
         let parse = |r: &rusqlite::Row| -> rusqlite::Result<Attention> {
+            let task_id: Option<String> = r.get(2)?;
+            let raw_source: String = r.get(3)?;
+            let source = if task_id.is_some() {
+                "task".to_string()
+            } else if raw_source.trim().is_empty() {
+                "notify".to_string()
+            } else {
+                raw_source
+            };
             Ok(Attention {
                 id: r.get(0)?,
                 bot_id: r.get(1)?,
-                task_id: r.get(2)?,
-                text: r.get(3)?,
-                urgency: r.get(4)?,
-                at: r.get(5)?,
+                task_id,
+                source,
+                text: r.get(4)?,
+                urgency: r.get(5)?,
+                at: r.get(6)?,
             })
         };
         if let Some(b) = bot_id {
-            let mut st = c.prepare("SELECT id, bot_id, task_id, text, urgency, at FROM attention WHERE bot_id = ?1 AND resolved_at IS NULL ORDER BY at DESC")?;
+            let mut st = c.prepare("SELECT id, bot_id, task_id, source, text, urgency, at FROM attention WHERE bot_id = ?1 AND resolved_at IS NULL ORDER BY at DESC")?;
             let rows = st.query_map([b], parse)?.collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         } else {
-            let mut st = c.prepare("SELECT id, bot_id, task_id, text, urgency, at FROM attention WHERE resolved_at IS NULL ORDER BY at DESC")?;
+            let mut st = c.prepare("SELECT id, bot_id, task_id, source, text, urgency, at FROM attention WHERE resolved_at IS NULL ORDER BY at DESC")?;
             let rows = st.query_map([], parse)?.collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         }
     }
 
-    pub fn resolve_attention(&self, id: Option<&str>, task_id: Option<&str>, now: i64) -> Result<()> {
-        let c = self.db.lock().unwrap();
+    pub fn resolve_attention(&self, id: Option<&str>, task_id: Option<&str>, now: i64) -> Result<usize> {
+        let mut c = self.db.lock().unwrap();
+        if id.is_some() && task_id.is_some() {
+            let tx = c.transaction()?;
+            let mut changed = 0usize;
+            if let Some(id) = id {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    changed += tx.execute(
+                        "UPDATE attention SET resolved_at = ?2 WHERE id = ?1 AND resolved_at IS NULL",
+                        params![trimmed, now],
+                    )?;
+                }
+            }
+            if let Some(tid) = task_id {
+                let trimmed = tid.trim();
+                if !trimmed.is_empty() {
+                    changed += tx.execute(
+                        "UPDATE attention SET resolved_at = ?2 WHERE task_id = ?1 AND resolved_at IS NULL",
+                        params![trimmed, now],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            return Ok(changed);
+        }
+        let mut changed = 0usize;
         if let Some(id) = id {
-            c.execute("UPDATE attention SET resolved_at = ?2 WHERE id = ?1 AND resolved_at IS NULL", params![id, now])?;
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                changed += c.execute(
+                    "UPDATE attention SET resolved_at = ?2 WHERE id = ?1 AND resolved_at IS NULL",
+                    params![trimmed, now],
+                )?;
+            }
         }
         if let Some(tid) = task_id {
-            c.execute("UPDATE attention SET resolved_at = ?2 WHERE task_id = ?1 AND resolved_at IS NULL", params![tid, now])?;
+            let trimmed = tid.trim();
+            if !trimmed.is_empty() {
+                changed += c.execute(
+                    "UPDATE attention SET resolved_at = ?2 WHERE task_id = ?1 AND resolved_at IS NULL",
+                    params![trimmed, now],
+                )?;
+            }
         }
-        Ok(())
+        Ok(changed)
     }
 
-    pub fn resolve_bot_attention(&self, bot_id: &str, now: i64) -> Result<()> {
+    pub fn resolve_attention_ids(&self, ids: &[String], now: i64) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut unique: Vec<&str> = Vec::with_capacity(ids.len());
+        for raw in ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                unique.push(trimmed);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(0);
+        }
+        let mut c = self.db.lock().unwrap();
+        let tx = c.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE attention SET resolved_at = ?2 WHERE id = ?1 AND resolved_at IS NULL",
+            )?;
+            for trimmed in unique {
+                changed += stmt.execute(params![trimmed, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn resolve_bot_attention(&self, bot_id: &str, now: i64) -> Result<usize> {
         let c = self.db.lock().unwrap();
-        c.execute("UPDATE attention SET resolved_at = ?2 WHERE bot_id = ?1 AND resolved_at IS NULL", params![bot_id, now])?;
-        Ok(())
+        let changed = c.execute(
+            "UPDATE attention SET resolved_at = ?2 WHERE bot_id = ?1 AND resolved_at IS NULL",
+            params![bot_id, now],
+        )?;
+        Ok(changed)
     }
 
     // ---------- Unified Interactions ----------

@@ -444,18 +444,52 @@ impl Engine {
                 Ok(json!({ "ok": true }))
             }
             methods::BOTS_RESOLVE_ATTENTION => {
+                const MAX_RESOLVE_IDS: usize = 500;
                 let now = now_ms();
-                if let Some(aid) = opt_str(&a, "id") {
-                    self.store.resolve_attention(Some(aid), None, now)?;
+                let resolved = if let Some(aid) = opt_str(&a, "id") {
+                    self.store.resolve_attention(Some(aid), None, now)?
+                } else if let Some(raw_ids) = a.get("ids").filter(|v| !v.is_null()) {
+                    let Some(arr) = raw_ids.as_array() else {
+                        return Err(AppError::invalid_params("`ids` must be an array of attention IDs").into());
+                    };
+                    if arr.len() > MAX_RESOLVE_IDS {
+                        return Err(AppError::invalid_params(format!(
+                            "`ids` cannot exceed {MAX_RESOLVE_IDS} items"
+                        ))
+                        .into());
+                    }
+                    let mut seen = std::collections::HashSet::with_capacity(arr.len());
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(AppError::invalid_params("Each entry in `ids` must be a string").into());
+                        };
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && seen.insert(trimmed) {
+                            list.push(trimmed.to_string());
+                        }
+                    }
+                    if list.is_empty() {
+                        return Err(AppError::invalid_params(
+                            "Provide `id`, `ids`, `taskId`, or `botId` to resolve attention",
+                        )
+                        .into());
+                    }
+                    self.store.resolve_attention_ids(&list, now)?
                 } else if let Some(tid) = opt_str(&a, "taskId") {
-                    self.store.resolve_attention(None, Some(tid), now)?;
+                    self.store.resolve_attention(None, Some(tid), now)?
                 } else if let Some(bid) = opt_str(&a, "botId") {
-                    self.store.resolve_bot_attention(bid, now)?;
+                    self.store.resolve_bot_attention(bid, now)?
                 } else {
-                    bail!("Provide `id`, `taskId`, or `botId` to resolve attention");
+                    return Err(AppError::invalid_params(
+                        "Provide `id`, `ids`, `taskId`, or `botId` to resolve attention",
+                    )
+                    .into());
+                };
+                if resolved > 0 {
+                    self.changed();
                 }
-                self.changed();
-                Ok(json!({ "ok": true }))
+                Ok(json!({ "ok": true, "resolved": resolved }))
             }
             methods::BOTS_TEST_RULES => {
                 let id = req_str(&a, "id")?;

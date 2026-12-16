@@ -9,11 +9,13 @@ import { permModes } from '../perm';
 import { fuzzyScore, lsGet, lsSet } from '../util';
 import {
   ACTIVE_TASK,
+  BOTS_RECONNECT_EVENT,
   BotSource,
   CONNECTORS_CHANGED_EVENT,
   OPEN_BOT_MEMORY_EVENT,
   OPEN_BOT_SUGGESTIONS_EVENT,
   OPEN_CONNECT_APP_EVENT,
+  autoResolveBotAttention,
   botCall,
   botsState,
   normSrc,
@@ -22,6 +24,7 @@ import {
   requestBotMemoryDrawer,
   requestBotSuggestionsDrawer,
   requestConnectApp,
+  resolveBotAttentionManual,
   useBotList,
   useBots,
   type BotEntry,
@@ -30,6 +33,7 @@ import {
   type InteractionRow,
   type TaskRow,
 } from '../bots';
+import { autoResolvableAttentionIds, isDocumentForeground, shouldAutoResolveBotAttention } from '../botAttention';
 import { AdoptSessionModalHost } from './AdoptSessionModal';
 import { expiresLabel, interactionIcon, interactionKindLabel } from './BotChatCards';
 import { BotMemoryDrawer, type BotMemoryTab } from './BotMemoryDrawer';
@@ -223,7 +227,7 @@ export function botMenu(b: BotEntry, src = 'local'): (MenuItem | '-')[] {
       : { label: t('enable'), icon: 'play', run: () => run(botCall('bots.setEnabled', { id, enabled: true }, hostId)) },
     { label: t('restartSession'), icon: 'refresh', disabled: !b.config.enabled, run: () => run(botCall('bots.restart', { id }, hostId)) },
     ...(b.attention.length > 0
-      ? [{ label: t('clearAttention'), icon: 'check', run: () => run(botCall('bots.resolve', { botId: id }, hostId)) }]
+      ? [{ label: t('clearAttention'), icon: 'check', run: () => run(resolveBotAttentionManual(hostId, id, { botId: id })) }]
       : []),
     '-',
     {
@@ -885,7 +889,7 @@ export function TaskAnsweredBanner({ task }: { task: TaskRow }) {
 }
 
 /** Bar under the session header for a Bot's own session or one of its tasks */
-export function SessionBotBar({ hostId, info }: { hostId: string; info: SessionInfo }) {
+export function SessionBotBar({ hostId, info, chatReady = true }: { hostId: string; info: SessionInfo; chatReady?: boolean }) {
   useLang();
   const link = info.bot;
   const list = useBotList(hostId);
@@ -1021,14 +1025,113 @@ export function SessionBotBar({ hostId, info }: { hostId: string; info: SessionI
       </>
     );
   }
-  return <BotChatTopBar bot={bot} hostId={hostId} />;
+  if (link.role !== 'bot') return null;
+  return <BotChatTopBar bot={bot} hostId={hostId} sessionId={info.id} chatReady={chatReady} />;
 }
 
+const MAX_AUTO_RESOLVE_RETRIES = 6;
+
 /** Ultra-minimal 1-line utility strip for Bot chat: quiet app links + today funnel link + ⋯ menu (approvals live inline in the chat timeline). */
-function BotChatTopBar({ bot, hostId }: { bot: BotEntry; hostId: string }) {
+function BotChatTopBar({ bot, hostId, sessionId, chatReady }: { bot: BotEntry; hostId: string; sessionId: string; chatReady: boolean }) {
   const [overview, setOverview] = useState<ConnectorsOverview | null>(null);
   const [funnelOpen, setFunnelOpen] = useState(false);
+  const sidebarOpen = useStore((s) => s.sidebarOpen);
+  const palette = useStore((s) => s.palette);
   const reqIdRef = useRef(0);
+
+  const autoIds = useMemo(() => autoResolvableAttentionIds(bot.attention), [bot.attention]);
+  const autoKey = autoIds.join('\0');
+  const autoIdsRef = useRef<string[]>(autoIds);
+  autoIdsRef.current = autoIds;
+  const obstructed = sidebarOpen || palette || funnelOpen;
+  const resolveCtxKey = `${hostId}\0${bot.config.id}\0${bot.session?.sessionId ?? ''}\0${sessionId}\0${chatReady ? 1 : 0}\0${obstructed ? 1 : 0}`;
+  const prevResolveCtxRef = useRef('');
+
+  // Viewing the Bot's active, loaded, unobstructed chat session in the foreground counts as
+  // reading chat-backed `notify_human` reminders, while leaving background engine system alerts
+  // (`source === 'system'`), task-bound attention items, and approval interactions untouched.
+  useEffect(() => {
+    const ctxChanged = prevResolveCtxRef.current !== resolveCtxKey;
+    prevResolveCtxRef.current = resolveCtxKey;
+    if (!autoKey) return;
+    let active = true;
+    let retryTimer: number | null = null;
+    let retryCount = 0;
+
+    const clearRetry = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const run = (force: boolean) => {
+      if (!active) return;
+      const ids = autoIdsRef.current;
+      if (ids.length === 0) return;
+      if (
+        !shouldAutoResolveBotAttention({
+          sessionId,
+          botSessionId: bot.session?.sessionId,
+          foreground: isDocumentForeground(),
+          chatReady,
+          obstructed,
+        })
+      ) {
+        return;
+      }
+      clearRetry();
+      void autoResolveBotAttention(hostId, bot.config.id, ids, { force }).then((res) => {
+        if (!active || res.retryAfterMs === null) return;
+        if (retryCount >= MAX_AUTO_RESOLVE_RETRIES) return;
+        if (
+          !shouldAutoResolveBotAttention({
+            sessionId,
+            botSessionId: bot.session?.sessionId,
+            foreground: isDocumentForeground(),
+            chatReady,
+            obstructed,
+          })
+        ) {
+          return;
+        }
+        retryCount += 1;
+        clearRetry();
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          run(false);
+        }, res.retryAfterMs);
+      });
+    };
+
+    const onExplicitTrigger = () => {
+      retryCount = 0;
+      run(true);
+    };
+    const onVisibilityOrBlur = () => {
+      if (!isDocumentForeground()) {
+        clearRetry();
+      } else {
+        onExplicitTrigger();
+      }
+    };
+
+    // Only bypass cooldown when the view/readiness context changed (mount, session switch,
+    // became ready/unobstructed); incremental `autoKey` shrinks after partial failure respect cooldown.
+    run(ctxChanged);
+    document.addEventListener('visibilitychange', onVisibilityOrBlur);
+    window.addEventListener('focus', onExplicitTrigger);
+    window.addEventListener('blur', onVisibilityOrBlur);
+    window.addEventListener(BOTS_RECONNECT_EVENT, onExplicitTrigger);
+    return () => {
+      active = false;
+      clearRetry();
+      document.removeEventListener('visibilitychange', onVisibilityOrBlur);
+      window.removeEventListener('focus', onExplicitTrigger);
+      window.removeEventListener('blur', onVisibilityOrBlur);
+      window.removeEventListener(BOTS_RECONNECT_EVENT, onExplicitTrigger);
+    };
+  }, [hostId, bot.config.id, bot.session?.sessionId, sessionId, chatReady, obstructed, resolveCtxKey, autoKey]);
 
   const loadOverview = useCallback(() => {
     const reqId = ++reqIdRef.current;

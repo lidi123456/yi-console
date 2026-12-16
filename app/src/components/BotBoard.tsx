@@ -2,7 +2,7 @@
 
 import { getT, useLang } from '../i18n';
 import { errorToast, useStore } from '../store';
-import { ACTIVE_TASK, botCall, requestBotSuggestionsDrawer, useBots, type BotEntry, type TaskRow } from '../bots';
+import { ACTIVE_TASK, requestBotSuggestionsDrawer, resolveBotAttentionManual, useBots, type BotEntry, type TaskRow } from '../bots';
 import {
   InteractionCard,
   TaskAnsweredBanner,
@@ -121,7 +121,7 @@ function BotCard({ b, src, device }: Row) {
           <span className="sdot sdot-attn" />
           <span className="grow">{a.text}</span>
           <span className="muted small">{timeAgo(a.at)}</span>
-          <button className="link-btn small" onClick={() => botCall('bots.resolve', { id: a.id }, src).catch(errorToast)}>
+          <button className="link-btn small" onClick={() => resolveBotAttentionManual(src, b.config.id, { id: a.id }).catch(errorToast)}>
             {t('resolve')}
           </button>
         </div>

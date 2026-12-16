@@ -13,6 +13,7 @@ import {
   CONNECTORS_CHANGED_EVENT,
   normSrc,
   requestConnectApp,
+  resolveBotAttentionManual,
   switchBotTool,
   useBotCall,
   useBotList,
@@ -1032,7 +1033,7 @@ export function BotView({ botId }: { botId: string }) {
           {attn.map((a) => (
             <div key={a.id} className="bot-attn">
               <span>{a.text}</span>
-              <button className="link-btn small" onClick={() => botCall('bots.resolve', { id: a.id }).catch(errorToast)}>
+              <button className="link-btn small" onClick={() => resolveBotAttentionManual(src, botId, { id: a.id }).catch(errorToast)}>
                 {t('resolve')}
               </button>
             </div>

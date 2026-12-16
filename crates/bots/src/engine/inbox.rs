@@ -1407,20 +1407,42 @@ impl Engine {
     // ---------- Attention & notifications ----------
 
     pub(super) fn attention(&self, bot_id: &str, task_id: Option<&str>, text: &str, urgency: &str) {
+        let source = if task_id.is_some() { "task" } else { "notify" };
+        self.attention_with_source(bot_id, task_id, source, text, urgency);
+    }
+
+    /// Record a background engine system alert that does not appear in the Bot's chat stream
+    /// (so viewing Bot chat will not silently dismiss it before the user sees it in BotView/BotBoard).
+    pub(super) fn system_attention(&self, bot_id: &str, text: &str, urgency: &str) {
+        self.attention_with_source(bot_id, None, "system", text, urgency);
+    }
+
+    fn attention_with_source(&self, bot_id: &str, task_id: Option<&str>, source: &str, text: &str, urgency: &str) {
         let a = Attention {
             id: short_id("at"),
             bot_id: bot_id.into(),
             task_id: task_id.map(str::to_string),
+            source: source.into(),
             text: truncate(text, 500),
             urgency: urgency.into(),
             at: now_ms(),
         };
         let _ = self.store.add_attention(&a);
         self.notify_owner(bot_id, &a.id, &a.text);
+        let session_id = if task_id.is_none() && source == "notify" {
+            self.store
+                .bot(bot_id)
+                .ok()
+                .and_then(|b| b.session.map(|s| s.session_id))
+        } else {
+            None
+        };
         self.backend.emit_bot_event(json!({
             "type": "bots.attention",
             "botId": bot_id,
             "taskId": task_id,
+            "source": a.source,
+            "sessionId": session_id,
             "text": a.text,
         }));
         self.changed();
@@ -1490,9 +1512,8 @@ impl Engine {
         let limit = b.config.budget.tokens_per_day;
         if limit > 0 && sum >= limit && self.store.kv_get(&ns, "reminded").ok().flatten().as_deref() != Some(day.as_str()) {
             let _ = self.store.kv_set(&ns, "reminded", Some(&day));
-            self.attention(
+            self.system_attention(
                 bot_id,
-                None,
                 &format!(
                     "Used {} tokens today, past the daily reminder of {}. Nothing was paused.",
                     fmt_tokens(sum),

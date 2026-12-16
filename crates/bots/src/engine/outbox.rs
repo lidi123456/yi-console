@@ -230,9 +230,8 @@ impl Engine {
         if let Some(row) = updated {
             if row.state == "failed" && matches!(row.action.as_str(), "reply" | "send") {
                 if let Some(bid) = &row.bot_id {
-                    self.attention(
+                    self.system_attention(
                         bid,
-                        None,
                         &format!(
                             "Outbound {} failed on {}: {}",
                             row.action,
