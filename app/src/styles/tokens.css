@@ -63,6 +63,10 @@
   --rail-tile-active: rgba(15, 23, 42, 0.09);
   --rail-dot-ring: #e7ebf2;
   --rail-tip-bg: #ffffff;
+  --rail-off-bg: rgba(15, 23, 42, 0.055);
+  --rail-off-fg: #8792a2;
+  --rail-off-border: rgba(15, 23, 42, 0.22);
+  --rail-err-bg: #dc2626;
   --tone-0-bg: rgba(37, 99, 235, 0.12);
   --tone-0-fg: #1d4ed8;
   --tone-1-bg: rgba(16, 185, 129, 0.13);
@@ -190,6 +194,10 @@
     --rail-tile-active: rgba(255, 255, 255, 0.1);
     --rail-dot-ring: #0f131a;
     --rail-tip-bg: #151a24;
+    --rail-off-bg: rgba(255, 255, 255, 0.05);
+    --rail-off-fg: #5c677a;
+    --rail-off-border: rgba(255, 255, 255, 0.16);
+    --rail-err-bg: #ef4444;
     --tone-0-bg: rgba(59, 130, 246, 0.17);
     --tone-0-fg: #60a5fa;
     --tone-1-bg: rgba(16, 185, 129, 0.17);
@@ -293,6 +301,10 @@
   --rail-tile-active: rgba(255, 255, 255, 0.1);
   --rail-dot-ring: #0f131a;
   --rail-tip-bg: #151a24;
+  --rail-off-bg: rgba(255, 255, 255, 0.05);
+  --rail-off-fg: #5c677a;
+  --rail-off-border: rgba(255, 255, 255, 0.16);
+  --rail-err-bg: #ef4444;
   --tone-0-bg: rgba(59, 130, 246, 0.17);
   --tone-0-fg: #60a5fa;
   --tone-1-bg: rgba(16, 185, 129, 0.17);

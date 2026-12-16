@@ -6150,6 +6150,7 @@ export default interface Resources {
     "railNavigationAria": "Workspace navigation rail",
     "railNotesTodos": "{{n}} open to-do(s)",
     "railTipRunning": "{{n}} running",
+    "railTipUnread": "{{n}} unread",
     "railTipWaiting": "{{n}} waiting",
     "recent": "Recent",
     "reviewSideTooltipLine": "AI review: {{title}} ({{status}})",

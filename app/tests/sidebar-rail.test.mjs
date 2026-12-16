@@ -7,6 +7,8 @@ import {
   hostMonogram,
   hostToneIndex,
   matchesHostStatusFilter,
+  pickHostDefaultSession,
+  resolveHostRailIndicator,
   resolveTriageBarState,
   summarizeHostForRail,
 } from '../src/sidebarRail.ts';
@@ -118,21 +120,98 @@ describe('sidebarRail pure helpers', () => {
     );
   });
 
-  test('summarizeHostForRail counts attention, running, pending, and excludes non-host sessions', () => {
+  test('summarizeHostForRail counts attention, running, busy (excluding live terminals), unread, pending, and excludes non-host sessions', () => {
     const now = 1_700_000_100_000;
     const sessions = [
       makeSession({ id: 'a', status: 'waiting-permission', pendingPermissions: 1 }),
       makeSession({ id: 'b', status: 'running' }),
+      makeSession({ id: 't', tool: 'shell', mode: 'terminal', status: 'running' }),
+      makeSession({ id: 'u', status: 'idle', turn: { endedAt: now - 5000 } }),
       makeSession({ id: 'c', status: 'idle' }),
       makeSession({ id: 'c-side', parentId: 'c', sideChat: true, status: 'waiting-permission', pendingPermissions: 1 }),
       makeSession({ id: 'bot-s', bot: { botId: 'b1', role: 'bot' }, status: 'running' }),
     ];
-    const sum = summarizeHostForRail('h1', sessions, { now });
-    assert.equal(sum.total, 3);
+    const sum = summarizeHostForRail('h1', sessions, {
+      isUnseen: (_hid, s) => s.id === 'u',
+      now,
+    });
+    assert.equal(sum.total, 5);
     assert.equal(sum.attn, 2);
-    assert.equal(sum.running, 1);
-    assert.equal(sum.pending, 2);
+    assert.equal(sum.running, 2, 'running includes chat running and live terminal for 3-way filter');
+    assert.equal(sum.busy, 1, 'busy excludes idle live terminal so host rail spinner only spins for active chats');
+    assert.equal(sum.unread, 1);
+    assert.equal(sum.pending, 3);
     assert.equal(sum.summary, 'attn');
+  });
+
+  test('resolveHostRailIndicator enforces single-slot priority and connection state semantics', () => {
+    const base = { total: 1, attn: 0, running: 0, busy: 0, unread: 0, pending: 0, summary: null };
+
+    // Offline / connecting / error never leak stale session indicators
+    assert.deepEqual(
+      resolveHostRailIndicator('disconnected', { ...base, attn: 3, busy: 2, unread: 1 }),
+      { kind: 'none' },
+    );
+    assert.deepEqual(
+      resolveHostRailIndicator('connecting', { ...base, attn: 3, busy: 2, unread: 1 }),
+      { kind: 'loading', muted: true },
+    );
+    assert.deepEqual(
+      resolveHostRailIndicator('error', { ...base, attn: 3, busy: 2, unread: 1 }),
+      { kind: 'error' },
+    );
+
+    // Connected priority: attn (yellow number) > busy (blue spinner) > unread (blue dot) > none (calm)
+    assert.deepEqual(
+      resolveHostRailIndicator('connected', { ...base, attn: 2, busy: 1, unread: 1 }),
+      { kind: 'attn', count: 2 },
+    );
+    assert.deepEqual(
+      resolveHostRailIndicator('connected', { ...base, busy: 1, unread: 1 }),
+      { kind: 'loading', muted: false },
+    );
+    assert.deepEqual(
+      resolveHostRailIndicator('connected', { ...base, running: 1, busy: 0, unread: 1 }),
+      { kind: 'unread' },
+      'live-terminal-only host must not spin over unread',
+    );
+    assert.deepEqual(
+      resolveHostRailIndicator('connected', { ...base, running: 1, busy: 0, unread: 0 }),
+      { kind: 'none' },
+      'live-terminal-only host stays calm with zero dots',
+    );
+    assert.deepEqual(resolveHostRailIndicator('connected', base), { kind: 'none' });
+  });
+
+  test('rate-limited autoResume waiting sessions do not trigger host rail busy spinner or mask unread dot', () => {
+    const now = 1_700_000_200_000;
+    const waitMain = makeSession({ id: 'w-main', status: 'idle', autoResume: { at: now + 3_600_000 } });
+    const parent = makeSession({ id: 'p-idle', status: 'idle' });
+    const waitSide = makeSession({
+      id: 'w-side',
+      parentId: 'p-idle',
+      sideChat: true,
+      status: 'idle',
+      autoResume: { at: now + 3_600_000 },
+    });
+    const unreadDone = makeSession({ id: 'u-done', status: 'idle', turn: { endedAt: now - 10_000 } });
+
+    const sumWaitOnly = summarizeHostForRail('h1', [waitMain, parent, waitSide], { now });
+    assert.equal(sumWaitOnly.running, 2, 'autoResume waits still appear under Running filter');
+    assert.equal(sumWaitOnly.busy, 0, 'autoResume main and side waits must not count as actively spinning busy');
+    assert.deepEqual(resolveHostRailIndicator('connected', sumWaitOnly), { kind: 'none' });
+
+    const sumWithUnread = summarizeHostForRail('h1', [waitMain, parent, waitSide, unreadDone], {
+      isUnseen: (_hid, s) => s.id === 'u-done',
+      now,
+    });
+    assert.equal(sumWithUnread.busy, 0);
+    assert.equal(sumWithUnread.unread, 1);
+    assert.deepEqual(
+      resolveHostRailIndicator('connected', sumWithUnread),
+      { kind: 'unread' },
+      'rate-limited autoResume wait must not mask a real unread blue dot on the host rail',
+    );
   });
 
   test('buildInboxBuckets aggregates cross-host sessions and bots into needsYou, running, toReview, recent', () => {
@@ -273,5 +352,20 @@ describe('sidebarRail pure helpers', () => {
     });
     assert.equal(stCalm.mode, 'calm');
     assert.equal(stCalm.nextItem, undefined);
+  });
+
+  test('pickHostDefaultSession recalls remembered live session, falls back to most recent host session, and ignores bots/side chats', () => {
+    const now = 1_700_000_400_000;
+    const list = [
+      makeSession({ id: 'older', updatedAt: now - 5000 }),
+      makeSession({ id: 'newer', updatedAt: now - 1000 }),
+      makeSession({ id: 'side', parentId: 'older', sideChat: true, updatedAt: now }),
+      makeSession({ id: 'bot1', bot: { botId: 'b1', role: 'bot' }, updatedAt: now + 1000 }),
+    ];
+
+    assert.equal(pickHostDefaultSession(list, 'older')?.id, 'older', 'remembered live host session wins');
+    assert.equal(pickHostDefaultSession(list, 'deleted-id')?.id, 'newer', 'missing remembered session falls back to newest host session');
+    assert.equal(pickHostDefaultSession(list, null)?.id, 'newer', 'without remembered id picks newest host session (ignoring side chats and bots)');
+    assert.equal(pickHostDefaultSession([], 'older'), null, 'empty host returns null');
   });
 });

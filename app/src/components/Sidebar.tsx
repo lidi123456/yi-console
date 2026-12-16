@@ -17,7 +17,7 @@ import {
   type HostEntry,
   type View,
 } from '../store';
-import { setNotesFocusRail, useNotesState } from '../notes';
+import { useNotesState } from '../notes';
 import { useBots } from '../bots';
 import { isHostSession, isSideChatSession, normDirPath, sessionAcpAgent, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
@@ -60,6 +60,8 @@ import {
   hostMonogram,
   hostToneIndex,
   matchesHostStatusFilter,
+  pickHostDefaultSession,
+  resolveHostRailIndicator,
   summarizeHostForRail,
   type HostStatusFilter,
   type InboxBotCandidate,
@@ -1477,7 +1479,6 @@ export function Sidebar() {
   const open = useStore((s) => s.sidebarOpen);
   const transport = useStore((s) => s.transport);
   const botsByHost = useBots((s) => s.byHost);
-  const notesFocusRail = useNotesState((s) => s.focusRail);
   const activeTodos = useNotesState((s) => s.bootstrap?.activeTodos ?? 0);
   const tn = getT('notes');
   const seenV = useSeenVersion();
@@ -1498,7 +1499,27 @@ export function Sidebar() {
   const skipNextViewSyncRef = useRef(false);
   const wasInSettingsRef = useRef(isSettingsView(view));
   const lastNonSettingsViewRef = useRef<View | null>(isSettingsView(view) ? null : view);
+  const lastSessionByHostRef = useRef<Record<string, string>>(lsGet<Record<string, string>>('rail-last-host-session', {}));
+  const lastBotViewRef = useRef<View | null>(null);
   const hadHostsRef = useRef(hosts.length > 0);
+
+  // Remember the last active session per host (and last active Bot view) so rail switches restore context
+  useEffect(() => {
+    if (view.kind === 'session') {
+      const s = sessions[view.hostId]?.find((x) => x.id === view.sessionId);
+      if (s?.bot) {
+        lastBotViewRef.current = view;
+      } else if (s && isHostSession(s)) {
+        if (lastSessionByHostRef.current[view.hostId] !== view.sessionId) {
+          const next = { ...lastSessionByHostRef.current, [view.hostId]: view.sessionId };
+          lastSessionByHostRef.current = next;
+          lsSet('rail-last-host-session', next);
+        }
+      }
+    } else if (view.kind === 'bot') {
+      lastBotViewRef.current = view;
+    }
+  }, [view, sessions]);
 
   // Sync rail scope with external navigation (Command Palette, startup restore, ProjectPanel, etc.)
   useEffect(() => {
@@ -1627,13 +1648,11 @@ export function Sidebar() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hosts, sessions, view, seenV, now]);
 
+  // Notes provides its own secondary sidebar, so collapse .side-drawer to the 52px App Rail while in Notes
   const inNotesScope = view.kind === 'notes' && scope.kind === 'notes';
-  const isRailOnly = !inSettings && (inNotesScope ? notesFocusRail : drawerCollapsed);
+  const isRailOnly = !inSettings && (inNotesScope || drawerCollapsed);
   const toggleDrawerCollapse = () => {
-    if (inNotesScope) {
-      setNotesFocusRail(!notesFocusRail);
-      return;
-    }
+    if (inNotesScope) return;
     const next = !drawerCollapsed;
     setDrawerCollapsed(next);
     lsSet('side-drawer-collapsed', next);
@@ -1724,22 +1743,83 @@ export function Sidebar() {
   const selectHost = (hostId: string) => {
     hideTip();
     keepHomeScopeRef.current = false;
+    const isMobileDrawerOpen = open && typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches;
+    if (isMobileDrawerOpen && !inSettings && (scope.kind !== 'host' || scope.hostId !== hostId)) {
+      setScope({ kind: 'host', hostId });
+      setStatusTab('all');
+      ensureDrawerOpen();
+      return;
+    }
     exitHomeInboxTriage();
     setScope({ kind: 'host', hostId });
     setStatusTab('all');
     ensureDrawerOpen();
-    if (inSettings) {
-      skipNextViewSyncRef.current = true;
-      leaveSettings();
+
+    // Keep the current session untouched if we are already viewing a non-bot session on this host
+    const curSess = view.kind === 'session' ? sessions[view.hostId]?.find((x) => x.id === view.sessionId) : undefined;
+    if (!inSettings && view.kind === 'session' && view.hostId === hostId && !curSess?.bot) {
+      return;
+    }
+
+    const target = pickHostDefaultSession(sessions[hostId], lastSessionByHostRef.current[hostId]);
+    if (target) {
+      navigate({ kind: 'session', hostId, sessionId: target.id });
+    } else {
+      navigate({ kind: 'new', hostId });
     }
   };
 
   const selectBots = () => {
     hideTip();
     keepHomeScopeRef.current = false;
+    const isMobileDrawerOpen = open && typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches;
+    if (isMobileDrawerOpen && !inSettings && scope.kind !== 'bots') {
+      setScope({ kind: 'bots' });
+      ensureDrawerOpen();
+      return;
+    }
     exitHomeInboxTriage();
     setScope({ kind: 'bots' });
     ensureDrawerOpen();
+
+    const curSess = view.kind === 'session' ? sessions[view.hostId]?.find((x) => x.id === view.sessionId) : undefined;
+    const alreadyInBotView =
+      !inSettings &&
+      (view.kind === 'bot' ||
+        view.kind === 'botCreating' ||
+        view.kind === 'botEvents' ||
+        view.kind === 'connectors' ||
+        (view.kind === 'session' && !!curSess?.bot));
+    if (alreadyInBotView) return;
+
+    const remembered = lastBotViewRef.current;
+    if (remembered) {
+      if (
+        remembered.kind === 'bot' &&
+        botsByHost[remembered.src || 'local']?.list?.some((b) => b.config.id === remembered.botId)
+      ) {
+        navigate(remembered);
+        return;
+      }
+      if (
+        remembered.kind === 'session' &&
+        sessions[remembered.hostId]?.some((s) => s.id === remembered.sessionId && !!s.bot)
+      ) {
+        navigate(remembered);
+        return;
+      }
+    }
+    for (const [hid, bh] of Object.entries(botsByHost)) {
+      const first = bh?.list?.[0];
+      if (first) {
+        if (first.session?.sessionId) {
+          navigate({ kind: 'session', hostId: hid, sessionId: first.session.sessionId });
+        } else {
+          navigate({ kind: 'bot', botId: first.config.id, src: hid });
+        }
+        return;
+      }
+    }
     if (inSettings) {
       skipNextViewSyncRef.current = true;
       leaveSettings();
@@ -1847,9 +1927,13 @@ export function Sidebar() {
               const tone = hostToneIndex(hid, h.config.kind);
               const isSelected = !inSettings && scope.kind === 'host' && scope.hostId === hid;
               const connected = h.status.status === 'connected';
+              const indicator = resolveHostRailIndicator(h.status.status, sum);
               const subParts = [hostMetaSubtitle(h)];
-              if (sum?.running) subParts.push(tx('railTipRunning', { n: sum.running }));
-              if (sum?.attn) subParts.push(tx('railTipWaiting', { n: sum.attn }));
+              if (connected) {
+                if (sum?.running) subParts.push(tx('railTipRunning', { n: sum.running }));
+                if (sum?.attn) subParts.push(tx('railTipWaiting', { n: sum.attn }));
+                if (sum?.unread) subParts.push(tx('railTipUnread', { n: sum.unread }));
+              }
 
               return (
                 <button
@@ -1867,11 +1951,18 @@ export function Sidebar() {
                   onBlur={hideTip}
                 >
                   <span className={`rail-mono tone-${tone} ${connected ? '' : 'is-off'}`}>{mono}</span>
-                  <span className={`rail-dot dot-${h.status.status ?? 'disconnected'}`} />
-                  {sum && sum.attn > 0 ? (
-                    <span className="rail-badge rail-badge-attn">{sum.attn > 99 ? '99+' : sum.attn}</span>
-                  ) : sum && sum.running > 0 ? (
-                    <span className="rail-run-dot" />
+                  {indicator.kind === 'attn' ? (
+                    <span className="rail-badge rail-badge-attn">
+                      {indicator.count > 99 ? '99+' : indicator.count}
+                    </span>
+                  ) : indicator.kind === 'loading' ? (
+                    <span className={`rail-spin-badge ${indicator.muted ? 'is-muted' : ''}`}>
+                      <StatusSpinner size={11} />
+                    </span>
+                  ) : indicator.kind === 'unread' ? (
+                    <span className="rail-unread-dot" />
+                  ) : indicator.kind === 'error' ? (
+                    <span className="rail-badge rail-badge-err">!</span>
                   ) : null}
                 </button>
               );
@@ -1901,7 +1992,9 @@ export function Sidebar() {
                   {botSummary.attn > 0 ? (
                     <span className="rail-badge rail-badge-attn">{botSummary.attn > 99 ? '99+' : botSummary.attn}</span>
                   ) : botSummary.busy ? (
-                    <span className="rail-run-dot" />
+                    <span className="rail-spin-badge">
+                      <StatusSpinner size={11} />
+                    </span>
                   ) : null}
                 </button>
               </>
@@ -1921,19 +2014,21 @@ export function Sidebar() {
           </div>
 
           <div className="nav-rail-foot">
-            <button
-              type="button"
-              className="nav-rail-btn hide-mobile"
-              aria-label={isRailOnly ? tx('expandSidebarDrawer') : tx('collapseSidebarDrawer')}
-              onClick={toggleDrawerCollapse}
-              onMouseEnter={(e) =>
-                showTip(e.currentTarget, isRailOnly ? tx('expandSidebarDrawer') : tx('collapseSidebarDrawer'))
-              }
-              onMouseLeave={hideTip}
-              onBlur={hideTip}
-            >
-              <Icon name="sidebar" size={16} />
-            </button>
+            {!inNotesScope && (
+              <button
+                type="button"
+                className="nav-rail-btn hide-mobile"
+                aria-label={isRailOnly ? tx('expandSidebarDrawer') : tx('collapseSidebarDrawer')}
+                onClick={toggleDrawerCollapse}
+                onMouseEnter={(e) =>
+                  showTip(e.currentTarget, isRailOnly ? tx('expandSidebarDrawer') : tx('collapseSidebarDrawer'))
+                }
+                onMouseLeave={hideTip}
+                onBlur={hideTip}
+              >
+                <Icon name="sidebar" size={16} />
+              </button>
+            )}
 
             <button
               type="button"

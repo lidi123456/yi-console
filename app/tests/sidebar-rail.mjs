@@ -135,12 +135,28 @@ try {
     await page.locator('.session-triage-back').click();
     await page.waitForTimeout(120);
 
-    // Switch to Host PG (prod-gpu-01) via rail monogram -> verify 0px search jump & 3-way status filter
+    // Switch to Host PG (prod-gpu-01) from Overview via rail monogram -> right immediately switches to PG's session (not stuck on Overview!), plus 0px search jump & 3-way filter
     await page.locator('.nav-rail-btn.is-host', { hasText: 'PG' }).click();
     await page.waitForSelector('.side-status-seg');
+    assert.ok((await page.locator('.main h2').innerText()).includes('Session: gpu/g-attn'), 'switching from Overview to Host PG opens PG session instead of leaving Overview open');
     const hostSearchY = (await page.locator('.side-pane-main .side-search').boundingBox()).y;
     assert.ok(Math.abs(hostSearchY - inboxSearchY) <= 1, `search bar must stay locked at Row 2 (0px jump), inbox=${inboxSearchY} host=${hostSearchY}`);
     assert.equal(await page.locator('.side-drawer .session-row').count(), 3, 'All shows all 3 gpu sessions');
+    // Pick g-run on PG, switch to Local (opens local/l-run), switch back to PG (recalls gpu/g-run!), and switch to empty host DB (opens New Session)
+    await page.locator('.side-drawer .session-row', { hasText: 'FlashAttention kernel opt' }).click();
+    await page.waitForTimeout(100);
+    assert.ok((await page.locator('.main h2').innerText()).includes('Session: gpu/g-run'), 'clicking row opens gpu/g-run');
+    await page.locator('.nav-rail-btn.is-host', { hasText: '本' }).click();
+    await page.waitForTimeout(120);
+    assert.ok((await page.locator('.main h2').innerText()).includes('Session: local/'), 'switching to Local opens a local session');
+    await page.locator('.nav-rail-btn.is-host', { hasText: 'PG' }).click();
+    await page.waitForTimeout(120);
+    assert.ok((await page.locator('.main h2').innerText()).includes('Session: gpu/g-run'), 'switching back to PG recalls last visited session gpu/g-run');
+    await page.locator('.nav-rail-btn.is-host', { hasText: 'DB' }).click();
+    await page.waitForTimeout(120);
+    assert.ok((await page.locator('.main h2').innerText()).includes('View: new'), 'switching to host with 0 sessions opens New Session');
+    await page.locator('.nav-rail-btn.is-host', { hasText: 'PG' }).click();
+    await page.waitForSelector('.side-status-seg');
     await page.locator('.side-status-seg button', { hasText: '运行中' }).click();
     assert.equal(await page.locator('.side-drawer .session-row').count(), 2, 'Running shows chat running + live terminal');
     await page.locator('.side-status-seg button', { hasText: '待处理' }).click();
@@ -170,21 +186,19 @@ try {
     assert.equal(await page.locator('.nav-rail-btn.is-host.active', { hasText: 'PG' }).count(), 1, 'ri-0: PG host stays active after leaving Settings');
     assert.equal(await page.locator('.side-status-seg').count(), 1, 'ri-0: PG host drawer stays visible after leaving Settings');
 
-    // ri-1: Notes focus mode -> clicking a Host expands drawer and shows a single active indicator
-    await page.evaluate(() => {
-      window.__RAIL_TEST__.setNotesFocusRail(true);
-      window.__RAIL_TEST__.navigate({ kind: 'notes' });
-    });
+    // Notes owns the secondary sidebar slot: entering Notes ALWAYS collapses .sidebar to 52px rail-only (no Inbox drawer next to Notes!), and clicking a Host expands drawer with single active indicator
+    await page.locator('.nav-rail-btn[aria-label="笔记"]').click();
     await page.waitForTimeout(150);
     const notesRailBox = await page.locator('aside.sidebar').boundingBox();
-    assert.equal(Math.round(notesRailBox.width), 52, 'ri-1: Notes focus mode collapses sidebar to 52px');
+    assert.equal(Math.round(notesRailBox.width), 52, 'Notes view must automatically collapse app sidebar to 52px rail-only (no duplicate Inbox drawer)');
+    assert.equal(await page.locator('.nav-rail-btn.active').count(), 1, 'Notes rail button is the sole active button');
     await page.locator('.nav-rail-btn.is-host', { hasText: 'PG' }).click();
     await page.waitForTimeout(150);
     const expandedBox = await page.locator('aside.sidebar').boundingBox();
-    assert.ok(expandedBox.width > 200, `ri-1: clicking Host from Notes focus mode must expand drawer, got ${expandedBox.width}`);
-    assert.equal(await page.locator('.nav-rail-btn.active').count(), 1, 'ri-1: rail must have only one active button (no dual highlight)');
-    assert.equal(await page.locator('.nav-rail-btn.is-host.active', { hasText: 'PG' }).count(), 1, 'ri-1: Host PG is the sole active rail button');
-    await page.evaluate(() => window.__RAIL_TEST__.setNotesFocusRail(false));
+    assert.ok(expandedBox.width > 200, `clicking Host from Notes must expand drawer, got ${expandedBox.width}`);
+    assert.equal(await page.locator('.nav-rail-btn.active').count(), 1, 'rail must have only one active button (no dual highlight)');
+    assert.equal(await page.locator('.nav-rail-btn.is-host.active', { hasText: 'PG' }).count(), 1, 'Host PG is the sole active rail button');
+    assert.ok((await page.locator('.main h2').innerText()).includes('Session: gpu/'), 'clicking Host PG from Notes opens PG session on right');
 
     // ri-2 (Cmd+K / external nav from Home) & ri-3 (uncapped recent search alongside active) & ri-5 (side chat Next rotation) & ri-6 (autoResumePaused badge) & ri-7 (QuotaDialog hostId + disconnect reset)
     await page.locator('.nav-rail-btn.is-home').click();
@@ -297,6 +311,152 @@ try {
     await page.waitForSelector('.side-status-seg');
     await shot(page, 'rail-5-host-scope-light');
     await page.close();
+
+    // 2b. Single-slot Host Rail & Bots Spinner showcase + assertions (Light & Dark + 2x closeup)
+    async function verifyAllRailStates(theme, fullShot, closeShot) {
+      const p = await browser.newPage({ viewport: { width: 1360, height: 840 }, deviceScaleFactor: 2 });
+      p.on('pageerror', (e) => errors.push(`${theme} states pageerror: ${e.message}`));
+      await p.goto(`${BASE}?theme=${theme}`, { waitUntil: 'networkidle' });
+      await p.waitForSelector('.nav-rail');
+
+      await p.evaluate(async () => {
+        const t = window.__RAIL_TEST__;
+        const now = Date.now();
+        const baseHello = t.hosts[0].status.hello;
+        const baseS = t.sessions.local[3]; // idle seen session template
+        const allHosts = [
+          { config: { id: 'local', name: 'Local', kind: 'local', autoConnect: true, installService: true, relayShare: true }, status: { status: 'connected', hello: baseHello } },
+          { config: { id: 'gcp', name: 'gcp-e2-50g', kind: 'ssh', ssh: { host: '136.115.1.10', port: 22, user: 'gcpadmin', auth: 'agent', keyPath: '', keyText: '', passphrase: '', password: '', jumpHostId: '' }, autoConnect: true, installService: true, relayShare: true }, status: { status: 'connected', hello: { ...baseHello, hostName: 'gcp-e2-50g' } } },
+          { config: { id: 'au', name: 'aws-us', kind: 'ssh', ssh: { host: '10.0.4.2', port: 22, user: 'dev', auth: 'agent', keyPath: '', keyText: '', passphrase: '', password: '', jumpHostId: '' }, autoConnect: true, installService: true, relayShare: true }, status: { status: 'connected', hello: { ...baseHello, hostName: 'aws-us' } } },
+          { config: { id: 'gpu', name: 'prod-gpu-01', kind: 'ssh', ssh: { host: '10.0.2.15', port: 22, user: 'root', auth: 'agent', keyPath: '', keyText: '', passphrase: '', password: '', jumpHostId: '' }, autoConnect: true, installService: true, relayShare: true }, status: { status: 'connected', hello: { ...baseHello, hostName: 'prod-gpu-01' } } },
+          { config: { id: 'term', name: 'term-box', kind: 'ssh', autoConnect: true, installService: true, relayShare: true }, status: { status: 'connected', hello: { ...baseHello, hostName: 'term-box' } } },
+          { config: { id: 'dev', name: 'dev-box', kind: 'ssh', autoConnect: false, installService: true, relayShare: true }, status: { status: 'disconnected' } },
+          { config: { id: 'conn', name: 'cn-node', kind: 'ssh', autoConnect: true, installService: true, relayShare: true }, status: { status: 'connecting' } },
+          { config: { id: 'err', name: 'eu-relay', kind: 'relay', autoConnect: true, installService: true, relayShare: true }, status: { status: 'error', error: 'Connection timed out' } },
+        ];
+        const allSessions = {
+          local: [{ ...baseS, id: 's-idle', title: 'Calm idle session', status: 'idle', updatedAt: now - 600_000, turn: { startedAt: now - 700_000, endedAt: now - 600_000 } }],
+          gcp: [
+            { ...t.sessions.local[1], id: 'ge-run', title: '扫描 macOS 与 Windows 兼容', status: 'running', updatedAt: now - 5_000 },
+            { ...baseS, id: 'ge-unread', title: '调研 Bot 头像美化方案', status: 'idle', updatedAt: now - 30_000, turn: { startedAt: now - 60_000, endedAt: now - 30_000 } },
+            { ...baseS, id: 'ge-idle', title: '左侧导航栏双列 UI 优化', status: 'idle', updatedAt: now - 120_000, turn: { startedAt: now - 150_000, endedAt: now - 120_000 } },
+          ],
+          au: [
+            { ...baseS, id: 'au-unread', title: '夜间回归测试报告', status: 'idle', updatedAt: now - 20_000, turn: { startedAt: now - 40_000, endedAt: now - 20_000 } },
+          ],
+          gpu: [
+            { ...t.sessions.gpu[0], id: 'pg-attn-1', title: 'Eval benchmark harness', status: 'waiting-permission', pendingPermissions: 1, updatedAt: now - 10_000 },
+            { ...t.sessions.gpu[0], id: 'pg-attn-2', title: 'CUDA kernel memory audit', status: 'waiting-permission', pendingPermissions: 1, updatedAt: now - 15_000 },
+            { ...t.sessions.gpu[1], id: 'pg-run', title: 'FlashAttention kernel opt', status: 'running', updatedAt: now - 20_000 },
+          ],
+          term: [
+            { ...t.sessions.gpu[2], id: 'tb-shell', title: 'htop live shell', tool: 'shell', mode: 'terminal', status: 'running', updatedAt: now - 10_000 },
+          ],
+          dev: [],
+          conn: [],
+          err: [],
+        };
+        t.markSeen([
+          { hostId: 'local', sessionId: 's-idle', endedAt: now - 600_000 },
+          { hostId: 'gcp', sessionId: 'ge-idle', endedAt: now - 120_000 },
+        ]);
+        t.markUnread('au', 'au-unread', now - 20_000);
+        t.markUnread('gcp', 'ge-unread', now - 30_000);
+        t.setState({ hosts: allHosts, sessions: allSessions });
+        await t.setMockBots({
+          local: [
+            {
+              config: { id: 'ops-bot', name: 'OpsBot', tool: 'claude', cwd: '/repo', enabled: true },
+              session: null,
+              tasks: [{ id: 't1', botId: 'ops-bot', host: 'local', state: 'working', title: 'Deploy staging', eventIds: [], threads: [], cwd: '/repo', workspace: '/repo', spec: {}, hold: false, manual: false, createdAt: now - 10_000 }],
+              interactions: [],
+              attention: [],
+              suggestions: [],
+            },
+          ],
+        });
+      });
+      await p.waitForTimeout(180);
+
+      // Select GE so the running host is active in the showcase screenshot
+      await p.locator('.nav-rail-btn.is-host', { hasText: 'GE' }).click();
+      await p.waitForTimeout(180);
+
+      // Zero legacy bottom-right connection dots anywhere in the rail
+      assert.equal(await p.locator('.rail-dot').count(), 0, `${theme}: legacy .rail-dot must be completely removed`);
+      assert.equal(await p.locator('.rail-run-dot').count(), 0, `${theme}: legacy .rail-run-dot must be replaced`);
+
+      // Verify exact single-slot state for every host tile
+      const hostBtn = (mono) => p.locator('.nav-rail-btn.is-host', { hasText: mono });
+      for (const m of ['本', 'GE', 'AU', 'PG', 'TB', 'DB', 'CN', 'ER']) {
+        assert.equal(await hostBtn(m).count(), 1, `${theme}: rail must render host tile ${m}`);
+      }
+      // 本 (connected idle): colored, zero indicators
+      assert.equal(await hostBtn('本').locator('.rail-mono.is-off').count(), 0, `${theme}: connected idle host must not be grayed out`);
+      assert.equal(await hostBtn('本').locator('.rail-badge, .rail-spin-badge, .rail-unread-dot').count(), 0, `${theme}: connected idle host has zero dots/badges`);
+
+      // GE (connected running + unread -> running spinner wins)
+      assert.equal(await hostBtn('GE').locator('.rail-spin-badge:not(.is-muted) .status-spin svg').count(), 1, `${theme}: running host displays cobalt loading spinner`);
+      assert.equal(await hostBtn('GE').locator('.rail-unread-dot, .rail-badge').count(), 0, `${theme}: running host displays single indicator only`);
+
+      // AU (connected unread -> blue dot)
+      assert.equal(await hostBtn('AU').locator('.rail-unread-dot').count(), 1, `${theme}: unread host displays blue dot`);
+      assert.equal(await hostBtn('AU').locator('.rail-spin-badge, .rail-badge').count(), 0, `${theme}: unread host displays single indicator only`);
+
+      // PG (connected 2 attn + running -> amber number 2 wins)
+      assert.equal((await hostBtn('PG').locator('.rail-badge-attn').innerText()).trim(), '2', `${theme}: attention host displays yellow count 2`);
+      assert.equal(await hostBtn('PG').locator('.rail-spin-badge, .rail-unread-dot').count(), 0, `${theme}: attention host displays single indicator only`);
+
+      // TB (connected live terminal only -> calm, zero spinner)
+      assert.equal(await hostBtn('TB').locator('.rail-spin-badge, .rail-unread-dot, .rail-badge').count(), 0, `${theme}: live-terminal-only host must not spin`);
+
+      // DB (disconnected -> gray dashed, zero indicators)
+      assert.equal(await hostBtn('DB').locator('.rail-mono.is-off').count(), 1, `${theme}: disconnected host is grayed out`);
+      assert.equal(await hostBtn('DB').locator('.rail-badge, .rail-spin-badge, .rail-unread-dot').count(), 0, `${theme}: disconnected host has zero indicators`);
+
+      // CN (connecting -> gray dashed + muted loading spinner)
+      assert.equal(await hostBtn('CN').locator('.rail-mono.is-off').count(), 1, `${theme}: connecting host is grayed out`);
+      assert.equal(await hostBtn('CN').locator('.rail-spin-badge.is-muted .status-spin svg').count(), 1, `${theme}: connecting host shows muted loading spinner`);
+
+      // ER (error -> gray dashed + red ! badge)
+      assert.equal(await hostBtn('ER').locator('.rail-mono.is-off').count(), 1, `${theme}: error host is grayed out`);
+      assert.equal((await hostBtn('ER').locator('.rail-badge-err').innerText()).trim(), '!', `${theme}: error host shows red ! badge`);
+
+      // Bots rail button: running task shows cobalt loading spinner
+      assert.equal(await p.locator('.nav-rail-btn.is-bots .rail-spin-badge .status-spin svg').count(), 1, `${theme}: running Bots icon displays cobalt loading spinner`);
+
+      // Capture full-window and 2x closeup rail screenshots
+      await shot(p, fullShot);
+      const closePath = path.join(OUT_DIR, `${closeShot}.png`);
+      await p.screenshot({ path: closePath, clip: { x: 0, y: 0, width: 320, height: 640 } });
+      if (DL_DIR) await fs.copyFile(closePath, path.join(DL_DIR, `${closeShot}.png`));
+      console.error('shot:', closeShot);
+
+      // Verify Bots attention priority overrides Bots spinner
+      await p.evaluate(async () => {
+        const t = window.__RAIL_TEST__;
+        const now = Date.now();
+        await t.setMockBots({
+          local: [
+            {
+              config: { id: 'ops-bot', name: 'OpsBot', tool: 'claude', cwd: '/repo', enabled: true },
+              session: null,
+              tasks: [{ id: 't1', botId: 'ops-bot', host: 'local', state: 'working', title: 'Deploy staging', eventIds: [], threads: [], cwd: '/repo', workspace: '/repo', spec: {}, hold: false, manual: false, createdAt: now - 10_000 }],
+              interactions: [{ id: 'i1', botId: 'ops-bot', kind: 'confirm', state: 'pending', title: 'Approve', summary: 'Approve deploy', createdAt: now - 5_000 }],
+              attention: [],
+              suggestions: [],
+            },
+          ],
+        });
+      });
+      await p.waitForTimeout(150);
+      assert.equal((await p.locator('.nav-rail-btn.is-bots .rail-badge-attn').innerText()).trim(), '1', `${theme}: Bots attention pill overrides spinner`);
+      assert.equal(await p.locator('.nav-rail-btn.is-bots .rail-spin-badge').count(), 0);
+      await p.close();
+    }
+
+    await verifyAllRailStates('light', 'rail-7-host-states-light', 'rail-9-host-rail-closeup-light');
+    await verifyAllRailStates('dark', 'rail-8-host-states-dark', 'rail-10-host-rail-closeup-dark');
 
     // 3. Mobile dual-column drawer (390x844) + ri-4 active indicator + mobile Inbox stay-open switch
     const mob = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });

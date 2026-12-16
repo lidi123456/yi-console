@@ -114,6 +114,7 @@
   "railNotesTodos": "{{n}} 项未完成待办",
   "railTipRunning": "{{n}} 运行中",
   "railTipWaiting": "{{n}} 待处理",
+  "railTipUnread": "{{n}} 未读",
   "inboxTitle": "收件箱",
   "hostsOnlineSummary": "{{connected}}/{{total}} 台主机在线",
   "openOverviewDashboard": "返回总览仪表盘",

@@ -22,7 +22,6 @@ import {
   pickLocalFolder,
   refreshNotesBootstrap,
   setNotesSource,
-  toggleNotesFocusRail,
   useNotesState,
   type BacklinkHit,
   type FolderNode,
@@ -2722,11 +2721,6 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         ? [{ label: t('unmountVault'), icon: 'trash', danger: true, run: () => void handleUnmountVault(activeVault) }]
         : []),
       '-',
-      {
-        label: ns.focusRail ? t('focusRailExpand') : t('focusRailCollapse'),
-        icon: 'sidebar',
-        run: () => toggleNotesFocusRail(),
-      },
       { label: t('settingsTitle'), icon: 'settings', run: () => setSettingsOpen(true) },
       ...(remotes.length > 1 || (!ns.localAvailable && remotes.length > 0)
         ? [

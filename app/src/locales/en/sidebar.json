@@ -115,6 +115,7 @@
   "railNotesTodos": "{{n}} open to-do(s)",
   "railTipRunning": "{{n}} running",
   "railTipWaiting": "{{n}} waiting",
+  "railTipUnread": "{{n}} unread",
   "inboxTitle": "Inbox",
   "hostsOnlineSummary": "{{connected}}/{{total}} hosts online",
   "openOverviewDashboard": "Open Overview dashboard",

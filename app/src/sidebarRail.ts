@@ -177,8 +177,33 @@ export interface HostRailSummary {
   total: number;
   attn: number;
   running: number;
+  busy: number;
+  unread: number;
   pending: number;
   summary: GroupSummaryKind | null;
+}
+
+export type HostRailIndicator =
+  | { kind: 'attn'; count: number }
+  | { kind: 'loading'; muted: boolean }
+  | { kind: 'unread' }
+  | { kind: 'error' }
+  | { kind: 'none' };
+
+/** Resolve the single top-right corner indicator for a host tile on the far-left App Rail.
+ *  Connection state is encoded on the tile surface itself (tinted when connected, desaturated gray when offline);
+ *  at most one top-right indicator is shown so tiles stay calm and unambiguous. */
+export function resolveHostRailIndicator(
+  status: string | undefined,
+  sum: HostRailSummary | undefined,
+): HostRailIndicator {
+  if (status === 'connecting') return { kind: 'loading', muted: true };
+  if (status === 'error') return { kind: 'error' };
+  if (status !== 'connected') return { kind: 'none' };
+  if (sum && sum.attn > 0) return { kind: 'attn', count: sum.attn };
+  if (sum && sum.busy > 0) return { kind: 'loading', muted: false };
+  if (sum && sum.unread > 0) return { kind: 'unread' };
+  return { kind: 'none' };
 }
 
 /** Roll up session counts and highest-priority indicator for a host rail tile. */
@@ -207,6 +232,8 @@ export function summarizeHostForRail(
   let total = 0;
   let attn = 0;
   let running = 0;
+  let busy = 0;
+  let unread = 0;
   let pending = 0;
   let summary: GroupSummaryKind | null = null;
 
@@ -217,25 +244,33 @@ export function summarizeHostForRail(
     const unseen = checkUnseen(hostId, s);
 
     let sideBest: GroupSummaryKind | null = null;
+    let sideBusy = false;
+    let sideUnread = false;
     for (const sc of sideByParent.get(s.id) ?? []) {
       const sa = sessionActiveKind(sc, now);
-      if (sa) sideBest = pickGroupSummary(sideBest, sa);
-      else if (isSessionUnread(sc, { unseen: checkUnseen(hostId, sc), active: false })) {
+      if (sa) {
+        sideBest = pickGroupSummary(sideBest, sa);
+        if (sa === 'busy') sideBusy = true;
+      } else if (isSessionUnread(sc, { unseen: checkUnseen(hostId, sc), active: false })) {
         sideBest = pickGroupSummary(sideBest, 'unread');
+        sideUnread = true;
       }
       if (sessionNeedsAttention(sc, now)) attn++;
     }
 
+    const mainUnread = isSessionUnread(s, { unseen, active });
     if (sessionNeedsAttention(s, now)) attn++;
     if (matchesHostStatusFilter(s, 'running', { unseen, active, sideSummary: sideBest, now })) running++;
+    if (isChatRunningSession(s) || sideBusy) busy++;
+    if (mainUnread || sideUnread) unread++;
     if (matchesHostStatusFilter(s, 'pending', { unseen, active, sideSummary: sideBest, now })) pending++;
 
     summary = pickGroupSummary(summary, sessionActiveKind(s, now));
-    if (isSessionUnread(s, { unseen, active })) summary = pickGroupSummary(summary, 'unread');
+    if (mainUnread) summary = pickGroupSummary(summary, 'unread');
     summary = pickGroupSummary(summary, sideBest);
   }
 
-  return { total, attn, running, pending, summary };
+  return { total, attn, running, busy, unread, pending, summary };
 }
 
 export interface InboxBotCandidate {
@@ -449,4 +484,22 @@ export function resolveTriageBarState(
     };
   }
   return { mode: 'calm', total: 0, activeIdx: -1, nextItem: undefined };
+}
+
+/** Pick the session to open when switching to a host on the rail: remembered live session first, else most recently updated host session. */
+export function pickHostDefaultSession(
+  list: readonly SessionInfo[] | undefined,
+  rememberedSessionId?: string | null,
+): SessionInfo | null {
+  const hostSessions = (list ?? []).filter(isHostSession);
+  if (hostSessions.length === 0) return null;
+  if (rememberedSessionId) {
+    const hit = hostSessions.find((s) => s.id === rememberedSessionId);
+    if (hit) return hit;
+  }
+  let best = hostSessions[0];
+  for (let i = 1; i < hostSessions.length; i++) {
+    if (hostSessions[i].updatedAt > best.updatedAt) best = hostSessions[i];
+  }
+  return best;
 }

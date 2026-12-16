@@ -70,7 +70,7 @@
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 2px 0 6px;
+  padding: 4px 0 6px;
   overflow-y: auto;
   scrollbar-width: none;
 }
@@ -217,46 +217,26 @@
 }
 
 .rail-mono.is-off {
-  opacity: 0.52;
-}
-
-.rail-dot {
-  position: absolute;
-  right: 2px;
-  bottom: 2px;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--text-3);
-  box-shadow: 0 0 0 1.5px var(--rail-dot-ring, var(--rail-bg));
-}
-
-.rail-dot.dot-connected {
-  background: var(--ok);
-}
-
-.rail-dot.dot-connecting {
-  background: var(--brand-amber);
-}
-
-.rail-dot.dot-error {
-  background: var(--err);
+  background: var(--rail-off-bg);
+  color: var(--rail-off-fg);
+  border: 1px dashed var(--rail-off-border);
 }
 
 .rail-badge {
   position: absolute;
-  top: 0;
-  right: 0;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
+  top: -2px;
+  right: -2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3.5px;
   border-radius: var(--r-pill);
   font-size: 9.5px;
   font-weight: 700;
-  line-height: 15px;
+  line-height: 14px;
   text-align: center;
   font-variant-numeric: tabular-nums;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 0 0 1.5px var(--rail-dot-ring, var(--rail-bg)), 0 1px 2px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
 }
 
 .rail-badge-attn {
@@ -269,15 +249,46 @@
   color: #ffffff;
 }
 
-.rail-run-dot {
+.rail-badge-err {
+  background: var(--rail-err-bg);
+  color: #ffffff;
+  padding: 0;
+  font-size: 9.5px;
+  font-weight: 800;
+}
+
+.rail-spin-badge {
   position: absolute;
-  top: 3px;
-  right: 3px;
-  width: 6px;
-  height: 6px;
+  top: -2px;
+  right: -2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--rail-dot-ring, var(--rail-bg));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.rail-spin-badge .status-spin {
+  color: var(--unread);
+}
+
+.rail-spin-badge.is-muted .status-spin {
+  color: var(--text-3);
+}
+
+.rail-unread-dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--unread);
-  box-shadow: 0 0 0 1.5px var(--rail-dot-ring, var(--rail-bg));
+  box-shadow: 0 0 0 2px var(--rail-dot-ring, var(--rail-bg));
+  pointer-events: none;
 }
 
 /* Portalled floating rail hover tooltip */

@@ -6,8 +6,8 @@ import { Home } from '../src/components/Home';
 import { Overlays } from '../src/components/Overlay';
 import { AccountManagerHost } from '../src/components/AccountManagerModal';
 import { QuotaDialogHost, SessionTriageBar, openQuotaDialog } from '../src/homeQuick';
+import { dropHostBots, refreshBots } from '../src/bots';
 import { setLangPref, useLang } from '../src/i18n';
-import { setNotesFocusRail } from '../src/notes';
 import { markSeen, markUnread, seedSideChatBaseline } from '../src/overview';
 import { navigate, replaceView, setState, useStore, type HostEntry } from '../src/store';
 import { setTheme } from '../src/theme';
@@ -18,6 +18,7 @@ const q = new URLSearchParams(location.search);
 setTheme(q.get('theme') === 'light' ? 'light' : 'dark');
 setLangPref(q.get('lang') === 'en' ? 'en' : 'zh');
 localStorage.removeItem('side-drawer-collapsed');
+localStorage.removeItem('rail-last-host-session');
 
 const NOW = Date.now();
 const ZERO_USAGE: Usage = {
@@ -203,6 +204,52 @@ markSeen([
 const coldStart = q.has('coldStart');
 const initialSessions = { local: localSessions, gpu: gpuSessions, mac: macSessions, dev: [] };
 
+let mockBotsByHost: Record<string, unknown[]> = {};
+
+class FixtureSocket {
+  readyState = 0;
+  onopen?: () => void;
+  onmessage?: (event: { data: string }) => void;
+  constructor() {
+    setTimeout(() => {
+      this.readyState = 1;
+      this.onopen?.();
+    });
+  }
+  send(raw: string) {
+    const req = JSON.parse(raw);
+    let result: unknown = null;
+    if (req.cmd === 'rpc') {
+      const { hostId, method } = req.args;
+      if (method === 'bots.list') {
+        if (hostId in mockBotsByHost) {
+          result = { bots: mockBotsByHost[hostId], gateway: { running: true, port: 19800, connectors: [] } };
+        } else {
+          setTimeout(() => {
+            this.onmessage?.({ data: JSON.stringify({ id: req.id, error: 'unknown method: bots.list' }) });
+          });
+          return;
+        }
+      } else if (method === 'agents.quotas' || method === 'tools.quotas') {
+        result = { tools: [] };
+      } else if (method === 'stats.usage') {
+        result = { fromLogs: true, days: 7, sessions: 0, messages: 0, daily: [], totals: {}, models: {}, projects: [] };
+      } else if (method === 'git.status') {
+        result = null;
+      } else if (method === 'agents.accounts.list' || method === 'tools.accounts.list') {
+        result = { tools: [] };
+      }
+    }
+    setTimeout(() => {
+      this.onmessage?.({ data: JSON.stringify({ id: req.id, result }) });
+    });
+  }
+  close() {
+    this.readyState = 3;
+  }
+}
+Object.assign(window, { WebSocket: FixtureSocket });
+
 if (coldStart) {
   setState({ hosts: [], sessions: {}, view: { kind: 'new' } });
 } else {
@@ -220,8 +267,14 @@ Object.assign(window, {
     setState,
     navigate,
     replaceView,
-    setNotesFocusRail,
     openQuotaDialog,
+    markUnread,
+    markSeen,
+    setMockBots: async (byHost: Record<string, unknown[]>) => {
+      mockBotsByHost = byHost;
+      for (const hid of Object.keys(byHost)) await refreshBots(hid);
+      if (Object.keys(byHost).length === 0) dropHostBots('local');
+    },
   },
 });
 
