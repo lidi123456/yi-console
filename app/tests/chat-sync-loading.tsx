@@ -1,7 +1,8 @@
-// Browser E2E fixture mounting real ChatView to verify Proposal 2 top-floating spinner-only badge:
-// zero layout shift (0px scrollHeight delta), icon-only (zero text), fade-in/out, connecting -> syncing handoff,
-// offline silence, clickable icon-only error retry, static read-only ChatView (SubagentTab) never spinning,
-// cold empty hydration (no empty flash), and notification scroll-to-bottom.
+// Browser E2E fixture mounting real ChatView to verify viewport-centered frosted sync pill:
+// zero layout shift (0px scrollHeight delta), concise bilingual status labels, non-blocking backdrop,
+// fade-in/out, connecting -> syncing handoff, offline silence, clickable in-place error retry pill,
+// static read-only ChatView (SubagentTab) never spinning, cold empty hydration centered (no empty flash),
+// narrow sidecar width, and notification scroll-to-bottom.
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
@@ -176,6 +177,20 @@ function updateFixture(patch: Partial<FixtureState>) {
       subscribed: true,
       contiguousSeq: 18,
       maxSeq: 18,
+      syncError: null,
+    });
+  },
+  completeColdLoadWithMessages: () => {
+    updateFixture({
+      events: CACHED_EVENTS,
+      info: { ...currentState.info, lastSeq: 15 },
+      loaded: true,
+      loading: false,
+      hydrating: false,
+      syncing: false,
+      subscribed: true,
+      contiguousSeq: 15,
+      maxSeq: 15,
       syncError: null,
     });
   },

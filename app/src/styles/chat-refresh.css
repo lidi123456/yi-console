@@ -421,34 +421,41 @@
   white-space: nowrap;
 }
 
-/* ---- Session catch-up / reconnect / error top floating spinner badge (zero layout shift) ---- */
+/* ---- Session catch-up / reconnect / error viewport-centered floating pill (zero layout shift) ---- */
 
 .chat-sync-float-anchor {
   position: sticky;
-  top: 0;
+  top: 50%;
   z-index: 9;
   height: 0;
   overflow: visible;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: center;
   pointer-events: none;
-  transform: translateY(0);
-  transition: transform 160ms var(--ease-out);
 }
 
 .chat-sync-badge {
-  margin-top: 12px;
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
+  min-height: 32px;
+  max-width: calc(100% - 24px);
+  padding: 0 13px 0 11px;
+  border-radius: var(--r-pill);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--elevated);
-  color: var(--brand-accent);
+  gap: 7px;
+  background: color-mix(in srgb, var(--elevated) 88%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: var(--text);
   border: 1px solid var(--border-2);
-  box-shadow: var(--shadow);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  font-family: var(--font);
+  font-size: var(--ts-meta);
+  font-weight: 500;
+  line-height: 18px;
+  user-select: none;
+  -webkit-user-select: none;
   pointer-events: auto;
   animation: chat-sync-in 0.16s var(--ease-out) both;
   transition:
@@ -456,8 +463,25 @@
     border-color 0.12s var(--ease-out);
 }
 
-.chat-sync-float-anchor.under-prompt {
-  transform: translateY(42px);
+.chat-sync-badge:has(.chat-sync-badge-btn) {
+  padding: 0;
+}
+
+.chat-sync-badge .status-spin {
+  color: var(--brand-accent);
+  flex: none;
+}
+
+.chat-sync-badge > svg,
+.chat-sync-badge-btn > svg {
+  flex: none;
+}
+
+.chat-sync-badge-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .chat-sync-badge.is-leaving {
@@ -472,23 +496,26 @@
 
 .chat-sync-badge.is-error {
   color: var(--err);
-  background: color-mix(in srgb, var(--err) 8%, var(--elevated));
+  background: color-mix(in srgb, var(--err) 8%, color-mix(in srgb, var(--elevated) 90%, transparent));
   border-color: color-mix(in srgb, var(--err) 45%, var(--border-2));
 }
 
 .chat-sync-badge-btn {
   width: 100%;
-  height: 100%;
-  border-radius: 50%;
+  min-height: 30px;
+  padding: 0 13px 0 11px;
+  border-radius: var(--r-pill);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   color: inherit;
+  font: inherit;
   cursor: pointer;
 }
 
 .chat-sync-badge.is-error:not(.is-leaving):has(.chat-sync-badge-btn):hover {
-  background: color-mix(in srgb, var(--err) 14%, var(--elevated));
+  background: color-mix(in srgb, var(--err) 14%, color-mix(in srgb, var(--elevated) 92%, transparent));
   border-color: color-mix(in srgb, var(--err) 65%, var(--border-2));
 }
 
@@ -497,25 +524,51 @@
   outline-offset: 2px;
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .chat-sync-badge {
+    background: color-mix(in srgb, var(--elevated) 86%, transparent);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
+  }
+  :root:not([data-theme='light']) .chat-sync-badge.is-error {
+    background: color-mix(in srgb, var(--err) 14%, color-mix(in srgb, var(--elevated) 86%, transparent));
+  }
+  :root:not([data-theme='light']) .chat-sync-badge.is-error:not(.is-leaving):has(.chat-sync-badge-btn):hover {
+    background: color-mix(in srgb, var(--err) 22%, color-mix(in srgb, var(--elevated) 88%, transparent));
+  }
+}
+
+:root[data-theme='dark'] .chat-sync-badge {
+  background: color-mix(in srgb, var(--elevated) 86%, transparent);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
+}
+
+:root[data-theme='dark'] .chat-sync-badge.is-error {
+  background: color-mix(in srgb, var(--err) 14%, color-mix(in srgb, var(--elevated) 86%, transparent));
+}
+
+:root[data-theme='dark'] .chat-sync-badge.is-error:not(.is-leaving):has(.chat-sync-badge-btn):hover {
+  background: color-mix(in srgb, var(--err) 22%, color-mix(in srgb, var(--elevated) 88%, transparent));
+}
+
 @keyframes chat-sync-in {
   from {
     opacity: 0;
-    transform: translateY(-6px) scale(0.88);
+    transform: scale(0.92);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: scale(1);
   }
 }
 
 @keyframes chat-sync-out {
   from {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: scale(1);
   }
   to {
     opacity: 0;
-    transform: translateY(-6px) scale(0.88);
+    transform: scale(0.92);
   }
 }
 

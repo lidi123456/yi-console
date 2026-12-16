@@ -2605,15 +2605,34 @@ interface SyncFloatView {
   phase: Exclude<ChatSyncPhase, 'none'>;
   leaving: boolean;
   error?: string;
+  hasVisibleContent: boolean;
 }
 
-function useSyncFloatPresence(shown: ChatSyncState, resetKey: string | null): SyncFloatView | null {
-  const [exiting, setExiting] = useState<{ key: string | null; phase: Exclude<ChatSyncPhase, 'none'>; error?: string } | null>(null);
-  const lastActiveRef = useRef<{ key: string | null; phase: Exclude<ChatSyncPhase, 'none'>; error?: string } | null>(null);
+interface SyncFloatSnapshot {
+  key: string | null;
+  phase: Exclude<ChatSyncPhase, 'none'>;
+  error?: string;
+  hasVisibleContent: boolean;
+}
+
+function useSyncFloatPresence(
+  shown: ChatSyncState,
+  resetKey: string | null,
+  hasVisibleContent: boolean,
+): SyncFloatView | null {
+  const [exiting, setExiting] = useState<SyncFloatSnapshot | null>(null);
+  const lastActiveRef = useRef<SyncFloatSnapshot | null>(null);
+  // Only re-run effect on content changes while actively visible so fade-out timers never restart mid-leave.
+  const activeHasContent = shown.phase !== 'none' ? hasVisibleContent : null;
 
   useEffect(() => {
     if (shown.phase !== 'none') {
-      lastActiveRef.current = { key: resetKey, phase: shown.phase, error: shown.error };
+      lastActiveRef.current = {
+        key: resetKey,
+        phase: shown.phase,
+        error: shown.error,
+        hasVisibleContent: activeHasContent ?? false,
+      };
       setExiting(null);
       return;
     }
@@ -2630,17 +2649,27 @@ function useSyncFloatPresence(shown: ChatSyncState, resetKey: string | null): Sy
       lastActiveRef.current = null;
     }
     setExiting(null);
-  }, [shown.phase, shown.error, resetKey]);
+  }, [shown.phase, shown.error, resetKey, activeHasContent]);
 
   if (shown.phase !== 'none') {
-    return { phase: shown.phase, leaving: false, error: shown.error };
+    return { phase: shown.phase, leaving: false, error: shown.error, hasVisibleContent };
   }
   const activeBeforeLeave = lastActiveRef.current;
   if (activeBeforeLeave && activeBeforeLeave.key === resetKey) {
-    return { phase: activeBeforeLeave.phase, leaving: true, error: activeBeforeLeave.error };
+    return {
+      phase: activeBeforeLeave.phase,
+      leaving: true,
+      error: activeBeforeLeave.error,
+      hasVisibleContent: activeBeforeLeave.hasVisibleContent,
+    };
   }
   if (exiting && exiting.key === resetKey) {
-    return { phase: exiting.phase, leaving: true, error: exiting.error };
+    return {
+      phase: exiting.phase,
+      leaving: true,
+      error: exiting.error,
+      hasVisibleContent: exiting.hasVisibleContent,
+    };
   }
   return null;
 }
@@ -3050,7 +3079,6 @@ export const ChatView = memo(function ChatView({
   }, [events, hasMore, loadingOlder, onLoadOlder]);
 
   const [away, setAway] = useState(false);
-  const [promptStickyVisible, setPromptStickyVisible] = useState(false);
   const [selectingText, setSelectingText] = useState<string | null>(null);
   const stickyShownRef = useRef(false);
   const lastPromptReport = useRef<{ activeSeq: number | null; stickyVisible: boolean }>({
@@ -3115,7 +3143,6 @@ export const ChatView = memo(function ChatView({
     const prev = lastPromptReport.current;
     if (prev.activeSeq !== activeSeq || prev.stickyVisible !== stickyVisible) {
       lastPromptReport.current = { activeSeq, stickyVisible };
-      setPromptStickyVisible(stickyVisible);
       cb({ activeSeq, stickyVisible });
     }
   };
@@ -3212,7 +3239,7 @@ export const ChatView = memo(function ChatView({
     hasVisibleContent,
   });
   const shownSyncState = useDelayedSyncState(rawSyncState, scrollKey);
-  const syncFloat = useSyncFloatPresence(shownSyncState, scrollKey);
+  const syncFloat = useSyncFloatPresence(shownSyncState, scrollKey, hasVisibleContent);
   const initialSyncPending = rawSyncState.phase === 'syncing' || rawSyncState.phase === 'connecting';
 
   useLayoutEffect(() => {
@@ -3302,7 +3329,6 @@ export const ChatView = memo(function ChatView({
     restoringScrollRef.current = false;
     setLimit(Math.max(PAGE, nextSaved?.limit ?? PAGE));
     setAway(false);
-    setPromptStickyVisible(false);
     setSelectingText(null);
     focused.current = null;
     seenJumpNonce.current = 0;
@@ -3322,7 +3348,6 @@ export const ChatView = memo(function ChatView({
       stick.current = true;
       setLimit(PAGE);
       setAway(false);
-      setPromptStickyVisible(false);
       if (scrollKey) deleteChatScrollState(scrollKey);
     }
     prevEventsStateRef.current = { key: scrollKey, len: events.length };
@@ -3482,18 +3507,25 @@ export const ChatView = memo(function ChatView({
     [hostId, info?.id, info?.tool, inSubagentView],
   );
 
-  const hasStickyPromptBar =
-    promptStickyVisible &&
-    !!onPromptScrollState &&
-    (isBotChat ? (promptSeqs?.length ?? 0) > 1 : (promptSeqs?.length ?? 0) > 0);
+  const syncBadgeText = syncFloat
+    ? syncFloat.phase === 'error'
+      ? onRetrySync
+        ? t('syncBadgeFailedRetry')
+        : t('syncFailed')
+      : syncFloat.phase === 'connecting'
+        ? t('syncBadgeConnecting')
+        : syncFloat.hasVisibleContent
+          ? t('syncBadgeSyncing')
+          : t('syncBadgeLoading')
+    : '';
   const syncBadgeLabel = syncFloat
     ? syncFloat.phase === 'error'
       ? onRetrySync
-        ? `${t('syncFailed')} · ${t('retrySync')}`
+        ? t('syncBadgeFailedRetry')
         : t('syncFailed')
       : syncFloat.phase === 'connecting'
         ? t('connectingToHostToSync')
-        : hasVisibleContent
+        : syncFloat.hasVisibleContent
           ? t('syncingLatestMessages')
           : t('fetchingMessagesFromHost')
     : '';
@@ -3533,7 +3565,7 @@ export const ChatView = memo(function ChatView({
       {!inSubagentView && <SelectionQuoteBar containerRef={ref} sessionId={info?.id} source="chat" />}
       {syncFloat && (
         <div
-          className={`chat-sync-float-anchor${hasStickyPromptBar ? ' under-prompt' : ''}`}
+          className="chat-sync-float-anchor"
           aria-hidden={syncFloat.leaving || undefined}
         >
           <div
@@ -3552,13 +3584,20 @@ export const ChatView = memo(function ChatView({
                   aria-label={syncBadgeLabel}
                   onClick={syncFloat.leaving ? undefined : onRetrySync}
                 >
-                  <Icon name="refresh" size={16} />
+                  <Icon name="refresh" size={14} />
+                  <span className="chat-sync-badge-text">{syncBadgeText}</span>
                 </button>
               ) : (
-                <Icon name="alert" size={16} />
+                <>
+                  <Icon name="alert" size={14} />
+                  <span className="chat-sync-badge-text">{syncBadgeText}</span>
+                </>
               )
             ) : (
-              <StatusSpinner size={18} />
+              <>
+                <StatusSpinner size={15} />
+                <span className="chat-sync-badge-text">{syncBadgeText}</span>
+              </>
             )}
           </div>
         </div>
