@@ -172,29 +172,31 @@ export function ProjectPanel({
                 <span className="truncate">{basename(p.cwd) || p.cwd}</span>
                 {multi && <span className="muted small">{p.hostName}</span>}
               </div>
-              <div className="ov-proj-sub">
-                {!g ? (
-                  <span className="ov-clean">{up(p.hostId) ? '…' : shortPath(p.cwd, p.home)}</span>
-                ) : g.v ? (
-                  <>
-                    <span className="ov-br">
-                      {g.v.branch}
-                      {g.v.ahead > 0 && ` ↑${g.v.ahead}`}
-                      {g.v.behind > 0 && ` ↓${g.v.behind}`}
-                    </span>
-                    {g.v.changed > 0 ? (
-                      <span className="ov-dirty">
-                        <span className="sdot sdot-attn" />
-                        {t('uncommitted', { count: g.v.changed })}
+              {(g || !up(p.hostId)) && (
+                <div className="ov-proj-sub">
+                  {!g ? (
+                    <span className="ov-clean">{shortPath(p.cwd, p.home)}</span>
+                  ) : g.v ? (
+                    <>
+                      <span className="ov-br">
+                        {g.v.branch}
+                        {g.v.ahead > 0 && ` ↑${g.v.ahead}`}
+                        {g.v.behind > 0 && ` ↓${g.v.behind}`}
                       </span>
-                    ) : (
-                      <span className="ov-clean">{t('noUncommitted')}</span>
-                    )}
-                  </>
-                ) : (
-                  <span className="ov-clean">{t('notAGitRepo')}</span>
-                )}
-              </div>
+                      {g.v.changed > 0 ? (
+                        <span className="ov-dirty">
+                          <span className="sdot sdot-attn" />
+                          {t('uncommitted', { count: g.v.changed })}
+                        </span>
+                      ) : (
+                        <span className="ov-clean">{t('noUncommitted')}</span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="ov-clean">{t('notAGitRepo')}</span>
+                  )}
+                </div>
+              )}
               <div className="ov-proj-tools">
                 {p.tools.slice(0, 4).map((k) => (
                   <ToolBadge key={k} tool={k} size={16} />
@@ -542,9 +544,19 @@ export function WeekPanel({ hosts }: { hosts: HostEntry[] }) {
 
 // ---------- Quota dialog (Proposal D) ----------
 
-export function QuotaDialog({ hosts, onClose }: { hosts: HostEntry[]; onClose: () => void }) {
+export function QuotaDialog({
+  hosts,
+  initialHostId,
+  onClose,
+}: {
+  hosts: HostEntry[];
+  initialHostId?: string;
+  onClose: () => void;
+}) {
   useLang();
-  const [pick, setPick] = useState(hosts[0]?.config.id ?? '');
+  const [pick, setPick] = useState(
+    () => (initialHostId && hosts.some((h) => h.config.id === initialHostId) ? initialHostId : hosts[0]?.config.id) ?? '',
+  );
   const host = hosts.find((h) => h.config.id === pick) ?? hosts[0];
   const quotas = useHostQuotas(host?.config.id);
   const expand = useQuotaExpandState({

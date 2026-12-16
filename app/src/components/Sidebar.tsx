@@ -1,9 +1,24 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, trErr, useLang } from '../i18n';
 import { hubCall, rpc } from '../transport';
-import { errorToast, isSettingsView, leaveSettings, navigate, openCliImportModal, openNewSession, openSettings, setState, toast, useStore, type HostEntry } from '../store';
+import {
+  errorToast,
+  isSettingsView,
+  leaveSettings,
+  navigate,
+  openCliImportModal,
+  openNewSession,
+  openSettings,
+  setState,
+  toast,
+  useStore,
+  type HostEntry,
+  type View,
+} from '../store';
 import { setNotesFocusRail, useNotesState } from '../notes';
+import { useBots } from '../bots';
 import { isHostSession, isSideChatSession, normDirPath, sessionAcpAgent, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
@@ -12,13 +27,23 @@ import { isLocalBrowserHost, resolveBrowserEngine } from '../browserEngine';
 import { openBrowserProfileModal } from './BrowserProfileModal';
 import { openWorktreeSpaceModal } from './WorktreeSpaceModal';
 import { NATIVE_WEB } from './NativeWeb';
-import { deleteDirSessions, openTerminal, renameSession, sessionMenu } from './SessionActions';
+import { deleteDirSessions, openTerminal, renameSession, sessionMenu, sideSessionMenu } from './SessionActions';
 import { sideChatTitle } from '../sideChat';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { MOD } from './Palette';
-import { BotsSections } from './BotsSection';
+import { botDot, botMenu, BotsDrawerPane, needsYouCount } from './BotsSection';
 import { SettingsSidebarPane } from './settings/SettingsSidebar';
 import { countAttentionSessions, sideActiveStatus, unseenTurn, useSeenVersion } from '../overview';
+import {
+  collectAccountStats,
+  consumeHomeInboxTriage,
+  exitHomeInboxTriage,
+  markHomeInboxTriage,
+  openQuickAccounts,
+  openQuickUsageStats,
+  openQuotaDialog,
+  useHomeTriage,
+} from '../homeQuick';
 import {
   GROUP_SUMMARY_PRIO,
   isSessionUnread,
@@ -29,22 +54,28 @@ import {
   type GroupSummaryKind,
   type SidebarSideKind,
 } from '../sidebarStatus';
+import {
+  buildHostMonograms,
+  buildInboxBuckets,
+  hostMonogram,
+  hostToneIndex,
+  matchesHostStatusFilter,
+  summarizeHostForRail,
+  type HostStatusFilter,
+  type InboxBotCandidate,
+  type InboxItem,
+  type RailScope,
+} from '../sidebarRail';
 
 export { sessionStatusClass };
 
 const tx = getT('sidebar');
+const th = getT('home');
 
-const SIDE_MIN = 244;
+const SIDE_DEFAULT = 248;
+const SIDE_MIN = 228;
 const SIDE_MAX = 480;
-const clampSide = (w: number) => Math.round(Math.max(SIDE_MIN, Math.min(SIDE_MAX, Number(w) || SIDE_MIN)));
-
-function StatusDot({ s }: { s?: string }) {
-  return <span className={`dot dot-${s ?? 'disconnected'}`} />;
-}
-
-function hostIcon(kind: string) {
-  return kind === 'local' ? 'laptop' : kind === 'relay' || kind === 'proxy' ? 'cloud' : 'server';
-}
+const clampSide = (w: number) => Math.round(Math.max(SIDE_MIN, Math.min(SIDE_MAX, Number(w) || SIDE_DEFAULT)));
 
 function hostStatusLabel(s?: string) {
   switch (s) {
@@ -57,6 +88,22 @@ function hostStatusLabel(s?: string) {
     default:
       return tx('disconnected');
   }
+}
+
+function hostMetaSubtitle(h: HostEntry): string {
+  const st = h.status.status;
+  if (st !== 'connected') return hostStatusLabel(st);
+  if (h.config.kind === 'local') {
+    return h.status.hello ? `${h.status.hello.os}/${h.status.hello.arch}` : tx('connected');
+  }
+  if (h.config.kind === 'ssh' && h.config.ssh?.host) {
+    const user = h.config.ssh.user ? `${h.config.ssh.user}@` : '';
+    return `ssh · ${user}${h.config.ssh.host}`;
+  }
+  if (h.config.kind === 'relay' || h.config.kind === 'proxy') {
+    return h.status.hello ? `relay · ${h.status.hello.os}` : 'relay';
+  }
+  return hostStatusLabel(st);
 }
 
 function statusText(cls: string) {
@@ -185,7 +232,6 @@ function SessionRow({
   s: SessionInfo;
   active: boolean;
   showDir?: boolean;
-  /** Suppress the green branch subtitle when already nested inside a `.wt-group` branch card. */
   hideWorktreeSub?: boolean;
   sides?: SessionInfo[];
   now: number;
@@ -209,7 +255,7 @@ function SessionRow({
   const main = resolveMainStatus(s, { unseen: unseenTurn(hostId, s), active });
   const unread = main.kind === 'unread';
   const side = summarizeActiveSides(hostId, sides, now);
-  // Show actionable states (approval, running, error, auto-resume) and unread completions; otherwise show the time
+
   const mainStatus =
     main.kind === 'attn-count' ? (
       <span className="pill pill-attn">{main.count}</span>
@@ -228,6 +274,7 @@ function SessionRow({
         {tx('autoResumePausedShort')}
       </span>
     ) : null;
+
   const sideStatus =
     side.pending > 0 ? (
       <span className="pill pill-attn pill-side">{side.pending}</span>
@@ -243,6 +290,7 @@ function SessionRow({
         {clock(side.waitAt)}
       </span>
     ) : null;
+
   const sideTip = side.active
     .map(({ s: sc, kind }) =>
       sc.review
@@ -250,10 +298,11 @@ function SessionRow({
         : tx('sideChatTooltipLine', { title: sideChatTitle(sc), status: sideStatusLabel(sc, kind) }),
     )
     .join('\n');
+
   const mainLine = (
     <>
       <span className="row-badge">
-        <ToolBadge tool={s.tool} size={16} label={acpAgent?.name || s.acpAgentName} color={acpAgent?.color} />
+        <ToolBadge tool={s.agent ?? s.tool} size={16} label={acpAgent?.name || s.acpAgentName} color={acpAgent?.color} />
         {s.mode === 'terminal' && s.tool !== 'shell' && (
           <span className={`row-badge-term ${termLive ? 'is-live' : ''}`}>
             <Icon name="terminal" size={9} />
@@ -285,6 +334,7 @@ function SessionRow({
       </span>
     </>
   );
+
   const mainStateLabel =
     s.tool === 'files'
       ? tx('files')
@@ -299,10 +349,12 @@ function SessionRow({
               : termLive
                 ? tx('terminalActive')
                 : statusText(cls);
+
   const rowTitle =
     s.tool === 'browser' && s.browser
       ? `${s.title || tx('newSession')}\n${s.browser.profileName} · ${browserEngine === 'cdp' ? 'Chrome (CDP)' : tx('nativeWebviewEngine')}${s.browser.tabs?.length ? ` · ${tx('tabsCount', { count: s.browser.tabs.length })}` : ''}${sideTip ? `\n${sideTip}` : ''}`
       : `${s.title || tx('newSession')}\n${s.cwd}\n${mainStateLabel}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
+
   return (
     <div className={`session-row-wrap ${active ? 'active' : ''} ${showWtLine ? 'has-wt' : ''}`}>
       <button
@@ -356,7 +408,6 @@ function SessionRow({
 /** Sidebar preferences (this device only): layout and how many idle days before a session goes under "Earlier" */
 export type SideLayout = 'project' | 'time';
 export type SidePrefs = { layout: SideLayout; staleDays: number };
-/** 0 = never collapse */
 export const STALE_OPTIONS = [1, 3, 7, 14, 30, 0];
 const SIDE_EVENT = 'yi-console:side-prefs';
 
@@ -383,7 +434,6 @@ export function useSidePrefs() {
   return v;
 }
 
-/** Re-evaluate "Earlier" every 10 minutes, so sessions cross the threshold even when the list doesn't change */
 function useSlowClock() {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -393,7 +443,6 @@ function useSlowClock() {
   return now;
 }
 
-/** Context menu for directory rows in the sidebar */
 function dirMenu(hostId: string, cwd: string, connected: boolean): (MenuItem | '-')[] {
   return [
     { label: tx('searchHistoryInDirectory'), icon: 'history', disabled: !connected, run: () => openCliImportModal(hostId, cwd) },
@@ -407,7 +456,6 @@ function dirMenu(hostId: string, cwd: string, connected: boolean): (MenuItem | '
   ];
 }
 
-/** The "…" menu and context menu of host rows: the buttons that used to sit under the host are all here now */
 function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
   const id = h.config.id;
   const connected = h.status.status === 'connected';
@@ -435,9 +483,6 @@ function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
   ];
 }
 
-/** Sessions idle past the threshold at the end of a directory (or of the flat time list): folded behind a muted
- *  "Show more (N)" row aligned with the titles, which turns into "Show less" at the end once expanded (as in Codex / ChatGPT).
- *  The open session always stays visible */
 function OldList({
   k,
   old,
@@ -468,11 +513,7 @@ function OldList({
       ))}
       <button
         className="old-toggle"
-        title={
-          open
-            ? tx('hideSessionsIdleForA')
-            : tx('moreSessionsIdleForA', { length: old.length })
-        }
+        title={open ? tx('hideSessionsIdleForA') : tx('moreSessionsIdleForA', { length: old.length })}
         onClick={() => onToggle(k)}
       >
         <span className={`old-toggle-icon ${open ? 'up' : ''}`}>
@@ -484,29 +525,59 @@ function OldList({
   );
 }
 
-/** Sessions listed under a host: ordinary top-level sessions (not sub-agents/terminals, not Bot or task sessions) */
 const listed = isHostSession;
 
-function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
+function SearchMessagesRow({ q, active, onClick }: { q: string; active: boolean; onClick: () => void }) {
+  if (!q) return null;
+  return (
+    <button className={`nav-item search-msgs ${active ? 'active' : ''}`} onClick={onClick}>
+      <Icon name="search" size={14} />
+      <span className="truncate">{tx('searchMessagesFor', { v: q })}</span>
+      <span className="kbd-hint">Enter</span>
+    </button>
+  );
+}
+
+/** Single-host contextual drawer pane: scope header, search, 3-way status filter, and session tree. */
+function HostScopePane({
+  h,
+  filter,
+  onFilterChange,
+  onSearchMessages,
+  statusTab,
+  onStatusTabChange,
+}: {
+  h: HostEntry;
+  filter: string;
+  onFilterChange: (v: string) => void;
+  onSearchMessages: () => void;
+  statusTab: HostStatusFilter;
+  onStatusTabChange: (t: HostStatusFilter) => void;
+}) {
   const id = h.config.id;
   const sessions = useStore((s) => s.sessions[id]);
   const view = useStore((s) => s.view);
   const seenV = useSeenVersion();
-  const [collapsed, setCollapsed] = useState<boolean>(() => lsGet(`collapse-${id}`, false));
-  // Directories whose "Earlier" list is expanded ('' = the flat list in time layout); not remembered
   const [showOld, setShowOld] = useState<string[]>([]);
   const toggleOld = (k: string) => setShowOld((v) => (v.includes(k) ? v.filter((x) => x !== k) : [...v, k]));
   const { layout, staleDays } = useSidePrefs();
   const now = useSlowClock();
-  // Collapsed project directories and Web Browser group, remembered locally per host
   const [folded, setFolded] = useState<string[]>(() => lsGet(`fold-dirs-${id}`, []));
   const [foldedWt, setFoldedWt] = useState<string[]>(() => lsGet(`fold-wt-${id}`, []));
+  const [foldWeb, setFoldWeb] = useState<boolean>(() => lsGet(`fold-web-${id}`, false));
+
+  useEffect(() => {
+    setFolded(lsGet(`fold-dirs-${id}`, []));
+    setFoldedWt(lsGet(`fold-wt-${id}`, []));
+    setFoldWeb(lsGet(`fold-web-${id}`, false));
+    setShowOld([]);
+  }, [id]);
+
   const toggleWtFold = (k: string) => {
     const next = foldedWt.includes(k) ? foldedWt.filter((x) => x !== k) : [...foldedWt, k];
     lsSet(`fold-wt-${id}`, next);
     setFoldedWt(next);
   };
-  const [foldWeb, setFoldWeb] = useState<boolean>(() => lsGet(`fold-web-${id}`, false));
   const toggleFoldWeb = () => {
     const next = !foldWeb;
     lsSet(`fold-web-${id}`, next);
@@ -522,9 +593,11 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
     setFolded(next);
   };
   const connected = h.status.status === 'connected';
+  const isActive = (s: SessionInfo) => view.kind === 'session' && view.hostId === id && view.sessionId === s.id;
+  const activeSid = view.kind === 'session' && view.hostId === id ? view.sessionId : null;
 
   const q = filter.trim();
-  const { pinned, browsers, groups, flat, matched, sideByParent } = useMemo(() => {
+  const { pinned, browsers, groups, flat, sideByParent, counts } = useMemo(() => {
     const sideByParent = new Map<string, SessionInfo[]>();
     for (const s of sessions ?? []) {
       if (!isSideChatSession(s)) continue;
@@ -532,30 +605,48 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
       if (!list) sideByParent.set(s.parentId!, (list = []));
       list.push(s);
     }
-    const all = (sessions ?? []).filter(
-      (s) =>
-        listed(s) &&
-        (!q ||
-          fuzzyScore(
-            `${s.title} ${sessionProjectDir(s)} ${s.worktree?.branch ?? ''} ${s.browser?.profileName ?? ''} ${(s.browser?.tabs ?? []).map((t) => `${t.title} ${t.url}`).join(' ')}`,
-            q,
-          ) >= 0),
-    );
-    const pinned = all.filter((s) => s.pinned);
-    const rest = all.filter((s) => !s.pinned);
+
+    const base = (sessions ?? []).filter(listed);
+    let runningCnt = 0;
+    let pendingCnt = 0;
+    const matched: SessionInfo[] = [];
+
+    for (const s of base) {
+      const sideCls = summarizeActiveSides(id, sideByParent.get(s.id), now).cls;
+      const unseen = unseenTurn(id, s);
+      const act = activeSid === s.id;
+      if (matchesHostStatusFilter(s, 'running', { unseen, active: act, sideSummary: sideCls, now })) runningCnt++;
+      if (matchesHostStatusFilter(s, 'pending', { unseen, active: act, sideSummary: sideCls, now })) pendingCnt++;
+
+      if (!matchesHostStatusFilter(s, statusTab, { unseen, active: act, sideSummary: sideCls, now })) continue;
+      if (
+        q &&
+        fuzzyScore(
+          `${s.title} ${sessionProjectDir(s)} ${s.worktree?.branch ?? ''} ${s.browser?.profileName ?? ''} ${(s.browser?.tabs ?? []).map((t) => `${t.title} ${t.url}`).join(' ')}`,
+          q,
+        ) < 0
+      ) {
+        continue;
+      }
+      matched.push(s);
+    }
+
+    const pinned = matched.filter((s) => s.pinned);
+    const rest = matched.filter((s) => !s.pinned);
     const browsers = rest.filter((s) => s.tool === 'browser');
     const nonBrowserRest = rest.filter((s) => s.tool !== 'browser');
-    // Only ended sessions idle past the threshold; never while searching, unread, or while a side chat is active/unread
+
     const staleMs = staleDays * 86400_000;
     const isOld = (s: SessionInfo) =>
       !q &&
+      statusTab === 'all' &&
       staleMs > 0 &&
       (s.status === 'exited' || s.status === 'error') &&
       now - s.updatedAt > staleMs &&
       !isSessionUnread(s, { unseen: unseenTurn(id, s), active: false }) &&
       summarizeActiveSides(id, sideByParent.get(s.id), now).cls === null;
     const split = (list: SessionInfo[]) => ({ recent: list.filter((s) => !isOld(s)), old: list.filter(isOld) });
-    // Sessions arrive newest first, so directories with only old sessions naturally end up at the bottom
+
     const m = new Map<string, SessionInfo[]>();
     for (const s of nonBrowserRest) {
       const dir = sessionProjectDir(s);
@@ -563,12 +654,17 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
       m.get(dir)!.push(s);
     }
     const groups = [...m.entries()].map(([cwd, list]) => ({ cwd, list, ...split(list) }));
-    return { pinned, browsers, groups, flat: split(rest), matched: all.length, sideByParent };
-    // seenV: summarizeActiveSides reads unseen turn state for side chats
+    return {
+      pinned,
+      browsers,
+      groups,
+      flat: split(rest),
+      sideByParent,
+      counts: { all: base.length, running: runningCnt, pending: pendingCnt },
+    };
+    // seenV triggers recompute on read/unread toggles
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, sessions, q, staleDays, now, seenV]);
-
-  const isActive = (s: SessionInfo) => view.kind === 'session' && view.hostId === id && view.sessionId === s.id;
+  }, [id, sessions, q, statusTab, staleDays, now, seenV, activeSid]);
 
   const summarizeGroup = (list: SessionInfo[]): GroupSummaryKind | null => {
     let best: GroupSummaryKind | null = null;
@@ -584,15 +680,6 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
   };
 
   const allFolded = groups.length > 0 && groups.every((g) => folded.includes(g.cwd));
-  const hostSessions = (sessions ?? []).filter(listed);
-  const total = hostSessions.length;
-  const hostSum = summarizeGroup(hostSessions);
-
-  const toggle = () => {
-    lsSet(`collapse-${id}`, !collapsed);
-    setCollapsed(!collapsed);
-  };
-
   const connect = async () => {
     try {
       await hubCall('hosts.connect', { id });
@@ -602,76 +689,124 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
     }
   };
 
-  if (q && matched === 0) return null;
+  const filtering = !!q || statusTab !== 'all';
+
   return (
-    <div className="host-block">
-      <div
-        className={`host-head ${connected ? '' : 'off'}`}
-        onContextMenu={(e) => openMenu(e, hostMenu(h, connect))}
-      >
-        <button
-          className="host-name"
-          onClick={toggle}
-          title={
-            collapsed
-              ? tx('hostTooltipExpand', { name: h.config.name, status: hostStatusLabel(h.status.status) })
-              : tx('hostTooltipCollapse', { name: h.config.name, status: hostStatusLabel(h.status.status) })
-          }
-        >
-          <span className="host-icon">
-            <Icon name={hostIcon(h.config.kind)} size={13} />
-            <StatusDot s={h.status.status} />
-          </span>
-          <span className="truncate">{h.config.name}</span>
-          {collapsed && !q && (
-            <span className="project-count">
-              {total}
-              {hostSum && <GroupSummaryMark kind={hostSum} />}
-            </span>
+    <>
+      <div className={`scope-head ${connected ? '' : 'off'}`} onContextMenu={(e) => openMenu(e, hostMenu(h, connect))}>
+        <div className="scope-head-main">
+          <div className="scope-title">
+            <span className={`dot dot-${h.status.status ?? 'disconnected'}`} />
+            <span className="truncate">{h.config.name}</span>
+          </div>
+          <div className="scope-sub truncate">{hostMetaSubtitle(h)}</div>
+        </div>
+        <div className="scope-acts">
+          {layout === 'project' && !filtering && groups.length > 1 && (
+            <button
+              type="button"
+              className="host-act"
+              title={allFolded ? tx('expandAllDirectories') : tx('collapseAllDirectories')}
+              onClick={() => setAllFolded(allFolded ? [] : groups.map((g) => g.cwd))}
+            >
+              <Icon name={allFolded ? 'unfold-all' : 'fold-all'} size={14} />
+            </button>
           )}
-          <span className={`chev ${collapsed ? '' : 'open'}`}>
-            <Icon name="chevron" size={12} />
-          </span>
-        </button>
-        {/* Fold / unfold every directory at once (by-directory layout only): folds all while any is open */}
-        {layout === 'project' && !collapsed && !q && groups.length > 1 && (
           <button
+            type="button"
             className="host-act"
-            title={allFolded ? tx('expandAllDirectories') : tx('collapseAllDirectories')}
-            onClick={() => setAllFolded(allFolded ? [] : groups.map((g) => g.cwd))}
+            title={layout === 'time' ? tx('groupByDirectory') : tx('sortByTime')}
+            onClick={() => setSidePrefs({ layout: layout === 'time' ? 'project' : 'time' })}
           >
-            <Icon name={allFolded ? 'unfold-all' : 'fold-all'} size={14} />
+            <Icon name={layout === 'time' ? 'folder' : 'clock'} size={14} />
           </button>
-        )}
-        {/* Layout switch sits in the header for one-click toggling; the icon shows the layout a click switches to */}
-        <button
-          className="host-act"
-          title={layout === 'time' ? tx('groupByDirectory') : tx('sortByTime')}
-          onClick={() => setSidePrefs({ layout: layout === 'time' ? 'project' : 'time' })}
-        >
-          <Icon name={layout === 'time' ? 'folder' : 'clock'} size={14} />
-        </button>
-        {connected ? (
-          <button className="host-act" title={tx('newSession2')} onClick={() => openNewSession({ hostId: id })}>
-            <Icon name="plus" size={15} />
+          {connected ? (
+            <button type="button" className="host-act" title={tx('newSession2')} onClick={() => openNewSession({ hostId: id })}>
+              <Icon name="plus" size={15} />
+            </button>
+          ) : (
+            <button type="button" className="host-connect" onClick={connect}>
+              {tx('connect')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="host-act"
+            title={tx('more')}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              openMenu({ clientX: r.left, clientY: r.bottom + 2 }, hostMenu(h, connect));
+            }}
+          >
+            <Icon name="more" size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div className="side-search">
+        <Icon name="search" size={14} />
+        <input
+          value={filter}
+          placeholder={tx('searchSessionsMessages')}
+          onChange={(e) => onFilterChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Escape') onFilterChange('');
+            if (e.key === 'Enter' && filter.trim()) onSearchMessages();
+          }}
+        />
+        {filter ? (
+          <button type="button" className="icon-btn" title={tx('clear')} onClick={() => onFilterChange('')}>
+            <Icon name="x" size={13} />
           </button>
         ) : (
-          <button className="host-connect" onClick={connect}>
-            {tx('connect')}
+          <button
+            type="button"
+            className="kbd-btn hide-mobile"
+            title={tx('commandPaletteJumpToSession')}
+            onClick={() => setState({ palette: true })}
+          >
+            {MOD === '⌘' ? '⌘K' : `${MOD}+K`}
           </button>
         )}
+      </div>
+
+      <div className="side-status-seg" role="tablist" aria-label={tx('filterStatusAria')}>
         <button
-          className="host-act"
-          title={tx('more')}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            openMenu({ clientX: r.left, clientY: r.bottom + 2 }, hostMenu(h, connect));
-          }}
+          type="button"
+          role="tab"
+          aria-selected={statusTab === 'all'}
+          className={statusTab === 'all' ? 'active' : ''}
+          onClick={() => onStatusTabChange('all')}
         >
-          <Icon name="more" size={15} />
+          <span>{tx('statusAll')}</span>
+          <span className="seg-cnt">{counts.all}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={statusTab === 'running'}
+          className={statusTab === 'running' ? 'active' : ''}
+          onClick={() => onStatusTabChange('running')}
+        >
+          <span>{tx('statusRunning')}</span>
+          <span className="seg-cnt">{counts.running}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={statusTab === 'pending'}
+          className={statusTab === 'pending' ? 'active' : ''}
+          onClick={() => onStatusTabChange('pending')}
+        >
+          <span>{tx('statusPending')}</span>
+          <span className="seg-cnt">{counts.pending}</span>
         </button>
       </div>
-      {(!collapsed || q) && (
+
+      <SearchMessagesRow q={q} active={view.kind === 'search'} onClick={onSearchMessages} />
+
+      <div className="hosts-scroll">
         <div className="host-body">
           {!connected && h.status.status === 'error' && (
             <div className="host-error" onClick={() => navigate({ kind: 'hosts', editId: id })}>
@@ -696,8 +831,8 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
             </div>
           ) : (
             <>
-              {(q ? browsers.length > 0 : connected || browsers.length > 0) && (() => {
-                const isWebFolded = !q && foldWeb;
+              {(filtering ? browsers.length > 0 : connected || browsers.length > 0) && (() => {
+                const isWebFolded = !filtering && foldWeb;
                 return (
                   <div className="project dir-group web-group" key="__web_browser__">
                     <div className="project-head">
@@ -723,9 +858,7 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
                         <span className={`chev ${isWebFolded ? '' : 'open'}`}>
                           <Icon name="chevron" size={11} />
                         </span>
-                        {browsers.length > 0 && (
-                          <span className="project-count">{browsers.length}</span>
-                        )}
+                        {browsers.length > 0 && <span className="project-count">{browsers.length}</span>}
                       </button>
                     </div>
                     {isWebFolded
@@ -739,153 +872,156 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
                 );
               })()}
               {groups.map(({ cwd, list, recent, old }) => {
-              // Expand everything while searching; when collapsed, still show the currently open session
-              const isFolded = !q && folded.includes(cwd);
-              const sum = summarizeGroup(list);
-              return (
-                <div className="project dir-group" key={cwd}>
-                  <div className="project-head">
-                    <button
-                      className={`project-add ${connected ? '' : 'hidden'}`}
-                      title={tx('newSessionIn', { v: basename(cwd) })}
-                      onClick={() => openNewSession({ hostId: id, cwd })}
-                    >
-                      <Icon name="plus" size={13} />
-                    </button>
-                    <button
-                      className="project-name project-toggle"
-                      title={isFolded ? tx('dirTooltipExpand', { cwd }) : tx('dirTooltipCollapse', { cwd })}
-                      onClick={() => fold(cwd)}
-                      onContextMenu={(e) => openMenu(e, dirMenu(id, cwd, connected))}
-                    >
-                      <span className="truncate">{basename(cwd)}</span>
-                      <span className={`chev ${isFolded ? '' : 'open'}`}>
-                        <Icon name="chevron" size={11} />
-                      </span>
-                      {isFolded && (
-                        <span className="project-count">
-                          {list.length}
-                          {sum && <GroupSummaryMark kind={sum} />}
+                const isFolded = !filtering && folded.includes(cwd);
+                const sum = summarizeGroup(list);
+                return (
+                  <div className="project dir-group" key={cwd}>
+                    <div className="project-head">
+                      <button
+                        className={`project-add ${connected ? '' : 'hidden'}`}
+                        title={tx('newSessionIn', { v: basename(cwd) })}
+                        onClick={() => openNewSession({ hostId: id, cwd })}
+                      >
+                        <Icon name="plus" size={13} />
+                      </button>
+                      <button
+                        className="project-name project-toggle"
+                        title={isFolded ? tx('dirTooltipExpand', { cwd }) : tx('dirTooltipCollapse', { cwd })}
+                        onClick={() => fold(cwd)}
+                        onContextMenu={(e) => openMenu(e, dirMenu(id, cwd, connected))}
+                      >
+                        <span className="truncate">{basename(cwd)}</span>
+                        <span className={`chev ${isFolded ? '' : 'open'}`}>
+                          <Icon name="chevron" size={11} />
                         </span>
-                      )}
-                    </button>
-                  </div>
-                  {isFolded ? (
-                    list.filter(isActive).map((s) => <SessionRow key={s.id} hostId={id} s={s} active sides={sideByParent.get(s.id)} now={now} />)
-                  ) : (
-                    <>
-                      {(() => {
-                        // Auto-group >=2 sessions sharing the same managed worktree branch & cwd into a collapsible worktree card
-                        const wtCounts = new Map<string, SessionInfo[]>();
-                        for (const s of recent) {
-                          if (!s.worktree?.branch) continue;
-                          const wk = `${normDirPath(s.cwd)}::${s.worktree.branch}`;
-                          const arr = wtCounts.get(wk) ?? [];
-                          arr.push(s);
-                          wtCounts.set(wk, arr);
-                        }
-                        const renderedWt = new Set<string>();
-                        return recent.map((s) => {
-                          const wk = s.worktree?.branch ? `${normDirPath(s.cwd)}::${s.worktree.branch}` : '';
-                          const members = wk ? wtCounts.get(wk) : undefined;
-                          if (!members || members.length < 2) {
-                            return <SessionRow key={s.id} hostId={id} s={s} active={isActive(s)} sides={sideByParent.get(s.id)} now={now} />;
+                        {isFolded && (
+                          <span className="project-count">
+                            {list.length}
+                            {sum && <GroupSummaryMark kind={sum} />}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                    {isFolded ? (
+                      list.filter(isActive).map((s) => (
+                        <SessionRow key={s.id} hostId={id} s={s} active sides={sideByParent.get(s.id)} now={now} />
+                      ))
+                    ) : (
+                      <>
+                        {(() => {
+                          const wtCounts = new Map<string, SessionInfo[]>();
+                          for (const s of recent) {
+                            if (!s.worktree?.branch) continue;
+                            const wk = `${normDirPath(s.cwd)}::${s.worktree.branch}`;
+                            const arr = wtCounts.get(wk) ?? [];
+                            arr.push(s);
+                            wtCounts.set(wk, arr);
                           }
-                          if (renderedWt.has(wk)) return null;
-                          renderedWt.add(wk);
-                          const wtCollapsed = !q && foldedWt.includes(wk);
-                          const wtSum = summarizeGroup(members);
-                          const wtKeyNorm = normDirPath(s.cwd);
-                          const liveTerms = (sessions ?? []).filter(
-                            (x) =>
-                              x.tool === 'shell' &&
-                              x.status !== 'exited' &&
-                              !!x.workspaceDir &&
-                              normDirPath(x.workspaceDir) === wtKeyNorm,
-                          ).length;
-                          return (
-                            <div className="wt-group" key={`wt-${wk}`}>
-                              <div className="wt-group-head">
-                                <button
-                                  type="button"
-                                  className="wt-group-toggle"
-                                  onClick={() => toggleWtFold(wk)}
-                                  onContextMenu={(e) =>
-                                    openMenu(e, [
-                                      {
-                                        label: tx('newSessionInBranch', { branch: s.worktree!.branch }),
-                                        icon: 'plus',
-                                        disabled: !connected,
-                                        run: () => openNewSession({ hostId: id, cwd: s.cwd }),
-                                      },
-                                      {
-                                        label: tx('manageWorktreeSpace'),
-                                        icon: 'git-worktree',
-                                        disabled: !connected,
-                                        run: () => openWorktreeSpaceModal(id),
-                                      },
-                                    ])
-                                  }
-                                  title={`${s.worktree!.branch} · ${s.cwd}`}
-                                >
-                                  <span className={`chev ${wtCollapsed ? '' : 'open'}`}>
-                                    <Icon name="chevron" size={10} />
-                                  </span>
-                                  <Icon name="git-branch" size={11} />
-                                  <span className="wt-group-branch truncate">{s.worktree!.branch}</span>
-                                  <span
-                                    className="wt-group-meta"
-                                    title={
-                                      liveTerms > 0
-                                        ? tx('wtGroupMetaWithTerms', { sessions: members.length, terms: liveTerms })
-                                        : tx('wtGroupMetaSessions', { sessions: members.length })
+                          const renderedWt = new Set<string>();
+                          return recent.map((s) => {
+                            const wk = s.worktree?.branch ? `${normDirPath(s.cwd)}::${s.worktree.branch}` : '';
+                            const members = wk ? wtCounts.get(wk) : undefined;
+                            if (!members || members.length < 2) {
+                              return <SessionRow key={s.id} hostId={id} s={s} active={isActive(s)} sides={sideByParent.get(s.id)} now={now} />;
+                            }
+                            if (renderedWt.has(wk)) return null;
+                            renderedWt.add(wk);
+                            const wtCollapsed = !filtering && foldedWt.includes(wk);
+                            const wtSum = summarizeGroup(members);
+                            const wtKeyNorm = normDirPath(s.cwd);
+                            const liveTerms = (sessions ?? []).filter(
+                              (x) =>
+                                x.tool === 'shell' &&
+                                x.status !== 'exited' &&
+                                !!x.workspaceDir &&
+                                normDirPath(x.workspaceDir) === wtKeyNorm,
+                            ).length;
+                            return (
+                              <div className="wt-group" key={`wt-${wk}`}>
+                                <div className="wt-group-head">
+                                  <button
+                                    type="button"
+                                    className="wt-group-toggle"
+                                    onClick={() => toggleWtFold(wk)}
+                                    onContextMenu={(e) =>
+                                      openMenu(e, [
+                                        {
+                                          label: tx('newSessionInBranch', { branch: s.worktree!.branch }),
+                                          icon: 'plus',
+                                          disabled: !connected,
+                                          run: () => openNewSession({ hostId: id, cwd: s.cwd }),
+                                        },
+                                        {
+                                          label: tx('manageWorktreeSpace'),
+                                          icon: 'git-worktree',
+                                          disabled: !connected,
+                                          run: () => openWorktreeSpaceModal(id),
+                                        },
+                                      ])
                                     }
+                                    title={`${s.worktree!.branch} · ${s.cwd}`}
                                   >
-                                    <span className="wt-count-pill">{members.length}</span>
-                                    {liveTerms > 0 && (
-                                      <span className="wt-term-pill">
-                                        <Icon name="terminal" size={10} />
-                                        {liveTerms}
-                                      </span>
-                                    )}
-                                    {wtSum && <GroupSummaryMark kind={wtSum} />}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className={`wt-group-add ${connected ? '' : 'hidden'}`}
-                                  title={tx('newSessionInBranch', { branch: s.worktree!.branch })}
-                                  onClick={() => openNewSession({ hostId: id, cwd: s.cwd })}
-                                >
-                                  <Icon name="plus" size={11} />
-                                </button>
+                                    <span className={`chev ${wtCollapsed ? '' : 'open'}`}>
+                                      <Icon name="chevron" size={10} />
+                                    </span>
+                                    <Icon name="git-branch" size={11} />
+                                    <span className="wt-group-branch truncate">{s.worktree!.branch}</span>
+                                    <span
+                                      className="wt-group-meta"
+                                      title={
+                                        liveTerms > 0
+                                          ? tx('wtGroupMetaWithTerms', { sessions: members.length, terms: liveTerms })
+                                          : tx('wtGroupMetaSessions', { sessions: members.length })
+                                      }
+                                    >
+                                      <span className="wt-count-pill">{members.length}</span>
+                                      {liveTerms > 0 && (
+                                        <span className="wt-term-pill">
+                                          <Icon name="terminal" size={10} />
+                                          {liveTerms}
+                                        </span>
+                                      )}
+                                      {wtSum && <GroupSummaryMark kind={wtSum} />}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={`wt-group-add ${connected ? '' : 'hidden'}`}
+                                    title={tx('newSessionInBranch', { branch: s.worktree!.branch })}
+                                    onClick={() => openNewSession({ hostId: id, cwd: s.cwd })}
+                                  >
+                                    <Icon name="plus" size={11} />
+                                  </button>
+                                </div>
+                                <div className="wt-group-body">
+                                  {(wtCollapsed ? members.filter(isActive) : members).map((m) => (
+                                    <SessionRow
+                                      key={m.id}
+                                      hostId={id}
+                                      s={m}
+                                      active={isActive(m)}
+                                      hideWorktreeSub
+                                      sides={sideByParent.get(m.id)}
+                                      now={now}
+                                    />
+                                  ))}
+                                </div>
                               </div>
-                              <div className="wt-group-body">
-                                {(wtCollapsed ? members.filter(isActive) : members).map((m) => (
-                                  <SessionRow
-                                    key={m.id}
-                                    hostId={id}
-                                    s={m}
-                                    active={isActive(m)}
-                                    hideWorktreeSub
-                                    sides={sideByParent.get(m.id)}
-                                    now={now}
-                                  />
-                                ))}
-                              </div>
-                            </div>
-                          );
-                        });
-                      })()}
-                      <OldList k={cwd} old={old} open={showOld.includes(cwd)} onToggle={toggleOld} hostId={id} isActive={isActive} sideByParent={sideByParent} now={now} />
-                    </>
-                  )}
-                </div>
-              );
-            })}
+                            );
+                          });
+                        })()}
+                        <OldList k={cwd} old={old} open={showOld.includes(cwd)} onToggle={toggleOld} hostId={id} isActive={isActive} sideByParent={sideByParent} now={now} />
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </>
           )}
-          {connected && sessions && !sessions.some(listed) && (
+          {filtering && pinned.length === 0 && browsers.length === 0 && groups.length === 0 && flat.recent.length === 0 && (
+            <div className="muted small pad-x">{tx('noMatchingSessions')}</div>
+          )}
+          {!filtering && connected && sessions && !sessions.some(listed) && (
             <div className="muted small pad-x">
               {tx('noSessionsYetClickTo')}{' '}
               <button type="button" className="link-btn" onClick={() => navigate({ kind: 'history', hostId: id })}>
@@ -894,49 +1030,625 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
             </div>
           )}
         </div>
-      )}
-    </div>
+      </div>
+    </>
   );
 }
 
-function SidebarNotesNav({ active }: { active: boolean }) {
-  useLang();
-  const tn = getT('notes');
-  const activeTodos = useNotesState((s) => s.bootstrap?.activeTodos ?? 0);
-  return (
-    <button
-      className={`nav-item ${active ? 'active' : ''}`}
-      onClick={() => navigate({ kind: 'notes' })}
-    >
-      <Icon name="note" size={15} /> <span className="nav-label">{tn('notes')}</span>
-      {activeTodos > 0 && <span className="pill nav-count">{activeTodos}</span>}
-    </button>
+/** Option A Home / Inbox drawer: quick Accounts · Quota · Usage strip + cross-host live triage queue. */
+function HomeInboxPane({
+  filter,
+  onFilterChange,
+  onSearchMessages,
+  onOpenFromInbox,
+  activeInboxKey,
+}: {
+  filter: string;
+  onFilterChange: (v: string) => void;
+  onSearchMessages: () => void;
+  onOpenFromInbox: (item: InboxItem) => void;
+  activeInboxKey: string | null;
+}) {
+  const [, lang] = useLang();
+  const hosts = useStore((s) => s.hosts);
+  const sessions = useStore((s) => s.sessions);
+  const view = useStore((s) => s.view);
+  const botsByHost = useBots((s) => s.byHost);
+  const seenV = useSeenVersion();
+  const now = useSlowClock();
+
+  const connected = useMemo(() => hosts.filter((h) => h.status.status === 'connected'), [hosts]);
+  const accountStats = useMemo(() => {
+    void lang;
+    return collectAccountStats(connected);
+  }, [connected, lang]);
+
+  const anyLimited = useMemo(
+    () =>
+      Object.values(sessions).some((list) =>
+        list.some((s) => isHostSession(s) && (!!s.autoResume || !!s.autoResumePaused || (s.limitHits ?? 0) > 0)),
+      ),
+    [sessions],
   );
+
+  const botMap = useMemo(() => {
+    const m = new Map<string, { hostId: string; bot: NonNullable<(typeof botsByHost)[string]['list']>[number] }>();
+    for (const [hid, bh] of Object.entries(botsByHost)) {
+      for (const b of bh?.list ?? []) m.set(`bot::${hid}::${b.config.id}`, { hostId: hid, bot: b });
+    }
+    return m;
+  }, [botsByHost]);
+
+  const botCandidates = useMemo<InboxBotCandidate[]>(() => {
+    const out: InboxBotCandidate[] = [];
+    for (const [hid, bh] of Object.entries(botsByHost)) {
+      const h = hosts.find((x) => x.config.id === hid);
+      const hName = h?.config.name ?? hid;
+      const hKind = h?.config.kind ?? (hid === 'local' ? 'local' : 'ssh');
+      for (const b of bh?.list ?? []) {
+        const latest = b.tasks.reduce((mx, x) => Math.max(mx, x.lastReport?.at ?? x.endedAt ?? x.startedAt ?? x.createdAt ?? 0), 0);
+        out.push({
+          hostId: hid,
+          hostName: hName,
+          hostKind: hKind,
+          botId: b.config.id,
+          botName: b.config.name,
+          sessionId: b.session?.sessionId,
+          attnCount: needsYouCount(b),
+          dot: botDot(b),
+          updatedAt: latest,
+        });
+      }
+    }
+    return out;
+  }, [botsByHost, hosts]);
+
+  const activeHostId = view.kind === 'session' ? view.hostId : null;
+  const activeSessionId = view.kind === 'session' ? view.sessionId : null;
+  const q = filter.trim();
+
+  const buckets = useMemo(() => {
+    const raw = buildInboxBuckets(
+      hosts.map((h) => ({ id: h.config.id, name: h.config.name, kind: h.config.kind })),
+      sessions,
+      botCandidates,
+      {
+        activeViewHostId: activeHostId,
+        activeViewSessionId: activeSessionId,
+        isUnseen: unseenTurn,
+        recentLimit: q ? Infinity : 8,
+        now,
+      },
+    );
+    if (!q) return raw;
+    const matchItem = (it: InboxItem) => {
+      if (it.kind === 'bot') return fuzzyScore(`${it.botName} ${it.hostName}`, q) >= 0;
+      const title = it.parent ? sideChatTitle(it.s) : it.s.title;
+      return fuzzyScore(`${title} ${it.hostName} ${sessionProjectDir(it.s)} ${it.s.worktree?.branch ?? ''}`, q) >= 0;
+    };
+    return {
+      needsYou: raw.needsYou.filter(matchItem),
+      running: raw.running.filter(matchItem),
+      toReview: raw.toReview.filter(matchItem),
+      recent: raw.recent.filter(matchItem),
+    };
+    // seenV refreshes unread buckets
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hosts, sessions, botCandidates, activeHostId, activeSessionId, now, seenV, q]);
+
+  const multiHost = hosts.length > 1;
+  const hasActiveItems = buckets.needsYou.length > 0 || buckets.running.length > 0 || buckets.toReview.length > 0;
+
+  const activeSideParentKey = useMemo(() => {
+    if (!activeInboxKey) return null;
+    const sep = activeInboxKey.indexOf('::');
+    if (sep <= 0) return null;
+    const hid = activeInboxKey.slice(0, sep);
+    const sid = activeInboxKey.slice(sep + 2);
+    const sc = sessions[hid]?.find((x) => x.id === sid);
+    return sc && isSideChatSession(sc) && sc.parentId ? `${hid}::${sc.parentId}` : null;
+  }, [activeInboxKey, sessions]);
+
+  const isItemActive = (it: InboxItem) => {
+    if (it.kind === 'bot') {
+      return (
+        (view.kind === 'bot' && view.botId === it.botId && (view.src || 'local') === it.hostId) ||
+        (!!it.sessionId && view.kind === 'session' && view.hostId === it.hostId && view.sessionId === it.sessionId)
+      );
+    }
+    if (it.parent) {
+      return (
+        activeInboxKey === it.key &&
+        view.kind === 'session' &&
+        view.hostId === it.hostId &&
+        view.sessionId === it.parent.id
+      );
+    }
+    if (view.kind !== 'session' || view.hostId !== it.hostId || view.sessionId !== it.s.id) {
+      return false;
+    }
+    // Keep highlight on the side chat row rather than its parent when a side chat was opened from Inbox
+    if (activeSideParentKey === it.key) return false;
+    return true;
+  };
+
+  const renderInboxRow = (it: InboxItem) => {
+    const act = isItemActive(it);
+    if (it.kind === 'bot') {
+      const entry = botMap.get(it.key);
+      return (
+        <div key={it.key} className={`session-row-wrap ${act ? 'active' : ''}`}>
+          <button
+            type="button"
+            className={`session-row inbox-row is-two-line ${act ? 'active' : ''}`}
+            onClick={() => onOpenFromInbox(it)}
+            onContextMenu={(e) => entry && openMenu(e, botMenu(entry.bot, entry.hostId))}
+            title={`${it.botName} · ${it.hostName}`}
+          >
+            <div className="inbox-row-main">
+              <span className="row-badge">
+                <Icon name="bot" size={15} />
+              </span>
+              <span className="session-title">{it.botName}</span>
+              {multiHost && <span className={`inbox-host-pill tone-${it.hostTone}`}>{it.hostMono}</span>}
+              <span className="row-end">
+                {it.attnCount > 0 ? (
+                  <span className="pill pill-attn">{it.attnCount}</span>
+                ) : it.dot === 'busy' ? (
+                  <StatusSpinner size={13} />
+                ) : it.dot ? (
+                  <span className={`sdot sdot-${it.dot}`} />
+                ) : null}
+              </span>
+            </div>
+            <div className="inbox-row-sub">{it.hostName}</div>
+          </button>
+        </div>
+      );
+    }
+
+    const s = it.s;
+    const hostEntry = hosts.find((h) => h.config.id === it.hostId);
+    const acpAgent = sessionAcpAgent(s, hostEntry?.status.hello?.acpAgents);
+    const main = resolveMainStatus(s, { unseen: unseenTurn(it.hostId, s), active: act });
+    const title = it.parent ? sideChatTitle(s) : s.title || tx('newSession');
+    const contextSession = it.parent ?? s;
+    const repoName = basename(sessionProjectDir(contextSession));
+    const wtBranch = contextSession.worktree?.branch.replace(/^yi\//, '');
+    const subLine = wtBranch ? `${repoName} · ${wtBranch}` : repoName;
+
+    return (
+      <div key={it.key} className={`session-row-wrap ${act ? 'active' : ''}`}>
+        <button
+          type="button"
+          className={`session-row inbox-row is-two-line ${act ? 'active' : ''} ${main.kind === 'unread' ? 'is-unread' : ''}`}
+          onClick={() => onOpenFromInbox(it)}
+          onContextMenu={(e) =>
+            openMenu(e, it.parent ? sideSessionMenu(it.hostId, s, it.parent) : sessionMenu(it.hostId, s))
+          }
+          title={`${title}\n${it.hostName} · ${s.cwd}`}
+        >
+          <div className="inbox-row-main">
+            <span className="row-badge">
+              <ToolBadge tool={s.agent ?? s.tool} size={16} label={acpAgent?.name || s.acpAgentName} color={acpAgent?.color} />
+            </span>
+            <span className="session-title">{title}</span>
+            {multiHost && <span className={`inbox-host-pill tone-${it.hostTone}`}>{it.hostMono}</span>}
+            <span className="row-end">
+              {main.kind === 'attn-count' ? (
+                <span className="pill pill-attn">{main.count}</span>
+              ) : main.kind === 'busy' ? (
+                <StatusSpinner size={13} />
+              ) : main.kind === 'attn' || main.kind === 'err' || main.kind === 'unread' ? (
+                <span className={`sdot sdot-${main.kind}`} />
+              ) : main.kind === 'wait' ? (
+                <span className="row-time row-wait">
+                  <Icon name="clock" size={11} />
+                  {clock(main.at)}
+                </span>
+              ) : main.kind === 'paused' ? (
+                <span className="row-time row-wait row-paused">
+                  <Icon name="pause" size={11} />
+                  {tx('autoResumePausedShort')}
+                </span>
+              ) : (
+                <span className="row-time">{shortAgo(s.updatedAt)}</span>
+              )}
+            </span>
+          </div>
+          {subLine && <div className="inbox-row-sub">{subLine}</div>}
+        </button>
+      </div>
+    );
+  };
+
+  const nextWaiting = (() => {
+    const list = buckets.needsYou;
+    if (list.length === 0) return undefined;
+    const activeIdx = list.findIndex((it) => isItemActive(it) || (activeInboxKey !== null && it.key === activeInboxKey));
+    if (activeIdx >= 0) {
+      return list.length > 1 ? list[(activeIdx + 1) % list.length] : undefined;
+    }
+    return list[0];
+  })();
+
+  return (
+    <>
+      <div className="scope-head">
+        <div className="scope-head-main">
+          <div className="scope-title">
+            <span className="truncate">{tx('inboxTitle')}</span>
+          </div>
+          <div className="scope-sub truncate">
+            {tx('hostsOnlineSummary', { connected: connected.length, total: hosts.length })}
+          </div>
+        </div>
+        <div className="scope-acts">
+          {view.kind !== 'home' && (
+            <button
+              type="button"
+              className="host-act"
+              title={tx('openOverviewDashboard')}
+              onClick={() => navigate({ kind: 'home' })}
+            >
+              <Icon name="kanban" size={14} />
+            </button>
+          )}
+          <button type="button" className="host-act" title={tx('newSession2')} onClick={() => openNewSession({})}>
+            <Icon name="plus" size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div className="side-search">
+        <Icon name="search" size={14} />
+        <input
+          value={filter}
+          placeholder={tx('searchAllHostsPlaceholder')}
+          onChange={(e) => onFilterChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Escape') onFilterChange('');
+            if (e.key === 'Enter' && filter.trim()) onSearchMessages();
+          }}
+        />
+        {filter ? (
+          <button type="button" className="icon-btn" title={tx('clear')} onClick={() => onFilterChange('')}>
+            <Icon name="x" size={13} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="kbd-btn hide-mobile"
+            title={tx('commandPaletteJumpToSession')}
+            onClick={() => setState({ palette: true })}
+          >
+            {MOD === '⌘' ? '⌘K' : `${MOD}+K`}
+          </button>
+        )}
+      </div>
+
+      {/* Show contextual Accounts/Quota/Usage quick strip only when right pane is NOT already on Home Overview */}
+      {connected.length > 0 && view.kind !== 'home' && (
+        <div className="inbox-quick-bar" aria-label={tx('quickToolsAria')}>
+          <button
+            type="button"
+            className="inbox-quick-btn"
+            title={accountStats.tip}
+            onClick={() => openQuickAccounts(connected)}
+          >
+            <Icon name="key" size={12} />
+            <span className="truncate">{th('accounts')}</span>
+            {accountStats.total > 0 && <span className="inbox-quick-cnt">{accountStats.total}</span>}
+          </button>
+          <button
+            type="button"
+            className="inbox-quick-btn"
+            title={anyLimited ? th('aToolHitItsLimit') : th('toolQuota')}
+            onClick={() => openQuotaDialog()}
+          >
+            <Icon name="bolt" size={12} />
+            <span className="truncate">{th('quota')}</span>
+            {anyLimited && <span className="inbox-quick-warn" aria-hidden="true" />}
+          </button>
+          <button
+            type="button"
+            className="inbox-quick-btn"
+            title={tx('usageStats')}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              openQuickUsageStats(connected, { clientX: r.left, clientY: r.bottom + 4 });
+            }}
+          >
+            <Icon name="chart" size={12} />
+            <span className="truncate">{tx('usageShort')}</span>
+          </button>
+        </div>
+      )}
+
+      <SearchMessagesRow q={q} active={view.kind === 'search'} onClick={onSearchMessages} />
+
+      <div className="hosts-scroll">
+        {buckets.needsYou.length > 0 && (
+          <div className="inbox-sec is-attn">
+            <div className="inbox-sec-hd">
+              <span>{tx('inboxNeedsYou', { n: buckets.needsYou.length })}</span>
+              {(view.kind === 'session' || view.kind === 'bot') && nextWaiting && (
+                <button
+                  type="button"
+                  className="inbox-next-btn"
+                  onClick={() => onOpenFromInbox(nextWaiting)}
+                >
+                  {tx('inboxNextWaiting')}
+                </button>
+              )}
+            </div>
+            {buckets.needsYou.map(renderInboxRow)}
+          </div>
+        )}
+
+        {buckets.running.length > 0 && (
+          <div className="inbox-sec is-busy">
+            <div className="inbox-sec-hd">
+              <span>{tx('inboxRunning', { n: buckets.running.length })}</span>
+            </div>
+            {buckets.running.map(renderInboxRow)}
+          </div>
+        )}
+
+        {buckets.toReview.length > 0 && (
+          <div className="inbox-sec is-review">
+            <div className="inbox-sec-hd">
+              <span>{tx('inboxToReview', { n: buckets.toReview.length })}</span>
+            </div>
+            {buckets.toReview.map(renderInboxRow)}
+          </div>
+        )}
+
+        {!hasActiveItems && !q && (
+          <>
+            <div className="inbox-zero">
+              <Icon name="check" size={14} />
+              <span>{tx('inboxAllCaughtUp')}</span>
+            </div>
+            {buckets.recent.length > 0 && (
+              <div className="inbox-sec">
+                <div className="inbox-sec-hd">
+                  <span>{tx('inboxRecent')}</span>
+                </div>
+                {buckets.recent.map(renderInboxRow)}
+              </div>
+            )}
+          </>
+        )}
+
+        {q && buckets.recent.length > 0 && (
+          <div className="inbox-sec">
+            <div className="inbox-sec-hd">
+              <span>{tx('inboxRecent')}</span>
+            </div>
+            {buckets.recent.map(renderInboxRow)}
+          </div>
+        )}
+
+        {q && !hasActiveItems && buckets.recent.length === 0 && (
+          <div className="muted small pad-x">{tx('noMatchingSessions')}</div>
+        )}
+      </div>
+    </>
+  );
+}
+
+interface RailTooltipState {
+  title: string;
+  sub?: string;
+  x: number;
+  y: number;
+}
+
+function resolveScopeFromView(
+  view: View,
+  hosts: readonly HostEntry[],
+  sessions: Record<string, SessionInfo[]>,
+): RailScope {
+  if (view.kind === 'home') return { kind: 'home' };
+  if (view.kind === 'notes') return { kind: 'notes' };
+  if (view.kind === 'bot' || view.kind === 'botCreating' || view.kind === 'botEvents' || view.kind === 'connectors') {
+    return { kind: 'bots' };
+  }
+  if (view.kind === 'session') {
+    const s = sessions[view.hostId]?.find((x) => x.id === view.sessionId);
+    if (s?.bot) return { kind: 'bots' };
+    return { kind: 'host', hostId: view.hostId };
+  }
+  if ('hostId' in view && view.hostId) {
+    return { kind: 'host', hostId: view.hostId };
+  }
+  if (hosts.length > 0) return { kind: 'host', hostId: hosts[0].config.id };
+  return { kind: 'home' };
 }
 
 export function Sidebar() {
+  useLang();
   const hosts = useStore((s) => s.hosts);
+  const sessions = useStore((s) => s.sessions);
   const view = useStore((s) => s.view);
   const inSettings = isSettingsView(view);
   const open = useStore((s) => s.sidebarOpen);
+  const transport = useStore((s) => s.transport);
+  const botsByHost = useBots((s) => s.byHost);
   const notesFocusRail = useNotesState((s) => s.focusRail);
   const activeTodos = useNotesState((s) => s.bootstrap?.activeTodos ?? 0);
   const tn = getT('notes');
-  const railActive = view.kind === 'notes' && notesFocusRail && !inSettings;
+  const seenV = useSeenVersion();
+  const now = useSlowClock();
+
   useBack(open, () => setState({ sidebarOpen: false }));
-  // Same rule as the overview's "Needs you" column: top-level host sessions plus valid side chats
-  const attn = useStore((s) =>
-    countAttentionSessions(
-      s.sessions,
-      s.hosts.map((h) => h.config.id),
-    ),
-  );
-  const transport = useStore((s) => s.transport);
+
+  const [scope, setScope] = useState<RailScope>(() => resolveScopeFromView(view, hosts, sessions));
+  const [drawerCollapsed, setDrawerCollapsed] = useState<boolean>(() => lsGet('side-drawer-collapsed', false));
   const [filter, setFilter] = useState('');
-  // The filter box is also the entry to message search: Enter or clicking the row below goes to "Search messages"
+  const [statusTab, setStatusTab] = useState<HostStatusFilter>('all');
+  const triageState = useHomeTriage();
+  const [tip, setTip] = useState<RailTooltipState | null>(null);
+  const [inboxActiveKey, setInboxActiveKey] = useState<string | null>(null);
+  // Keep Home Inbox open when triaging sessions directly from the Inbox drawer
+  const keepHomeScopeRef = useRef(false);
+  // Skip the one-shot view sync triggered when leaving Settings via a Host/Bots rail click
+  const skipNextViewSyncRef = useRef(false);
+  const wasInSettingsRef = useRef(isSettingsView(view));
+  const lastNonSettingsViewRef = useRef<View | null>(isSettingsView(view) ? null : view);
+  const hadHostsRef = useRef(hosts.length > 0);
+
+  // Sync rail scope with external navigation (Command Palette, startup restore, ProjectPanel, etc.)
+  useEffect(() => {
+    if (isSettingsView(view)) {
+      wasInSettingsRef.current = true;
+      return;
+    }
+    const returnedFromSettings = wasInSettingsRef.current;
+    wasInSettingsRef.current = false;
+    const prevView = lastNonSettingsViewRef.current;
+    lastNonSettingsViewRef.current = view;
+
+    if (skipNextViewSyncRef.current) {
+      skipNextViewSyncRef.current = false;
+      return;
+    }
+    // Returning from Settings back to the same non-settings view (gear toggle, Back, or Esc):
+    // preserve active Inbox triage state and the user's current left-drawer scope.
+    if (returnedFromSettings && prevView && JSON.stringify(prevView) === JSON.stringify(view)) {
+      return;
+    }
+    const triage = consumeHomeInboxTriage();
+    const keepHome = keepHomeScopeRef.current || triage.active;
+    keepHomeScopeRef.current = false;
+    if (keepHome && (view.kind === 'session' || view.kind === 'bot')) {
+      if (triage.key) setInboxActiveKey(triage.key);
+      setScope({ kind: 'home' });
+      return;
+    }
+    exitHomeInboxTriage();
+    setInboxActiveKey(null);
+    if (view.kind === 'home') {
+      setScope({ kind: 'home' });
+      return;
+    }
+    if (view.kind === 'notes') {
+      setScope({ kind: 'notes' });
+      return;
+    }
+    if (view.kind === 'bot' || view.kind === 'botCreating' || view.kind === 'botEvents' || view.kind === 'connectors') {
+      setScope({ kind: 'bots' });
+      return;
+    }
+    if (view.kind === 'session') {
+      const s = sessions[view.hostId]?.find((x) => x.id === view.sessionId);
+      if (s?.bot) {
+        setScope({ kind: 'bots' });
+      } else {
+        setScope({ kind: 'host', hostId: view.hostId });
+      }
+      return;
+    }
+    if ('hostId' in view && view.hostId) {
+      setScope({ kind: 'host', hostId: view.hostId });
+      return;
+    }
+    if (view.kind === 'new' && hosts.length > 0) {
+      setScope((cur) => (cur.kind === 'host' && hosts.some((h) => h.config.id === cur.hostId) ? cur : { kind: 'host', hostId: hosts[0].config.id }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view]);
+
+  // Cold start: resolve the initial host scope once hosts finish loading while still on the default New Session view
+  useEffect(() => {
+    if (!hadHostsRef.current && hosts.length > 0) {
+      hadHostsRef.current = true;
+      if (!isSettingsView(view) && view.kind === 'new') {
+        setScope(resolveScopeFromView(view, hosts, sessions));
+      }
+    }
+  }, [hosts, view, sessions]);
+
+  // If the currently selected host is removed, fall back cleanly
+  useEffect(() => {
+    if (scope.kind === 'host' && hosts.length > 0 && !hosts.some((h) => h.config.id === scope.hostId)) {
+      setScope({ kind: 'host', hostId: hosts[0].config.id });
+    }
+  }, [hosts, scope]);
+
+  const botHostIds = Object.keys(botsByHost);
+  const hasBotHosts = botHostIds.length > 0;
+  const botSummary = useMemo(() => {
+    let attn = 0;
+    let busy = false;
+    let count = 0;
+    for (const bh of Object.values(botsByHost)) {
+      for (const b of bh?.list ?? []) {
+        count++;
+        const dot = botDot(b);
+        if (needsYouCount(b) > 0 || dot === 'err') attn++;
+        if (dot === 'busy' || b.tasks.some((x) => x.state === 'working' || x.state === 'reviewing')) {
+          busy = true;
+        }
+      }
+    }
+    return { attn, busy, count };
+  }, [botsByHost]);
+
+  const hostAttn = useMemo(
+    () =>
+      countAttentionSessions(
+        sessions,
+        hosts.map((h) => h.config.id),
+        now,
+      ),
+    [sessions, hosts, now],
+  );
+  const totalAttn = hostAttn + botSummary.attn;
+
+  const hostSummaries = useMemo(() => {
+    const activeSid = view.kind === 'session' ? view.sessionId : null;
+    const activeHid = view.kind === 'session' ? view.hostId : null;
+    const out = new Map<string, ReturnType<typeof summarizeHostForRail>>();
+    for (const h of hosts) {
+      out.set(
+        h.config.id,
+        summarizeHostForRail(h.config.id, sessions[h.config.id], {
+          activeSessionId: activeHid === h.config.id ? activeSid : null,
+          isUnseen: unseenTurn,
+          now,
+        }),
+      );
+    }
+    return out;
+    // seenV keeps unread rollups fresh
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hosts, sessions, view, seenV, now]);
+
+  const inNotesScope = view.kind === 'notes' && scope.kind === 'notes';
+  const isRailOnly = !inSettings && (inNotesScope ? notesFocusRail : drawerCollapsed);
+  const toggleDrawerCollapse = () => {
+    if (inNotesScope) {
+      setNotesFocusRail(!notesFocusRail);
+      return;
+    }
+    const next = !drawerCollapsed;
+    setDrawerCollapsed(next);
+    lsSet('side-drawer-collapsed', next);
+  };
+
+  const ensureDrawerOpen = () => {
+    if (drawerCollapsed) {
+      setDrawerCollapsed(false);
+      lsSet('side-drawer-collapsed', false);
+    }
+  };
+
   const searchMessages = () => navigate({ kind: 'search', q: filter.trim() || undefined });
-  // Width is adjustable by dragging the right edge: default is also the minimum 244px, max 480px, double-click the edge to reset; remembered per device
-  const [sideW, setSideW] = useState(() => clampSide(lsGet<number>('side-w', SIDE_MIN)));
+
+  const [sideW, setSideW] = useState(() => clampSide(lsGet<number>('side-w', SIDE_DEFAULT)));
   const dragSide = (e: React.PointerEvent) => {
     e.preventDefault();
     const x0 = e.clientX;
@@ -956,169 +1668,338 @@ export function Sidebar() {
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
   };
+
+  const showTip = (el: HTMLElement, title: string, sub?: string) => {
+    if (window.matchMedia?.('(hover: none)').matches) return;
+    const r = el.getBoundingClientRect();
+    setTip({ title, sub, x: r.right + 10, y: r.top + r.height / 2 });
+  };
+  const hideTip = () => setTip(null);
+
+  const hostMonos = useMemo(
+    () => buildHostMonograms(hosts.map((h) => ({ id: h.config.id, name: h.config.name, kind: h.config.kind }))),
+    [hosts],
+  );
+
+  const openFromInbox = (it: InboxItem) => {
+    keepHomeScopeRef.current = true;
+    markHomeInboxTriage(it.key);
+    setInboxActiveKey(it.key);
+    if (it.kind === 'bot') {
+      if (it.sessionId) navigate({ kind: 'session', hostId: it.hostId, sessionId: it.sessionId });
+      else navigate({ kind: 'bot', botId: it.botId, src: it.hostId });
+      return;
+    }
+    navigate({ kind: 'session', hostId: it.hostId, sessionId: it.s.id });
+  };
+
+  const activeHostEntry =
+    scope.kind === 'host'
+      ? hosts.find((h) => h.config.id === scope.hostId) ?? hosts[0]
+      : hosts[0];
+
+  const selectHome = () => {
+    hideTip();
+    keepHomeScopeRef.current = false;
+    const isMobileDrawerOpen = open && typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches;
+    if (isMobileDrawerOpen && !inSettings && scope.kind !== 'home') {
+      setScope({ kind: 'home' });
+      ensureDrawerOpen();
+      return;
+    }
+    exitHomeInboxTriage();
+    setScope({ kind: 'home' });
+    ensureDrawerOpen();
+    navigate({ kind: 'home' });
+  };
+
+  const selectNotes = () => {
+    hideTip();
+    keepHomeScopeRef.current = false;
+    exitHomeInboxTriage();
+    setScope({ kind: 'notes' });
+    navigate({ kind: 'notes' });
+  };
+
+  const selectHost = (hostId: string) => {
+    hideTip();
+    keepHomeScopeRef.current = false;
+    exitHomeInboxTriage();
+    setScope({ kind: 'host', hostId });
+    setStatusTab('all');
+    ensureDrawerOpen();
+    if (inSettings) {
+      skipNextViewSyncRef.current = true;
+      leaveSettings();
+    }
+  };
+
+  const selectBots = () => {
+    hideTip();
+    keepHomeScopeRef.current = false;
+    exitHomeInboxTriage();
+    setScope({ kind: 'bots' });
+    ensureDrawerOpen();
+    if (inSettings) {
+      skipNextViewSyncRef.current = true;
+      leaveSettings();
+    }
+  };
+
+  const openAddMenu = (el: HTMLElement) => {
+    hideTip();
+    const r = el.getBoundingClientRect();
+    const targetHostId = scope.kind === 'host' ? scope.hostId : hosts.find((h) => h.status.status === 'connected')?.config.id;
+    openMenu(
+      { clientX: r.right + 6, clientY: r.top },
+      [
+        { label: tx('newSession2'), icon: 'plus', hint: `${MOD}+N`, run: () => openNewSession(targetHostId ? { hostId: targetHostId } : {}) },
+        '-',
+        { label: tx('addSshHost'), icon: 'server', run: () => openSettings({ section: 'connect', addKind: 'ssh' }) },
+        { label: tx('pairRelayHost'), icon: 'cloud', run: () => openSettings({ section: 'connect', addKind: 'relay' }) },
+        ...(hasBotHosts ? [{ label: tx('openBotsWorkspace'), icon: 'bot', run: selectBots }] : []),
+      ],
+    );
+  };
+
+  const toggleSettings = () => {
+    hideTip();
+    if (inSettings) {
+      leaveSettings();
+    } else {
+      ensureDrawerOpen();
+      openSettings({
+        section: 'appearance',
+        hostId: scope.kind === 'host' ? scope.hostId : undefined,
+      });
+    }
+  };
+
+  const connectHost = async (id: string) => {
+    try {
+      await hubCall('hosts.connect', { id });
+    } catch (e) {
+      errorToast(e);
+      navigate({ kind: 'hosts', editId: id });
+    }
+  };
+
   return (
     <>
       <div className={`scrim ${open ? 'show' : ''}`} onClick={() => setState({ sidebarOpen: false })} />
       <aside
-        className={`sidebar ${inSettings ? 'ss-sidebar' : ''} ${railActive ? 'is-focus-rail' : ''} ${open ? 'open' : ''}`}
+        className={`sidebar ${inSettings ? 'ss-sidebar' : ''} ${isRailOnly ? 'is-rail-only' : ''} ${open ? 'open' : ''}`}
         style={{ '--side-w': `${sideW}px` } as React.CSSProperties}
       >
-        {railActive && (
-          <div className="side-rail hide-mobile" aria-label={tn('notes')}>
-            <div className="side-rail-top">
-              <button
-                type="button"
-                className="side-rail-btn"
-                title={attn > 0 ? tx('sessionsNeedYou', { n: attn }) : tx('overview')}
-                aria-label={tx('overview')}
-                onClick={() => navigate({ kind: 'home' })}
-              >
-                <Icon name="home" size={17} />
-                {attn > 0 && <span className="side-rail-dot" />}
-              </button>
-              <button
-                type="button"
-                className="side-rail-btn active"
-                title={tn('notes')}
-                aria-label={tn('notes')}
-                onClick={() => navigate({ kind: 'notes' })}
-              >
-                <Icon name="note" size={17} />
-                {activeTodos > 0 && <span className="side-rail-badge">{activeTodos > 9 ? '9+' : activeTodos}</span>}
-              </button>
-              <button
-                type="button"
-                className="side-rail-btn"
-                title={tx('newSession3')}
-                aria-label={tx('newSession3')}
-                onClick={() => openNewSession({})}
-              >
-                <Icon name="edit" size={16} />
-              </button>
-              <button
-                type="button"
-                className="side-rail-btn"
-                title={tx('commandPaletteJumpToSession')}
-                aria-label={tx('commandPaletteJumpToSession')}
-                onClick={() => setState({ palette: true })}
-              >
-                <Icon name="search" size={16} />
-              </button>
-            </div>
-            <div className="side-rail-foot">
-              <button
-                type="button"
-                className="side-rail-btn"
-                title={tn('focusRailExpand')}
-                aria-label={tn('focusRailExpand')}
-                onClick={() => setNotesFocusRail(false)}
-              >
-                <Icon name="sidebar" size={16} />
-              </button>
-              <button
-                type="button"
-                className="side-rail-btn"
-                title={tx('preferencesAppearanceLanguageNotificationsProxy')}
-                aria-label={tx('preferencesAppearanceLanguageNotificationsProxy')}
-                onClick={() => openSettings({ section: 'appearance' })}
-              >
-                <Icon name="settings" size={16} />
-              </button>
-            </div>
+        <nav className="nav-rail" aria-label={tx('railNavigationAria')}>
+          <div className="nav-rail-top">
+            <button
+              type="button"
+              className="nav-rail-brand"
+              aria-label="Yi Console"
+              title={transport === 'closed' ? `Yi Console · ${tx('offline')}` : 'Yi Console'}
+              onClick={selectHome}
+            >
+              <img src="/icon.svg" alt="" width={24} height={24} />
+              {transport === 'closed' && <span className="rail-offline-dot" />}
+            </button>
+
+            <button
+              type="button"
+              className={`nav-rail-btn is-home ${!inSettings && scope.kind === 'home' ? 'active' : ''}`}
+              aria-label={tx('inboxTitle')}
+              onClick={selectHome}
+              onMouseEnter={(e) =>
+                showTip(
+                  e.currentTarget,
+                  tx('inboxTitle'),
+                  totalAttn > 0 ? tx('sessionsNeedYou', { n: totalAttn }) : tx('hostsOnlineSummary', { connected: hosts.filter((h) => h.status.status === 'connected').length, total: hosts.length }),
+                )
+              }
+              onMouseLeave={hideTip}
+              onBlur={hideTip}
+            >
+              <Icon name="home" size={17} />
+              {totalAttn > 0 && <span className="rail-badge rail-badge-attn">{totalAttn > 99 ? '99+' : totalAttn}</span>}
+            </button>
+
+            <button
+              type="button"
+              className={`nav-rail-btn ${!inSettings && scope.kind === 'notes' ? 'active' : ''}`}
+              aria-label={tn('notes')}
+              onClick={selectNotes}
+              onMouseEnter={(e) => showTip(e.currentTarget, tn('notes'), activeTodos > 0 ? tx('railNotesTodos', { n: activeTodos }) : undefined)}
+              onMouseLeave={hideTip}
+              onBlur={hideTip}
+            >
+              <Icon name="note" size={17} />
+              {activeTodos > 0 && <span className="rail-badge rail-badge-blue">{activeTodos > 9 ? '9+' : activeTodos}</span>}
+            </button>
+
+            <div className="nav-rail-div" />
           </div>
-        )}
-        <div
-          className="side-resizer hide-mobile"
-          title={tx('dragToResizeDoubleClick')}
-          onPointerDown={dragSide}
-          onDoubleClick={() => (setSideW(SIDE_MIN), lsSet('side-w', SIDE_MIN))}
-        />
-        <div className={`side-stage ${inSettings ? 'is-settings' : ''}`}>
-          <div className="side-pane side-pane-main" aria-hidden={inSettings} inert={inSettings}>
-            <div className="side-top">
-              <button
-                className={`nav-item ${view.kind === 'new' ? 'active' : ''}`}
-                onClick={() => openNewSession({})}
-              >
-                <Icon name="edit" size={15} /> {tx('newSession3')}
-              </button>
-              <button
-                className={`nav-item ${view.kind === 'home' ? 'active' : ''}`}
-                title={attn > 0 ? tx('sessionsNeedYou', { n: attn }) : ''}
-                onClick={() => navigate({ kind: 'home' })}
-              >
-                <Icon name="home" size={15} /> <span className="nav-label">{tx('overview')}</span>
-                {attn > 0 && <span className="pill pill-attn nav-count">{attn}</span>}
-              </button>
-              <SidebarNotesNav active={view.kind === 'notes'} />
-            </div>
-            <div className="side-search">
-              <Icon name="search" size={14} />
-              <input
-                value={filter}
-                placeholder={tx('searchSessionsMessages')}
-                onChange={(e) => setFilter(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === 'Escape') setFilter('');
-                  if (e.key === 'Enter' && filter.trim()) searchMessages();
-                }}
-              />
-              {filter ? (
-                <button className="icon-btn" title={tx('clear')} onClick={() => setFilter('')}>
-                  <Icon name="x" size={13} />
-                </button>
-              ) : (
+
+          <div className="nav-rail-scopes" onScroll={hideTip}>
+            {hosts.map((h) => {
+              const hid = h.config.id;
+              const sum = hostSummaries.get(hid);
+              const mono = hostMonos.get(hid) ?? hostMonogram(h.config.name, h.config.kind);
+              const tone = hostToneIndex(hid, h.config.kind);
+              const isSelected = !inSettings && scope.kind === 'host' && scope.hostId === hid;
+              const connected = h.status.status === 'connected';
+              const subParts = [hostMetaSubtitle(h)];
+              if (sum?.running) subParts.push(tx('railTipRunning', { n: sum.running }));
+              if (sum?.attn) subParts.push(tx('railTipWaiting', { n: sum.attn }));
+
+              return (
                 <button
-                  className="kbd-btn hide-mobile"
-                  title={tx('commandPaletteJumpToSession')}
-                  onClick={() => setState({ palette: true })}
+                  key={hid}
+                  type="button"
+                  className={`nav-rail-btn is-host ${isSelected ? 'active' : ''}`}
+                  aria-label={h.config.name}
+                  onClick={() => selectHost(hid)}
+                  onContextMenu={(e) => {
+                    hideTip();
+                    openMenu(e, hostMenu(h, () => void connectHost(hid)));
+                  }}
+                  onMouseEnter={(e) => showTip(e.currentTarget, h.config.name, subParts.join(' · '))}
+                  onMouseLeave={hideTip}
+                  onBlur={hideTip}
                 >
-                  {MOD === '⌘' ? '⌘K' : `${MOD}+K`}
+                  <span className={`rail-mono tone-${tone} ${connected ? '' : 'is-off'}`}>{mono}</span>
+                  <span className={`rail-dot dot-${h.status.status ?? 'disconnected'}`} />
+                  {sum && sum.attn > 0 ? (
+                    <span className="rail-badge rail-badge-attn">{sum.attn > 99 ? '99+' : sum.attn}</span>
+                  ) : sum && sum.running > 0 ? (
+                    <span className="rail-run-dot" />
+                  ) : null}
                 </button>
-              )}
-            </div>
-            {filter.trim() && (
-              <button className={`nav-item search-msgs ${view.kind === 'search' ? 'active' : ''}`} onClick={searchMessages}>
-                <Icon name="search" size={14} />
-                <span className="truncate">{tx('searchMessagesFor', { v: filter.trim() })}</span>
-                <span className="kbd-hint">Enter</span>
-              </button>
+              );
+            })}
+
+            {hasBotHosts && (
+              <>
+                <div className="nav-rail-div" />
+                <button
+                  type="button"
+                  className={`nav-rail-btn is-bots ${!inSettings && scope.kind === 'bots' ? 'active' : ''}`}
+                  aria-label={tx('botsWorkspace')}
+                  onClick={selectBots}
+                  onMouseEnter={(e) =>
+                    showTip(
+                      e.currentTarget,
+                      tx('botsWorkspace'),
+                      botSummary.attn > 0
+                        ? tx('railTipWaiting', { n: botSummary.attn })
+                        : tx('botsCountShort', { n: botSummary.count }),
+                    )
+                  }
+                  onMouseLeave={hideTip}
+                  onBlur={hideTip}
+                >
+                  <Icon name="bot" size={17} />
+                  {botSummary.attn > 0 ? (
+                    <span className="rail-badge rail-badge-attn">{botSummary.attn > 99 ? '99+' : botSummary.attn}</span>
+                  ) : botSummary.busy ? (
+                    <span className="rail-run-dot" />
+                  ) : null}
+                </button>
+              </>
             )}
-            <div className="hosts-scroll">
-              <BotsSections filter={filter} />
-              {hosts.map((h) => (
-                <HostBlock key={h.config.id} h={h} filter={filter} />
-              ))}
-              {!filter && (
-                <button
-                  className={`add-host ${inSettings ? 'active' : ''}`}
-                  onClick={() => openSettings({ section: 'connect', addKind: 'ssh' })}
-                >
-                  <Icon name="plus" size={13} /> {tx('addManageHosts')}
-                </button>
+
+            <button
+              type="button"
+              className="nav-rail-btn is-add"
+              aria-label={tx('addHostOrSession')}
+              onClick={(e) => openAddMenu(e.currentTarget)}
+              onMouseEnter={(e) => showTip(e.currentTarget, tx('addHostOrSession'))}
+              onMouseLeave={hideTip}
+              onBlur={hideTip}
+            >
+              <Icon name="plus" size={16} />
+            </button>
+          </div>
+
+          <div className="nav-rail-foot">
+            <button
+              type="button"
+              className="nav-rail-btn hide-mobile"
+              aria-label={isRailOnly ? tx('expandSidebarDrawer') : tx('collapseSidebarDrawer')}
+              onClick={toggleDrawerCollapse}
+              onMouseEnter={(e) =>
+                showTip(e.currentTarget, isRailOnly ? tx('expandSidebarDrawer') : tx('collapseSidebarDrawer'))
+              }
+              onMouseLeave={hideTip}
+              onBlur={hideTip}
+            >
+              <Icon name="sidebar" size={16} />
+            </button>
+
+            <button
+              type="button"
+              className={`nav-rail-btn nav-rail-settings ${inSettings ? 'active' : ''}`}
+              aria-label={tx('preferencesAppearanceLanguageNotificationsProxy')}
+              onClick={toggleSettings}
+              onMouseEnter={(e) => showTip(e.currentTarget, tx('preferencesAppearanceLanguageNotificationsProxy'))}
+              onMouseLeave={hideTip}
+              onBlur={hideTip}
+            >
+              <Icon name="settings" size={16} />
+            </button>
+          </div>
+        </nav>
+
+        <div className="side-drawer">
+          <div
+            className="side-resizer hide-mobile"
+            title={tx('dragToResizeDoubleClick')}
+            onPointerDown={dragSide}
+            onDoubleClick={() => (setSideW(SIDE_DEFAULT), lsSet('side-w', SIDE_DEFAULT))}
+          />
+          <div className={`side-stage ${inSettings ? 'is-settings' : ''}`}>
+            <div className="side-pane side-pane-main" aria-hidden={inSettings} inert={inSettings}>
+              {scope.kind === 'bots' ? (
+                <BotsDrawerPane
+                  filter={filter}
+                  onFilterChange={setFilter}
+                  onSearchMessages={searchMessages}
+                  onOpenPalette={() => setState({ palette: true })}
+                  modKey={MOD}
+                />
+              ) : scope.kind === 'host' && activeHostEntry ? (
+                <HostScopePane
+                  h={activeHostEntry}
+                  filter={filter}
+                  onFilterChange={setFilter}
+                  onSearchMessages={searchMessages}
+                  statusTab={statusTab}
+                  onStatusTabChange={setStatusTab}
+                />
+              ) : (
+                <HomeInboxPane
+                  filter={filter}
+                  onFilterChange={setFilter}
+                  onSearchMessages={searchMessages}
+                  onOpenFromInbox={openFromInbox}
+                  activeInboxKey={triageState.activeKey ?? inboxActiveKey}
+                />
               )}
             </div>
+            <div className="side-pane side-pane-settings" aria-hidden={!inSettings} inert={!inSettings}>
+              <SettingsSidebarPane active={inSettings} attn={totalAttn} />
+            </div>
           </div>
-          <div className="side-pane side-pane-settings" aria-hidden={!inSettings} inert={!inSettings}>
-            <SettingsSidebarPane active={inSettings} attn={attn} />
-          </div>
-        </div>
-        <div className="sidebar-foot">
-          <div className="brand">
-            <img src="/icon.svg" alt="" width={20} height={20} />
-            <span className="truncate">Yi Console</span>
-            {transport === 'closed' && <span className="pill pill-err">{tx('offline')}</span>}
-          </div>
-          <button
-            className={`icon-btn ${inSettings ? 'active' : ''}`}
-            title={tx('preferencesAppearanceLanguageNotificationsProxy')}
-            onClick={() => (inSettings ? leaveSettings() : openSettings({ section: 'appearance' }))}
-          >
-            <Icon name="settings" size={16} />
-          </button>
         </div>
       </aside>
+
+      {tip &&
+        createPortal(
+          <div className="rail-tooltip" style={{ left: tip.x, top: tip.y }} role="tooltip">
+            <div className="rail-tooltip-title">{tip.title}</div>
+            {tip.sub && <div className="rail-tooltip-sub">{tip.sub}</div>}
+          </div>,
+          document.body,
+        )}
     </>
   );
 }

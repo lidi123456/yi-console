@@ -43,7 +43,7 @@ try {
   await waitServer(BASE);
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
-    // 1. Overview 4-column vertical board Wide (1440x900, Light)
+    // 1. Overview Option A (left Home Inbox + right non-duplicative triage strip & 2-col lower dashboard) Wide (1440x900, Light)
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1.5, locale: 'zh-CN' });
     page.on('pageerror', (e) => errors.push(`pageerror: ${e}`));
     page.on('console', (m) => {
@@ -51,17 +51,18 @@ try {
     });
 
     await page.goto(`${BASE}?page=home`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('.ov-board');
-    await page.waitForSelector('.ov-col-run .ov-card');
+    await page.waitForSelector('.ov-triage-strip');
+    await page.waitForSelector('.inbox-sec.is-busy .inbox-row');
     await page.waitForSelector('.ov-lower .ov-proj');
     await page.waitForSelector('.ov-lower .ov-week');
-    assert.equal(await page.locator('.ov-board > .ov-col').count(), 4, 'Overview board must have 4 vertical columns');
-    assert.equal(await page.locator('.ov-col-attn .ov-card').count(), 0, 'Needs You column must have no cards when empty');
-    const wideCols = await page.evaluate(() => {
-      const el = document.querySelector('.ov-board');
+    assert.equal(await page.locator('.ov-board').count(), 0, 'Option A Overview must not duplicate the 4-column board');
+    assert.equal(await page.locator('.inbox-quick-bar').count(), 0, 'Inbox quick bar stays hidden on Overview page');
+    assert.equal(await page.locator('.inbox-sec.is-attn').count(), 0, 'Needs You inbox section must be absent when empty');
+    const wideLowerCols = await page.evaluate(() => {
+      const el = document.querySelector('.ov-lower');
       return el ? getComputedStyle(el).gridTemplateColumns.split(' ').length : 0;
     });
-    assert.equal(wideCols, 4, 'Wide desktop overview should render 4 columns');
+    assert.equal(wideLowerCols, 2, 'Wide desktop overview lower dashboard should render 2 columns');
     await shot(page, 'E2E-1-overview-d-wide-light');
 
     // Verify zero horizontal overflow on wide and narrow desktop resize
@@ -71,7 +72,7 @@ try {
     });
     assert.ok(wideScrollOverflow <= 1, `Wide overview overflow: ${wideScrollOverflow}`);
 
-    // 2. Shrink window to 1060px (main panel ~816px) — board folds cleanly to 2 columns without horizontal overflow
+    // 2. Shrink window to 1060px (main panel ~760px) — lower dashboard folds cleanly to 1 column without horizontal overflow
     await page.setViewportSize({ width: 1060, height: 900 });
     await page.waitForTimeout(250);
     const narrowOverflow = await page.evaluate(() => {
@@ -79,11 +80,11 @@ try {
       return el ? el.scrollWidth - el.clientWidth : 0;
     });
     assert.ok(narrowOverflow <= 1, `Narrow overview overflow: ${narrowOverflow}`);
-    const narrowCols = await page.evaluate(() => {
-      const el = document.querySelector('.ov-board');
+    const narrowLowerCols = await page.evaluate(() => {
+      const el = document.querySelector('.ov-lower');
       return el ? getComputedStyle(el).gridTemplateColumns.split(' ').length : 0;
     });
-    assert.equal(narrowCols, 2, 'Overview board should fold to 2 columns at narrow desktop width');
+    assert.equal(narrowLowerCols, 1, 'Overview lower dashboard should fold to 1 column at narrow desktop width');
     await shot(page, 'E2E-2-overview-d-narrow-light');
 
     // 3. Lower panels render Projects, Activity feed, and Usage stats simultaneously on wide desktop
@@ -136,20 +137,32 @@ try {
     await page.waitForTimeout(150);
     assert.equal(await page.locator('.modal.ov-quota').count(), 0, 'Escape should close QuotaDialog when AccountManagerModal is closed');
 
-    // 5. Overview with Needs-You pending approval card + inline amber Allow RPC
+    // ri-1 (reviewNext triage flow): with 0 needsYou and 2 toReview, clicking "查看下一条" enters review-mode triage bar and advances cleanly
+    await page.locator('.ov-triage-strip button', { hasText: '查看下一条' }).click();
+    await page.waitForSelector('.session-triage-bar.is-review .session-triage-next.is-review');
+    await page.locator('.session-triage-next.is-review').click();
+    await page.waitForSelector('.session-triage-bar.is-calm .session-triage-done');
+
+    // 5. Overview with Needs-You pending approval -> triage CTA opens waiting session while keeping Home Inbox pinned
     await page.goto(`${BASE}?page=home&attn=1`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('.ov-col-attn.has-items .ov-card');
+    await page.waitForSelector('.ov-triage-strip.has-attn .ov-allow-btn');
+    await page.waitForSelector('.inbox-sec.is-attn .inbox-row');
     await shot(page, 'E2E-5-overview-d-attn-pinned');
-    await page.locator('.ov-col-attn .ov-allow-btn', { hasText: '允许' }).click();
-    await page.waitForTimeout(150);
-    const permSent = await page.evaluate(() => window.__RPC_LOG__.some((x) => x.method === 'session.permission'));
-    assert.equal(permSent, true, 'Inline Allow button should send session.permission RPC');
+    await page.locator('.ov-triage-strip .ov-allow-btn').click();
+    await page.waitForTimeout(200);
+    const subSent = await page.evaluate(() => window.__RPC_LOG__.some((x) => x.method === 'session.subscribe'));
+    assert.equal(subSent, true, 'Start triaging CTA should open the waiting session');
+    assert.equal(await page.locator('.nav-rail-btn.is-home.active').count(), 1, 'Left rail should stay on Home Inbox while triaging');
+    assert.equal(await page.locator('.inbox-quick-bar').count(), 1, 'Contextual quick bar appears in Inbox while viewing a session');
+    assert.equal(await page.locator('.session-triage-bar').count(), 1, 'Contextual triage bar appears above SessionView header');
 
     // 6. New Session -> Quota Tab (lazy load + current tool auto-expanded + ri-0 host switch persists while typing!)
     await page.goto(`${BASE}?page=new`, { waitUntil: 'networkidle' });
     await page.waitForSelector('.ns-stats-card');
-    const beforeQuotaTab = await page.evaluate(() => window.__RPC_LOG__.filter((x) => x.method === 'tools.quotas').length);
-    assert.equal(beforeQuotaTab, 0, 'tools.quotas must NOT be fetched before opening Quota tab');
+    const beforeQuotaTab = await page.evaluate(
+      () => window.__RPC_LOG__.filter((x) => x.method === 'agents.quotas' || x.method === 'tools.quotas').length,
+    );
+    assert.equal(beforeQuotaTab, 0, 'agents.quotas must NOT be fetched before opening Quota tab');
     await page.locator('.ns-stats-bar button', { hasText: '配额' }).click();
     await page.waitForSelector('.ns-quota-wrap .qd-list');
     await page.waitForTimeout(250);
@@ -163,12 +176,16 @@ try {
     await page.locator('.ctx-menu button', { hasText: 'dev-box' }).click();
     await page.waitForTimeout(200);
     assert.equal((await page.locator('.ns-stats-bar .ns-stats-proj').textContent())?.trim(), 'dev-box', 'Host dropdown should switch to dev-box');
-    const quotaRpcsBeforeType = await page.evaluate(() => window.__RPC_LOG__.filter((x) => x.method === 'tools.quotas').length);
+    const quotaRpcsBeforeType = await page.evaluate(
+      () => window.__RPC_LOG__.filter((x) => x.method === 'agents.quotas' || x.method === 'tools.quotas').length,
+    );
     await page.locator('.ns-composer textarea').fill('hello world typing triggers parent re-render');
     await page.waitForTimeout(200);
     assert.equal((await page.locator('.ns-stats-bar .ns-stats-proj').textContent())?.trim(), 'dev-box', 'Typing in composer must NOT reset quotaHostId');
-    const quotaRpcsAfterType = await page.evaluate(() => window.__RPC_LOG__.filter((x) => x.method === 'tools.quotas').length);
-    assert.equal(quotaRpcsAfterType, quotaRpcsBeforeType, 'Typing in composer must NOT re-trigger tools.quotas RPCs');
+    const quotaRpcsAfterType = await page.evaluate(
+      () => window.__RPC_LOG__.filter((x) => x.method === 'agents.quotas' || x.method === 'tools.quotas').length,
+    );
+    assert.equal(quotaRpcsAfterType, quotaRpcsBeforeType, 'Typing in composer must NOT re-trigger agents.quotas RPCs');
 
     // Click Codex row -> expands in place
     await page.locator('.ns-quota-wrap .qd-head-btn', { hasText: 'Codex' }).click();
@@ -183,8 +200,9 @@ try {
     await shot(page, 'E2E-7-new-session-quota-d-dark');
 
     await page.goto(`${BASE}?page=home&dark=1`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('.ov-board');
-    await page.waitForSelector('.ov-col-run .ov-card');
+    await page.waitForSelector('.ov-triage-strip');
+    await page.waitForSelector('.inbox-sec.is-busy .inbox-row');
+    await page.waitForSelector('.ov-lower .ov-proj');
     await shot(page, 'E2E-8-overview-d-dark');
 
     assert.deepEqual(errors, [], `Unexpected console/page errors: ${errors.join('\n')}`);

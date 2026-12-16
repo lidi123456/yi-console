@@ -112,5 +112,10 @@
   "quotaHostSelect": "Select host",
   "extMcpConfirmBadge": "External MCP",
   "extMcpApprove": "Approve",
-  "extMcpReject": "Reject"
+  "extMcpReject": "Reject",
+  "startTriaging": "Start triaging ({{n}}) →",
+  "reviewNext": "Review next →",
+  "triageSummaryBoth": "{{attn}} waiting for approval · {{review}} to review",
+  "triageSummaryAttn": "{{attn}} waiting for approval",
+  "triageSummaryReview": "{{review}} to review"
 }

@@ -428,8 +428,8 @@ class FixtureSocket {
     if (cmd === 'rpc') {
       const { hostId, method, params } = req.args;
       rpcLog.push({ method, hostId, params });
-      if (method === 'tools.quotas') {
-        const tool = params?.tool as string | undefined;
+      if (method === 'agents.quotas' || method === 'tools.quotas') {
+        const tool = (params?.agent ?? params?.tool) as string | undefined;
         result = { tools: tool && quotaGroupsByTool[tool] ? [quotaGroupsByTool[tool]] : Object.values(quotaGroupsByTool) };
       } else if (method === 'stats.usage') {
         result = hostId === 'local' ? makeDailyStats() : { fromLogs: true, days: 7, sessions: 0, messages: 0, daily: [], totals: {}, models: {}, projects: [] };
@@ -442,11 +442,11 @@ class FixtureSocket {
         else result = null;
       } else if (method === 'session.permission') {
         result = { ok: true };
-      } else if (method === 'tools.models') {
+      } else if (method === 'agents.models' || method === 'tools.models') {
         result = [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', isDefault: true }];
-      } else if (method === 'tools.modelConfig' || method === 'browser.profiles.list' || method === 'fs.roots') {
+      } else if (method === 'agents.modelConfig' || method === 'tools.modelConfig' || method === 'browser.profiles.list' || method === 'fs.roots') {
         result = [];
-      } else if (method === 'tools.accounts.list') {
+      } else if (method === 'agents.accounts.list' || method === 'tools.accounts.list') {
         result = {
           tools: [
             {

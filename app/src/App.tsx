@@ -31,6 +31,7 @@ import { TitleBarStatus } from './components/TitleBarStatus';
 import { Lightbox } from './components/Lightbox';
 import { UpgradeOverlay } from './components/Upgrade';
 import { AccountManagerHost } from './components/AccountManagerModal';
+import { QuotaDialogHost } from './homeQuick';
 import { BrowserProfileModalHost } from './components/BrowserProfileModal';
 import { WorktreeSpaceModalHost } from './components/WorktreeSpaceModal';
 import { getT, useLang } from './i18n';
@@ -180,6 +181,7 @@ export function App() {
       </main>
       </div>
       <AccountManagerHost />
+      <QuotaDialogHost />
       <BrowserProfileModalHost />
       <WorktreeSpaceModalHost />
       <ConnectAppModalHost />

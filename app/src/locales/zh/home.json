@@ -21,7 +21,7 @@
   "disconnected": "未连接",
   "colAttn": "需要你处理",
   "colRun": "运行中",
-  "colReview": "待查看",
+  "colReview": "待查收",
   "colRest": "空闲 / 已结束",
   "tabRest": "其他",
   "emptyAttn": "没有要你处理的",
@@ -109,5 +109,10 @@
   "quotaHostSelect": "选择主机",
   "extMcpConfirmBadge": "外部 MCP",
   "extMcpApprove": "批准",
-  "extMcpReject": "拒绝"
+  "extMcpReject": "拒绝",
+  "startTriaging": "开始处理 ({{n}}) →",
+  "reviewNext": "查看下一条 →",
+  "triageSummaryBoth": "{{attn}} 个会话等待审批 · {{review}} 条待查收",
+  "triageSummaryAttn": "{{attn}} 个会话等待审批",
+  "triageSummaryReview": "{{review}} 条待查收"
 }

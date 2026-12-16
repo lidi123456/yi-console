@@ -610,12 +610,12 @@ class FixtureSocket {
           truncated: false,
           binary: false,
         };
-      } else if (method === 'tools.models') {
+      } else if (method === 'agents.models' || method === 'tools.models') {
         result = [
           { id: 'claude-opus-4-6', name: 'Claude Opus 4.6', efforts: ['low', 'medium', 'high'] },
           { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', efforts: ['low', 'medium', 'high'] },
         ];
-      } else if (method === 'tools.accounts.list') {
+      } else if (method === 'agents.accounts.list' || method === 'tools.accounts.list') {
         result = {
           tools: [
             {
@@ -630,8 +630,8 @@ class FixtureSocket {
         };
       } else if (method === 'settings.get') {
         result = defaultSettings;
-      } else if (method === 'tools.quotas' || method === 'clients.list' || method === 'settings.uiLang') {
-        result = method === 'tools.quotas' ? { tools: [] } : [];
+      } else if (method === 'agents.quotas' || method === 'tools.quotas' || method === 'clients.list' || method === 'settings.uiLang') {
+        result = method === 'agents.quotas' || method === 'tools.quotas' ? { tools: [] } : [];
       }
     } else {
       if (cmd === 'hosts.list') result = { hosts, localSupported: true };

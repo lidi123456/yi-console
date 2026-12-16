@@ -328,8 +328,8 @@
 .wt-group {
   margin: 3px 6px 5px;
   border-radius: 9px;
-  border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
-  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(15, 23, 42, 0.035);
   padding: 3px 2px;
 }
 
@@ -1249,7 +1249,8 @@
 /* ---------- Dark theme exact parity pairs ---------- */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .wt-group {
-    background: color-mix(in srgb, var(--panel) 70%, transparent);
+    border-color: rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.035);
   }
   :root:not([data-theme='light']) .human-inline-review {
     background: color-mix(in srgb, var(--brand-accent, #3b82f6) 11%, var(--panel));
@@ -1257,7 +1258,8 @@
 }
 
 :root[data-theme='dark'] .wt-group {
-  background: color-mix(in srgb, var(--panel) 70%, transparent);
+  border-color: rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.035);
 }
 :root[data-theme='dark'] .human-inline-review {
   background: color-mix(in srgb, var(--brand-accent, #3b82f6) 11%, var(--panel));

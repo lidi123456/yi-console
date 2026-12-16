@@ -68,18 +68,16 @@ try {
     await page.locator('.ns-composer textarea').focus();
     await shot(page, 'REAL-01-new-session-light');
 
-    // 2. Desktop Dark: 4-Column Vertical Overview Board
+    // 2. Desktop Dark: Option A Overview Dashboard + Left Inbox
     await page.goto(`${BASE}?view=home&theme=dark&lang=zh`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('.ov-board');
-    await page.waitForSelector('.ov-col-run');
+    await page.waitForSelector('.ov-triage-strip.has-attn');
+    await page.waitForSelector('.inbox-sec.is-attn .inbox-row');
     await page.waitForSelector('.ov-week');
     await page.waitForTimeout(350);
-    // Verify flattened non-attn columns, amber allow CTA, and zero horizontal overflow
-    const runColBg = await page.locator('.ov-col-run').evaluate((el) => getComputedStyle(el).backgroundColor);
-    assert.equal(runColBg, 'rgba(0, 0, 0, 0)', 'Running column should be flattened without heavy box bg');
-    assert.ok((await page.locator('.ov-col-attn .ov-allow-btn').count()) >= 1, 'Approval card should use amber allow CTA');
-    const actsWrap = await page.locator('.ov-col-attn .ov-acts').first().evaluate((el) => getComputedStyle(el).flexWrap);
-    assert.equal(actsWrap, 'wrap', 'Overview card action rows must wrap on narrow 4-column widths');
+    // Verify Option A non-duplicative layout, amber triage CTA, and zero horizontal overflow
+    assert.equal(await page.locator('.ov-board').count(), 0, 'Option A Overview must not render duplicated 4-column board');
+    assert.equal(await page.locator('.inbox-quick-bar').count(), 0, 'Inbox quick bar stays hidden when Overview header is visible');
+    assert.ok((await page.locator('.ov-triage-strip .ov-allow-btn').count()) >= 1, 'Triage strip should show amber Start triaging CTA');
     const ovfHome = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
     assert.equal(ovfHome, true, 'no horizontal overflow on desktop overview');
     await shot(page, 'REAL-02-overview-dark');
@@ -139,9 +137,10 @@ try {
     assert.equal(ovfMobNew, true, 'no horizontal overflow on 390x844 mobile new session');
     await shot(mpage, 'REAL-05-mobile-new-session-light');
 
-    // 6. Mobile Dark (390x844): Vertical Overview Board Tabs + Mobile Session Header Safe-Area Check
+    // 6. Mobile Dark (390x844): Option A Overview + Mobile Session Header Safe-Area Check
     await mpage.goto(`${BASE}?view=home&theme=dark&lang=zh`, { waitUntil: 'networkidle' });
-    await mpage.waitForSelector('.ov-tabs');
+    await mpage.waitForSelector('.ov-triage-strip');
+    await mpage.waitForSelector('.ov-lower');
     const ovfMobHome = await mpage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
     assert.equal(ovfMobHome, true, 'no horizontal overflow on 390x844 mobile overview');
     await shot(mpage, 'REAL-06-mobile-overview-dark');

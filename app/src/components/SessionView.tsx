@@ -39,6 +39,7 @@ import { SessionMemoryDrawer } from './MemoryView';
 import { SessionNotesTab } from './notes/SessionNotesTab';
 import { dismissNoteActivity, ensureSessionNotesMcp, notesCall, useNotesState } from '../notes';
 import { SessionBotBar } from './BotsSection';
+import { SessionTriageBar } from '../homeQuick';
 import { BrowserSessionView } from './BrowserSessionView';
 import { NATIVE_WEB } from './NativeWeb';
 
@@ -691,6 +692,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   return (
     <div className="session-split" ref={split} style={{ '--panel-w': `${panelW}px` } as React.CSSProperties}>
     <div className="session-view">
+      <SessionTriageBar hostId={hostId} sessionId={sessionId} info={info} />
       <header className="session-head">
         <button className="icon-btn show-mobile session-nav-btn" onClick={() => setState({ sidebarOpen: true })} aria-label={t('menu')}>
           <Icon name="menu" />

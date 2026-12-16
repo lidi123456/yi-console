@@ -271,15 +271,15 @@ try {
     await ovPage.locator('.modal.acc2 .acc2-head .icon-btn').last().click();
     await ovPage.waitForTimeout(100);
 
-    // Persistent sidebar check: entering & leaving Settings via bottom gear preserves brand position (0px shift) & filter state
-    const brandBefore = await ovPage.locator('.sidebar-foot .brand').boundingBox();
+    // Persistent sidebar check: entering & leaving Settings via rail gear preserves rail brand position (0px shift) & filter state
+    const brandBefore = await ovPage.locator('.nav-rail-brand').boundingBox();
     await ovPage.locator('.side-pane-main .side-search input').fill('keep-filter');
-    await ovPage.locator('.sidebar-foot .icon-btn').click();
+    await ovPage.locator('.nav-rail-settings').click();
     await ovPage.waitForSelector('.ss-sidebar');
     await ovPage.waitForTimeout(220);
-    const brandInSettings = await ovPage.locator('.sidebar-foot .brand').boundingBox();
-    assert.equal(Math.round(brandBefore.x), Math.round(brandInSettings.x), 'bottom brand X must not shift when entering Settings');
-    assert.equal(Math.round(brandBefore.y), Math.round(brandInSettings.y), 'bottom brand Y must not shift when entering Settings');
+    const brandInSettings = await ovPage.locator('.nav-rail-brand').boundingBox();
+    assert.equal(Math.round(brandBefore.x), Math.round(brandInSettings.x), 'rail brand X must not shift when entering Settings');
+    assert.equal(Math.round(brandBefore.y), Math.round(brandInSettings.y), 'rail brand Y must not shift when entering Settings');
     // Nav labels must truncate cleanly with ellipsis in narrow sidebars
     const navEllipsis = await ovPage
       .locator('.ss-nav-btn .nav-label')
@@ -289,7 +289,7 @@ try {
     // Switch to a non-appearance section, leave Settings, and verify the active highlight doesn't jump back to Appearance mid-slide-out
     await ovPage.locator('.ss-nav-btn', { hasText: '片段与状态栏' }).click();
     await ovPage.waitForSelector('.ss-sl-live');
-    await ovPage.locator('.sidebar-foot .icon-btn.active').click();
+    await ovPage.locator('.nav-rail-settings.active').click();
     assert.equal(
       await ovPage.locator('.ss-nav-btn.active').textContent(),
       '片段与状态栏',

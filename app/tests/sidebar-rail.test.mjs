@@ -1,0 +1,277 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildHostMonograms,
+  buildInboxBuckets,
+  findTriageActiveIndex,
+  hostMonogram,
+  hostToneIndex,
+  matchesHostStatusFilter,
+  resolveTriageBarState,
+  summarizeHostForRail,
+} from '../src/sidebarRail.ts';
+
+const ZERO_USAGE = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  costUsd: 0,
+  credits: 0,
+};
+
+function makeSession(overrides = {}) {
+  return {
+    id: 's1',
+    tool: 'antigravity',
+    mode: 'structured',
+    cwd: '/repo/yi-console',
+    title: 'Sample session',
+    status: 'idle',
+    externalId: null,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_010_000,
+    lastSeq: 4,
+    pendingPermissions: 0,
+    usage: { ...ZERO_USAGE },
+    ...overrides,
+  };
+}
+
+describe('sidebarRail pure helpers', () => {
+  test('hostMonogram generates concise Latin, slug, camelCase, and CJK abbreviations', () => {
+    assert.equal(hostMonogram('Local', 'local'), 'LC');
+    assert.equal(hostMonogram('localhost'), 'LC');
+    assert.equal(hostMonogram('prod-gpu-01'), 'PG');
+    assert.equal(hostMonogram('mac-studio'), 'MS');
+    assert.equal(hostMonogram('gcp-e2-50g'), 'GE');
+    assert.equal(hostMonogram('devBox'), 'DB');
+    assert.equal(hostMonogram('dev'), 'DE');
+    assert.equal(hostMonogram('x'), 'X');
+    assert.equal(hostMonogram('', 'local'), 'LC');
+    assert.equal(hostMonogram(''), 'H');
+    assert.equal(hostMonogram('\u672c\u673a'), '\u672c');
+    assert.equal(hostMonogram('\u751f\u4ea7GPU'), '\u751fG');
+    assert.equal(hostMonogram('\u963f\u91cc\u4e91-1'), '\u963f1');
+    assert.equal(hostMonogram('\u963f\u91cc\u4e91-2'), '\u963f2');
+    assert.equal(hostMonogram('\u5317\u4eac01'), '\u53171');
+  });
+
+  test('buildHostMonograms disambiguates colliding CJK and numbered Latin host names', () => {
+    const map = buildHostMonograms([
+      { id: 'local', name: '\u672c\u673a', kind: 'local' },
+      { id: 'bj-test', name: '\u5317\u4eac\u6d4b\u8bd5', kind: 'ssh' },
+      { id: 'bj-prod', name: '\u5317\u4eac\u751f\u4ea7', kind: 'ssh' },
+      { id: 'g1', name: 'prod-gpu-01', kind: 'ssh' },
+      { id: 'g2', name: 'prod-gpu-02', kind: 'ssh' },
+      { id: 'ms', name: 'mac-studio', kind: 'relay' },
+    ]);
+    assert.equal(map.get('local'), '\u672c');
+    assert.equal(map.get('bj-test'), '\u5317\u6d4b');
+    assert.equal(map.get('bj-prod'), '\u5317\u751f');
+    assert.equal(map.get('g1'), 'P1');
+    assert.equal(map.get('g2'), 'P2');
+    assert.equal(map.get('ms'), 'MS');
+  });
+
+  test('hostToneIndex pins local to 0 and maps remote hosts deterministically to 1..5', () => {
+    assert.equal(hostToneIndex('local', 'local'), 0);
+    assert.equal(hostToneIndex('any-id', 'local'), 0);
+    const t1 = hostToneIndex('prod-gpu-01', 'ssh');
+    const t2 = hostToneIndex('prod-gpu-01', 'ssh');
+    assert.equal(t1, t2);
+    assert.ok(t1 >= 1 && t1 <= 5);
+  });
+
+  test('matchesHostStatusFilter classifies running and pending accurately', () => {
+    const runningChat = makeSession({ status: 'running' });
+    const liveTerm = makeSession({ tool: 'shell', mode: 'terminal', status: 'running' });
+    const waitingPerm = makeSession({ status: 'waiting-permission', pendingPermissions: 1 });
+    const autoResume = makeSession({ status: 'idle', autoResume: { at: 1_700_000_500_000 } });
+    const unreadDone = makeSession({ status: 'idle', turn: { endedAt: 1_700_000_010_000 } });
+    const idleRead = makeSession({ status: 'idle' });
+
+    assert.equal(matchesHostStatusFilter(runningChat, 'running', { unseen: false, active: false }), true);
+    assert.equal(matchesHostStatusFilter(runningChat, 'pending', { unseen: false, active: false }), false);
+
+    assert.equal(matchesHostStatusFilter(liveTerm, 'running', { unseen: false, active: false }), true);
+    assert.equal(matchesHostStatusFilter(liveTerm, 'pending', { unseen: false, active: false }), false);
+
+    assert.equal(matchesHostStatusFilter(autoResume, 'running', { unseen: false, active: false }), true);
+    assert.equal(matchesHostStatusFilter(waitingPerm, 'pending', { unseen: false, active: false }), true);
+    assert.equal(matchesHostStatusFilter(waitingPerm, 'running', { unseen: false, active: false }), false);
+
+    assert.equal(matchesHostStatusFilter(unreadDone, 'pending', { unseen: true, active: false }), true);
+    assert.equal(matchesHostStatusFilter(unreadDone, 'pending', { unseen: true, active: true }), false);
+
+    assert.equal(matchesHostStatusFilter(idleRead, 'all', { unseen: false, active: false }), true);
+    assert.equal(matchesHostStatusFilter(idleRead, 'running', { unseen: false, active: false }), false);
+    assert.equal(matchesHostStatusFilter(idleRead, 'pending', { unseen: false, active: false }), false);
+
+    assert.equal(
+      matchesHostStatusFilter(idleRead, 'running', { unseen: false, active: false, sideSummary: 'busy' }),
+      true,
+    );
+    assert.equal(
+      matchesHostStatusFilter(idleRead, 'pending', { unseen: false, active: false, sideSummary: 'attn' }),
+      true,
+    );
+  });
+
+  test('summarizeHostForRail counts attention, running, pending, and excludes non-host sessions', () => {
+    const now = 1_700_000_100_000;
+    const sessions = [
+      makeSession({ id: 'a', status: 'waiting-permission', pendingPermissions: 1 }),
+      makeSession({ id: 'b', status: 'running' }),
+      makeSession({ id: 'c', status: 'idle' }),
+      makeSession({ id: 'c-side', parentId: 'c', sideChat: true, status: 'waiting-permission', pendingPermissions: 1 }),
+      makeSession({ id: 'bot-s', bot: { botId: 'b1', role: 'bot' }, status: 'running' }),
+    ];
+    const sum = summarizeHostForRail('h1', sessions, { now });
+    assert.equal(sum.total, 3);
+    assert.equal(sum.attn, 2);
+    assert.equal(sum.running, 1);
+    assert.equal(sum.pending, 2);
+    assert.equal(sum.summary, 'attn');
+  });
+
+  test('buildInboxBuckets aggregates cross-host sessions and bots into needsYou, running, toReview, recent', () => {
+    const now = 1_700_000_100_000;
+    const hosts = [
+      { id: 'local', name: 'Local', kind: 'local' },
+      { id: 'gpu', name: 'prod-gpu-01', kind: 'ssh' },
+    ];
+    const sessionsByHost = {
+      local: [
+        makeSession({ id: 'l-run', status: 'running', updatedAt: now - 1000 }),
+        makeSession({ id: 'l-rev', status: 'idle', turn: { endedAt: now - 2000 }, updatedAt: now - 2000 }),
+        makeSession({ id: 'l-idle', status: 'idle', updatedAt: now - 5000 }),
+      ],
+      gpu: [
+        makeSession({ id: 'g-attn', status: 'waiting-permission', pendingPermissions: 2, updatedAt: now - 500 }),
+      ],
+    };
+    const bots = [
+      {
+        hostId: 'local',
+        hostName: 'Local',
+        hostKind: 'local',
+        botId: 'ops',
+        botName: 'OpsBot',
+        sessionId: 'bot-sess-1',
+        attnCount: 1,
+        dot: 'attn',
+        updatedAt: now - 100,
+      },
+    ];
+    const buckets = buildInboxBuckets(hosts, sessionsByHost, bots, {
+      isUnseen: (_hid, s) => s.id === 'l-rev',
+      now,
+    });
+    assert.equal(buckets.needsYou.length, 2);
+    assert.equal(buckets.needsYou[0].kind, 'bot');
+    assert.equal(buckets.needsYou[1].kind, 'session');
+    assert.equal(buckets.needsYou[1].hostMono, 'PG');
+    assert.equal(buckets.running.length, 1);
+    assert.equal(buckets.toReview.length, 1);
+    assert.equal(buckets.recent.length, 1);
+  });
+
+  test('buildInboxBuckets excludes files/browser tools from running and honors recentLimit', () => {
+    const now = 1_700_000_200_000;
+    const hosts = [{ id: 'local', name: 'Local', kind: 'local' }];
+    const idleList = Array.from({ length: 12 }, (_, i) =>
+      makeSession({ id: `idle-${i}`, status: 'idle', updatedAt: now - (i + 1) * 1000 }),
+    );
+    const sessionsByHost = {
+      local: [
+        makeSession({ id: 'f-1', tool: 'files', status: 'running', updatedAt: now - 100 }),
+        makeSession({ id: 'b-1', tool: 'browser', status: 'running', updatedAt: now - 200 }),
+        ...idleList,
+      ],
+    };
+
+    const capped = buildInboxBuckets(hosts, sessionsByHost, [], { now });
+    assert.equal(capped.running.length, 0, 'files and browser sessions must never appear in running');
+    assert.equal(capped.recent.length, 8, 'default recentLimit caps recent bucket to 8');
+
+    const uncapped = buildInboxBuckets(hosts, sessionsByHost, [], { now, recentLimit: Infinity });
+    assert.equal(uncapped.running.length, 0);
+    assert.equal(uncapped.recent.length, 14, 'recentLimit: Infinity preserves all idle/files/browser sessions for search');
+  });
+
+  test('findTriageActiveIndex and resolveTriageBarState handle parent+sideChat without looping and fall back to toReview', () => {
+    const now = 1_700_000_300_000;
+    const hosts = [{ id: 'local', name: 'Local', kind: 'local' }];
+    const parent = makeSession({
+      id: 'p1',
+      status: 'waiting-permission',
+      pendingPermissions: 1,
+      updatedAt: now - 100,
+    });
+    const child = makeSession({
+      id: 'c1',
+      parentId: 'p1',
+      sideChat: true,
+      status: 'waiting-permission',
+      pendingPermissions: 1,
+      updatedAt: now - 200,
+    });
+    const buckets = buildInboxBuckets(hosts, { local: [parent, child] }, [], { now });
+    // Parent sorts ahead of child (index 0 = p1, index 1 = c1)
+    assert.equal(buckets.needsYou[0].key, 'local::p1');
+    assert.equal(buckets.needsYou[1].key, 'local::c1');
+
+    // Opening child rewrites view.sessionId to 'p1' while activeKey is 'local::c1'
+    const idxChild = findTriageActiveIndex(buckets.needsYou, {
+      hostId: 'local',
+      sessionId: 'p1',
+      activeKey: 'local::c1',
+      isActiveKeySideChat: true,
+    });
+    assert.equal(idxChild, 1, 'exact key match must locate side chat instead of parent');
+    const stChild = resolveTriageBarState(buckets, {
+      hostId: 'local',
+      sessionId: 'p1',
+      activeKey: 'local::c1',
+      isActiveKeySideChat: true,
+    });
+    assert.equal(stChild.mode, 'attn');
+    assert.equal(stChild.activeIdx, 1);
+    assert.equal(stChild.nextItem?.key, 'local::p1', 'nextItem must advance to parent instead of looping back to child');
+
+    // After child leaves needsYou (approved), activeKey still points to child -> must NOT falsely match parent
+    const onlyParent = { needsYou: [buckets.needsYou[0]], toReview: [] };
+    const stAfterApprove = resolveTriageBarState(onlyParent, {
+      hostId: 'local',
+      sessionId: 'p1',
+      activeKey: 'local::c1',
+      isActiveKeySideChat: true,
+    });
+    assert.equal(stAfterApprove.activeIdx, -1);
+    assert.equal(stAfterApprove.nextItem?.key, 'local::p1');
+
+    // When needsYou is empty and toReview has items, resolveTriageBarState enters review mode instead of calm
+    const rev1 = makeSession({ id: 'r1', status: 'idle', turn: { endedAt: now - 500 }, updatedAt: now - 500 });
+    const rev2 = makeSession({ id: 'r2', status: 'idle', turn: { endedAt: now - 900 }, updatedAt: now - 900 });
+    const revBuckets = buildInboxBuckets(hosts, { local: [rev1, rev2] }, [], {
+      isUnseen: () => true,
+      now,
+    });
+    const stRev = resolveTriageBarState(revBuckets, {
+      hostId: 'local',
+      sessionId: 'r0',
+      activeKey: 'local::r0',
+    });
+    assert.equal(stRev.mode, 'review');
+    assert.equal(stRev.total, 2);
+    assert.equal(stRev.nextItem?.key, 'local::r1');
+
+    const stCalm = resolveTriageBarState({ needsYou: [], toReview: [] }, {
+      hostId: 'local',
+      sessionId: 'r0',
+    });
+    assert.equal(stCalm.mode, 'calm');
+    assert.equal(stCalm.nextItem, undefined);
+  });
+});

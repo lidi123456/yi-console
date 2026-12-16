@@ -1675,3 +1675,265 @@ export function BotsSections({ filter = '' }: { filter?: string }) {
     </div>
   );
 }
+
+/** Dedicated secondary-drawer pane when the Bots scope is selected on the left App Rail. */
+export function BotsDrawerPane({
+  filter,
+  onFilterChange,
+  onSearchMessages,
+  onOpenPalette,
+  modKey,
+}: {
+  filter: string;
+  onFilterChange: (v: string) => void;
+  onSearchMessages: () => void;
+  onOpenPalette: () => void;
+  modKey: string;
+}) {
+  useLang();
+  const ts = getT('sidebar');
+  const byHost = useBots((s) => s.byHost);
+  const hosts = useStore((s) => s.hosts);
+  const view = useStore((s) => s.view);
+  const [creating, setCreating] = useState(false);
+  const [statusTab, setStatusTab] = useState<'all' | 'running' | 'pending'>('all');
+
+  const hostNameOf = (hid: string) => hosts.find((h) => h.config.id === hid)?.config.name ?? hid;
+  const hostIconOf = (hid: string) => {
+    const kind = hosts.find((h) => h.config.id === hid)?.config.kind ?? (hid === 'local' ? 'local' : 'ssh');
+    return botHostIcon(kind);
+  };
+
+  const orderedHosts = Object.keys(byHost).sort((a, b) => {
+    if (a === 'local') return -1;
+    if (b === 'local') return 1;
+    return hostNameOf(a).localeCompare(hostNameOf(b)) || a.localeCompare(b);
+  });
+
+  const loadedHosts = orderedHosts.filter((hid) => byHost[hid]?.list !== null);
+  const failedHosts = orderedHosts.filter((hid) => !byHost[hid]?.list && byHost[hid]?.error);
+  const actionHosts = loadedHosts.length > 0 ? loadedHosts : orderedHosts;
+
+  const allItems: { hostId: string; hostName: string; bot: BotEntry }[] = [];
+  for (const hid of orderedHosts) {
+    const hName = hostNameOf(hid);
+    for (const bot of byHost[hid]?.list ?? []) {
+      allItems.push({ hostId: hid, hostName: hName, bot });
+    }
+  }
+
+  const isRunningBot = (b: BotEntry) =>
+    botDot(b) === 'busy' || b.tasks.some((x) => x.state === 'working' || x.state === 'reviewing');
+  const isPendingBot = (b: BotEntry) =>
+    needsYouCount(b) > 0 || botDot(b) === 'err' || b.tasks.some((x) => x.state === 'needsYou' || x.state === 'failed');
+
+  const runningCount = allItems.filter((x) => isRunningBot(x.bot)).length;
+  const pendingCount = allItems.filter((x) => isPendingBot(x.bot)).length;
+
+  const q = filter.trim();
+  const shown = allItems.filter(({ hostId, hostName, bot }) => {
+    if (statusTab === 'running' && !isRunningBot(bot)) return false;
+    if (statusTab === 'pending' && !isPendingBot(bot)) return false;
+    if (!q) return true;
+    return (
+      fuzzyScore(bot.config.name, q) >= 0 ||
+      (hostId !== 'local' && fuzzyScore(hostName, q) >= 0) ||
+      bot.tasks.some((x) => fuzzyScore(`${x.title} ${x.cwd}`, q) >= 0)
+    );
+  });
+
+  const inConnectors = view.kind === 'connectors';
+
+  const startCreateOn = async (targetHostId: string, picked?: ToolKind) => {
+    setCreating(true);
+    try {
+      await newBot(targetHostId, picked);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const openToolPickerOrCreate = (targetHostId: string, anchor: { clientX: number; clientY: number }) => {
+    const host = getState().hosts.find((h) => h.config.id === targetHostId);
+    const tools = host?.status.status === 'connected' ? (host.status.hello?.tools ?? []) : [];
+    const visible = selectableTools(tools, { isBot: true }).map((item) => item.kind);
+    if (visible.length > 1) {
+      const defaultTool = resolveInitialTool({
+        lastTool: lsGet<ToolKind>('last-bot-tool', lsGet<ToolKind>('last-tool', 'claude')),
+        tools,
+        ctx: { isBot: true },
+      });
+      openMenu(
+        anchor,
+        visible.map((tk) => ({
+          label: TOOL_LABEL[tk],
+          tool: tk,
+          active: tk === defaultTool,
+          hint: tk === defaultTool ? t('defaultTag') : undefined,
+          run: () => void startCreateOn(targetHostId, tk),
+        })),
+      );
+      return;
+    }
+    void startCreateOn(targetHostId);
+  };
+
+  return (
+    <>
+      <div className="scope-head">
+        <div className="scope-head-main">
+          <div className="scope-title">
+            <span className="truncate">{t('bots')}</span>
+          </div>
+          <div className="scope-sub truncate">
+            {ts('botsScopeSubtitle', { bots: allItems.length, hosts: loadedHosts.length })}
+          </div>
+        </div>
+        {loadedHosts.length > 0 && (
+          <div className="scope-acts">
+            <button
+              type="button"
+              className={`host-act ${inConnectors ? 'active' : ''}`}
+              title={t('plugins')}
+              onClick={(e) => {
+                if (actionHosts.length <= 1) {
+                  navigate({ kind: 'connectors', src: actionHosts[0] ?? 'local' });
+                  return;
+                }
+                const r = e.currentTarget.getBoundingClientRect();
+                openMenu(
+                  { clientX: r.left, clientY: r.bottom + 4 },
+                  actionHosts.map((hid) => ({
+                    label: hostNameOf(hid),
+                    icon: hostIconOf(hid),
+                    active: inConnectors && normSrc(view.src) === hid,
+                    hint: hid === 'local' ? t('defaultTag') : undefined,
+                    run: () => navigate({ kind: 'connectors', src: hid }),
+                  })),
+                );
+              }}
+            >
+              <Icon name="plug" size={14} />
+            </button>
+            <button
+              type="button"
+              className="host-act"
+              title={t('newBot')}
+              disabled={creating}
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                const anchor = { clientX: r.left, clientY: r.bottom + 4 };
+                if (actionHosts.length <= 1) {
+                  openToolPickerOrCreate(actionHosts[0] ?? 'local', anchor);
+                  return;
+                }
+                openMenu(
+                  anchor,
+                  actionHosts.map((hid) => ({
+                    label: hostNameOf(hid),
+                    icon: hostIconOf(hid),
+                    active: hid === 'local',
+                    hint: hid === 'local' ? t('defaultTag') : undefined,
+                    run: () => openToolPickerOrCreate(hid, anchor),
+                  })),
+                );
+              }}
+            >
+              {creating ? <StatusSpinner size={13} /> : <Icon name="plus" size={15} />}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="side-search">
+        <Icon name="search" size={14} />
+        <input
+          value={filter}
+          placeholder={ts('filterBotsPlaceholder')}
+          onChange={(e) => onFilterChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Escape') onFilterChange('');
+            if (e.key === 'Enter' && filter.trim()) onSearchMessages();
+          }}
+        />
+        {filter ? (
+          <button type="button" className="icon-btn" title={ts('clear')} onClick={() => onFilterChange('')}>
+            <Icon name="x" size={13} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="kbd-btn hide-mobile"
+            title={ts('commandPaletteJumpToSession')}
+            onClick={onOpenPalette}
+          >
+            {modKey === '⌘' ? '⌘K' : `${modKey}+K`}
+          </button>
+        )}
+      </div>
+
+      <div className="side-status-seg" role="tablist" aria-label={ts('filterStatusAria')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={statusTab === 'all'}
+          className={statusTab === 'all' ? 'active' : ''}
+          onClick={() => setStatusTab('all')}
+        >
+          <span>{ts('statusAll')}</span>
+          <span className="seg-cnt">{allItems.length}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={statusTab === 'running'}
+          className={statusTab === 'running' ? 'active' : ''}
+          onClick={() => setStatusTab('running')}
+        >
+          <span>{ts('statusRunning')}</span>
+          <span className="seg-cnt">{runningCount}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={statusTab === 'pending'}
+          className={statusTab === 'pending' ? 'active' : ''}
+          onClick={() => setStatusTab('pending')}
+        >
+          <span>{ts('statusPending')}</span>
+          <span className="seg-cnt">{pendingCount}</span>
+        </button>
+      </div>
+
+      <div className="hosts-scroll">
+        {shown.map(({ hostId, hostName, bot }) => (
+          <BotBlock
+            key={`${hostId}/${bot.config.id}`}
+            b={bot}
+            src={hostId}
+            hostLabel={hostId !== 'local' ? hostName : undefined}
+            filter={filter}
+          />
+        ))}
+        {!q && statusTab === 'all' && allItems.length === 0 && loadedHosts.length > 0 && failedHosts.length === 0 && (
+          <div className="muted small pad-x">{t('noBotsYet')}</div>
+        )}
+        {(q || statusTab !== 'all') && shown.length === 0 && (
+          <div className="muted small pad-x">{ts('noMatchingSessions')}</div>
+        )}
+        {!q &&
+          failedHosts.length > 0 &&
+          failedHosts.map((hid) => (
+            <div key={hid} className="muted small pad-x">
+              {orderedHosts.length > 1 ? `${hostNameOf(hid)}: ` : ''}
+              {t('desktopUnreachable', { error: byHost[hid]?.error ?? '' })}{' '}
+              <button type="button" className="link-btn small" onClick={() => refreshBots(hid)}>
+                {t('refresh')}
+              </button>
+            </div>
+          ))}
+      </div>
+    </>
+  );
+}

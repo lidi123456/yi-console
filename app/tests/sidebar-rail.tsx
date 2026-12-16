@@ -1,0 +1,271 @@
+// Browser E2E fixture mounting the real Sidebar, Home, QuotaDialogHost, AccountManagerHost, and Overlays.
+import { createRoot } from 'react-dom/client';
+import '@fontsource-variable/inter';
+import { Sidebar } from '../src/components/Sidebar';
+import { Home } from '../src/components/Home';
+import { Overlays } from '../src/components/Overlay';
+import { AccountManagerHost } from '../src/components/AccountManagerModal';
+import { QuotaDialogHost, SessionTriageBar, openQuotaDialog } from '../src/homeQuick';
+import { setLangPref, useLang } from '../src/i18n';
+import { setNotesFocusRail } from '../src/notes';
+import { markSeen, markUnread, seedSideChatBaseline } from '../src/overview';
+import { navigate, replaceView, setState, useStore, type HostEntry } from '../src/store';
+import { setTheme } from '../src/theme';
+import type { SessionInfo, ToolInfo, Usage } from '../src/types';
+import '../src/styles.css';
+
+const q = new URLSearchParams(location.search);
+setTheme(q.get('theme') === 'light' ? 'light' : 'dark');
+setLangPref(q.get('lang') === 'en' ? 'en' : 'zh');
+localStorage.removeItem('side-drawer-collapsed');
+
+const NOW = Date.now();
+const ZERO_USAGE: Usage = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  costUsd: 0,
+  credits: 0,
+};
+
+const toolsLocal: ToolInfo[] = [
+  { kind: 'claude', available: true, path: '/usr/bin/claude', version: '2.1.3', structured: true, accountCount: 2, activeAccountLabel: 'work@example.com' },
+  { kind: 'codex', available: true, path: '/usr/bin/codex', version: '0.160.1', structured: true, accountCount: 1, activeAccountLabel: 'dev@example.com' },
+  { kind: 'antigravity', available: true, path: '/usr/bin/agy', version: '0.9.12', structured: true, accountCount: 1, activeAccountLabel: 'me@example.com' },
+  { kind: 'cursor', available: true, path: '/usr/bin/cursor-agent', version: '1.4.2', structured: true },
+  { kind: 'shell', available: true, path: '/bin/zsh', version: '5.9', structured: false },
+];
+
+const hosts: HostEntry[] = [
+  {
+    config: { id: 'local', name: 'Local', kind: 'local', autoConnect: true, installService: true, relayShare: true },
+    status: { status: 'connected', hello: { hostName: 'Local', os: 'linux', arch: 'x86_64', daemonVersion: '0.11.0', tools: toolsLocal } },
+  },
+  {
+    config: {
+      id: 'gpu',
+      name: 'prod-gpu-01',
+      kind: 'ssh',
+      ssh: { host: '10.0.2.15', port: 22, user: 'root', auth: 'agent', keyPath: '', keyText: '', passphrase: '', password: '', jumpHostId: '' },
+      autoConnect: true,
+      installService: true,
+      relayShare: true,
+    },
+    status: { status: 'connected', hello: { hostName: 'prod-gpu-01', os: 'linux', arch: 'x86_64', daemonVersion: '0.11.0', tools: toolsLocal } },
+  },
+  {
+    config: { id: 'mac', name: 'mac-studio', kind: 'relay', autoConnect: true, installService: true, relayShare: true },
+    status: { status: 'connected', hello: { hostName: 'mac-studio', os: 'macos', arch: 'aarch64', daemonVersion: '0.11.0', tools: toolsLocal } },
+  },
+  {
+    config: { id: 'dev', name: 'dev-box', kind: 'ssh', autoConnect: false, installService: true, relayShare: true },
+    status: { status: 'disconnected' },
+  },
+];
+
+const localSessions: SessionInfo[] = [
+  {
+    id: 'l-attn',
+    tool: 'cursor',
+    mode: 'structured',
+    cwd: '/data/git/yi-console',
+    title: 'Fix WebSocket reconnect',
+    status: 'waiting-permission',
+    externalId: 'e1',
+    createdAt: NOW - 600_000,
+    updatedAt: NOW - 30_000,
+    lastSeq: 10,
+    pendingPermissions: 1,
+    usage: { ...ZERO_USAGE },
+  },
+  {
+    id: 'l-run',
+    tool: 'antigravity',
+    mode: 'structured',
+    cwd: '/data/git/yi-console/.wt/sidebar-rail',
+    title: 'Sidebar rail redesign',
+    status: 'running',
+    externalId: 'e2',
+    createdAt: NOW - 400_000,
+    updatedAt: NOW - 15_000,
+    lastSeq: 12,
+    pendingPermissions: 0,
+    usage: { ...ZERO_USAGE },
+    worktree: { repoRoot: '/data/git/yi-console', branch: 'feat/sidebar-rail' },
+  },
+  {
+    id: 'l-rev',
+    tool: 'codex',
+    mode: 'structured',
+    cwd: '/data/git/yi-console/.wt/sidebar-rail',
+    title: 'CSS token dark parity audit',
+    status: 'idle',
+    externalId: 'e3',
+    createdAt: NOW - 800_000,
+    updatedAt: NOW - 120_000,
+    lastSeq: 16,
+    pendingPermissions: 0,
+    turn: { startedAt: NOW - 180_000, endedAt: NOW - 120_000, filesChanged: 2 },
+    usage: { ...ZERO_USAGE },
+    worktree: { repoRoot: '/data/git/yi-console', branch: 'feat/sidebar-rail' },
+  },
+  {
+    id: 'l-idle',
+    tool: 'claude',
+    mode: 'structured',
+    cwd: '/data/git/api-gateway',
+    title: 'Rate limiter load tests',
+    status: 'idle',
+    externalId: 'e4',
+    createdAt: NOW - 3600_000,
+    updatedAt: NOW - 1800_000,
+    lastSeq: 8,
+    pendingPermissions: 0,
+    turn: { startedAt: NOW - 1900_000, endedAt: NOW - 1800_000, filesChanged: 1 },
+    usage: { ...ZERO_USAGE },
+  },
+];
+
+const gpuSessions: SessionInfo[] = [
+  {
+    id: 'g-attn',
+    tool: 'codex',
+    mode: 'structured',
+    cwd: '/srv/llm-trainer/.wt/fa3',
+    title: 'Eval benchmark harness',
+    status: 'waiting-permission',
+    externalId: 'g1',
+    createdAt: NOW - 500_000,
+    updatedAt: NOW - 10_000,
+    lastSeq: 14,
+    pendingPermissions: 2,
+    usage: { ...ZERO_USAGE },
+    worktree: { repoRoot: '/srv/llm-trainer', branch: 'perf/fa3-kernel' },
+  },
+  {
+    id: 'g-run',
+    tool: 'claude',
+    mode: 'structured',
+    cwd: '/srv/llm-trainer/.wt/fa3',
+    title: 'FlashAttention kernel opt',
+    status: 'running',
+    externalId: 'g2',
+    createdAt: NOW - 450_000,
+    updatedAt: NOW - 20_000,
+    lastSeq: 20,
+    pendingPermissions: 0,
+    usage: { ...ZERO_USAGE },
+    worktree: { repoRoot: '/srv/llm-trainer', branch: 'perf/fa3-kernel' },
+  },
+  {
+    id: 'g-term',
+    tool: 'shell',
+    mode: 'terminal',
+    cwd: '/srv/infra-scripts',
+    title: 'nvidia-smi monitor',
+    status: 'running',
+    externalId: 'g3',
+    createdAt: NOW - 700_000,
+    updatedAt: NOW - 300_000,
+    lastSeq: 3,
+    pendingPermissions: 0,
+    usage: { ...ZERO_USAGE },
+  },
+];
+
+const macSessions: SessionInfo[] = [
+  {
+    id: 'm-idle',
+    tool: 'claude',
+    mode: 'structured',
+    cwd: '/Users/dev/ios-app',
+    title: 'Tauri iOS signing setup',
+    status: 'idle',
+    externalId: 'm1',
+    createdAt: NOW - 7200_000,
+    updatedAt: NOW - 3600_000,
+    lastSeq: 9,
+    pendingPermissions: 0,
+    turn: { startedAt: NOW - 3700_000, endedAt: NOW - 3600_000, filesChanged: 1 },
+    usage: { ...ZERO_USAGE },
+  },
+];
+
+seedSideChatBaseline('local', localSessions);
+seedSideChatBaseline('gpu', gpuSessions);
+markUnread('local', 'l-rev', NOW - 120_000);
+markSeen([
+  { hostId: 'local', sessionId: 'l-idle', endedAt: NOW - 1800_000 },
+  { hostId: 'mac', sessionId: 'm-idle', endedAt: NOW - 3600_000 },
+]);
+
+const coldStart = q.has('coldStart');
+const initialSessions = { local: localSessions, gpu: gpuSessions, mac: macSessions, dev: [] };
+
+if (coldStart) {
+  setState({ hosts: [], sessions: {}, view: { kind: 'new' } });
+} else {
+  setState({
+    hosts,
+    sessions: initialSessions,
+  });
+  navigate({ kind: 'home' });
+}
+
+Object.assign(window, {
+  __RAIL_TEST__: {
+    hosts,
+    sessions: initialSessions,
+    setState,
+    navigate,
+    replaceView,
+    setNotesFocusRail,
+    openQuotaDialog,
+  },
+});
+
+function Harness() {
+  useLang();
+  const view = useStore((s) => s.view);
+  const sessions = useStore((s) => s.sessions);
+  const activeSession =
+    view.kind === 'session' ? sessions[view.hostId]?.find((x) => x.id === view.sessionId) : undefined;
+  return (
+    <div className="app" style={{ height: '100vh' }}>
+      <div className="app-body">
+        <Sidebar />
+        <main className="main">
+          <div className="mobile-bar">
+            <button className="icon-btn" onClick={() => setState({ sidebarOpen: true })} aria-label="Menu">
+              ☰
+            </button>
+            <span className="mobile-title">Yi Console</span>
+          </div>
+          <div className={`main-body view-${view.kind}`}>
+            {view.kind === 'home' ? (
+              <Home />
+            ) : (
+              <div className="session-view" style={{ height: '100%' }}>
+                {view.kind === 'session' && activeSession && (
+                  <SessionTriageBar hostId={view.hostId} sessionId={view.sessionId} info={activeSession} />
+                )}
+                <div style={{ padding: 28 }}>
+                  <h2 style={{ margin: '0 0 8px', fontSize: 16 }}>
+                    {view.kind === 'session' ? `Session: ${view.hostId}/${view.sessionId}` : `View: ${view.kind}`}
+                  </h2>
+                  <p className="muted small">Triaging session inside Option A Home Inbox keeps left triage list active.</p>
+                </div>
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+      <AccountManagerHost />
+      <QuotaDialogHost />
+      <Overlays />
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')!).render(<Harness />);

@@ -1,6 +1,6 @@
 /* ======================================================================
-   Shell look: one vertical gradient painted on .app (--shell-gradient, olive-yellow to
-   grey-blue in light, olive to navy in dark), transparent title bar and sidebar over it, the main panel as an inset
+   Shell look: subtle cool-neutral vertical gradient painted once on .app (--shell-gradient),
+   transparent title bar and sidebar over it, the main panel as an inset
    rounded card with a faint edge. Placed last so it wins
    over the scattered settings above; sidebar-only rules stay in the "Sidebar" section
    ====================================================================== */
