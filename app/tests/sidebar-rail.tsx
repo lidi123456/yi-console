@@ -10,8 +10,9 @@ import { dropHostBots, refreshBots } from '../src/bots';
 import { setLangPref, useLang } from '../src/i18n';
 import { markSeen, markUnread, seedSideChatBaseline } from '../src/overview';
 import { navigate, replaceView, setState, useStore, type HostEntry } from '../src/store';
+import { EMPTY_SIDEBAR_ORDER, applyOptimisticScopeOrder, normalizeSidebarOrder } from '../src/sidebarOrder';
 import { setTheme } from '../src/theme';
-import type { SessionInfo, ToolInfo, Usage } from '../src/types';
+import type { SessionInfo, SidebarOrder, SidebarOrderSetParams, ToolInfo, Usage } from '../src/types';
 import '../src/styles.css';
 
 const q = new URLSearchParams(location.search);
@@ -205,6 +206,7 @@ const coldStart = q.has('coldStart');
 const initialSessions = { local: localSessions, gpu: gpuSessions, mac: macSessions, dev: [] };
 
 let mockBotsByHost: Record<string, unknown[]> = {};
+const mockSidebarOrders: Record<string, SidebarOrder> = {};
 
 class FixtureSocket {
   readyState = 0;
@@ -220,7 +222,7 @@ class FixtureSocket {
     const req = JSON.parse(raw);
     let result: unknown = null;
     if (req.cmd === 'rpc') {
-      const { hostId, method } = req.args;
+      const { hostId, method, params } = req.args;
       if (method === 'bots.list') {
         if (hostId in mockBotsByHost) {
           result = { bots: mockBotsByHost[hostId], gateway: { running: true, port: 19800, connectors: [] } };
@@ -230,6 +232,42 @@ class FixtureSocket {
           });
           return;
         }
+      } else if (method === 'sidebar.order.get') {
+        result = mockSidebarOrders[hostId] ?? EMPTY_SIDEBAR_ORDER;
+      } else if (method === 'sidebar.order.set') {
+        const cur = mockSidebarOrders[hostId] ?? EMPTY_SIDEBAR_ORDER;
+        const p = (params ?? {}) as SidebarOrderSetParams;
+        if (typeof p.expectedRev === 'number' && p.expectedRev !== cur.rev) {
+          setTimeout(() => {
+            this.onmessage?.({
+              data: JSON.stringify({
+                id: req.id,
+                error: 'Sidebar order changed on another device',
+                errorCode: -32001,
+                errorDetail: { key: 'sidebar.orderConflict' },
+              }),
+            });
+          });
+          return;
+        }
+        const next = normalizeSidebarOrder(applyOptimisticScopeOrder(cur, p));
+        next.rev = cur.rev + 1;
+        mockSidebarOrders[hostId] = next;
+        result = next;
+      } else if (method === 'session.pin') {
+        const sid = params?.sessionId;
+        const pinned = Boolean(params?.pinned);
+        setState((s) => ({
+          sessions: {
+            ...s.sessions,
+            [hostId]: (s.sessions[hostId] ?? []).map((x) => (x.id === sid ? { ...x, pinned } : x)),
+          },
+        }));
+        if (!pinned && mockSidebarOrders[hostId]) {
+          const cur = mockSidebarOrders[hostId];
+          mockSidebarOrders[hostId] = { ...cur, rev: cur.rev + 1, pinned: cur.pinned.filter((x) => x !== sid) };
+        }
+        result = null;
       } else if (method === 'agents.quotas' || method === 'tools.quotas') {
         result = { tools: [] };
       } else if (method === 'stats.usage') {

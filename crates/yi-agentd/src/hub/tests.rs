@@ -8628,6 +8628,167 @@ fn strip_cfg_test_items(src: &str) -> String {
 
 /// Static architecture invariant guard: non-test `hub/` source files must never branch on or import concrete AI agents.
 #[test]
+fn sidebar_order_persists_scopes_enforces_rev_and_preserves_pinned_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(dir.path().join("base"), dir.path().join("home")));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
+    let mut bus = hub.bus.subscribe();
+
+    // Seed three sessions in /repo/a, one in a Windows path with non-ASCII uppercase letters, one browser session, and one side chat.
+    let _rx1 = live(&hub, "s1", SessionMode::Structured, SessionStatus::Idle, 100);
+    let _rx2 = live(&hub, "s2", SessionMode::Structured, SessionStatus::Idle, 200);
+    let _rx3 = live(&hub, "s3", SessionMode::Structured, SessionStatus::Idle, 300);
+    let _rx4 = live(&hub, "sb1", SessionMode::Structured, SessionStatus::Idle, 400);
+    let _rx5 = live(&hub, "web1", SessionMode::Structured, SessionStatus::Idle, 500);
+    let _rx6 = live(&hub, "side1", SessionMode::Structured, SessionStatus::Idle, 600);
+    for (id, cwd, tool, side_parent) in [
+        ("s1", "/repo/a", ToolKind::Kiro, None),
+        ("s2", "/repo/a/", ToolKind::Kiro, None),
+        ("s3", "/repo/a", ToolKind::Kiro, None),
+        ("sb1", r"C:\Work\Café\Übung\", ToolKind::Kiro, None),
+        ("web1", "/repo/a", ToolKind::Browser, None),
+        ("side1", "/repo/a", ToolKind::Kiro, Some("s1")),
+    ] {
+        let rt = hub.get(id).unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.cwd = cwd.into();
+        info.tool = tool;
+        if let Some(pid) = side_parent {
+            info.parent_id = Some(pid.into());
+            info.side_chat = true;
+        }
+        hub.store.save_session(&info).unwrap();
+    }
+
+    let initial = hub.get_sidebar_order().unwrap();
+    assert_eq!(initial, SidebarOrder::default());
+
+    // Set directory order using full Unicode lowercase (matching JS `toLowerCase()`): non-ASCII uppercase Windows path must match `live_dirs` without being pruned.
+    let o1 = hub
+        .set_sidebar_order(SidebarOrderSetParams {
+            scope: SidebarOrderScope::Dirs,
+            dir: None,
+            ids: Some(vec!["c:/work/café/übung".into(), "/repo/a/".into(), "/repo/missing".into()]),
+            order: None,
+            reset: false,
+            expected_rev: Some(0),
+        })
+        .unwrap();
+    assert_eq!(o1.rev, 1);
+    assert_eq!(o1.dirs, vec!["c:/work/café/übung", "/repo/a"]);
+
+    // Stale expected_rev must be rejected with CONFLICT without mutating stored state.
+    let conflict = hub
+        .set_sidebar_order(SidebarOrderSetParams {
+            scope: SidebarOrderScope::Dir,
+            dir: Some("/repo/a".into()),
+            ids: Some(vec!["s3".into(), "s1".into(), "s2".into()]),
+            order: None,
+            reset: false,
+            expected_rev: Some(0),
+        })
+        .unwrap_err();
+    let app_err = conflict.downcast_ref::<AppError>().expect("expected AppError");
+    assert_eq!(app_err.code, error_codes::CONFLICT);
+    assert_eq!(app_err.detail.as_ref().map(|d| d.key.as_str()), Some("sidebar.orderConflict"));
+
+    // Save /repo/a order with matching rev.
+    let o2 = hub
+        .set_sidebar_order(SidebarOrderSetParams {
+            scope: SidebarOrderScope::Dir,
+            dir: Some("/repo/a/".into()),
+            ids: Some(vec!["s3".into(), "s1".into(), "s2".into(), "side1".into(), "deleted-id".into()]),
+            order: None,
+            reset: false,
+            expected_rev: Some(1),
+        })
+        .unwrap();
+    assert_eq!(o2.rev, 2);
+    assert_eq!(o2.groups.get("/repo/a"), Some(&vec!["s3".into(), "s1".into(), "s2".into()]));
+
+    // Pin s1 and s2, reorder pinned, and verify s1/s2 remain in groups["/repo/a"]!
+    hub.pin("s1", true).unwrap();
+    hub.pin("s2", true).unwrap();
+    let o3 = hub
+        .set_sidebar_order(SidebarOrderSetParams {
+            scope: SidebarOrderScope::Pinned,
+            dir: None,
+            ids: Some(vec!["s2".into(), "s1".into(), "s3".into()]),
+            order: None,
+            reset: false,
+            expected_rev: Some(2),
+        })
+        .unwrap();
+    assert_eq!(o3.rev, 3);
+    assert_eq!(o3.pinned, vec!["s2", "s1"]);
+    assert_eq!(
+        o3.groups.get("/repo/a"),
+        Some(&vec!["s3".into(), "s1".into(), "s2".into()]),
+        "pinned sessions must keep their original directory slots"
+    );
+
+    // Unpinning s1 removes s1 from order.pinned (so re-pinning lands at top) while preserving groups["/repo/a"].
+    hub.pin("s1", false).unwrap();
+    let after_unpin = hub.get_sidebar_order().unwrap();
+    assert_eq!(after_unpin.rev, 4);
+    assert_eq!(after_unpin.pinned, vec!["s2"]);
+    assert_eq!(after_unpin.groups.get("/repo/a"), Some(&vec!["s3".into(), "s1".into(), "s2".into()]));
+
+    // Resetting single directory only clears that directory, preserving dirs & pinned.
+    let o5 = hub
+        .set_sidebar_order(SidebarOrderSetParams {
+            scope: SidebarOrderScope::Dir,
+            dir: Some("/repo/a".into()),
+            ids: None,
+            order: None,
+            reset: true,
+            expected_rev: Some(4),
+        })
+        .unwrap();
+    assert_eq!(o5.rev, 5);
+    assert!(!o5.groups.contains_key("/repo/a"));
+    assert_eq!(o5.dirs, vec!["c:/work/café/übung", "/repo/a"]);
+    assert_eq!(o5.pinned, vec!["s2"]);
+
+    // Saving per-dir session order for a non-ASCII uppercase Windows path must preserve the normalized key.
+    let o5b = hub
+        .set_sidebar_order(SidebarOrderSetParams {
+            scope: SidebarOrderScope::Dir,
+            dir: Some("c:/work/café/übung".into()),
+            ids: Some(vec!["sb1".into()]),
+            order: None,
+            reset: false,
+            expected_rev: Some(5),
+        })
+        .unwrap();
+    assert_eq!(o5b.rev, 6);
+    assert_eq!(o5b.groups.get("c:/work/café/übung"), Some(&vec!["sb1".into()]));
+
+    // Verify broadcast events were emitted.
+    let mut saw_order_broadcast = 0usize;
+    while let Ok(ev) = bus.try_recv() {
+        if ev.method == methods::EV_SIDEBAR_ORDER_UPDATED {
+            saw_order_broadcast += 1;
+        }
+    }
+    assert!(saw_order_broadcast >= 4, "expected EV_SIDEBAR_ORDER_UPDATED broadcasts, saw {saw_order_broadcast}");
+
+    // Reset all clears everything and bumps rev.
+    let o6 = hub
+        .set_sidebar_order(SidebarOrderSetParams {
+            scope: SidebarOrderScope::All,
+            dir: None,
+            ids: None,
+            order: None,
+            reset: true,
+            expected_rev: Some(6),
+        })
+        .unwrap();
+    assert_eq!(o6.rev, 7);
+    assert!(o6.pinned.is_empty() && o6.dirs.is_empty() && o6.browsers.is_empty() && o6.groups.is_empty());
+}
+
+#[test]
 fn hub_contains_zero_concrete_ai_agent_branches() {
     let hub_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hub");
     let forbidden = [

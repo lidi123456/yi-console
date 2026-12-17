@@ -482,6 +482,189 @@ try {
     await shot(mob, 'rail-6-mobile-drawer-dark');
     await mob.close();
 
+    // 4. Custom sidebar ordering & direct drag-and-drop (no grip handle, workspace-scoped, immune to updatedAt)
+    const ord = await browser.newPage({ viewport: { width: 1360, height: 840 }, deviceScaleFactor: 1.5 });
+    ord.on('pageerror', (e) => errors.push(`order pageerror: ${e.message}`));
+    await ord.goto(`${BASE}?theme=dark`, { waitUntil: 'networkidle' });
+    await ord.locator('.nav-rail-btn.is-host', { hasText: '本' }).click();
+    await ord.waitForSelector('.dir-group');
+
+    const getDirNames = () =>
+      ord.locator('.dir-group:not(.web-group) .project-toggle .truncate').allTextContents();
+    const getYiItems = () =>
+      ord
+        .locator('.dir-group', { hasText: 'yi-console' })
+        .locator('.session-row .session-title')
+        .allTextContents();
+
+    // Default dir order uses min(createdAt) DESC: yi-console (min NOW-800s) before api-gateway (min NOW-3600s)
+    // Default session order in yi-console uses createdAt DESC: wt-group [Sidebar rail redesign (NOW-400s), CSS token dark parity audit (NOW-800s)] before Fix WebSocket reconnect (NOW-600s)
+    assert.deepEqual(await getDirNames(), ['yi-console', 'api-gateway'], 'default dir order follows min(createdAt) DESC');
+    assert.deepEqual(
+      await getYiItems(),
+      ['Sidebar rail redesign', 'CSS token dark parity audit', 'Fix WebSocket reconnect'],
+      'default session order follows createdAt DESC with wt-group at topmost member',
+    );
+
+    // Activity spike on api-gateway and Fix WebSocket reconnect must NOT move directories or sessions in project layout
+    await ord.evaluate(() => {
+      const t = window.__RAIL_TEST__;
+      const bump = Date.now() + 50_000;
+      t.setState({
+        sessions: {
+          ...t.sessions,
+          local: t.sessions.local.map((s) =>
+            s.id === 'l-idle' || s.id === 'l-attn' ? { ...s, updatedAt: bump } : s,
+          ),
+        },
+      });
+    });
+    await ord.waitForTimeout(150);
+    assert.deepEqual(await getDirNames(), ['yi-console', 'api-gateway'], 'activity update must not jump directory order');
+    assert.deepEqual(
+      await getYiItems(),
+      ['Sidebar rail redesign', 'CSS token dark parity audit', 'Fix WebSocket reconnect'],
+      'activity update must not jump session order in project layout',
+    );
+
+    async function html5Drag(srcLocator, dstLocator, pos = 'before') {
+      const srcBox = await srcLocator.boundingBox();
+      const dstBox = await dstLocator.boundingBox();
+      assert.ok(srcBox && dstBox, 'drag elements must have bounding boxes');
+      const clientY = pos === 'before' ? dstBox.y + 4 : dstBox.y + dstBox.height - 4;
+      const clientX = dstBox.x + dstBox.width / 2;
+      await srcLocator.evaluate((el) => {
+        const dt = new DataTransfer();
+        window.__TEST_DT__ = dt;
+        el.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      });
+      await dstLocator.evaluate(
+        (el, { cx, cy }) => {
+          const dt = window.__TEST_DT__;
+          el.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: cx, clientY: cy }));
+          el.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: cx, clientY: cy }));
+        },
+        { cx: clientX, cy: clientY },
+      );
+      await srcLocator.evaluate((el) => {
+        const dt = window.__TEST_DT__;
+        el.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        delete window.__TEST_DT__;
+      });
+      await ord.waitForTimeout(120);
+    }
+
+    // Drag Fix WebSocket reconnect directly before the worktree card inside yi-console (no grip handle)
+    const yiDir = ord.locator('.dir-group', { hasText: 'yi-console' });
+    const apiDir = ord.locator('.dir-group', { hasText: 'api-gateway' });
+    await html5Drag(
+      yiDir.locator('.session-row', { hasText: 'Fix WebSocket reconnect' }),
+      yiDir.locator('.wt-group'),
+      'before',
+    );
+    assert.deepEqual(
+      await getYiItems(),
+      ['Fix WebSocket reconnect', 'Sidebar rail redesign', 'CSS token dark parity audit'],
+      'dragging session row before wt-group reorders them inside directory',
+    );
+
+    // Drag inside wt-group: swap CSS token dark parity audit before Sidebar rail redesign
+    await html5Drag(
+      yiDir.locator('.wt-group .session-row', { hasText: 'CSS token dark parity audit' }),
+      yiDir.locator('.wt-group .session-row', { hasText: 'Sidebar rail redesign' }),
+      'before',
+    );
+    assert.deepEqual(
+      await getYiItems(),
+      ['Fix WebSocket reconnect', 'CSS token dark parity audit', 'Sidebar rail redesign'],
+      'dragging inside wt-group reorders branch members without moving card',
+    );
+
+    // Cross-directory drag (yi-console session onto api-gateway session) must be rejected
+    await html5Drag(
+      yiDir.locator('.session-row', { hasText: 'Fix WebSocket reconnect' }),
+      apiDir.locator('.session-row', { hasText: 'Rate limiter load tests' }),
+      'before',
+    );
+    assert.deepEqual(
+      await getYiItems(),
+      ['Fix WebSocket reconnect', 'CSS token dark parity audit', 'Sidebar rail redesign'],
+      'cross-directory drop must be ignored and keep workspace order intact',
+    );
+
+    // Drag directory header api-gateway before yi-console
+    await html5Drag(apiDir.locator('.project-toggle'), yiDir, 'before');
+    assert.deepEqual(await getDirNames(), ['api-gateway', 'yi-console'], 'dragging directory header reorders directories');
+    await shot(ord, 'rail-11-custom-order-dark');
+
+    // Switch to Time (Recent) layout: unpinned rows must NOT be draggable, while Pinned rows remain draggable across views
+    await yiDir.locator('.session-row-wrap', { hasText: 'Fix WebSocket reconnect' }).hover();
+    await yiDir.locator('.session-row-wrap', { hasText: 'Fix WebSocket reconnect' }).locator('.row-act').first().click();
+    await ord.waitForTimeout(100);
+    await apiDir.locator('.session-row-wrap', { hasText: 'Rate limiter load tests' }).hover();
+    await apiDir.locator('.session-row-wrap', { hasText: 'Rate limiter load tests' }).locator('.row-act').first().click();
+    await ord.waitForTimeout(100);
+    await ord.locator('.scope-acts button[title*="按时间"]').click();
+    await ord.waitForTimeout(120);
+    const pinnedRows = ord.locator('.project', { hasText: '置顶' }).first().locator('.session-row');
+    assert.equal(await pinnedRows.count(), 2, 'Pinned section shows both pinned sessions in time layout');
+    assert.equal(await pinnedRows.first().getAttribute('draggable'), 'true', 'Pinned rows remain draggable in time layout');
+    const recentRows = ord.locator('.project', { hasText: '最近' }).first().locator('.session-row');
+    assert.equal(await recentRows.first().getAttribute('draggable'), null, 'Unpinned rows in time layout must not be draggable');
+
+    // Switch back to By Directory (Fixed) and reset all order via Host More menu
+    await ord.locator('.scope-acts button[title*="按目录"]').click();
+    await ord.waitForTimeout(120);
+    await ord.locator('.scope-acts button[title="更多"]').click();
+    await ord.locator('.ctx-menu button', { hasText: '恢复按创建时间排序' }).click();
+    await ord.waitForTimeout(150);
+    // Unpin both so directories show all sessions cleanly in reset creation order
+    for (const title of ['Fix WebSocket reconnect', 'Rate limiter load tests']) {
+      const wrap = ord.locator('.session-row-wrap', { hasText: title }).first();
+      await wrap.hover();
+      await wrap.locator('.row-act.on').click();
+      await ord.waitForTimeout(80);
+    }
+    assert.deepEqual(await getDirNames(), ['yi-console', 'api-gateway'], 'reset restores directory creation order');
+    assert.deepEqual(
+      await getYiItems(),
+      ['Sidebar rail redesign', 'CSS token dark parity audit', 'Fix WebSocket reconnect'],
+      'reset restores session creation order',
+    );
+
+    // ri-6: draggable sidebar elements use non-<button> role="button" containers with -webkit-user-drag for Firefox/WebKit compatibility
+    const rowTagAndDrag = await yiDir
+      .locator('.session-row')
+      .first()
+      .evaluate((el) => ({
+        tag: el.tagName,
+        role: el.getAttribute('role'),
+        draggable: el.getAttribute('draggable'),
+        webkitDrag: getComputedStyle(el).getPropertyValue('-webkit-user-drag'),
+      }));
+    assert.equal(rowTagAndDrag.tag, 'DIV', 'ri-6: draggable session row must not be a native <button>');
+    assert.equal(rowTagAndDrag.role, 'button', 'ri-6: draggable session row keeps button accessibility role');
+    assert.equal(rowTagAndDrag.draggable, 'true', 'ri-6: connected session row is draggable');
+    assert.equal(rowTagAndDrag.webkitDrag, 'element', 'ri-6: draggable session row sets -webkit-user-drag: element');
+
+    const dirTag = await yiDir.locator('.project-toggle').evaluate((el) => el.tagName);
+    const wtTag = await yiDir.locator('.wt-group-toggle').evaluate((el) => el.tagName);
+    assert.equal(dirTag, 'DIV', 'ri-6: draggable directory header must not be a native <button>');
+    assert.equal(wtTag, 'DIV', 'ri-6: draggable worktree header must not be a native <button>');
+
+    // ri-5: disconnecting the host disables dragging across rows and directories
+    await ord.evaluate(() => {
+      const t = window.__RAIL_TEST__;
+      t.setState({
+        hosts: t.hosts.map((h) => (h.config.id === 'local' ? { ...h, status: { status: 'disconnected' } } : h)),
+      });
+    });
+    await ord.waitForTimeout(120);
+    assert.equal(await yiDir.locator('.session-row').first().getAttribute('draggable'), null, 'ri-5: disconnected host disables session dragging');
+    assert.equal(await yiDir.locator('.project-toggle').getAttribute('draggable'), null, 'ri-5: disconnected host disables directory dragging');
+    assert.equal(await yiDir.locator('.wt-group-toggle').getAttribute('draggable'), null, 'ri-5: disconnected host disables worktree dragging');
+    await ord.close();
+
     assert.equal(errors.length, 0, `Errors:\n${errors.join('\n')}`);
     console.error('SIDEBAR_RAIL_E2E_PASSED');
   } finally {

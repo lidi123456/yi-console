@@ -1060,6 +1060,11 @@
   "settings": {
     "unknownLang": "未知的语言：{{lang}}"
   },
+  "sidebar": {
+    "invalidOrderDir": "调整目录内会话顺序时缺少目录路径",
+    "invalidOrderPayload": "无效的侧边栏排序请求",
+    "orderConflict": "侧边栏顺序已在其他设备上更新，已刷新为最新顺序"
+  },
   "ssh": {
     "authFailed": "认证失败（用户 {{user}}，方式 {{method}}）",
     "authTimeout": "SSH 认证 {{host}}:{{port}} 超时",

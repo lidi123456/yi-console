@@ -686,6 +686,7 @@ where
                         | methods::REVIEW_START
                         | methods::REVIEW_FINDING_RESOLVE
                         | methods::SETTINGS_SET
+                        | methods::SIDEBAR_ORDER_SET
                         | methods::ACP_TEST
                         | methods::AGENTS_CUSTOM_TEST
                         | methods::DAEMON_SHUTDOWN
@@ -2094,6 +2095,17 @@ async fn dispatch_inner(
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || hub2.pin(&sid, pinned)).await??;
             Value::Null
+        }
+        SIDEBAR_ORDER_GET => {
+            let hub2 = hub.clone();
+            let order = tokio::task::spawn_blocking(move || hub2.get_sidebar_order()).await??;
+            serde_json::to_value(order)?
+        }
+        SIDEBAR_ORDER_SET => {
+            let params: SidebarOrderSetParams = serde_json::from_value(p)?;
+            let hub2 = hub.clone();
+            let order = tokio::task::spawn_blocking(move || hub2.set_sidebar_order(params)).await??;
+            serde_json::to_value(order)?
         }
         SEARCH_MESSAGES => {
             let q = s(&p, "query")?.trim().to_string();

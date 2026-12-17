@@ -45,6 +45,35 @@ pub(super) fn live_id_matches(live_id: &str, final_id: &str) -> bool {
             && final_id.as_bytes()[live_id.len()] == b':')
 }
 
+/// Normalize a workspace directory path consistently with frontend `normDirKey`
+/// (`\` -> `/`, trailing `/` stripped except bare `/`, Windows drive paths lowercased with full Unicode semantics).
+pub(crate) fn norm_dir_key(p: &str) -> String {
+    let replaced = p.trim().replace('\\', "/");
+    let trimmed = replaced.trim_end_matches('/');
+    let base = if trimmed.is_empty() && replaced.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    };
+    let bytes = base.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        base.to_lowercase()
+    } else {
+        base.to_string()
+    }
+}
+
+/// Canonical project directory key for grouping a host session (resolves managed worktrees back to `repo_root`).
+pub(crate) fn session_project_dir_key(info: &SessionInfo) -> String {
+    let raw = info
+        .worktree
+        .as_ref()
+        .map(|w| w.repo_root.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(info.cwd.as_str());
+    norm_dir_key(raw)
+}
+
 /// Bounded in-memory tail sliding-window buffer for one live stream kind (assistant text or thinking).
 #[derive(Debug, Default)]
 pub(super) struct LiveBuffer {
@@ -687,6 +716,7 @@ pub struct Hub {
     pub bus: broadcast::Sender<Arc<Outbound>>,
     pub settings: RwLock<DaemonSettings>,
     settings_write: Mutex<()>,
+    sidebar_order_write: Mutex<()>,
     pub shutdown: tokio::sync::Notify,
     pub desktop: crate::computer_use::Desktop,
     /// The AI browser (`yi_browser`), one Chrome per session that turned it on
@@ -855,6 +885,7 @@ impl Hub {
             bus,
             settings: RwLock::new(settings),
             settings_write: Mutex::new(()),
+            sidebar_order_write: Mutex::new(()),
             shutdown: tokio::sync::Notify::new(),
             desktop: crate::computer_use::Desktop::new(),
             browsers: crate::browser::Browsers::new(),
@@ -922,6 +953,7 @@ impl Hub {
             bus,
             settings: RwLock::new(settings),
             settings_write: Mutex::new(()),
+            sidebar_order_write: Mutex::new(()),
             shutdown: tokio::sync::Notify::new(),
             desktop: crate::computer_use::Desktop::new(),
             browsers: crate::browser::Browsers::new(),
@@ -3554,7 +3586,235 @@ impl Hub {
             i.pinned = pinned;
             true
         })?;
+        // Remove unpinned sessions from the pinned order list so a later re-pin lands at the top,
+        // while keeping their slot in `groups` / `browsers` intact so unpinning restores their workspace position.
+        if !pinned {
+            let _guard = self.sidebar_order_write.lock().unwrap();
+            let mut cur = self.store.load_sidebar_order()?;
+            let before = cur.pinned.len();
+            cur.pinned.retain(|x| x != id);
+            if cur.pinned.len() != before {
+                cur.rev = cur.rev.saturating_add(1);
+                self.store.save_sidebar_order(&cur)?;
+                self.broadcast_sidebar_order(&cur);
+            }
+        }
         Ok(())
+    }
+
+    pub fn get_sidebar_order(&self) -> Result<SidebarOrder> {
+        self.store.load_sidebar_order()
+    }
+
+    pub fn set_sidebar_order(&self, params: SidebarOrderSetParams) -> Result<SidebarOrder> {
+        const MAX_IDS: usize = 5000;
+        let _guard = self.sidebar_order_write.lock().unwrap();
+        let mut cur = self.store.load_sidebar_order()?;
+        if let Some(exp) = params.expected_rev {
+            if exp != cur.rev {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "sidebar.orderConflict",
+                    format!("Sidebar order changed on another device (expected rev {exp}, current rev {})", cur.rev),
+                )
+                .param("expectedRev", exp)
+                .param("currentRev", cur.rev)
+                .into());
+            }
+        }
+
+        let dedup = |ids: Vec<String>| -> Vec<String> {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for raw in ids {
+                let id = raw.trim();
+                if id.is_empty() || !seen.insert(id.to_string()) {
+                    continue;
+                }
+                out.push(id.to_string());
+                if out.len() >= MAX_IDS {
+                    break;
+                }
+            }
+            out
+        };
+
+        let dedup_dirs = |dirs: Vec<String>| -> Vec<String> {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for raw in dirs {
+                let key = norm_dir_key(&raw);
+                if key.is_empty() || !seen.insert(key.clone()) {
+                    continue;
+                }
+                out.push(key);
+                if out.len() >= MAX_IDS {
+                    break;
+                }
+            }
+            out
+        };
+
+        match params.scope {
+            SidebarOrderScope::Pinned => {
+                if params.reset {
+                    cur.pinned.clear();
+                } else {
+                    let ids = params.ids.ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "sidebar.invalidOrderPayload",
+                            "Missing ids for pinned sidebar order update",
+                        )
+                    })?;
+                    cur.pinned = dedup(ids);
+                }
+            }
+            SidebarOrderScope::Dirs => {
+                if params.reset {
+                    cur.dirs.clear();
+                } else {
+                    let ids = params.ids.ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "sidebar.invalidOrderPayload",
+                            "Missing ids for directory sidebar order update",
+                        )
+                    })?;
+                    cur.dirs = dedup_dirs(ids);
+                }
+            }
+            SidebarOrderScope::Browsers => {
+                if params.reset {
+                    cur.browsers.clear();
+                } else {
+                    let ids = params.ids.ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "sidebar.invalidOrderPayload",
+                            "Missing ids for browser sidebar order update",
+                        )
+                    })?;
+                    cur.browsers = dedup(ids);
+                }
+            }
+            SidebarOrderScope::Dir => {
+                let raw_dir = params.dir.as_deref().unwrap_or("");
+                let key = norm_dir_key(raw_dir);
+                if key.is_empty() {
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "sidebar.invalidOrderDir",
+                        "Directory path is required for dir sidebar order update",
+                    )
+                    .into());
+                }
+                if params.reset {
+                    cur.groups.remove(&key);
+                } else {
+                    let ids = params.ids.ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "sidebar.invalidOrderPayload",
+                            "Missing ids for directory session order update",
+                        )
+                    })?;
+                    let cleaned = dedup(ids);
+                    if cleaned.is_empty() {
+                        cur.groups.remove(&key);
+                    } else {
+                        cur.groups.insert(key, cleaned);
+                    }
+                }
+            }
+            SidebarOrderScope::All => {
+                if params.reset {
+                    cur.pinned.clear();
+                    cur.dirs.clear();
+                    cur.browsers.clear();
+                    cur.groups.clear();
+                } else {
+                    let incoming = params.order.ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "sidebar.invalidOrderPayload",
+                            "Missing order payload for full sidebar order update",
+                        )
+                    })?;
+                    cur.pinned = dedup(incoming.pinned);
+                    cur.dirs = dedup_dirs(incoming.dirs);
+                    cur.browsers = dedup(incoming.browsers);
+                    cur.groups.clear();
+                    for (raw_dir, ids) in incoming.groups {
+                        let key = norm_dir_key(&raw_dir);
+                        if key.is_empty() {
+                            continue;
+                        }
+                        let cleaned = dedup(ids);
+                        if !cleaned.is_empty() {
+                            cur.groups.insert(key, cleaned);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Lazily prune deleted sessions and empty directories while preserving pinned sessions
+        // inside their original `groups[dir]` and `browsers` lists so unpinning restores their slot.
+        let mut live_pinned: HashSet<String> = HashSet::new();
+        let mut live_browsers: HashSet<String> = HashSet::new();
+        let mut live_dir_by_sid: HashMap<String, String> = HashMap::new();
+        let mut live_dirs: HashSet<String> = HashSet::new();
+        {
+            let map = self.sessions.lock().unwrap();
+            for rt in map.values() {
+                let info = rt.info.lock().unwrap();
+                if info.parent_id.is_some()
+                    || info.workspace_dir.is_some()
+                    || info.bot.is_some()
+                    || info.side_chat
+                {
+                    continue;
+                }
+                if info.pinned {
+                    live_pinned.insert(info.id.clone());
+                }
+                if info.tool == ToolKind::Browser {
+                    live_browsers.insert(info.id.clone());
+                } else {
+                    let dir = session_project_dir_key(&info);
+                    if !dir.is_empty() {
+                        live_dirs.insert(dir.clone());
+                        live_dir_by_sid.insert(info.id.clone(), dir);
+                    }
+                }
+            }
+        }
+        cur.pinned.retain(|id| live_pinned.contains(id));
+        cur.browsers.retain(|id| live_browsers.contains(id));
+        cur.dirs.retain(|d| live_dirs.contains(d));
+        cur.groups.retain(|dir, ids| {
+            if !live_dirs.contains(dir) {
+                return false;
+            }
+            ids.retain(|id| live_dir_by_sid.get(id).is_some_and(|d| d == dir));
+            !ids.is_empty()
+        });
+
+        cur.rev = cur.rev.saturating_add(1);
+        self.store.save_sidebar_order(&cur)?;
+        self.broadcast_sidebar_order(&cur);
+        Ok(cur)
+    }
+
+    fn broadcast_sidebar_order(&self, order: &SidebarOrder) {
+        if let Ok(params) = serde_json::to_value(order) {
+            let _ = self.bus.send(Arc::new(Outbound {
+                session_id: None,
+                method: methods::EV_SIDEBAR_ORDER_UPDATED,
+                params,
+            }));
+        }
     }
 
     fn is_skill_invocation(&self, rt: &Arc<SessionRt>, info: &SessionInfo, text: &str) -> bool {

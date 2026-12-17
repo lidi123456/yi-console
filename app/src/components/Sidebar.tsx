@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, trErr, useLang } from '../i18n';
 import { hubCall, rpc } from '../transport';
 import {
   errorToast,
+  getState,
   isSettingsView,
   leaveSettings,
   navigate,
@@ -13,6 +14,7 @@ import {
   openSettings,
   setState,
   toast,
+  updateSidebarOrder,
   useStore,
   type HostEntry,
   type View,
@@ -20,7 +22,7 @@ import {
 import { useNotesState } from '../notes';
 import { useBots } from '../bots';
 import { isHostSession, isSideChatSession, normDirPath, sessionAcpAgent, sessionProjectDir, type SessionInfo } from '../types';
-import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
+import { basename, clock, fuzzyScore, isMobile, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
 import { writeClipboard } from '../clipboard';
 import { isLocalBrowserHost, resolveBrowserEngine } from '../browserEngine';
@@ -68,6 +70,22 @@ import {
   type InboxItem,
   type RailScope,
 } from '../sidebarRail';
+import {
+  EMPTY_SIDEBAR_ORDER,
+  buildDirectoryVisualItems,
+  buildFullDirOrderKeys,
+  buildOrderedDirGroups,
+  hasCustomDirOrder,
+  isSidebarOrderEmpty,
+  moveDirectorySubsetByStep,
+  moveDirectoryVisualItemByStep,
+  moveIdByStep,
+  reorderDirectorySubset,
+  reorderDirectoryVisualItems,
+  reorderFlatIds,
+  reorderSubsequenceSlots,
+  sortSessionsByOrder,
+} from '../sidebarOrder';
 
 export { sessionStatusClass };
 
@@ -221,6 +239,56 @@ function GroupSummaryMark({ kind }: { kind: GroupSummaryKind }) {
   return <span className={`sdot sdot-${kind}`} title={groupSummaryTitle(kind)} />;
 }
 
+const SIDEBAR_DRAG_MIME = 'application/x-yi-sidebar-order';
+
+type SidebarDrag =
+  | { kind: 'pinned'; id: string }
+  | { kind: 'browsers'; id: string }
+  | { kind: 'dir'; dirKey: string }
+  | { kind: 'dir-item'; dirKey: string; key: string }
+  | { kind: 'wt-member'; dirKey: string; wtKey: string; id: string }
+  | { kind: 'old-item'; dirKey: string; id: string };
+
+interface SidebarDropTarget {
+  scopeKey: string;
+  targetKey: string;
+  position: 'before' | 'after';
+}
+
+interface RowDragBind {
+  draggable?: boolean;
+  dragging?: boolean;
+  dropPos?: 'before' | 'after' | null;
+  onDragStart?: (e: DragEvent<HTMLDivElement>) => void;
+  onDragOver?: (e: DragEvent<HTMLDivElement>) => void;
+  onDragLeave?: (e: DragEvent<HTMLDivElement>) => void;
+  onDrop?: (e: DragEvent<HTMLDivElement>) => void;
+  onDragEnd?: () => void;
+  shouldSuppressClick?: () => boolean;
+}
+
+function isTouchReorderUi(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.matchMedia('(pointer: coarse)').matches || isMobile();
+}
+
+function buildTouchReorderItems(
+  index: number,
+  total: number,
+  onMove: (dir: 'up' | 'down' | 'top') => void,
+): MenuItem[] {
+  if (!isTouchReorderUi() || total <= 1 || index < 0) return [];
+  const items: MenuItem[] = [];
+  if (index > 0) {
+    items.push({ label: tx('moveToTop'), icon: 'arrowUp', run: () => onMove('top') });
+    items.push({ label: tx('moveUp'), icon: 'up', run: () => onMove('up') });
+  }
+  if (index < total - 1) {
+    items.push({ label: tx('moveDown'), icon: 'down', run: () => onMove('down') });
+  }
+  return items;
+}
+
 function SessionRow({
   hostId,
   s,
@@ -229,6 +297,8 @@ function SessionRow({
   hideWorktreeSub,
   sides,
   now,
+  drag,
+  reorderItems,
 }: {
   hostId: string;
   s: SessionInfo;
@@ -237,6 +307,8 @@ function SessionRow({
   hideWorktreeSub?: boolean;
   sides?: SessionInfo[];
   now: number;
+  drag?: RowDragBind;
+  reorderItems?: MenuItem[];
 }) {
   const cls = sessionStatusClass(s);
   const hostKind = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind);
@@ -357,16 +429,44 @@ function SessionRow({
       ? `${s.title || tx('newSession')}\n${s.browser.profileName} · ${browserEngine === 'cdp' ? 'Chrome (CDP)' : tx('nativeWebviewEngine')}${s.browser.tabs?.length ? ` · ${tx('tabsCount', { count: s.browser.tabs.length })}` : ''}${sideTip ? `\n${sideTip}` : ''}`
       : `${s.title || tx('newSession')}\n${s.cwd}\n${mainStateLabel}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
 
+  const menuOpts = reorderItems?.length ? { reorderItems } : undefined;
+  const wrapClass = [
+    'session-row-wrap',
+    active ? 'active' : '',
+    showWtLine ? 'has-wt' : '',
+    drag?.dragging ? 'is-dragging' : '',
+    drag?.dropPos === 'before' ? 'is-drop-before' : '',
+    drag?.dropPos === 'after' ? 'is-drop-after' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   return (
-    <div className={`session-row-wrap ${active ? 'active' : ''} ${showWtLine ? 'has-wt' : ''}`}>
-      <button
+    <div
+      className={wrapClass}
+      onDragOver={drag?.onDragOver}
+      onDragLeave={drag?.onDragLeave}
+      onDrop={drag?.onDrop}
+    >
+      <div
+        role="button"
+        tabIndex={0}
         className={`session-row s-${cls} ${active ? 'active' : ''} ${unread ? 'is-unread' : ''} ${showWtLine ? 'row-wt' : ''}`}
-        onClick={() => navigate({ kind: 'session', hostId, sessionId: s.id })}
-        onContextMenu={(e) => openMenu(e, sessionMenu(hostId, s))}
+        draggable={drag?.draggable || undefined}
+        onDragStart={drag?.onDragStart}
+        onDragEnd={drag?.onDragEnd}
+        onClick={() => {
+          if (drag?.shouldSuppressClick?.()) return;
+          navigate({ kind: 'session', hostId, sessionId: s.id });
+        }}
+        onContextMenu={(e) => openMenu(e, sessionMenu(hostId, s, menuOpts))}
         onKeyDown={(e) => {
           if (e.key === 'F2') {
             e.preventDefault();
             renameSession(hostId, s);
+          } else if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            navigate({ kind: 'session', hostId, sessionId: s.id });
           }
         }}
         title={rowTitle}
@@ -387,17 +487,23 @@ function SessionRow({
         ) : (
           mainLine
         )}
-      </button>
+      </div>
       <div className="row-actions">
-        <button className={`row-act ${s.pinned ? 'on' : ''}`} title={s.pinned ? tx('unpin') : tx('pin')} onClick={() => pin(hostId, s)}>
+        <button
+          className={`row-act ${s.pinned ? 'on' : ''}`}
+          draggable={false}
+          title={s.pinned ? tx('unpin') : tx('pin')}
+          onClick={() => pin(hostId, s)}
+        >
           <Icon name="pin" size={13} />
         </button>
         <button
           className="row-act"
+          draggable={false}
           title={tx('more')}
           onClick={(e) => {
             const r = e.currentTarget.getBoundingClientRect();
-            openMenu({ clientX: r.left, clientY: r.bottom + 2 }, sessionMenu(hostId, s));
+            openMenu({ clientX: r.left, clientY: r.bottom + 2 }, sessionMenu(hostId, s, menuOpts));
           }}
         >
           <Icon name="more" size={14} />
@@ -445,7 +551,16 @@ function useSlowClock() {
   return now;
 }
 
-function dirMenu(hostId: string, cwd: string, connected: boolean): (MenuItem | '-')[] {
+function dirMenu(
+  hostId: string,
+  cwd: string,
+  connected: boolean,
+  opts?: {
+    hasCustomOrder?: boolean;
+    onResetOrder?: () => void;
+    reorderItems?: MenuItem[];
+  },
+): (MenuItem | '-')[] {
   return [
     { label: tx('searchHistoryInDirectory'), icon: 'history', disabled: !connected, run: () => openCliImportModal(hostId, cwd) },
     { label: tx('newSessionInDirectory'), icon: 'plus', disabled: !connected, run: () => openNewSession({ hostId, cwd }) },
@@ -453,6 +568,18 @@ function dirMenu(hostId: string, cwd: string, connected: boolean): (MenuItem | '
     { label: tx('openTerminalInDirectory'), icon: 'terminal', disabled: !connected, run: () => openTerminal(hostId, cwd) },
     { label: tx('manageWorktreeSpace'), icon: 'git-worktree', disabled: !connected, run: () => openWorktreeSpaceModal(hostId) },
     { label: tx('copyPath'), icon: 'copy', run: () => writeClipboard(cwd).then(() => toast(tx('pathCopied'))) },
+    ...(opts?.reorderItems?.length ? ['-' as const, ...opts.reorderItems] : []),
+    ...(opts?.onResetOrder
+      ? [
+          '-' as const,
+          {
+            label: tx('resetDirOrder'),
+            icon: 'undo',
+            disabled: !connected || !opts.hasCustomOrder,
+            run: opts.onResetOrder,
+          },
+        ]
+      : []),
     '-',
     { label: tx('deleteAllSessionsInDirectory'), icon: 'trash', danger: true, disabled: !connected, run: () => deleteDirSessions(hostId, cwd) },
   ];
@@ -467,6 +594,7 @@ function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
       { label: tx('editHost'), icon: 'edit', run: () => openSettings({ section: 'connect', hostId: id }) },
     ];
   }
+  const hasCustomOrder = !isSidebarOrderEmpty(getState().sidebarOrder[id]);
   return [
     { label: tx('newSession2'), icon: 'plus', hint: `${MOD}+N`, run: () => openNewSession({ hostId: id }) },
     { label: tx('newWebBrowser'), icon: 'globe', run: () => openNewSession({ hostId: id, tool: 'browser' }) },
@@ -477,6 +605,17 @@ function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
     { label: tx('portForwarding'), icon: 'external', run: () => navigate({ kind: 'ports', hostId: id }) },
     { label: tx('memory'), icon: 'book', run: () => navigate({ kind: 'memory', hostId: id }) },
     { label: tx('manageWorktreeSpace'), icon: 'git-worktree', run: () => openWorktreeSpaceModal(id) },
+    '-',
+    {
+      label: tx('resetAllOrder'),
+      icon: 'undo',
+      disabled: !hasCustomOrder,
+      run: () => {
+        void updateSidebarOrder(id, { scope: 'all', reset: true }).then((ok) => {
+          if (ok) toast(tx('orderResetDone'));
+        });
+      },
+    },
     '-',
     { label: tx('hostSettings'), icon: 'settings', run: () => openSettings({ section: 'sessions', hostId: id }) },
     ...(h.config.kind !== 'local'
@@ -495,6 +634,8 @@ function OldList({
   isActive,
   sideByParent,
   now,
+  makeRowDrag,
+  makeRowReorderItems,
 }: {
   k: string;
   old: SessionInfo[];
@@ -505,13 +646,25 @@ function OldList({
   isActive: (s: SessionInfo) => boolean;
   sideByParent: Map<string, SessionInfo[]>;
   now: number;
+  makeRowDrag?: (s: SessionInfo) => RowDragBind | undefined;
+  makeRowReorderItems?: (s: SessionInfo, idx: number) => MenuItem[] | undefined;
 }) {
   if (old.length === 0) return null;
   const rows = open ? old : old.filter(isActive);
   return (
     <>
-      {rows.map((s) => (
-        <SessionRow key={s.id} hostId={hostId} s={s} active={isActive(s)} showDir={showDir} sides={sideByParent.get(s.id)} now={now} />
+      {rows.map((s, idx) => (
+        <SessionRow
+          key={s.id}
+          hostId={hostId}
+          s={s}
+          active={isActive(s)}
+          showDir={showDir}
+          sides={sideByParent.get(s.id)}
+          now={now}
+          drag={open ? makeRowDrag?.(s) : undefined}
+          reorderItems={open ? makeRowReorderItems?.(s, idx) : undefined}
+        />
       ))}
       <button
         className="old-toggle"
@@ -558,6 +711,7 @@ function HostScopePane({
 }) {
   const id = h.config.id;
   const sessions = useStore((s) => s.sessions[id]);
+  const sidebarOrder = useStore((s) => s.sidebarOrder[id]) ?? EMPTY_SIDEBAR_ORDER;
   const view = useStore((s) => s.view);
   const seenV = useSeenVersion();
   const [showOld, setShowOld] = useState<string[]>([]);
@@ -568,11 +722,29 @@ function HostScopePane({
   const [foldedWt, setFoldedWt] = useState<string[]>(() => lsGet(`fold-wt-${id}`, []));
   const [foldWeb, setFoldWeb] = useState<boolean>(() => lsGet(`fold-web-${id}`, false));
 
+  // Direct drag-and-drop state (no grip handle; strict per-scope isolation; click-vs-drag guard)
+  const dragRef = useRef<SidebarDrag | null>(null);
+  const suppressClickUntilRef = useRef(0);
+  const [dragging, setDragging] = useState<SidebarDrag | null>(null);
+  const [dropTarget, setDropTarget] = useState<SidebarDropTarget | null>(null);
+
+  const clearDrag = () => {
+    if (dragRef.current) suppressClickUntilRef.current = Date.now() + 180;
+    dragRef.current = null;
+    setDragging(null);
+    setDropTarget(null);
+  };
+
+  const shouldSuppressClick = () => Date.now() < suppressClickUntilRef.current;
+
   useEffect(() => {
     setFolded(lsGet(`fold-dirs-${id}`, []));
     setFoldedWt(lsGet(`fold-wt-${id}`, []));
     setFoldWeb(lsGet(`fold-web-${id}`, false));
     setShowOld([]);
+    dragRef.current = null;
+    setDragging(null);
+    setDropTarget(null);
   }, [id]);
 
   const toggleWtFold = (k: string) => {
@@ -585,8 +757,12 @@ function HostScopePane({
     lsSet(`fold-web-${id}`, next);
     setFoldWeb(next);
   };
-  const fold = (cwd: string) => {
-    const next = folded.includes(cwd) ? folded.filter((x) => x !== cwd) : [...folded, cwd];
+  const isDirFolded = (dirKey: string, cwd: string) => folded.includes(dirKey) || folded.includes(cwd);
+  const fold = (dirKey: string, cwd: string) => {
+    const currently = isDirFolded(dirKey, cwd);
+    const next = currently
+      ? folded.filter((x) => x !== dirKey && x !== cwd)
+      : [...folded, dirKey];
     lsSet(`fold-dirs-${id}`, next);
     setFolded(next);
   };
@@ -599,7 +775,7 @@ function HostScopePane({
   const activeSid = view.kind === 'session' && view.hostId === id ? view.sessionId : null;
 
   const q = filter.trim();
-  const { pinned, browsers, groups, flat, sideByParent, counts } = useMemo(() => {
+  const { pinned, browsers, fullBrowserIds, groups, fullDirKeys, flat, sideByParent, counts } = useMemo(() => {
     const sideByParent = new Map<string, SessionInfo[]>();
     for (const s of sessions ?? []) {
       if (!isSideChatSession(s)) continue;
@@ -633,9 +809,20 @@ function HostScopePane({
       matched.push(s);
     }
 
-    const pinned = matched.filter((s) => s.pinned);
+    // Pinned section is shared across both views and always uses stable custom/creation order.
+    const pinned = sortSessionsByOrder(
+      matched.filter((s) => s.pinned),
+      sidebarOrder.pinned,
+    );
     const rest = matched.filter((s) => !s.pinned);
-    const browsers = rest.filter((s) => s.tool === 'browser');
+    const browsers = sortSessionsByOrder(
+      rest.filter((s) => s.tool === 'browser'),
+      sidebarOrder.browsers,
+    );
+    const fullBrowserIds = sortSessionsByOrder(
+      base.filter((s) => s.tool === 'browser'),
+      sidebarOrder.browsers,
+    ).map((s) => s.id);
     const nonBrowserRest = rest.filter((s) => s.tool !== 'browser');
 
     const staleMs = staleDays * 86400_000;
@@ -649,24 +836,31 @@ function HostScopePane({
       summarizeActiveSides(id, sideByParent.get(s.id), now).cls === null;
     const split = (list: SessionInfo[]) => ({ recent: list.filter((s) => !isOld(s)), old: list.filter(isOld) });
 
-    const m = new Map<string, SessionInfo[]>();
-    for (const s of nonBrowserRest) {
-      const dir = sessionProjectDir(s);
-      if (!m.has(dir)) m.set(dir, []);
-      m.get(dir)!.push(s);
-    }
-    const groups = [...m.entries()].map(([cwd, list]) => ({ cwd, list, ...split(list) }));
+    // Directory layout uses stable creation-time + manual order (immune to updatedAt changes).
+    const orderedGroups = buildOrderedDirGroups(base, nonBrowserRest, sidebarOrder).map((g) => {
+      const parts = split(g.list);
+      return {
+        ...g,
+        ...parts,
+        visualItems: buildDirectoryVisualItems(parts.recent),
+      };
+    });
+    const fullDirKeys = buildFullDirOrderKeys(base, sidebarOrder);
+    // Time layout keeps flat recent-activity ordering (updatedAt DESC).
+    const flatSorted = [...rest].sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
     return {
       pinned,
       browsers,
-      groups,
-      flat: split(rest),
+      fullBrowserIds,
+      groups: orderedGroups,
+      fullDirKeys,
+      flat: split(flatSorted),
       sideByParent,
       counts: { all: base.length, running: runningCnt, pending: pendingCnt },
     };
     // seenV triggers recompute on read/unread toggles
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, sessions, q, statusTab, staleDays, now, seenV, activeSid]);
+  }, [id, sessions, sidebarOrder, q, statusTab, staleDays, now, seenV, activeSid]);
 
   const summarizeGroup = (list: SessionInfo[]): GroupSummaryKind | null => {
     let best: GroupSummaryKind | null = null;
@@ -681,7 +875,7 @@ function HostScopePane({
     return best;
   };
 
-  const allFolded = groups.length > 0 && groups.every((g) => folded.includes(g.cwd));
+  const allFolded = groups.length > 0 && groups.every((g) => isDirFolded(g.dirKey, g.cwd));
   const connect = async () => {
     try {
       await hubCall('hosts.connect', { id });
@@ -692,6 +886,124 @@ function HostScopePane({
   };
 
   const filtering = !!q || statusTab !== 'all';
+
+  const startDrag = (e: DragEvent<HTMLElement>, payload: SidebarDrag, dragImageEl?: HTMLElement | null) => {
+    e.stopPropagation();
+    dragRef.current = payload;
+    setDragging(payload);
+    setDropTarget(null);
+    e.dataTransfer.effectAllowed = 'move';
+    try {
+      e.dataTransfer.setData(SIDEBAR_DRAG_MIME, JSON.stringify(payload));
+      e.dataTransfer.setData('text/plain', payload.kind === 'dir' ? payload.dirKey : 'key' in payload ? payload.key : payload.id);
+    } catch {
+      /* ignore restricted dataTransfer */
+    }
+    if (dragImageEl) {
+      try {
+        e.dataTransfer.setDragImage(dragImageEl, 16, 16);
+      } catch {
+        /* ignore drag image fallback */
+      }
+    }
+  };
+
+  const computeDropPos = (e: DragEvent<HTMLElement>): 'before' | 'after' => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return e.clientY - r.top < r.height / 2 ? 'before' : 'after';
+  };
+
+  const updateDropHover = (scopeKey: string, targetKey: string, position: 'before' | 'after') => {
+    setDropTarget((cur) =>
+      cur && cur.scopeKey === scopeKey && cur.targetKey === targetKey && cur.position === position
+        ? cur
+        : { scopeKey, targetKey, position },
+    );
+  };
+
+  const clearDropHover = (scopeKey: string, targetKey: string) => {
+    setDropTarget((cur) => (cur && cur.scopeKey === scopeKey && cur.targetKey === targetKey ? null : cur));
+  };
+
+  const dropPosFor = (scopeKey: string, targetKey: string): 'before' | 'after' | null =>
+    dropTarget && dropTarget.scopeKey === scopeKey && dropTarget.targetKey === targetKey ? dropTarget.position : null;
+
+  const pinnedIds = pinned.map((s) => s.id);
+  const browserIds = browsers.map((s) => s.id);
+  const visibleDirKeys = groups.map((g) => g.dirKey);
+
+  const commitPinned = (nextIds: string[] | null) => {
+    if (nextIds) void updateSidebarOrder(id, { scope: 'pinned', ids: nextIds });
+  };
+  const commitBrowsers = (nextVisible: string[] | null) => {
+    if (!nextVisible) return;
+    const merged = reorderSubsequenceSlots(fullBrowserIds, browserIds, nextVisible);
+    void updateSidebarOrder(id, { scope: 'browsers', ids: merged });
+  };
+  const commitDirs = (nextVisible: string[] | null) => {
+    if (!nextVisible) return;
+    const merged = reorderSubsequenceSlots(fullDirKeys, visibleDirKeys, nextVisible);
+    void updateSidebarOrder(id, { scope: 'dirs', ids: merged });
+  };
+  const commitDirSessions = (dirKey: string, nextFullIds: string[] | null) => {
+    if (nextFullIds) void updateSidebarOrder(id, { scope: 'dir', dir: dirKey, ids: nextFullIds });
+  };
+
+  const makeRowDrag = (
+    payload: Exclude<SidebarDrag, { kind: 'dir' }>,
+    scopeKey: string,
+    targetKey: string,
+    matches: (cur: SidebarDrag) => string | null,
+    onCommit: (draggedKey: string, pos: 'before' | 'after') => void,
+    enabled: boolean,
+  ): RowDragBind | undefined => {
+    if (!enabled) return undefined;
+    const isSelfDragging =
+      !!dragging &&
+      dragging.kind === payload.kind &&
+      matches(dragging) === targetKey;
+    return {
+      draggable: true,
+      dragging: isSelfDragging,
+      dropPos: dropPosFor(scopeKey, targetKey),
+      shouldSuppressClick,
+      onDragStart: (e) => startDrag(e, payload),
+      onDragOver: (e) => {
+        const cur = dragRef.current;
+        if (!cur) return;
+        const draggedKey = matches(cur);
+        if (!draggedKey) return;
+        e.stopPropagation();
+        if (draggedKey === targetKey) {
+          clearDropHover(scopeKey, targetKey);
+          return;
+        }
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        updateDropHover(scopeKey, targetKey, computeDropPos(e));
+      },
+      onDragLeave: (e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          clearDropHover(scopeKey, targetKey);
+        }
+      },
+      onDrop: (e) => {
+        const cur = dragRef.current;
+        if (!cur) return;
+        const draggedKey = matches(cur);
+        if (!draggedKey) return;
+        e.stopPropagation();
+        e.preventDefault();
+        const pos = computeDropPos(e);
+        clearDrag();
+        if (draggedKey !== targetKey) onCommit(draggedKey, pos);
+      },
+      onDragEnd: clearDrag,
+    };
+  };
+
+  const canDragPinned = connected && !filtering && pinned.length > 1;
+  const canDragDirs = connected && layout === 'project' && !filtering && groups.length > 1;
 
   return (
     <>
@@ -709,7 +1021,7 @@ function HostScopePane({
               type="button"
               className="host-act"
               title={allFolded ? tx('expandAllDirectories') : tx('collapseAllDirectories')}
-              onClick={() => setAllFolded(allFolded ? [] : groups.map((g) => g.cwd))}
+              onClick={() => setAllFolded(allFolded ? [] : groups.map((g) => g.dirKey))}
             >
               <Icon name={allFolded ? 'unfold-all' : 'fold-all'} size={14} />
             </button>
@@ -818,8 +1130,29 @@ function HostScopePane({
           {pinned.length > 0 && (
             <div className="project">
               <div className="project-name">{tx('pinned')}</div>
-              {pinned.map((s) => (
-                <SessionRow key={s.id} hostId={id} s={s} active={isActive(s)} showDir sides={sideByParent.get(s.id)} now={now} />
+              {pinned.map((s, idx) => (
+                <SessionRow
+                  key={s.id}
+                  hostId={id}
+                  s={s}
+                  active={isActive(s)}
+                  showDir
+                  sides={sideByParent.get(s.id)}
+                  now={now}
+                  drag={makeRowDrag(
+                    { kind: 'pinned', id: s.id },
+                    'pinned',
+                    s.id,
+                    (cur) => (cur.kind === 'pinned' ? cur.id : null),
+                    (draggedId, pos) => commitPinned(reorderFlatIds(pinnedIds, draggedId, s.id, pos)),
+                    canDragPinned,
+                  )}
+                  reorderItems={
+                    canDragPinned
+                      ? buildTouchReorderItems(idx, pinnedIds.length, (dir) => commitPinned(moveIdByStep(pinnedIds, s.id, dir)))
+                      : undefined
+                  }
+                />
               ))}
             </div>
           )}
@@ -835,6 +1168,7 @@ function HostScopePane({
             <>
               {(filtering ? browsers.length > 0 : connected || browsers.length > 0) && (() => {
                 const isWebFolded = !filtering && foldWeb;
+                const canDragBrowsers = connected && !filtering && !isWebFolded && browsers.length > 1;
                 return (
                   <div className="project dir-group web-group" key="__web_browser__">
                     <div className="project-head">
@@ -867,30 +1201,133 @@ function HostScopePane({
                       ? browsers.filter(isActive).map((s) => (
                           <SessionRow key={s.id} hostId={id} s={s} active sides={sideByParent.get(s.id)} now={now} />
                         ))
-                      : browsers.map((s) => (
-                          <SessionRow key={s.id} hostId={id} s={s} active={isActive(s)} sides={sideByParent.get(s.id)} now={now} />
+                      : browsers.map((s, idx) => (
+                          <SessionRow
+                            key={s.id}
+                            hostId={id}
+                            s={s}
+                            active={isActive(s)}
+                            sides={sideByParent.get(s.id)}
+                            now={now}
+                            drag={makeRowDrag(
+                              { kind: 'browsers', id: s.id },
+                              'browsers',
+                              s.id,
+                              (cur) => (cur.kind === 'browsers' ? cur.id : null),
+                              (draggedId, pos) => commitBrowsers(reorderFlatIds(browserIds, draggedId, s.id, pos)),
+                              canDragBrowsers,
+                            )}
+                            reorderItems={
+                              canDragBrowsers
+                                ? buildTouchReorderItems(idx, browserIds.length, (dir) =>
+                                    commitBrowsers(moveIdByStep(browserIds, s.id, dir)),
+                                  )
+                                : undefined
+                            }
+                          />
                         ))}
                   </div>
                 );
               })()}
-              {groups.map(({ cwd, list, recent, old }) => {
-                const isFolded = !filtering && folded.includes(cwd);
+              {groups.map(({ dirKey, cwd, list, fullIds, old, visualItems }, dirIdx) => {
+                const isFolded = !filtering && isDirFolded(dirKey, cwd);
                 const sum = summarizeGroup(list);
+                const isDirDragging = dragging?.kind === 'dir' && dragging.dirKey === dirKey;
+                const dirDropPos = dropPosFor('dirs', dirKey);
+                const dirScopeKey = `dir-item:${dirKey}`;
+                const oldScopeKey = `old:${dirKey}`;
+                const canDragDirItems = connected && !filtering && !isFolded && visualItems.length > 1;
+                const oldIds = old.map((x) => x.id);
+                const canDragOldItems = connected && !filtering && !isFolded && old.length > 1;
+                const dirClass = [
+                  'project dir-group',
+                  isDirDragging ? 'is-dragging' : '',
+                  dirDropPos === 'before' ? 'is-drop-before' : '',
+                  dirDropPos === 'after' ? 'is-drop-after' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+                const dirReorderItems = canDragDirs
+                  ? buildTouchReorderItems(dirIdx, visibleDirKeys.length, (dir) =>
+                      commitDirs(moveIdByStep(visibleDirKeys, dirKey, dir)),
+                    )
+                  : undefined;
+
                 return (
-                  <div className="project dir-group" key={cwd}>
+                  <div
+                    className={dirClass}
+                    key={dirKey}
+                    onDragOver={(e) => {
+                      const cur = dragRef.current;
+                      if (!cur || cur.kind !== 'dir') return;
+                      e.stopPropagation();
+                      if (cur.dirKey === dirKey) {
+                        clearDropHover('dirs', dirKey);
+                        return;
+                      }
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      updateDropHover('dirs', dirKey, computeDropPos(e));
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        clearDropHover('dirs', dirKey);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const cur = dragRef.current;
+                      if (!cur || cur.kind !== 'dir') return;
+                      e.stopPropagation();
+                      e.preventDefault();
+                      const pos = computeDropPos(e);
+                      const draggedDir = cur.dirKey;
+                      clearDrag();
+                      if (draggedDir !== dirKey) {
+                        commitDirs(reorderFlatIds(visibleDirKeys, draggedDir, dirKey, pos));
+                      }
+                    }}
+                  >
                     <div className="project-head">
                       <button
                         className={`project-add ${connected ? '' : 'hidden'}`}
+                        draggable={false}
                         title={tx('newSessionIn', { v: basename(cwd) })}
                         onClick={() => openNewSession({ hostId: id, cwd })}
                       >
                         <Icon name="plus" size={13} />
                       </button>
-                      <button
+                      <div
+                        role="button"
+                        tabIndex={0}
                         className="project-name project-toggle"
+                        draggable={canDragDirs || undefined}
+                        onDragStart={canDragDirs ? (e) => startDrag(e, { kind: 'dir', dirKey }) : undefined}
+                        onDragEnd={canDragDirs ? clearDrag : undefined}
                         title={isFolded ? tx('dirTooltipExpand', { cwd }) : tx('dirTooltipCollapse', { cwd })}
-                        onClick={() => fold(cwd)}
-                        onContextMenu={(e) => openMenu(e, dirMenu(id, cwd, connected))}
+                        onClick={() => {
+                          if (shouldSuppressClick()) return;
+                          fold(dirKey, cwd);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            fold(dirKey, cwd);
+                          }
+                        }}
+                        onContextMenu={(e) =>
+                          openMenu(
+                            e,
+                            dirMenu(id, cwd, connected, {
+                              hasCustomOrder: hasCustomDirOrder(sidebarOrder, dirKey),
+                              onResetOrder: () => {
+                                void updateSidebarOrder(id, { scope: 'dir', dir: dirKey, reset: true }).then((ok) => {
+                                  if (ok) toast(tx('orderResetDone'));
+                                });
+                              },
+                              reorderItems: dirReorderItems,
+                            }),
+                          )
+                        }
                       >
                         <span className="truncate">{basename(cwd)}</span>
                         <span className={`chev ${isFolded ? '' : 'open'}`}>
@@ -902,7 +1339,7 @@ function HostScopePane({
                             {sum && <GroupSummaryMark kind={sum} />}
                           </span>
                         )}
-                      </button>
+                      </div>
                     </div>
                     {isFolded ? (
                       list.filter(isActive).map((s) => (
@@ -910,109 +1347,273 @@ function HostScopePane({
                       ))
                     ) : (
                       <>
-                        {(() => {
-                          const wtCounts = new Map<string, SessionInfo[]>();
-                          for (const s of recent) {
-                            if (!s.worktree?.branch) continue;
-                            const wk = `${normDirPath(s.cwd)}::${s.worktree.branch}`;
-                            const arr = wtCounts.get(wk) ?? [];
-                            arr.push(s);
-                            wtCounts.set(wk, arr);
-                          }
-                          const renderedWt = new Set<string>();
-                          return recent.map((s) => {
-                            const wk = s.worktree?.branch ? `${normDirPath(s.cwd)}::${s.worktree.branch}` : '';
-                            const members = wk ? wtCounts.get(wk) : undefined;
-                            if (!members || members.length < 2) {
-                              return <SessionRow key={s.id} hostId={id} s={s} active={isActive(s)} sides={sideByParent.get(s.id)} now={now} />;
-                            }
-                            if (renderedWt.has(wk)) return null;
-                            renderedWt.add(wk);
-                            const wtCollapsed = !filtering && foldedWt.includes(wk);
-                            const wtSum = summarizeGroup(members);
-                            const wtKeyNorm = normDirPath(s.cwd);
-                            const liveTerms = (sessions ?? []).filter(
-                              (x) =>
-                                x.tool === 'shell' &&
-                                x.status !== 'exited' &&
-                                !!x.workspaceDir &&
-                                normDirPath(x.workspaceDir) === wtKeyNorm,
-                            ).length;
+                        {visualItems.map((item, itemIdx) => {
+                          if (item.kind === 'session') {
+                            const s = item.session;
                             return (
-                              <div className="wt-group" key={`wt-${wk}`}>
-                                <div className="wt-group-head">
-                                  <button
-                                    type="button"
-                                    className="wt-group-toggle"
-                                    onClick={() => toggleWtFold(wk)}
-                                    onContextMenu={(e) =>
-                                      openMenu(e, [
-                                        {
-                                          label: tx('newSessionInBranch', { branch: s.worktree!.branch }),
-                                          icon: 'plus',
-                                          disabled: !connected,
-                                          run: () => openNewSession({ hostId: id, cwd: s.cwd }),
-                                        },
-                                        {
-                                          label: tx('manageWorktreeSpace'),
-                                          icon: 'git-worktree',
-                                          disabled: !connected,
-                                          run: () => openWorktreeSpaceModal(id),
-                                        },
-                                      ])
-                                    }
-                                    title={`${s.worktree!.branch} · ${s.cwd}`}
-                                  >
-                                    <span className={`chev ${wtCollapsed ? '' : 'open'}`}>
-                                      <Icon name="chevron" size={10} />
-                                    </span>
-                                    <Icon name="git-branch" size={11} />
-                                    <span className="wt-group-branch truncate">{s.worktree!.branch}</span>
-                                    <span
-                                      className="wt-group-meta"
-                                      title={
-                                        liveTerms > 0
-                                          ? tx('wtGroupMetaWithTerms', { sessions: members.length, terms: liveTerms })
-                                          : tx('wtGroupMetaSessions', { sessions: members.length })
-                                      }
-                                    >
-                                      <span className="wt-count-pill">{members.length}</span>
-                                      {liveTerms > 0 && (
-                                        <span className="wt-term-pill">
-                                          <Icon name="terminal" size={10} />
-                                          {liveTerms}
-                                        </span>
-                                      )}
-                                      {wtSum && <GroupSummaryMark kind={wtSum} />}
-                                    </span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className={`wt-group-add ${connected ? '' : 'hidden'}`}
-                                    title={tx('newSessionInBranch', { branch: s.worktree!.branch })}
-                                    onClick={() => openNewSession({ hostId: id, cwd: s.cwd })}
-                                  >
-                                    <Icon name="plus" size={11} />
-                                  </button>
-                                </div>
-                                <div className="wt-group-body">
-                                  {(wtCollapsed ? members.filter(isActive) : members).map((m) => (
-                                    <SessionRow
-                                      key={m.id}
-                                      hostId={id}
-                                      s={m}
-                                      active={isActive(m)}
-                                      hideWorktreeSub
-                                      sides={sideByParent.get(m.id)}
-                                      now={now}
-                                    />
-                                  ))}
-                                </div>
-                              </div>
+                              <SessionRow
+                                key={s.id}
+                                hostId={id}
+                                s={s}
+                                active={isActive(s)}
+                                sides={sideByParent.get(s.id)}
+                                now={now}
+                                drag={makeRowDrag(
+                                  { kind: 'dir-item', dirKey, key: item.key },
+                                  dirScopeKey,
+                                  item.key,
+                                  (cur) => (cur.kind === 'dir-item' && cur.dirKey === dirKey ? cur.key : null),
+                                  (draggedKey, pos) =>
+                                    commitDirSessions(
+                                      dirKey,
+                                      reorderDirectoryVisualItems(fullIds, visualItems, draggedKey, item.key, pos),
+                                    ),
+                                  canDragDirItems,
+                                )}
+                                reorderItems={
+                                  canDragDirItems
+                                    ? buildTouchReorderItems(itemIdx, visualItems.length, (dir) =>
+                                        commitDirSessions(
+                                          dirKey,
+                                          moveDirectoryVisualItemByStep(fullIds, visualItems, item.key, dir),
+                                        ),
+                                      )
+                                    : undefined
+                                }
+                              />
                             );
-                          });
-                        })()}
-                        <OldList k={cwd} old={old} open={showOld.includes(cwd)} onToggle={toggleOld} hostId={id} isActive={isActive} sideByParent={sideByParent} now={now} />
+                          }
+
+                          const wk = item.key;
+                          const members = item.members;
+                          const memberIds = item.memberIds;
+                          const wtCollapsed = !filtering && foldedWt.includes(wk);
+                          const wtSum = summarizeGroup(members);
+                          const wtKeyNorm = normDirPath(item.cwd);
+                          const liveTerms = (sessions ?? []).filter(
+                            (x) =>
+                              x.tool === 'shell' &&
+                              x.status !== 'exited' &&
+                              !!x.workspaceDir &&
+                              normDirPath(x.workspaceDir) === wtKeyNorm,
+                          ).length;
+                          const wtDragging =
+                            dragging?.kind === 'dir-item' && dragging.dirKey === dirKey && dragging.key === wk;
+                          const wtDropPos = dropPosFor(dirScopeKey, wk);
+                          const wtScopeKey = `wt:${dirKey}:${wk}`;
+                          const canDragWtMembers = connected && !filtering && !wtCollapsed && members.length > 1;
+                          const wtClass = [
+                            'wt-group',
+                            wtDragging ? 'is-dragging' : '',
+                            wtDropPos === 'before' ? 'is-drop-before' : '',
+                            wtDropPos === 'after' ? 'is-drop-after' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ');
+                          const wtCardReorderItems = canDragDirItems
+                            ? buildTouchReorderItems(itemIdx, visualItems.length, (dir) =>
+                                commitDirSessions(
+                                  dirKey,
+                                  moveDirectoryVisualItemByStep(fullIds, visualItems, wk, dir),
+                                ),
+                              )
+                            : [];
+
+                          return (
+                            <div
+                              className={wtClass}
+                              key={`wt-${wk}`}
+                              onDragOver={(e) => {
+                                const cur = dragRef.current;
+                                if (!cur || cur.kind !== 'dir-item' || cur.dirKey !== dirKey) return;
+                                e.stopPropagation();
+                                if (cur.key === wk) {
+                                  clearDropHover(dirScopeKey, wk);
+                                  return;
+                                }
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                updateDropHover(dirScopeKey, wk, computeDropPos(e));
+                              }}
+                              onDragLeave={(e) => {
+                                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                  clearDropHover(dirScopeKey, wk);
+                                }
+                              }}
+                              onDrop={(e) => {
+                                const cur = dragRef.current;
+                                if (!cur || cur.kind !== 'dir-item' || cur.dirKey !== dirKey) return;
+                                e.stopPropagation();
+                                e.preventDefault();
+                                const pos = computeDropPos(e);
+                                const draggedKey = cur.key;
+                                clearDrag();
+                                if (draggedKey !== wk) {
+                                  commitDirSessions(
+                                    dirKey,
+                                    reorderDirectoryVisualItems(fullIds, visualItems, draggedKey, wk, pos),
+                                  );
+                                }
+                              }}
+                            >
+                              <div className="wt-group-head">
+                                <div
+                                  role="button"
+                                  tabIndex={0}
+                                  className="wt-group-toggle"
+                                  draggable={canDragDirItems || undefined}
+                                  onDragStart={
+                                    canDragDirItems
+                                      ? (e) =>
+                                          startDrag(
+                                            e,
+                                            { kind: 'dir-item', dirKey, key: wk },
+                                            e.currentTarget.closest('.wt-group') as HTMLElement | null,
+                                          )
+                                      : undefined
+                                  }
+                                  onDragEnd={canDragDirItems ? clearDrag : undefined}
+                                  onClick={() => {
+                                    if (shouldSuppressClick()) return;
+                                    toggleWtFold(wk);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      toggleWtFold(wk);
+                                    }
+                                  }}
+                                  onContextMenu={(e) =>
+                                    openMenu(e, [
+                                      {
+                                        label: tx('newSessionInBranch', { branch: item.branch }),
+                                        icon: 'plus',
+                                        disabled: !connected,
+                                        run: () => openNewSession({ hostId: id, cwd: item.cwd }),
+                                      },
+                                      {
+                                        label: tx('manageWorktreeSpace'),
+                                        icon: 'git-worktree',
+                                        disabled: !connected,
+                                        run: () => openWorktreeSpaceModal(id),
+                                      },
+                                      ...(wtCardReorderItems.length ? ['-' as const, ...wtCardReorderItems] : []),
+                                    ])
+                                  }
+                                  title={`${item.branch} · ${item.cwd}`}
+                                >
+                                  <span className={`chev ${wtCollapsed ? '' : 'open'}`}>
+                                    <Icon name="chevron" size={10} />
+                                  </span>
+                                  <Icon name="git-branch" size={11} />
+                                  <span className="wt-group-branch truncate">{item.branch}</span>
+                                  <span
+                                    className="wt-group-meta"
+                                    title={
+                                      liveTerms > 0
+                                        ? tx('wtGroupMetaWithTerms', { sessions: members.length, terms: liveTerms })
+                                        : tx('wtGroupMetaSessions', { sessions: members.length })
+                                    }
+                                  >
+                                    <span className="wt-count-pill">{members.length}</span>
+                                    {liveTerms > 0 && (
+                                      <span className="wt-term-pill">
+                                        <Icon name="terminal" size={10} />
+                                        {liveTerms}
+                                      </span>
+                                    )}
+                                    {wtSum && <GroupSummaryMark kind={wtSum} />}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  className={`wt-group-add ${connected ? '' : 'hidden'}`}
+                                  draggable={false}
+                                  title={tx('newSessionInBranch', { branch: item.branch })}
+                                  onClick={() => openNewSession({ hostId: id, cwd: item.cwd })}
+                                >
+                                  <Icon name="plus" size={11} />
+                                </button>
+                              </div>
+                              <div className="wt-group-body">
+                                {(wtCollapsed ? members.filter(isActive) : members).map((m, mIdx) => (
+                                  <SessionRow
+                                    key={m.id}
+                                    hostId={id}
+                                    s={m}
+                                    active={isActive(m)}
+                                    hideWorktreeSub
+                                    sides={sideByParent.get(m.id)}
+                                    now={now}
+                                    drag={makeRowDrag(
+                                      { kind: 'wt-member', dirKey, wtKey: wk, id: m.id },
+                                      wtScopeKey,
+                                      m.id,
+                                      (cur) =>
+                                        cur.kind === 'wt-member' && cur.dirKey === dirKey && cur.wtKey === wk
+                                          ? cur.id
+                                          : null,
+                                      (draggedId, pos) =>
+                                        commitDirSessions(
+                                          dirKey,
+                                          reorderDirectorySubset(fullIds, memberIds, draggedId, m.id, pos),
+                                        ),
+                                      canDragWtMembers,
+                                    )}
+                                    reorderItems={
+                                      canDragWtMembers
+                                        ? buildTouchReorderItems(mIdx, memberIds.length, (dir) =>
+                                            commitDirSessions(
+                                              dirKey,
+                                              moveDirectorySubsetByStep(fullIds, memberIds, m.id, dir),
+                                            ),
+                                          )
+                                        : undefined
+                                    }
+                                  />
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                        <OldList
+                          k={dirKey}
+                          old={old}
+                          open={showOld.includes(dirKey)}
+                          onToggle={toggleOld}
+                          hostId={id}
+                          isActive={isActive}
+                          sideByParent={sideByParent}
+                          now={now}
+                          makeRowDrag={
+                            canDragOldItems
+                              ? (s) =>
+                                  makeRowDrag(
+                                    { kind: 'old-item', dirKey, id: s.id },
+                                    oldScopeKey,
+                                    s.id,
+                                    (cur) => (cur.kind === 'old-item' && cur.dirKey === dirKey ? cur.id : null),
+                                    (draggedId, pos) =>
+                                      commitDirSessions(
+                                        dirKey,
+                                        reorderDirectorySubset(fullIds, oldIds, draggedId, s.id, pos),
+                                      ),
+                                    true,
+                                  )
+                              : undefined
+                          }
+                          makeRowReorderItems={
+                            canDragOldItems
+                              ? (s, oIdx) =>
+                                  buildTouchReorderItems(oIdx, oldIds.length, (dir) =>
+                                    commitDirSessions(
+                                      dirKey,
+                                      moveDirectorySubsetByStep(fullIds, oldIds, s.id, dir),
+                                    ),
+                                  )
+                              : undefined
+                          }
+                        />
                       </>
                     )}
                   </div>

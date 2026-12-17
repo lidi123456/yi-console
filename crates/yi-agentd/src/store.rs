@@ -1,7 +1,7 @@
 //! SQLite persistence: session metadata, event log, usage records, queued messages.
 
 use anyhow::Result;
-use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ExternalMcpTier, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SessionInfo, Usage, UserMessageSummary};
+use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ExternalMcpTier, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SessionInfo, SidebarOrder, Usage, UserMessageSummary};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 #[cfg(test)]
 use serde_json::value::RawValue;
@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const KIND_BACKFILLED_META_KEY: &str = "events.kind_backfilled_v1";
+const SIDEBAR_ORDER_META_KEY: &str = "sidebar.order.v1";
 const READ_POOL_SIZE: usize = 2;
 
 #[derive(serde::Deserialize)]
@@ -675,6 +676,24 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub fn load_sidebar_order(&self) -> Result<SidebarOrder> {
+        let Some(raw) = self.meta_get(SIDEBAR_ORDER_META_KEY)? else {
+            return Ok(SidebarOrder::default());
+        };
+        match serde_json::from_str::<SidebarOrder>(&raw) {
+            Ok(order) => Ok(order),
+            Err(err) => {
+                crate::warn!("ignoring malformed sidebar order in daemon_meta: {err}");
+                Ok(SidebarOrder::default())
+            }
+        }
+    }
+
+    pub fn save_sidebar_order(&self, order: &SidebarOrder) -> Result<()> {
+        let json = serde_json::to_string(order)?;
+        self.meta_set(SIDEBAR_ORDER_META_KEY, &json)
     }
 
     /// Find user messages and assistant replies containing q (case-insensitive), newest first

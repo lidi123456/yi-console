@@ -4,10 +4,11 @@ import { isUnknownMethod } from '../rpcError';
 import { selectableTools } from '../newSessionTools';
 import { agentCapsOf, errorToast, getState, handleSessionsRemoved, hostAgents, hostStatus, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
-import { agentCaps, isAiSession, isHostSession, normDirPath, sessionAcpAgent, sessionAgentId, sessionProjectDir, sessionToolLabel, TOOL_LABEL, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
+import { agentCaps, isAiSession, isHostSession, sessionAcpAgent, sessionAgentId, sessionProjectDir, sessionToolLabel, TOOL_LABEL, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { markSeen, markUnread, unseenTurn } from '../overview';
+import { normDirKey } from '../sidebarOrder';
 import { canToggleReadState } from '../sidebarStatus';
 import { canReferenceSessions, sessionDigest } from '../sessionRefs';
 import { writeClipboard } from '../clipboard';
@@ -262,7 +263,10 @@ async function readableSessionsMenu(hostId: string, info: SessionInfo) {
 
 /** Delete every session in one working directory (the sidebar's directory row). Bottom-panel terminals go with their chat in Hub::delete */
 export async function deleteDirSessions(hostId: string, cwd: string) {
-  const list = (getState().sessions[hostId] ?? []).filter((s) => sessionProjectDir(s) === cwd && isHostSession(s));
+  const targetDir = normDirKey(cwd);
+  const list = (getState().sessions[hostId] ?? []).filter(
+    (s) => isHostSession(s) && s.tool !== 'browser' && normDirKey(sessionProjectDir(s)) === targetDir,
+  );
   if (list.length === 0) return;
   const busy = list.filter((s) => s.status === 'running' || s.status === 'starting' || s.status === 'waiting-permission').length;
   const name = cwd.split(/[\\/]/).filter(Boolean).pop() || cwd;
@@ -286,15 +290,15 @@ export async function deleteDirSessions(hostId: string, cwd: string) {
   const survivingCwds = new Set(
     allHostSessions
       .filter((s) => isHostSession(s) && !deletingIds.has(s.id))
-      .map((s) => normDirPath(s.cwd)),
+      .map((s) => normDirKey(s.cwd)),
   );
-  const removedCwds = new Set([normDirPath(cwd), ...ordered.map((s) => normDirPath(s.cwd))]);
+  const removedCwds = new Set([targetDir, ...ordered.map((s) => normDirKey(s.cwd))]);
   const wsTerms = allHostSessions.filter(
     (s) =>
       !!s.workspaceDir &&
       !deletingIds.has(s.id) &&
-      removedCwds.has(normDirPath(s.workspaceDir)) &&
-      !survivingCwds.has(normDirPath(s.workspaceDir)),
+      removedCwds.has(normDirKey(s.workspaceDir)) &&
+      !survivingCwds.has(normDirKey(s.workspaceDir)),
   );
   const allToDelete = [...ordered, ...wsTerms];
   const release = markSessionsDeleting(
@@ -506,7 +510,7 @@ function idItems(hostId: string, info: SessionInfo, opts?: { omitResume?: boolea
 }
 
 /** Files sessions have no process or conversation: only the session-record actions and directory shortcuts make sense */
-function filesMenu(hostId: string, info: SessionInfo, inSession?: boolean): (MenuItem | '-')[] {
+function filesMenu(hostId: string, info: SessionInfo, inSession?: boolean, reorderItems?: MenuItem[]): (MenuItem | '-')[] {
   const sid = info.id;
   return [
     ...(inSession ? [] : [{ label: tx('open'), icon: 'folder', run: () => navigate({ kind: 'session', hostId, sessionId: sid }) }]),
@@ -517,6 +521,7 @@ function filesMenu(hostId: string, info: SessionInfo, inSession?: boolean): (Men
       run: () => renameSession(hostId, info),
     },
     { label: info.pinned ? tx('unpin') : tx('pin'), icon: 'pin', run: () => call(hostId, sid, 'session.pin', { pinned: !info.pinned }) },
+    ...(reorderItems?.length ? ['-' as const, ...reorderItems] : []),
     '-',
     ...(inSession ? [] : [{ label: tx('viewChanges'), icon: 'diff', run: () => showChanges(hostId, sid) }]),
     { label: tx('portForwarding'), icon: 'external', run: () => navigate({ kind: 'ports', hostId }) },
@@ -527,7 +532,7 @@ function filesMenu(hostId: string, info: SessionInfo, inSession?: boolean): (Men
 }
 
 /** Browser sessions have no AI coding process directly: expose browser-specific record & container actions */
-function browserMenu(hostId: string, info: SessionInfo, inSession?: boolean): (MenuItem | '-')[] {
+function browserMenu(hostId: string, info: SessionInfo, inSession?: boolean, reorderItems?: MenuItem[]): (MenuItem | '-')[] {
   const sid = info.id;
   const pid = info.browser?.profileId;
   const otherOwners = pid
@@ -542,6 +547,7 @@ function browserMenu(hostId: string, info: SessionInfo, inSession?: boolean): (M
       run: () => renameSession(hostId, info),
     },
     { label: info.pinned ? tx('unpin') : tx('pin'), icon: 'pin', run: () => call(hostId, sid, 'session.pin', { pinned: !info.pinned }) },
+    ...(reorderItems?.length ? ['-' as const, ...reorderItems] : []),
     '-',
     { label: tx('manageBrowserContainers'), icon: 'layers', run: () => openBrowserProfileModal(hostId) },
     { label: tx('portForwarding'), icon: 'external', run: () => navigate({ kind: 'ports', hostId }) },
@@ -703,6 +709,8 @@ export function sessionMenu(
     term?: boolean;
     onToggleTerm?: () => void;
     menuAnchor?: { clientX: number; clientY: number };
+    /** Touch-only reorder entries supplied by Sidebar for movable rows */
+    reorderItems?: MenuItem[];
   } = {},
 ): (MenuItem | '-')[] {
   const alive = info.status !== 'exited' && info.status !== 'error';
@@ -710,8 +718,8 @@ export function sessionMenu(
   const mobile = isMobile();
   const curView = getState().view;
   const isCurrentSession = !!opts.inSession || (curView.kind === 'session' && curView.hostId === hostId && curView.sessionId === sid);
-  if (info.tool === 'files') return filesMenu(hostId, info, opts.inSession);
-  if (info.tool === 'browser') return browserMenu(hostId, info, opts.inSession);
+  if (info.tool === 'files') return filesMenu(hostId, info, opts.inSession, opts.reorderItems);
+  if (info.tool === 'browser') return browserMenu(hostId, info, opts.inSession, opts.reorderItems);
   if (info.bot?.role === 'bot') return botSessionMenu(hostId, info, opts);
   return [
     ...(opts.inSession ? [] : [{ label: tx('open'), icon: 'chat', run: () => navigate({ kind: 'session', hostId, sessionId: sid }) }]),
@@ -749,6 +757,7 @@ export function sessionMenu(
         ]
       : []),
         ]),
+    ...(opts.reorderItems?.length ? ['-' as const, ...opts.reorderItems, '-' as const] : []),
     ...(info.parentId ? [] : [{ label: tx('newWithSameSettings'), icon: 'plus', run: () => duplicateSession(hostId, info) }]),
     ...(agentCapsOf(hostId, info).terminal && isAiSession(info) && !info.parentId
       ? [

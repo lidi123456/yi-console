@@ -43,7 +43,13 @@ import {
 import { useSyncExternalStore } from 'react';
 import { getLang, getT, onLangChange, trErr } from './i18n';
 import { fmtAt } from './limit';
-import { isUnknownMethod, rpcErrorDetail, type ErrorDetail } from './rpcError';
+import { isUnknownMethod, RPC_ERR, rpcErrorCode, rpcErrorDetail, rpcErrorKey, type ErrorDetail } from './rpcError';
+import {
+  EMPTY_SIDEBAR_ORDER,
+  createSidebarOrderSync,
+  isSidebarOrderEmpty,
+  normalizeSidebarOrder,
+} from './sidebarOrder';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { forgetHost, forgetSessions, markSeen, pruneHostSessions, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
 import { dropHostBots, findBot, notifyBotsTransportReconnected, refreshBots } from './bots';
@@ -81,6 +87,8 @@ import {
   type SessionCachePrefs,
   type SessionCacheStats,
   type SessionInfo,
+  type SidebarOrder,
+  type SidebarOrderSetParams,
   type Snippet,
   type ToolInfo,
   type ToolJob,
@@ -180,6 +188,8 @@ export interface State {
   hostsLoaded: boolean;
   localSupported: boolean;
   sessions: Record<string, SessionInfo[]>;
+  /** Host-wide custom sidebar ordering synced from daemon (`daemon_meta`) or legacy localStorage fallback */
+  sidebarOrder: Record<string, SidebarOrder>;
   view: View;
   deploy: Record<string, string[]>;
   /** yi-agentd upgrade progress, per host */
@@ -209,6 +219,7 @@ let state: State = {
   hostsLoaded: false,
   localSupported: true,
   sessions: {},
+  sidebarOrder: {},
   view: { kind: 'new' },
   deploy: {},
   upgrades: {},
@@ -1413,6 +1424,7 @@ export async function refreshHosts() {
   });
   for (const h of hosts) if (h.status.status === 'connected') {
     refreshSessions(h.config.id);
+    refreshSidebarOrder(h.config.id);
     reportLang(h.config.id);
     refreshBots(h.config.id);
     void refreshRemoteDesktopHost(h.config.id).then(() => {
@@ -1425,6 +1437,61 @@ export async function refreshHosts() {
 /** Tell yi-agentd the UI language, so the "continue" it sends by itself after a usage limit matches it. Older daemons lack the method */
 function reportLang(hostId: string) {
   rpc(hostId, 'settings.uiLang', { lang: getLang() }).catch(() => {});
+}
+
+// ---------- Host-wide custom sidebar order (daemon-synced with legacy localStorage fallback) ----------
+
+function sidebarOrderLocalKey(hostId: string): string {
+  return `sidebar-order-${hostId}`;
+}
+
+function readLocalSidebarOrder(hostId: string): SidebarOrder | null {
+  const raw = lsGet<Partial<SidebarOrder> | null>(sidebarOrderLocalKey(hostId), null);
+  if (!raw || typeof raw !== 'object') return null;
+  const norm = normalizeSidebarOrder(raw);
+  return isSidebarOrderEmpty(norm) ? null : norm;
+}
+
+function clearLocalSidebarOrder(hostId: string) {
+  try {
+    localStorage.removeItem(sidebarOrderLocalKey(hostId));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+const sidebarOrderSync = createSidebarOrderSync({
+  rpcGet: (hostId) => rpc<SidebarOrder>(hostId, 'sidebar.order.get'),
+  rpcSet: (hostId, params) => rpc<SidebarOrder>(hostId, 'sidebar.order.set', { ...params }),
+  getUiOrder: (hostId) => state.sidebarOrder[hostId] ?? EMPTY_SIDEBAR_ORDER,
+  setUiOrder: (hostId, order) => {
+    setState((s) => ({
+      sidebarOrder: { ...s.sidebarOrder, [hostId]: order },
+    }));
+  },
+  readLocal: readLocalSidebarOrder,
+  writeLocal: (hostId, order) => lsSet(sidebarOrderLocalKey(hostId), order),
+  clearLocal: clearLocalSidebarOrder,
+  isUnknownMethod,
+  isConflict: (err) =>
+    rpcErrorCode(err) === RPC_ERR.CONFLICT || rpcErrorKey(err) === 'sidebar.orderConflict',
+  onConflict: (err) => {
+    toast(trErr(err instanceof Error ? err.message : String(err), rpcErrorDetail(err)), 'info');
+  },
+  onError: errorToast,
+});
+
+export function refreshSidebarOrder(hostId: string, forceApply = false): Promise<boolean> {
+  return sidebarOrderSync.refresh(hostId, forceApply);
+}
+
+/** Update or reset one sidebar order scope with optimistic UI and serialized optimistic-lock writes.
+ *  Resolves `true` only when the change genuinely persisted (daemon or legacy local fallback). */
+export function updateSidebarOrder(
+  hostId: string,
+  params: Omit<SidebarOrderSetParams, 'expectedRev'>,
+): Promise<boolean> {
+  return sidebarOrderSync.update(hostId, params);
 }
 
 function isMainSessionVisible(hostId: string, sessionId: string): boolean {
@@ -2573,6 +2640,7 @@ export function startEventLoop() {
         }));
         if (status.status === 'connected') {
           refreshSessions(hostId);
+          refreshSidebarOrder(hostId);
           catchUpHost(hostId);
           reportLang(hostId);
           refreshBots(hostId);
@@ -2601,6 +2669,7 @@ export function startEventLoop() {
           dropHostBots(hostId);
           dropRemoteDesktopHost(hostId);
           onNotesRemoteHostDisconnected(hostId);
+          sidebarOrderSync.onDisconnect(hostId);
         }
         break;
       }
@@ -2844,6 +2913,10 @@ function onNotification(hostId: string, method: string, p: any) {
       }));
       handleSessionsRemoved(hostId, [p.sessionId]);
       break;
+    case 'sidebar.orderUpdated': {
+      sidebarOrderSync.onNotification(hostId, p);
+      break;
+    }
     case 'session.event': {
       const key = skey(hostId, p.sessionId);
       const d = sessionData.get(key);

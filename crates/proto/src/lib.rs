@@ -723,6 +723,63 @@ pub struct BrowserBookmark {
     pub updated_at: i64,
 }
 
+/// Host-wide custom sidebar ordering persisted in daemon SQLite (`daemon_meta`) and synced across clients.
+/// Directory keys are normalized paths (`\` -> `/`, trailing `/` trimmed, Windows drive lowercased).
+/// Membership is always authoritative from live sessions (`SessionInfo.pinned`, `cwd`, `tool`);
+/// unlisted items (newly created or newly pinned) sort ahead of listed items by `created_at DESC`
+/// (or `min(created_at) DESC` for directories).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarOrder {
+    /// Monotonic revision bumped on every write for optimistic concurrency control.
+    #[serde(default)]
+    pub rev: u64,
+    /// Custom order of pinned session IDs (shared across directory and time layouts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
+    /// Custom order of normalized directory keys (`normDirPath(projectDir)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<String>,
+    /// Custom order of Web Browser session IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browsers: Vec<String>,
+    /// Custom flat session ID order per normalized directory key (retains pinned and folded sessions
+    /// so unpinning and folding preserve exact slots; worktree cards derive position from their topmost member).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub groups: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SidebarOrderScope {
+    Pinned,
+    Dirs,
+    Browsers,
+    Dir,
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarOrderSetParams {
+    pub scope: SidebarOrderScope,
+    /// Required when `scope == SidebarOrderScope::Dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Ordered IDs (session IDs or normalized directory keys) for single-scope updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
+    /// Full snapshot used only with `scope == SidebarOrderScope::All` (for one-time legacy migration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<SidebarOrder>,
+    /// Clears the target scope (or all scopes when `scope == All`) back to creation-time defaults.
+    #[serde(default)]
+    pub reset: bool,
+    /// Optional optimistic lock revision; rejected with `error_codes::CONFLICT` if daemon rev differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rev: Option<u64>,
+}
+
 /// Scope and filter metadata attached to a read-only AI code review side chat
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -3095,6 +3152,10 @@ pub mod methods {
     pub const SESSION_INTERRUPTED: &str = "session.interrupted";
     /// {sessionId, pinned}
     pub const SESSION_PIN: &str = "session.pin";
+    /// {} -> SidebarOrder: fetch host-wide manual sidebar ordering
+    pub const SIDEBAR_ORDER_GET: &str = "sidebar.order.get";
+    /// SidebarOrderSetParams -> SidebarOrder: update or reset one sidebar order scope with optional `expectedRev` lock
+    pub const SIDEBAR_ORDER_SET: &str = "sidebar.order.set";
     /// {sessionId, mode: structured | terminal}: switch the same session between chat and terminal mode, continuing the same tool session
     pub const SESSION_SET_MODE: &str = "session.setMode";
     /// {sessionId, taskId}: stop a background task
@@ -3538,6 +3599,8 @@ pub mod methods {
     pub const EV_BROWSER_INSPECT_PICKED: &str = "browser.inspect.picked";
     /// {agents: Vec<AcpAgentInfo>}: host-configured custom ACP agents changed
     pub const EV_ACP_AGENTS_UPDATED: &str = "acp.agentsUpdated";
+    /// SidebarOrder: host-wide manual sidebar order changed on this daemon
+    pub const EV_SIDEBAR_ORDER_UPDATED: &str = "sidebar.orderUpdated";
 
     /// Returns true if `method` is a privileged account / provider-auth RPC (v2 `agents.accounts.*` or v1 `tools.accounts.*`).
     pub fn is_agent_account_rpc(method: &str) -> bool {

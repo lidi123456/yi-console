@@ -2073,3 +2073,22 @@ export interface NavReferencesResult {
   totalHits: number;
   hits: NavReferenceHit[];
 }
+
+export interface SidebarOrder {
+  rev: number;
+  pinned: string[];
+  dirs: string[];
+  browsers: string[];
+  groups: Record<string, string[]>;
+}
+
+export type SidebarOrderScope = 'pinned' | 'dirs' | 'browsers' | 'dir' | 'all';
+
+export interface SidebarOrderSetParams {
+  scope: SidebarOrderScope;
+  dir?: string;
+  ids?: string[];
+  order?: SidebarOrder;
+  reset?: boolean;
+  expectedRev?: number;
+}

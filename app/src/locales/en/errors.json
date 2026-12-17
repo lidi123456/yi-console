@@ -1060,6 +1060,11 @@
   "settings": {
     "unknownLang": "Unknown language: {{lang}}"
   },
+  "sidebar": {
+    "invalidOrderDir": "Directory path is required to reorder sessions",
+    "invalidOrderPayload": "Invalid sidebar order update",
+    "orderConflict": "Sidebar order was updated on another device; refreshed to latest"
+  },
   "ssh": {
     "authFailed": "Authentication failed (user {{user}}, method {{method}})",
     "authTimeout": "SSH authentication timed out for {{host}}:{{port}}",
