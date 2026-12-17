@@ -4,8 +4,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, sessionInfo, toast } from '../store';
-import { TOOL_LABEL } from '../types';
+import { errorToast, sessionInfo, toast, useStore } from '../store';
+import { resolveSessionBadge, sessionToolLabel } from '../types';
 import {
   OPEN_ADOPT_SESSION_EVENT,
   botCall,
@@ -34,6 +34,7 @@ function AdoptSessionDialog({
   useBack(true, onClose);
 
   const info = sessionInfo(hostId, sessionId);
+  const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
   const enabledBots = useMemo(() => bots.filter((b) => b.config.enabled), [bots]);
   const [selectedBot, setSelectedBot] = useState<string>(() => {
     const withBinding = enabledBots.find((b) => (b.bindings ?? []).some((x) => x.enabled));
@@ -89,18 +90,23 @@ function AdoptSessionDialog({
           </button>
         </div>
 
-        {info && (
-          <div className="bot-adopt-ctx">
-            <div className="row">
-              <ToolBadge tool={info.tool} size={14} />
-              <strong className="truncate">{info.title || info.cwd}</strong>
-              <span className="muted small">· {TOOL_LABEL[info.tool] ?? info.tool}</span>
-            </div>
-            <span className="mono muted small truncate">
-              {info.worktree?.branch || info.cwd}
-            </span>
-          </div>
-        )}
+        {info &&
+          (() => {
+            const badge = resolveSessionBadge(info, hostHello?.agents, hostHello?.acpAgents);
+            const label = sessionToolLabel(info, hostHello?.acpAgents, hostHello?.agents);
+            return (
+              <div className="bot-adopt-ctx">
+                <div className="row">
+                  <ToolBadge tool={badge.tool} size={14} label={badge.label} color={badge.color} />
+                  <strong className="truncate">{info.title || info.cwd}</strong>
+                  <span className="muted small">· {label}</span>
+                </div>
+                <span className="mono muted small truncate">
+                  {info.worktree?.branch || info.cwd}
+                </span>
+              </div>
+            );
+          })()}
 
         <div className="field">
           <label>{t('adoptChooseBot')}</label>

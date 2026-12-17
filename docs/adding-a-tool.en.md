@@ -24,9 +24,8 @@ A built-in agent usually needs both modes: **chat mode** (structured; Yi Console
 | Vertical agent module: define `pub(crate) const ID: &str` and `BINARY_NAMES: &[&str]`, implement `AiAgent` (`id`, `display_name`, `capabilities()`, `detect_info()`, `start_structured()`, `resolve_program()` via `tools::resolve_agent_binary`, `native_memory_sources()`, `forget_probes()`, `pre_send_check()`, `native_statusline()`, etc.) plus optional domain sub-traits (`AgentModelPolicy`, `AgentTerminal`, `AgentHistory` in `agents/<name>/history.rs`, `AgentProbe` in `probe.rs`, `AgentAccountDriver` (with `auth_schema()`) in `accounts.rs`, `AgentProviderAuth` in `provider_auth.rs`, `AgentSkills`, `AgentStatsSource` in `stats.rs`, `AgentSubagentLog`), and register one line in `AgentRegistry::new(...)` | `crates/yi-agentd/src/agents/<name>/`, `crates/yi-agentd/src/agents/mod.rs` |
 | **Do NOT touch frozen v1 protocol layers**: `ToolKind` (`crates/proto/src/lib.rs`), `crates/proto/src/agent.rs`, and `crates/client/src/compat.rs` are frozen for v1 compatibility only. New built-in agents use open `AgentId` strings (`legacy_tool_kind() -> None`) and work end-to-end with zero protocol changes | _(no edit required)_ |
 | ACP dialect (launch args, `probe_args()`, env overrides, startup timeout, background polling, steering, and JSON-RPC hooks) | `crates/yi-agentd/src/agents/<name>/dialect.rs` (`impl AcpDialect`; do **not** add concrete agents to `adapters/acp/`) |
-| Optional frontend offline fallback label / capabilities (live v2 hosts override via `hello.agents` + `AgentInfo.displayName`/`color`) | `app/src/types.ts` (`TOOL_LABEL`, `OFFLINE_BUILTIN_CAPS`) |
-| Agent badge (the official logo, inlined as code, with source and license noted) | `ToolBadge` in `app/src/components/Icon.tsx` |
-| Agent color `--c-<agent>` (paired light and dark tokens; verified by `styles-layers.test.mjs`; `.sub-tool-badge` consumes `--sub-tool-color` dynamically with zero `chat.css` changes) | `app/src/styles/tokens.css` |
+| Optional frontend offline fallback capabilities (live v2 hosts override via `hello.agents` + `AgentInfo.displayName`/`color`; never expand frozen v1 `ToolKind` or `TOOL_LABEL`) | `app/src/types.ts` (`OFFLINE_BUILTIN_CAPS`) |
+| **Official brand SVG logo & theme token (required)**: every built-in agent must render its own official vector brand logo centered inside the 24×24 rounded `TILE` (prefer `@lobehub/icons` MIT assets or official brand SVGs), **never** falling back to a plain letter/monogram avatar (letter fallback is reserved for custom ACP or unknown agents); also add `--c-<id>` in `tokens.css` aligned with the backend `AgentInfo.color` | `ToolBadge` in `app/src/components/Icon.tsx`, `app/src/styles/tokens.css` |
 | Bilingual UI copy if the agent introduces new agent-specific keys (keep existing `errors.json` keys and `{{tool}}` placeholders intact) | `app/src/locales/{zh,en}/*.json` (verified by `npm run i18n:check`) |
 
 > Permission modes, terminal/effort/offline-history/account/provider-auth/quota/usage-source/update/native-memory capabilities are declared by `AiAgent` and published via `hello.agents`. Do **not** add concrete agent branches to `crates/proto/`, `crates/client/src/compat.rs`, `hub/`, `adapters/acp/{mod.rs,dispatch.rs,dialect.rs}`, `tools.rs`, `history.rs`, `skills.rs`, `mcp.rs`, `memory/store.rs`, `review_service.rs`, `crates/bots/src/backend.rs`, or frontend business components (`AccountManagerModal`, `McpSettingsCard`, `SettingsView`, `HostToolsSection`, `HistoryView`, `ContinueCliModal`, `SubagentTab`, `StatsView`, `perm.ts`, `chat.css`) — all are enforced by static word-boundary architecture guards.
@@ -159,12 +158,12 @@ Chat mode should tell the model "reference absolute paths on the host as Markdow
 - If there are no local logs, rely on the `Usage` events reported by the adapter (only sessions inside Yi Console are counted), and document the accounting rules in `docs/internals/tools.md`.
 - Context ratio: ACP's standard `usage_update`, or wherever the agent keeps it privately (Qoder's `context_usage_ratio`, Cursor's `store.db`).
 
-## 7. Chat display compatibility (`app/src/components/ChatView.tsx`)
+## 7. Chat display compatibility (normalize in backend, never branch in `ChatView.tsx`)
 
-- `toolName()`: map the tool's original names to the unified ones (Bash / Read / Update / Write / Grep / WebFetch…) so the timeline looks the same.
-- `toolKind()`: produce a result summary by type. File-editing tools must expose the path and the change.
-- `parseOutput()`: unwrap the tool's result format (Cursor's JSON wrapped in another string, Kiro's `{"items":[{"Json"|"Text":…}]}`) and extract stdout, stderr and exit code of commands.
-- Unknown tools show their raw name, with the summary falling back to "first 3 lines of output". This is a fallback, not a substitute for the three items above.
+- **Do not add agent-specific branches or tool-name tables to `app/src/components/ChatView.tsx`**.
+- **ACP agents**: `adapters/acp/dispatch.rs` falls back to the standard ACP `kind` field (`execute`, `edit`, `read`, `search`, `fetch`, ...) and converts ACP `diff` blocks directly into `FileDiff`. Unwrap provider-specific command/output wrappers inside your `AcpDialect` (`format_command_text`, `format_raw_output_text`, `on_tool_call_done`).
+- **Standalone adapters**: normalize tool names to unified names (`Bash`, `Read`, `Update`, `Write`, `Grep`, `Glob`, `WebFetch`, ...) and unwrap command stdout/stderr/exit codes before emitting `EventBody::ToolCall` / `EventBody::ToolResult`.
+- Unknown tools automatically display their raw name and fall back to the first 3 lines of output.
 
 ## 8. Documentation and tests
 
@@ -199,6 +198,6 @@ History and the rest:
 - [ ] The history page can list, view and continue sessions (including resuming after a failed first load)
 - [ ] "Continue with another tool" can hand this tool's log to other tools and take over theirs
 - [ ] Usage and quota are shown correctly, and the explanatory text states what is counted
-- [ ] Badge and colors look right in light and dark; both the Chinese and English UI are correct
+- [ ] Renders the agent's own official SVG brand logo (not a letter monogram fallback), and badge/colors look right in light and dark; both the Chinese and English UI are correct
 - [ ] The executable is found on Windows, Linux and macOS
 - [ ] `docs/internals/tools.md` is updated

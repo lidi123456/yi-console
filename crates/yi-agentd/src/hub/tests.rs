@@ -8850,6 +8850,12 @@ fn hub_contains_zero_concrete_ai_agent_branches() {
         let allowed: &[&str] = if name == "models.rs" {
             // Frozen bilingual i18n keys in app/src/locales/{en,zh}/errors.json kept for UI compatibility.
             &["\"model.cursorQueryTimeout\"", "\"model.cursorIncompleteList\""]
+        } else if name == "mod.rs" {
+            // Non-agent browser side-chat feature identifiers ("Ask AI Copilot").
+            &["ensure_copilot_browser", "is_browser_copilot", "needs_copilot_sync"]
+        } else if name == "deliver.rs" {
+            // Non-agent UI feature name for the browser side-chat panel.
+            &["AI Copilot side chat"]
         } else {
             &[]
         };

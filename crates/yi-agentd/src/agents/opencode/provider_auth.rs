@@ -369,7 +369,7 @@ pub(crate) fn list(logins: Vec<AccountLoginUpdate>) -> Result<ProviderAuthSummar
         ui_hints: Some(ProviderAuthUiHints {
             empty_desc_key: Some("providerEmptyDesc".into()),
             import_placeholder_key: Some("providerImportPlaceholder".into()),
-            cli_login_command: Some("opencode auth login".into()),
+            cli_login_command: Some("opencode auth login {provider}".into()),
         }),
     })
 }

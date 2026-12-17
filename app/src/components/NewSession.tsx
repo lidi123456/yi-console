@@ -11,7 +11,7 @@ import { nextContextRefId, serializeContextMessage, type ContextRef } from '../c
 import { getNotesClientMcpSpec, notesCall, unmapHost } from '../notes';
 import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../agentAuthMenu';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
-import { agentCaps, isHostSession, sessionAgentId, sessionProjectDir, TOOL_LABEL, type AcpAgentInfo, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
+import { agentCaps, isHostSession, resolveAgentDisplay, sessionAgentId, sessionProjectDir, TOOL_LABEL, type AcpAgentInfo, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
@@ -1376,12 +1376,17 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             }
             onClick={(e) => {
               const items: (MenuItem | '-')[] = [
-                ...visibleBuiltinTools.map((t) => ({
-                  label: TOOL_LABEL[t.kind],
-                  tool: t.kind,
-                  active: t.kind === tool,
-                  run: () => setTool(t.kind),
-                })),
+                ...visibleBuiltinTools.map((t) => {
+                  const disp = resolveAgentDisplay(t.kind, hostAgentsList);
+                  return {
+                    label: disp.label,
+                    tool: t.kind,
+                    toolLabel: disp.label,
+                    toolColor: disp.color,
+                    active: t.kind === tool,
+                    run: () => setTool(t.kind),
+                  };
+                }),
               ];
               if (enabledAcpAgents.length > 0) {
                 if (items.length > 0) items.push('-');
@@ -1414,9 +1419,17 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
           >
             {noUsableTool ? (
               <Icon name="alert" size={14} />
-            ) : (
-              <ToolBadge tool={tool} size={14} label={curAcp?.name} color={curAcp?.color} />
-            )}
+            ) : (() => {
+              const disp = isAcpTool ? null : resolveAgentDisplay(selectedAgentId, hostAgentsList);
+              return (
+                <ToolBadge
+                  tool={tool}
+                  size={14}
+                  label={isAcpTool ? curAcp?.name : disp?.label}
+                  color={isAcpTool ? curAcp?.color : disp?.color}
+                />
+              );
+            })()}
             <span className="truncate">
               {noUsableTool
                 ? tx('noAvailableTool')

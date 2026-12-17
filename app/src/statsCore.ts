@@ -119,7 +119,7 @@ export const ZERO_USAGE: Usage = {
 };
 
 export const TOOL_VAR: Record<string, string> = {
-  ...Object.fromEntries(offlineBuiltinAgentIds().map((id) => [id, `var(--c-${id})`])),
+  ...Object.fromEntries(offlineBuiltinAgentIds().map((id) => [id, `var(--c-${id}, var(--text-3))`])),
   acp: 'var(--c-acp)',
   shell: 'var(--c-shell)',
 };

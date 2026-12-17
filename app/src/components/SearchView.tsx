@@ -3,7 +3,7 @@ import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { navigate, useStore } from '../store';
 import { rpc } from '../transport';
-import { sessionAcpAgent, sessionToolLabel, TOOL_LABEL, type SearchHit } from '../types';
+import { resolveAgentDisplay, resolveSessionBadge, sessionToolLabel, type SearchHit } from '../types';
 import { basename, timeAgo } from '../util';
 import { Icon, ToolBadge } from './Icon';
 
@@ -117,13 +117,21 @@ export function SearchView({ initial }: { initial?: string }) {
       {groups?.map((g) => {
         const hostObj = hosts.find((h) => h.config.id === g.hostId);
         const sess = (allSessions[g.hostId] ?? []).find((s) => s.id === g.sessionId);
+        const hostAgentsList = hostObj?.status.hello?.agents;
         const acpAgents = hostObj?.status.hello?.acpAgents;
-        const acp = sess?.tool === 'acp' ? sessionAcpAgent(sess, acpAgents) : undefined;
-        const toolLabel = sess ? sessionToolLabel(sess, acpAgents) : TOOL_LABEL[g.tool];
+        const badge = sess
+          ? resolveSessionBadge(sess, hostAgentsList, acpAgents)
+          : (() => {
+              const d = resolveAgentDisplay(g.tool, hostAgentsList, acpAgents);
+              return { tool: g.tool, label: d.label, color: d.color };
+            })();
+        const toolLabel = sess
+          ? sessionToolLabel(sess, acpAgents, hostAgentsList)
+          : resolveAgentDisplay(g.tool, hostAgentsList, acpAgents).label;
         return (
         <div key={g.hostId + g.sessionId} className="card search-group">
           <button className="search-session" onClick={() => navigate({ kind: 'session', hostId: g.hostId, sessionId: g.sessionId })}>
-            <ToolBadge tool={g.tool} size={18} label={acp?.name || sess?.acpAgentName} color={acp?.color} />
+            <ToolBadge tool={badge.tool} size={18} label={badge.label} color={badge.color} />
             <span className="truncate">{g.title || t('newSession')}</span>
             <span className="muted small truncate">
               {toolLabel} · {hostObj?.config.name ?? g.hostName} · {basename(g.cwd)}

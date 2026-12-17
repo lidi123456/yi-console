@@ -13,33 +13,6 @@ export interface AcpPreset {
 /** Curated offline presets for popular ACP-native coding CLIs (zero network / zero CSP impact). */
 export const ACP_PRESETS: readonly AcpPreset[] = [
   {
-    id: 'copilot',
-    name: 'GitHub Copilot',
-    command: 'copilot',
-    args: ['--acp', '--stdio'],
-    color: '#2563eb',
-    loginHint: 'copilot login',
-    descKey: 'presetCopilotDesc',
-  },
-  {
-    id: 'kimi',
-    name: 'Kimi Code',
-    command: 'kimi',
-    args: ['acp'],
-    color: '#0ea5e9',
-    loginHint: 'kimi login',
-    descKey: 'presetKimiDesc',
-  },
-  {
-    id: 'trae',
-    name: 'TRAE CLI',
-    command: 'traecli',
-    args: ['acp', 'serve'],
-    color: '#10b981',
-    loginHint: 'traecli login',
-    descKey: 'presetTraeDesc',
-  },
-  {
     id: 'qwen',
     name: 'Qwen Code',
     command: 'qwen',
@@ -56,15 +29,6 @@ export const ACP_PRESETS: readonly AcpPreset[] = [
     color: '#f59e0b',
     loginHint: 'cline auth',
     descKey: 'presetClineDesc',
-  },
-  {
-    id: 'goose',
-    name: 'Goose',
-    command: 'goose',
-    args: ['acp'],
-    color: '#ec4899',
-    loginHint: 'goose configure',
-    descKey: 'presetGooseDesc',
   },
 ];
 

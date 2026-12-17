@@ -40,8 +40,9 @@ import { rpc } from '../../transport';
 import {
   agentCaps,
   isHostSession,
+  resolveAgentDisplay,
+  resolveSessionBadge,
   sessionAgentId,
-  TOOL_LABEL,
   type ModelConfigOption,
   type ModelOption,
   type QuestionAnswer,
@@ -309,6 +310,7 @@ export function NoteAiSidePane({
 
   const effectiveHostId = activeRef ? activeRef.hostId : hostId;
   const effectiveAgentsList = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.agents : undefined));
+  const effectiveAcpAgents = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.acpAgents : undefined));
   const effectiveToolsList = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.tools : undefined));
   const effectiveTool: ToolKind | '' = activeInfo ? ((sessionAgentId(activeInfo) ?? activeInfo.tool) as ToolKind) : tool;
   const authCtxRef = useRef({
@@ -671,7 +673,15 @@ export function NoteAiSidePane({
   };
 
   const cwdShort = cwd.replace(/\\/g, '/').split('/').filter(Boolean).pop() || cwd;
-  const activeToolLabel = activeInfo ? TOOL_LABEL[activeInfo.tool] : tool ? TOOL_LABEL[tool] : t('aiSideNoTool');
+  const activeBadge = activeInfo
+    ? resolveSessionBadge(activeInfo, effectiveAgentsList, effectiveAcpAgents)
+    : tool
+      ? (() => {
+          const d = resolveAgentDisplay(tool, effectiveAgentsList, effectiveAcpAgents);
+          return { tool, label: d.label, color: d.color };
+        })()
+      : null;
+  const activeToolLabel = activeBadge?.label || (activeInfo ? activeInfo.tool : tool || t('aiSideNoTool'));
 
   const innerContent = (
     <>
@@ -732,16 +742,21 @@ export function NoteAiSidePane({
           onClick={(e) => {
             openMenu(
               e,
-              availableTools.map((tk) => ({
-                label: TOOL_LABEL[tk],
-                tool: tk,
-                active: tk === tool,
-                run: () => setPickedTool(tk),
-              })),
+              availableTools.map((tk) => {
+                const disp = resolveAgentDisplay(tk, effectiveAgentsList, effectiveAcpAgents);
+                return {
+                  label: disp.label,
+                  tool: tk,
+                  toolLabel: disp.label,
+                  toolColor: disp.color,
+                  active: tk === tool,
+                  run: () => setPickedTool(tk),
+                };
+              }),
             );
           }}
         >
-          {activeInfo ? <ToolBadge tool={activeInfo.tool} size={12} /> : tool ? <ToolBadge tool={tool} size={12} /> : null}
+          {activeBadge ? <ToolBadge tool={activeBadge.tool} size={12} label={activeBadge.label} color={activeBadge.color} /> : null}
           <span className="truncate">{activeToolLabel}</span>
           {!activeInfo && availableTools.length > 1 && <Icon name="down" size={10} />}
         </button>
@@ -1003,6 +1018,7 @@ export function NoteAiSidePane({
               key={openAsk.id}
               ask={openAsk}
               tool={activeInfo.tool}
+              toolLabel={activeToolLabel}
               compact
               onSend={(txt) =>
                 rpc(activeRef.hostId, 'session.send', { sessionId: activeRef.sessionId, text: txt }).catch(errorToast)

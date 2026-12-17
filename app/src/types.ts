@@ -1845,6 +1845,126 @@ const OFFLINE_BUILTIN_CAPS: Record<string, AgentCapabilities> = {
     resumeCliTemplate: 'pi --session {id}',
     handoffFormatHintKey: 'jsonlOneJsonObjectPer5',
   },
+  'github-copilot': {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'auto', 'plan', 'bypass'],
+      terminal: ['default', 'plan', 'bypass'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: true, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+    effort: true,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    sessionUsageMode: 'tokens',
+    history: { supported: true, localListable: true, localReadable: true },
+    compact: { hideUserBubble: false, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'copilot update', npmPackage: '@github/copilot' },
+    resumeCliTemplate: 'copilot --resume {id}',
+    handoffFormatHintKey: 'jsonlCopilotEvents',
+  },
+  kimi: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'acceptEdits', 'plan', 'bypass'],
+      terminal: ['default', 'acceptEdits', 'plan', 'bypass'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: false, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+    effort: true,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    sessionUsageMode: 'tokens',
+    history: { supported: true, localListable: true, localReadable: true },
+    compact: { hideUserBubble: false, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'kimi upgrade --yes' },
+    resumeCliTemplate: 'kimi --session {id}',
+    handoffFormatHintKey: 'jsonlKimiWire',
+  },
+  trae: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'auto', 'plan', 'bypass'],
+      terminal: ['default', 'auto', 'plan', 'bypass'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: false, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+    effort: true,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    sessionUsageMode: 'tokens',
+    history: { supported: true, localListable: true, localReadable: true },
+    compact: { hideUserBubble: false, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'traecli update' },
+    resumeCliTemplate: 'traecli --resume {id}',
+    handoffFormatHintKey: 'jsonlOneJsonObjectPer2',
+  },
+  goose: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'auto', 'bypass'],
+      terminal: ['default', 'auto', 'bypass'],
+    },
+    bypassRestart: 'never',
+    midTurnSteer: { supported: false, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+    effort: false,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'providerAuth',
+    providerMultiCredential: true,
+    quota: true,
+    sessionUsageMode: 'tokens',
+    history: { supported: true, localListable: true, localReadable: true },
+    compact: { hideUserBubble: false, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'goose update' },
+    resumeCliTemplate: 'goose session -r --session-id {id}',
+    handoffFormatHintKey: null,
+  },
+  amp: {
+    structured: true,
+    terminal: true,
+    permissionModes: {
+      structured: ['default', 'bypass'],
+      terminal: ['default', 'bypass'],
+    },
+    bypassRestart: 'onToggle',
+    midTurnSteer: { supported: false, allowWhileWaitingPerm: false, allowSlash: false, allowImages: false },
+    effort: true,
+    modelConfig: false,
+    nativeFork: false,
+    mcp: true,
+    authMode: 'accounts',
+    providerMultiCredential: false,
+    quota: true,
+    sessionUsageMode: 'tokens',
+    history: { supported: true, localListable: false, localReadable: true },
+    compact: { hideUserBubble: false, allowIdleActive: false },
+    slashCommands: { skillAtZero: true, supportsBuiltinReview: false },
+    update: { canUpdate: true, displayCommand: 'amp update', npmPackage: '@sourcegraph/amp' },
+    resumeCliTemplate: 'amp threads continue {id}',
+    handoffFormatHintKey: null,
+  },
   shell: { ...DEFAULT_AGENT_CAPS_EMPTY, structured: false, terminal: true, permissionModes: { structured: [], terminal: [] }, effort: false, mcp: false },
   files: { ...DEFAULT_AGENT_CAPS_EMPTY, structured: false, terminal: false, permissionModes: { structured: [], terminal: [] }, effort: false, mcp: false },
   browser: { ...DEFAULT_AGENT_CAPS_EMPTY, structured: false, terminal: false, permissionModes: { structured: [], terminal: [] }, effort: false, mcp: false },
@@ -1930,12 +2050,44 @@ export function sessionToolLabel(
   if (!session) return '';
   const liveAgent = findAgentInfo(agents, session);
   if (liveAgent?.displayName) return liveAgent.displayName;
-  if (session.tool === 'acp' || session.agent?.startsWith('acp:')) {
+  const isCustomAcp =
+    session.agent?.startsWith('acp:') ||
+    !!session.acpAgentId ||
+    (!session.agent && session.tool === 'acp');
+  if (isCustomAcp) {
     const live = sessionAcpAgent(session, acpAgents);
     const slug = session.acpAgentId || (session.agent?.startsWith('acp:') ? session.agent.slice(4) : undefined);
     return live?.name || session.acpAgentName || slug || TOOL_LABEL.acp;
   }
-  return TOOL_LABEL[session.tool] ?? session.agent ?? session.tool;
+  const key = session.agent || session.tool;
+  return (TOOL_LABEL as Record<string, string>)[key] ?? key;
+}
+
+/** Resolve ToolBadge props (`tool`, `label`, `color`) for any session (legacy built-in, v2 built-in, custom ACP, or non-AI). */
+export function resolveSessionBadge(
+  session: Pick<SessionInfo, 'agent' | 'tool' | 'acpAgentId' | 'acpAgentName'>,
+  agents?: readonly AgentInfo[],
+  acpAgents?: readonly AcpAgentInfo[],
+): { tool: string; label?: string; color?: string } {
+  const aid = sessionAgentId(session);
+  if (aid) {
+    if (aid.startsWith('acp:')) {
+      const acp = sessionAcpAgent(session, acpAgents);
+      const live = agents?.find((a) => a.id === aid);
+      return {
+        tool: 'acp',
+        label: live?.displayName || acp?.name || session.acpAgentName || aid.slice(4),
+        color: live?.color || acp?.color || undefined,
+      };
+    }
+    const disp = resolveAgentDisplay(aid, agents, acpAgents);
+    return { tool: aid, label: disp.label, color: disp.color };
+  }
+  if (session.tool === 'acp') {
+    const acp = sessionAcpAgent(session, acpAgents);
+    return { tool: 'acp', label: acp?.name || session.acpAgentName || undefined, color: acp?.color || undefined };
+  }
+  return { tool: session.tool };
 }
 
 /** Resolve a usage_log agent/tool bucket key (e.g. `"claude"` or `"acp:copilot"`) into display metadata. */

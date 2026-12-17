@@ -6,7 +6,7 @@ import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessi
 import { openQuickCapture, openQuickSwitcher } from '../notes';
 import { openFileInPanel, renameSession } from './SessionActions';
 import { isDiskBackedTabKey, stripDiffTabPrefix } from '../fileTabPredicates';
-import { sessionAcpAgent, sessionToolLabel } from '../types';
+import { resolveSessionBadge, sessionToolLabel } from '../types';
 import { basename, fuzzyScore, timeAgo } from '../util';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { unseenTurn, useSeenVersion } from '../overview';
@@ -198,18 +198,20 @@ export function Palette() {
             ? 'unread'
             : undefined;
       const prio = badgeCls === 'attn' || badgeCls === 'err' ? 0 : badgeCls === 'unread' ? 1 : 2;
-      const acpAgents = hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents;
-      const acp = s.tool === 'acp' ? sessionAcpAgent(s, acpAgents) : undefined;
+      const hostHello = hosts.find((h) => h.config.id === hostId)?.status.hello;
+      const acpAgents = hostHello?.acpAgents;
+      const hostAgentsList = hostHello?.agents;
+      const badge = resolveSessionBadge(s, hostAgentsList, acpAgents);
       return {
         prio,
         updatedAt: s.updatedAt,
         entry: {
           key: `s-${hostId}-${s.id}`,
           label: s.title || t('untitledSession'),
-          sub: `${sessionToolLabel(s, acpAgents)} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
-          tool: s.tool,
-          toolLabel: acp?.name || s.acpAgentName,
-          toolColor: acp?.color,
+          sub: `${sessionToolLabel(s, acpAgents, hostAgentsList)} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
+          tool: badge.tool,
+          toolLabel: badge.label,
+          toolColor: badge.color,
           cls: badgeCls,
           run: () => navigate({ kind: 'session', hostId, sessionId: s.id }),
         } as Entry,

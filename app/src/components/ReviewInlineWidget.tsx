@@ -10,7 +10,7 @@ import {
 } from '../reviewState';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type HubEvent, type QuestionAnswer, type ToolKind } from '../types';
+import { resolveAgentDisplay, type HubEvent, type QuestionAnswer } from '../types';
 import { ChatMarkdown } from './ChatMarkdown';
 import { PermissionCard } from './ChatView';
 import { Icon, ToolBadge } from './Icon';
@@ -23,6 +23,8 @@ export function ReviewInlineWidget({
   parentSessionId,
   reviewSessionId,
   tool,
+  toolLabel,
+  toolColor,
   issue,
   disposition,
   thread,
@@ -38,7 +40,9 @@ export function ReviewInlineWidget({
   hostId: string;
   parentSessionId: string;
   reviewSessionId: string;
-  tool: ToolKind;
+  tool: string;
+  toolLabel?: string;
+  toolColor?: string;
   issue: ReviewIssue;
   disposition: FindingDisposition;
   thread: FindingThreadMessage[];
@@ -74,7 +78,8 @@ export function ReviewInlineWidget({
 
   const sevLabel =
     issue.severity === 'high' ? tx('sevHigh') : issue.severity === 'medium' ? tx('sevMedium') : tx('sevLow');
-  const toolName = TOOL_LABEL[tool] ?? tool;
+  const disp = resolveAgentDisplay(tool);
+  const toolName = toolLabel || disp.label;
   const threadActive = streamingText != null;
 
   const openThread = () => {
@@ -125,7 +130,7 @@ export function ReviewInlineWidget({
       <div className="wp-inline-rev-head">
         <span className={`wp-review-sev sev-${issue.severity}`}>{sevLabel}</span>
         <span className="wp-inline-rev-tool" title={toolName}>
-          <ToolBadge tool={tool} size={13} />
+          <ToolBadge tool={tool} size={13} label={toolName} color={toolColor ?? disp.color} />
         </span>
         <span className="wp-inline-rev-title">{issue.title}</span>
         {issue.line && <span className="wp-inline-rev-line mono">L{issue.line}</span>}
@@ -191,6 +196,7 @@ export function ReviewInlineWidget({
                     reviewSessionId,
                     parentSessionId,
                     tool,
+                    toolLabel,
                     issues: [issue],
                     commitHash,
                   });

@@ -4,6 +4,8 @@
   "jsonlOneJsonObjectPer3": "jsonl，每行一个 JSON。kind==\"Prompt\" 是用户消息，kind==\"AssistantMessage\" 是回复，正文在 data.content[] 中 kind==\"text\" 的 data；kind==\"ToolResults\" 是工具结果，\"Compaction\" 是上下文压缩摘要。",
   "jsonlOneJsonObjectPer4": "jsonl，每行一个 JSON。type==\"message\" 的是对话，role 为 user / assistant，正文在 content[].text（content 的 type 为 input_text / output_text）。",
   "jsonlOneJsonObjectPer5": "树形 jsonl，每行一个通过 id/parentId 关联的 JSON。type==\"message\" 的行包含 message.role（user / assistant / toolResult）和内容块（text / thinking / toolCall）；从最后一条沿 parentId 回溯到根即当前活跃分支。",
+  "jsonlCopilotEvents": "jsonl，每行一个 JSON（`events.jsonl`）。type==\"user.message\" 和 type==\"assistant.message\" 的行是对话，正文在 data.content（assistant 行还可能包含 data.reasoningText 与 data.toolRequests）；tool.execution_start / tool.execution_complete 记录工具调用与结果。",
+  "jsonlKimiWire": "jsonl，每行一个 JSON（`wire.jsonl`）。v2 格式下 type==\"context.append_message\" 的行包含 message.role（user / assistant / tool）及 message.content 块（text / think / toolCalls）；旧版 v1 格式中 TurnBegin 为用户输入，ContentPart / ToolCall / ToolResult 为回复与工具记录。",
   "toolOfTheOriginalSession": "原会话的工具名，如 Claude Code",
   "titleOfTheOriginalSession": "原会话的标题",
   "workingDirectory": "工作目录",

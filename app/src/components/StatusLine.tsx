@@ -319,7 +319,7 @@ export function StatusLine({
       .catch(() => setQuota(null));
     // yi-agentd caches quotas for 60 s, so refreshing every 3rd tick here is enough
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostId, info.tool, info.accountId, wantQuota, Math.floor(tick / 3)]);
+  }, [hostId, info.agent, info.tool, info.accountId, wantQuota, Math.floor(tick / 3)]);
 
   if (!cfg) return null;
   if (compact && !hasConfiguredFields) return null;

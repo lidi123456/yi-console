@@ -4,7 +4,7 @@ import { getT, trErr } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { agentCapsOf, errorToast, hostAgents, hostStatus, onAccountsUpdated, toast } from '../store';
 import { rpc } from '../transport';
-import { isAiSession, sessionAcpAgent, sessionAgentId, sessionToolLabel, type Quota, type SessionInfo, type ToolKind, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
+import { isAiSession, resolveSessionBadge, sessionAgentId, sessionToolLabel, type Quota, type SessionInfo, type ToolKind, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
 import { fmtTokens } from '../util';
 import { isAccountManagerOpen, openAccountManager } from './AccountManagerModal';
 import { Icon, ToolBadge } from './Icon';
@@ -176,12 +176,12 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
             allGroup?.accounts[0]?.accountId ??
             null;
           const otherAccounts = allGroup ? allGroup.accounts.filter((acc) => acc.accountId !== shownAccountId) : [];
-          const acp = sessionAcpAgent(info, acpAgents);
+          const badge = resolveSessionBadge(info, agentsList, acpAgents);
           const authMode = caps.authMode;
           return (
             <>
               <div className="card-title row usage-quota-head">
-                <ToolBadge tool={info.tool} size={16} label={acp?.name || info.acpAgentName} color={acp?.color} />
+                <ToolBadge tool={badge.tool} size={16} label={badge.label} color={badge.color} />
                 <span style={{ whiteSpace: 'nowrap' }}>{agentLabel} {t('quota')}</span>
                 <span className="grow" />
                 <span className="usage-quota-acts">

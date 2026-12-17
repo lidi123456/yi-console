@@ -1167,12 +1167,12 @@ fn fill_provider_ui_hints(v: &mut Value) {
         Some(ToolKind::Opencode) => json!({
             "emptyDescKey": "providerEmptyDesc",
             "importPlaceholderKey": "providerImportPlaceholder",
-            "cliLoginCommand": "opencode auth login",
+            "cliLoginCommand": "opencode auth login {provider}",
         }),
         Some(ToolKind::Pi) => json!({
             "emptyDescKey": "providerEmptyDescPi",
             "importPlaceholderKey": "providerImportPlaceholderPi",
-            "cliLoginCommand": "pi auth login",
+            "cliLoginCommand": "pi auth login {provider}",
         }),
         _ => return,
     };

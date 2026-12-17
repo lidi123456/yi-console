@@ -1267,7 +1267,7 @@ export function AsyncAskCard({
   onSkip?: () => void;
   compact?: boolean;
 }) {
-  const name = toolLabel || (tool ? TOOL_LABEL[tool] : 'AI');
+  const name = toolLabel || (tool ? (TOOL_LABEL[tool] ?? tool) : 'AI');
   if (ask.answer !== undefined || skipped)
     return (
       <QuestionCard
@@ -2839,6 +2839,7 @@ export const ChatView = memo(function ChatView({
   inSubagentView?: boolean;
 }) {
   const hostAgentsList = useStore((s) => (hostId ? s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents : undefined));
+  const hostAcpAgents = useStore((s) => (hostId ? s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents : undefined));
   const caps = useMemo(() => agentCaps(info, hostAgentsList), [info, hostAgentsList]);
   const hideCompactCmd = caps.compact.hideUserBubble;
   const allowIdleCompact = caps.compact.allowIdleActive;
@@ -3782,7 +3783,7 @@ export const ChatView = memo(function ChatView({
                 if (it.ask.answer !== undefined || skipped)
                   return (
                     <div key={it.key} data-key={it.key}>
-                      <AsyncAskCard ask={it.ask} tool={info?.tool} toolLabel={info ? formatSessionToolLabel(info) : undefined} skipped={skipped} />
+                      <AsyncAskCard ask={it.ask} tool={info?.tool} toolLabel={info ? formatSessionToolLabel(info, hostAcpAgents, hostAgentsList) : undefined} skipped={skipped} />
                     </div>
                   );
                 if (pendingOutside) return null;

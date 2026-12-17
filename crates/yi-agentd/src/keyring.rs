@@ -104,6 +104,7 @@ fn matches_spec(spec: &KeyringSpec, service: &str, account: &str, label: Option<
             || svc_low.starts_with(&format!("{p}:"))
             || svc_low.starts_with(&format!("{p}_"))
             || svc_low.starts_with(&format!("{p} "))
+            || (p.contains('.') && svc_low.starts_with(&format!("{p}.")))
             || svc_low.contains(&format!(".{p}"))
             || lbl_low == p
             || acct_low.starts_with(&format!("{p}-"))
@@ -1040,6 +1041,8 @@ mod tests {
             scoped_services: &[],
         };
         assert!(matches_spec(&simple, "Claude Code-credentials", "alice", None));
+        assert!(!matches_spec(&simple, "claude.ai", "alice", None));
+        assert!(matches_spec(&scoped, "google.antigravity.token", "alice", None));
     }
 
     #[test]

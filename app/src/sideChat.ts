@@ -200,8 +200,13 @@ export function sideChatNeedsDeleteConfirm(hostId: string, info: SessionInfo, is
 }
 
 /** Build the compact right-side hint for a side chat item without repeating tool/scope already shown in the title */
-export function sideChatMenuHint(info: SessionInfo, label: string): string {
-  const toolLabel = sessionToolLabel(info);
+export function sideChatMenuHint(
+  info: SessionInfo,
+  label: string,
+  acpAgents?: readonly AcpAgentInfo[],
+  agents?: readonly AgentInfo[],
+): string {
+  const toolLabel = sessionToolLabel(info, acpAgents, agents);
   const scope = info.review?.scopeLabel;
   const status = STATUS_LABEL[info.status];
   return [

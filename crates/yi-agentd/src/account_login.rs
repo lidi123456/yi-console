@@ -1183,9 +1183,23 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
                 st.expires_at = Some(crate::util::now_ms() + mins as i64 * 60_000);
             }
         }
+        let is_device_hint_text = |s: &str| {
+            let l = s.to_ascii_lowercase();
+            l.contains("enter code") || l.contains("paste the url") || l.contains("paste this url")
+        };
         if !is_secret_echo {
             if let Some(c) = extract_device_code(&clean) {
+                let first_code = st.code.is_none();
                 st.code = Some(c);
+                // If an earlier browser-device hint line arrived before the code line, clear the
+                // stale manual-input flag so the UI shows the device-code flow instead of a paste box.
+                if first_code
+                    && st.needs_input
+                    && st.prompt.as_deref().is_some_and(is_device_hint_text)
+                {
+                    st.needs_input = false;
+                    st.prompt = None;
+                }
             }
         }
 
@@ -1196,7 +1210,8 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
         if let Some(err) = provider_action.as_ref().and_then(|a| a.input_error.clone()) {
             st.input_error = Some(redact_submitted_secrets(&err, &submitted));
         }
-        let needs_manual_input = if did_auto_reply || is_secret_echo {
+        let is_browser_device_hint = st.code.is_some() && is_device_hint_text(&low);
+        let needs_manual_input = if did_auto_reply || is_secret_echo || is_browser_device_hint {
             false
         } else if let Some(action) = provider_action {
             action.needs_manual_input.unwrap_or(false)

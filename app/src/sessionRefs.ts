@@ -2,9 +2,9 @@ import { getComposerSnapshot, setComposerRefs } from './composerState';
 import { nextContextRefId, type ContextRef, type ContextRefInput } from './contextRefs';
 import { getT } from './i18n';
 import { isUnknownMethod } from './rpcError';
-import { errorToast, toast } from './store';
+import { errorToast, hostAgents, hostStatus, toast } from './store';
 import { rpc } from './transport';
-import { sessionToolLabel, type SessionInfo } from './types';
+import { sessionToolLabel, type AcpAgentInfo, type AgentInfo, type SessionInfo } from './types';
 
 // `@` references to other sessions on the same host. Picking one adds the pill to the draft at once (content filled
 // in when the daemon's digest arrives; sending waits for it). The referenced ids go with the message as
@@ -30,14 +30,19 @@ export function referenceableSessions(all: readonly SessionInfo[] | undefined, i
     .sort((a, b) => Number(b.cwd === info.cwd) - Number(a.cwd === info.cwd) || b.updatedAt - a.updatedAt);
 }
 
-export function buildSessionContextRef(target: Pick<SessionInfo, 'id' | 'title' | 'tool' | 'acpAgentId' | 'acpAgentName'>, digest: string): ContextRefInput {
+export function buildSessionContextRef(
+  target: Pick<SessionInfo, 'id' | 'title' | 'agent' | 'tool' | 'acpAgentId' | 'acpAgentName'>,
+  digest: string,
+  acpAgents?: readonly AcpAgentInfo[],
+  agents?: readonly AgentInfo[],
+): ContextRefInput {
   const content = digest.trim();
   return {
     kind: 'session',
     path: target.title?.trim() || t('untitledSessionRef'),
     fromLine: 1,
     toLine: Math.max(1, content.split('\n').length),
-    comment: sessionToolLabel(target),
+    comment: sessionToolLabel(target, acpAgents, agents),
     sideSessionId: target.id,
     content,
   };
@@ -54,10 +59,12 @@ export function referenceSession(hostId: string, callerId: string, target: Sessi
   const key = `${hostId}::${callerId}`;
   if (getComposerSnapshot(key).refs.some((r) => r.kind === 'session' && r.sideSessionId === target.id)) return;
   const id = nextContextRefId();
-  setComposerRefs(key, (cur) => [...cur, { ...buildSessionContextRef(target, ''), id }]);
+  const acpAgents = hostStatus(hostId).hello?.acpAgents;
+  const agents = hostAgents(hostId);
+  setComposerRefs(key, (cur) => [...cur, { ...buildSessionContextRef(target, '', acpAgents, agents), id }]);
   const job = sessionDigest(hostId, target.id)
     .then((digest) => {
-      const filled = buildSessionContextRef(target, digest);
+      const filled = buildSessionContextRef(target, digest, acpAgents, agents);
       setComposerRefs(key, (cur) => cur.map((r) => (r.id === id ? { ...filled, id } : r)));
     })
     .catch((e) => {

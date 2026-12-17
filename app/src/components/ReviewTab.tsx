@@ -36,6 +36,8 @@ import { rpc } from '../transport';
 import {
   agentCaps,
   defaultCapabilitiesFor,
+  resolveAgentDisplay,
+  resolveSessionBadge,
   sessionAcpAgent,
   sessionToolLabel,
   splitAgentId,
@@ -188,13 +190,13 @@ export function adoptReviewFindings(opts: {
   hostId: string;
   reviewSessionId: string;
   parentSessionId: string;
-  tool: ToolKind;
+  tool: string;
   toolLabel?: string;
   issues: ReviewIssue[];
   commitHash?: string;
 }): number {
   const { hostId, reviewSessionId, parentSessionId, tool, toolLabel, issues, commitHash } = opts;
-  const source = toolLabel || TOOL_LABEL[tool] || tool;
+  const source = toolLabel || resolveAgentDisplay(tool).label;
   let count = 0;
   for (const it of issues) {
     const sevLabel = it.severity === 'high' ? tx('sevHigh') : it.severity === 'medium' ? tx('sevMedium') : tx('sevLow');
@@ -1827,9 +1829,19 @@ export function ReviewSidePane({
     : inMemMeta?.acpAgentId
       ? acpAgents?.find((a) => a.id === inMemMeta.acpAgentId)
       : undefined;
+  const headerBadge = info
+    ? resolveSessionBadge(info, hostAgentsList, acpAgents)
+    : (() => {
+        const d = resolveAgentDisplay(tool, hostAgentsList, acpAgents);
+        return {
+          tool,
+          label: acpAgent?.name || inMemMeta?.acpAgentName || d.label,
+          color: acpAgent?.color || d.color,
+        };
+      })();
   const toolDisplayLabel = info
     ? sessionToolLabel(info, acpAgents, hostAgentsList)
-    : acpAgent?.name || inMemMeta?.acpAgentName || TOOL_LABEL[tool];
+    : headerBadge.label ?? tool;
   const effCwd = info?.cwd ?? inMemMeta?.cwd;
 
   useLayoutEffect(() => {
@@ -2059,7 +2071,7 @@ export function ReviewSidePane({
       <div className="wp-head wp-side-chat-head">
         {navBtns}
         <div className="wp-side-head-left">
-          <ToolBadge tool={tool} size={15} label={acpAgent?.name || info?.acpAgentName || inMemMeta?.acpAgentName} color={acpAgent?.color} />
+          <ToolBadge tool={headerBadge.tool} size={15} label={headerBadge.label} color={headerBadge.color} />
           <button
             type="button"
             className="wp-side-title truncate"

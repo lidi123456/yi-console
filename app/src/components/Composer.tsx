@@ -607,11 +607,19 @@ export function Composer({
     if (!popOpen) return [];
     if (at) {
       const q = at[1].toLowerCase();
+      const hello = hostStatus(hostId).hello;
+      const acpAgents = hello?.acpAgents;
+      const refAgents = hello?.agents;
       const sideItems: PopItem[] = canSideChat
         ? sideChats
             .filter((sc) => {
               if (!q) return true;
-              return sideChatTitle(sc).toLowerCase().includes(q) || sc.tool.toLowerCase().includes(q);
+              const sideAgentId = sessionAgentId(sc) ?? sc.tool;
+              return (
+                sideChatTitle(sc).toLowerCase().includes(q) ||
+                sessionToolLabel(sc, acpAgents, refAgents).toLowerCase().includes(q) ||
+                sideAgentId.toLowerCase().includes(q)
+              );
             })
             .map((sc) => ({
               key: `side-${sc.id}`,
@@ -626,12 +634,19 @@ export function Composer({
             }))
         : [];
       // Other sessions on this host: no query shows a few recent ones from the same directory, a query matches title / tool
-      const acpAgents = hostStatus(hostId).hello?.acpAgents;
       const sessionItems: PopItem[] = refSessions
-        .filter((rs) => (q ? (rs.title || '').toLowerCase().includes(q) || sessionToolLabel(rs, acpAgents).toLowerCase().includes(q) : rs.cwd === info.cwd))
+        .filter((rs) => {
+          if (!q) return rs.cwd === info.cwd;
+          const refAgentId = sessionAgentId(rs) ?? rs.tool;
+          return (
+            (rs.title || '').toLowerCase().includes(q) ||
+            sessionToolLabel(rs, acpAgents, refAgents).toLowerCase().includes(q) ||
+            refAgentId.toLowerCase().includes(q)
+          );
+        })
         .slice(0, q ? 8 : 5)
         .map((rs) => {
-          const rsTool = sessionToolLabel(rs, acpAgents);
+          const rsTool = sessionToolLabel(rs, acpAgents, refAgents);
           return {
             key: `session-${rs.id}`,
             label: rs.title?.trim() || t('untitledSessionRef'),
@@ -742,7 +757,23 @@ export function Composer({
         ? [
             ...(!isBotMain
               ? [
-                  { key: 'b-new', label: 'new', desc: t('newSessionInTheSame'), group: 'Yi Console', icon: 'plus' as const, apply: () => (clearSlash(), openNewSession({ hostId, cwd: info.cwd, tool: info.tool })) },
+                  {
+                    key: 'b-new',
+                    label: 'new',
+                    desc: t('newSessionInTheSame'),
+                    group: 'Yi Console',
+                    icon: 'plus' as const,
+                    apply: () => {
+                      clearSlash();
+                      const aid = sessionAgentId(info);
+                      openNewSession({
+                        hostId,
+                        cwd: info.cwd,
+                        tool: aid && !aid.startsWith('acp:') ? aid : info.tool,
+                        acpAgentId: info.acpAgentId ?? undefined,
+                      });
+                    },
+                  },
                   { key: 'b-files', label: 'files', desc: t('browseWorkingDirectory'), group: 'Yi Console', icon: 'folder' as const, apply: () => (clearSlash(), navigate({ kind: 'files', hostId, path: info.cwd })) },
                 ]
               : []),

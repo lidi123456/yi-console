@@ -1,7 +1,10 @@
 //! Shared infrastructure helpers for AI Agent implementations (zero concrete agent knowledge).
 
+pub(crate) mod acp_effort;
 pub(crate) mod chatgpt_wham;
+pub(crate) mod github_copilot_quota;
 pub mod jsonl_rewind;
+pub(crate) mod lsp_rpc;
 pub(crate) mod projects_jsonl;
 
 use crate::agents::{AgentHistory, AiAgent, LaunchContext};
@@ -138,7 +141,26 @@ pub fn update_cap(display: &str, args: &[&str], npm_package: Option<&str>) -> Up
     }
 }
 
-/// Guard session id against path traversal when constructing direct log paths.
+/// Guard session id against path traversal, drive-relative paths (`C:foo`), and control chars
+/// when constructing direct log paths.
 pub fn is_safe_session_id(id: &str) -> bool {
-    !id.is_empty() && !id.contains(['/', '\\']) && !id.contains("..")
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains(['/', '\\', ':', '\0'])
+        || id.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let mut comps = std::path::Path::new(id).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// Extract a trimmed non-empty string slice from a JSON value so empty `""` fields never
+/// short-circuit `.or_else(...)` fallback chains.
+pub fn non_empty_str(v: &serde_json::Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
 }

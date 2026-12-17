@@ -12,10 +12,10 @@ import { isTauri, rpc } from '../transport';
 import {
   isHostSession,
   normDirPath,
-  sessionAcpAgent,
+  resolveAgentDisplay,
+  resolveSessionBadge,
   sessionAgentId,
   sessionToolLabel,
-  TOOL_LABEL,
   type DirEntry,
   type FileDiff,
   type HubEvent,
@@ -1999,11 +1999,11 @@ export function FilePanel({
     const rsid = reviewTabSession(t);
     const meta = getReviewMeta(rsid);
     const reviewSess = hostSessions.find((x) => x.id === rsid);
-    const acpAgents = hostStatus(hostId).hello?.acpAgents;
+    const hello = hostStatus(hostId).hello;
     const label = reviewSess
-      ? sessionToolLabel(reviewSess, acpAgents)
+      ? sessionToolLabel(reviewSess, hello?.acpAgents, hello?.agents)
       : meta
-        ? meta.acpAgentName || TOOL_LABEL[meta.tool]
+        ? meta.acpAgentName || resolveAgentDisplay(meta.tool, hello?.agents, hello?.acpAgents).label
         : tx('reviewTabShort');
     return `${tx('reviewTabPrefix')} (${label})`;
   };
@@ -4300,10 +4300,10 @@ export function FilePanel({
             <div className="wp-diff-review-left">
               {(() => {
                 const hello = hostStatus(hostId).hello;
-                const acp = sessionAcpAgent(activeReviewInfo, hello?.acpAgents);
+                const badge = resolveSessionBadge(activeReviewInfo, hello?.agents, hello?.acpAgents);
                 return (
                   <>
-                    <ToolBadge tool={activeReviewInfo.agent ?? activeReviewInfo.tool} size={13} label={acp?.name || activeReviewInfo.acpAgentName} color={acp?.color} />
+                    <ToolBadge tool={badge.tool} size={13} label={badge.label} color={badge.color} />
                     <span className="wp-diff-review-title">
                       {tx('reviewFileRibbonTitle', { tool: sessionToolLabel(activeReviewInfo, hello?.acpAgents, hello?.agents), n: fileIssues.length })}
                     </span>
@@ -4347,11 +4347,14 @@ export function FilePanel({
                   type="button"
                   className="btn small primary"
                   onClick={() => {
+                    const hello = hostStatus(hostId).hello;
+                    const badge = resolveSessionBadge(activeReviewInfo, hello?.agents, hello?.acpAgents);
                     const count = adoptReviewFindings({
                       hostId,
                       reviewSessionId: activeReviewId,
                       parentSessionId: sessionId,
-                      tool: activeReviewInfo.tool,
+                      tool: badge.tool,
+                      toolLabel: badge.label,
                       issues: openInFileIssues,
                       commitHash,
                     });
@@ -4492,12 +4495,17 @@ export function FilePanel({
             if (!showInlineReviews || !activeReviewId) return null;
             const it = fileIssuesById.get(fid);
             if (!it || !activeReviewInfo) return null;
+            const revHello = hostStatus(hostId).hello;
+            const revBadge = resolveSessionBadge(activeReviewInfo, revHello?.agents, revHello?.acpAgents);
+            const revLabel = sessionToolLabel(activeReviewInfo, revHello?.acpAgents, revHello?.agents);
             return (
               <ReviewInlineWidget
                 hostId={hostId}
                 parentSessionId={sessionId}
                 reviewSessionId={activeReviewId}
-                tool={activeReviewInfo.tool}
+                tool={revBadge.tool}
+                toolLabel={revBadge.label ?? revLabel}
+                toolColor={revBadge.color}
                 issue={it}
                 disposition={getFindingDisposition(hostId, activeReviewId, it.id)}
                 thread={activeReviewThreads.get(it.id) ?? []}
@@ -5083,8 +5091,9 @@ export function FilePanel({
                       title={activeReviewMeta?.scopeLabel ?? tx('reviewTabPrefix')}
                     >
                       {(() => {
-                        const acp = sessionAcpAgent(activeReviewInfo, hostStatus(hostId).hello?.acpAgents);
-                        return <ToolBadge tool={activeReviewInfo.agent ?? activeReviewInfo.tool} size={13} label={acp?.name || activeReviewInfo.acpAgentName} color={acp?.color} />;
+                        const hello = hostStatus(hostId).hello;
+                        const badge = resolveSessionBadge(activeReviewInfo, hello?.agents, hello?.acpAgents);
+                        return <ToolBadge tool={badge.tool} size={13} label={badge.label} color={badge.color} />;
                       })()}
                       {activeReviewBusy ? (
                         <span className="wp-review-ov-stat">
@@ -5128,7 +5137,7 @@ export function FilePanel({
                                 label: sideChatTitle(rs),
                                 icon: 'review',
                                 active: rs.id === activeReviewId,
-                                hint: rs.review?.scopeLabel ?? sessionToolLabel(rs, hostStatus(hostId).hello?.acpAgents),
+                                hint: rs.review?.scopeLabel ?? sessionToolLabel(rs, hostStatus(hostId).hello?.acpAgents, hostStatus(hostId).hello?.agents),
                                 run: () => setActiveReviewId(hostId, sessionId, rs.id),
                               })),
                             );

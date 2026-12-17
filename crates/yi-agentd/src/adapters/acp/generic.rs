@@ -125,12 +125,12 @@ pub(crate) fn config_effort_option(v: &Value) -> Option<GenericEffortOption> {
     let opt = find_config_option(
         v,
         "thought_level",
-        &["thought_level", "effort", "reasoning_effort"],
+        &["thought_level", "effort", "reasoning_effort", "thinking"],
     )?;
     let config_id = opt["id"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .unwrap_or("thought_level")
+        .unwrap_or("")
         .to_string();
     let current = opt["currentValue"]
         .as_str()
@@ -208,7 +208,11 @@ pub(super) fn read_generic_effort(gs: &mut GenericState, v: &Value) -> bool {
         return false;
     }
     if let Some(opt) = config_effort_option(v) {
-        gs.effort_config_id = opt.config_id;
+        gs.effort_config_id = if opt.config_id.is_empty() {
+            "thought_level".to_string()
+        } else {
+            opt.config_id
+        };
         gs.effort_levels = opt.levels;
         gs.effort_default = opt.default_value;
         gs.effort_current = opt.current;
@@ -695,7 +699,7 @@ impl super::dialect::AcpDialect for GenericAcpDialect {
         handle_generic_effort_error(&mut self.state, em, msg);
     }
 
-    fn on_set_effort_result(&mut self, _st: &mut State, r: &Value) {
+    fn on_set_effort_result(&mut self, _st: &mut State, _em: &Emitter, r: &Value) {
         self.state.effort_inflight = None;
         read_generic_effort(&mut self.state, r);
     }

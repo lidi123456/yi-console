@@ -4,7 +4,7 @@ import { isUnknownMethod } from '../rpcError';
 import { selectableTools } from '../newSessionTools';
 import { agentCapsOf, errorToast, getState, handleSessionsRemoved, hostAgents, hostStatus, loadSession, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
-import { agentCaps, isAiSession, isHostSession, sessionAcpAgent, sessionAgentId, sessionToolLabel, TOOL_LABEL, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
+import { agentCaps, isAiSession, isHostSession, resolveAgentDisplay, resolveSessionBadge, sessionAgentId, sessionToolLabel, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { markSeen, markUnread, unseenTurn } from '../overview';
@@ -182,15 +182,21 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
       const name = `${safeFileName(info.title)}.md`;
       path = (await rpc<{ path: string }>(hostId, 'session.attachFile', { sessionId: info.id, name, data: toB64(md) })).path;
     }
-    // From a usage limit: don't default to a tool that is itself waiting for its limit to reset on this host
+    // From a usage limit: don't default to a tool that is itself waiting for its limit to reset on this host.
+    // Open built-in agents report `tool: 'acp'` with their real id in `session.agent`, whereas custom ACP
+    // agents keep `from: 'acp'` + `fromAcpAgentId` so NewSession excludes only that custom ACP agent.
+    const handoffToolKey = (s: Pick<SessionInfo, 'agent' | 'tool' | 'acpAgentId'>): ToolKind => {
+      const aid = sessionAgentId(s);
+      return (aid && !aid.startsWith('acp:') ? aid : s.tool) as ToolKind;
+    };
     const avoid = opts.limit
-      ? [...new Set((getState().sessions[hostId] ?? []).filter((s) => s.autoResume || s.autoResumePaused).map((s) => s.tool))]
+      ? [...new Set((getState().sessions[hostId] ?? []).filter((s) => s.autoResume || s.autoResumePaused).map(handoffToolKey))]
       : undefined;
     openNewSession({
       hostId,
       cwd: info.cwd,
       handoff: {
-        from: info.tool,
+        from: handoffToolKey(info),
         fromAcpAgentId: info.acpAgentId,
         prompt: handoffPrompt(info, { path: path ?? '', exported, digest, supported, agents }),
         fromId: info.id,
@@ -225,6 +231,7 @@ async function readableSessionsMenu(hostId: string, info: SessionInfo) {
     toast(tx('noReadableSessions'));
     return;
   }
+  const agents = hostAgents(hostId);
   const acpAgents = hostStatus(hostId).hello?.acpAgents;
   const hostSessions = getState().sessions[hostId] ?? [];
   const at = { clientX: window.innerWidth / 2, clientY: Math.min(160, window.innerHeight / 3) };
@@ -232,12 +239,17 @@ async function readableSessionsMenu(hostId: string, info: SessionInfo) {
     at,
     grants.map((g) => {
       const target = hostSessions.find((s) => s.id === g.sessionId);
-      const acp = target ? sessionAcpAgent(target, acpAgents) : undefined;
+      const badge = target
+        ? resolveSessionBadge(target, agents, acpAgents)
+        : (() => {
+            const disp = resolveAgentDisplay(g.tool, agents, acpAgents);
+            return { tool: g.tool, label: disp.label, color: disp.color };
+          })();
       return {
         label: g.title?.trim() || tx('untitledSession'),
-        tool: g.tool,
-        toolLabel: acp?.name || target?.acpAgentName,
-        toolColor: acp?.color,
+        tool: badge.tool,
+        toolLabel: badge.label,
+        toolColor: badge.color,
         hint: g.inherited ? tx('grantInheritedFromParent') : tx('clickToRevokeReadAccess'),
         disabled: g.inherited,
         run: async () => {
@@ -614,39 +626,49 @@ function botSessionMenu(
         ]
       : []),
     ...(botId && botTools.length > 1
-      ? [
-          {
-            label: tBots('switchBotTool'),
-            icon: 'forward',
-            hint: TOOL_LABEL[info.tool],
-            run: () => {
-              const anchor = opts.menuAnchor ?? {
-                clientX: Math.max(16, window.innerWidth - 240),
-                clientY: 52,
-              };
-              openMenu(
-                anchor,
-                botTools.map((tk) => ({
-                  label: TOOL_LABEL[tk],
-                  tool: tk,
-                  active: tk === info.tool,
-                  run: () => {
-                    if (tk === info.tool) return;
-                    void switchBotTool(hostId, botId, tk, 'bot')
-                      .then((res) => {
-                        toast(tBots('botToolSwitched', { tool: TOOL_LABEL[tk] }));
-                        const nextSid = res.session?.sessionId;
-                        if (nextSid && nextSid !== sid) {
-                          replaceView({ kind: 'session', hostId, sessionId: nextSid });
-                        }
-                      })
-                      .catch(errorToast);
-                  },
-                })),
-              );
+      ? (() => {
+          const agentsList = hostAgents(hostId);
+          const curBotAgent = sessionAgentId(info) ?? info.tool;
+          const curDisp = resolveAgentDisplay(curBotAgent, agentsList);
+          return [
+            {
+              label: tBots('switchBotTool'),
+              icon: 'forward',
+              hint: curDisp.label,
+              run: () => {
+                const anchor = opts.menuAnchor ?? {
+                  clientX: Math.max(16, window.innerWidth - 240),
+                  clientY: 52,
+                };
+                openMenu(
+                  anchor,
+                  botTools.map((tk) => {
+                    const disp = resolveAgentDisplay(tk, agentsList);
+                    return {
+                      label: disp.label,
+                      tool: tk,
+                      toolLabel: disp.label,
+                      toolColor: disp.color,
+                      active: tk === curBotAgent,
+                      run: () => {
+                        if (tk === curBotAgent) return;
+                        void switchBotTool(hostId, botId, tk, 'bot')
+                          .then((res) => {
+                            toast(tBots('botToolSwitched', { tool: disp.label }));
+                            const nextSid = res.session?.sessionId;
+                            if (nextSid && nextSid !== sid) {
+                              replaceView({ kind: 'session', hostId, sessionId: nextSid });
+                            }
+                          })
+                          .catch(errorToast);
+                      },
+                    };
+                  }),
+                );
+              },
             },
-          },
-        ]
+          ];
+        })()
       : []),
     '-',
     ...(opts.onPromptOutline

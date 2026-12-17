@@ -212,7 +212,7 @@ export function HostTools({ hostId, tools }: { hostId: string; tools: ToolInfo[]
           return (
             <div key={a.id} className="host-tool">
               <div className="host-tool-row">
-                <ToolBadge tool={a.id as ToolKind} size={18} />
+                <ToolBadge tool={a.id} size={18} label={a.displayName} color={a.color} />
                 <div className="grow host-tool-main">
                   <div>
                     <span style={{ fontWeight: 600 }}>{a.displayName || TOOL_LABEL[a.id as ToolKind] || a.id}</span>

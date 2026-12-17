@@ -3,7 +3,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getLang, getT, useLang } from '../i18n';
-import { errorToast, goBack, navigate, replaceView, setState, toast, useStore, getState } from '../store';
+import { errorToast, goBack, hostAgents, navigate, replaceView, setState, toast, useStore, getState } from '../store';
 import { resolveInitialTool, selectableTools } from '../newSessionTools';
 import { permModes } from '../perm';
 import { fuzzyScore, lsGet, lsSet } from '../util';
@@ -51,7 +51,7 @@ import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { ConnectorAppIcon, normalizeIconKey } from './ConnectorIcons';
 import { ConnectAppModal, TokenRevealModal, type ConnectRevealInfo } from './ConnectAppModal';
 import { TodayFunnelDrawer } from './TodayFunnelDrawer';
-import { TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
+import { resolveAgentDisplay, resolveSessionBadge, type SessionInfo, type ToolKind } from '../types';
 
 const t = getT('bots');
 
@@ -312,6 +312,17 @@ const taskMode = (task: TaskRow): 'worktree' | 'repo' | 'scratch' => {
 function TaskLine({ task, active, src }: { task: TaskRow; active: boolean; src: string }) {
   const dot = taskDot(task.state);
   const mode = taskMode(task);
+  const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === src)?.status.hello);
+  const liveSession = useStore((s) =>
+    task.sessionId ? s.sessions[src]?.find((x) => x.id === task.sessionId) : undefined,
+  );
+  const badge = liveSession
+    ? resolveSessionBadge(liveSession, hostHello?.agents, hostHello?.acpAgents)
+    : (() => {
+        const id = String(task.spec.tool ?? 'claude');
+        const d = resolveAgentDisplay(id, hostHello?.agents, hostHello?.acpAgents);
+        return { tool: id, label: d.label, color: d.color };
+      })();
   const open = () => task.sessionId && openOn(src, task.host, task.sessionId);
   return (
     <div className={`session-row-wrap ${active ? 'active' : ''}`}>
@@ -322,7 +333,7 @@ function TaskLine({ task, active, src }: { task: TaskRow; active: boolean; src: 
         title={`${task.title}\n${task.cwd}${mode !== 'worktree' ? ` (${t(mode === 'repo' ? 'modeRepo' : 'modeScratch')})` : ''}\n${taskStateLabel(task.state)}${task.lastReport?.summary ? `\n${task.lastReport.summary}` : ''}`}
       >
         <span className="row-badge">
-          <ToolBadge tool={String(task.spec.tool ?? 'claude')} size={16} />
+          <ToolBadge tool={badge.tool} size={16} label={badge.label} color={badge.color} />
         </span>
         <span className="session-title">{task.title}</span>
         <span className="row-end">
@@ -455,8 +466,19 @@ async function sourceMenu(el: HTMLElement, task: TaskRow, src: string) {
 }
 
 /** Instant Bot chat shell rendered on frame 0 while `bots.create` initializes the session, then seamlessly replaced by `SessionView`. */
-export function BotCreatingView({ name, tool, avatar }: { name: string; tool: ToolKind; avatar?: string }) {
+export function BotCreatingView({
+  hostId,
+  name,
+  tool,
+  avatar,
+}: {
+  hostId?: string;
+  name: string;
+  tool: ToolKind;
+  avatar?: string;
+}) {
   useLang();
+  const toolLabel = resolveAgentDisplay(tool, hostId ? hostAgents(hostId) : undefined).label;
   return (
     <div className="session-split">
       <div className="session-view">
@@ -474,7 +496,7 @@ export function BotCreatingView({ name, tool, avatar }: { name: string; tool: To
               <div className="session-name truncate">{name}</div>
               <span className="status-chip st-starting">{t('botStarting')}</span>
             </div>
-            <div className="muted small truncate">{TOOL_LABEL[tool]}</div>
+            <div className="muted small truncate">{toolLabel}</div>
           </div>
         </header>
         <div className="bot-chat-strip">

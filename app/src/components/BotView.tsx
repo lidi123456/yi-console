@@ -7,7 +7,7 @@ import { getT, useLang } from '../i18n';
 import { requestChatScrollToBottom } from '../chatScrollState';
 import { errorToast, navigate, skey, toast, useStore } from '../store';
 import { selectableTools } from '../newSessionTools';
-import { TOOL_LABEL } from '../types';
+import { resolveAgentDisplay, type AgentInfo } from '../types';
 import { permLabel } from '../perm';
 import {
   CONNECTORS_CHANGED_EVENT,
@@ -708,8 +708,8 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
-function toolLine(tool: string, model?: string | null, effort?: string | null) {
-  return [TOOL_LABEL[tool as keyof typeof TOOL_LABEL] ?? tool, model || t('toolDefault'), effort].filter(Boolean).join(' · ');
+function toolLine(tool: string, model?: string | null, effort?: string | null, agents?: readonly AgentInfo[]) {
+  return [resolveAgentDisplay(tool, agents).label, model || t('toolDefault'), effort].filter(Boolean).join(' · ');
 }
 
 export function BotView({ botId }: { botId: string }) {
@@ -718,6 +718,7 @@ export function BotView({ botId }: { botId: string }) {
   const botCall = useBotCall();
   const list = useBotList(src);
   const hostEntry = useStore((s) => s.hosts.find((h) => h.config.id === src));
+  const hostAgentsList = hostEntry?.status.status === 'connected' ? hostEntry.status.hello?.agents : undefined;
   const botTools = selectableTools(
     hostEntry?.status.status === 'connected' ? (hostEntry.status.hello?.tools ?? []) : [],
     { isBot: true },
@@ -1145,7 +1146,7 @@ export function BotView({ botId }: { botId: string }) {
           <Row label={t('botSession')}>
             <span className="row wrap">
               <span>
-                {toolLine(c.bot.tool, c.bot.model, c.bot.effort)}
+                {toolLine(c.bot.tool, c.bot.model, c.bot.effort, hostAgentsList)}
                 {c.bot.permissionMode && <span className="muted small"> · {permLabel(c.bot.permissionMode)}</span>}
               </span>
               {botTools.length > 1 && (
@@ -1156,20 +1157,25 @@ export function BotView({ botId }: { botId: string }) {
                     const r = e.currentTarget.getBoundingClientRect();
                     openMenu(
                       { clientX: r.left, clientY: r.bottom + 4 },
-                      botTools.map((tk) => ({
-                        label: TOOL_LABEL[tk],
-                        tool: tk,
-                        active: tk === c.bot.tool,
-                        run: () => {
-                          if (tk === c.bot.tool) return;
-                          void switchBotTool(src, botId, tk, 'bot')
-                            .then((res) => {
-                              setRow((prev) => (prev ? { ...prev, config: res.config, session: res.session ?? prev.session } : prev));
-                              toast(t('botToolSwitched', { tool: TOOL_LABEL[tk] }));
-                            })
-                            .catch(errorToast);
-                        },
-                      })),
+                      botTools.map((tk) => {
+                        const disp = resolveAgentDisplay(tk, hostAgentsList);
+                        return {
+                          label: disp.label,
+                          tool: tk,
+                          toolLabel: disp.label,
+                          toolColor: disp.color,
+                          active: tk === c.bot.tool,
+                          run: () => {
+                            if (tk === c.bot.tool) return;
+                            void switchBotTool(src, botId, tk, 'bot')
+                              .then((res) => {
+                                setRow((prev) => (prev ? { ...prev, config: res.config, session: res.session ?? prev.session } : prev));
+                                toast(t('botToolSwitched', { tool: disp.label }));
+                              })
+                              .catch(errorToast);
+                          },
+                        };
+                      }),
                     );
                   }}
                 >
@@ -1193,7 +1199,7 @@ export function BotView({ botId }: { botId: string }) {
           </Row>
           <Row label={t('tasks')}>
             <span className="row wrap">
-              <span>{toolLine(c.task.tool, c.task.model, c.task.effort)}</span>
+              <span>{toolLine(c.task.tool, c.task.model, c.task.effort, hostAgentsList)}</span>
               {botTools.length > 1 && (
                 <button
                   type="button"
@@ -1202,20 +1208,25 @@ export function BotView({ botId }: { botId: string }) {
                     const r = e.currentTarget.getBoundingClientRect();
                     openMenu(
                       { clientX: r.left, clientY: r.bottom + 4 },
-                      botTools.map((tk) => ({
-                        label: TOOL_LABEL[tk],
-                        tool: tk,
-                        active: tk === c.task.tool,
-                        run: () => {
-                          if (tk === c.task.tool) return;
-                          void switchBotTool(src, botId, tk, 'task')
-                            .then((res) => {
-                              setRow((prev) => (prev ? { ...prev, config: res.config } : prev));
-                              toast(t('botToolSwitched', { tool: TOOL_LABEL[tk] }));
-                            })
-                            .catch(errorToast);
-                        },
-                      })),
+                      botTools.map((tk) => {
+                        const disp = resolveAgentDisplay(tk, hostAgentsList);
+                        return {
+                          label: disp.label,
+                          tool: tk,
+                          toolLabel: disp.label,
+                          toolColor: disp.color,
+                          active: tk === c.task.tool,
+                          run: () => {
+                            if (tk === c.task.tool) return;
+                            void switchBotTool(src, botId, tk, 'task')
+                              .then((res) => {
+                                setRow((prev) => (prev ? { ...prev, config: res.config } : prev));
+                                toast(t('botToolSwitched', { tool: disp.label }));
+                              })
+                              .catch(errorToast);
+                          },
+                        };
+                      }),
                     );
                   }}
                 >

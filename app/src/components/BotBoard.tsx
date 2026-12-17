@@ -23,6 +23,7 @@ import {
 import { openMenu } from './Overlay';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { BotAvatar } from './BotAvatar';
+import { resolveAgentDisplay, resolveSessionBadge } from '../types';
 import { timeAgo } from '../util';
 
 const t = getT('bots');
@@ -53,13 +54,24 @@ export function useBotRows(): Row[] {
 
 function BoardTask({ task, src }: { task: TaskRow; src: string }) {
   const dot = taskDot(task.state);
+  const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === src)?.status.hello);
+  const liveSession = useStore((s) =>
+    task.sessionId ? s.sessions[src]?.find((x) => x.id === task.sessionId) : undefined,
+  );
+  const badge = liveSession
+    ? resolveSessionBadge(liveSession, hostHello?.agents, hostHello?.acpAgents)
+    : (() => {
+        const id = String(task.spec.tool ?? 'claude');
+        const d = resolveAgentDisplay(id, hostHello?.agents, hostHello?.acpAgents);
+        return { tool: id, label: d.label, color: d.color };
+      })();
   return (
     <button
       className="bot-card-task"
       onClick={() => task.sessionId && openOn(src, task.host, task.sessionId)}
       onContextMenu={(e) => openMenu(e, taskMenu(task, src))}
     >
-      <ToolBadge tool={String(task.spec.tool ?? 'claude')} size={14} />
+      <ToolBadge tool={badge.tool} size={14} label={badge.label} color={badge.color} />
       <span className="bot-card-task-text">
         <span className="truncate">{task.title}</span>
         {task.lastReport?.question ? (

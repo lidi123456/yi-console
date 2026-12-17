@@ -13,7 +13,7 @@ import {
 } from '../sessionBatchDelete';
 import { isTerminalLiveSession, resolveMainStatus } from '../sidebarStatus';
 import { useStore } from '../store';
-import { normDirPath, sessionAcpAgent, type SessionInfo } from '../types';
+import { normDirPath, resolveSessionBadge, type SessionInfo } from '../types';
 import { basename, clock } from '../util';
 import { openBatchDeleteModal } from './BatchDeleteModal';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
@@ -74,8 +74,8 @@ function BatchSessionRow({
   hideWorktreeSub?: boolean;
   onToggle: (id: string) => void;
 }) {
-  const acpAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
-  const acpAgent = sessionAcpAgent(s, acpAgents);
+  const hostHello = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello);
+  const badge = resolveSessionBadge(s, hostHello?.agents, hostHello?.acpAgents);
   const wt = s.worktree;
   const showWtLine = !!wt && !hideWorktreeSub;
   const wtBranch = wt ? wt.branch.replace(/^yi\//, '') : '';
@@ -107,7 +107,7 @@ function BatchSessionRow({
     <>
       <TriCheckbox checked={checked} onChange={() => onToggle(s.id)} />
       <span className="row-badge">
-        <ToolBadge tool={s.agent ?? s.tool} size={15} label={acpAgent?.name || s.acpAgentName} color={acpAgent?.color} />
+        <ToolBadge tool={badge.tool} size={15} label={badge.label} color={badge.color} />
         {s.mode === 'terminal' && s.tool !== 'shell' && (
           <span className={`row-badge-term ${termLive ? 'is-live' : ''}`}>
             <Icon name="terminal" size={9} />

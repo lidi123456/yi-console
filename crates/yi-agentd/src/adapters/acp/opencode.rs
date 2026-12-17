@@ -566,7 +566,7 @@ impl super::dialect::AcpDialect for OpencodeDialect {
         handle_opencode_effort_error(&mut self.state, em, msg);
     }
 
-    fn on_set_effort_result(&mut self, _st: &mut State, r: &Value) {
+    fn on_set_effort_result(&mut self, _st: &mut State, _em: &Emitter, r: &Value) {
         self.state.effort_inflight = None;
         read_opencode_effort(&mut self.state, r);
     }

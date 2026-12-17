@@ -6,6 +6,7 @@
 //! - Built-in AI agents and user-configured custom ACP agents (`"acp:<slug>"`) share the exact same
 //!   `AiAgent` trait and `AgentId` identity model.
 
+pub mod amp;
 pub mod antigravity;
 pub mod claude;
 pub mod codebuddy;
@@ -13,10 +14,14 @@ pub mod codex;
 pub mod common;
 pub mod cursor;
 pub mod custom_acp;
+pub mod github_copilot;
+pub mod goose;
+pub mod kimi;
 pub mod kiro;
 pub mod opencode;
 pub mod pi;
 pub mod qoder;
+pub mod trae;
 
 use crate::accounts::{
     AccountDriverCapabilities, AccountLaunchSpec, AccountManager, CapturedAccount, DbRow,
@@ -554,6 +559,19 @@ pub trait AgentAccountDriver: Send + Sync {
         &[]
     }
 
+    /// Dynamic discovery of relative files under `profile_home` included in `export_bundle`.
+    /// Defaults to `exportable_profile_files(auth_kind)`.
+    fn discover_exportable_profile_files(
+        &self,
+        _profile_home: &Path,
+        auth_kind: AccountAuthKind,
+    ) -> Vec<String> {
+        self.exportable_profile_files(auth_kind)
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
     /// Optional custom default label when creating an API key account with no email or provider name.
     fn default_api_key_label(&self) -> Option<&'static str> {
         None
@@ -1064,6 +1082,11 @@ impl AgentRegistry {
             Arc::new(antigravity::AntigravityAgent::new()),
             Arc::new(opencode::OpencodeAgent::new(opencode_efforts_swept)),
             Arc::new(pi::PiAgent::new()),
+            Arc::new(github_copilot::GithubCopilotAgent::new()),
+            Arc::new(kimi::KimiAgent::new()),
+            Arc::new(trae::TraeAgent::new()),
+            Arc::new(goose::GooseAgent::new()),
+            Arc::new(amp::AmpAgent::new()),
         ];
         let mut builtins_by_id = HashMap::with_capacity(builtins_ordered.len());
         for agent in &builtins_ordered {
@@ -1976,9 +1999,14 @@ mod tests {
                 "memory/store.rs",
                 1500,
                 &["ToolKind::", "agent_ids::", "encode_claude_project_dir"],
-                &[],
+                &["\"&amp;\""],
             ),
-            ("review_service.rs", 1200, &["ToolKind::", "agent_ids::"], &[]),
+            (
+                "review_service.rs",
+                1200,
+                &["ToolKind::", "agent_ids::"],
+                &["\"&amp;\""],
+            ),
         ];
         for &(rel, min_lines, extra_forbidden, allowed_markers) in cases {
             let full = std::fs::read_to_string(src_dir.join(rel))
@@ -2015,6 +2043,11 @@ pub(crate) mod arch_guards {
         "antigravity",
         "opencode",
         "pi",
+        "copilot",
+        "kimi",
+        "trae",
+        "goose",
+        "amp",
     ];
 
     /// Split code text into lowercase alphanumeric word tokens (handling both `snake_case` and

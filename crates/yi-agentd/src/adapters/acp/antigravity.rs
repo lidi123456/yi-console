@@ -5287,7 +5287,7 @@ impl super::dialect::AcpDialect for AntigravityDialect {
         }
     }
 
-    fn on_set_effort_result(&mut self, _st: &mut State, r: &Value) {
+    fn on_set_effort_result(&mut self, _st: &mut State, _em: &Emitter, r: &Value) {
         read_thought_level(&mut self.state, r);
     }
 

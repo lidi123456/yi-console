@@ -25,7 +25,7 @@ import { rpc } from '../transport';
 import {
   agentCaps,
   parseUsageToolKey,
-  TOOL_LABEL,
+  resolveAgentDisplay,
   type AccountQuotaEntry,
   type AgentInfo,
   type Quota,
@@ -407,8 +407,15 @@ export function QuotaAccordion({
                 <span className="qd-chev">
                   <Icon name="chevron" size={12} />
                 </span>
-                <ToolBadge tool={tool} size={16} />
-                <span className="qd-tname">{hostAgents?.find((a) => a.id === tool)?.displayName || TOOL_LABEL[tool] || tool}</span>
+                {(() => {
+                  const disp = resolveAgentDisplay(tool, hostAgents);
+                  return (
+                    <>
+                      <ToolBadge tool={tool} size={16} label={disp.label} color={disp.color} />
+                      <span className="qd-tname">{disp.label}</span>
+                    </>
+                  );
+                })()}
                 {isSelected && <span className="qd-pill qd-pill-info">{tx('currentTool')}</span>}
                 {accounts.length > 1 && (
                   <span className="qd-tcnt">{tx('accountCount', { count: accounts.length })}</span>

@@ -4,6 +4,8 @@
   "jsonlOneJsonObjectPer3": "JSONL, one JSON object per line. kind==\"Prompt\" is a user message, kind==\"AssistantMessage\" is a reply, with the text in the data of data.content[] items whose kind==\"text\"; kind==\"ToolResults\" are tool results and \"Compaction\" is a context compaction summary.",
   "jsonlOneJsonObjectPer4": "JSONL, one JSON object per line. Entries with type==\"message\" are the conversation; role is user / assistant and the text is in content[].text (content type input_text / output_text).",
   "jsonlOneJsonObjectPer5": "JSONL tree, one JSON object per line linked by id/parentId. Entries with type==\"message\" contain message.role (user / assistant / toolResult) and content blocks (text / thinking / toolCall); trace from the last entry back to root for the active branch.",
+  "jsonlCopilotEvents": "JSONL, one JSON object per line (`events.jsonl`). Entries with type==\"user.message\" and type==\"assistant.message\" carry the conversation in data.content (assistant entries may also contain data.reasoningText and data.toolRequests); tool.execution_start / tool.execution_complete record tool calls and results.",
+  "jsonlKimiWire": "JSONL, one JSON object per line (`wire.jsonl`). In v2 format, entries with type==\"context.append_message\" carry message.role (user / assistant / tool) and message.content blocks (text / think / toolCalls); in legacy v1 format, TurnBegin carries user_input and ContentPart / ToolCall / ToolResult carry assistant turns and tool activity.",
   "toolOfTheOriginalSession": "Tool of the original session, e.g. Claude Code",
   "titleOfTheOriginalSession": "Title of the original session",
   "workingDirectory": "Working directory",

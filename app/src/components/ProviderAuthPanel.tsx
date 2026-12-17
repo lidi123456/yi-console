@@ -501,8 +501,9 @@ function AddProviderDialog({
     }
     return Object.keys(out).length > 0 ? out : undefined;
   };
-  const cliBase = uiHints?.cliLoginCommand?.trim() || `${tool} auth login`;
-  const cliCmd = effectiveId ? `${cliBase} ${effectiveId}` : `${cliBase} <provider>`;
+  const cliBase = uiHints?.cliLoginCommand?.trim() || `${tool} auth login {provider}`;
+  const providerToken = effectiveId || '<provider>';
+  const cliCmd = cliBase.replace(/\{provider\}/g, providerToken);
 
   const submitKey = async () => {
     if (!effectiveId || !apiKey.trim() || saving) return;

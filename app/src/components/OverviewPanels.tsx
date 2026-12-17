@@ -8,7 +8,7 @@ import { projKey, useFeed, usePageVisible, type FeedItem } from '../overview';
 import { navigate, openNewSession, useStore, type HostEntry } from '../store';
 import { sideChatTitle } from '../sideChat';
 import { rpc } from '../transport';
-import { sessionProjectDir, type GitStatus, type ToolKind } from '../types';
+import { resolveAgentDisplay, sessionAgentId, sessionProjectDir, type AcpAgentInfo, type AgentInfo, type GitStatus } from '../types';
 import {
   buildChartBuckets,
   buildHeatmapGrid,
@@ -75,7 +75,7 @@ interface Project {
   hostName: string;
   home?: string;
   cwd: string;
-  tools: ToolKind[];
+  tools: string[];
   last: number;
   /** Latest turn end in the directory: git status is refetched when it changes */
   lastEnd: number;
@@ -99,7 +99,8 @@ function buildOverviewProjects(items: readonly Item[]): Project[] {
       p = { key, hostId: x.hostId, hostName: x.hostName, home: x.home, cwd: dir, tools: [], last: 0, lastEnd: 0, latest: x };
       by.set(key, p);
     }
-    if (!p.tools.includes(x.s.tool)) p.tools.push(x.s.tool);
+    const aid = sessionAgentId(x.s) ?? x.s.tool;
+    if (!p.tools.includes(aid)) p.tools.push(aid);
     if (x.s.updatedAt > p.last) {
       p.last = x.s.updatedAt;
       p.latest = x;
@@ -198,9 +199,11 @@ export function ProjectPanel({
                 </div>
               )}
               <div className="ov-proj-tools">
-                {p.tools.slice(0, 4).map((k) => (
-                  <ToolBadge key={k} tool={k} size={16} />
-                ))}
+                {p.tools.slice(0, 4).map((k) => {
+                  const hostHello = hosts.find((h) => h.config.id === p.hostId)?.status.hello;
+                  const disp = resolveAgentDisplay(k, hostHello?.agents, hostHello?.acpAgents);
+                  return <ToolBadge key={k} tool={k} size={16} label={disp.label} color={disp.color} />;
+                })}
               </div>
               <div className="ov-proj-acts" onClick={(e) => e.stopPropagation()}>
                 {!!g?.v?.changed && (
@@ -469,6 +472,25 @@ export function WeekPanel({ hosts }: { hosts: HostEntry[] }) {
     </div>
   );
 
+  const mergedAgents = useMemo(() => {
+    const byId = new Map<string, AgentInfo>();
+    for (const h of hosts) {
+      for (const a of h.status.hello?.agents ?? []) {
+        if (!byId.has(a.id)) byId.set(a.id, a);
+      }
+    }
+    return [...byId.values()];
+  }, [hosts]);
+  const mergedAcpAgents = useMemo(() => {
+    const byId = new Map<string, AcpAgentInfo>();
+    for (const h of hosts) {
+      for (const a of h.status.hello?.acpAgents ?? []) {
+        if (!byId.has(a.id)) byId.set(a.id, a);
+      }
+    }
+    return [...byId.values()];
+  }, [hosts]);
+
   const content = (
     <div className="ov-week" ref={ref}>
       {range.preset === 'custom' && customShort && (
@@ -502,7 +524,15 @@ export function WeekPanel({ hosts }: { hosts: HostEntry[] }) {
             !merged || merged.tools.length === 0 ? (
               <div className="muted small">{loading && !merged ? t('loading') : t('noUsage')}</div>
             ) : chart ? (
-              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={merged.tools} metric={metric} compact />
+              <UsageBarChart
+                buckets={chart.buckets}
+                max={chart.max}
+                tools={merged.tools}
+                metric={metric}
+                compact
+                agents={mergedAgents}
+                acpAgents={mergedAcpAgents}
+              />
             ) : null
           ) : heatFailed ? (
             <div className="hm-err muted small">
@@ -512,9 +542,23 @@ export function WeekPanel({ hosts }: { hosts: HostEntry[] }) {
               </button>
             </div>
           ) : heatLoading && !heatSource ? (
-            heatGrid && <UsageHeatmap grid={heatGrid} compact useCost={heatUseCost} />
+            heatGrid && (
+              <UsageHeatmap
+                grid={heatGrid}
+                compact
+                useCost={heatUseCost}
+                agents={mergedAgents}
+                acpAgents={mergedAcpAgents}
+              />
+            )
           ) : heatSource && heatSource.tools.length > 0 && heatGrid ? (
-            <UsageHeatmap grid={heatGrid} compact useCost={heatUseCost} />
+            <UsageHeatmap
+              grid={heatGrid}
+              compact
+              useCost={heatUseCost}
+              agents={mergedAgents}
+              acpAgents={mergedAcpAgents}
+            />
           ) : (
             <div className="muted small">{t('noUsage')}</div>
           )}

@@ -11,7 +11,7 @@ import { hasNoPrimaryOrCtrlMod, isImeComposing, isMacPlatform, isPrimaryMod } fr
 import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
-import { agentCaps, isAiSession, normDirPath, sessionAcpAgent, sessionAgentId, sessionToolLabel, type QuestionAnswer } from '../types';
+import { agentCaps, isAiSession, normDirPath, resolveSessionBadge, sessionAgentId, sessionToolLabel, type QuestionAnswer } from '../types';
 import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../agentAuthMenu';
 import { fmtUsage, isMobile, lsGet, lsSet, shortPath, STATUS_LABEL } from '../util';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
@@ -109,7 +109,6 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const agents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
   const hostTools = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.tools);
   const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
-  const acpAgent = info?.tool === 'acp' ? sessionAcpAgent(info, acpAgents) : undefined;
   const infoToolLabel = info ? sessionToolLabel(info, acpAgents, agents) : '';
   const [chatDrag, setChatDrag] = useState(false);
   const [wtMenuAnchor, setWtMenuAnchor] = useState<HTMLElement | null>(null);
@@ -714,9 +713,10 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
             editable={!!sessionBot}
             onClick={sessionBot ? () => requestEditBotAvatar(hostId, info.bot!.botId) : undefined}
           />
-        ) : (
-          <ToolBadge tool={info.tool} size={20} label={acpAgent?.name || info.acpAgentName} color={acpAgent?.color} />
-        )}
+        ) : (() => {
+          const badge = resolveSessionBadge(info, agents, acpAgents);
+          return <ToolBadge tool={badge.tool} size={20} label={badge.label} color={badge.color} />;
+        })()}
         <div className="session-meta">
           <div className="session-title-row">
             <div

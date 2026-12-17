@@ -266,12 +266,18 @@ pub(crate) fn diff_session_usage(
         } else {
             0.0
         };
-        if di > 0 || do_ > 0 || dcr > 0 || dcw > 0 || dc > 0.0 {
+        let dcost = if u.cost_usd > prev.cost_usd {
+            u.cost_usd - prev.cost_usd
+        } else {
+            0.0
+        };
+        if di > 0 || do_ > 0 || dcr > 0 || dcw > 0 || dc > 0.0 || dcost > 0.0 {
             delta.input_tokens += di;
             delta.output_tokens += do_;
             delta.cache_read_tokens += dcr;
             delta.cache_write_tokens += dcw;
             delta.credits += dc;
+            delta.cost_usd += dcost;
             any = true;
         }
         seen.insert(k, u);
@@ -414,6 +420,9 @@ pub async fn run_with_dialect(
                     let was_plan = st.perm == "plan";
                     st.perm = mode;
                     if let Some(m) = apply_mode_with_dialect(&mut st, dialect.as_ref(), was_plan) {
+                        let _ = p.send(&m).await;
+                    }
+                    for m in dialect.drain_outbound(&mut st) {
                         let _ = p.send(&m).await;
                     }
                 }
@@ -944,7 +953,7 @@ pub(super) fn fallback_to_new_session(
     new_session(st, spec, mcp_servers)
 }
 
-pub(super) fn resume_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<Value>, sid: &str) -> Value {
+pub(crate) fn resume_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<Value>, sid: &str) -> Value {
     let cwd = spec.cwd.display().to_string();
     st.loading = true;
     st.record_replay = false;
@@ -985,6 +994,7 @@ pub(crate) fn new_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<Val
 pub(super) fn is_missing_session(msg: &str) -> bool {
     let m = msg.to_lowercase();
     m.contains("no such session")
+        || m.contains("unknown session")
         || (m.contains("session") && (m.contains("not found") || m.contains("does not exist")))
 }
 

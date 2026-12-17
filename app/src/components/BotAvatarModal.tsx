@@ -24,7 +24,7 @@ import {
   resolveBotAvatarId,
   type BotAvatarId,
 } from '../botAvatars';
-import { TOOL_LABEL, type ModelOption, type ToolKind } from '../types';
+import { resolveAgentDisplay, type ModelOption, type ToolKind } from '../types';
 import { Icon } from './Icon';
 import { ModelMenu } from './ModelPicker';
 import { askText, openMenu } from './Overlay';
@@ -429,16 +429,21 @@ function CreateBotModal({
                   const r = e.currentTarget.getBoundingClientRect();
                   openMenu(
                     { clientX: r.left, clientY: r.bottom + 4 },
-                    visibleTools.map((tk) => ({
-                      label: TOOL_LABEL[tk],
-                      tool: tk,
-                      active: tk === tool,
-                      run: () => switchTool(tk),
-                    })),
+                    visibleTools.map((tk) => {
+                      const disp = resolveAgentDisplay(tk, hostAgents);
+                      return {
+                        label: disp.label,
+                        tool: tk,
+                        toolLabel: disp.label,
+                        toolColor: disp.color,
+                        active: tk === tool,
+                        run: () => switchTool(tk),
+                      };
+                    }),
                   );
                 }}
               >
-                <span className="truncate">{TOOL_LABEL[tool]}</span>
+                <span className="truncate">{resolveAgentDisplay(tool, hostAgents).label}</span>
                 <Icon name="down" size={11} />
               </button>
             )}

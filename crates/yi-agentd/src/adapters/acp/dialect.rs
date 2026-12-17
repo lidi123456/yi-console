@@ -219,6 +219,19 @@ pub trait AcpDialect: Send {
         }
     }
 
+    /// Map a server-reported native ACP `currentModeId` back to a canonical Yi Console
+    /// permission mode when `st.native_modes == true`.
+    fn unmap_native_mode<'a>(&self, mode_id: &'a str, cur_perm: &str) -> &'a str {
+        match mode_id {
+            "accept-edits" => "acceptEdits",
+            "auto" => "auto",
+            "plan" => "plan",
+            "default" if cur_perm == "bypass" => "bypass",
+            "default" => "default",
+            other => other,
+        }
+    }
+
     /// Build the JSON-RPC request for switching the ACP session mode.
     fn build_mode_set(&self, st: &mut State, sid: &str, target: &str) -> Value {
         st.req(
@@ -587,7 +600,7 @@ pub trait AcpDialect: Send {
     fn on_set_config_result(&mut self, _st: &mut State, _em: &Emitter, _r: &Value) {}
 
     /// Handle `Pending::SetEffort` result.
-    fn on_set_effort_result(&mut self, _st: &mut State, _r: &Value) {}
+    fn on_set_effort_result(&mut self, _st: &mut State, _em: &Emitter, _r: &Value) {}
 
     /// Handle `Pending::PostWatchSync` result.
     fn on_post_watch_sync_result(&mut self) {}

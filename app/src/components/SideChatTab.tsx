@@ -15,7 +15,7 @@ import {
 import { resolveChatSyncState } from '../sessionStream';
 import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, retrySessionSync, skey, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
-import { sessionAcpAgent, sessionAgentId, sessionToolLabel, type QuestionAnswer, type SessionInfo } from '../types';
+import { resolveSessionBadge, sessionAgentId, sessionToolLabel, type QuestionAnswer, type SessionInfo } from '../types';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { BgTasks } from './BgTasks';
 import { Composer, startReeditToComposer } from './Composer';
@@ -257,7 +257,7 @@ export function SideChatsMenu({
       >
         {ordered.map((sc) => {
           const label = sideChatTitle(sc);
-          const hint = sideChatMenuHint(sc, label);
+          const hint = sideChatMenuHint(sc, label, hostAcpAgents, hostAgentsList);
           const isReview = !!(sc.review || getReviewMeta(sc.id));
           const busy = isSideChatBusy(sc);
           const attn = sc.pendingPermissions > 0 || sc.status === 'waiting-permission';
@@ -460,7 +460,6 @@ function RegularSideChatPane({
   const hostState = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status);
   const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
   const acpAgents = hostHello?.acpAgents;
-  const acpAgent = sessionAcpAgent(info, acpAgents);
   const infoToolLabel = info ? sessionToolLabel(info, acpAgents, hostHello?.agents) : '';
   const connected = hostState === 'connected';
   const prevLoadCtxRef = useRef('');
@@ -579,7 +578,10 @@ function RegularSideChatPane({
       <div className="wp-head wp-side-chat-head">
         {navBtns}
         <div className="wp-side-head-left">
-          <ToolBadge tool={info.tool} size={15} label={acpAgent?.name || info.acpAgentName} color={acpAgent?.color} />
+          {(() => {
+            const badge = resolveSessionBadge(info, hostHello?.agents, acpAgents);
+            return <ToolBadge tool={badge.tool} size={15} label={badge.label} color={badge.color} />;
+          })()}
           <button
             type="button"
             className="wp-side-title truncate"

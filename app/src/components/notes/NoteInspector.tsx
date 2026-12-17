@@ -5,7 +5,7 @@ import { mapHost } from '../../bots';
 import { getT, useLang } from '../../i18n';
 import type { NoteDetail, NoteSessionLink } from '../../notes';
 import { navigate, useStore } from '../../store';
-import type { SessionInfo, ToolKind } from '../../types';
+import { resolveAgentDisplay, resolveSessionBadge, type SessionInfo } from '../../types';
 import { Icon, StatusSpinner, ToolBadge } from '../Icon';
 
 const t = getT('notes');
@@ -77,7 +77,14 @@ export function NoteInspector({
                 <div className="ni-cards">
                   {detail.meta.sessions.map((link) => {
                     const { localHostId, session } = resolveSession(link);
-                    const tool = (session?.tool ?? (link.toolSnapshot || 'claude')) as ToolKind;
+                    const hostHello = localHostId ? hosts.find((h) => h.config.id === localHostId)?.status.hello : undefined;
+                    const badge = session
+                      ? resolveSessionBadge(session, hostHello?.agents, hostHello?.acpAgents)
+                      : (() => {
+                          const id = link.toolSnapshot || 'claude';
+                          const d = resolveAgentDisplay(id, hostHello?.agents, hostHello?.acpAgents);
+                          return { tool: id, label: d.label, color: d.color };
+                        })();
                     const title = session?.title || link.titleSnapshot || link.sessionId.slice(0, 8);
                     const running = session?.status === 'running' || session?.status === 'starting';
                     const attn = !!session?.pending;
@@ -91,7 +98,7 @@ export function NoteInspector({
                           }
                         }}
                       >
-                        <ToolBadge tool={tool} size={16} />
+                        <ToolBadge tool={badge.tool} size={16} label={badge.label} color={badge.color} />
                         <div className="ni-sess-meta">
                           <div className="ni-sess-title truncate">{title}</div>
                           <div className="ni-sess-sub truncate">

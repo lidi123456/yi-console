@@ -4,7 +4,7 @@ import { getT, useLang } from '../i18n';
 import { sideChatTools } from '../sideChat';
 import { errorToast, useStore } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
+import { resolveAgentDisplay, resolveSessionBadge, type SessionInfo, type ToolKind } from '../types';
 import { Icon, ToolBadge } from './Icon';
 import { NATIVE_WEB } from './NativeWeb';
 import { openMenu } from './Overlay';
@@ -38,6 +38,7 @@ export function BrowserCopilotDrawer({
   useLang();
   const canUseNative = canUseNativeBrowser(NATIVE_WEB, isLocalHost);
   const sessions = useStore((s) => s.sessions[hostId]);
+  const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
   const [creating, setCreating] = useState(false);
 
   const copilotChats = (sessions ?? [])
@@ -117,16 +118,25 @@ export function BrowserCopilotDrawer({
               const r = e.currentTarget.getBoundingClientRect();
               openMenu(
                 { clientX: r.left, clientY: r.bottom + 4 },
-                copilotChats.map((c, idx) => ({
-                  label: copilotLabel(c, idx),
-                  tool: c.tool,
-                  active: c.id === active?.id,
-                  run: () => onSelectSide(c.id),
-                })),
+                copilotChats.map((c, idx) => {
+                  const badge = resolveSessionBadge(c, hostHello?.agents, hostHello?.acpAgents);
+                  return {
+                    label: copilotLabel(c, idx),
+                    tool: badge.tool,
+                    toolLabel: badge.label,
+                    toolColor: badge.color,
+                    active: c.id === active?.id,
+                    run: () => onSelectSide(c.id),
+                  };
+                }),
               );
             }}
           >
-            {active && <ToolBadge tool={active.tool} size={14} />}
+            {active &&
+              (() => {
+                const badge = resolveSessionBadge(active, hostHello?.agents, hostHello?.acpAgents);
+                return <ToolBadge tool={badge.tool} size={14} label={badge.label} color={badge.color} />;
+              })()}
             <span className="truncate">{active ? copilotLabel(active, resolvedIdx) : t('copilotSelect')}</span>
             <Icon name="down" size={11} />
           </button>
@@ -150,11 +160,16 @@ export function BrowserCopilotDrawer({
               const r = e.currentTarget.getBoundingClientRect();
               openMenu(
                 { clientX: r.right - 180, clientY: r.bottom + 4 },
-                availableTools.map((tk) => ({
-                  label: TOOL_LABEL[tk],
-                  tool: tk,
-                  run: () => void createCopilot(tk),
-                })),
+                availableTools.map((tk) => {
+                  const disp = resolveAgentDisplay(tk, hostHello?.agents, hostHello?.acpAgents);
+                  return {
+                    label: disp.label,
+                    tool: tk,
+                    toolLabel: disp.label,
+                    toolColor: disp.color,
+                    run: () => void createCopilot(tk),
+                  };
+                }),
               );
             }}
           >
@@ -184,18 +199,21 @@ export function BrowserCopilotDrawer({
           <div className="bs-copilot-upgrade-title">{t('copilotReadyTitle')}</div>
           <p className="muted small">{t('copilotReadyDesc')}</p>
           <div className="bs-copilot-tool-btns">
-            {availableTools.map((tk) => (
-              <button
-                key={tk}
-                type="button"
-                className="btn small"
-                disabled={!connected || creating}
-                onClick={() => void createCopilot(tk)}
-              >
-                <ToolBadge tool={tk} size={14} />
-                <span>{TOOL_LABEL[tk]}</span>
-              </button>
-            ))}
+            {availableTools.map((tk) => {
+              const disp = resolveAgentDisplay(tk, hostHello?.agents, hostHello?.acpAgents);
+              return (
+                <button
+                  key={tk}
+                  type="button"
+                  className="btn small"
+                  disabled={!connected || creating}
+                  onClick={() => void createCopilot(tk)}
+                >
+                  <ToolBadge tool={tk} size={14} label={disp.label} color={disp.color} />
+                  <span>{disp.label}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
       )}

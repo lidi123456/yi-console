@@ -1397,7 +1397,9 @@ export async function refreshHosts() {
     upgrades?: Record<string, { phase: Upgrade['phase']; message: string; detail?: ErrorDetail | null; progress?: number | null; seq?: number }>;
     upgradeSeq?: number;
   }>('hosts.list');
-  const hosts = localizeHostEntries(r.hosts.map((h) => ({ ...h, status: h.status ?? { status: 'disconnected' as const } })));
+  const hosts = localizeHostEntries(
+    r.hosts.map((h) => ({ ...h, status: normalizeHostStatus(h.status ?? { status: 'disconnected' as const }) })),
+  );
   const nextIds = new Set(hosts.map((h) => h.config.id));
   for (const id of prevIds) {
     if (!nextIds.has(id)) evictHost(id);
@@ -1648,10 +1650,24 @@ export function agentCapsOf(
   return agentCaps(idOrSession, hostAgents(hostId));
 }
 
+function agentInfoToToolInfo(m: AgentInfo): ToolInfo {
+  return {
+    kind: m.id as ToolKind,
+    available: m.available,
+    path: m.path ?? null,
+    version: m.version ?? null,
+    structured: m.capabilities.structured,
+    oauthIsolation: m.oauthIsolation,
+    accountCount: m.accountCount,
+    activeAccountId: m.activeAccountId ?? null,
+    activeAccountLabel: m.activeAccountLabel ?? null,
+  };
+}
+
 function mirrorAgentsToLegacy(
   agents: AgentInfo[],
   prevTools?: ToolInfo[],
-): { tools?: ToolInfo[]; acpAgents: AcpAgentInfo[] } {
+): { tools: ToolInfo[]; acpAgents: AcpAgentInfo[] } {
   const acpAgents: AcpAgentInfo[] = agents
     .filter((a) => a.custom)
     .map((a) => ({
@@ -1664,9 +1680,23 @@ function mirrorAgentsToLegacy(
       color: a.color,
       loginHint: a.loginHint,
     }));
-  if (!prevTools) return { acpAgents };
-  const byId = new Map(agents.filter((a) => !a.custom).map((a) => [a.id, a]));
+  const builtins = agents.filter((a) => !a.custom);
   const hasAcp = acpAgents.some((a) => a.enabled && a.available);
+  if (!prevTools) {
+    const tools = builtins.map(agentInfoToToolInfo);
+    if (acpAgents.length > 0) {
+      tools.push({
+        kind: 'acp',
+        available: hasAcp,
+        path: null,
+        version: null,
+        structured: true,
+      });
+    }
+    return { tools, acpAgents };
+  }
+  const byId = new Map(builtins.map((a) => [a.id, a]));
+  const seenBuiltin = new Set<string>();
   let sawAcp = false;
   const tools = prevTools.map((t) => {
     if (t.kind === 'acp') {
@@ -1675,6 +1705,7 @@ function mirrorAgentsToLegacy(
     }
     const m = byId.get(t.kind);
     if (!m) return t;
+    seenBuiltin.add(m.id);
     return {
       ...t,
       available: m.available,
@@ -1687,6 +1718,12 @@ function mirrorAgentsToLegacy(
       activeAccountLabel: m.activeAccountLabel ?? null,
     };
   });
+  const extraBuiltins = builtins.filter((a) => !seenBuiltin.has(a.id)).map(agentInfoToToolInfo);
+  if (extraBuiltins.length > 0) {
+    const tailIdx = tools.findIndex((t) => t.kind === 'acp' || t.kind === 'shell' || t.kind === 'files' || t.kind === 'browser');
+    if (tailIdx >= 0) tools.splice(tailIdx, 0, ...extraBuiltins);
+    else tools.push(...extraBuiltins);
+  }
   if (!sawAcp && acpAgents.length > 0) {
     tools.push({
       kind: 'acp',
@@ -1697,6 +1734,20 @@ function mirrorAgentsToLegacy(
     });
   }
   return { tools, acpAgents };
+}
+
+function normalizeHostStatus(status: HostStatus): HostStatus {
+  const hello = status.hello;
+  if (!hello?.agents?.length) return status;
+  const { tools, acpAgents } = mirrorAgentsToLegacy(hello.agents, hello.tools);
+  return {
+    ...status,
+    hello: {
+      ...hello,
+      acpAgents,
+      tools,
+    },
+  };
 }
 
 /** Re-detect installed AI agents (built-in + custom ACP) on a host via v2 `agents.detect`. */
@@ -1755,9 +1806,49 @@ export function setHostAgentsIfCurrent(hostId: string, expectedVersion: number, 
 export function setHostTools(hostId: string, tools: ToolInfo[]) {
   bumpHostAgentsVersion(hostId);
   setState((s) => ({
-    hosts: s.hosts.map((h) =>
-      h.config.id === hostId && h.status.hello ? { ...h, status: { ...h.status, hello: { ...h.status.hello, tools } } } : h,
-    ),
+    hosts: s.hosts.map((h) => {
+      if (h.config.id !== hostId || !h.status.hello) return h;
+      const agents = h.status.hello.agents;
+      if (!agents || agents.length === 0) {
+        return { ...h, status: { ...h.status, hello: { ...h.status.hello, tools } } };
+      }
+      const incomingByKind = new Map(tools.map((t) => [t.kind as string, t]));
+      // Keep incoming `tools` fresh fields and sync matching built-in `hello.agents` entries
+      // instead of overwriting fresh fields with stale cached `agents`.
+      const updatedAgents = agents.map((a) => {
+        if (a.custom) return a;
+        const fresh = incomingByKind.get(a.id);
+        if (!fresh) return a;
+        return {
+          ...a,
+          available: fresh.available,
+          path: fresh.path,
+          version: fresh.version,
+          oauthIsolation: fresh.oauthIsolation ?? a.oauthIsolation,
+          accountCount: fresh.accountCount ?? a.accountCount,
+          activeAccountId: fresh.activeAccountId ?? null,
+          activeAccountLabel: fresh.activeAccountLabel ?? null,
+        };
+      });
+      const mergedTools = [...tools];
+      const extraBuiltins = updatedAgents
+        .filter((a) => !a.custom && !incomingByKind.has(a.id))
+        .map(agentInfoToToolInfo);
+      if (extraBuiltins.length > 0) {
+        const tailIdx = mergedTools.findIndex(
+          (t) => t.kind === 'acp' || t.kind === 'shell' || t.kind === 'files' || t.kind === 'browser',
+        );
+        if (tailIdx >= 0) mergedTools.splice(tailIdx, 0, ...extraBuiltins);
+        else mergedTools.push(...extraBuiltins);
+      }
+      return {
+        ...h,
+        status: {
+          ...h.status,
+          hello: { ...h.status.hello, agents: updatedAgents, tools: mergedTools },
+        },
+      };
+    }),
   }));
 }
 
@@ -2705,7 +2796,8 @@ export function startEventLoop() {
         }
         break;
       case 'host.status': {
-        const { type: _t, hostId, ...status } = ev;
+        const { type: _t, hostId, ...rawStatus } = ev;
+        const status = normalizeHostStatus(rawStatus);
         if (status.hello) bumpHostAgentsVersion(hostId);
         setState((s) => ({
           hosts: s.hosts.map((h) => (h.config.id === hostId ? { ...h, status } : h)),

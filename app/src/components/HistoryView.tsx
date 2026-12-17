@@ -413,7 +413,17 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
       {
         label: t('moreLaunchOptions'),
         icon: 'settings',
-        run: () => openNewSession({ hostId, tool: h.agent ?? h.tool, cwd: h.cwd || '~', resumeId: h.id, title: h.title }),
+        run: () => {
+          const isCustomAcp = !!h.agent?.startsWith('acp:');
+          openNewSession({
+            hostId,
+            tool: isCustomAcp ? 'acp' : (h.agent ?? h.tool),
+            acpAgentId: isCustomAcp ? h.agent!.slice(4) : undefined,
+            cwd: h.cwd || '~',
+            resumeId: h.id,
+            title: h.title,
+          });
+        },
       },
     ]);
   };

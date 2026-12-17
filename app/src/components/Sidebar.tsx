@@ -23,7 +23,7 @@ import {
 } from '../store';
 import { useNotesState } from '../notes';
 import { useBots } from '../bots';
-import { isHostSession, isSideChatSession, normDirPath, sessionAcpAgent, sessionProjectDir, type SessionInfo } from '../types';
+import { isHostSession, isSideChatSession, normDirPath, resolveSessionBadge, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, isMobile, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
 import { writeClipboard } from '../clipboard';
@@ -324,8 +324,9 @@ function SessionRow({
 }) {
   const cls = sessionStatusClass(s);
   const hostKind = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind);
+  const hostAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
   const acpAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
-  const acpAgent = sessionAcpAgent(s, acpAgents);
+  const badge = resolveSessionBadge(s, hostAgents, acpAgents);
   const browserEngine =
     s.tool === 'browser' && s.browser
       ? resolveBrowserEngine(
@@ -388,7 +389,7 @@ function SessionRow({
   const mainLine = (
     <>
       <span className="row-badge">
-        <ToolBadge tool={s.agent ?? s.tool} size={16} label={acpAgent?.name || s.acpAgentName} color={acpAgent?.color} />
+        <ToolBadge tool={badge.tool} size={16} label={badge.label} color={badge.color} />
         {s.mode === 'terminal' && s.tool !== 'shell' && (
           <span className={`row-badge-term ${termLive ? 'is-live' : ''}`}>
             <Icon name="terminal" size={9} />
@@ -2175,7 +2176,7 @@ function HomeInboxPane({
 
     const s = it.s;
     const hostEntry = hosts.find((h) => h.config.id === it.hostId);
-    const acpAgent = sessionAcpAgent(s, hostEntry?.status.hello?.acpAgents);
+    const inboxBadge = resolveSessionBadge(s, hostEntry?.status.hello?.agents, hostEntry?.status.hello?.acpAgents);
     const main = resolveMainStatus(s, { unseen: unseenTurn(it.hostId, s), active: act });
     const title = it.parent ? sideChatTitle(s) : s.title || tx('newSession');
     const contextSession = it.parent ?? s;
@@ -2196,7 +2197,7 @@ function HomeInboxPane({
         >
           <div className="inbox-row-main">
             <span className="row-badge">
-              <ToolBadge tool={s.agent ?? s.tool} size={16} label={acpAgent?.name || s.acpAgentName} color={acpAgent?.color} />
+              <ToolBadge tool={inboxBadge.tool} size={16} label={inboxBadge.label} color={inboxBadge.color} />
             </span>
             <span className="session-title">{title}</span>
             {multiHost && <span className={`inbox-host-pill tone-${it.hostTone}`}>{it.hostMono}</span>}

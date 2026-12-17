@@ -1718,14 +1718,17 @@ impl AccountManager {
             .get_stored(agent, account_id)
             .ok_or_else(|| err_account_not_found(account_id))?;
         let mut snap = self.load_snapshot(agent, account_id).unwrap_or_default();
-        let files = driver.exportable_profile_files(acc.auth_kind);
+        let home = self.profile_home(agent, account_id);
+        let files = driver.discover_exportable_profile_files(&home, acc.auth_kind);
         if !files.is_empty() {
-            let home = self.profile_home(agent, account_id);
             for rel in files {
-                let p = home.join(rel);
+                if !is_safe_rel(&rel) {
+                    continue;
+                }
+                let p = home.join(&rel);
                 if let Ok(bytes) = std::fs::read(&p) {
                     snap.profile_files.insert(
-                        (*rel).to_string(),
+                        rel,
                         base64::engine::general_purpose::STANDARD.encode(bytes),
                     );
                 }
@@ -1828,8 +1831,7 @@ impl AccountManager {
             if let Some(p) = dst.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            std::fs::write(&dst, raw)?;
-            crate::util::restrict_file(&dst);
+            atomic_write_restricted(&dst, &raw)?;
         }
         if !snap.files.is_empty() || !snap.keyring.is_empty() || !snap.db_rows.is_empty() {
             let mut host_only = snap;
@@ -1996,9 +1998,19 @@ impl AccountManager {
         validate_host_snapshot_entries(driver, &self.home_dir, snap)?;
         // The database first: it's the step that can fail (locked), before any file is touched.
         driver.restore_db_rows(&self.home_dir, &snap.db_rows)?;
-        for (rel, abs) in driver.host_auth_paths(&self.home_dir) {
-            if !snap.files.contains_key(&rel) && abs.exists() {
-                let _ = std::fs::remove_file(&abs);
+        let auth_path_map: HashMap<String, PathBuf> = driver
+            .host_auth_paths(&self.home_dir)
+            .into_iter()
+            .map(|(rel, abs)| (rel.replace('\\', "/"), abs))
+            .collect();
+        let snap_keys_norm: std::collections::HashSet<String> = snap
+            .files
+            .keys()
+            .map(|k| k.replace('\\', "/"))
+            .collect();
+        for (rel, abs) in &auth_path_map {
+            if !snap_keys_norm.contains(rel) && abs.exists() {
+                let _ = std::fs::remove_file(abs);
             }
         }
         for (rel, b64) in &snap.files {
@@ -2020,12 +2032,15 @@ impl AccountManager {
                     )
                     .param("cause", e.to_string())
                 })?;
-            let abs = self.home_dir.join(rel);
+            let norm_rel = rel.replace('\\', "/");
+            let abs = auth_path_map
+                .get(&norm_rel)
+                .cloned()
+                .unwrap_or_else(|| self.home_dir.join(&norm_rel));
             if let Some(parent) = abs.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&abs, bytes)?;
-            crate::util::restrict_file(&abs);
+            atomic_write_restricted(&abs, &bytes)?;
         }
         if let Some(spec) = driver.keyring_spec() {
             keyring::restore(spec, &snap.keyring)?;
@@ -2437,14 +2452,22 @@ fn temp_sibling_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(format!(".{name}.tmp.{}", uuid::Uuid::new_v4().simple())))
 }
 
+fn open_new_restricted(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 pub fn atomic_write_restricted(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = temp_sibling_path(path)?;
     let res = (|| -> Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
+        let mut f = open_new_restricted(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -2462,10 +2485,7 @@ pub fn atomic_copy_restricted(src: &Path, dst: &Path) -> Result<()> {
     let tmp = temp_sibling_path(dst)?;
     let res = (|| -> Result<()> {
         let mut reader = std::fs::File::open(src)?;
-        let mut writer = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
+        let mut writer = open_new_restricted(&tmp)?;
         std::io::copy(&mut reader, &mut writer)?;
         drop(reader);
         writer.sync_all()?;
@@ -2491,6 +2511,21 @@ pub fn is_hard_linked(path: &Path) -> bool {
         let _ = path;
         false
     }
+}
+
+/// Read a stored account for `agent` directly from `<base_dir>/accounts.json` on disk without
+/// needing a live `AccountManager` reference (used by remote-history agents during `read_offline`
+/// / `read_limited` to always pick up the active or requested account's launch environment).
+pub(crate) fn load_stored_account_from_disk(
+    agent: &AgentId,
+    account_id: Option<&str>,
+) -> Option<StoredAccount> {
+    let path = crate::paths::base_dir().join("accounts.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let file: AccountsFile = serde_json::from_str(&raw).ok()?;
+    let bucket = file.bucket(agent.as_str())?;
+    let want_id = account_id.or(bucket.active_account_id.as_deref())?;
+    bucket.accounts.iter().find(|a| a.id == want_id).cloned()
 }
 
 pub fn tail_after_dir(path: &Path, marker: &str) -> Option<PathBuf> {

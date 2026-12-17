@@ -132,8 +132,9 @@ export function collectAccountStats(connected: readonly HostEntry[]): { total: n
         if (agentCaps(ti.kind).authMode === 'none') continue;
         const cnt = ti.accountCount ?? 0;
         total += cnt;
-        if (ti.activeAccountLabel) parts.push(`${TOOL_LABEL[ti.kind]}: ${ti.activeAccountLabel}`);
-        else if (cnt > 0) parts.push(`${TOOL_LABEL[ti.kind]} (${cnt})`);
+        const label = TOOL_LABEL[ti.kind] || ti.kind;
+        if (ti.activeAccountLabel) parts.push(`${label}: ${ti.activeAccountLabel}`);
+        else if (cnt > 0) parts.push(`${label} (${cnt})`);
       }
     }
     if (parts.length) lines.push(connected.length > 1 ? `${h.config.name} · ${parts.join(' · ')}` : parts.join(' · '));

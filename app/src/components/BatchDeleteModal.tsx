@@ -23,7 +23,7 @@ import {
 } from '../sessionBatchDelete';
 import { errorToast, getState, handleSessionsRemoved, markSessionsDeleting, toast, useStore } from '../store';
 import { rpc } from '../transport';
-import { sessionAcpAgent, type SessionInfo } from '../types';
+import { resolveSessionBadge, type SessionInfo } from '../types';
 import { basename, timeAgo } from '../util';
 import { Icon, ToolBadge } from './Icon';
 
@@ -111,7 +111,9 @@ function worktreeStatusLabel(st: WorktreeCleanupStatus): string {
 function BatchDeleteModal({ req, onClose }: { req: BatchDeleteModalReq; onClose: () => void }) {
   const [, lang] = useLang();
   const hostSessions = useStore((s) => s.sessions[req.hostId]);
-  const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === req.hostId)?.status.hello?.acpAgents);
+  const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === req.hostId)?.status.hello);
+  const hostAgentsList = hostHello?.agents;
+  const acpAgents = hostHello?.acpAgents;
   const view = useStore((s) => s.view);
   const seenV = useSeenVersion();
 
@@ -426,7 +428,7 @@ function BatchDeleteModal({ req, onClose }: { req: BatchDeleteModalReq; onClose:
           ) : (
             rows.map((s) => {
               const checked = selectedIds.has(s.id);
-              const acp = sessionAcpAgent(s, acpAgents);
+              const badge = resolveSessionBadge(s, hostAgentsList, acpAgents);
               const reasons = rowReasons.get(s.id) ?? [];
               const wtStatus = resolveWorktreeCleanupStatus(s, selectedIds, wtEntries, wtLoading, hostSessions ?? []);
               const usageBadge = formatSessionUsageBadge(s);
@@ -440,10 +442,10 @@ function BatchDeleteModal({ req, onClose }: { req: BatchDeleteModalReq; onClose:
                   />
                   <span className="bd-row-badge">
                     <ToolBadge
-                      tool={s.agent ?? s.tool}
+                      tool={badge.tool}
                       size={16}
-                      label={acp?.name || s.acpAgentName}
-                      color={acp?.color}
+                      label={badge.label}
+                      color={badge.color}
                     />
                   </span>
                   <div className="bd-row-main">

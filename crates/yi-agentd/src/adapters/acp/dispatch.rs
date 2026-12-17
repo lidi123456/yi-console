@@ -430,7 +430,7 @@ fn handle_result(
             dialect.on_set_config_result(st, em, r);
         }
         Pending::SetEffort => {
-            dialect.on_set_effort_result(st, r);
+            dialect.on_set_effort_result(st, em, r);
         }
         Pending::PostWatchSync => {
             dialect.on_post_watch_sync_result();
@@ -671,14 +671,7 @@ pub(super) fn update_with(
         "current_mode_update" if st.native_modes => {
             if let Some(m) = u["currentModeId"].as_str() {
                 st.native_mode = Some(m.to_string());
-                let perm = match m {
-                    "accept-edits" => "acceptEdits",
-                    "auto" => "auto",
-                    "plan" => "plan",
-                    "default" if st.perm == "bypass" => "bypass",
-                    "default" => "default",
-                    other => other,
-                };
+                let perm = dialect.unmap_native_mode(m, &st.perm);
                 if perm != st.perm {
                     st.perm = perm.to_string();
                     em.permission_mode(&st.perm);

@@ -360,7 +360,25 @@ impl Emitter {
             }
         }
         for m in &mut models {
-            if active_model == Some(m.id.as_str()) || !m.efforts.is_empty() {
+            if active_model == Some(m.id.as_str()) {
+                // Preserve compatible cached default_effort when the live session response
+                // reports efforts for the active model without a default_effort field.
+                if m.default_effort.is_empty() && !m.efforts.is_empty() {
+                    if let Some(prev) = proc_prev
+                        .iter()
+                        .chain(saved_prev.iter())
+                        .find(|p| {
+                            p.id == m.id
+                                && !p.default_effort.is_empty()
+                                && m.efforts.iter().any(|e| e == &p.default_effort)
+                        })
+                    {
+                        m.default_effort = prev.default_effort.clone();
+                    }
+                }
+                continue;
+            }
+            if !m.efforts.is_empty() {
                 continue;
             }
             if let Some(prev) = proc_prev

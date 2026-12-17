@@ -3,7 +3,7 @@ import { getT, useLang } from '../i18n';
 import { findSideChatParent, markSeen, needsAttention, projKey, unseenTurn, useNow, useSeenVersion } from '../overview';
 import { errorToast, navigate, onConsoleConfirmUpdated, openNewSession, useStore } from '../store';
 import { rpc } from '../transport';
-import { isHostSession, sessionAcpAgent, sessionProjectDir, type PendingConsoleConfirm, type SessionInfo } from '../types';
+import { isHostSession, resolveSessionBadge, sessionProjectDir, type PendingConsoleConfirm, type SessionInfo } from '../types';
 import { basename, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { collectAccountStats, markHomeInboxTriage, openQuickAccounts, openQuickUsageStats, openQuotaDialog } from '../homeQuick';
 import { Icon, ToolBadge } from './Icon';
@@ -132,8 +132,8 @@ function ProjectFilterList({ items, multi }: { items: readonly Item[]; multi: bo
   return (
     <div className="ov-proj-hits">
       {items.map((x) => {
-        const acpAgents = hosts.find((h) => h.config.id === x.hostId)?.status.hello?.acpAgents;
-        const acp = sessionAcpAgent(x.s, acpAgents);
+        const hostHello = hosts.find((h) => h.config.id === x.hostId)?.status.hello;
+        const badge = resolveSessionBadge(x.s, hostHello?.agents, hostHello?.acpAgents);
         const title = x.parent ? sideChatTitle(x.s) : x.s.title || t('newSession');
         return (
           <button
@@ -143,7 +143,7 @@ function ProjectFilterList({ items, multi }: { items: readonly Item[]; multi: bo
             onClick={() => openItem(x)}
             onContextMenu={(e) => openMenu(e, x.parent ? sideSessionMenu(x.hostId, x.s, x.parent) : sessionMenu(x.hostId, x.s))}
           >
-            <ToolBadge tool={x.s.agent ?? x.s.tool} size={16} label={acp?.name || x.s.acpAgentName} color={acp?.color} />
+            <ToolBadge tool={badge.tool} size={16} label={badge.label} color={badge.color} />
             <span className="truncate">{title}</span>
             {multi && <span className="muted small">{x.hostName}</span>}
             <span className="ov-proj-hit-time">{timeAgo(x.s.updatedAt)}</span>

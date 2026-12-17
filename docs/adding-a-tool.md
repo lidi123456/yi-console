@@ -24,9 +24,8 @@ English: [Adding a new AI Agent](adding-a-tool.en.md)
 | 垂直实现目录：声明 `pub(crate) const ID: &str` 与 `BINARY_NAMES: &[&str]`，实现 `AiAgent`（`id`、`display_name`、`capabilities()`、`detect_info()`、`start_structured()`、经 `tools::resolve_agent_binary` 实现 `resolve_program()`、`native_memory_sources()`、`forget_probes()`、`pre_send_check()`、`native_statusline()` 等）及按需实现可选子 Trait（`AgentModelPolicy` / `AgentTerminal` / `agents/<name>/history.rs` 中的 `AgentHistory` / `probe.rs` 中的 `AgentProbe` / `accounts.rs` 中的 `AgentAccountDriver`（含 `auth_schema()`）/ `provider_auth.rs` 中的 `AgentProviderAuth` / `AgentSkills` / `stats.rs` 中的 `AgentStatsSource` / `AgentSubagentLog`），并在 `AgentRegistry::new(...)` 中注册一行 | `crates/yi-agentd/src/agents/<name>/`、`crates/yi-agentd/src/agents/mod.rs` |
 | **严禁修改冻结的 v1 协议层**：`ToolKind`（`crates/proto/src/lib.rs`）、`crates/proto/src/agent.rs` 和 `crates/client/src/compat.rs` 仅用于冻结的 v1 历史兼容。新增内置 Agent 走开放 `AgentId` 字符串（`legacy_tool_kind() -> None`），零改动协议层即可端到端工作 | _（无需修改）_ |
 | ACP 方言（启动参数、`probe_args()`、环境变量、超时、后台轮询、插话与 JSON-RPC 钩子） | `crates/yi-agentd/src/agents/<name>/dialect.rs`（实现 `AcpDialect`，**不要**再往 `adapters/acp/` 加具体 Agent） |
-| 可选的前端离线回退显示名与能力（连上 v2 守护进程后会被 `hello.agents` 及 `AgentInfo.displayName`/`color` 自动覆盖） | `app/src/types.ts`（`TOOL_LABEL`、`OFFLINE_BUILTIN_CAPS`） |
-| Agent 徽标（用官方 logo，图形内联在代码里，注明来源和许可） | `app/src/components/Icon.tsx` 的 `ToolBadge` |
-| Agent 配色 `--c-<agent>`（亮色、暗色两套都要配对，`styles-layers.test.mjs` 会校验；`.sub-tool-badge` 通过 `--sub-tool-color` 动态着色，无需改 `chat.css`） | `app/src/styles/tokens.css` |
+| 可选的前端离线回退能力（连上 v2 守护进程后会被 `hello.agents` 及 `AgentInfo.displayName`/`color` 自动覆盖；严禁扩充冻结的 v1 `ToolKind` 与 `TOOL_LABEL`） | `app/src/types.ts`（`OFFLINE_BUILTIN_CAPS`） |
+| **官方品牌徽标与主题配色（必做）**：所有内置 Agent 必须使用其官方 SVG Logo（优先取自 MIT 协议的 `@lobehub/icons` 或官方矢量资产，在 24×24 圆角 `TILE` 中居中绘制），**不要**退化成纯字母首字母头像（首字母兜底仅用于自定义 ACP 或未知 Agent）；同步在 `tokens.css` 补充 `--c-<id>` 配色变量并与后端 `AgentInfo.color` 对齐 | `app/src/components/Icon.tsx` 的 `ToolBadge`、`app/src/styles/tokens.css` |
 | 若有 Agent 专属文案则补充中英文 key（保持既有 `errors.json` key 和 `{{tool}}` 占位符不变） | `app/src/locales/{zh,en}/*.json`（跑 `npm run i18n:check` 校验） |
 
 > 权限模式、终端/思考等级/历史离线读取/账号/多 Provider 鉴权/额度/用量说明/版本升级/原生记忆路径等能力均由 `AiAgent` 声明并通过 `hello.agents` 下发，**无需**修改 `crates/proto/`、`crates/client/src/compat.rs`、`hub/`、`adapters/acp/{mod.rs,dispatch.rs,dialect.rs}`、`tools.rs`、`history.rs`、`skills.rs`、`mcp.rs`、`memory/store.rs`、`review_service.rs`、`crates/bots/src/backend.rs` 或前端业务组件（`AccountManagerModal`、`McpSettingsCard`、`SettingsView`、`HostToolsSection`、`HistoryView`、`ContinueCliModal`、`SubagentTab`、`StatsView`、`perm.ts`、`chat.css`）——上述全部受词边界静态架构守卫单测保护。
@@ -159,12 +158,12 @@ English: [Adding a new AI Agent](adding-a-tool.en.md)
 - 没有日志的，用适配器报的 `Usage` 事件（只统计 Yi Console 里的会话），并在 `docs/internals/tools.md` 中说明统计口径。
 - 上下文占比：ACP 标准的 `usage_update`，或者工具私有的位置（Qoder 的 `context_usage_ratio`、Cursor 的 `store.db`）。
 
-## 7. 对话区显示兼容（`app/src/components/ChatView.tsx`）
+## 7. 对话区显示兼容（在后端规范化，严禁侵入 `ChatView.tsx`）
 
-- `toolName()`：把工具原名映射成统一叫法（Bash / Read / Update / Write / Grep / WebFetch…），时间线才会显示成一样的样子。
-- `toolKind()`：按类型给出结果摘要。改文件的工具要能取到路径和改动内容。
-- `parseOutput()`：工具结果的包装格式（Cursor 多套一层字符串的 JSON，Kiro 的 `{"items":[{"Json"|"Text":…}]}`），把命令的 stdout、stderr、退出码抽出来。
-- 认不出的工具照原名显示，摘要退回「输出前 3 行」。这是兜底，不能代替上面三项。
+- **不要往 `app/src/components/ChatView.tsx` 新增具体 Agent 的分支或工具名映射表**。
+- **ACP Agent**：`adapters/acp/dispatch.rs` 会自动回退到标准 ACP `kind` 字段（`execute` / `edit` / `read` / `search` / `fetch` 等），并把 ACP `diff` 块直接转为 `FileDiff`。各家私有的命令/输出包装格式在各自 `AcpDialect` 的 `format_command_text`、`format_raw_output_text`、`on_tool_call_done` 钩子中解包。
+- **独立适配器**：在发出 `EventBody::ToolCall` / `EventBody::ToolResult` 前自行将工具名规范化为统一名称（`Bash` / `Read` / `Update` / `Write` / `Grep` / `Glob` / `WebFetch` 等），并抽离命令 stdout/stderr/退出码。
+- 未识别的工具会自动展示原名并以「输出前 3 行」兜底。
 
 ## 8. 文档和测试
 
@@ -199,6 +198,6 @@ English: [Adding a new AI Agent](adding-a-tool.en.md)
 - [ ] 历史页能列出、能查看、能接着做（包括第一次加载失败后再恢复）
 - [ ] 「换个工具继续」能把这个工具的记录交给别的工具，也能接别的工具的
 - [ ] 用量页、额度显示正确，说明文字写清楚统计口径
-- [ ] 徽标、颜色在亮色和暗色下都正常；中英文界面都正常
+- [ ] 已接入该 Agent 自己的官方 SVG 品牌 Logo（非字母兜底头像），且徽标与配色在亮色和暗色下都正常；中英文界面都正常
 - [ ] Windows、Linux、macOS 上都能找到可执行文件
 - [ ] `docs/internals/tools.md` 已更新

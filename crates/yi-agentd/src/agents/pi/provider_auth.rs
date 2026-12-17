@@ -499,7 +499,7 @@ pub(crate) fn list(logins: Vec<AccountLoginUpdate>) -> Result<ProviderAuthSummar
         ui_hints: Some(ProviderAuthUiHints {
             empty_desc_key: Some("providerEmptyDescPi".into()),
             import_placeholder_key: Some("providerImportPlaceholderPi".into()),
-            cli_login_command: Some("pi auth login".into()),
+            cli_login_command: Some("pi auth login {provider}".into()),
         }),
     })
 }
