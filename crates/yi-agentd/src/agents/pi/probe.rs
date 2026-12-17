@@ -12,12 +12,15 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use yi_proto::*;
 
-/// Pi: launch an ephemeral `pi --mode rpc --no-session` process to fetch available models without leaving a session file.
+/// Pi: launch an ephemeral `pi --mode rpc --no-session` process to fetch available models and
+/// built-in slash commands in a single round-trip without leaving a session file.
 pub(crate) async fn pi_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
     let program = crate::tools::resolve_agent_binary(crate::agents::pi::ID, crate::agents::pi::BINARY_NAMES, settings)
         .ok_or_else(|| tool_not_found_err(crate::agents::pi::ID))?;
     let mut out = Probe::default();
-    let req = json!({"id": "probe-models", "type": "get_available_models"});
+    let req_models = json!({"id": "probe-models", "type": "get_available_models"});
+    let req_cmds = json!({"id": "probe-commands", "type": "get_commands"});
+    let (mut got_models, mut got_cmds) = (false, false);
     converse_in_env(
         crate::agents::pi::ID,
         &program,
@@ -25,16 +28,29 @@ pub(crate) async fn pi_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Res
         &["--mode", "rpc", "--no-session"],
         &probe_dir(),
         MODELS_TIMEOUT,
-        vec![req],
+        vec![req_models, req_cmds],
         |v| {
-            if v["type"] == "response" && v["id"] == "probe-models" {
-                if v["success"].as_bool() == Some(true) {
-                    out.models = adapters::pi::parse_models(&v["data"]["models"]);
+            if v["type"] == "response" {
+                match v["id"].as_str() {
+                    Some("probe-models") => {
+                        if v["success"].as_bool() == Some(true) {
+                            out.models = adapters::pi::parse_models(&v["data"]["models"]);
+                        }
+                        got_models = true;
+                    }
+                    Some("probe-commands") => {
+                        if v["success"].as_bool() == Some(true) {
+                            out.commands = adapters::pi::parse_commands(&v["data"]["commands"]).0;
+                        }
+                        got_cmds = true;
+                    }
+                    _ => {}
                 }
-                Step::Done
-            } else {
-                Step::Wait
+                if got_models && got_cmds {
+                    return Step::Done;
+                }
             }
+            Step::Wait
         },
     )
     .await?;

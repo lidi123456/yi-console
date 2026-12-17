@@ -277,6 +277,9 @@ pub async fn start_agent(hub: &Arc<Hub>, agent_id: AgentId) -> Result<Value> {
             }
         }
         latest_cache().lock().unwrap().remove(&agent_id);
+        if ok {
+            hub2.invalidate_tool_commands(agent_id.as_str());
+        }
         publish(
             &hub2,
             &agent_id,

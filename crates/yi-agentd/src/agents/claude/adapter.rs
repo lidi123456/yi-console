@@ -142,7 +142,7 @@ fn from_claude_mode(m: &str) -> &str {
 }
 
 /// commands returned by initialize: [{name, description, argumentHint}]
-fn parse_commands(r: &Value) -> Vec<SlashCommand> {
+pub(crate) fn parse_commands(r: &Value) -> Vec<SlashCommand> {
     r["commands"]
         .as_array()
         .into_iter()

@@ -3921,9 +3921,12 @@ impl Hub {
                 account_id: eff_acc,
             });
         }
-        let defaults = agent.default_slash_commands();
-        if !defaults.is_empty() {
-            return Ok(CommandLookup::Ready(defaults));
+        let mut base = self
+            .store
+            .load_tool_commands(&agent_key)
+            .unwrap_or_default();
+        if base.is_empty() {
+            base = agent.default_slash_commands();
         }
         if let Some(skills) = agent.skills() {
             let cfg_dir = skills.skill_config_dir(&self.accounts, eff_acc.as_deref());
@@ -3932,9 +3935,11 @@ impl Hub {
                 cfg_dir.as_deref(),
                 self.accounts.home_dir(),
             );
-            return Ok(CommandLookup::Ready(crate::skills::to_slash_commands(&local)));
+            return Ok(CommandLookup::Ready(crate::skills::merge_cold_commands(
+                base, &local,
+            )));
         }
-        Ok(CommandLookup::Ready(vec![]))
+        Ok(CommandLookup::Ready(base))
     }
 
     /// Slash commands: those the agent reported on this start, otherwise cached / default commands.
@@ -3985,6 +3990,14 @@ impl Hub {
                     return Ok(agent.default_slash_commands());
                 };
                 let merged = fut.await?;
+                let filtered = crate::skills::filter_cacheable_builtin_commands(&merged);
+                if !filtered.is_empty() {
+                    let _ = hub.store.save_tool_commands(
+                        probe_agent_id.as_str(),
+                        &filtered,
+                        crate::store::CommandCacheSource::Probe,
+                    );
+                }
                 hub.tool_commands.lock().unwrap().insert(cache_key, merged.clone());
                 Ok(merged)
             })
@@ -4019,6 +4032,65 @@ impl Hub {
             .get(&key)
             .filter(|c| !c.is_empty())
             .cloned()
+    }
+
+    /// Persist authoritative built-in slash commands captured by a clean `probe_dir()` probe.
+    /// Classifies commands first so user-scope `SKILL.md` entries present on the host are filtered
+    /// out before storing agent-wide built-in commands + bundled system skills.
+    pub(crate) fn save_probed_tool_commands(
+        &self,
+        agent_id: &AgentId,
+        raw_cmds: &[SlashCommand],
+        account: Option<&str>,
+    ) {
+        if raw_cmds.is_empty() {
+            return;
+        }
+        let mut cmds = raw_cmds.to_vec();
+        let settings = self.settings.read().unwrap().clone();
+        if let Some(agent) = self.agents.resolve(agent_id, &settings) {
+            if let Some(skills) = agent.skills() {
+                let cfg_dir = skills.skill_config_dir(&self.accounts, account);
+                skills.classify_commands(
+                    &mut cmds,
+                    &crate::probe::probe_dir(),
+                    cfg_dir.as_deref(),
+                    self.accounts.home_dir(),
+                );
+            }
+        }
+        let filtered = crate::skills::filter_cacheable_builtin_commands(&cmds);
+        if !filtered.is_empty() {
+            let _ = self.store.save_tool_commands(
+                agent_id.as_str(),
+                &filtered,
+                crate::store::CommandCacheSource::Probe,
+            );
+        }
+    }
+
+    /// Clear persisted, in-memory, and stopped-session cached slash commands for `agent_key`
+    /// (called after CLI upgrades or custom ACP command/args changes/deletion).
+    pub(crate) fn invalidate_tool_commands(&self, agent_key: &str) {
+        let _ = self.store.delete_tool_commands(agent_key);
+        let prefix = format!("{agent_key}|");
+        self.tool_commands
+            .lock()
+            .unwrap()
+            .retain(|k, _| !k.starts_with(&prefix));
+        let sessions: Vec<Arc<SessionRt>> =
+            self.sessions.lock().unwrap().values().cloned().collect();
+        for rt in sessions {
+            let mut proc = rt.proc.lock().unwrap();
+            if proc.running_tx().is_none()
+                && proc
+                    .commands_key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with(&prefix))
+            {
+                proc.clear_commands();
+            }
+        }
     }
 }
 

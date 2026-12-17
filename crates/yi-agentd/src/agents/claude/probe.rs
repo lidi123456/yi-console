@@ -30,6 +30,7 @@ pub(crate) async fn probe(
             match v["response"]["request_id"].as_str() {
                 Some("init") => {
                     out.models = adapters::claude::parse_models(r);
+                    out.commands = adapters::claude::parse_commands(r);
                     account = r["account"].clone();
                     if !want_quota {
                         return Step::Done;

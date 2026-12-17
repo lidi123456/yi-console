@@ -267,7 +267,7 @@ pub(crate) fn parse_commands(arr: &Value) -> (Vec<SlashCommand>, HashSet<String>
                 hint: String::new(),
                 kind: None,
                 display_name: None,
-                scope: None,
+                scope: (scope_raw == "project").then(|| "repo".into()),
             });
         }
     }

@@ -122,11 +122,13 @@ impl AgentHistory for CustomAcpAgent {
 impl AgentProbe for CustomAcpAgent {
     fn probe_models<'a>(
         &'a self,
-        _hub: &'a Arc<Hub>,
+        hub: &'a Arc<Hub>,
         _settings: &'a DaemonSettings,
         _account_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<crate::probe::ModelsProbe>> {
         let cfg = self.config.clone();
+        let hub = hub.clone();
+        let agent_id = self.id.clone();
         Box::pin(async move {
             if !cfg.enabled {
                 return Err(AppError::coded(
@@ -137,7 +139,10 @@ impl AgentProbe for CustomAcpAgent {
                 .param("name", cfg.name)
                 .into());
             }
-            let models = probe::acp_agent_models(&cfg).await?;
+            let (models, commands) = probe::acp_agent_models_and_commands(&cfg).await?;
+            if !commands.is_empty() {
+                hub.save_probed_tool_commands(&agent_id, &commands, None);
+            }
             Ok(crate::probe::ModelsProbe {
                 models,
                 authoritative_efforts: None,

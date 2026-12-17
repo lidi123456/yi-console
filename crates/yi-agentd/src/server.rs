@@ -1490,16 +1490,24 @@ async fn dispatch_inner(
             let mut draft: AcpAgentConfig = serde_json::from_value(raw)?;
             let settings = hub.settings.read().unwrap().clone();
             crate::acp_agents::resolve_for_test(&mut draft, &settings)?;
-            let res = crate::agents::custom_acp::probe::test_acp_agent(&draft).await;
-            if res.ok && !res.models.is_empty() && !draft.id.trim().is_empty() {
+            let (res, commands) =
+                crate::agents::custom_acp::probe::test_acp_agent_with_commands(&draft).await;
+            if res.ok && !draft.id.trim().is_empty() {
                 if let Some(saved) = crate::acp_agents::find(&settings, draft.id.trim()) {
                     if saved.command == draft.command && saved.args == draft.args {
-                        hub.apply_refreshed_models_with_scope(
-                            ToolKind::Acp,
-                            Some(&saved.id),
-                            &res.models,
-                            None,
-                        );
+                        if !res.models.is_empty() {
+                            hub.apply_refreshed_models_with_scope(
+                                ToolKind::Acp,
+                                Some(&saved.id),
+                                &res.models,
+                                None,
+                            );
+                        }
+                        if !commands.is_empty() {
+                            if let Ok(aid) = AgentId::custom_acp(&saved.id) {
+                                hub.save_probed_tool_commands(&aid, &commands, None);
+                            }
+                        }
                     }
                 }
             }
@@ -3740,6 +3748,17 @@ async fn dispatch_inner(
                 hub.memory_changed();
             }
             hub.agents.invalidate_detect_cache();
+            if old.acp_agents != new.acp_agents {
+                for prev in &old.acp_agents {
+                    let changed = match new.acp_agents.iter().find(|n| n.id == prev.id) {
+                        None => true,
+                        Some(cur) => cur.command != prev.command || cur.args != prev.args,
+                    };
+                    if changed {
+                        hub.invalidate_tool_commands(&format!("acp:{}", prev.id));
+                    }
+                }
+            }
             if old.acp_agents != new.acp_agents || old.agents != new.agents || old.tools != new.tools {
                 let hub3 = hub.clone();
                 if let Ok(agent_list) = tokio::task::spawn_blocking(move || agents(&hub3, true)).await {

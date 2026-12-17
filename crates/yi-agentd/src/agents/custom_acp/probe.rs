@@ -9,9 +9,24 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 use yi_proto::*;
 
+fn capture_available_commands(v: &Value, commands: &mut Vec<SlashCommand>) {
+    if v["method"].as_str() == Some("session/update") {
+        let u = &v["params"]["update"];
+        if u["sessionUpdate"].as_str() == Some("available_commands_update") {
+            let parsed = adapters::acp::parse_available_commands(u, |_| None);
+            if !parsed.is_empty() {
+                *commands = parsed;
+            }
+        }
+    }
+}
+
 /// Probe a user-configured custom ACP agent (`agents.custom.test` / `acp.test` and `agents.models`).
 /// Always snapshots stderr and non-JSON stdout before killing the child and scrubs configured env secrets.
-pub(crate) async fn test_acp_agent(agent: &AcpAgentConfig) -> AcpTestResult {
+pub(crate) async fn test_acp_agent_with_commands(
+    agent: &AcpAgentConfig,
+) -> (AcpTestResult, Vec<SlashCommand>) {
+    let mut commands: Vec<SlashCommand> = Vec::new();
     let mut res = AcpTestResult {
         ok: false,
         resolved_path: None,
@@ -29,7 +44,7 @@ pub(crate) async fn test_acp_agent(agent: &AcpAgentConfig) -> AcpTestResult {
         let cmd = agent.command.trim().to_string();
         res.error = Some(format!("Executable not found on PATH: {cmd}"));
         res.error_detail = Some(ErrorDetail::new("acp.commandNotFound").param("command", cmd));
-        return res;
+        return (res, commands);
     };
     res.resolved_path = Some(program.display().to_string());
     let cwd = probe_dir();
@@ -43,7 +58,7 @@ pub(crate) async fn test_acp_agent(agent: &AcpAgentConfig) -> AcpTestResult {
                     .param("program", agent.name.clone())
                     .param("cause", cause),
             );
-            return res;
+            return (res, commands);
         }
     };
 
@@ -62,7 +77,7 @@ pub(crate) async fn test_acp_agent(agent: &AcpAgentConfig) -> AcpTestResult {
         let _ = p.finish(true).await;
         res.diagnostics = format_probe_diagnostics(&stderr, &VecDeque::new(), &agent.env);
         res.error = Some(crate::acp_agents::scrub_secrets(&e.to_string(), &agent.env));
-        return res;
+        return (res, commands);
     }
 
     let cwd_s = cwd.display().to_string();
@@ -90,6 +105,7 @@ pub(crate) async fn test_acp_agent(agent: &AcpAgentConfig) -> AcpTestResult {
                         }
                         continue;
                     };
+                    capture_available_commands(&v, &mut commands);
                     let Some(id) = v["id"].as_u64().filter(|_| v.get("method").is_none()) else {
                         continue;
                     };
@@ -235,7 +251,37 @@ pub(crate) async fn test_acp_agent(agent: &AcpAgentConfig) -> AcpTestResult {
                             res.capabilities.plan_mode = legacy_plan || config_plan;
                             res.models = models;
                             res.ok = true;
-                            if !sid.is_empty() {
+                            let mut child_eof = false;
+                            if commands.is_empty() {
+                                let _ = tokio::time::timeout(
+                                    crate::probe::ACP_COMMANDS_DRAIN,
+                                    async {
+                                        loop {
+                                            match p.stdout.next_line().await {
+                                                Ok(Some(line)) => {
+                                                    if let Ok(v) =
+                                                        serde_json::from_str::<Value>(&line)
+                                                    {
+                                                        capture_available_commands(
+                                                            &v,
+                                                            &mut commands,
+                                                        );
+                                                        if !commands.is_empty() {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                Ok(None) | Err(_) => {
+                                                    child_eof = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                                .await;
+                            }
+                            if !sid.is_empty() && !child_eof {
                                 let _ = p
                                     .send(&json!({
                                         "jsonrpc": "2.0",
@@ -247,6 +293,7 @@ pub(crate) async fn test_acp_agent(agent: &AcpAgentConfig) -> AcpTestResult {
                                 let _ = tokio::time::timeout(Duration::from_secs(2), async {
                                     while let Ok(Some(line)) = p.stdout.next_line().await {
                                         if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                                            capture_available_commands(&v, &mut commands);
                                             if v["id"].as_u64() == Some(4) {
                                                 break;
                                             }
@@ -292,7 +339,7 @@ pub(crate) async fn test_acp_agent(agent: &AcpAgentConfig) -> AcpTestResult {
             );
         }
     }
-    res
+    (res, commands)
 }
 
 fn format_probe_diagnostics(
@@ -316,10 +363,12 @@ fn format_probe_diagnostics(
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
-pub(crate) async fn acp_agent_models(agent: &AcpAgentConfig) -> Result<Vec<ModelOption>> {
-    let res = test_acp_agent(agent).await;
+pub(crate) async fn acp_agent_models_and_commands(
+    agent: &AcpAgentConfig,
+) -> Result<(Vec<ModelOption>, Vec<SlashCommand>)> {
+    let (res, commands) = test_acp_agent_with_commands(agent).await;
     if res.ok {
-        return Ok(res.models);
+        return Ok((res.models, commands));
     }
     if let Some(detail) = res.error_detail {
         let msg = res

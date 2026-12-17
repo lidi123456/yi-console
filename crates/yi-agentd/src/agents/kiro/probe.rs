@@ -151,8 +151,21 @@ impl AcpProbeDialect for KiroAcpProbe {
         }
     }
 
+    fn on_notification(&mut self, method: &str, params: &Value, out: &mut Probe) {
+        if method == "_kiro.dev/commands/available" {
+            let parsed = crate::adapters::acp::parse_kiro_protocol_commands(params);
+            if !parsed.is_empty() {
+                out.commands = parsed;
+            }
+        }
+    }
+
     fn delete_session_method(&self) -> Option<&'static str> {
         self.v3.then_some("_kiro/session/delete")
+    }
+
+    fn drain_commands_on_finish(&self) -> bool {
+        !self.want_quota
     }
 }
 
@@ -467,7 +480,7 @@ mod tests {
             panic!("expected session/new for models");
         };
         assert_eq!(msgs[0]["method"], "session/new");
-        let Step::Send(msgs) = models_probe.on_message(&json!({
+        let step = models_probe.on_message(&json!({
             "jsonrpc": "2.0",
             "id": 2,
             "result": {
@@ -477,12 +490,48 @@ mod tests {
                     "options": [{"value": "claude-opus-5.5", "name": "claude-opus-5.5"}]
                 }]
             }
+        }));
+        assert!(
+            matches!(step, Step::Drain(d) if d == crate::probe::ACP_COMMANDS_DRAIN),
+            "expected pre-delete command drain for Kiro v3 models probe"
+        );
+        // Empty or hidden/local-only notification must not pull in host skills or terminate drain early.
+        assert!(matches!(
+            models_probe.on_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "_kiro.dev/commands/available",
+                "params": {
+                    "commands": [
+                        {"name": "hidden-cmd", "description": "Hidden", "meta": {"hidden": true}},
+                        {"name": "local-cmd", "description": "Local", "meta": {"local": true}}
+                    ]
+                }
+            })),
+            Step::Wait
+        ));
+        assert!(models_probe.out.commands.is_empty());
+        // Real protocol commands immediately end the drain and trigger `_kiro/session/delete`.
+        let Step::Send(msgs) = models_probe.on_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "_kiro.dev/commands/available",
+            "params": {
+                "commands": [
+                    {"name": "/model", "description": "Switch model", "meta": {"hint": "[id]"}}
+                ]
+            }
         })) else {
-            panic!("expected _kiro/session/delete after models probe");
+            panic!("expected _kiro/session/delete after commands arrived");
         };
         assert_eq!(msgs[0]["method"], "_kiro/session/delete");
+        assert!(matches!(
+            models_probe.on_message(&json!({"jsonrpc": "2.0", "id": 4, "result": {"success": true}})),
+            Step::Done
+        ));
         assert_eq!(models_probe.out.models.len(), 1);
         assert_eq!(models_probe.out.models[0].id, "claude-opus-5.5");
+        assert_eq!(models_probe.out.commands.len(), 1);
+        assert_eq!(models_probe.out.commands[0].name, "model");
+        assert_eq!(models_probe.out.commands[0].hint, "[id]");
 
         let unk = kiro_quota(&json!({"success": true, "data": {"planName": "Unknown", "billingCycleReset": "Unknown", "usageBreakdowns": []}}));
         assert!(unk["account"]["plan"].is_null());

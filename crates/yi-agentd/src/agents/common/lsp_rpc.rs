@@ -194,16 +194,36 @@ pub(crate) async fn converse_lsp_in_env(
             let mut reader = BufReader::new(stdout);
             let r = tokio::time::timeout(timeout, async {
                 write_lsp_frames(&mut stdin, &first, agent_id).await?;
-                while let Some(v) = read_lsp_frame(&mut reader).await? {
+                let mut drain_deadline: Option<tokio::time::Instant> = None;
+                loop {
+                    let frame = if let Some(deadline) = drain_deadline {
+                        match tokio::time::timeout_at(deadline, read_lsp_frame(&mut reader)).await {
+                            Ok(res) => res?,
+                            Err(_) => return Ok(()),
+                        }
+                    } else {
+                        read_lsp_frame(&mut reader).await?
+                    };
+                    let Some(v) = frame else {
+                        return if drain_deadline.is_some() {
+                            Ok(())
+                        } else {
+                            Err(exited_unexpectedly(agent_id))
+                        };
+                    };
                     match on(&v) {
                         Step::Send(ms) => {
+                            drain_deadline = None;
                             write_lsp_frames(&mut stdin, &ms, agent_id).await?;
                         }
                         Step::Wait => {}
+                        Step::Drain(dur) => {
+                            drain_deadline
+                                .get_or_insert_with(|| tokio::time::Instant::now() + dur);
+                        }
                         Step::Done => return Ok(()),
                     }
                 }
-                Err(exited_unexpectedly(agent_id))
             })
             .await;
             drop(stdin);

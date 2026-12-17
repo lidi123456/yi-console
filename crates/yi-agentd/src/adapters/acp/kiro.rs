@@ -330,16 +330,9 @@ pub(super) fn kiro_mcp_identity(params: &Value) -> Option<String> {
     Some(format!("mcp__{server}__{tool}"))
 }
 
-/// Parse Kiro's `_kiro.dev/commands/available` notification and merge local `.kiro/skills/*/SKILL.md` entries.
-pub(super) fn parse_kiro_commands(params: &Value, cwd: &Path) -> Vec<SlashCommand> {
-    parse_kiro_commands_with_home(params, cwd, &crate::paths::home())
-}
-
-pub(super) fn parse_kiro_commands_with_home(
-    params: &Value,
-    cwd: &Path,
-    host_home: &Path,
-) -> Vec<SlashCommand> {
+/// Parse only the protocol commands announced in Kiro's `_kiro.dev/commands/available` notification,
+/// excluding hidden/local-only entries and without scanning local `.kiro/skills/*/SKILL.md` files.
+pub(crate) fn parse_kiro_protocol_commands(params: &Value) -> Vec<SlashCommand> {
     let mut list = Vec::new();
     let mut seen = HashSet::new();
     for c in params["commands"].as_array().into_iter().flatten() {
@@ -361,6 +354,21 @@ pub(super) fn parse_kiro_commands_with_home(
             scope: None,
         });
     }
+    list
+}
+
+/// Parse Kiro's `_kiro.dev/commands/available` notification and merge local `.kiro/skills/*/SKILL.md` entries.
+pub(super) fn parse_kiro_commands(params: &Value, cwd: &Path) -> Vec<SlashCommand> {
+    parse_kiro_commands_with_home(params, cwd, &crate::paths::home())
+}
+
+pub(super) fn parse_kiro_commands_with_home(
+    params: &Value,
+    cwd: &Path,
+    host_home: &Path,
+) -> Vec<SlashCommand> {
+    let mut list = parse_kiro_protocol_commands(params);
+    let mut seen: HashSet<String> = list.iter().map(|c| c.name.to_ascii_lowercase()).collect();
     for skill in crate::skills::scan_tool_skills_with_home(
         &AgentId::builtin(crate::agents::kiro::ID),
         cwd,

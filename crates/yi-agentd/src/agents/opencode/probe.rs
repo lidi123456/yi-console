@@ -550,6 +550,20 @@ mod tests {
         assert_eq!(msgs[0]["params"]["value"], "opencode/big-pickle");
         let req2 = msgs[0]["id"].as_u64().unwrap();
 
+        // Commands pushed asynchronously during the effort sweep satisfy the cache without extra drain.
+        assert!(matches!(
+            st.on_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{"name": "init", "description": "Initialize project"}]
+                    }
+                }
+            })),
+            Step::Wait
+        ));
         let Step::Send(msgs) = st.on_message(&json!({
             "jsonrpc": "2.0",
             "id": req2,
@@ -567,6 +581,8 @@ mod tests {
             st.on_message(&json!({"jsonrpc": "2.0", "id": 4, "result": {}})),
             Step::Done
         ));
+        assert_eq!(st.out.commands.len(), 1);
+        assert_eq!(st.out.commands[0].name, "init");
         assert_eq!(st.out.models[1].id, "google-ai-plan/gemini-3.5-flash-lite");
         assert_eq!(st.out.models[1].efforts, vec!["minimal", "low", "medium", "high"]);
         assert_eq!(st.out.models[2].id, "opencode/big-pickle");
@@ -594,12 +610,16 @@ mod tests {
             panic!("expected sweep request");
         };
         let req_v1 = msgs[0]["id"].as_u64().unwrap();
-        let Step::Send(msgs) = v1.on_message(&json!({
-            "jsonrpc": "2.0",
-            "id": req_v1,
-            "error": {"code": -32601, "message": "Method not found"}
-        })) else {
-            panic!("expected session/delete after -32601");
+        assert!(matches!(
+            v1.on_message(&json!({
+                "jsonrpc": "2.0",
+                "id": req_v1,
+                "error": {"code": -32601, "message": "Method not found"}
+            })),
+            Step::Drain(d) if d == crate::probe::ACP_COMMANDS_DRAIN
+        ));
+        let Step::Send(msgs) = v1.on_drain_elapsed() else {
+            panic!("expected session/delete after drain timeout on -32601");
         };
         assert_eq!(msgs[0]["method"], "session/delete");
         assert!(v1.dialect.sweep.is_empty());
@@ -632,12 +652,16 @@ mod tests {
         };
         let req_m2 = msgs[0]["id"].as_u64().unwrap();
         partial.dialect.deadline = Some(Instant::now() - Duration::from_secs(1));
-        let Step::Send(msgs) = partial.on_message(&json!({
-            "jsonrpc": "2.0",
-            "id": req_m2,
-            "error": {"code": -32602, "message": "temporary model error"}
-        })) else {
-            panic!("expected session/delete after budget expired");
+        assert!(matches!(
+            partial.on_message(&json!({
+                "jsonrpc": "2.0",
+                "id": req_m2,
+                "error": {"code": -32602, "message": "temporary model error"}
+            })),
+            Step::Drain(d) if d == crate::probe::ACP_COMMANDS_DRAIN
+        ));
+        let Step::Send(msgs) = partial.on_drain_elapsed() else {
+            panic!("expected session/delete after budget expired and drain elapsed");
         };
         assert_eq!(msgs[0]["method"], "session/delete");
         let probe_res = ModelsProbe {

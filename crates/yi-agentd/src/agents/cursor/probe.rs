@@ -5,7 +5,7 @@ use crate::adapters::acp::AcpDialect;
 use crate::hub::Hub;
 use crate::probe::{
     converse_in_env, enrich_quota, err_detail, run_acp_probe, store_quota_cache,
-    tool_not_found_err, DefaultAcpProbe, Probe, ProbeEnv, QuotaInfo, QuotaWindow, Step,
+    tool_not_found_err, Probe, ProbeEnv, QuotaInfo, QuotaWindow, Step,
     MODELS_TIMEOUT, TIMEOUT,
 };
 use crate::util::now_ms;
@@ -15,6 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use yi_proto::*;
+
+struct CursorAcpProbe;
+
+impl crate::probe::AcpProbeDialect for CursorAcpProbe {
+    fn classify_skill_command(&self, raw_desc: &str) -> Option<&'static str> {
+        crate::agents::cursor::cursor_skill_scope(raw_desc)
+    }
+}
 
 pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
     let program = crate::tools::resolve_agent_binary(crate::agents::cursor::ID, crate::agents::cursor::BINARY_NAMES, settings)
@@ -26,7 +34,7 @@ pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> 
         crate::adapters::acp::CursorDialect::new().client_capabilities(),
         penv,
         MODELS_TIMEOUT,
-        DefaultAcpProbe::default(),
+        CursorAcpProbe,
     )
     .await
 }

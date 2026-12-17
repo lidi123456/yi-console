@@ -1,7 +1,7 @@
 //! SQLite persistence: session metadata, event log, usage records, queued messages.
 
 use anyhow::Result;
-use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ExternalMcpTier, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SessionInfo, SidebarOrder, Usage, UserMessageSummary};
+use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ExternalMcpTier, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SessionInfo, SidebarOrder, SlashCommand, Usage, UserMessageSummary};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 #[cfg(test)]
 use serde_json::value::RawValue;
@@ -95,6 +95,21 @@ pub struct UsageRow {
 pub struct IdempotencyRecord {
     pub request_hash: String,
     pub response_json: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandCacheSource {
+    Probe,
+    Session,
+}
+
+impl CommandCacheSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::Session => "session",
+        }
+    }
 }
 
 pub struct Store {
@@ -300,6 +315,12 @@ impl Store {
              CREATE TABLE IF NOT EXISTS model_configs (
                  model TEXT PRIMARY KEY,
                  options TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS tool_commands_cache (
+                 agent TEXT PRIMARY KEY,
+                 commands TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS daemon_meta (
                  key TEXT PRIMARY KEY,
@@ -658,6 +679,65 @@ impl Store {
         self.conn.lock().unwrap().execute(
             "INSERT OR REPLACE INTO model_configs(model, options) VALUES (?1, ?2)",
             params![model, json],
+        )?;
+        Ok(())
+    }
+
+    /// Load persisted agent-wide built-in slash commands (used for cold-session `/` menus across restarts/repos).
+    pub fn load_tool_commands(&self, agent: &str) -> Result<Vec<SlashCommand>> {
+        let raw: Option<String> = self.with_read_conn(|c| {
+            Ok(c.query_row(
+                "SELECT commands FROM tool_commands_cache WHERE agent = ?1",
+                [agent],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<Vec<SlashCommand>>(&s).ok())
+            .unwrap_or_default())
+    }
+
+    /// Persist agent-wide built-in slash commands.
+    /// Empty lists never overwrite existing entries, and `Session` fallback never overwrites
+    /// authoritative `Probe` results collected in clean `probe_dir()`.
+    pub fn save_tool_commands(
+        &self,
+        agent: &str,
+        commands: &[SlashCommand],
+        source: CommandCacheSource,
+    ) -> Result<bool> {
+        let agent = agent.trim();
+        if agent.is_empty() || commands.is_empty() {
+            return Ok(false);
+        }
+        let json = serde_json::to_string(commands)?;
+        let now = crate::util::now_ms();
+        let conn = self.conn.lock().unwrap();
+        if source == CommandCacheSource::Session {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT source FROM tool_commands_cache WHERE agent = ?1",
+                    [agent],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing.as_deref() == Some(CommandCacheSource::Probe.as_str()) {
+                return Ok(false);
+            }
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO tool_commands_cache(agent, commands, source, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![agent, json, source.as_str(), now],
+        )?;
+        Ok(true)
+    }
+
+    /// Delete persisted agent-wide built-in slash commands (e.g. after CLI upgrade or custom ACP change).
+    pub fn delete_tool_commands(&self, agent: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM tool_commands_cache WHERE agent = ?1",
+            [agent],
         )?;
         Ok(())
     }
@@ -3694,5 +3774,59 @@ mod tests {
         drop(store);
         // Ensure DB file can be removed without sharing violation.
         std::fs::remove_file(&db_path).unwrap();
+    }
+
+    #[test]
+    fn tool_commands_cache_persists_respects_source_priority_empty_guard_and_delete() {
+        let store = Store::open_memory().unwrap();
+        let cmd = |name: &str| SlashCommand {
+            name: name.into(),
+            description: format!("Desc {name}"),
+            hint: String::new(),
+            kind: None,
+            display_name: None,
+            scope: None,
+        };
+        assert!(store.load_tool_commands("acme-agent").unwrap().is_empty());
+
+        // Session fallback writes when empty
+        assert!(store
+            .save_tool_commands("acme-agent", &[cmd("plan")], CommandCacheSource::Session)
+            .unwrap());
+        assert_eq!(store.load_tool_commands("acme-agent").unwrap().len(), 1);
+
+        // Empty list never overwrites non-empty cache
+        assert!(!store
+            .save_tool_commands("acme-agent", &[], CommandCacheSource::Probe)
+            .unwrap());
+        assert_eq!(store.load_tool_commands("acme-agent").unwrap()[0].name, "plan");
+
+        // Probe upgrades session fallback
+        assert!(store
+            .save_tool_commands(
+                "acme-agent",
+                &[cmd("plan"), cmd("context")],
+                CommandCacheSource::Probe
+            )
+            .unwrap());
+        assert_eq!(store.load_tool_commands("acme-agent").unwrap().len(), 2);
+
+        // Session fallback must NOT overwrite authoritative probe cache
+        assert!(!store
+            .save_tool_commands("acme-agent", &[cmd("stale")], CommandCacheSource::Session)
+            .unwrap());
+        assert_eq!(
+            store
+                .load_tool_commands("acme-agent")
+                .unwrap()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plan", "context"]
+        );
+
+        // Invalidation clears cache
+        store.delete_tool_commands("acme-agent").unwrap();
+        assert!(store.load_tool_commands("acme-agent").unwrap().is_empty());
     }
 }

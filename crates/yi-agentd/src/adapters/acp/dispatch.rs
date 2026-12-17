@@ -619,6 +619,47 @@ fn handle_notification(
     }
 }
 
+/// Parse an ACP `available_commands_update` payload into `SlashCommand` entries.
+/// Runs `classify_skill` on the raw untruncated description BEFORE truncating to 200 chars so
+/// suffix tags (e.g. `(project skill)`) are never clipped prior to classification.
+pub(crate) fn parse_available_commands<F>(u: &Value, classify_skill: F) -> Vec<SlashCommand>
+where
+    F: Fn(&str) -> Option<&'static str>,
+{
+    u["availableCommands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let meta = &c["_meta"];
+            let raw_desc = c["description"].as_str().unwrap_or("");
+            let mut kind =
+                (meta["type"].as_str() == Some("skill")).then(|| "skill".to_string());
+            let mut scope = kind.as_ref().and_then(|_| {
+                meta["source"].as_str().map(|s| match s {
+                    "project" => "repo".to_string(),
+                    "bundled" => "system".to_string(),
+                    other => other.to_string(),
+                })
+            });
+            if kind.is_none() {
+                if let Some(sc) = classify_skill(raw_desc) {
+                    kind = Some("skill".to_string());
+                    scope = Some(sc.to_string());
+                }
+            }
+            Some(SlashCommand {
+                name: c["name"].as_str()?.trim_start_matches('/').to_string(),
+                description: crate::util::truncate(raw_desc, 200),
+                hint: c["input"]["hint"].as_str().unwrap_or("").to_string(),
+                kind,
+                display_name: None,
+                scope,
+            })
+        })
+        .collect()
+}
+
 pub(super) fn update_with(
     st: &mut State,
     agent: Option<&AgentId>,
@@ -631,38 +672,7 @@ pub(super) fn update_with(
     match u["sessionUpdate"].as_str().unwrap_or("") {
         "config_option_update" => dialect.on_config_option_update(st, em, u),
         "available_commands_update" => {
-            let mut list: Vec<SlashCommand> = u["availableCommands"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| {
-                    let meta = &c["_meta"];
-                    let raw_desc = c["description"].as_str().unwrap_or("");
-                    let mut kind =
-                        (meta["type"].as_str() == Some("skill")).then(|| "skill".to_string());
-                    let mut scope = kind.as_ref().and_then(|_| {
-                        meta["source"].as_str().map(|s| match s {
-                            "project" => "repo".to_string(),
-                            "bundled" => "system".to_string(),
-                            other => other.to_string(),
-                        })
-                    });
-                    if kind.is_none() {
-                        if let Some(sc) = dialect.classify_skill_command(raw_desc) {
-                            kind = Some("skill".to_string());
-                            scope = Some(sc.to_string());
-                        }
-                    }
-                    Some(SlashCommand {
-                        name: c["name"].as_str()?.trim_start_matches('/').to_string(),
-                        description: crate::util::truncate(raw_desc, 200),
-                        hint: c["input"]["hint"].as_str().unwrap_or("").to_string(),
-                        kind,
-                        display_name: None,
-                        scope,
-                    })
-                })
-                .collect();
+            let mut list = parse_available_commands(u, |raw| dialect.classify_skill_command(raw));
             if let Some(a) = agent {
                 crate::skills::classify_commands(a, &mut list, cwd, config_dir);
             }

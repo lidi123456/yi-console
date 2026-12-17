@@ -244,6 +244,9 @@ fn quota_flights() -> &'static Arc<QuotaFlights> {
 pub(crate) enum Step {
     Send(Vec<Value>),
     Wait,
+    /// Keep reading notifications briefly (e.g. post-`session/new` `available_commands_update`),
+    /// completing cleanly as `Ok(())` when the drain deadline elapses or the process exits.
+    Drain(Duration),
     Done,
 }
 
@@ -334,32 +337,78 @@ pub(crate) async fn converse_in_env(
     first: Vec<Value>,
     mut on: impl FnMut(&Value) -> Step,
 ) -> Result<()> {
+    converse_in_env_with_drain(agent_id, program, penv, args, cwd, timeout, first, |ev| match ev {
+        Some(v) => on(v),
+        None => Step::Done,
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn converse_in_env_with_drain(
+    agent_id: &str,
+    program: &Path,
+    penv: &ProbeEnv,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    first: Vec<Value>,
+    mut on: impl FnMut(Option<&Value>) -> Step,
+) -> Result<()> {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let mut p = JsonProc::spawn_with_env(program, &args, cwd, &penv.env, &penv.env_unset)?;
     for m in first {
         p.send(&m).await?;
     }
     let r = tokio::time::timeout(timeout, async {
-        while let Ok(Some(line)) = p.stdout.next_line().await {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let step = if let Some(dl) = drain_deadline {
+                match tokio::time::timeout_at(dl, p.stdout.next_line()).await {
+                    Ok(Ok(Some(line))) => {
+                        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        on(Some(&v))
+                    }
+                    Ok(Ok(None)) | Ok(Err(_)) => return Ok(()),
+                    Err(_) => {
+                        drain_deadline = None;
+                        on(None)
+                    }
+                }
+            } else {
+                match p.stdout.next_line().await {
+                    Ok(Some(line)) => {
+                        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        on(Some(&v))
+                    }
+                    Ok(None) | Err(_) => {
+                        bail!(AppError::i18n(
+                            "quota.toolExitedUnexpectedly",
+                            format!("{agent_id} exited unexpectedly"),
+                        )
+                        .param("tool", agent_id)
+                        .param("agent", agent_id));
+                    }
+                }
             };
-            match on(&v) {
+            match step {
                 Step::Send(ms) => {
+                    drain_deadline = None;
                     for m in ms {
                         p.send(&m).await?;
                     }
                 }
                 Step::Wait => {}
+                Step::Drain(d) => {
+                    drain_deadline.get_or_insert_with(|| tokio::time::Instant::now() + d);
+                }
                 Step::Done => return Ok(()),
             }
         }
-        bail!(AppError::i18n(
-            "quota.toolExitedUnexpectedly",
-            format!("{agent_id} exited unexpectedly"),
-        )
-        .param("tool", agent_id)
-        .param("agent", agent_id))
     })
     .await;
     let _ = p.finish(true).await;
@@ -400,6 +449,7 @@ impl ModelsProbe {
 pub(crate) struct Probe {
     pub(crate) models: Vec<ModelOption>,
     pub(crate) authoritative_efforts: Option<HashSet<String>>,
+    pub(crate) commands: Vec<SlashCommand>,
     pub(crate) quota: Option<Value>,
 }
 
@@ -452,9 +502,23 @@ pub(crate) trait AcpProbeDialect {
         AcpProbeStep::Wait
     }
 
+    /// Optionally classify an `available_commands_update` entry as a skill from its untruncated description.
+    fn classify_skill_command(&self, _raw_desc: &str) -> Option<&'static str> {
+        None
+    }
+
+    /// Inspect any JSON-RPC notification received during probing (e.g. custom command announcements).
+    fn on_notification(&mut self, _method: &str, _params: &Value, _out: &mut Probe) {}
+
     /// RPC method name used to delete the temporary probe session on finish (e.g. `"session/delete"`).
     fn delete_session_method(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Whether to wait briefly for asynchronous command notifications before deleting/closing the probe session.
+    /// Quota-only probes may return `false` to avoid extra latency when commands are not persisted.
+    fn drain_commands_on_finish(&self) -> bool {
+        true
     }
 }
 
@@ -470,10 +534,24 @@ impl AcpProbeDialect for DefaultAcpProbe {
     }
 }
 
+/// Brief post-handshake drain window for ACP CLIs that push `available_commands_update`
+/// asynchronously right after returning the `session/new` response.
+pub(crate) const ACP_COMMANDS_DRAIN: Duration = Duration::from_millis(350);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainMode {
+    None,
+    /// Waiting briefly for late command notifications before finishing (`delete_session_method == None`).
+    BeforeDone,
+    /// Waiting briefly for late command notifications before sending `delete_session_method` (`id = 4`).
+    BeforeDelete,
+}
+
 pub(crate) struct AcpProbe<D: AcpProbeDialect> {
     cwd: String,
     explicit_auth: Option<String>,
     sid: String,
+    drain: DrainMode,
     pub(crate) dialect: D,
     pub(crate) out: Probe,
     pub(crate) error: Option<String>,
@@ -485,6 +563,7 @@ impl<D: AcpProbeDialect> AcpProbe<D> {
             cwd,
             explicit_auth,
             sid: String::new(),
+            drain: DrainMode::None,
             dialect,
             out: Probe::default(),
             error: None,
@@ -500,22 +579,44 @@ impl<D: AcpProbeDialect> AcpProbe<D> {
         })])
     }
 
-    fn finish_or_delete(&self) -> Step {
-        if self.sid.is_empty() {
-            return Step::Done;
-        }
+    fn delete_session_step(&self) -> Step {
         match self.dialect.delete_session_method() {
-            Some(method) => Step::Send(vec![json!({
+            Some(method) if !self.sid.is_empty() => Step::Send(vec![json!({
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": method,
                 "params": {"sessionId": self.sid}
             })]),
-            None => Step::Done,
+            _ => Step::Done,
         }
     }
 
-    fn resolve_step(&self, step: AcpProbeStep) -> Step {
+    fn finish_or_delete(&mut self) -> Step {
+        if self.sid.is_empty() {
+            return Step::Done;
+        }
+        if self.error.is_none()
+            && self.out.commands.is_empty()
+            && self.dialect.drain_commands_on_finish()
+        {
+            self.drain = if self.dialect.delete_session_method().is_some() {
+                DrainMode::BeforeDelete
+            } else {
+                DrainMode::BeforeDone
+            };
+            return Step::Drain(ACP_COMMANDS_DRAIN);
+        }
+        self.delete_session_step()
+    }
+
+    pub(crate) fn on_drain_elapsed(&mut self) -> Step {
+        match std::mem::replace(&mut self.drain, DrainMode::None) {
+            DrainMode::BeforeDelete => self.delete_session_step(),
+            DrainMode::BeforeDone | DrainMode::None => Step::Done,
+        }
+    }
+
+    fn resolve_step(&mut self, step: AcpProbeStep) -> Step {
         match step {
             AcpProbeStep::Send(ms) => Step::Send(ms),
             AcpProbeStep::RequestNewSession => self.send_session_new(),
@@ -533,7 +634,25 @@ impl<D: AcpProbeDialect> AcpProbe<D> {
     }
 
     pub(crate) fn on_message(&mut self, v: &Value) -> Step {
-        let Some(id) = v["id"].as_u64().filter(|_| v.get("method").is_none()) else {
+        if let Some(method) = v["method"].as_str() {
+            if method == "session/update" {
+                let u = &v["params"]["update"];
+                if u["sessionUpdate"].as_str() == Some("available_commands_update") {
+                    let parsed = crate::adapters::acp::parse_available_commands(u, |raw| {
+                        self.dialect.classify_skill_command(raw)
+                    });
+                    if !parsed.is_empty() {
+                        self.out.commands = parsed;
+                    }
+                }
+            }
+            self.dialect.on_notification(method, &v["params"], &mut self.out);
+            if self.drain != DrainMode::None && !self.out.commands.is_empty() {
+                return self.on_drain_elapsed();
+            }
+            return Step::Wait;
+        }
+        let Some(id) = v["id"].as_u64() else {
             return Step::Wait;
         };
         let r = &v["result"];
@@ -568,7 +687,10 @@ impl<D: AcpProbeDialect> AcpProbe<D> {
                 let step = self.dialect.on_session_ready(&self.sid, r, &mut self.out);
                 self.resolve_step(step)
             }
-            4 => Step::Done,
+            4 => {
+                self.drain = DrainMode::None;
+                Step::Done
+            }
             _ => {
                 let step =
                     self.dialect
@@ -615,7 +737,7 @@ pub(crate) async fn run_acp_probe_args<D: AcpProbeDialect>(
         }
     });
     let mut state = AcpProbe::new(cwd, penv.auth_method.clone(), dialect);
-    converse_in_env(
+    converse_in_env_with_drain(
         agent_id,
         program,
         penv,
@@ -623,7 +745,10 @@ pub(crate) async fn run_acp_probe_args<D: AcpProbeDialect>(
         &dir,
         timeout,
         vec![init],
-        |v| state.on_message(v),
+        |ev| match ev {
+            Some(v) => state.on_message(v),
+            None => state.on_drain_elapsed(),
+        },
     )
     .await?;
     if let Some(err) = state.error {
@@ -890,6 +1015,9 @@ pub(crate) async fn models_detailed_for_agent(
             "account.hostChangedDuringModels",
             "Active account changed while loading the model list; result discarded, please retry",
         ));
+    }
+    if !probe.commands.is_empty() {
+        hub.save_probed_tool_commands(agent_id, &probe.commands, account);
     }
     Ok(ModelsProbe {
         models: probe.models,
@@ -1470,5 +1598,184 @@ mod tests {
         let r2 = follower.await.unwrap();
         assert_eq!(r2["ok"], true);
         assert!(flights.map.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn acp_probe_drains_post_session_new_commands_and_classifies_before_truncation() {
+        struct SuffixProbe;
+        impl AcpProbeDialect for SuffixProbe {
+            fn classify_skill_command(&self, raw_desc: &str) -> Option<&'static str> {
+                if raw_desc.ends_with("(project skill)") {
+                    Some("repo")
+                } else {
+                    None
+                }
+            }
+        }
+
+        // Case 1: available_commands_update arrives AFTER session/new response (e.g. async notification)
+        let mut p = AcpProbe::new("/tmp/probe".into(), None, SuffixProbe);
+        assert!(matches!(
+            p.on_message(&json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}})),
+            Step::Send(_)
+        ));
+        assert!(matches!(
+            p.on_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "sessionId": "s-1",
+                    "models": {"availableModels": [{"modelId": "m1", "name": "M1"}]}
+                }
+            })),
+            Step::Drain(d) if d == ACP_COMMANDS_DRAIN
+        ));
+        let long_desc = format!("{} (project skill)", "x".repeat(230));
+        assert!(matches!(
+            p.on_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-1",
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [
+                            {"name": "plan", "description": "Plan mode"},
+                            {"name": "my-skill", "description": long_desc}
+                        ]
+                    }
+                }
+            })),
+            Step::Done
+        ));
+        assert_eq!(p.out.commands.len(), 2);
+        assert_eq!(p.out.commands[0].name, "plan");
+        assert_eq!(p.out.commands[0].kind, None);
+        assert_eq!(p.out.commands[1].name, "my-skill");
+        assert_eq!(p.out.commands[1].kind.as_deref(), Some("skill"));
+        assert_eq!(p.out.commands[1].scope.as_deref(), Some("repo"));
+
+        // Case 2: available_commands_update arrives BEFORE session/new response -> finishes immediately without drain
+        let mut p2 = AcpProbe::new("/tmp/probe".into(), None, DefaultAcpProbe::default());
+        assert!(matches!(
+            p2.on_message(&json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}})),
+            Step::Send(_)
+        ));
+        assert!(matches!(
+            p2.on_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{"name": "compact", "description": "Compact"}]
+                    }
+                }
+            })),
+            Step::Wait
+        ));
+        assert!(matches!(
+            p2.on_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"sessionId": "s-2", "models": {"availableModels": [{"modelId": "m1", "name": "M1"}]}}
+            })),
+            Step::Done
+        ));
+        assert_eq!(p2.out.commands.len(), 1);
+        assert_eq!(p2.out.commands[0].name, "compact");
+
+        // Case 3: delete_session_method = Some("session/delete") drains BEFORE sending session/delete;
+        // receiving available_commands_update during drain immediately transitions to session/delete.
+        let mut p3 = AcpProbe::new(
+            "/tmp/probe".into(),
+            None,
+            DefaultAcpProbe {
+                delete_method: Some("session/delete"),
+            },
+        );
+        let _ = p3.on_message(&json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}));
+        assert!(matches!(
+            p3.on_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"sessionId": "s-3", "models": {"availableModels": [{"modelId": "m1", "name": "M1"}]}}
+            })),
+            Step::Drain(d) if d == ACP_COMMANDS_DRAIN
+        ));
+        let Step::Send(msgs) = p3.on_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "review", "description": "Review code"}]
+                }
+            }
+        })) else {
+            panic!("expected session/delete right after late commands arrived during drain");
+        };
+        assert_eq!(msgs[0]["id"], 4);
+        assert_eq!(msgs[0]["method"], "session/delete");
+        assert_eq!(msgs[0]["params"]["sessionId"], "s-3");
+        assert!(matches!(
+            p3.on_message(&json!({"jsonrpc": "2.0", "id": 4, "result": {}})),
+            Step::Done
+        ));
+        assert_eq!(p3.out.commands.len(), 1);
+        assert_eq!(p3.out.commands[0].name, "review");
+
+        // Case 4: delete_session_method = Some("session/delete") with drain timeout sends session/delete
+        // once via on_drain_elapsed(), and a subsequent late notification does not re-send session/delete.
+        let mut p4 = AcpProbe::new(
+            "/tmp/probe".into(),
+            None,
+            DefaultAcpProbe {
+                delete_method: Some("session/delete"),
+            },
+        );
+        let _ = p4.on_message(&json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}));
+        assert!(matches!(
+            p4.on_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"sessionId": "s-4", "models": {"availableModels": []}}
+            })),
+            Step::Drain(d) if d == ACP_COMMANDS_DRAIN
+        ));
+        // Empty available_commands_update keeps draining.
+        assert!(matches!(
+            p4.on_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "available_commands_update", "availableCommands": []}}
+            })),
+            Step::Wait
+        ));
+        let Step::Send(msgs) = p4.on_drain_elapsed() else {
+            panic!("expected session/delete after drain timeout");
+        };
+        assert_eq!(msgs[0]["id"], 4);
+        assert_eq!(msgs[0]["method"], "session/delete");
+        // Late notification while delete is in flight still captures commands without sending duplicate delete.
+        assert!(matches!(
+            p4.on_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{"name": "late", "description": "Late cmd"}]
+                    }
+                }
+            })),
+            Step::Wait
+        ));
+        assert_eq!(p4.out.commands.len(), 1);
+        assert_eq!(p4.out.commands[0].name, "late");
+        assert!(matches!(
+            p4.on_message(&json!({"jsonrpc": "2.0", "id": 4, "result": {}})),
+            Step::Done
+        ));
     }
 }

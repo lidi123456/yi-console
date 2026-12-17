@@ -5381,6 +5381,86 @@ label: Some(label.into()),
         kiro_b.iter().map(|c| (c.name.as_str(), c.kind.as_deref(), c.scope.as_deref())).collect::<Vec<_>>(),
         vec![("repo-b-only", Some("skill"), Some("repo")), ("user-kiro", Some("skill"), Some("user"))]
     );
+
+    // Persisted probe commands survive across repositories and merge cleanly with live repo skills,
+    // without polluting `is_skill_invocation` or leaking host user skills into SQLite.
+    hub.save_probed_tool_commands(
+        &AgentId::builtin("kiro"),
+        &[
+            SlashCommand { name: "plan".into(), description: "Plan".into(), hint: String::new(), kind: None, display_name: None, scope: None },
+            SlashCommand { name: "bundled-sys".into(), description: "Sys".into(), hint: String::new(), kind: Some("skill".into()), display_name: None, scope: Some("system".into()) },
+            SlashCommand { name: "user-kiro".into(), description: "User".into(), hint: String::new(), kind: None, display_name: None, scope: None },
+            SlashCommand { name: "mcp__srv__tool".into(), description: "MCP".into(), hint: String::new(), kind: None, display_name: None, scope: None },
+        ],
+        None,
+    );
+    let stored_kiro = hub.store.load_tool_commands("kiro").unwrap();
+    assert_eq!(
+        stored_kiro.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["plan", "bundled-sys"],
+        "user skill and mcp__* prompt must be filtered before persisting"
+    );
+    let kiro_b_merged = hub.session_commands("kiro-cold-b").unwrap();
+    assert_eq!(
+        kiro_b_merged.iter().map(|c| (c.name.as_str(), c.kind.as_deref(), c.scope.as_deref())).collect::<Vec<_>>(),
+        vec![
+            ("plan", None, None),
+            ("bundled-sys", Some("skill"), Some("system")),
+            ("repo-b-only", Some("skill"), Some("repo")),
+            ("user-kiro", Some("skill"), Some("user")),
+        ]
+    );
+    let rt_b = hub.get("kiro-cold-b").unwrap();
+    let info_b = rt_b.info.lock().unwrap().clone();
+    assert!(hub.is_skill_invocation(&rt_b, &info_b, "/repo-b-only run"));
+    assert!(!hub.is_skill_invocation(&rt_b, &info_b, "/plan run"));
+
+    // Stopped sessions with retained `ProcessRt::commands` also get cleared on invalidation,
+    // while active running sessions keep their live commands.
+    mk("kiro-stopped-stale", ToolKind::Kiro, &repo_a, None, true);
+    Emitter { hub: hub.clone(), sid: "kiro-stopped-stale".into(), gen: 0 }.commands(vec![
+        SlashCommand {
+            name: "stale-cmd".into(),
+            description: "Old CLI command".into(),
+            hint: String::new(),
+            kind: None,
+            display_name: None,
+            scope: None,
+        },
+    ]);
+    // Simulate natural process exit where `proc.cmd` becomes `None` while `proc.commands` remains populated.
+    hub.get("kiro-stopped-stale").unwrap().proc.lock().unwrap().cmd = None;
+    assert_eq!(
+        hub.session_commands("kiro-stopped-stale").unwrap().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["stale-cmd"]
+    );
+    mk("kiro-live", ToolKind::Kiro, &repo_a, None, true);
+    Emitter { hub: hub.clone(), sid: "kiro-live".into(), gen: 0 }.commands(vec![
+        SlashCommand {
+            name: "live-cmd".into(),
+            description: "Running process command".into(),
+            hint: String::new(),
+            kind: None,
+            display_name: None,
+            scope: None,
+        },
+    ]);
+
+    // Invalidating clears persisted, in-memory, and stopped-session commands for the agent
+    hub.invalidate_tool_commands("kiro");
+    assert!(hub.store.load_tool_commands("kiro").unwrap().is_empty());
+    let kiro_a_after = hub.session_commands("kiro-cold-a").unwrap();
+    assert_eq!(kiro_a_after.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["user-kiro"]);
+    assert_eq!(
+        hub.session_commands("kiro-stopped-stale").unwrap().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["user-kiro"],
+        "stopped session must drop stale ProcessRt::commands after invalidation"
+    );
+    assert_eq!(
+        hub.session_commands("kiro-live").unwrap().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["live-cmd"],
+        "running session must retain its live ProcessRt::commands"
+    );
 }
 
 #[test]

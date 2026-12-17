@@ -133,9 +133,17 @@ impl Emitter {
                 proc.commands = list.clone();
                 proc.commands_key = (!list.is_empty()).then(|| key.clone());
             }
-            (!list.is_empty()).then_some(key)
+            (!list.is_empty()).then_some((agent_key, key))
         };
-        if let Some(key) = cache_key {
+        if let Some((agent_key, key)) = cache_key {
+            let filtered = crate::skills::filter_cacheable_builtin_commands(&list);
+            if !filtered.is_empty() {
+                let _ = self.hub.store.save_tool_commands(
+                    &agent_key,
+                    &filtered,
+                    crate::store::CommandCacheSource::Session,
+                );
+            }
             self.hub.tool_commands.lock().unwrap().insert(key, list);
         }
     }

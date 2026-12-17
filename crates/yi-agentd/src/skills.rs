@@ -188,6 +188,16 @@ pub(crate) fn repo_ancestors(cwd: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// Like [`repo_ancestors`], excluding `host_home` so user-global directories under `$HOME`
+/// are never misclassified as repo-local when a session's `cwd` is the home directory.
+pub(crate) fn repo_ancestors_excluding_home(cwd: &Path, host_home: &Path) -> Vec<PathBuf> {
+    let home_norm = norm_path_cmp(host_home);
+    repo_ancestors(cwd)
+        .into_iter()
+        .filter(|a| norm_path_cmp(a) != home_norm)
+        .collect()
+}
+
 fn read_skill_file(path: &Path) -> Option<String> {
     let f = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
@@ -259,11 +269,7 @@ pub(crate) fn scan_skill_dirs(
     cwd: &Path,
     host_home: &Path,
 ) -> Vec<LocalSkill> {
-    let home_norm = norm_path_cmp(host_home);
-    let ancestors: Vec<PathBuf> = repo_ancestors(cwd)
-        .into_iter()
-        .filter(|a| norm_path_cmp(a) != home_norm)
-        .collect();
+    let ancestors = repo_ancestors_excluding_home(cwd, host_home);
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -378,6 +384,86 @@ pub fn to_slash_commands(skills: &[LocalSkill]) -> Vec<SlashCommand> {
             scope: Some(s.scope.into()),
         })
         .collect()
+}
+
+/// Filter a slash command list down to agent-wide cacheable built-in entries safe to persist across
+/// restarts and repositories:
+/// - Keeps non-skill built-in commands except project-scoped entries (`scope == "repo"`) and
+///   dynamic MCP prompts (`mcp__*`).
+/// - Keeps bundled/system skills (`kind == "skill"` and `scope == "system"`), which are not
+///   present in user/repo `SKILL.md` directories.
+/// - Drops `repo` / `user` / unscoped skills so cold sessions always scan live local `SKILL.md`
+///   files for the current workspace and account without cross-repo leakage.
+pub(crate) fn filter_cacheable_builtin_commands(cmds: &[SlashCommand]) -> Vec<SlashCommand> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for c in cmds {
+        let name = c.name.trim().trim_start_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        if low.starts_with("mcp__") {
+            continue;
+        }
+        if c.scope.as_deref() == Some("repo") {
+            continue;
+        }
+        if c.kind.as_deref() == Some("skill") && c.scope.as_deref() != Some("system") {
+            continue;
+        }
+        if !seen.insert(low) {
+            continue;
+        }
+        let mut item = c.clone();
+        item.name = name.to_string();
+        out.push(item);
+    }
+    out
+}
+
+/// Merge persisted/default built-in commands with live workspace/user `LocalSkill` entries for cold
+/// sessions. If a local `SKILL.md` shares a name with a cached entry, the local skill takes
+/// precedence so `kind: "skill"` and `scope` stay consistent with `Hub::is_skill_invocation`.
+pub(crate) fn merge_cold_commands(
+    cached_or_defaults: Vec<SlashCommand>,
+    local_skills: &[LocalSkill],
+) -> Vec<SlashCommand> {
+    let local_cmds = to_slash_commands(local_skills);
+    if cached_or_defaults.is_empty() {
+        return local_cmds;
+    }
+    if local_cmds.is_empty() {
+        return cached_or_defaults;
+    }
+    let mut local_by_name: HashMap<String, SlashCommand> = HashMap::new();
+    let mut local_order: Vec<String> = Vec::with_capacity(local_cmds.len());
+    for sc in local_cmds {
+        let k = sc.name.to_ascii_lowercase();
+        if !local_by_name.contains_key(&k) {
+            local_order.push(k.clone());
+            local_by_name.insert(k, sc);
+        }
+    }
+    let mut out = Vec::with_capacity(cached_or_defaults.len() + local_order.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for c in cached_or_defaults {
+        let k = c.name.to_ascii_lowercase();
+        if !seen.insert(k.clone()) {
+            continue;
+        }
+        if let Some(local_sc) = local_by_name.remove(&k) {
+            out.push(local_sc);
+        } else {
+            out.push(c);
+        }
+    }
+    for k in local_order {
+        if let Some(local_sc) = local_by_name.remove(&k) {
+            out.push(local_sc);
+        }
+    }
+    out
 }
 
 /// Classify protocol-reported `SlashCommand` entries, setting `kind: Some("skill")` and `scope`
@@ -516,5 +602,68 @@ mod tests {
         ];
         classify_commands_with_home(&AgentId::builtin("qoder"), &mut qoder_cmds, &repo, None, &host);
         assert_eq!((qoder_cmds[0].kind.as_deref(), qoder_cmds[0].scope.as_deref()), (Some("skill"), Some("user")));
+    }
+
+    #[test]
+    fn filter_and_merge_cold_commands_prevent_cross_repo_leaks_and_keep_system_skills() {
+        let mk = |name: &str, kind: Option<&str>, scope: Option<&str>| SlashCommand {
+            name: name.into(),
+            description: format!("Desc {name}"),
+            hint: String::new(),
+            kind: kind.map(str::to_string),
+            display_name: None,
+            scope: scope.map(str::to_string),
+        };
+        let raw = vec![
+            mk("/plan", None, None),
+            mk("PLAN", None, None), // duplicate case-insensitive
+            mk("bundled-guide", Some("skill"), Some("system")),
+            mk("repo-only-skill", Some("skill"), Some("repo")),
+            mk("user-only-skill", Some("skill"), Some("user")),
+            mk("unscoped-skill", Some("skill"), None),
+            mk("repo-prompt", None, Some("repo")),
+            mk("mcp__github__search", None, None),
+            mk("MCP__slack__post", None, None),
+        ];
+        let filtered = filter_cacheable_builtin_commands(&raw);
+        let names: Vec<(&str, Option<&str>, Option<&str>)> = filtered
+            .iter()
+            .map(|c| (c.name.as_str(), c.kind.as_deref(), c.scope.as_deref()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("plan", None, None),
+                ("bundled-guide", Some("skill"), Some("system")),
+            ]
+        );
+
+        let local = vec![
+            LocalSkill {
+                name: "plan".into(), // collides with cached built-in -> local skill wins
+                description: "Local plan skill".into(),
+                scope: "repo",
+                path: PathBuf::from("/repo/.agents/skills/plan/SKILL.md"),
+            },
+            LocalSkill {
+                name: "deploy".into(),
+                description: "Deploy app".into(),
+                scope: "repo",
+                path: PathBuf::from("/repo/.agents/skills/deploy/SKILL.md"),
+            },
+        ];
+        let merged = merge_cold_commands(filtered, &local);
+        let merged_summary: Vec<(&str, Option<&str>, Option<&str>)> = merged
+            .iter()
+            .map(|c| (c.name.as_str(), c.kind.as_deref(), c.scope.as_deref()))
+            .collect();
+        assert_eq!(
+            merged_summary,
+            vec![
+                ("plan", Some("skill"), Some("repo")),
+                ("bundled-guide", Some("skill"), Some("system")),
+                ("deploy", Some("skill"), Some("repo")),
+            ]
+        );
     }
 }

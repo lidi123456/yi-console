@@ -324,6 +324,59 @@ impl AgentAccountDriver for ClaudeAgent {
     }
 }
 
+const MAX_CLAUDE_REPO_CMD_DEPTH: usize = 8;
+
+fn collect_claude_repo_command_names(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    out: &mut std::collections::HashSet<String>,
+) {
+    if depth > MAX_CLAUDE_REPO_CMD_DEPTH {
+        return;
+    }
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canon) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if let Some(sub) = path.file_name().and_then(|s| s.to_str()) {
+                if !sub.starts_with('.') {
+                    let next = if prefix.is_empty() {
+                        sub.to_string()
+                    } else {
+                        format!("{prefix}:{sub}")
+                    };
+                    collect_claude_repo_command_names(&path, &next, depth + 1, visited, out);
+                }
+            }
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let name = if prefix.is_empty() {
+                    stem.to_string()
+                } else {
+                    format!("{prefix}:{stem}")
+                };
+                out.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
 impl AgentSkills for ClaudeAgent {
     fn repo_skill_dirs(&self) -> &'static [&'static str] {
         REPO_SKILL_DIRS
@@ -351,6 +404,33 @@ impl AgentSkills for ClaudeAgent {
     ) {
         let local = self.scan_local_skills(cwd, config_dir, host_home);
         crate::skills::classify_commands_with_skills(cmds, &local, None);
+        // Tag repo-local `.claude/commands/*.md` custom commands across repo ancestors (excluding
+        // `host_home`) as `scope: "repo"` so global cold-command caching never leaks project-specific
+        // commands across repositories.
+        let mut repo_cmd_names = std::collections::HashSet::new();
+        let mut visited_dirs = std::collections::HashSet::new();
+        for anc in crate::skills::repo_ancestors_excluding_home(cwd, host_home) {
+            let repo_cmds_dir = anc.join(".claude").join("commands");
+            if repo_cmds_dir.is_dir() {
+                collect_claude_repo_command_names(
+                    &repo_cmds_dir,
+                    "",
+                    0,
+                    &mut visited_dirs,
+                    &mut repo_cmd_names,
+                );
+            }
+        }
+        if !repo_cmd_names.is_empty() {
+            for c in cmds.iter_mut() {
+                if c.kind.is_none()
+                    && c.scope.is_none()
+                    && repo_cmd_names.contains(&c.name.to_ascii_lowercase())
+                {
+                    c.scope = Some("repo".into());
+                }
+            }
+        }
     }
 
     fn scan_local_skills(
@@ -645,5 +725,69 @@ mod tests {
         assert_eq!(fresh.len(), 3);
         assert_eq!(fresh[1], "--mcp-config");
         assert!(fresh[2].contains("\"probe\""));
+    }
+
+    #[test]
+    fn claude_classify_commands_walks_repo_ancestors_excludes_home_and_handles_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = home.join("work").join("my-repo");
+        let sub = repo.join("packages").join("web");
+        std::fs::create_dir_all(home.join(".claude").join("commands")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".claude").join("commands").join("ops")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(home.join(".claude/commands/global-cmd.md"), "# global").unwrap();
+        std::fs::write(repo.join(".claude/commands/deploy.md"), "# deploy").unwrap();
+        std::fs::write(repo.join(".claude/commands/ops/release.md"), "# release").unwrap();
+
+        #[cfg(unix)]
+        {
+            let ext_md = tmp.path().join("linked.md");
+            std::fs::write(&ext_md, "# linked").unwrap();
+            std::os::unix::fs::symlink(
+                &ext_md,
+                repo.join(".claude/commands/linked-cmd.md"),
+            )
+            .unwrap();
+            // Symlink loop back to commands root must not cause infinite recursion.
+            std::os::unix::fs::symlink(
+                repo.join(".claude/commands"),
+                repo.join(".claude/commands/loop"),
+            )
+            .unwrap();
+        }
+
+        let agent = ClaudeAgent::new();
+        let mk = |name: &str| SlashCommand {
+            name: name.into(),
+            description: String::new(),
+            hint: String::new(),
+            kind: None,
+            display_name: None,
+            scope: None,
+        };
+
+        // From a nested repo subdirectory, ancestor `.claude/commands` entries are tagged `repo`.
+        let mut cmds = vec![
+            mk("compact"),
+            mk("deploy"),
+            mk("ops:release"),
+            mk("linked-cmd"),
+            mk("global-cmd"),
+        ];
+        agent.classify_commands(&mut cmds, &sub, None, &home);
+        assert_eq!(cmds[0].scope, None);
+        assert_eq!(cmds[1].scope.as_deref(), Some("repo"));
+        assert_eq!(cmds[2].scope.as_deref(), Some("repo"));
+        #[cfg(unix)]
+        assert_eq!(cmds[3].scope.as_deref(), Some("repo"));
+        assert_eq!(cmds[4].scope, None);
+
+        // When cwd == host_home, ~/.claude/commands must NOT be misclassified as `repo`.
+        let mut home_cmds = vec![mk("global-cmd"), mk("compact")];
+        agent.classify_commands(&mut home_cmds, &home, None, &home);
+        assert_eq!(home_cmds[0].scope, None);
+        assert_eq!(home_cmds[1].scope, None);
     }
 }
