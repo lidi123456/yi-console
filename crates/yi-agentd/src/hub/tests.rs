@@ -8764,6 +8764,20 @@ fn sidebar_order_persists_scopes_enforces_rev_and_preserves_pinned_slots() {
     assert_eq!(o5b.rev, 6);
     assert_eq!(o5b.groups.get("c:/work/café/übung"), Some(&vec!["sb1".into()]));
 
+    // Flat scope retains live host sessions (including pinned) and prunes side chats / deleted IDs.
+    let o5c = hub
+        .set_sidebar_order(SidebarOrderSetParams {
+            scope: SidebarOrderScope::Flat,
+            dir: None,
+            ids: Some(vec!["sb1".into(), "s2".into(), "s1".into(), "side1".into(), "gone".into()]),
+            order: None,
+            reset: false,
+            expected_rev: Some(6),
+        })
+        .unwrap();
+    assert_eq!(o5c.rev, 7);
+    assert_eq!(o5c.flat, vec!["sb1", "s2", "s1"]);
+
     // Verify broadcast events were emitted.
     let mut saw_order_broadcast = 0usize;
     while let Ok(ev) = bus.try_recv() {
@@ -8771,7 +8785,7 @@ fn sidebar_order_persists_scopes_enforces_rev_and_preserves_pinned_slots() {
             saw_order_broadcast += 1;
         }
     }
-    assert!(saw_order_broadcast >= 4, "expected EV_SIDEBAR_ORDER_UPDATED broadcasts, saw {saw_order_broadcast}");
+    assert!(saw_order_broadcast >= 5, "expected EV_SIDEBAR_ORDER_UPDATED broadcasts, saw {saw_order_broadcast}");
 
     // Reset all clears everything and bumps rev.
     let o6 = hub
@@ -8781,11 +8795,11 @@ fn sidebar_order_persists_scopes_enforces_rev_and_preserves_pinned_slots() {
             ids: None,
             order: None,
             reset: true,
-            expected_rev: Some(6),
+            expected_rev: Some(7),
         })
         .unwrap();
-    assert_eq!(o6.rev, 7);
-    assert!(o6.pinned.is_empty() && o6.dirs.is_empty() && o6.browsers.is_empty() && o6.groups.is_empty());
+    assert_eq!(o6.rev, 8);
+    assert!(o6.pinned.is_empty() && o6.dirs.is_empty() && o6.browsers.is_empty() && o6.flat.is_empty() && o6.groups.is_empty());
 }
 
 #[test]

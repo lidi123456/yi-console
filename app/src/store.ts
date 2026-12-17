@@ -49,6 +49,7 @@ import {
   createSidebarOrderSync,
   isSidebarOrderEmpty,
   normalizeSidebarOrder,
+  type LocalFlatOrderRecord,
 } from './sidebarOrder';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { forgetHost, forgetSessions, markSeen, pruneHostSessions, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
@@ -1383,6 +1384,8 @@ function evictHost(hostId: string) {
     return { sessions, deploy, upgrades, toolJobs };
   });
   applySessionRemoval((r) => r.hostId === hostId);
+  markHostSessionsDisconnected(hostId);
+  sidebarOrderSync.onDisconnect(hostId);
   forgetHost(hostId);
 }
 
@@ -1461,6 +1464,10 @@ function sidebarOrderLocalKey(hostId: string): string {
   return `sidebar-order-${hostId}`;
 }
 
+function sidebarOrderLocalFlatKey(hostId: string): string {
+  return `sidebar-order-flat-${hostId}`;
+}
+
 function readLocalSidebarOrder(hostId: string): SidebarOrder | null {
   const raw = lsGet<Partial<SidebarOrder> | null>(sidebarOrderLocalKey(hostId), null);
   if (!raw || typeof raw !== 'object') return null;
@@ -1471,6 +1478,31 @@ function readLocalSidebarOrder(hostId: string): SidebarOrder | null {
 function clearLocalSidebarOrder(hostId: string) {
   try {
     localStorage.removeItem(sidebarOrderLocalKey(hostId));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function readLocalSidebarFlatOrder(hostId: string): LocalFlatOrderRecord | null {
+  const raw = lsGet<unknown>(sidebarOrderLocalFlatKey(hostId), null);
+  if (Array.isArray(raw)) {
+    const ids = normalizeSidebarOrder({ flat: raw as string[] }).flat;
+    return ids.length > 0 ? { ids } : null;
+  }
+  if (raw && typeof raw === 'object' && Array.isArray((raw as { ids?: unknown }).ids)) {
+    const ids = normalizeSidebarOrder({ flat: (raw as { ids: string[] }).ids }).flat;
+    if (ids.length === 0) return null;
+    const rawRev = (raw as { baseRev?: unknown }).baseRev;
+    const baseRev =
+      typeof rawRev === 'number' && Number.isFinite(rawRev) && rawRev >= 0 ? Math.floor(rawRev) : undefined;
+    return baseRev !== undefined ? { ids, baseRev } : { ids };
+  }
+  return null;
+}
+
+function clearLocalSidebarFlatOrder(hostId: string) {
+  try {
+    localStorage.removeItem(sidebarOrderLocalFlatKey(hostId));
   } catch {
     /* ignore storage errors */
   }
@@ -1488,6 +1520,9 @@ const sidebarOrderSync = createSidebarOrderSync({
   readLocal: readLocalSidebarOrder,
   writeLocal: (hostId, order) => lsSet(sidebarOrderLocalKey(hostId), order),
   clearLocal: clearLocalSidebarOrder,
+  readLocalFlat: readLocalSidebarFlatOrder,
+  writeLocalFlat: (hostId, record) => lsSet(sidebarOrderLocalFlatKey(hostId), record),
+  clearLocalFlat: clearLocalSidebarFlatOrder,
   isUnknownMethod,
   isConflict: (err) =>
     rpcErrorCode(err) === RPC_ERR.CONFLICT || rpcErrorKey(err) === 'sidebar.orderConflict',
@@ -1499,6 +1534,23 @@ const sidebarOrderSync = createSidebarOrderSync({
 
 export function refreshSidebarOrder(hostId: string, forceApply = false): Promise<boolean> {
   return sidebarOrderSync.refresh(hostId, forceApply);
+}
+
+export function hasLoadedSidebarOrder(hostId: string): boolean {
+  return sidebarOrderSync.hasLoaded(hostId);
+}
+
+// Tracks whether `session.list` has completed in the host's current connected cycle (prevents snapshotting partial/stale lists).
+const loadedSessionsHosts = new Set<string>();
+const sessionLoadGen = new Map<string, number>();
+
+function markHostSessionsDisconnected(hostId: string) {
+  loadedSessionsHosts.delete(hostId);
+  sessionLoadGen.set(hostId, (sessionLoadGen.get(hostId) ?? 0) + 1);
+}
+
+export function hasLoadedSessions(hostId: string): boolean {
+  return loadedSessionsHosts.has(hostId);
 }
 
 /** Update or reset one sidebar order scope with optimistic UI and serialized optimistic-lock writes.
@@ -1518,8 +1570,10 @@ function isMainSessionVisible(hostId: string, sessionId: string): boolean {
 }
 
 export async function refreshSessions(hostId: string) {
+  const gen = sessionLoadGen.get(hostId) ?? 0;
   try {
     const list = await rpc<SessionInfo[]>(hostId, 'session.list');
+    if ((sessionLoadGen.get(hostId) ?? 0) !== gen) return;
     pruneHostSessions(hostId, list);
     for (const fn of hostSessionsSyncedListeners) fn(hostId, list);
     seedSideChatBaseline(hostId, list);
@@ -1535,6 +1589,7 @@ export async function refreshSessions(hostId: string) {
     }
     if (seenNow.length) markSeen(seenNow);
     setState((s) => ({ sessions: { ...s.sessions, [hostId]: list } }));
+    loadedSessionsHosts.add(hostId);
     tryRestoreLastSession(hostId, list);
     for (const x of list) {
       const k = skey(hostId, x.id);
@@ -2686,6 +2741,7 @@ export function startEventLoop() {
           dropHostBots(hostId);
           dropRemoteDesktopHost(hostId);
           onNotesRemoteHostDisconnected(hostId);
+          markHostSessionsDisconnected(hostId);
           sidebarOrderSync.onDisconnect(hostId);
         }
         break;

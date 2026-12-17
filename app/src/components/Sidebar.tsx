@@ -6,6 +6,8 @@ import { hubCall, rpc } from '../transport';
 import {
   errorToast,
   getState,
+  hasLoadedSessions,
+  hasLoadedSidebarOrder,
   isSettingsView,
   leaveSettings,
   navigate,
@@ -78,6 +80,9 @@ import {
   buildDirectoryVisualItems,
   buildFullDirOrderKeys,
   buildOrderedDirGroups,
+  buildRecentDirGroups,
+  buildRecentOrderSnapshot,
+  compareRecentDesc,
   hasCustomDirOrder,
   isSidebarOrderEmpty,
   moveDirectorySubsetByStep,
@@ -250,7 +255,9 @@ type SidebarDrag =
   | { kind: 'dir'; dirKey: string }
   | { kind: 'dir-item'; dirKey: string; key: string }
   | { kind: 'wt-member'; dirKey: string; wtKey: string; id: string }
-  | { kind: 'old-item'; dirKey: string; id: string };
+  | { kind: 'old-item'; dirKey: string; id: string }
+  | { kind: 'flat-recent'; id: string }
+  | { kind: 'flat-old'; id: string };
 
 interface SidebarDropTarget {
   scopeKey: string;
@@ -524,9 +531,10 @@ function SessionRow({
   );
 }
 
-/** Sidebar preferences (this device only): layout and how many idle days before a session goes under "Earlier" */
+/** Sidebar preferences (this device only): grouping layout, sort mode, and idle-session fold window */
 export type SideLayout = 'project' | 'time';
-export type SidePrefs = { layout: SideLayout; staleDays: number };
+export type SideSort = 'recent' | 'custom';
+export type SidePrefs = { layout: SideLayout; sort: SideSort; staleDays: number };
 export const STALE_OPTIONS = [1, 3, 7, 14, 30, 0];
 const SIDE_EVENT = 'yi-console:side-prefs';
 
@@ -534,6 +542,7 @@ export function sidePrefs(): SidePrefs {
   const p = lsGet<Partial<SidePrefs>>('side-prefs', {});
   return {
     layout: p.layout === 'time' ? 'time' : 'project',
+    sort: p.sort === 'custom' ? 'custom' : 'recent',
     staleDays: STALE_OPTIONS.includes(p.staleDays as number) ? (p.staleDays as number) : 3,
   };
 }
@@ -541,6 +550,32 @@ export function sidePrefs(): SidePrefs {
 export function setSidePrefs(patch: Partial<SidePrefs>) {
   lsSet('side-prefs', { ...sidePrefs(), ...patch });
   window.dispatchEvent(new Event(SIDE_EVENT));
+}
+
+/**
+ * Switch sidebar sort mode (`recent` vs `custom`). When entering `custom` on a connected host whose
+ * sessions and order have finished syncing and whose order has never been initialized (`rev === 0`
+ * and empty), freeze its current recent-activity visual order as the initial snapshot so switching
+ * never causes a sudden list jump. Explicit resets bump `rev >= 1`, so they are never overwritten.
+ * When `targetHostId` is provided (from a host drawer menu), only that host is considered.
+ */
+export function setSideSort(sort: SideSort, targetHostId?: string) {
+  if (sidePrefs().sort === sort) return;
+  setSidePrefs({ sort });
+  if (sort !== 'custom') return;
+  const st = getState();
+  for (const h of st.hosts) {
+    if (h.status.status !== 'connected') continue;
+    const hid = h.config.id;
+    if (targetHostId && hid !== targetHostId) continue;
+    if (!hasLoadedSidebarOrder(hid) || !hasLoadedSessions(hid)) continue;
+    const curOrder = st.sidebarOrder[hid];
+    if ((curOrder?.rev ?? 0) !== 0 || !isSidebarOrderEmpty(curOrder)) continue;
+    const snap = buildRecentOrderSnapshot(st.sessions[hid] ?? []);
+    if (!isSidebarOrderEmpty(snap)) {
+      void updateSidebarOrder(hid, { scope: 'all', order: snap });
+    }
+  }
 }
 
 export function useSidePrefs() {
@@ -641,7 +676,7 @@ function dirMenu(
   ];
 }
 
-function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
+function hostMenu(h: HostEntry, connect: () => void, sort: SideSort = sidePrefs().sort): (MenuItem | '-')[] {
   const id = h.config.id;
   const connected = h.status.status === 'connected';
   if (!connected) {
@@ -661,17 +696,21 @@ function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
     { label: tx('portForwarding'), icon: 'external', run: () => navigate({ kind: 'ports', hostId: id }) },
     { label: tx('memory'), icon: 'book', run: () => navigate({ kind: 'memory', hostId: id }) },
     { label: tx('manageWorktreeSpace'), icon: 'git-worktree', run: () => openWorktreeSpaceModal(id) },
-    '-',
-    {
-      label: tx('resetAllOrder'),
-      icon: 'undo',
-      disabled: !hasCustomOrder,
-      run: () => {
-        void updateSidebarOrder(id, { scope: 'all', reset: true }).then((ok) => {
-          if (ok) toast(tx('orderResetDone'));
-        });
-      },
-    },
+    ...(sort === 'custom'
+      ? [
+          '-' as const,
+          {
+            label: tx('resetAllOrder'),
+            icon: 'undo',
+            disabled: !hasCustomOrder,
+            run: () => {
+              void updateSidebarOrder(id, { scope: 'all', reset: true }).then((ok) => {
+                if (ok) toast(tx('orderResetDone'));
+              });
+            },
+          },
+        ]
+      : []),
     '-',
     { label: tx('hostSettings'), icon: 'settings', run: () => openSettings({ section: 'sessions', hostId: id }) },
     ...(h.config.kind !== 'local'
@@ -775,7 +814,8 @@ function HostScopePane({
   const seenV = useSeenVersion();
   const [showOld, setShowOld] = useState<string[]>([]);
   const toggleOld = (k: string) => setShowOld((v) => (v.includes(k) ? v.filter((x) => x !== k) : [...v, k]));
-  const { layout, staleDays } = useSidePrefs();
+  const { layout, sort, staleDays } = useSidePrefs();
+  const isCustomSort = sort === 'custom';
   const now = useSlowClock();
   const [folded, setFolded] = useState<string[]>(() => lsGet(`fold-dirs-${id}`, []));
   const [foldedWt, setFoldedWt] = useState<string[]>(() => lsGet(`fold-wt-${id}`, []));
@@ -859,6 +899,12 @@ function HostScopePane({
     });
   }, [batchCwd, sessions]);
 
+  useEffect(() => {
+    dragRef.current = null;
+    setDragging(null);
+    setDropTarget(null);
+  }, [layout, sort]);
+
   const toggleWtFold = (k: string) => {
     const next = foldedWt.includes(k) ? foldedWt.filter((x) => x !== k) : [...foldedWt, k];
     lsSet(`fold-wt-${id}`, next);
@@ -900,7 +946,7 @@ function HostScopePane({
   const activeSid = view.kind === 'session' && view.hostId === id ? view.sessionId : null;
 
   const q = filter.trim();
-  const { pinned, browsers, fullBrowserIds, groups, fullDirKeys, flat, sideByParent, counts } = useMemo(() => {
+  const { pinned, browsers, fullBrowserIds, groups, fullDirKeys, flat, fullFlatIds, sideByParent, counts } = useMemo(() => {
     const sideByParent = new Map<string, SessionInfo[]>();
     for (const s of sessions ?? []) {
       if (!isSideChatSession(s)) continue;
@@ -934,16 +980,16 @@ function HostScopePane({
       matched.push(s);
     }
 
-    // Pinned section is shared across both views and always uses stable custom/creation order.
-    const pinned = sortSessionsByOrder(
-      matched.filter((s) => s.pinned),
-      sidebarOrder.pinned,
-    );
+    // Pinned, browsers, directory groups, and flat list all follow the chosen sort mode (`recent` vs `custom`).
+    const pinnedRaw = matched.filter((s) => s.pinned);
+    const pinned = isCustomSort
+      ? sortSessionsByOrder(pinnedRaw, sidebarOrder.pinned)
+      : [...pinnedRaw].sort(compareRecentDesc);
     const rest = matched.filter((s) => !s.pinned);
-    const browsers = sortSessionsByOrder(
-      rest.filter((s) => s.tool === 'browser'),
-      sidebarOrder.browsers,
-    );
+    const browsersRaw = rest.filter((s) => s.tool === 'browser');
+    const browsers = isCustomSort
+      ? sortSessionsByOrder(browsersRaw, sidebarOrder.browsers)
+      : [...browsersRaw].sort(compareRecentDesc);
     const fullBrowserIds = sortSessionsByOrder(
       base.filter((s) => s.tool === 'browser'),
       sidebarOrder.browsers,
@@ -961,8 +1007,10 @@ function HostScopePane({
       });
     const split = (list: SessionInfo[]) => ({ recent: list.filter((s) => !isOld(s)), old: list.filter(isOld) });
 
-    // Directory layout uses stable creation-time + manual order (immune to updatedAt changes).
-    const orderedGroups = buildOrderedDirGroups(base, nonBrowserRest, sidebarOrder).map((g) => {
+    const rawGroups = isCustomSort
+      ? buildOrderedDirGroups(base, nonBrowserRest, sidebarOrder)
+      : buildRecentDirGroups(nonBrowserRest);
+    const orderedGroups = rawGroups.map((g) => {
       const parts = split(g.list);
       return {
         ...g,
@@ -971,8 +1019,10 @@ function HostScopePane({
       };
     });
     const fullDirKeys = buildFullDirOrderKeys(base, sidebarOrder);
-    // Time layout keeps flat recent-activity ordering (updatedAt DESC).
-    const flatSorted = [...rest].sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+    const flatSorted = isCustomSort
+      ? sortSessionsByOrder(rest, sidebarOrder.flat)
+      : [...rest].sort(compareRecentDesc);
+    const fullFlatIds = sortSessionsByOrder(base, sidebarOrder.flat).map((s) => s.id);
     return {
       pinned,
       browsers,
@@ -980,12 +1030,13 @@ function HostScopePane({
       groups: orderedGroups,
       fullDirKeys,
       flat: split(flatSorted),
+      fullFlatIds,
       sideByParent,
       counts: { all: base.length, running: runningCnt, pending: pendingCnt },
     };
     // seenV triggers recompute on read/unread toggles
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, sessions, sidebarOrder, q, statusTab, staleDays, now, seenV, activeSid]);
+  }, [id, sessions, sidebarOrder, isCustomSort, q, statusTab, staleDays, now, seenV, activeSid]);
 
   const summarizeGroup = (list: SessionInfo[]): GroupSummaryKind | null => {
     let best: GroupSummaryKind | null = null;
@@ -1073,6 +1124,9 @@ function HostScopePane({
   const commitDirSessions = (dirKey: string, nextFullIds: string[] | null) => {
     if (nextFullIds) void updateSidebarOrder(id, { scope: 'dir', dir: dirKey, ids: nextFullIds });
   };
+  const commitFlat = (nextFullIds: string[] | null) => {
+    if (nextFullIds) void updateSidebarOrder(id, { scope: 'flat', ids: nextFullIds });
+  };
 
   const makeRowDrag = (
     payload: Exclude<SidebarDrag, { kind: 'dir' }>,
@@ -1127,12 +1181,16 @@ function HostScopePane({
     };
   };
 
-  const canDragPinned = connected && !filtering && pinned.length > 1;
-  const canDragDirs = connected && layout === 'project' && !filtering && groups.length > 1;
+  const canDragPinned = connected && isCustomSort && !filtering && pinned.length > 1;
+  const canDragDirs = connected && isCustomSort && layout === 'project' && !filtering && groups.length > 1;
+  const flatRecentIds = flat.recent.map((s) => s.id);
+  const flatOldIds = flat.old.map((s) => s.id);
+  const canDragFlatRecent = connected && isCustomSort && layout === 'time' && !filtering && flat.recent.length > 1;
+  const canDragFlatOld = connected && isCustomSort && layout === 'time' && !filtering && flat.old.length > 1;
 
   return (
     <>
-      <div className={`scope-head ${connected ? '' : 'off'}`} onContextMenu={(e) => openMenu(e, hostMenu(h, connect))}>
+      <div className={`scope-head ${connected ? '' : 'off'}`} onContextMenu={(e) => openMenu(e, hostMenu(h, connect, sort))}>
         <div className="scope-head-main">
           <div className="scope-title">
             <span className={`dot dot-${h.status.status ?? 'disconnected'}`} />
@@ -1153,11 +1211,63 @@ function HostScopePane({
           )}
           <button
             type="button"
-            className="host-act"
-            title={layout === 'time' ? tx('groupByDirectory') : tx('sortByTime')}
-            onClick={() => setSidePrefs({ layout: layout === 'time' ? 'project' : 'time' })}
+            className={`host-act ${isCustomSort ? 'active' : ''}`}
+            title={tx('viewAndSortTooltip', {
+              layout: layout === 'project' ? tx('layoutShortDir') : tx('layoutShortFlat'),
+              sort: isCustomSort ? tx('sortShortFixed') : tx('sortShortRecent'),
+            })}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              const hasCustomOrder = !isSidebarOrderEmpty(sidebarOrder);
+              openMenu({ clientX: r.left, clientY: r.bottom + 2 }, [
+                {
+                  label: tx('layoutByDirectory'),
+                  icon: 'folder',
+                  active: layout === 'project',
+                  hint: layout === 'project' ? '✓' : undefined,
+                  run: () => setSidePrefs({ layout: 'project' }),
+                },
+                {
+                  label: tx('layoutFlat'),
+                  icon: 'list',
+                  active: layout === 'time',
+                  hint: layout === 'time' ? '✓' : undefined,
+                  run: () => setSidePrefs({ layout: 'time' }),
+                },
+                '-',
+                {
+                  label: tx('sortRecent'),
+                  icon: 'clock',
+                  active: !isCustomSort,
+                  hint: !isCustomSort ? '✓' : undefined,
+                  run: () => setSideSort('recent'),
+                },
+                {
+                  label: tx('sortFixed'),
+                  icon: 'pin',
+                  active: isCustomSort,
+                  hint: isCustomSort ? '✓' : undefined,
+                  run: () => setSideSort('custom', id),
+                },
+                ...(isCustomSort && connected
+                  ? [
+                      '-' as const,
+                      {
+                        label: tx('resetAllOrder'),
+                        icon: 'undo',
+                        disabled: !hasCustomOrder,
+                        run: () => {
+                          void updateSidebarOrder(id, { scope: 'all', reset: true }).then((ok) => {
+                            if (ok) toast(tx('orderResetDone'));
+                          });
+                        },
+                      },
+                    ]
+                  : []),
+              ]);
+            }}
           >
-            <Icon name={layout === 'time' ? 'folder' : 'clock'} size={14} />
+            <Icon name="compare" size={14} />
           </button>
           {connected ? (
             <button type="button" className="host-act" title={tx('newSession2')} onClick={() => openNewSession({ hostId: id })}>
@@ -1174,7 +1284,7 @@ function HostScopePane({
             title={tx('more')}
             onClick={(e) => {
               const r = e.currentTarget.getBoundingClientRect();
-              openMenu({ clientX: r.left, clientY: r.bottom + 2 }, hostMenu(h, connect));
+              openMenu({ clientX: r.left, clientY: r.bottom + 2 }, hostMenu(h, connect, sort));
             }}
           >
             <Icon name="more" size={15} />
@@ -1303,8 +1413,10 @@ function HostScopePane({
           )}
           {layout === 'time' ? (
             <div className="project">
-              {pinned.length > 0 && flat.recent.length + flat.old.length > 0 && <div className="project-name">{tx('recent')}</div>}
-              {flat.recent.map((s) => (
+              {pinned.length > 0 && flat.recent.length + flat.old.length > 0 && (
+                <div className="project-name">{isCustomSort ? tx('allSessions') : tx('recent')}</div>
+              )}
+              {flat.recent.map((s, idx) => (
                 <SessionRow
                   key={s.id}
                   hostId={id}
@@ -1314,6 +1426,22 @@ function HostScopePane({
                   sides={sideByParent.get(s.id)}
                   now={now}
                   onSelectMultiple={selectMultipleFor(s)}
+                  drag={makeRowDrag(
+                    { kind: 'flat-recent', id: s.id },
+                    'flat-recent',
+                    s.id,
+                    (cur) => (cur.kind === 'flat-recent' ? cur.id : null),
+                    (draggedId, pos) =>
+                      commitFlat(reorderDirectorySubset(fullFlatIds, flatRecentIds, draggedId, s.id, pos)),
+                    canDragFlatRecent,
+                  )}
+                  reorderItems={
+                    canDragFlatRecent
+                      ? buildTouchReorderItems(idx, flatRecentIds.length, (dir) =>
+                          commitFlat(moveDirectorySubsetByStep(fullFlatIds, flatRecentIds, s.id, dir)),
+                        )
+                      : undefined
+                  }
                 />
               ))}
               <OldList
@@ -1327,13 +1455,35 @@ function HostScopePane({
                 sideByParent={sideByParent}
                 now={now}
                 onSelectMultipleFor={selectMultipleFor}
+                makeRowDrag={
+                  canDragFlatOld
+                    ? (s) =>
+                        makeRowDrag(
+                          { kind: 'flat-old', id: s.id },
+                          'flat-old',
+                          s.id,
+                          (cur) => (cur.kind === 'flat-old' ? cur.id : null),
+                          (draggedId, pos) =>
+                            commitFlat(reorderDirectorySubset(fullFlatIds, flatOldIds, draggedId, s.id, pos)),
+                          true,
+                        )
+                    : undefined
+                }
+                makeRowReorderItems={
+                  canDragFlatOld
+                    ? (s, oIdx) =>
+                        buildTouchReorderItems(oIdx, flatOldIds.length, (dir) =>
+                          commitFlat(moveDirectorySubsetByStep(fullFlatIds, flatOldIds, s.id, dir)),
+                        )
+                    : undefined
+                }
               />
             </div>
           ) : (
             <>
               {(filtering ? browsers.length > 0 : connected || browsers.length > 0) && (() => {
                 const isWebFolded = !filtering && foldWeb;
-                const canDragBrowsers = connected && !filtering && !isWebFolded && browsers.length > 1;
+                const canDragBrowsers = connected && isCustomSort && !filtering && !isWebFolded && browsers.length > 1;
                 return (
                   <div className="project dir-group web-group" key="__web_browser__">
                     <div className="project-head">
@@ -1401,9 +1551,9 @@ function HostScopePane({
                 const dirDropPos = dropPosFor('dirs', dirKey);
                 const dirScopeKey = `dir-item:${dirKey}`;
                 const oldScopeKey = `old:${dirKey}`;
-                const canDragDirItems = connected && !filtering && !isFolded && visualItems.length > 1;
+                const canDragDirItems = connected && isCustomSort && !filtering && !isFolded && visualItems.length > 1;
                 const oldIds = old.map((x) => x.id);
-                const canDragOldItems = connected && !filtering && !isFolded && old.length > 1;
+                const canDragOldItems = connected && isCustomSort && !filtering && !isFolded && old.length > 1;
                 const dirClass = [
                   'project dir-group',
                   isDirDragging ? 'is-dragging' : '',
@@ -1480,7 +1630,15 @@ function HostScopePane({
                         draggable={canDragDirs || undefined}
                         onDragStart={canDragDirs ? (e) => startDrag(e, { kind: 'dir', dirKey }) : undefined}
                         onDragEnd={canDragDirs ? clearDrag : undefined}
-                        title={isFolded ? tx('dirTooltipExpand', { cwd }) : tx('dirTooltipCollapse', { cwd })}
+                        title={
+                          isCustomSort
+                            ? isFolded
+                              ? tx('dirTooltipExpandDrag', { cwd })
+                              : tx('dirTooltipCollapseDrag', { cwd })
+                            : isFolded
+                              ? tx('dirTooltipExpand', { cwd })
+                              : tx('dirTooltipCollapse', { cwd })
+                        }
                         onClick={() => {
                           if (shouldSuppressClick()) return;
                           fold(dirKey, cwd);
@@ -1500,12 +1658,16 @@ function HostScopePane({
                               now,
                               activeSessionId: activeSid,
                               onEnterBatch: () => enterBatch(cwd),
-                              hasCustomOrder: hasCustomDirOrder(sidebarOrder, dirKey),
-                              onResetOrder: () => {
-                                void updateSidebarOrder(id, { scope: 'dir', dir: dirKey, reset: true }).then((ok) => {
-                                  if (ok) toast(tx('orderResetDone'));
-                                });
-                              },
+                              ...(isCustomSort
+                                ? {
+                                    hasCustomOrder: hasCustomDirOrder(sidebarOrder, dirKey),
+                                    onResetOrder: () => {
+                                      void updateSidebarOrder(id, { scope: 'dir', dir: dirKey, reset: true }).then((ok) => {
+                                        if (ok) toast(tx('orderResetDone'));
+                                      });
+                                    },
+                                  }
+                                : {}),
                               reorderItems: dirReorderItems,
                             }),
                           )
@@ -1592,7 +1754,7 @@ function HostScopePane({
                             dragging?.kind === 'dir-item' && dragging.dirKey === dirKey && dragging.key === wk;
                           const wtDropPos = dropPosFor(dirScopeKey, wk);
                           const wtScopeKey = `wt:${dirKey}:${wk}`;
-                          const canDragWtMembers = connected && !filtering && !wtCollapsed && members.length > 1;
+                          const canDragWtMembers = connected && isCustomSort && !filtering && !wtCollapsed && members.length > 1;
                           const wtClass = [
                             'wt-group',
                             wtDragging ? 'is-dragging' : '',

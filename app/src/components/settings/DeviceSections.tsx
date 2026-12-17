@@ -44,7 +44,7 @@ import type { BackgroundPrefs, NotifyPrefs, SessionCacheStats } from '../../type
 import { UpdateSection } from '../AppUpdate';
 import { Icon } from '../Icon';
 import { askConfirm } from '../Overlay';
-import { setSidePrefs, STALE_OPTIONS, useSidePrefs, type SideLayout } from '../Sidebar';
+import { setSidePrefs, setSideSort, STALE_OPTIONS, useSidePrefs, type SideLayout, type SideSort } from '../Sidebar';
 import { setTermPrefs, useTermPrefs, type TermScheme } from '../TerminalView';
 import { Segmented, SettingPageHeader, SettingRow, SettingSection, Switch } from './primitives';
 
@@ -393,6 +393,19 @@ export function AppearanceSection() {
               ['time', tx('byTime')],
             ]}
             onChange={(layout) => setSidePrefs({ layout })}
+          />
+        </SettingRow>
+        <SettingRow
+          title={tx('sortOrder')}
+          desc={side.sort === 'custom' ? tx('sortByFixedDesc') : tx('sortByRecentDesc')}
+        >
+          <Segmented<SideSort>
+            value={side.sort}
+            options={[
+              ['recent', tx('sortByRecent')],
+              ['custom', tx('sortByFixed')],
+            ]}
+            onChange={(sort) => setSideSort(sort)}
           />
         </SettingRow>
         <SettingRow title={tx('foldIdleSessions')} desc={tx('endedSessionsIdleThisLong')}>

@@ -6,6 +6,8 @@ import {
   buildDirectoryVisualItems,
   buildFullDirOrderKeys,
   buildOrderedDirGroups,
+  buildRecentDirGroups,
+  buildRecentOrderSnapshot,
   createSidebarOrderSync,
   isSidebarOrderEmpty,
   moveDirectorySubsetByStep,
@@ -208,6 +210,62 @@ describe('sidebarOrder pure helpers', () => {
     assert.deepEqual(o3.pinned, ['p2', 'p1']);
     const o4 = applyOptimisticScopeOrder(o3, { scope: 'all', reset: true });
     assert.equal(isSidebarOrderEmpty(o4), true);
+
+    const withFlat = applyOptimisticScopeOrder(o4, { scope: 'flat', ids: ['c', 'a', 'b'] });
+    assert.deepEqual(withFlat.flat, ['c', 'a', 'b']);
+    assert.equal(isSidebarOrderEmpty(withFlat), false);
+    assert.equal(isSidebarOrderEmpty(applyOptimisticScopeOrder(withFlat, { scope: 'flat', reset: true })), true);
+  });
+
+  test('buildRecentDirGroups sorts directories by max(updatedAt) DESC and sessions by updatedAt DESC', () => {
+    const aOld = makeSession({ id: 'a-old', cwd: '/repo/alpha', createdAt: 100, updatedAt: 900 });
+    const aNew = makeSession({ id: 'a-new', cwd: '/repo/alpha/', createdAt: 500, updatedAt: 200 });
+    const bMid = makeSession({ id: 'b-mid', cwd: '/repo/beta', createdAt: 800, updatedAt: 700 });
+
+    const groups = buildRecentDirGroups([aNew, bMid, aOld]);
+    assert.deepEqual(
+      groups.map((g) => g.dirKey),
+      ['/repo/alpha', '/repo/beta'],
+      'directory with most recently active session sorts first',
+    );
+    assert.deepEqual(
+      groups[0].list.map((s) => s.id),
+      ['a-old', 'a-new'],
+      'sessions inside directory sort by updatedAt DESC',
+    );
+  });
+
+  test('buildRecentOrderSnapshot freezes exact recent visual order across all scopes with zero jump on switch', () => {
+    const pOld = makeSession({ id: 'p-old', cwd: '/repo/pinned-only', pinned: true, createdAt: 100, updatedAt: 950 });
+    const pNew = makeSession({ id: 'p-new', cwd: '/repo/alpha', pinned: true, createdAt: 400, updatedAt: 500 });
+    const a1 = makeSession({ id: 'a1', cwd: '/repo/alpha', createdAt: 100, updatedAt: 900 });
+    const a2 = makeSession({ id: 'a2', cwd: '/repo/alpha', createdAt: 800, updatedAt: 300 });
+    const b1 = makeSession({ id: 'b1', cwd: '/repo/beta', createdAt: 900, updatedAt: 600 });
+    const web1 = makeSession({ id: 'w1', tool: 'browser', cwd: '', createdAt: 200, updatedAt: 850 });
+    const side = makeSession({ id: 'side', cwd: '/repo/alpha', parentId: 'a1', sideChat: true, createdAt: 999, updatedAt: 999 });
+
+    const all = [a2, b1, pNew, pOld, a1, web1, side];
+    const snap = buildRecentOrderSnapshot(all);
+
+    assert.deepEqual(snap.pinned, ['p-old', 'p-new']);
+    assert.deepEqual(snap.browsers, ['w1']);
+    assert.deepEqual(snap.flat, ['p-old', 'a1', 'w1', 'b1', 'p-new', 'a2']);
+    assert.deepEqual(snap.dirs, ['/repo/alpha', '/repo/beta', '/repo/pinned-only']);
+    assert.deepEqual(snap.groups['/repo/alpha'], ['a1', 'p-new', 'a2']);
+    assert.deepEqual(snap.groups['/repo/beta'], ['b1']);
+
+    // Applying the snapshot in Fixed Order yields identical directory and session order to Recent Activity.
+    const unpinnedNonBrowser = all.filter((s) => !s.sideChat && !s.pinned && s.tool !== 'browser');
+    const recentGroups = buildRecentDirGroups(unpinnedNonBrowser);
+    const fixedGroups = buildOrderedDirGroups(all, unpinnedNonBrowser, snap);
+    assert.deepEqual(
+      fixedGroups.map((g) => g.dirKey),
+      recentGroups.map((g) => g.dirKey),
+    );
+    assert.deepEqual(
+      fixedGroups.map((g) => g.list.map((s) => s.id)),
+      recentGroups.map((g) => g.list.map((s) => s.id)),
+    );
   });
 });
 
@@ -316,9 +374,12 @@ describe('createSidebarOrderSync concurrency, monotonicity, and rollback', () =>
     assert.equal(ui.h1.rev, 5);
     assert.deepEqual(ui.h1.pinned, ['p9']);
 
-    // Disconnect clears observedRev so a daemon DB reset back to rev 0 is accepted on reconnect.
+    // Disconnect clears observedRev and loaded state so a daemon DB reset back to rev 0 is accepted on reconnect.
+    assert.equal(sync.hasLoaded('h1'), true);
     sync.onDisconnect('h1');
+    assert.equal(sync.hasLoaded('h1'), false);
     sync.onNotification('h1', { rev: 0, pinned: [], dirs: ['/fresh'], browsers: [], groups: {} });
+    assert.equal(sync.hasLoaded('h1'), true);
     assert.equal(ui.h1.rev, 0);
     assert.deepEqual(ui.h1.dirs, ['/fresh']);
   });
@@ -513,5 +574,212 @@ describe('createSidebarOrderSync concurrency, monotonicity, and rollback', () =>
     assert.equal(monoErrors.length, 1, 'f1 actually reached catch block');
     assert.equal(monoCalls.length, 1, 'f2 must stay invalidated after second disconnect and f1 failure');
     assert.deepEqual(monoUi.h2.dirs, ['/base']);
+  });
+
+  test('ri-0: older daemon without flat scope degrades flat order locally without error toast or jump', async () => {
+    const ui = { h1: EMPTY_SIDEBAR_ORDER };
+    const errors = [];
+    const rpcCalls = [];
+    let localFlat = null;
+    let daemonSupportsFlat = false;
+    let daemonState = { rev: 0, pinned: [], dirs: [], browsers: [], groups: {} };
+
+    const makeSync = () =>
+      createSidebarOrderSync({
+        rpcGet: async () => ({ ...daemonState }),
+        rpcSet: async (_h, params) => {
+          rpcCalls.push(params);
+          if (params.scope === 'flat' && !daemonSupportsFlat) {
+            throw new Error("unknown variant `flat`, expected one of `pinned`, `dirs`, `browsers`, `dir`, `all`");
+          }
+          if (params.scope === 'all' && params.reset) {
+            daemonState = daemonSupportsFlat
+              ? { rev: daemonState.rev + 1, pinned: [], dirs: [], browsers: [], flat: [], groups: {} }
+              : { rev: daemonState.rev + 1, pinned: [], dirs: [], browsers: [], groups: {} };
+            return { ...daemonState };
+          }
+          if (params.scope === 'all' && params.order) {
+            // Simulate older daemon silently stripping unknown `flat` field while keeping dirs/groups/pinned.
+            daemonState = {
+              rev: daemonState.rev + 1,
+              pinned: [...params.order.pinned],
+              dirs: [...params.order.dirs],
+              browsers: [...params.order.browsers],
+              ...(daemonSupportsFlat ? { flat: [...params.order.flat] } : {}),
+              groups: { ...params.order.groups },
+            };
+            return { ...daemonState };
+          }
+          if (params.scope === 'flat') {
+            daemonState = { ...daemonState, rev: daemonState.rev + 1, flat: [...(params.ids ?? [])] };
+            return { ...daemonState };
+          }
+          if (params.scope === 'dirs') {
+            daemonState = { ...daemonState, rev: daemonState.rev + 1, dirs: [...(params.ids ?? [])] };
+            return { ...daemonState };
+          }
+          return { ...daemonState };
+        },
+        getUiOrder: (h) => ui[h] ?? EMPTY_SIDEBAR_ORDER,
+        setUiOrder: (h, o) => {
+          ui[h] = o;
+        },
+        readLocal: () => null,
+        writeLocal: () => {},
+        clearLocal: () => {},
+        readLocalFlat: () => localFlat,
+        writeLocalFlat: (_h, rec) => {
+          localFlat = { ids: [...rec.ids], baseRev: rec.baseRev };
+        },
+        clearLocalFlat: () => {
+          localFlat = null;
+        },
+        isUnknownMethod: () => false,
+        isConflict: () => false,
+        onConflict: () => {},
+        onError: (e) => errors.push(e),
+      });
+
+    // 1) Initial snapshot (`scope: 'all'`) against older daemon strips `flat` in response -> degraded locally with zero jump.
+    const sync1 = makeSync();
+    assert.equal(await sync1.refresh('h1'), true);
+    const snap = {
+      rev: 0,
+      pinned: ['p1'],
+      dirs: ['/a', '/b'],
+      browsers: [],
+      flat: ['p1', 's2', 's1'],
+      groups: { '/a': ['s2', 's1'] },
+    };
+    assert.equal(await sync1.update('h1', { scope: 'all', order: snap }), true);
+    assert.equal(errors.length, 0);
+    assert.deepEqual(ui.h1.flat, ['p1', 's2', 's1'], 'UI retains flat snapshot when older daemon strips flat');
+    assert.deepEqual(localFlat, { ids: ['p1', 's2', 's1'], baseRev: 1 });
+
+    // 2) Subsequent flat drag short-circuits locally without hitting rpcSet or throwing.
+    const callsBeforeFlat = rpcCalls.length;
+    assert.equal(await sync1.update('h1', { scope: 'flat', ids: ['p1', 's1', 's2'] }), true);
+    assert.equal(rpcCalls.length, callsBeforeFlat, 'legacyFlat skips doomed rpcSet(flat) calls');
+    assert.deepEqual(ui.h1.flat, ['p1', 's1', 's2']);
+    assert.deepEqual(localFlat, { ids: ['p1', 's1', 's2'], baseRev: 1 });
+
+    // 3) Simulate fresh reload against the same older daemon (in-memory legacyFlat is empty):
+    //    refresh merges localFlat; dragging flat triggers unknown variant error -> cleanly caught & degraded locally.
+    const sync2 = makeSync();
+    assert.equal(await sync2.refresh('h1'), true);
+    assert.deepEqual(ui.h1.flat, ['p1', 's1', 's2'], 'refresh preserves localFlat across reload on older daemon');
+    assert.equal(await sync2.update('h1', { scope: 'flat', ids: ['s2', 's1', 'p1'] }), true);
+    assert.equal(errors.length, 0, 'unknown variant `flat` must not trigger errorToast');
+    assert.deepEqual(ui.h1.flat, ['s2', 's1', 'p1']);
+    assert.deepEqual(localFlat, { ids: ['s2', 's1', 'p1'], baseRev: 1 });
+
+    // 4) Non-flat write on older daemon preserves degraded localFlat instead of wiping it to [].
+    assert.equal(await sync2.update('h1', { scope: 'dirs', ids: ['/b', '/a'] }), true);
+    assert.deepEqual(ui.h1.dirs, ['/b', '/a']);
+    assert.deepEqual(ui.h1.flat, ['s2', 's1', 'p1']);
+
+    // 5) Reset all clears localFlat as well.
+    assert.equal(await sync2.update('h1', { scope: 'all', reset: true }), true);
+    assert.deepEqual(ui.h1.flat, []);
+    assert.equal(localFlat, null);
+
+    // 6) After daemon upgrades to support `flat`, reconnect clears legacyFlat and persists flat on daemon.
+    daemonSupportsFlat = true;
+    sync2.onDisconnect('h1');
+    assert.equal(await sync2.refresh('h1'), true);
+    assert.equal(await sync2.update('h1', { scope: 'flat', ids: ['s1', 's2'] }), true);
+    assert.deepEqual(daemonState.flat, ['s1', 's2']);
+    assert.equal(localFlat, null);
+  });
+
+  test('ri1-0: localFlat survives reload on empty rev>0 older daemon and clears on online/offline remote reset', async () => {
+    const ui = { h1: EMPTY_SIDEBAR_ORDER };
+    const errors = [];
+    let localFlat = null;
+    // Older daemon that was previously reset (rev=3, empty) and has no `flat` scope.
+    let daemonState = { rev: 3, pinned: [], dirs: [], browsers: [], groups: {} };
+
+    const makeSync = () =>
+      createSidebarOrderSync({
+        rpcGet: async () => ({ ...daemonState }),
+        rpcSet: async (_h, params) => {
+          if (params.scope === 'flat') {
+            throw new Error("unknown variant `flat`, expected one of `pinned`, `dirs`, `browsers`, `dir`, `all`");
+          }
+          if (params.scope === 'dirs') {
+            daemonState = { ...daemonState, rev: daemonState.rev + 1, dirs: params.reset ? [] : [...(params.ids ?? [])] };
+            return { ...daemonState };
+          }
+          return { ...daemonState };
+        },
+        getUiOrder: (h) => ui[h] ?? EMPTY_SIDEBAR_ORDER,
+        setUiOrder: (h, o) => {
+          ui[h] = o;
+        },
+        readLocal: () => null,
+        writeLocal: () => {},
+        clearLocal: () => {},
+        readLocalFlat: () => localFlat,
+        writeLocalFlat: (_h, rec) => {
+          localFlat = { ids: [...rec.ids], baseRev: rec.baseRev };
+        },
+        clearLocalFlat: () => {
+          localFlat = null;
+        },
+        isUnknownMethod: () => false,
+        isConflict: () => false,
+        onConflict: () => {},
+        onError: (e) => errors.push(e),
+      });
+
+    // 1) Save local flat order while older daemon is empty at rev=3 -> baseRev=3 recorded.
+    const sync1 = makeSync();
+    assert.equal(await sync1.refresh('h1'), true);
+    assert.equal(await sync1.update('h1', { scope: 'flat', ids: ['s2', 's1'] }), true);
+    assert.equal(errors.length, 0);
+    assert.deepEqual(localFlat, { ids: ['s2', 's1'], baseRev: 3 });
+
+    // 2) Reload/reconnect (fresh controller, legacyFlat empty, prevObs=-1) while daemon is still rev=3 & empty ->
+    //    must NOT wipe localFlat!
+    const syncReloaded = makeSync();
+    assert.equal(await syncReloaded.refresh('h1'), true);
+    assert.deepEqual(ui.h1.flat, ['s2', 's1'], 'reload on rev>0 empty older daemon must retain localFlat');
+    assert.deepEqual(localFlat, { ids: ['s2', 's1'], baseRev: 3 });
+
+    // 3) Single non-all scope reset (e.g. dirs set then dirs reset -> daemon empty at rev=5) preserves localFlat across reload.
+    assert.equal(await syncReloaded.update('h1', { scope: 'dirs', ids: ['/a'] }), true);
+    assert.equal(await syncReloaded.update('h1', { scope: 'dirs', reset: true }), true);
+    assert.deepEqual(ui.h1.flat, ['s2', 's1']);
+    assert.deepEqual(localFlat, { ids: ['s2', 's1'], baseRev: 5 });
+    const syncAfterDirReset = makeSync();
+    assert.equal(await syncAfterDirReset.refresh('h1'), true);
+    assert.deepEqual(ui.h1.flat, ['s2', 's1']);
+
+    // 4) Online remote reset while legacyFlat is active: onNotification(rev=6, empty) MUST clear localFlat & UI!
+    assert.equal(await syncAfterDirReset.update('h1', { scope: 'flat', ids: ['s1', 's2'] }), true);
+    assert.deepEqual(localFlat, { ids: ['s1', 's2'], baseRev: 5 });
+    daemonState = { rev: 6, pinned: [], dirs: [], browsers: [], groups: {} };
+    syncAfterDirReset.onNotification('h1', daemonState);
+    assert.deepEqual(ui.h1.flat, [], 'online remote reset clears flat UI even while legacyFlat is active');
+    assert.equal(localFlat, null, 'online remote reset clears persisted localFlat');
+
+    // 5) Offline remote reset + reload: localFlat saved at baseRev=6, another device resets to rev=7 while offline ->
+    //    reconnecting sees order.rev (7) > baseRev (6) and clears localFlat cleanly.
+    localFlat = { ids: ['s3', 's1'], baseRev: 6 };
+    daemonState = { rev: 7, pinned: [], dirs: [], browsers: [], groups: {} };
+    const syncAfterOfflineReset = makeSync();
+    assert.equal(await syncAfterOfflineReset.refresh('h1'), true);
+    assert.deepEqual(ui.h1.flat, [], 'offline remote reset (rev > baseRev) clears stale localFlat on reconnect');
+    assert.equal(localFlat, null);
+
+    // 6) Legacy raw string[] format in localStorage (no baseRev) survives reload and clears on live remote reset.
+    localFlat = ['s9', 's8'];
+    const syncLegacyFmt = makeSync();
+    assert.equal(await syncLegacyFmt.refresh('h1'), true);
+    assert.deepEqual(ui.h1.flat, ['s9', 's8']);
+    daemonState = { rev: 8, pinned: [], dirs: [], browsers: [], groups: {} };
+    syncLegacyFmt.onNotification('h1', daemonState);
+    assert.deepEqual(ui.h1.flat, []);
+    assert.equal(localFlat, null);
   });
 });

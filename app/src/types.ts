@@ -2079,10 +2079,11 @@ export interface SidebarOrder {
   pinned: string[];
   dirs: string[];
   browsers: string[];
+  flat: string[];
   groups: Record<string, string[]>;
 }
 
-export type SidebarOrderScope = 'pinned' | 'dirs' | 'browsers' | 'dir' | 'all';
+export type SidebarOrderScope = 'pinned' | 'dirs' | 'browsers' | 'dir' | 'flat' | 'all';
 
 export interface SidebarOrderSetParams {
   scope: SidebarOrderScope;

@@ -743,6 +743,10 @@ pub struct SidebarOrder {
     /// Custom order of Web Browser session IDs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub browsers: Vec<String>,
+    /// Custom flat session ID order for ungrouped flat layout (retains pinned and folded sessions
+    /// so unpinning and folding preserve exact slots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flat: Vec<String>,
     /// Custom flat session ID order per normalized directory key (retains pinned and folded sessions
     /// so unpinning and folding preserve exact slots; worktree cards derive position from their topmost member).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -756,6 +760,7 @@ pub enum SidebarOrderScope {
     Dirs,
     Browsers,
     Dir,
+    Flat,
     All,
 }
 

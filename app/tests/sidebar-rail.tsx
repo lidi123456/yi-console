@@ -9,7 +9,7 @@ import { QuotaDialogHost, SessionTriageBar, openQuotaDialog } from '../src/homeQ
 import { dropHostBots, refreshBots } from '../src/bots';
 import { setLangPref, useLang } from '../src/i18n';
 import { markSeen, markUnread, seedSideChatBaseline } from '../src/overview';
-import { navigate, replaceView, setState, useStore, type HostEntry } from '../src/store';
+import { getState, navigate, refreshSessions, refreshSidebarOrder, replaceView, setState, useStore, type HostEntry } from '../src/store';
 import { EMPTY_SIDEBAR_ORDER, applyOptimisticScopeOrder, normalizeSidebarOrder } from '../src/sidebarOrder';
 import { setTheme } from '../src/theme';
 import type { SessionInfo, SidebarOrder, SidebarOrderSetParams, ToolInfo, Usage } from '../src/types';
@@ -20,6 +20,8 @@ setTheme(q.get('theme') === 'light' ? 'light' : 'dark');
 setLangPref(q.get('lang') === 'en' ? 'en' : 'zh');
 localStorage.removeItem('side-drawer-collapsed');
 localStorage.removeItem('rail-last-host-session');
+localStorage.removeItem('side-prefs');
+localStorage.removeItem('sidebar-order-flat-local');
 
 const NOW = Date.now();
 const ZERO_USAGE: Usage = {
@@ -232,6 +234,8 @@ class FixtureSocket {
           });
           return;
         }
+      } else if (method === 'session.list') {
+        result = getState().sessions[hostId] ?? initialSessions[hostId] ?? [];
       } else if (method === 'sidebar.order.get') {
         result = mockSidebarOrders[hostId] ?? EMPTY_SIDEBAR_ORDER;
       } else if (method === 'sidebar.order.set') {
@@ -263,7 +267,7 @@ class FixtureSocket {
             [hostId]: (s.sessions[hostId] ?? []).map((x) => (x.id === sid ? { ...x, pinned } : x)),
           },
         }));
-        if (!pinned && mockSidebarOrders[hostId]) {
+        if (!pinned && mockSidebarOrders[hostId] && mockSidebarOrders[hostId].pinned.includes(sid)) {
           const cur = mockSidebarOrders[hostId];
           mockSidebarOrders[hostId] = { ...cur, rev: cur.rev + 1, pinned: cur.pinned.filter((x) => x !== sid) };
         }
@@ -295,6 +299,8 @@ if (coldStart) {
     hosts,
     sessions: initialSessions,
   });
+  void refreshSessions('local');
+  void refreshSidebarOrder('local');
   navigate({ kind: 'home' });
 }
 
@@ -305,6 +311,9 @@ Object.assign(window, {
     setState,
     navigate,
     replaceView,
+    refreshSessions,
+    refreshSidebarOrder,
+    getMockSidebarOrder: (hostId: string) => mockSidebarOrders[hostId] ?? EMPTY_SIDEBAR_ORDER,
     openQuotaDialog,
     markUnread,
     markSeen,

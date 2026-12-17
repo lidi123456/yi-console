@@ -903,6 +903,11 @@ body.resizing .side-resizer::after {
   color: var(--text);
 }
 
+.host-act.active {
+  background: var(--accent-soft, var(--side-active));
+  color: var(--accent);
+}
+
 .host-connect {
   flex: none;
   height: 22px;

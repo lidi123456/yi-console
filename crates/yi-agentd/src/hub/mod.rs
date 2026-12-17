@@ -3727,11 +3727,26 @@ impl Hub {
                     }
                 }
             }
+            SidebarOrderScope::Flat => {
+                if params.reset {
+                    cur.flat.clear();
+                } else {
+                    let ids = params.ids.ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "sidebar.invalidOrderPayload",
+                            "Missing ids for flat sidebar order update",
+                        )
+                    })?;
+                    cur.flat = dedup(ids);
+                }
+            }
             SidebarOrderScope::All => {
                 if params.reset {
                     cur.pinned.clear();
                     cur.dirs.clear();
                     cur.browsers.clear();
+                    cur.flat.clear();
                     cur.groups.clear();
                 } else {
                     let incoming = params.order.ok_or_else(|| {
@@ -3744,6 +3759,7 @@ impl Hub {
                     cur.pinned = dedup(incoming.pinned);
                     cur.dirs = dedup_dirs(incoming.dirs);
                     cur.browsers = dedup(incoming.browsers);
+                    cur.flat = dedup(incoming.flat);
                     cur.groups.clear();
                     for (raw_dir, ids) in incoming.groups {
                         let key = norm_dir_key(&raw_dir);
@@ -3760,7 +3776,8 @@ impl Hub {
         }
 
         // Lazily prune deleted sessions and empty directories while preserving pinned sessions
-        // inside their original `groups[dir]` and `browsers` lists so unpinning restores their slot.
+        // inside their original `groups[dir]`, `browsers`, and `flat` lists so unpinning restores their slot.
+        let mut live_all: HashSet<String> = HashSet::new();
         let mut live_pinned: HashSet<String> = HashSet::new();
         let mut live_browsers: HashSet<String> = HashSet::new();
         let mut live_dir_by_sid: HashMap<String, String> = HashMap::new();
@@ -3776,6 +3793,7 @@ impl Hub {
                 {
                     continue;
                 }
+                live_all.insert(info.id.clone());
                 if info.pinned {
                     live_pinned.insert(info.id.clone());
                 }
@@ -3792,6 +3810,7 @@ impl Hub {
         }
         cur.pinned.retain(|id| live_pinned.contains(id));
         cur.browsers.retain(|id| live_browsers.contains(id));
+        cur.flat.retain(|id| live_all.contains(id));
         cur.dirs.retain(|d| live_dirs.contains(d));
         cur.groups.retain(|dir, ids| {
             if !live_dirs.contains(dir) {

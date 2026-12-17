@@ -13,6 +13,7 @@ export const EMPTY_SIDEBAR_ORDER: SidebarOrder = {
   pinned: [],
   dirs: [],
   browsers: [],
+  flat: [],
   groups: {},
 };
 
@@ -27,7 +28,7 @@ export function normDirKey(p: string): string {
 /** Normalize a raw or partial SidebarOrder payload into a clean immutable snapshot. */
 export function normalizeSidebarOrder(raw: Partial<SidebarOrder> | null | undefined): SidebarOrder {
   if (!raw || typeof raw !== 'object') {
-    return { rev: 0, pinned: [], dirs: [], browsers: [], groups: {} };
+    return { rev: 0, pinned: [], dirs: [], browsers: [], flat: [], groups: {} };
   }
   const dedup = (arr: unknown): string[] => {
     if (!Array.isArray(arr)) return [];
@@ -69,6 +70,7 @@ export function normalizeSidebarOrder(raw: Partial<SidebarOrder> | null | undefi
     pinned: dedup(raw.pinned),
     dirs: dedupDirs(raw.dirs),
     browsers: dedup(raw.browsers),
+    flat: dedup(raw.flat),
     groups,
   };
 }
@@ -79,6 +81,7 @@ export function isSidebarOrderEmpty(order: SidebarOrder | null | undefined): boo
     order.pinned.length === 0 &&
     order.dirs.length === 0 &&
     order.browsers.length === 0 &&
+    order.flat.length === 0 &&
     Object.keys(order.groups).length === 0
   );
 }
@@ -95,6 +98,14 @@ export function compareCreatedDesc(
   b: Pick<SessionInfo, 'id' | 'createdAt'>,
 ): number {
   return b.createdAt - a.createdAt || a.id.localeCompare(b.id);
+}
+
+/** Recent-activity descending comparator (most recently active on top, deterministic tie-breaker). */
+export function compareRecentDesc(
+  a: Pick<SessionInfo, 'id' | 'updatedAt' | 'createdAt'>,
+  b: Pick<SessionInfo, 'id' | 'updatedAt' | 'createdAt'>,
+): number {
+  return b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.id.localeCompare(b.id);
 }
 
 /**
@@ -214,6 +225,81 @@ export function buildOrderedDirGroups(
   });
 
   return groups;
+}
+
+/**
+ * Group visible unpinned non-browser sessions by normalized workspace directory in dynamic recent-activity order:
+ * directories are ordered by `max(updatedAt) DESC` and sessions inside each directory by `updatedAt DESC`.
+ */
+export function buildRecentDirGroups(visibleNonBrowserUnpinned: readonly SessionInfo[]): OrderedDirGroup[] {
+  const sorted = [...visibleNonBrowserUnpinned].sort(compareRecentDesc);
+  const byDir = new Map<string, { cwd: string; minCreated: number; list: SessionInfo[] }>();
+  for (const s of sorted) {
+    const rawDir = sessionProjectDir(s);
+    const key = normDirKey(rawDir);
+    if (!key) continue;
+    let bucket = byDir.get(key);
+    if (!bucket) {
+      bucket = { cwd: rawDir, minCreated: s.createdAt, list: [] };
+      byDir.set(key, bucket);
+    } else if (s.createdAt < bucket.minCreated) {
+      bucket.minCreated = s.createdAt;
+    }
+    bucket.list.push(s);
+  }
+  const out: OrderedDirGroup[] = [];
+  for (const [dirKey, { cwd, minCreated, list }] of byDir.entries()) {
+    out.push({
+      dirKey,
+      cwd,
+      dirCreatedAt: minCreated,
+      list,
+      fullIds: list.map((s) => s.id),
+    });
+  }
+  return out;
+}
+
+/**
+ * Freeze the current recent-activity visual order across all scopes into an initial `SidebarOrder` snapshot.
+ * Used when switching from Recent Activity to Fixed Order for the first time so lists never jump unexpectedly.
+ */
+export function buildRecentOrderSnapshot(allSessions: readonly SessionInfo[]): SidebarOrder {
+  const recentSorted = allSessions.filter(isHostSession).sort(compareRecentDesc);
+  const pinned: string[] = [];
+  const browsers: string[] = [];
+  const flat: string[] = [];
+  const groups: Record<string, string[]> = {};
+  const unpinnedDirs: string[] = [];
+  const unpinnedDirSet = new Set<string>();
+  const pinnedOnlyDirs: string[] = [];
+  const pinnedOnlyDirSet = new Set<string>();
+
+  for (const s of recentSorted) {
+    flat.push(s.id);
+    if (s.pinned) pinned.push(s.id);
+    if (s.tool === 'browser') {
+      browsers.push(s.id);
+      continue;
+    }
+    const dirKey = normDirKey(sessionProjectDir(s));
+    if (!dirKey) continue;
+    let bucket = groups[dirKey];
+    if (!bucket) groups[dirKey] = bucket = [];
+    bucket.push(s.id);
+    if (!s.pinned) {
+      if (!unpinnedDirSet.has(dirKey)) {
+        unpinnedDirSet.add(dirKey);
+        unpinnedDirs.push(dirKey);
+      }
+    } else if (!pinnedOnlyDirSet.has(dirKey)) {
+      pinnedOnlyDirSet.add(dirKey);
+      pinnedOnlyDirs.push(dirKey);
+    }
+  }
+
+  const dirs = [...unpinnedDirs, ...pinnedOnlyDirs.filter((d) => !unpinnedDirSet.has(d))];
+  return { rev: 0, pinned, dirs, browsers, flat, groups };
 }
 
 /** Full canonical list of all directory keys on a host (including directories whose sessions are all pinned/filtered). */
@@ -436,6 +522,7 @@ export function applyOptimisticScopeOrder(
     pinned: [...base.pinned],
     dirs: [...base.dirs],
     browsers: [...base.browsers],
+    flat: [...base.flat],
     groups: { ...base.groups },
   };
   switch (params.scope) {
@@ -447,6 +534,9 @@ export function applyOptimisticScopeOrder(
       break;
     case 'browsers':
       next.browsers = params.reset ? [] : [...(params.ids ?? [])];
+      break;
+    case 'flat':
+      next.flat = params.reset ? [] : [...(params.ids ?? [])];
       break;
     case 'dir': {
       const k = normDirKey(params.dir ?? '');
@@ -464,17 +554,25 @@ export function applyOptimisticScopeOrder(
         next.pinned = [];
         next.dirs = [];
         next.browsers = [];
+        next.flat = [];
         next.groups = {};
       } else if (params.order) {
         const merged = normalizeSidebarOrder(params.order);
         next.pinned = merged.pinned;
         next.dirs = merged.dirs;
         next.browsers = merged.browsers;
+        next.flat = merged.flat;
         next.groups = merged.groups;
       }
       break;
   }
   return next;
+}
+
+export interface LocalFlatOrderRecord {
+  ids: string[];
+  /** Server `rev` observed when this local flat order was written (used to distinguish reloads from remote resets). */
+  baseRev?: number;
 }
 
 export interface SidebarOrderSyncDeps {
@@ -485,10 +583,27 @@ export interface SidebarOrderSyncDeps {
   readLocal: (hostId: string) => SidebarOrder | null;
   writeLocal: (hostId: string, order: SidebarOrder) => void;
   clearLocal: (hostId: string) => void;
+  /** Optional device-local fallback for `flat` order when connected to an older daemon that supports `sidebar.order.*` without `flat`. */
+  readLocalFlat?: (hostId: string) => LocalFlatOrderRecord | string[] | null;
+  writeLocalFlat?: (hostId: string, record: LocalFlatOrderRecord) => void;
+  clearLocalFlat?: (hostId: string) => void;
   isUnknownMethod: (err: unknown) => boolean;
+  isUnsupportedFlatScope?: (err: unknown) => boolean;
   isConflict: (err: unknown) => boolean;
   onConflict: (err: unknown) => void;
   onError: (err: unknown) => void;
+}
+
+export function isUnsupportedFlatScopeError(err: unknown): boolean {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : typeof err === 'object' && err !== null && 'message' in err
+          ? String((err as { message?: unknown }).message ?? '')
+          : '';
+  return /unknown variant\s+[`'"]?flat[`'"]?/i.test(raw);
 }
 
 export interface SidebarOrderSyncController {
@@ -496,6 +611,7 @@ export interface SidebarOrderSyncController {
   update: (hostId: string, params: Omit<SidebarOrderSetParams, 'expectedRev'>) => Promise<boolean>;
   onNotification: (hostId: string, raw: Partial<SidebarOrder> | null | undefined) => void;
   onDisconnect: (hostId: string) => void;
+  hasLoaded: (hostId: string) => boolean;
 }
 
 /**
@@ -504,10 +620,13 @@ export interface SidebarOrderSyncController {
  *   so external `sidebar.orderUpdated` or concurrent refreshes never overwrite `expectedRev` while local writes are queued.
  * - Guards non-forced refreshes against out-of-order stale responses via `refreshGen` + monotonic `observedRev`.
  * - Caches the latest confirmed server snapshot (`confirmedOrder`) to roll back optimistic UI cleanly even if offline.
+ * - Gracefully degrades `flat` scope to local storage when connected to older daemons that have `sidebar.order.*` without `flat`.
  * - Returns `Promise<boolean>` from `update()` so callers only toast success when a write genuinely persisted.
  */
 export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrderSyncController {
   const legacy = new Set<string>();
+  const legacyFlat = new Set<string>();
+  const loaded = new Set<string>();
   const confirmedOrder = new Map<string, SidebarOrder>();
   const observedRev = new Map<string, number>();
   const writeBaseRev = new Map<string, number>();
@@ -515,6 +634,63 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
   const epoch = new Map<string, number>();
   const refreshGen = new Map<string, number>();
   const queue = new Map<string, Promise<void>>();
+
+  const checkUnsupportedFlatScope = deps.isUnsupportedFlatScope ?? isUnsupportedFlatScopeError;
+
+  const normalizeFlatIds = (ids: readonly string[] | null | undefined): string[] =>
+    normalizeSidebarOrder({ flat: ids ? [...ids] : [] }).flat;
+
+  const hasNonFlatEntries = (o: SidebarOrder): boolean =>
+    o.pinned.length > 0 || o.dirs.length > 0 || o.browsers.length > 0 || Object.keys(o.groups).length > 0;
+
+  const parseLocalFlat = (raw: LocalFlatOrderRecord | string[] | null | undefined): LocalFlatOrderRecord | null => {
+    if (!raw) return null;
+    if (Array.isArray(raw)) {
+      const ids = normalizeFlatIds(raw);
+      return ids.length > 0 ? { ids } : null;
+    }
+    if (typeof raw === 'object' && Array.isArray(raw.ids)) {
+      const ids = normalizeFlatIds(raw.ids);
+      if (ids.length === 0) return null;
+      const baseRev =
+        typeof raw.baseRev === 'number' && Number.isFinite(raw.baseRev) && raw.baseRev >= 0
+          ? Math.floor(raw.baseRev)
+          : undefined;
+      return baseRev !== undefined ? { ids, baseRev } : { ids };
+    }
+    return null;
+  };
+
+  const saveLocalFlat = (hostId: string, ids: string[], baseRev: number) => {
+    if (ids.length === 0) deps.clearLocalFlat?.(hostId);
+    else deps.writeLocalFlat?.(hostId, { ids, baseRev: Math.max(0, Math.floor(baseRev)) });
+  };
+
+  const mergeFlatFallback = (
+    hostId: string,
+    order: SidebarOrder,
+    opts?: { prevObs?: number; checkServerReset?: boolean },
+  ): SidebarOrder => {
+    if (order.flat.length > 0) {
+      legacyFlat.delete(hostId);
+      deps.clearLocalFlat?.(hostId);
+      return order;
+    }
+    const localFlat = parseLocalFlat(deps.readLocalFlat?.(hostId));
+    if (!localFlat) return order;
+    const prevObs = opts?.prevObs ?? -1;
+    const serverResetAfterSave =
+      (opts?.checkServerReset ?? true) &&
+      order.rev > 0 &&
+      isSidebarOrderEmpty(order) &&
+      ((prevObs >= 0 && order.rev > prevObs) ||
+        (localFlat.baseRev !== undefined && order.rev > localFlat.baseRev));
+    if (serverResetAfterSave) {
+      deps.clearLocalFlat?.(hostId);
+      return order;
+    }
+    return { ...order, flat: localFlat.ids };
+  };
 
   const bumpRefreshGen = (hostId: string): number => {
     const next = (refreshGen.get(hostId) ?? 0) + 1;
@@ -540,6 +716,11 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
               expectedRev: 0,
             });
             server = normalizeSidebarOrder(migrated);
+            if (local.flat.length > 0 && server.flat.length === 0 && hasNonFlatEntries(server)) {
+              legacyFlat.add(hostId);
+              saveLocalFlat(hostId, local.flat, server.rev);
+              server = { ...server, flat: local.flat };
+            }
             deps.clearLocal(hostId);
           } catch (err) {
             if (deps.isConflict(err)) {
@@ -551,14 +732,16 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
         }
       }
 
+      const prevObs = observedRev.get(hostId) ?? -1;
       if (!forceApply) {
         if (refreshGen.get(hostId) !== myGen) return true;
-        const prevObs = observedRev.get(hostId) ?? -1;
         if (server.rev < prevObs) return true;
       }
 
+      server = mergeFlatFallback(hostId, server, { prevObs });
       observedRev.set(hostId, server.rev);
       confirmedOrder.set(hostId, server);
+      loaded.add(hostId);
       if (forceApply || (pending.get(hostId) ?? 0) === 0) {
         deps.setUiOrder(hostId, server);
       }
@@ -566,6 +749,7 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
     } catch (err) {
       if (deps.isUnknownMethod(err)) {
         legacy.add(hostId);
+        loaded.add(hostId);
         const local = deps.readLocal(hostId) ?? EMPTY_SIDEBAR_ORDER;
         confirmedOrder.set(hostId, local);
         if (forceApply || (pending.get(hostId) ?? 0) === 0) {
@@ -583,9 +767,26 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
     deps.setUiOrder(hostId, optimistic);
 
     if (legacy.has(hostId)) {
-      if (isSidebarOrderEmpty(optimistic)) deps.clearLocal(hostId);
-      else deps.writeLocal(hostId, optimistic);
-      confirmedOrder.set(hostId, optimistic);
+      const nextLocal: SidebarOrder = {
+        ...optimistic,
+        rev: Math.max(prevUi.rev, confirmedOrder.get(hostId)?.rev ?? 0) + 1,
+      };
+      if (isSidebarOrderEmpty(nextLocal)) {
+        deps.clearLocal(hostId);
+        deps.clearLocalFlat?.(hostId);
+      } else {
+        deps.writeLocal(hostId, nextLocal);
+      }
+      confirmedOrder.set(hostId, nextLocal);
+      deps.setUiOrder(hostId, nextLocal);
+      return Promise.resolve(true);
+    }
+
+    if (params.scope === 'flat' && legacyFlat.has(hostId)) {
+      const nextFlat = params.reset ? [] : normalizeFlatIds(params.ids);
+      const baseConfirmed = confirmedOrder.get(hostId) ?? prevUi;
+      saveLocalFlat(hostId, nextFlat, observedRev.get(hostId) ?? baseConfirmed.rev);
+      confirmedOrder.set(hostId, { ...baseConfirmed, flat: nextFlat });
       return Promise.resolve(true);
     }
 
@@ -614,7 +815,29 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
             ...params,
             expectedRev,
           });
-          const norm = normalizeSidebarOrder(saved);
+          let norm = normalizeSidebarOrder(saved);
+          if (
+            params.scope === 'all' &&
+            !params.reset &&
+            (params.order?.flat?.length ?? 0) > 0 &&
+            norm.flat.length === 0 &&
+            hasNonFlatEntries(norm)
+          ) {
+            // Older daemon accepted `scope: 'all'` but stripped the unknown `flat` field — degrade `flat` locally.
+            const keptFlat = normalizeFlatIds(params.order?.flat);
+            legacyFlat.add(hostId);
+            saveLocalFlat(hostId, keptFlat, norm.rev);
+            norm = { ...norm, flat: keptFlat };
+          } else if (params.scope === 'all' && params.reset) {
+            deps.clearLocalFlat?.(hostId);
+          } else {
+            // Non-`all` mutations (e.g. resetting one directory) never reset `flat`; keep local fallback aligned with the new rev.
+            const wasEmptyServer = norm.flat.length === 0 && isSidebarOrderEmpty(norm);
+            norm = mergeFlatFallback(hostId, norm, { checkServerReset: false });
+            if (wasEmptyServer && norm.flat.length > 0) {
+              saveLocalFlat(hostId, norm.flat, norm.rev);
+            }
+          }
           if ((epoch.get(hostId) ?? 0) === myEpoch) {
             writeBaseRev.set(hostId, norm.rev);
           }
@@ -632,9 +855,32 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
           if (deps.isUnknownMethod(err)) {
             legacy.add(hostId);
             const cur = deps.getUiOrder(hostId) ?? optimistic;
-            if (isSidebarOrderEmpty(cur)) deps.clearLocal(hostId);
-            else deps.writeLocal(hostId, cur);
-            confirmedOrder.set(hostId, cur);
+            const nextLocal: SidebarOrder = {
+              ...cur,
+              rev: Math.max(cur.rev, confirmedOrder.get(hostId)?.rev ?? 0) + 1,
+            };
+            if (isSidebarOrderEmpty(nextLocal)) {
+              deps.clearLocal(hostId);
+              deps.clearLocalFlat?.(hostId);
+            } else {
+              deps.writeLocal(hostId, nextLocal);
+            }
+            confirmedOrder.set(hostId, nextLocal);
+            deps.setUiOrder(hostId, nextLocal);
+            persisted = true;
+            return;
+          }
+          if (params.scope === 'flat' && checkUnsupportedFlatScope(err)) {
+            // Older daemon supports `sidebar.order.set` without `SidebarOrderScope::Flat` — degrade `flat` locally.
+            legacyFlat.add(hostId);
+            const nextFlat = params.reset ? [] : normalizeFlatIds(params.ids);
+            const baseConfirmed = confirmedOrder.get(hostId) ?? prevUi;
+            saveLocalFlat(hostId, nextFlat, observedRev.get(hostId) ?? baseConfirmed.rev);
+            const mergedConfirmed: SidebarOrder = { ...baseConfirmed, flat: nextFlat };
+            confirmedOrder.set(hostId, mergedConfirmed);
+            if ((pending.get(hostId) ?? 1) <= 1) {
+              deps.setUiOrder(hostId, mergedConfirmed);
+            }
             persisted = true;
             return;
           }
@@ -667,9 +913,11 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
 
   const onNotification = (hostId: string, raw: Partial<SidebarOrder> | null | undefined) => {
     legacy.delete(hostId);
-    const next = normalizeSidebarOrder(raw);
+    loaded.add(hostId);
     const prevObs = observedRev.get(hostId) ?? -1;
+    let next = normalizeSidebarOrder(raw);
     if (next.rev < prevObs) return;
+    next = mergeFlatFallback(hostId, next, { prevObs });
     observedRev.set(hostId, next.rev);
     confirmedOrder.set(hostId, next);
     bumpRefreshGen(hostId);
@@ -680,6 +928,8 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
 
   const onDisconnect = (hostId: string) => {
     legacy.delete(hostId);
+    legacyFlat.delete(hostId);
+    loaded.delete(hostId);
     observedRev.delete(hostId);
     writeBaseRev.delete(hostId);
     bumpRefreshGen(hostId);
@@ -689,5 +939,7 @@ export function createSidebarOrderSync(deps: SidebarOrderSyncDeps): SidebarOrder
     }
   };
 
-  return { refresh, update, onNotification, onDisconnect };
+  const hasLoaded = (hostId: string) => loaded.has(hostId);
+
+  return { refresh, update, onNotification, onDisconnect, hasLoaded };
 }

@@ -496,35 +496,149 @@ try {
         .locator('.dir-group', { hasText: 'yi-console' })
         .locator('.session-row .session-title')
         .allTextContents();
+    const openViewSortMenu = async () => {
+      await ord.locator('.scope-acts button[title*="列表与排序"]').click();
+      await ord.waitForSelector('.ctx-menu');
+    };
 
-    // Default dir order uses min(createdAt) DESC: yi-console (min NOW-800s) before api-gateway (min NOW-3600s)
-    // Default session order in yi-console uses createdAt DESC: wt-group [Sidebar rail redesign (NOW-400s), CSS token dark parity audit (NOW-800s)] before Fix WebSocket reconnect (NOW-600s)
-    assert.deepEqual(await getDirNames(), ['yi-console', 'api-gateway'], 'default dir order follows min(createdAt) DESC');
+    // Default mode is By Directory + Recent Activity (exact pre-upgrade behavior; zero dragging).
+    assert.deepEqual(await getDirNames(), ['yi-console', 'api-gateway'], 'default dir order follows max(updatedAt) DESC');
     assert.deepEqual(
       await getYiItems(),
       ['Sidebar rail redesign', 'CSS token dark parity audit', 'Fix WebSocket reconnect'],
-      'default session order follows createdAt DESC with wt-group at topmost member',
+      'default session order follows updatedAt DESC with wt-group at topmost member',
+    );
+    assert.equal(
+      await ord.locator('.dir-group .session-row').first().getAttribute('draggable'),
+      null,
+      'recent-activity mode disables row dragging by default',
+    );
+    assert.equal(
+      await ord.locator('.dir-group .project-toggle').first().getAttribute('draggable'),
+      null,
+      'recent-activity mode disables directory dragging by default',
     );
 
-    // Activity spike on api-gateway and Fix WebSocket reconnect must NOT move directories or sessions in project layout
+    // Activity spike in Recent Activity mode dynamically moves active directory & session to the top.
     await ord.evaluate(() => {
       const t = window.__RAIL_TEST__;
-      const bump = Date.now() + 50_000;
+      const base = Date.now();
       t.setState({
         sessions: {
           ...t.sessions,
-          local: t.sessions.local.map((s) =>
-            s.id === 'l-idle' || s.id === 'l-attn' ? { ...s, updatedAt: bump } : s,
-          ),
+          local: t.sessions.local.map((s) => {
+            if (s.id === 'l-idle') return { ...s, updatedAt: base + 50_000 };
+            if (s.id === 'l-attn') return { ...s, updatedAt: base + 40_000 };
+            return s;
+          }),
         },
       });
     });
     await ord.waitForTimeout(150);
-    assert.deepEqual(await getDirNames(), ['yi-console', 'api-gateway'], 'activity update must not jump directory order');
+    assert.deepEqual(
+      await getDirNames(),
+      ['api-gateway', 'yi-console'],
+      'recent-activity mode moves newly active api-gateway directory to top',
+    );
     assert.deepEqual(
       await getYiItems(),
-      ['Sidebar rail redesign', 'CSS token dark parity audit', 'Fix WebSocket reconnect'],
-      'activity update must not jump session order in project layout',
+      ['Fix WebSocket reconnect', 'Sidebar rail redesign', 'CSS token dark parity audit'],
+      'recent-activity mode moves newly active session above wt-group',
+    );
+
+    // Pinned section also obeys Recent Activity mode (sorted by updatedAt DESC, non-draggable).
+    const yiDir = ord.locator('.dir-group', { hasText: 'yi-console' });
+    const apiDir = ord.locator('.dir-group', { hasText: 'api-gateway' });
+    await yiDir.locator('.session-row-wrap', { hasText: 'Fix WebSocket reconnect' }).hover();
+    await yiDir.locator('.session-row-wrap', { hasText: 'Fix WebSocket reconnect' }).locator('.row-act').first().click();
+    await ord.waitForTimeout(100);
+    await apiDir.locator('.session-row-wrap', { hasText: 'Rate limiter load tests' }).hover();
+    await apiDir.locator('.session-row-wrap', { hasText: 'Rate limiter load tests' }).locator('.row-act').first().click();
+    await ord.waitForTimeout(100);
+
+    const pinnedSec = ord.locator('.project', { hasText: '置顶' }).first();
+    const getPinnedTitles = async () =>
+      (await pinnedSec.locator('.session-row .session-title').allTextContents()).map((x) => x.split(' · ')[0].trim());
+    assert.deepEqual(
+      await getPinnedTitles(),
+      ['Rate limiter load tests', 'Fix WebSocket reconnect'],
+      'pinned section sorts by updatedAt DESC in recent-activity mode',
+    );
+    assert.equal(
+      await pinnedSec.locator('.session-row').first().getAttribute('draggable'),
+      null,
+      'pinned rows are non-draggable in recent-activity mode',
+    );
+    // Activity spike on Fix WebSocket reconnect reorders Pinned dynamically in recent-activity mode.
+    await ord.evaluate(() => {
+      const t = window.__RAIL_TEST__;
+      const bump = Date.now() + 80_000;
+      t.setState((prev) => ({
+        sessions: {
+          ...prev.sessions,
+          local: prev.sessions.local.map((s) => (s.id === 'l-attn' ? { ...s, updatedAt: bump } : s)),
+        },
+      }));
+    });
+    await ord.waitForTimeout(120);
+    assert.deepEqual(
+      await getPinnedTitles(),
+      ['Fix WebSocket reconnect', 'Rate limiter load tests'],
+      'pinned section dynamically updates on activity in recent-activity mode',
+    );
+
+    // Unpin both and make api-gateway newest so first switch to Fixed Order proves zero-jump snapshot freeze.
+    for (const title of ['Fix WebSocket reconnect', 'Rate limiter load tests']) {
+      const wrap = ord.locator('.session-row-wrap', { hasText: title }).first();
+      await wrap.hover();
+      await wrap.locator('.row-act.on').click();
+      await ord.waitForTimeout(80);
+    }
+    await ord.evaluate(() => {
+      const t = window.__RAIL_TEST__;
+      const bump = Date.now() + 90_000;
+      t.setState((prev) => ({
+        sessions: {
+          ...prev.sessions,
+          local: prev.sessions.local.map((s) => (s.id === 'l-idle' ? { ...s, updatedAt: bump } : s)),
+        },
+      }));
+    });
+    await ord.waitForTimeout(120);
+    assert.deepEqual(await getDirNames(), ['api-gateway', 'yi-console']);
+
+    // Switch to Fixed Order via View & Sort menu: initial snapshot freezes current recent order with zero jump!
+    await openViewSortMenu();
+    await ord.locator('.ctx-menu button', { hasText: '固定顺序（可拖拽）' }).click();
+    await ord.waitForTimeout(150);
+    assert.deepEqual(
+      await getDirNames(),
+      ['api-gateway', 'yi-console'],
+      'first switch to Fixed Order freezes current recent-activity directory order without jumping',
+    );
+    assert.deepEqual(
+      await getYiItems(),
+      ['Fix WebSocket reconnect', 'Sidebar rail redesign', 'CSS token dark parity audit'],
+      'first switch to Fixed Order freezes current recent-activity session order without jumping',
+    );
+
+    // Activity spike in Fixed Order must NOT move directories or sessions.
+    await ord.evaluate(() => {
+      const t = window.__RAIL_TEST__;
+      const bump = Date.now() + 200_000;
+      t.setState((prev) => ({
+        sessions: {
+          ...prev.sessions,
+          local: prev.sessions.local.map((s) => (s.id === 'l-rev' ? { ...s, updatedAt: bump } : s)),
+        },
+      }));
+    });
+    await ord.waitForTimeout(150);
+    assert.deepEqual(await getDirNames(), ['api-gateway', 'yi-console'], 'activity update must not jump directory order in Fixed Order');
+    assert.deepEqual(
+      await getYiItems(),
+      ['Fix WebSocket reconnect', 'Sidebar rail redesign', 'CSS token dark parity audit'],
+      'activity update must not jump session order in Fixed Order',
     );
 
     async function html5Drag(srcLocator, dstLocator, pos = 'before') {
@@ -554,21 +668,19 @@ try {
       await ord.waitForTimeout(120);
     }
 
-    // Drag Fix WebSocket reconnect directly before the worktree card inside yi-console (no grip handle)
-    const yiDir = ord.locator('.dir-group', { hasText: 'yi-console' });
-    const apiDir = ord.locator('.dir-group', { hasText: 'api-gateway' });
+    // Drag wt-group card before Fix WebSocket reconnect inside yi-console (no grip handle).
     await html5Drag(
+      yiDir.locator('.wt-group-toggle'),
       yiDir.locator('.session-row', { hasText: 'Fix WebSocket reconnect' }),
-      yiDir.locator('.wt-group'),
       'before',
     );
     assert.deepEqual(
       await getYiItems(),
-      ['Fix WebSocket reconnect', 'Sidebar rail redesign', 'CSS token dark parity audit'],
-      'dragging session row before wt-group reorders them inside directory',
+      ['Sidebar rail redesign', 'CSS token dark parity audit', 'Fix WebSocket reconnect'],
+      'dragging wt-group before session row reorders them inside directory',
     );
 
-    // Drag inside wt-group: swap CSS token dark parity audit before Sidebar rail redesign
+    // Drag inside wt-group: swap CSS token dark parity audit before Sidebar rail redesign.
     await html5Drag(
       yiDir.locator('.wt-group .session-row', { hasText: 'CSS token dark parity audit' }),
       yiDir.locator('.wt-group .session-row', { hasText: 'Sidebar rail redesign' }),
@@ -576,11 +688,11 @@ try {
     );
     assert.deepEqual(
       await getYiItems(),
-      ['Fix WebSocket reconnect', 'CSS token dark parity audit', 'Sidebar rail redesign'],
+      ['CSS token dark parity audit', 'Sidebar rail redesign', 'Fix WebSocket reconnect'],
       'dragging inside wt-group reorders branch members without moving card',
     );
 
-    // Cross-directory drag (yi-console session onto api-gateway session) must be rejected
+    // Cross-directory drag (yi-console session onto api-gateway session) must be rejected.
     await html5Drag(
       yiDir.locator('.session-row', { hasText: 'Fix WebSocket reconnect' }),
       apiDir.locator('.session-row', { hasText: 'Rate limiter load tests' }),
@@ -588,37 +700,72 @@ try {
     );
     assert.deepEqual(
       await getYiItems(),
-      ['Fix WebSocket reconnect', 'CSS token dark parity audit', 'Sidebar rail redesign'],
+      ['CSS token dark parity audit', 'Sidebar rail redesign', 'Fix WebSocket reconnect'],
       'cross-directory drop must be ignored and keep workspace order intact',
     );
 
-    // Drag directory header api-gateway before yi-console
-    await html5Drag(apiDir.locator('.project-toggle'), yiDir, 'before');
-    assert.deepEqual(await getDirNames(), ['api-gateway', 'yi-console'], 'dragging directory header reorders directories');
+    // Drag directory header yi-console before api-gateway.
+    await html5Drag(yiDir.locator('.project-toggle'), apiDir, 'before');
+    assert.deepEqual(await getDirNames(), ['yi-console', 'api-gateway'], 'dragging directory header reorders directories');
     await shot(ord, 'rail-11-custom-order-dark');
 
-    // Switch to Time (Recent) layout: unpinned rows must NOT be draggable, while Pinned rows remain draggable across views
+    // Pin two sessions and switch to Flat List while staying in Fixed Order: BOTH Pinned and Flat rows are draggable!
     await yiDir.locator('.session-row-wrap', { hasText: 'Fix WebSocket reconnect' }).hover();
     await yiDir.locator('.session-row-wrap', { hasText: 'Fix WebSocket reconnect' }).locator('.row-act').first().click();
     await ord.waitForTimeout(100);
     await apiDir.locator('.session-row-wrap', { hasText: 'Rate limiter load tests' }).hover();
     await apiDir.locator('.session-row-wrap', { hasText: 'Rate limiter load tests' }).locator('.row-act').first().click();
     await ord.waitForTimeout(100);
-    await ord.locator('.scope-acts button[title*="按时间"]').click();
+
+    await openViewSortMenu();
+    await ord.locator('.ctx-menu button', { hasText: '平铺列表' }).click();
     await ord.waitForTimeout(120);
     const pinnedRows = ord.locator('.project', { hasText: '置顶' }).first().locator('.session-row');
-    assert.equal(await pinnedRows.count(), 2, 'Pinned section shows both pinned sessions in time layout');
-    assert.equal(await pinnedRows.first().getAttribute('draggable'), 'true', 'Pinned rows remain draggable in time layout');
-    const recentRows = ord.locator('.project', { hasText: '最近' }).first().locator('.session-row');
-    assert.equal(await recentRows.first().getAttribute('draggable'), null, 'Unpinned rows in time layout must not be draggable');
+    assert.equal(await pinnedRows.count(), 2, 'Pinned section shows both pinned sessions in flat layout');
+    assert.equal(await pinnedRows.first().getAttribute('draggable'), 'true', 'Pinned rows are draggable in Fixed Order');
+    const flatRows = ord.locator('.project', { hasText: '全部会话' }).first().locator('.session-row');
+    assert.equal(await flatRows.first().getAttribute('draggable'), 'true', 'Flat unpinned rows are draggable in Fixed Order');
 
-    // Switch back to By Directory (Fixed) and reset all order via Host More menu
-    await ord.locator('.scope-acts button[title*="按目录"]').click();
+    // Drag flat unpinned rows to verify flat custom ordering.
+    const flatBefore = await flatRows.locator('.session-title').allTextContents();
+    await html5Drag(flatRows.nth(1), flatRows.nth(0), 'before');
+    assert.deepEqual(
+      await flatRows.locator('.session-title').allTextContents(),
+      [flatBefore[1], flatBefore[0]],
+      'dragging flat unpinned rows reorders them in Fixed Order',
+    );
+
+    // Switching to Recent Activity while in Flat layout disables dragging on BOTH Pinned and Flat rows.
+    await openViewSortMenu();
+    await ord.locator('.ctx-menu button', { hasText: '按最近活跃排序' }).click();
     await ord.waitForTimeout(120);
-    await ord.locator('.scope-acts button[title="更多"]').click();
+    assert.equal(await pinnedRows.first().getAttribute('draggable'), null, 'Pinned rows become non-draggable in recent-activity mode');
+    const recentRows = ord.locator('.project', { hasText: '最近' }).first().locator('.session-row');
+    assert.equal(await recentRows.first().getAttribute('draggable'), null, 'Flat rows become non-draggable in recent-activity mode');
+
+    // ri-3: Switch back to By Directory + Fixed Order and assert saved custom order is restored without re-snapshotting.
+    const revBeforeReturn = await ord.evaluate(() => window.__RAIL_TEST__.getMockSidebarOrder('local').rev);
+    await openViewSortMenu();
+    await ord.locator('.ctx-menu button', { hasText: '按目录分组' }).click();
+    await ord.waitForTimeout(100);
+    await openViewSortMenu();
+    await ord.locator('.ctx-menu button', { hasText: '固定顺序（可拖拽）' }).click();
+    await ord.waitForTimeout(120);
+    assert.deepEqual(
+      await getYiItems(),
+      ['CSS token dark parity audit', 'Sidebar rail redesign'],
+      'ri-3: switching back to Fixed Order restores manually dragged session order',
+    );
+    assert.equal(
+      await ord.evaluate(() => window.__RAIL_TEST__.getMockSidebarOrder('local').rev),
+      revBeforeReturn,
+      'ri-3: switching back to Fixed Order must not re-snapshot or mutate daemon rev',
+    );
+
+    // Reset all order via View & Sort menu, then unpin both so directories show creation order cleanly.
+    await openViewSortMenu();
     await ord.locator('.ctx-menu button', { hasText: '恢复按创建时间排序' }).click();
     await ord.waitForTimeout(150);
-    // Unpin both so directories show all sessions cleanly in reset creation order
     for (const title of ['Fix WebSocket reconnect', 'Rate limiter load tests']) {
       const wrap = ord.locator('.session-row-wrap', { hasText: title }).first();
       await wrap.hover();
@@ -630,6 +777,37 @@ try {
       await getYiItems(),
       ['Sidebar rail redesign', 'CSS token dark parity audit', 'Fix WebSocket reconnect'],
       'reset restores session creation order',
+    );
+
+    // ri-1: After an explicit reset (rev > 0, empty), toggling Recent -> Fixed must NOT re-snapshot or overwrite the reset!
+    const revAfterReset = await ord.evaluate(() => window.__RAIL_TEST__.getMockSidebarOrder('local').rev);
+    assert.ok(revAfterReset > 0, 'explicit reset bumps daemon rev above 0');
+    await ord.evaluate(() => {
+      const t = window.__RAIL_TEST__;
+      const bump = Date.now() + 300_000;
+      t.setState((prev) => ({
+        sessions: {
+          ...prev.sessions,
+          local: prev.sessions.local.map((s) => (s.id === 'l-idle' ? { ...s, updatedAt: bump } : s)),
+        },
+      }));
+    });
+    await openViewSortMenu();
+    await ord.locator('.ctx-menu button', { hasText: '按最近活跃排序' }).click();
+    await ord.waitForTimeout(120);
+    assert.deepEqual(await getDirNames(), ['api-gateway', 'yi-console'], 'recent mode shows active api-gateway first');
+    await openViewSortMenu();
+    await ord.locator('.ctx-menu button', { hasText: '固定顺序（可拖拽）' }).click();
+    await ord.waitForTimeout(150);
+    assert.deepEqual(
+      await getDirNames(),
+      ['yi-console', 'api-gateway'],
+      'ri-1: toggling Recent -> Fixed after explicit reset keeps creation order without re-snapshotting',
+    );
+    assert.equal(
+      await ord.evaluate(() => window.__RAIL_TEST__.getMockSidebarOrder('local').rev),
+      revAfterReset,
+      'ri-1: toggling Recent -> Fixed after explicit reset must not write a new snapshot rev',
     );
 
     // ri-6: draggable sidebar elements use non-<button> role="button" containers with -webkit-user-drag for Firefox/WebKit compatibility
@@ -644,7 +822,7 @@ try {
       }));
     assert.equal(rowTagAndDrag.tag, 'DIV', 'ri-6: draggable session row must not be a native <button>');
     assert.equal(rowTagAndDrag.role, 'button', 'ri-6: draggable session row keeps button accessibility role');
-    assert.equal(rowTagAndDrag.draggable, 'true', 'ri-6: connected session row is draggable');
+    assert.equal(rowTagAndDrag.draggable, 'true', 'ri-6: connected session row is draggable in Fixed Order');
     assert.equal(rowTagAndDrag.webkitDrag, 'element', 'ri-6: draggable session row sets -webkit-user-drag: element');
 
     const dirTag = await yiDir.locator('.project-toggle').evaluate((el) => el.tagName);

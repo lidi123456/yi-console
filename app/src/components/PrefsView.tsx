@@ -17,7 +17,7 @@ import { setTermPrefs, useTermPrefs, type TermScheme } from './TerminalView';
 import { historyTail, setHistoryTail, TAIL_OPTIONS } from '../store';
 import { HandoffCard } from './HandoffCard';
 import { UpdateSection } from './AppUpdate';
-import { setSidePrefs, STALE_OPTIONS, useSidePrefs, type SideLayout } from './Sidebar';
+import { setSidePrefs, setSideSort, STALE_OPTIONS, useSidePrefs, type SideLayout, type SideSort } from './Sidebar';
 import { Icon } from './Icon';
 import { setTheme, useTheme, type Theme } from '../theme';
 import { canZoom, CHAT_SIZES, EDITOR_SIZES, setFontPrefs, useFontPrefs, zoomFactor, ZOOM_MAX, ZOOM_MIN } from '../fontPrefs';
@@ -304,6 +304,23 @@ function SidebarCard() {
             ] as [SideLayout, string][]
           ).map(([k, l]) => (
             <button key={k} className={p.layout === k ? 'active' : ''} onClick={() => setSidePrefs({ layout: k })}>
+              {l}
+            </button>
+          ))}
+        </div>
+      </PrefRow>
+      <PrefRow
+        title={tx('sortOrder')}
+        desc={p.sort === 'custom' ? tx('sortByFixedDesc') : tx('sortByRecentDesc')}
+      >
+        <div className="seg">
+          {(
+            [
+              ['recent', tx('sortByRecent')],
+              ['custom', tx('sortByFixed')],
+            ] as [SideSort, string][]
+          ).map(([k, l]) => (
+            <button key={k} className={p.sort === k ? 'active' : ''} onClick={() => setSideSort(k)}>
               {l}
             </button>
           ))}
