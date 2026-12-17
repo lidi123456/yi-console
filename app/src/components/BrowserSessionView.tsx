@@ -620,7 +620,9 @@ export function BrowserSessionView({
   const [downloadsLoading, setDownloadsLoading] = useState(false);
   const [nativeDownloads, setNativeDownloads] = useState<BrowserDownload[]>(() => getNativeDownloads(key));
   const [unreadDownloads, setUnreadDownloads] = useState(() => getNativeUnread(key));
-  const seenCdpCompletedRef = useRef<Set<string> | null>(null);
+  const seenCdpLiveInitRef = useRef(false);
+  const seenCdpCompletedRef = useRef(new Set<string>());
+  const seenCdpStartedRef = useRef(new Set<string>());
 
   const handleDlOpenChange = useCallback(
     (next: boolean) => {
@@ -633,7 +635,7 @@ export function BrowserSessionView({
     },
     [key, setBmPopState],
   );
-  const { triggerAutoPop, cancelAutoPop } = useDownloadsAutoPop(handleDlOpenChange);
+  const { triggerAutoPop, cancelAutoPop } = useDownloadsAutoPop(handleDlOpenChange, dlPopOpen);
 
   useEffect(() => {
     pendingNativeImportRef.current = null;
@@ -647,22 +649,18 @@ export function BrowserSessionView({
     cancelAutoPop();
     setDlPopOpen(false);
     setBmPopState(null);
-    seenCdpCompletedRef.current = null;
+    seenCdpLiveInitRef.current = false;
+    seenCdpCompletedRef.current.clear();
+    seenCdpStartedRef.current.clear();
   }, [key, cancelAutoPop, setBmPopState]);
 
   useEffect(
     () =>
-      subscribeNativeDownloads(key, (list, done) => {
+      subscribeNativeDownloads(key, (list, ev) => {
         setNativeDownloads(list);
-        if (done?.ok) {
-          if (done.autoOpen) {
-            triggerAutoPop();
-          } else if (dlPopOpenRef.current) {
-            clearNativeUnread(key);
-          } else {
-            setUnreadDownloads((c) => c + 1);
-            clearNativeUnread(key);
-          }
+        if (ev?.autoOpen) {
+          if (dlPopOpenRef.current) clearNativeUnread(key);
+          triggerAutoPop();
         }
       }),
     [key, triggerAutoPop],
@@ -678,9 +676,6 @@ export function BrowserSessionView({
       });
       if (r.dir) setDownloadsDir(r.dir);
       const list = Array.isArray(r.downloads) ? r.downloads : [];
-      if (seenCdpCompletedRef.current === null) {
-        seenCdpCompletedRef.current = new Set(list.filter((d) => d.state === 'completed').map((d) => d.id));
-      }
       setDiskDownloads(list);
     } catch {
       // ignore background list failure
@@ -854,24 +849,33 @@ export function BrowserSessionView({
     schedulePersistTabs(mapped, curId);
   }, [effectiveEngine, cdpTabsReady, cdpStatus?.running, cdpStatus?.tabs, schedulePersistTabs]);
 
-  // Track newly completed CDP downloads for completion toasts, unread badge, and disk sync
+  // Track newly started / completed CDP downloads for auto-pop progress feedback and disk sync
   useEffect(() => {
     if (effectiveEngine !== 'cdp' || !cdpStatus) return;
     if (cdpStatus.downloadsDir) setDownloadsDir(cdpStatus.downloadsDir);
     const live = cdpStatus.downloads ?? [];
-    if (seenCdpCompletedRef.current === null) {
+    if (!seenCdpLiveInitRef.current) {
+      seenCdpLiveInitRef.current = true;
+      seenCdpStartedRef.current = new Set(live.filter((d) => d.state === 'inProgress').map((d) => d.id));
       seenCdpCompletedRef.current = new Set(live.filter((d) => d.state === 'completed').map((d) => d.id));
       return;
     }
+    let newlyStarted = 0;
     let newlyDone = 0;
     for (const d of live) {
+      if (d.state === 'inProgress' && !seenCdpStartedRef.current.has(d.id)) {
+        seenCdpStartedRef.current.add(d.id);
+        newlyStarted += 1;
+      }
       if (d.state === 'completed' && !seenCdpCompletedRef.current.has(d.id)) {
         seenCdpCompletedRef.current.add(d.id);
         newlyDone += 1;
       }
     }
-    if (newlyDone > 0) {
+    if (newlyStarted > 0 || newlyDone > 0) {
       triggerAutoPop();
+    }
+    if (newlyDone > 0) {
       void fetchDiskDownloads();
     }
   }, [effectiveEngine, cdpStatus, fetchDiskDownloads, triggerAutoPop]);

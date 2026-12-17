@@ -58,6 +58,7 @@ export type WebEvent = {
 };
 
 const handlers = new Map<string, (e: WebEvent) => void>();
+const relayoutListeners = new Set<() => void>();
 const webState = createNativeWebStateTracker();
 const labelDownloadKey = new Map<string, string>();
 /** Retains downloadKey per active downloadId even if the originating webview label is closed or evicted before downloadDone arrives. */
@@ -88,6 +89,19 @@ export function onNativeDownloadEvent(fn: (downloadKey: string, e: WebEvent) => 
   downloadListeners.add(fn);
   return () => {
     downloadListeners.delete(fn);
+  };
+}
+
+/** Trigger an immediate next-frame cutout/region sync on all live Windows NativeWeb instances when an overlay opens, moves, or closes. */
+export function notifyNativeWebOverlaysChanged(): void {
+  for (const fn of relayoutListeners) fn();
+}
+
+/** Subscribe to overlay relayout notifications (used internally by NativeWeb instances and E2E tests). */
+export function subscribeNativeWebOverlaysChanged(fn: () => void): () => void {
+  relayoutListeners.add(fn);
+  return () => {
+    relayoutListeners.delete(fn);
   };
 }
 
@@ -145,25 +159,39 @@ function painted(cs: CSSStyleDeclaration) {
 const OVERLAY_SEL =
   '.modal-bg, .ctx-scrim, .ctx-menu, .palette-scrim, .palette, .pop, .wp-pop, .cref-pop, .toasts, .upgrade-bg, .tb-status-pop, .acc-drawer, .nav-picker, .nav-peek, .bs-drawer.mobile-sheet, .dm-card, .dm-tray, [role="dialog"], [role="menu"], [role="listbox"]';
 
-function hasVisibleOverlay(el: HTMLElement, r: DOMRect): boolean {
+function rectsOverlap(a: { left: number; right: number; top: number; bottom: number }, b: { left: number; right: number; top: number; bottom: number }): boolean {
+  return a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom;
+}
+
+function pointInRect(b: { left: number; right: number; top: number; bottom: number }, x: number, y: number): boolean {
+  return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom;
+}
+
+function visibleOverlaysOver(el: HTMLElement, r: DOMRect): DOMRect[] {
   const els = document.querySelectorAll(OVERLAY_SEL);
+  const hits: DOMRect[] = [];
   for (let i = 0; i < els.length; i++) {
     const o = els[i];
     if (o === el || o.contains(el) || el.contains(o)) continue;
+    const cs = getComputedStyle(o);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
     const b = o.getBoundingClientRect();
     if (b.width <= 0 || b.height <= 0) continue;
-    if (b.right > r.left && b.left < r.right && b.bottom > r.top && b.top < r.bottom) return true;
+    if (rectsOverlap(b, r)) hits.push(b);
   }
-  return false;
+  return hits;
 }
 
 /**
- * What of the app lies over the placeholder: elementFromPoint on a grid, and for each hit the outermost
- * ancestor that paints something (so a transparent click-catching scrim, like the context menu's, doesn't count;
- * the menu inside it does). Rects are relative to the placeholder, in CSS px.
+ * What of the app lies over the placeholder: elementFromPoint on a grid (plus the intersection center of
+ * every visible overlay selector hit), and for each hit the outermost ancestor containing that hit point
+ * that paints something (so a transparent click-catching scrim doesn't count, and a painted toolbar bar
+ * sitting above the placeholder — even with subpixel DPI bleed — cannot swallow an overflowing dropdown).
+ * Rects are relative to the placeholder, in CSS px.
  */
-function coverOf(el: HTMLElement, r: DOMRect): Cover {
-  if (!hasVisibleOverlay(el, r)) {
+export function computeNativeWebCover(el: HTMLElement, r: DOMRect): Cover {
+  const overlays = visibleOverlaysOver(el, r);
+  if (overlays.length === 0) {
     let uncovered = true;
     for (const fx of [0.1, 0.5, 0.9]) {
       for (const fy of [0.1, 0.5, 0.9]) {
@@ -180,31 +208,58 @@ function coverOf(el: HTMLElement, r: DOMRect): Cover {
   const step = 28;
   const nx = Math.max(3, Math.min(40, Math.ceil(r.width / step)));
   const ny = Math.max(3, Math.min(40, Math.ceil(r.height / step)));
-  const seen = new Map<Element, Element | null>();
+  const paintedCache = new Map<Element, boolean>();
+  const rectCache = new Map<Element, DOMRect>();
   const roots = new Set<Element>();
+  const isPainted = (n: Element): boolean => {
+    let v = paintedCache.get(n);
+    if (v === undefined) {
+      v = painted(getComputedStyle(n));
+      paintedCache.set(n, v);
+    }
+    return v;
+  };
+  const rectOf = (n: Element): DOMRect => {
+    let b = rectCache.get(n);
+    if (!b) {
+      b = n.getBoundingClientRect();
+      rectCache.set(n, b);
+    }
+    return b;
+  };
+  const recordHit = (px: number, py: number) => {
+    const hit = document.elementFromPoint(px, py);
+    if (!hit || hit === el || el.contains(hit)) return;
+    let root: Element | null = null;
+    let top: Element | null = null;
+    for (let n: Element | null = hit; n && n !== document.body && !n.contains(el); n = n.parentElement) {
+      top = n;
+      if (isPainted(n) && pointInRect(rectOf(n), px, py)) {
+        root = n;
+      }
+    }
+    // Bare text or an image with no box of its own still shows; a lone transparent scrim doesn't
+    if (!root && top !== hit) root = hit;
+    if (root) roots.add(root);
+  };
+  for (const b of overlays) {
+    const x1 = Math.max(r.left, b.left);
+    const y1 = Math.max(r.top, b.top);
+    const x2 = Math.min(r.right, b.right);
+    const y2 = Math.min(r.bottom, b.bottom);
+    if (x2 > x1 && y2 > y1) {
+      recordHit((x1 + x2) / 2, (y1 + y2) / 2);
+    }
+  }
   for (let i = 0; i < nx; i++) {
     for (let j = 0; j < ny; j++) {
-      const hit = document.elementFromPoint(r.left + ((i + 0.5) * r.width) / nx, r.top + ((j + 0.5) * r.height) / ny);
-      if (!hit || hit === el || el.contains(hit)) continue;
-      let root = seen.get(hit);
-      if (root === undefined) {
-        root = null;
-        let top: Element | null = null;
-        for (let n: Element | null = hit; n && n !== document.body && !n.contains(el); n = n.parentElement) {
-          top = n;
-          if (painted(getComputedStyle(n))) root = n;
-        }
-        // Bare text or an image with no box of its own still shows; a lone transparent scrim doesn't
-        if (!root && top !== hit) root = hit;
-        seen.set(hit, root);
-      }
-      if (root) roots.add(root);
+      recordHit(r.left + ((i + 0.5) * r.width) / nx, r.top + ((j + 0.5) * r.height) / ny);
     }
   }
   const holes: Rect[] = [];
   let area = 0;
   for (const n of roots) {
-    const b = n.getBoundingClientRect();
+    const b = rectOf(n);
     const rad = Math.max(0, parseFloat(getComputedStyle(n).borderTopLeftRadius) || 0);
     const x1 = Math.max(r.left, b.left);
     const y1 = Math.max(r.top, b.top);
@@ -575,7 +630,7 @@ export function NativeWeb({
       if (!m) return false;
       const { r, z, b } = m;
       const on = r.width > 2 && r.height > 2 && !document.hidden;
-      const cover = on ? coverOf(ref.current!, r) : { full: false, holes: [] };
+      const cover = on ? computeNativeWebCover(ref.current!, r) : { full: false, holes: [] };
       const next = !on ? 'hidden' : cover.full ? 'still' : 'live';
       const holes =
         next === 'live'
@@ -647,6 +702,7 @@ export function NativeWeb({
       if (!raf) raf = requestAnimationFrame(tick);
     };
     const onVisibility = () => wakeLoop();
+    relayoutListeners.add(wakeLoop);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('resize', wakeLoop);
     let ro: ResizeObserver | null = null;
@@ -658,6 +714,7 @@ export function NativeWeb({
     return () => {
       dead = true;
       mountedRef.current = false;
+      relayoutListeners.delete(wakeLoop);
       cancelClearStill();
       stopLoop();
       document.removeEventListener('visibilitychange', onVisibility);

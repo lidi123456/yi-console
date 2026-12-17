@@ -322,4 +322,23 @@ describe('CSS layer structure and cascade guardrails', () => {
       }
     }
   });
+
+  test('browser toolbar and bookmark popovers stay position: fixed so .wb-bar overflow-x: auto never clips them', () => {
+    const raw = fs.readFileSync(path.join(stylesDir, 'browser-session.css'), 'utf8');
+    const rules = parseRules(stripComments(raw), [], 'browser-session.css');
+    const bySel = new Map();
+    for (const r of rules) {
+      if (r.ctx.length !== 0) continue;
+      for (const sel of splitTopSelectors(r.hdr)) {
+        bySel.set(sel, { ...(bySel.get(sel) ?? {}), ...r.decls });
+      }
+    }
+    for (const sel of ['.pop.bs-dl-pop', '.pop.bs-zoom-pop', '.pop.bs-bm-pop', '.pop.bs-bm-folder-pop']) {
+      const decls = bySel.get(sel);
+      assert.ok(decls, `browser-session.css must define ${sel}`);
+      assert.equal(decls.position, 'fixed', `${sel} must use position: fixed to escape .wb-bar overflow clipping`);
+      const z = Number(decls['z-index']);
+      assert.ok(Number.isFinite(z) && z > 25 && z < 39, `${sel} z-index (${decls['z-index']}) must sit above mobile drawers (25) and below mobile sidebar scrim (39)`);
+    }
+  });
 });

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { writeClipboard } from '../clipboard';
 import { isPrimaryMod } from '../keyboard';
@@ -8,6 +9,7 @@ import { rpc } from '../transport';
 import type { BrowserBookmark } from '../types';
 import { Icon } from './Icon';
 import { askConfirm, askText, openMenu } from './Overlay';
+import { useAnchoredPopover } from './useAnchoredPopover';
 
 const t = getT('browserSession');
 
@@ -86,6 +88,8 @@ export function BookmarkStarPopover({
   useLang();
   useBack(open, onClose);
 
+  const popRef = useRef<HTMLDivElement>(null);
+  const popStyle = useAnchoredPopover(open && !!state, anchorRef, popRef, { align: 'right', gap: 6 });
   const [title, setTitle] = useState('');
   const [url, setUrl] = useState('');
   const [parentId, setParentId] = useState('');
@@ -114,8 +118,8 @@ export function BookmarkStarPopover({
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
-      if (anchorRef.current?.contains(target)) return;
-      if (target.closest('.modal-bg, .ctx-menu, .ctx-scrim')) return;
+      if (popRef.current?.contains(target) || anchorRef.current?.contains(target)) return;
+      if (target.closest('.modal-bg, .dlg-bg, .ctx-menu, .ctx-scrim')) return;
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -207,11 +211,13 @@ export function BookmarkStarPopover({
     }
   };
 
-  return (
+  return createPortal(
     <div
+      ref={popRef}
       className="pop bs-bm-pop"
       role="dialog"
       aria-label={state.isNew ? t('bookmarkAddedTitle') : t('bookmarkEditTitle')}
+      style={popStyle}
     >
       <div className="bs-bm-pop-head">
         <div className="bs-bm-pop-title-row">
@@ -334,7 +340,8 @@ export function BookmarkStarPopover({
           </button>
         </div>
       </form>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -364,23 +371,48 @@ export function BrowserBookmarksBar({
   useLang();
   const barRef = useRef<HTMLDivElement>(null);
   const measureRef = useRef<HTMLDivElement>(null);
+  const folderBtnRefs = useRef(new Map<string, HTMLButtonElement>());
+  const folderPopRef = useRef<HTMLDivElement>(null);
+  const overflowBtnRef = useRef<HTMLButtonElement>(null);
+  const overflowPopRef = useRef<HTMLDivElement>(null);
   const [openFolderId, setOpenFolderId] = useState<string | null>(null);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [expandedOverflowFolderId, setExpandedOverflowFolderId] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState<number>(bookmarks.length);
 
-  const anyMenuOpen = openFolderId !== null || overflowOpen;
   const closeMenus = useCallback(() => {
     setOpenFolderId(null);
     setOverflowOpen(false);
     setExpandedOverflowFolderId(null);
   }, []);
-  useBack(anyMenuOpen, closeMenus);
 
   const topItems = useMemo(
     () => sortBookmarks(bookmarks.filter((b) => !b.parentId)),
     [bookmarks],
   );
+
+  const visibleItems = topItems.slice(0, visibleCount);
+  const overflowItems = topItems.slice(visibleCount);
+  const openFolderItem =
+    visible && openFolderId ? visibleItems.find((x) => x.kind === 'folder' && x.id === openFolderId) ?? null : null;
+  const showOverflowPop = visible && overflowOpen && overflowItems.length > 0;
+  const anyMenuOpen = openFolderItem !== null || showOverflowPop;
+  useBack(anyMenuOpen, closeMenus);
+
+  // Clear stale folder/overflow menu state whenever the bar hides or responsive reflow moves/empties the anchor.
+  useEffect(() => {
+    if (!visible) {
+      if (openFolderId !== null || overflowOpen || expandedOverflowFolderId !== null) closeMenus();
+      return;
+    }
+    if (openFolderId !== null && !openFolderItem) {
+      setOpenFolderId(null);
+    }
+    if (overflowOpen && overflowItems.length === 0) {
+      setOverflowOpen(false);
+      setExpandedOverflowFolderId(null);
+    }
+  }, [visible, openFolderId, openFolderItem, overflowOpen, overflowItems.length, expandedOverflowFolderId, closeMenus]);
 
   const childrenMap = useMemo(() => {
     const map = new Map<string, BrowserBookmark[]>();
@@ -448,7 +480,7 @@ export function BrowserBookmarksBar({
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
-      if (target.closest('.bs-bm-chip-wrap, .bs-bm-overflow-wrap, .modal-bg, .ctx-menu, .ctx-scrim')) return;
+      if (target.closest('.bs-bm-chip-wrap, .bs-bm-overflow-wrap, .bs-bm-folder-pop, .modal-bg, .dlg-bg, .ctx-menu, .ctx-scrim')) return;
       closeMenus();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -457,11 +489,14 @@ export function BrowserBookmarksBar({
         closeMenus();
       }
     };
+    const onBlur = () => closeMenus();
     document.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
     };
   }, [anyMenuOpen, closeMenus]);
 
@@ -640,10 +675,21 @@ export function BrowserBookmarksBar({
     ]);
   };
 
-  if (!visible) return null;
+  const getOpenFolderAnchor = useCallback(
+    () => (openFolderItem ? folderBtnRefs.current.get(openFolderItem.id) ?? null : null),
+    [openFolderItem],
+  );
+  const folderPopStyle = useAnchoredPopover(openFolderItem !== null, getOpenFolderAnchor, folderPopRef, {
+    align: 'left',
+    gap: 4,
+    anchorKey: openFolderItem?.id ?? null,
+  });
+  const overflowPopStyle = useAnchoredPopover(showOverflowPop, overflowBtnRef, overflowPopRef, {
+    align: 'right',
+    gap: 4,
+  });
 
-  const visibleItems = topItems.slice(0, visibleCount);
-  const overflowItems = topItems.slice(visibleCount);
+  if (!visible) return null;
 
   return (
     <div
@@ -688,11 +734,14 @@ export function BrowserBookmarksBar({
           <div className="bs-bm-track">
             {visibleItems.map((item) => {
               if (item.kind === 'folder') {
-                const children = childrenMap.get(item.id) ?? [];
                 const isOpen = openFolderId === item.id;
                 return (
                   <div key={item.id} className="bs-bm-chip-wrap">
                     <button
+                      ref={(node) => {
+                        if (node) folderBtnRefs.current.set(item.id, node);
+                        else folderBtnRefs.current.delete(item.id);
+                      }}
                       type="button"
                       className={`bs-bm-chip folder ${isOpen ? 'open' : ''}`}
                       title={item.title}
@@ -707,81 +756,6 @@ export function BrowserBookmarksBar({
                       <span className="bs-bm-chip-label">{item.title}</span>
                       <Icon name="down" size={11} />
                     </button>
-
-                    {isOpen && (
-                      <div className="pop bs-bm-folder-pop" role="menu" aria-label={item.title}>
-                        <div className="bs-bm-folder-head">
-                          <Icon name="folder" size={12} />
-                          <span className="truncate">{item.title}</span>
-                          <span className="grow" />
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            title={t('bookmarkRenameFolder')}
-                            onClick={() => {
-                              closeMenus();
-                              void renameFolderItem(item);
-                            }}
-                          >
-                            <Icon name="edit" size={12} />
-                          </button>
-                        </div>
-                        <div className="bs-bm-folder-list">
-                          {children.length === 0 ? (
-                            <div className="bs-bm-folder-empty muted tiny">{t('bookmarkFolderEmpty')}</div>
-                          ) : (
-                            children.map((child) => {
-                              const fav = faviconMeta(child.url);
-                              return (
-                                <button
-                                  key={child.id}
-                                  type="button"
-                                  className="bs-bm-menu-item"
-                                  title={child.url || child.title}
-                                  onClick={(e) => {
-                                    closeMenus();
-                                    if (!child.url) return;
-                                    if (isPrimaryMod(e)) {
-                                      e.preventDefault();
-                                      onOpenNewTab(child.url);
-                                    } else {
-                                      onOpenUrl(child.url);
-                                    }
-                                  }}
-                                  onAuxClick={(e) => {
-                                    if (e.button === 1 && child.url) {
-                                      e.preventDefault();
-                                      closeMenus();
-                                      onOpenNewTab(child.url);
-                                    }
-                                  }}
-                                  onContextMenu={(e) => openBookmarkContextMenu(e, child)}
-                                >
-                                  <span className={`bs-bm-favicon tone-${fav.tone}`} aria-hidden="true">
-                                    {fav.letter}
-                                  </span>
-                                  <span className="bs-bm-menu-label truncate">{child.title}</span>
-                                </button>
-                              );
-                            })
-                          )}
-                        </div>
-                        <div className="bs-bm-folder-foot">
-                          <button
-                            type="button"
-                            className="bs-bm-menu-item add"
-                            disabled={!canBookmarkActive}
-                            onClick={() => {
-                              closeMenus();
-                              void addCurrentPageTo(item.id, item.title);
-                            }}
-                          >
-                            <Icon name="plus" size={12} />
-                            <span className="truncate">{t('bookmarkAddCurrentToFolder')}</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
                   </div>
                 );
               }
@@ -824,6 +798,7 @@ export function BrowserBookmarksBar({
           {overflowItems.length > 0 && (
             <div className="bs-bm-overflow-wrap">
               <button
+                ref={overflowBtnRef}
                 type="button"
                 className={`bs-bm-overflow-btn ${overflowOpen ? 'open' : ''}`}
                 title={t('bookmarksOverflowTitle')}
@@ -835,110 +810,201 @@ export function BrowserBookmarksBar({
               >
                 <span className="bs-bm-chev" aria-hidden="true" />
               </button>
+            </div>
+          )}
 
-              {overflowOpen && (
-                <div className="pop bs-bm-folder-pop bs-bm-overflow-pop" role="menu" aria-label={t('bookmarksOverflowTitle')}>
-                  <div className="bs-bm-folder-list">
-                    {overflowItems.map((item) => {
-                      if (item.kind === 'folder') {
-                        const expanded = expandedOverflowFolderId === item.id;
-                        const children = childrenMap.get(item.id) ?? [];
-                        return (
-                          <div key={item.id} className="bs-bm-ov-group">
-                            <button
-                              type="button"
-                              className="bs-bm-menu-item"
-                              onClick={() => setExpandedOverflowFolderId((cur) => (cur === item.id ? null : item.id))}
-                              onContextMenu={(e) => openBookmarkContextMenu(e, item)}
-                            >
-                              <Icon name="folder" size={13} />
-                              <span className="bs-bm-menu-label truncate">{item.title}</span>
-                              <Icon name={expanded ? 'down' : 'chevron'} size={11} />
-                            </button>
-                            {expanded && (
-                              <div className="bs-bm-ov-children">
-                                {children.length === 0 ? (
-                                  <div className="bs-bm-folder-empty muted tiny">{t('bookmarkFolderEmpty')}</div>
-                                ) : (
-                                  children.map((child) => {
-                                    const fav = faviconMeta(child.url);
-                                    return (
-                                      <button
-                                        key={child.id}
-                                        type="button"
-                                        className="bs-bm-menu-item nested"
-                                        title={child.url || child.title}
-                                        onClick={(e) => {
-                                          closeMenus();
-                                          if (!child.url) return;
-                                          if (isPrimaryMod(e)) {
-                                            e.preventDefault();
-                                            onOpenNewTab(child.url);
-                                          } else {
-                                            onOpenUrl(child.url);
-                                          }
-                                        }}
-                                        onAuxClick={(e) => {
-                                          if (e.button === 1 && child.url) {
-                                            e.preventDefault();
-                                            closeMenus();
-                                            onOpenNewTab(child.url);
-                                          }
-                                        }}
-                                        onContextMenu={(e) => openBookmarkContextMenu(e, child)}
-                                      >
-                                        <span className={`bs-bm-favicon tone-${fav.tone}`} aria-hidden="true">
-                                          {fav.letter}
-                                        </span>
-                                        <span className="bs-bm-menu-label truncate">{child.title}</span>
-                                      </button>
-                                    );
-                                  })
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      }
-
-                      const fav = faviconMeta(item.url);
+          {openFolderItem &&
+            createPortal(
+              <div
+                ref={folderPopRef}
+                className="pop bs-bm-folder-pop"
+                role="menu"
+                aria-label={openFolderItem.title}
+                style={folderPopStyle}
+              >
+                <div className="bs-bm-folder-head">
+                  <Icon name="folder" size={12} />
+                  <span className="truncate">{openFolderItem.title}</span>
+                  <span className="grow" />
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t('bookmarkRenameFolder')}
+                    onClick={() => {
+                      closeMenus();
+                      void renameFolderItem(openFolderItem);
+                    }}
+                  >
+                    <Icon name="edit" size={12} />
+                  </button>
+                </div>
+                <div className="bs-bm-folder-list">
+                  {(childrenMap.get(openFolderItem.id) ?? []).length === 0 ? (
+                    <div className="bs-bm-folder-empty muted tiny">{t('bookmarkFolderEmpty')}</div>
+                  ) : (
+                    (childrenMap.get(openFolderItem.id) ?? []).map((child) => {
+                      const fav = faviconMeta(child.url);
                       return (
                         <button
-                          key={item.id}
+                          key={child.id}
                           type="button"
                           className="bs-bm-menu-item"
-                          title={item.url || item.title}
+                          title={child.url || child.title}
                           onClick={(e) => {
                             closeMenus();
-                            if (!item.url) return;
+                            if (!child.url) return;
                             if (isPrimaryMod(e)) {
                               e.preventDefault();
-                              onOpenNewTab(item.url);
+                              onOpenNewTab(child.url);
                             } else {
-                              onOpenUrl(item.url);
+                              onOpenUrl(child.url);
                             }
                           }}
                           onAuxClick={(e) => {
-                            if (e.button === 1 && item.url) {
+                            if (e.button === 1 && child.url) {
                               e.preventDefault();
                               closeMenus();
-                              onOpenNewTab(item.url);
+                              onOpenNewTab(child.url);
                             }
                           }}
-                          onContextMenu={(e) => openBookmarkContextMenu(e, item)}
+                          onContextMenu={(e) => openBookmarkContextMenu(e, child)}
                         >
                           <span className={`bs-bm-favicon tone-${fav.tone}`} aria-hidden="true">
                             {fav.letter}
                           </span>
-                          <span className="bs-bm-menu-label truncate">{item.title}</span>
+                          <span className="bs-bm-menu-label truncate">{child.title}</span>
                         </button>
                       );
-                    })}
-                  </div>
+                    })
+                  )}
                 </div>
-              )}
-            </div>
-          )}
+                <div className="bs-bm-folder-foot">
+                  <button
+                    type="button"
+                    className="bs-bm-menu-item add"
+                    disabled={!canBookmarkActive}
+                    onClick={() => {
+                      closeMenus();
+                      void addCurrentPageTo(openFolderItem.id, openFolderItem.title);
+                    }}
+                  >
+                    <Icon name="plus" size={12} />
+                    <span className="truncate">{t('bookmarkAddCurrentToFolder')}</span>
+                  </button>
+                </div>
+              </div>,
+              document.body,
+            )}
+
+          {showOverflowPop &&
+            createPortal(
+              <div
+                ref={overflowPopRef}
+                className="pop bs-bm-folder-pop bs-bm-overflow-pop"
+                role="menu"
+                aria-label={t('bookmarksOverflowTitle')}
+                style={overflowPopStyle}
+              >
+                <div className="bs-bm-folder-list">
+                  {overflowItems.map((item) => {
+                    if (item.kind === 'folder') {
+                      const expanded = expandedOverflowFolderId === item.id;
+                      const children = childrenMap.get(item.id) ?? [];
+                      return (
+                        <div key={item.id} className="bs-bm-ov-group">
+                          <button
+                            type="button"
+                            className="bs-bm-menu-item"
+                            onClick={() => setExpandedOverflowFolderId((cur) => (cur === item.id ? null : item.id))}
+                            onContextMenu={(e) => openBookmarkContextMenu(e, item)}
+                          >
+                            <Icon name="folder" size={13} />
+                            <span className="bs-bm-menu-label truncate">{item.title}</span>
+                            <Icon name={expanded ? 'down' : 'chevron'} size={11} />
+                          </button>
+                          {expanded && (
+                            <div className="bs-bm-ov-children">
+                              {children.length === 0 ? (
+                                <div className="bs-bm-folder-empty muted tiny">{t('bookmarkFolderEmpty')}</div>
+                              ) : (
+                                children.map((child) => {
+                                  const fav = faviconMeta(child.url);
+                                  return (
+                                    <button
+                                      key={child.id}
+                                      type="button"
+                                      className="bs-bm-menu-item nested"
+                                      title={child.url || child.title}
+                                      onClick={(e) => {
+                                        closeMenus();
+                                        if (!child.url) return;
+                                        if (isPrimaryMod(e)) {
+                                          e.preventDefault();
+                                          onOpenNewTab(child.url);
+                                        } else {
+                                          onOpenUrl(child.url);
+                                        }
+                                      }}
+                                      onAuxClick={(e) => {
+                                        if (e.button === 1 && child.url) {
+                                          e.preventDefault();
+                                          closeMenus();
+                                          onOpenNewTab(child.url);
+                                        }
+                                      }}
+                                      onContextMenu={(e) => openBookmarkContextMenu(e, child)}
+                                    >
+                                      <span className={`bs-bm-favicon tone-${fav.tone}`} aria-hidden="true">
+                                        {fav.letter}
+                                      </span>
+                                      <span className="bs-bm-menu-label truncate">{child.title}</span>
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    const fav = faviconMeta(item.url);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className="bs-bm-menu-item"
+                        title={item.url || item.title}
+                        onClick={(e) => {
+                          closeMenus();
+                          if (!item.url) return;
+                          if (isPrimaryMod(e)) {
+                            e.preventDefault();
+                            onOpenNewTab(item.url);
+                          } else {
+                            onOpenUrl(item.url);
+                          }
+                        }}
+                        onAuxClick={(e) => {
+                          if (e.button === 1 && item.url) {
+                            e.preventDefault();
+                            closeMenus();
+                            onOpenNewTab(item.url);
+                          }
+                        }}
+                        onContextMenu={(e) => openBookmarkContextMenu(e, item)}
+                      >
+                        <span className={`bs-bm-favicon tone-${fav.tone}`} aria-hidden="true">
+                          {fav.letter}
+                        </span>
+                        <span className="bs-bm-menu-label truncate">{item.title}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>,
+              document.body,
+            )}
         </>
       )}
     </div>

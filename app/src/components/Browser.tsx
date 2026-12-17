@@ -215,7 +215,9 @@ export function BrowserPane({
   const [downloadsDir, setDownloadsDir] = useState('');
   const [downloadsLoading, setDownloadsLoading] = useState(false);
   const [unreadDownloads, setUnreadDownloads] = useState(() => getNativeUnread(downloadKey));
-  const seenCdpCompletedRef = useRef<Set<string> | null>(null);
+  const seenCdpLiveInitRef = useRef(false);
+  const seenCdpCompletedRef = useRef(new Set<string>());
+  const seenCdpStartedRef = useRef(new Set<string>());
   const [nav, setNav] = useState<{ n: number; action: 'back' | 'forward' }>({ n: 0, action: 'back' });
   const [cdpStatus, setCdpStatus] = useState<BrowserViewStatus | null>(null);
   const [cdpQuality, setCdpQuality] = useState<string | null>(null);
@@ -258,7 +260,9 @@ export function BrowserPane({
   useEffect(() => setInput(file ?? url), [tab]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     setPageTitle('');
-    seenCdpCompletedRef.current = null;
+    seenCdpLiveInitRef.current = false;
+    seenCdpCompletedRef.current.clear();
+    seenCdpStartedRef.current.clear();
   }, [view]);
   useEffect(() => {
     if (file) setCookieOpen(false);
@@ -527,7 +531,7 @@ export function BrowserPane({
     },
     [downloadKey, setBmPopState],
   );
-  const { triggerAutoPop, cancelAutoPop } = useDownloadsAutoPop(handleDlOpenChange);
+  const { triggerAutoPop, cancelAutoPop } = useDownloadsAutoPop(handleDlOpenChange, dlPopOpen);
 
   useEffect(() => {
     setNativeDownloads(getNativeDownloads(downloadKey));
@@ -536,21 +540,18 @@ export function BrowserPane({
     setDownloadsDir('');
     cancelAutoPop();
     setDlPopOpen(false);
+    seenCdpLiveInitRef.current = false;
+    seenCdpCompletedRef.current.clear();
+    seenCdpStartedRef.current.clear();
   }, [downloadKey, cancelAutoPop]);
 
   useEffect(
     () =>
-      subscribeNativeDownloads(downloadKey, (list, done) => {
+      subscribeNativeDownloads(downloadKey, (list, ev) => {
         setNativeDownloads(list);
-        if (done?.ok) {
-          if (done.autoOpen) {
-            triggerAutoPop();
-          } else if (dlPopOpenRef.current) {
-            clearNativeUnread(downloadKey);
-          } else {
-            setUnreadDownloads((c) => c + 1);
-            clearNativeUnread(downloadKey);
-          }
+        if (ev?.autoOpen) {
+          if (dlPopOpenRef.current) clearNativeUnread(downloadKey);
+          triggerAutoPop();
         }
       }),
     [downloadKey, triggerAutoPop],
@@ -567,9 +568,6 @@ export function BrowserPane({
       });
       if (r.dir) setDownloadsDir(r.dir);
       const list = Array.isArray(r.downloads) ? r.downloads : [];
-      if (seenCdpCompletedRef.current === null) {
-        seenCdpCompletedRef.current = new Set(list.filter((d) => d.state === 'completed').map((d) => d.id));
-      }
       setDiskDownloads(list);
     } catch {
       // ignore background list failure
@@ -588,19 +586,28 @@ export function BrowserPane({
     if (!isCdpMode || !cdpStatus) return;
     if (cdpStatus.downloadsDir) setDownloadsDir(cdpStatus.downloadsDir);
     const live = cdpStatus.downloads ?? [];
-    if (seenCdpCompletedRef.current === null) {
+    if (!seenCdpLiveInitRef.current) {
+      seenCdpLiveInitRef.current = true;
+      seenCdpStartedRef.current = new Set(live.filter((d) => d.state === 'inProgress').map((d) => d.id));
       seenCdpCompletedRef.current = new Set(live.filter((d) => d.state === 'completed').map((d) => d.id));
       return;
     }
+    let newlyStarted = 0;
     let newlyDone = 0;
     for (const d of live) {
+      if (d.state === 'inProgress' && !seenCdpStartedRef.current.has(d.id)) {
+        seenCdpStartedRef.current.add(d.id);
+        newlyStarted += 1;
+      }
       if (d.state === 'completed' && !seenCdpCompletedRef.current.has(d.id)) {
         seenCdpCompletedRef.current.add(d.id);
         newlyDone += 1;
       }
     }
-    if (newlyDone > 0) {
+    if (newlyStarted > 0 || newlyDone > 0) {
       triggerAutoPop();
+    }
+    if (newlyDone > 0) {
       void fetchDiskDownloads();
     }
   }, [isCdpMode, cdpStatus, fetchDiskDownloads, triggerAutoPop]);

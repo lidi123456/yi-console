@@ -10,6 +10,7 @@ import {
   stepZoom,
 } from '../src/browserZoom.ts';
 import { findNativeDownloadIndex, isExecutableFileName } from '../src/browserDownloadUtils.ts';
+import { computeAnchoredPopoverPos } from '../src/browserPopoverPos.ts';
 
 describe('browserZoom helpers', () => {
   test('clampZoom bounds values cleanly and handles non-finite input', () => {
@@ -108,6 +109,60 @@ describe('browserZoom helpers', () => {
         inProgressOnly: true,
       }),
       0,
+    );
+  });
+
+  test('computeAnchoredPopoverPos right-aligns, left-aligns, and clamps to viewport edges', () => {
+    // Right-aligned below a top-right download button
+    assert.deepEqual(
+      computeAnchoredPopoverPos({
+        anchor: { left: 1230, right: 1258, top: 84, bottom: 112 },
+        pop: { width: 300, height: 220 },
+        viewport: { width: 1280, height: 800 },
+        align: 'right',
+        gap: 6,
+        margin: 8,
+      }),
+      { left: 958, top: 118 },
+    );
+
+    // Narrow viewport clamps right-aligned popover against left margin
+    assert.deepEqual(
+      computeAnchoredPopoverPos({
+        anchor: { left: 100, right: 128, top: 84, bottom: 112 },
+        pop: { width: 300, height: 220 },
+        viewport: { width: 360, height: 800 },
+        align: 'right',
+        gap: 6,
+        margin: 8,
+      }),
+      { left: 8, top: 118 },
+    );
+
+    // Left-aligned bookmark folder clamps against right edge when near viewport right
+    assert.deepEqual(
+      computeAnchoredPopoverPos({
+        anchor: { left: 1120, right: 1220, top: 120, bottom: 144 },
+        pop: { width: 244, height: 200 },
+        viewport: { width: 1280, height: 800 },
+        align: 'left',
+        gap: 4,
+        margin: 8,
+      }),
+      { left: 1028, top: 148 },
+    );
+
+    // Short viewport clamps vertical top so bottom stays in view
+    assert.deepEqual(
+      computeAnchoredPopoverPos({
+        anchor: { left: 900, right: 928, top: 100, bottom: 128 },
+        pop: { width: 300, height: 320 },
+        viewport: { width: 1280, height: 400 },
+        align: 'right',
+        gap: 6,
+        margin: 8,
+      }),
+      { left: 628, top: 72 },
     );
   });
 });

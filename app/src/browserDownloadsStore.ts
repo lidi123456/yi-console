@@ -10,7 +10,7 @@ const t = getT('browserSession');
 
 type DownloadSubscriber = (
   list: BrowserDownload[],
-  done?: { ok: boolean; autoOpen?: boolean },
+  event?: { kind: 'start' | 'done'; ok?: boolean; autoOpen?: boolean },
 ) => void;
 
 const nativeDownloadsMap = new Map<string, BrowserDownload[]>();
@@ -71,7 +71,7 @@ if (NATIVE_WEB) {
       };
       const next = [item, ...prev.filter((x) => x.id !== item.id)].slice(0, 50);
       nativeDownloadsMap.set(dk, next);
-      nativeDownloadSubscribers.get(dk)?.(next);
+      nativeDownloadSubscribers.get(dk)?.(next, { kind: 'start', autoOpen: true });
     } else if (e.kind === 'downloadProgress') {
       const prev = nativeDownloadsMap.get(dk) ?? [];
       const idx = findNativeDownloadIndex(prev, {
@@ -136,7 +136,7 @@ if (NATIVE_WEB) {
       if (sub) {
         if (canceled) toast(t('downloadCanceledToast', { name: dlName }));
         else if (!ok) toast(t('downloadFailedToast', { name: dlName }), 'error');
-        sub(trimmed, { ok, autoOpen: ok });
+        sub(trimmed, { kind: 'done', ok, autoOpen: ok });
       } else {
         toast(
           ok

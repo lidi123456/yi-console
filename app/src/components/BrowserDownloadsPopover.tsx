@@ -1,4 +1,5 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { isExecutableFileName } from '../browserDownloadUtils';
 import { getT, useLang } from '../i18n';
@@ -9,6 +10,7 @@ import { fmtBytes } from './BrowserProfileModal';
 import { Icon } from './Icon';
 import { nativeDownloadsDir, nativeOpenPath } from './NativeWeb';
 import { askConfirm } from './Overlay';
+import { useAnchoredPopover } from './useAnchoredPopover';
 
 const t = getT('browserSession');
 
@@ -86,6 +88,8 @@ export function BrowserDownloadsPopover({
 }) {
   useLang();
   useBack(open, onClose);
+  const popRef = useRef<HTMLDivElement>(null);
+  const popStyle = useAnchoredPopover(open, anchorRef, popRef, { align: 'right', gap: 6 });
   const [busyId, setBusyId] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
 
@@ -94,9 +98,9 @@ export function BrowserDownloadsPopover({
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
-      if (anchorRef.current?.contains(target)) return;
+      if (popRef.current?.contains(target) || anchorRef.current?.contains(target)) return;
       // Do not dismiss while user interacts with confirm/context dialogs above this popover.
-      if (target.closest('.modal-bg, .ctx-menu, .ctx-scrim')) return;
+      if (target.closest('.modal-bg, .dlg-bg, .ctx-menu, .ctx-scrim')) return;
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -237,11 +241,13 @@ export function BrowserDownloadsPopover({
   const hasClearable = downloads.some((d) => d.state !== 'inProgress');
   const showOpenFolder = effectiveEngine === 'native' ? isTauri : (isLocalHost && Boolean(downloadsDir));
 
-  return (
+  return createPortal(
     <div
+      ref={popRef}
       className="pop bs-dl-pop"
       role="dialog"
       aria-label={t('downloadsRecentTitle')}
+      style={popStyle}
       onMouseEnter={onInteract}
       onFocusCapture={onInteract}
     >
@@ -403,6 +409,7 @@ export function BrowserDownloadsPopover({
           )}
         </div>
       )}
-    </div>
+    </div>,
+    document.body,
   );
 }

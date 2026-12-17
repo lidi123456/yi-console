@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { clampZoom, formatZoomPct, isDefaultZoom, MAX_ZOOM, MIN_ZOOM, stepZoom } from '../browserZoom';
 import { getT, useLang } from '../i18n';
 import { Icon } from './Icon';
+import { useAnchoredPopover } from './useAnchoredPopover';
 
 const t = getT('browserSession');
 
@@ -22,6 +24,8 @@ export function BrowserZoomControl({
   useLang();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const popStyle = useAnchoredPopover(open, wrapRef, popRef, { align: 'right', gap: 6 });
   useBack(open, () => setOpen(false));
 
   const min = clampZoom(minZoom);
@@ -33,7 +37,7 @@ export function BrowserZoomControl({
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
-      if (!target || wrapRef.current?.contains(target)) return;
+      if (!target || popRef.current?.contains(target) || wrapRef.current?.contains(target)) return;
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -42,11 +46,14 @@ export function BrowserZoomControl({
         setOpen(false);
       }
     };
+    const onBlur = () => setOpen(false);
     document.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
     };
   }, [open]);
 
@@ -65,39 +72,41 @@ export function BrowserZoomControl({
         {zoomed && <span className="bs-zoom-pct">{formatZoomPct(current)}</span>}
       </button>
 
-      {open && (
-        <div className="pop bs-zoom-pop" role="dialog" aria-label={t('zoomTooltip')}>
-          <button
-            type="button"
-            className="icon-btn"
-            title={t('zoomOut')}
-            aria-label={t('zoomOut')}
-            disabled={disabled || current <= min + 0.005}
-            onClick={() => onChange(stepZoom(current, -1, min, max))}
-          >
-            <Icon name="minus" size={13} />
-          </button>
-          <span className="bs-zoom-readout mono">{formatZoomPct(current)}</span>
-          <button
-            type="button"
-            className="icon-btn"
-            title={t('zoomIn')}
-            aria-label={t('zoomIn')}
-            disabled={disabled || current >= max - 0.005}
-            onClick={() => onChange(stepZoom(current, 1, min, max))}
-          >
-            <Icon name="plus" size={13} />
-          </button>
-          <button
-            type="button"
-            className="btn small bs-zoom-reset"
-            disabled={disabled || !zoomed}
-            onClick={() => onChange(1)}
-          >
-            {t('zoomReset')}
-          </button>
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div ref={popRef} className="pop bs-zoom-pop" role="dialog" aria-label={t('zoomTooltip')} style={popStyle}>
+            <button
+              type="button"
+              className="icon-btn"
+              title={t('zoomOut')}
+              aria-label={t('zoomOut')}
+              disabled={disabled || current <= min + 0.005}
+              onClick={() => onChange(stepZoom(current, -1, min, max))}
+            >
+              <Icon name="minus" size={13} />
+            </button>
+            <span className="bs-zoom-readout mono">{formatZoomPct(current)}</span>
+            <button
+              type="button"
+              className="icon-btn"
+              title={t('zoomIn')}
+              aria-label={t('zoomIn')}
+              disabled={disabled || current >= max - 0.005}
+              onClick={() => onChange(stepZoom(current, 1, min, max))}
+            >
+              <Icon name="plus" size={13} />
+            </button>
+            <button
+              type="button"
+              className="btn small bs-zoom-reset"
+              disabled={disabled || !zoomed}
+              onClick={() => onChange(1)}
+            >
+              {t('zoomReset')}
+            </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

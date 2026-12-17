@@ -107,8 +107,10 @@ export function useBrowserBookmarks(
   };
 }
 
-export function useDownloadsAutoPop(setOpen: (next: boolean) => void) {
+export function useDownloadsAutoPop(setOpen: (next: boolean) => void, open = false) {
   const timerRef = useRef<number | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
 
   const cancelAutoPop = useCallback(() => {
     if (timerRef.current !== null) {
@@ -118,6 +120,8 @@ export function useDownloadsAutoPop(setOpen: (next: boolean) => void) {
   }, []);
 
   const triggerAutoPop = useCallback(() => {
+    // Keep manually opened or user-inspected popovers pinned open instead of starting a dismiss timer.
+    if (openRef.current && timerRef.current === null) return;
     cancelAutoPop();
     setOpen(true);
     timerRef.current = window.setTimeout(() => {
@@ -125,6 +129,10 @@ export function useDownloadsAutoPop(setOpen: (next: boolean) => void) {
       setOpen(false);
     }, CHROME_DOWNLOADS_AUTO_MS);
   }, [cancelAutoPop, setOpen]);
+
+  useEffect(() => {
+    if (!open) cancelAutoPop();
+  }, [open, cancelAutoPop]);
 
   useEffect(() => () => cancelAutoPop(), [cancelAutoPop]);
 
@@ -222,7 +230,10 @@ export function BrowserDownloadsControl({
         downloads={downloads}
         downloadsDir={downloadsDir}
         loading={loading}
-        onClose={() => onOpenChange(false)}
+        onClose={() => {
+          onInteract?.();
+          onOpenChange(false);
+        }}
         onInteract={onInteract}
         onCancel={onCancel}
         onDelete={onDelete}
