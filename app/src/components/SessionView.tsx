@@ -39,6 +39,8 @@ import { SessionMemoryDrawer } from './MemoryView';
 import { SessionNotesTab } from './notes/SessionNotesTab';
 import { dismissNoteActivity, ensureSessionNotesMcp, notesCall, useNotesState } from '../notes';
 import { SessionBotBar } from './BotsSection';
+import { BotAvatar } from './BotAvatar';
+import { normSrc, requestEditBotAvatar, useBots } from '../bots';
 import { SessionTriageBar } from '../homeQuick';
 import { BrowserSessionView } from './BrowserSessionView';
 import { NATIVE_WEB } from './NativeWeb';
@@ -70,6 +72,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const key = skey(hostId, sessionId);
   const hostSessions = useStore((s) => s.sessions[hostId]);
   const info = useMemo(() => hostSessions?.find((x) => x.id === sessionId), [hostSessions, sessionId]);
+  const sessionBot = useBots((s) =>
+    info?.bot?.role === 'bot' ? s.byHost[normSrc(hostId)]?.list?.find((b) => b.config.id === info.bot!.botId) : undefined,
+  );
   const hasInfo = !!info;
   const data = useSessionData(key, hasInfo);
   const parentExists = !!info?.parentId && !!hostSessions?.some((x) => x.id === info.parentId);
@@ -698,7 +703,18 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
           <Icon name="menu" />
           {attn > 0 && <span className="badge">{attn}</span>}
         </button>
-        <ToolBadge tool={info.tool} size={20} label={acpAgent?.name || info.acpAgentName} color={acpAgent?.color} />
+        {info.bot?.role === 'bot' ? (
+          <BotAvatar
+            avatar={sessionBot?.config.avatar}
+            botId={info.bot.botId}
+            name={sessionBot?.config.name || info.title}
+            size={28}
+            editable={!!sessionBot}
+            onClick={sessionBot ? () => requestEditBotAvatar(hostId, info.bot!.botId) : undefined}
+          />
+        ) : (
+          <ToolBadge tool={info.tool} size={20} label={acpAgent?.name || info.acpAgentName} color={acpAgent?.color} />
+        )}
         <div className="session-meta">
           <div className="session-title-row">
             <div

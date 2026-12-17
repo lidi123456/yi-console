@@ -1,4 +1,4 @@
-import { botCall, refreshBots, requestAdoptSession, switchBotTool, type BotConfig } from '../bots';
+import { botCall, refreshBots, requestAdoptSession, requestEditBotAvatar, switchBotTool, type BotConfig } from '../bots';
 import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { selectableTools } from '../newSessionTools';
@@ -594,6 +594,9 @@ function botSessionMenu(
       hint: mobile ? undefined : opts.inSession ? tx('doubleClickTitle') : 'F2',
       run: () => renameSession(hostId, info),
     },
+    ...(botId
+      ? [{ label: tBots('changeAvatar'), icon: 'image', run: () => requestEditBotAvatar(hostId, botId) }]
+      : []),
     { label: tx('clearConversation'), icon: 'trash', run: () => clearSession(hostId, info) },
     ...(hasAgentAuth(agentCapsOf(hostId, info))
       ? [

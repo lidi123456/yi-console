@@ -436,6 +436,9 @@ fn mime(p: &Path) -> &'static str {
         "css" => "text/css; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "webp" => "image/webp",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
         "ico" => "image/x-icon",
         "json" | "webmanifest" => "application/json",
         "woff2" => "font/woff2",
@@ -597,6 +600,8 @@ mod tests {
         assert!(super::ct_eq(b"secret-token", b"secret-token"));
         assert!(!super::ct_eq(b"secret-token", b"secret-tokeN"));
         assert!(!super::ct_eq(b"short", b"longer"));
+        assert_eq!(super::mime(std::path::Path::new("assets/owl.webp")), "image/webp");
+        assert_eq!(super::mime(std::path::Path::new("assets/photo.jpg")), "image/jpeg");
     }
 
     #[tokio::test]

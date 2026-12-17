@@ -35,6 +35,7 @@ import {
 import { fmtTime } from './BotActivity';
 import { askConfirm, askText, openMenu } from './Overlay';
 import { Icon } from './Icon';
+import { BotAvatar } from './BotAvatar';
 import {
   ConnectorAppIcon,
   categorySortKey,
@@ -1226,11 +1227,14 @@ function ExternalDetailModal({
                     {entry.bindings.length === 0 ? (
                       <span className="muted small">{t('noBoundBotsShort')}</span>
                     ) : (
-                      entry.bindings.map((b) => (
-                        <span key={b.id} className={`pill ${b.enabled ? '' : 'off'}`}>
-                          <Icon name="bot" size={11} /> {botNameOf(b.botId)}
-                        </span>
-                      ))
+                      entry.bindings.map((b) => {
+                        const matched = bots.find((x) => x.config.id === b.botId);
+                        return (
+                          <span key={b.id} className={`pill bot-pill-with-avatar ${b.enabled ? '' : 'off'}`}>
+                            <BotAvatar avatar={matched?.config.avatar} botId={b.botId} name={botNameOf(b.botId)} size={14} /> {botNameOf(b.botId)}
+                          </span>
+                        );
+                      })
                     )}
                   </dd>
                   {entry.lastEventAt ? (

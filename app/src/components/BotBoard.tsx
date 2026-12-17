@@ -22,6 +22,7 @@ import {
 } from './BotsSection';
 import { openMenu } from './Overlay';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
+import { BotAvatar } from './BotAvatar';
 import { timeAgo } from '../util';
 
 const t = getT('bots');
@@ -86,7 +87,7 @@ function BotCard({ b, src, device }: Row) {
   return (
     <div className={`card bot-card ${rank(b) === 0 ? 'attn' : ''} ${b.config.enabled ? '' : 's-off'}`}>
       <div className="bot-card-head">
-        <Icon name="bot" size={16} />
+        <BotAvatar avatar={b.config.avatar} botId={b.config.id} name={b.config.name} size={24} />
         <button className="bot-card-name" onClick={() => b.session && openOn(src, b.session.host, b.session.sessionId)} title={t('openBotSession')}>
           {b.config.name}
         </button>

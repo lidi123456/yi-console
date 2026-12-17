@@ -7,8 +7,11 @@
 
 import { createContext, useContext, useSyncExternalStore } from 'react';
 import { createBotAttentionAutoResolver, type AutoResolveResult } from './botAttention';
+import { getT } from './i18n';
 import { rpc } from './transport';
 import type { SessionInfo, ToolKind } from './types';
+
+const tBots = getT('bots');
 
 export type PolicyDecision = 'auto' | 'confirm' | 'deny';
 
@@ -132,6 +135,8 @@ export interface BotMemoryFilesView {
 export interface BotConfig {
   id: string;
   name: string;
+  /** Built-in preset avatar id (e.g. "panda", "red-panda"). */
+  avatar?: string | null;
   enabled: boolean;
   dryRun?: boolean;
   workspaces: { host: string; cwd: string; name?: string; about?: string }[];
@@ -792,6 +797,8 @@ export const CONNECTORS_CHANGED_EVENT = 'yi-connectors-changed';
 export const OPEN_BOT_MEMORY_EVENT = 'yi-open-bot-memory';
 export const OPEN_BOT_SUGGESTIONS_EVENT = 'yi-open-bot-suggestions';
 export const OPEN_ADOPT_SESSION_EVENT = 'yi-open-adopt-session';
+export const OPEN_CREATE_BOT_EVENT = 'yi-open-create-bot';
+export const OPEN_EDIT_BOT_AVATAR_EVENT = 'yi-open-edit-bot-avatar';
 export const PREFILL_BOT_COMPOSER_EVENT = 'yi-prefill-bot-composer';
 
 /** Open the lightweight Connect App modal for a specific Bot from any view. */
@@ -828,6 +835,47 @@ export function requestAdoptSession(hostId: string, sessionId: string) {
       detail: { hostId: normSrc(hostId), sessionId },
     }),
   );
+}
+
+/** Open the streamlined Create Bot dialog (name + built-in avatar picker). */
+export function requestCreateBot(hostId?: string, tool?: ToolKind) {
+  window.dispatchEvent(
+    new CustomEvent(OPEN_CREATE_BOT_EVENT, {
+      detail: { hostId: hostId ? normSrc(hostId) : undefined, tool },
+    }),
+  );
+}
+
+/** Open the Bot avatar picker dialog to change an existing Bot's built-in avatar. */
+export function requestEditBotAvatar(hostId: string, botId: string) {
+  window.dispatchEvent(
+    new CustomEvent(OPEN_EDIT_BOT_AVATAR_EVENT, {
+      detail: { hostId: normSrc(hostId), botId },
+    }),
+  );
+}
+
+/** Update an existing Bot's built-in avatar via `bots.save` (zero session restart). */
+export async function updateBotAvatar(hostId: string, botId: string, avatar: string): Promise<BotConfig> {
+  const src = normSrc(hostId);
+  const trimmed = avatar.trim();
+  const full = await botCall<{ config: BotConfig }>('bots.get', { id: botId }, src);
+  const saved = await botCall<{ config: BotConfig }>('bots.save', { config: { ...full.config, avatar: trimmed } }, src);
+  const persistedAvatar = saved.config.avatar?.trim() || undefined;
+  if (trimmed && persistedAvatar !== trimmed) {
+    void refreshBots(src).catch(() => {});
+    throw new Error(tBots('avatarRequiresDaemonUpgrade'));
+  }
+  // Update local Bot state from the authoritative server response immediately, then refresh in background.
+  const host = st.byHost[src];
+  if (host?.list?.length) {
+    const nextList = host.list.map((b) =>
+      b.config.id === botId ? { ...b, config: { ...b.config, avatar: persistedAvatar } } : b,
+    );
+    set({ ...st.byHost, [src]: { ...host, list: nextList } });
+  }
+  void refreshBots(src).catch(() => {});
+  return saved.config;
 }
 
 const pendingComposerPrefills = new Map<string, string>();

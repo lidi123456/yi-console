@@ -9,10 +9,10 @@ import { hasAndroidBg } from './androidBridge';
 
 const t = getT('back');
 
-const stack: (() => void)[] = [];
+const stack: (() => boolean | void)[] = [];
 
-/** While open, register "how to close me on back"; nothing is registered when active is false */
-export function useBack(active: boolean, close: () => void) {
+/** While open, register "how to close me on back"; nothing is registered when active is false. Return `false` to block closing and stay registered. */
+export function useBack(active: boolean, close: () => boolean | void) {
   const ref = useRef(close);
   ref.current = close;
   useEffect(() => {
@@ -29,7 +29,7 @@ export function useBack(active: boolean, close: () => void) {
 export function handleBack(): boolean {
   const top = stack.pop();
   if (top) {
-    top();
+    if (top() === false) stack.push(top);
     return true;
   }
   const s = getState();

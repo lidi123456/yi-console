@@ -16,6 +16,7 @@ import {
   type BotSuggestion,
 } from '../bots';
 import { Icon } from './Icon';
+import { BotAvatar } from './BotAvatar';
 
 const t = getT('bots');
 
@@ -205,9 +206,12 @@ export function BotSuggestionsDrawer({
     <div className="drawer-bg" onClick={onClose}>
       <div className="drawer bot-side-drawer" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="bot-drawer-head">
-          <div className="bot-drawer-head-col">
-            <strong>{t('lookAroundTitle', { name: botName })}</strong>
-            <span className="muted small">{t('lookAroundSubtitle')}</span>
+          <div className="bot-drawer-head-main">
+            <BotAvatar avatar={config.avatar} botId={botId} name={botName} size={22} />
+            <div className="bot-drawer-head-col">
+              <strong>{t('lookAroundTitle', { name: botName })}</strong>
+              <span className="muted small">{t('lookAroundSubtitle')}</span>
+            </div>
           </div>
           <div className="row">
             <button type="button" className="btn small" disabled={busy} onClick={() => void scanNow()}>

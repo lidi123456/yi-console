@@ -18,6 +18,7 @@ import {
 } from '../bots';
 import { ConnectorAppIcon, groupManifests, type ManifestAppGroup } from './ConnectorIcons';
 import { Icon } from './Icon';
+import { BotAvatar } from './BotAvatar';
 import { openUrl } from './PortsView';
 
 const t = getT('bots');
@@ -359,6 +360,7 @@ export function TokenRevealModal({ info, onClose }: { info: ConnectRevealInfo; o
 export function ConnectAppModal({
   botId,
   botName,
+  botAvatar,
   bots,
   overview,
   initialGroupId,
@@ -369,6 +371,7 @@ export function ConnectAppModal({
 }: {
   botId?: string;
   botName?: string;
+  botAvatar?: string | null;
   bots: { id: string; name: string }[];
   overview: ConnectorsOverview;
   initialGroupId?: string;
@@ -703,8 +706,8 @@ export function ConnectAppModal({
                       </span>
                     )}
                     {botName && (
-                      <span className="pill">
-                        <Icon name="bot" size={11} /> {t('autoBindBotChip', { name: botName })}
+                      <span className="pill bot-pill-with-avatar">
+                        <BotAvatar avatar={botAvatar} botId={botId} name={botName} size={14} /> {t('autoBindBotChip', { name: botName })}
                       </span>
                     )}
                   </div>

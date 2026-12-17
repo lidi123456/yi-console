@@ -125,7 +125,7 @@ export type View =
   | { kind: 'settings'; hostId?: string; section?: SettingsSection; addKind?: 'ssh' | 'relay' }
   | { kind: 'prefs' }
   /** Transient chat shell shown immediately (0ms) while a newly clicked Bot finishes creating */
-  | { kind: 'botCreating'; hostId: string; name: string; tool: ToolKind }
+  | { kind: 'botCreating'; hostId: string; name: string; tool: ToolKind; avatar?: string }
   /** A Bot's details. src: hostId (defaults to 'local') */
   | { kind: 'bot'; botId: string; src?: string }
   /** Bot connectors and YCP gateway management */

@@ -14,6 +14,7 @@ import {
   type BotMemoryLineView,
 } from '../bots';
 import { Icon } from './Icon';
+import { BotAvatar } from './BotAvatar';
 
 const t = getT('bots');
 
@@ -263,13 +264,16 @@ export function BotMemoryDrawer({
     <div className="drawer-bg" onClick={onClose}>
       <div className="drawer bot-side-drawer" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="bot-drawer-head">
-          <div className="bot-drawer-head-col">
-            <strong>{t('botMemDrawerTitle', { name: botName })}</strong>
-            {data?.dir && (
-              <span className="mono muted small truncate" title={data.dir}>
-                {data.dir}/{tab === 'soul' ? 'SOUL.md' : 'MEMORY.md'}
-              </span>
-            )}
+          <div className="bot-drawer-head-main">
+            <BotAvatar avatar={config.avatar} botId={botId} name={botName} size={22} />
+            <div className="bot-drawer-head-col">
+              <strong>{t('botMemDrawerTitle', { name: botName })}</strong>
+              {data?.dir && (
+                <span className="mono muted small truncate" title={data.dir}>
+                  {data.dir}/{tab === 'soul' ? 'SOUL.md' : 'MEMORY.md'}
+                </span>
+              )}
+            </div>
           </div>
           <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
             <Icon name="x" size={16} />

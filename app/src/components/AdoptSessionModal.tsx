@@ -15,6 +15,7 @@ import {
   type BotEntry,
 } from '../bots';
 import { Icon, ToolBadge } from './Icon';
+import { BotAvatar } from './BotAvatar';
 
 const t = getT('bots');
 
@@ -118,6 +119,7 @@ function AdoptSessionDialog({
                       checked={picked}
                       onChange={() => setSelectedBot(b.config.id)}
                     />
+                    <BotAvatar avatar={b.config.avatar} botId={b.config.id} name={b.config.name || t('untitledBot')} size={24} />
                     <div className="bot-adopt-choice-body">
                       <div className="row">
                         <strong>{b.config.name || t('untitledBot')}</strong>
@@ -155,7 +157,7 @@ function AdoptSessionDialog({
 
         {pickedBot && (
           <div className="bot-adopt-preview small">
-            <Icon name="bot" size={13} />
+            <BotAvatar avatar={pickedBot.config.avatar} botId={pickedBot.config.id} name={pickedBot.config.name || t('untitledBot')} size={16} />
             <span>{t('adoptPreviewBanner', { bot: pickedBot.config.name || t('untitledBot') })}</span>
           </div>
         )}

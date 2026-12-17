@@ -9,6 +9,7 @@ import { errorToast, toast } from '../store';
 import { botCall, type FunnelEventRow, type FunnelReport } from '../bots';
 import { fmtTime } from './BotActivity';
 import { Icon } from './Icon';
+import { BotAvatar } from './BotAvatar';
 
 const t = getT('bots');
 
@@ -42,12 +43,14 @@ function dispTone(d: string): string {
 export function TodayFunnelDrawer({
   botId,
   botName,
+  botAvatar,
   src,
   sessionId,
   onClose,
 }: {
   botId: string;
   botName: string;
+  botAvatar?: string | null;
   src: string;
   sessionId?: string | null;
   onClose: () => void;
@@ -141,7 +144,7 @@ export function TodayFunnelDrawer({
       <aside className="funnel-drawer" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="funnel-head">
           <div className="row">
-            <Icon name="chart" size={15} />
+            <BotAvatar avatar={botAvatar} botId={botId} name={botName} size={20} />
             <strong>{t('funnelTitle', { name: botName })}</strong>
           </div>
           <div className="row">

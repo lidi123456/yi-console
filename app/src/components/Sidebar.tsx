@@ -36,6 +36,7 @@ import { sideChatTitle } from '../sideChat';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { MOD } from './Palette';
 import { botDot, botMenu, BotsDrawerPane, needsYouCount } from './BotsSection';
+import { BotAvatar } from './BotAvatar';
 import { SettingsSidebarPane } from './settings/SettingsSidebar';
 import { countAttentionSessions, sideActiveStatus, unseenTurn, useSeenVersion } from '../overview';
 import {
@@ -1990,7 +1991,7 @@ function HomeInboxPane({
           >
             <div className="inbox-row-main">
               <span className="row-badge">
-                <Icon name="bot" size={15} />
+                <BotAvatar avatar={entry?.bot.config.avatar} botId={it.botId} name={it.botName} size={18} />
               </span>
               <span className="session-title">{it.botName}</span>
               {multiHost && <span className={`inbox-host-pill tone-${it.hostTone}`}>{it.hostMono}</span>}

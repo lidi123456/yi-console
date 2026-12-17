@@ -113,6 +113,7 @@ impl Engine {
                 let cfg = BotConfig {
                     id: String::new(),
                     name: String::new(),
+                    avatar: None,
                     enabled: true,
                     dry_run: false,
                     workspaces: vec![],
@@ -1189,6 +1190,7 @@ impl Engine {
             BotConfig {
                 id: String::new(),
                 name,
+                avatar: opt_str(&a, "avatar").map(str::to_string),
                 enabled: a["enabled"].as_bool().unwrap_or(true),
                 dry_run: a["dryRun"].as_bool().unwrap_or(false),
                 workspaces: serde_json::from_value(a.get("workspaces").cloned().unwrap_or_else(|| json!([])))

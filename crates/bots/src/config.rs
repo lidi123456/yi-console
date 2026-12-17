@@ -198,6 +198,9 @@ pub struct BotConfig {
     #[serde(default)]
     pub id: String,
     pub name: String,
+    /// Built-in preset avatar identifier (e.g. `"panda"`, `"red-panda"`). Absent falls back to a deterministic default in UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     #[serde(default)]
     pub enabled: bool,
     /// When true, external events are evaluated and the Bot records what it would do without
@@ -567,6 +570,12 @@ impl BotConfig {
     pub fn normalize_with_sop_history(&mut self, history: &mut SopHistory) {
         self.id = self.id.trim().to_string();
         self.name = self.name.trim().to_string();
+        self.avatar = self
+            .avatar
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if self.bot.host.trim().is_empty() {
             self.bot.host = "local".into();
         }
@@ -740,6 +749,26 @@ impl BotConfig {
                 "Bot name is required and must be at most 40 characters",
             )
             .into());
+        }
+        if let Some(av) = self.avatar.as_deref() {
+            let valid = !av.is_empty()
+                && av.len() <= 32
+                && av
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && av
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+            if !valid {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "bots.avatarInvalid",
+                    "Invalid Bot avatar identifier",
+                )
+                .param("avatar", av)
+                .into());
+            }
         }
         let enforce_all = match old {
             None => true,
@@ -1011,5 +1040,30 @@ mod tests {
         assert!(is_valid_bot_agent_for("claude", None));
         assert!(is_valid_bot_agent_for("acp:foo", None));
         assert!(!is_valid_bot_agent_for("shell", None));
+    }
+
+    #[test]
+    fn avatar_normalizes_and_validates_strict_slugs() {
+        let mut cfg: BotConfig = serde_json::from_value(serde_json::json!({
+            "name": "Helper",
+            "avatar": "  panda  ",
+            "bot": { "tool": "claude" }
+        }))
+        .unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.avatar.as_deref(), Some("panda"));
+        assert!(cfg.validate().is_ok());
+
+        // Blank avatar normalizes cleanly to None
+        cfg.avatar = Some("   ".into());
+        cfg.normalize();
+        assert_eq!(cfg.avatar, None);
+        assert!(cfg.validate().is_ok());
+
+        // Reject uppercase, path traversal, data URLs, and oversized slugs
+        for bad in ["Bot-Amber", "../evil", "data:image/png;base64,abc", "has space", "-leading", &"a".repeat(33)] {
+            cfg.avatar = Some(bad.into());
+            assert!(cfg.validate().is_err(), "expected invalid avatar `{bad}` to be rejected");
+        }
     }
 }

@@ -24,6 +24,8 @@ import {
   requestBotMemoryDrawer,
   requestBotSuggestionsDrawer,
   requestConnectApp,
+  requestCreateBot,
+  requestEditBotAvatar,
   resolveBotAttentionManual,
   useBotList,
   useBots,
@@ -33,8 +35,11 @@ import {
   type InteractionRow,
   type TaskRow,
 } from '../bots';
+import { pickNextDefaultBotAvatar, type BotAvatarId } from '../botAvatars';
 import { autoResolvableAttentionIds, isDocumentForeground, shouldAutoResolveBotAttention } from '../botAttention';
 import { AdoptSessionModalHost } from './AdoptSessionModal';
+import { BotAvatar } from './BotAvatar';
+import { BotAvatarModalHost } from './BotAvatarModal';
 import { expiresLabel, interactionIcon, interactionKindLabel } from './BotChatCards';
 import { BotMemoryDrawer, type BotMemoryTab } from './BotMemoryDrawer';
 import { BotSuggestionsDrawer } from './BotSuggestionsDrawer';
@@ -215,6 +220,7 @@ export function botMenu(b: BotEntry, src = 'local'): (MenuItem | '-')[] {
       disabled: !b.session,
       run: () => b.session && openOn(hostId, b.session.host, b.session.sessionId),
     },
+    { label: t('changeAvatar'), icon: 'image', run: () => requestEditBotAvatar(hostId, id) },
     { label: t('connectAppBtn'), icon: 'plug', run: () => requestConnectApp(hostId, id) },
     { label: t('botMemMenuBtn'), icon: 'book', run: () => requestBotMemoryDrawer(hostId, id) },
     { label: t('lookAroundMenuBtn'), icon: 'eye', run: () => requestBotSuggestionsDrawer(hostId, id) },
@@ -381,7 +387,7 @@ function BotBlock({ b, src, hostLabel, filter }: { b: BotEntry; src: string; hos
             <Icon name="chevron" size={11} />
           </span>
           <span className="row-badge">
-            <Icon name="bot" size={15} />
+            <BotAvatar avatar={b.config.avatar} botId={b.config.id} name={b.config.name} size={18} />
           </span>
           <span className="session-title">
             {b.config.name}
@@ -449,7 +455,7 @@ async function sourceMenu(el: HTMLElement, task: TaskRow, src: string) {
 }
 
 /** Instant Bot chat shell rendered on frame 0 while `bots.create` initializes the session, then seamlessly replaced by `SessionView`. */
-export function BotCreatingView({ name, tool }: { name: string; tool: ToolKind }) {
+export function BotCreatingView({ name, tool, avatar }: { name: string; tool: ToolKind; avatar?: string }) {
   useLang();
   return (
     <div className="session-split">
@@ -462,7 +468,7 @@ export function BotCreatingView({ name, tool }: { name: string; tool: ToolKind }
           >
             <Icon name="menu" />
           </button>
-          <ToolBadge tool={tool} size={20} />
+          <BotAvatar avatar={avatar} name={name} size={28} />
           <div className="session-meta">
             <div className="session-title-row">
               <div className="session-name truncate">{name}</div>
@@ -503,14 +509,27 @@ export function BotCreatingView({ name, tool }: { name: string; tool: ToolKind }
 
 let creatingBot = false;
 
-/** Create a new Bot immediately: jump straight into the Bot chat shell on frame 0 (zero start page!) and let AI speak first. */
-export async function newBot(src = 'local', pickedTool?: ToolKind): Promise<boolean> {
+/** Create a new Bot immediately: jump straight into the Bot chat shell on frame 0 and let AI speak first. */
+export async function newBot(
+  src = 'local',
+  pickedTool?: ToolKind,
+  opts?: {
+    name?: string;
+    avatar?: BotAvatarId;
+    model?: string;
+    effort?: string;
+    strictHost?: boolean;
+    onStarted?: () => void;
+  },
+): Promise<boolean> {
   if (creatingBot) return false;
   const hostId = normSrc(src);
   const hosts = getState().hosts.filter((h) => h.status.status === 'connected');
-  const pick = hosts.find((h) => h.config.id === hostId) ?? hosts[0];
+  const pick = opts?.strictHost
+    ? hosts.find((h) => h.config.id === hostId)
+    : (hosts.find((h) => h.config.id === hostId) ?? hosts[0]);
   if (!pick) {
-    toast(t('noHostForBot'), 'error');
+    toast(opts?.strictHost ? t('selectedHostDisconnected') : t('noHostForBot'), 'error');
     return false;
   }
   const targetHostId = pick.config.id;
@@ -532,21 +551,33 @@ export async function newBot(src = 'local', pickedTool?: ToolKind): Promise<bool
   lsSet('last-bot-tool', tool);
   const prefs =
     lsGet<Record<string, { perm?: string; model?: string; effort?: string }>>('new-session-prefs', {})[tool] ?? {};
-  const model = (prefs.model ?? '').split('[')[0] || undefined;
-  const effort = prefs.effort || undefined;
+  const model =
+    opts && 'model' in opts
+      ? (opts.model ?? '').split('[')[0] || undefined
+      : (prefs.model ?? '').split('[')[0] || undefined;
+  const effort = opts && 'effort' in opts ? opts.effort || undefined : prefs.effort || undefined;
   const perm = prefs.perm && permModes(tool, 'structured').some((x) => x[0] === prefs.perm) ? prefs.perm : 'default';
 
   const existing = botsState().byHost[targetHostId]?.list ?? [];
-  const baseName: string = t('defaultBotName');
-  const used = new Set(existing.map((b) => b.config.name.trim()));
-  let name: string = baseName;
-  for (let n = 2; used.has(name); n++) {
-    name = `${baseName} ${n}`;
+  const customName = opts?.name?.trim();
+  let name: string;
+  if (customName) {
+    name = customName;
+  } else {
+    const baseName: string = t('defaultBotName');
+    const used = new Set(existing.map((b) => b.config.name.trim()));
+    name = baseName;
+    for (let n = 2; used.has(name); n++) {
+      name = `${baseName} ${n}`;
+    }
   }
+  const avatar: BotAvatarId =
+    opts?.avatar ?? pickNextDefaultBotAvatar(existing.map((b) => ({ id: b.config.id, avatar: b.config.avatar })));
 
   creatingBot = true;
-  // Open the Bot chat dialog immediately (0ms) — never show any creation start page or linger on the previous screen
-  navigate({ kind: 'botCreating', hostId: targetHostId, name, tool });
+  opts?.onStarted?.();
+  // Open the Bot chat dialog immediately (0ms) — never linger on the previous screen
+  navigate({ kind: 'botCreating', hostId: targetHostId, name, tool, avatar });
   try {
     const r = await botCall<{ botId: string; sessionId?: string | null }>(
       'bots.create',
@@ -554,6 +585,7 @@ export async function newBot(src = 'local', pickedTool?: ToolKind): Promise<bool
         cwd: '',
         tool,
         name,
+        avatar,
         role: '',
         lang: getLang(),
         onboard: true,
@@ -900,7 +932,7 @@ export function SessionBotBar({ hostId, info, chatReady = true }: { hostId: stri
     if (list === null) return null;
     return (
       <div className="bot-bar">
-        <Icon name="bot" size={14} />
+        <BotAvatar botId={link.botId} name={link.botName} size={18} />
         <span className="truncate">{link.role === 'task' ? t('taskOfOther', { name: link.botName }) : t('botOfOther', { name: link.botName })}</span>
       </div>
     );
@@ -920,7 +952,7 @@ export function SessionBotBar({ hostId, info, chatReady = true }: { hostId: stri
     return (
       <>
         <div className="bot-bar">
-          <Icon name="bot" size={14} />
+          <BotAvatar avatar={bot.config.avatar} botId={bot.config.id} name={bot.config.name} size={18} />
           <button className="link-btn" onClick={() => navigate({ kind: 'bot', botId: bot.config.id, src: hostId })}>
             {bot.config.name}
           </button>
@@ -1307,6 +1339,7 @@ function BotChatTopBar({ bot, hostId, sessionId, chatReady }: { bot: BotEntry; h
         <TodayFunnelDrawer
           botId={bot.config.id}
           botName={bot.config.name}
+          botAvatar={bot.config.avatar}
           src={hostId}
           sessionId={bot.session?.sessionId}
           onClose={() => setFunnelOpen(false)}
@@ -1459,6 +1492,7 @@ export function ConnectAppModalHost() {
             key={`${active.hostId}:${active.botId ?? ''}:${active.groupId ?? ''}`}
             botId={active.botId}
             botName={targetBotName}
+            botAvatar={targetBot?.config.avatar}
             bots={botChoices}
             overview={active.overview}
             initialGroupId={active.groupId}
@@ -1485,6 +1519,11 @@ export function ConnectAppModalHost() {
       <AdoptSessionModalHost />
       <BotMemoryDrawerHost />
       <BotSuggestionsDrawerHost />
+      <BotAvatarModalHost
+        onCreateBot={({ hostId, name, avatar, tool, model, effort, onStarted }) =>
+          newBot(hostId, tool, { name, avatar, model, effort, strictHost: true, onStarted })
+        }
+      />
     </>
   );
 }
@@ -1500,7 +1539,6 @@ export function BotsSections({ filter = '' }: { filter?: string }) {
   const hosts = useStore((s) => s.hosts);
   const view = useStore((s) => s.view);
   const [collapsed, setCollapsed] = useState<boolean>(() => lsGet('collapse-bots', false));
-  const [creating, setCreating] = useState(false);
 
   const hostNameOf = (hid: string) => hosts.find((h) => h.config.id === hid)?.config.name ?? hid;
   const hostIconOf = (hid: string) => {
@@ -1545,40 +1583,6 @@ export function BotsSections({ filter = '' }: { filter?: string }) {
   const attn = allItems.reduce((n, item) => n + needsYouCount(item.bot), 0);
   const inConnectors = view.kind === 'connectors';
 
-  const startCreateOn = async (targetHostId: string, picked?: ToolKind) => {
-    setCreating(true);
-    try {
-      await newBot(targetHostId, picked);
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  const openToolPickerOrCreate = (targetHostId: string, anchor: { clientX: number; clientY: number }) => {
-    const host = getState().hosts.find((h) => h.config.id === targetHostId);
-    const tools = host?.status.status === 'connected' ? (host.status.hello?.tools ?? []) : [];
-    const visible = selectableTools(tools, { isBot: true }).map((item) => item.kind);
-    if (visible.length > 1) {
-      const defaultTool = resolveInitialTool({
-        lastTool: lsGet<ToolKind>('last-bot-tool', lsGet<ToolKind>('last-tool', 'claude')),
-        tools,
-        ctx: { isBot: true },
-      });
-      openMenu(
-        anchor,
-        visible.map((tk) => ({
-          label: TOOL_LABEL[tk],
-          tool: tk,
-          active: tk === defaultTool,
-          hint: tk === defaultTool ? t('defaultTag') : undefined,
-          run: () => void startCreateOn(targetHostId, tk),
-        })),
-      );
-      return;
-    }
-    void startCreateOn(targetHostId);
-  };
-
   return (
     <div className="host-block bots-block">
       <div className="host-head">
@@ -1620,27 +1624,9 @@ export function BotsSections({ filter = '' }: { filter?: string }) {
             <button
               className="host-act"
               title={t('newBot')}
-              disabled={creating}
-              onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect();
-                const anchor = { clientX: r.left, clientY: r.bottom + 4 };
-                if (actionHosts.length <= 1) {
-                  openToolPickerOrCreate(actionHosts[0] ?? 'local', anchor);
-                  return;
-                }
-                openMenu(
-                  anchor,
-                  actionHosts.map((hid) => ({
-                    label: hostNameOf(hid),
-                    icon: hostIconOf(hid),
-                    active: hid === 'local',
-                    hint: hid === 'local' ? t('defaultTag') : undefined,
-                    run: () => openToolPickerOrCreate(hid, anchor),
-                  })),
-                );
-              }}
+              onClick={() => requestCreateBot(actionHosts[0] ?? 'local')}
             >
-              {creating ? <StatusSpinner size={13} /> : <Icon name="plus" size={15} />}
+              <Icon name="plus" size={15} />
             </button>
           </>
         )}
@@ -1695,7 +1681,6 @@ export function BotsDrawerPane({
   const byHost = useBots((s) => s.byHost);
   const hosts = useStore((s) => s.hosts);
   const view = useStore((s) => s.view);
-  const [creating, setCreating] = useState(false);
   const [statusTab, setStatusTab] = useState<'all' | 'running' | 'pending'>('all');
 
   const hostNameOf = (hid: string) => hosts.find((h) => h.config.id === hid)?.config.name ?? hid;
@@ -1744,40 +1729,6 @@ export function BotsDrawerPane({
 
   const inConnectors = view.kind === 'connectors';
 
-  const startCreateOn = async (targetHostId: string, picked?: ToolKind) => {
-    setCreating(true);
-    try {
-      await newBot(targetHostId, picked);
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  const openToolPickerOrCreate = (targetHostId: string, anchor: { clientX: number; clientY: number }) => {
-    const host = getState().hosts.find((h) => h.config.id === targetHostId);
-    const tools = host?.status.status === 'connected' ? (host.status.hello?.tools ?? []) : [];
-    const visible = selectableTools(tools, { isBot: true }).map((item) => item.kind);
-    if (visible.length > 1) {
-      const defaultTool = resolveInitialTool({
-        lastTool: lsGet<ToolKind>('last-bot-tool', lsGet<ToolKind>('last-tool', 'claude')),
-        tools,
-        ctx: { isBot: true },
-      });
-      openMenu(
-        anchor,
-        visible.map((tk) => ({
-          label: TOOL_LABEL[tk],
-          tool: tk,
-          active: tk === defaultTool,
-          hint: tk === defaultTool ? t('defaultTag') : undefined,
-          run: () => void startCreateOn(targetHostId, tk),
-        })),
-      );
-      return;
-    }
-    void startCreateOn(targetHostId);
-  };
-
   return (
     <>
       <div className="scope-head">
@@ -1819,27 +1770,9 @@ export function BotsDrawerPane({
               type="button"
               className="host-act"
               title={t('newBot')}
-              disabled={creating}
-              onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect();
-                const anchor = { clientX: r.left, clientY: r.bottom + 4 };
-                if (actionHosts.length <= 1) {
-                  openToolPickerOrCreate(actionHosts[0] ?? 'local', anchor);
-                  return;
-                }
-                openMenu(
-                  anchor,
-                  actionHosts.map((hid) => ({
-                    label: hostNameOf(hid),
-                    icon: hostIconOf(hid),
-                    active: hid === 'local',
-                    hint: hid === 'local' ? t('defaultTag') : undefined,
-                    run: () => openToolPickerOrCreate(hid, anchor),
-                  })),
-                );
-              }}
+              onClick={() => requestCreateBot(actionHosts[0] ?? 'local')}
             >
-              {creating ? <StatusSpinner size={13} /> : <Icon name="plus" size={15} />}
+              <Icon name="plus" size={15} />
             </button>
           </div>
         )}

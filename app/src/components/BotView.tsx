@@ -13,6 +13,7 @@ import {
   CONNECTORS_CHANGED_EVENT,
   normSrc,
   requestConnectApp,
+  requestEditBotAvatar,
   resolveBotAttentionManual,
   switchBotTool,
   useBotCall,
@@ -47,6 +48,7 @@ import { EventLine, fmtTime, PromptDiff, StatsCard } from './BotActivity';
 import { askConfirm, openMenu } from './Overlay';
 import { showChanges } from './SessionActions';
 import { Icon } from './Icon';
+import { BotAvatar } from './BotAvatar';
 
 const t = getT('bots');
 
@@ -926,6 +928,14 @@ export function BotView({ botId }: { botId: string }) {
     <div className="page bot-page">
       <div className="page-head">
         <h2>
+          <BotAvatar
+            avatar={c.avatar}
+            botId={botId}
+            name={c.name || t('untitledBot')}
+            size={36}
+            editable
+            onClick={() => requestEditBotAvatar(src, botId)}
+          />
           {c.name || t('untitledBot')}
           {src !== 'local' && <span className="pill">{hostEntry?.config.name ?? src}</span>}
           {entry && <span className="pill bot-state">{botStateLabel(entry.state)}</span>}

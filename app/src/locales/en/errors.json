@@ -154,6 +154,7 @@
     "appExiting": "App is shutting down",
     "approvalAlreadyHandled": "This approval has already been handled",
     "approvalNotFound": "Pending approval not found",
+    "avatarInvalid": "Invalid Bot avatar identifier",
     "changeAlreadyHandled": "This configuration change has already been handled",
     "computerUseUnsupported": "Computer use is only supported on Windows x64 and macOS",
     "cwdRequired": "Select a working directory",

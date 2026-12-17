@@ -91,7 +91,7 @@ function Main() {
     case 'stats':
       return <StatsView key={view.hostId} hostId={view.hostId} />;
     case 'botCreating':
-      return <BotCreatingView name={view.name} tool={view.tool} />;
+      return <BotCreatingView name={view.name} tool={view.tool} avatar={view.avatar} />;
     case 'bot':
       return (
         <BotSource.Provider value={view.src || 'local'}>

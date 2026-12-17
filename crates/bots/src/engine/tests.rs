@@ -4013,3 +4013,65 @@ async fn resolve_attention_ids_clears_only_requested_items_and_is_idempotent() {
         .unwrap();
     assert_eq!(res_bot_again["resolved"], 0);
 }
+
+#[tokio::test]
+async fn bot_avatar_persists_on_create_and_updates_without_restarting_session() {
+    let (engine, backend) = make_engine();
+    let created = engine
+        .command(
+            yi_proto::methods::BOTS_CREATE,
+            json!({
+                "cwd": "/tmp",
+                "tool": "claude",
+                "name": "Night Owl",
+                "avatar": "owl",
+                "onboard": false
+            }),
+        )
+        .await
+        .unwrap();
+    let bot_id = created["botId"].as_str().unwrap().to_string();
+    assert_eq!(created["config"]["avatar"].as_str(), Some("owl"));
+    let rev_before = created["config"]["promptRevision"].as_u64().unwrap();
+    let create_calls_before = backend.calls("session.create").len();
+    let prompt_calls_before = backend.calls("session.setSystemPrompt").len();
+
+    // Update avatar via bots.save: zero session restart, zero promptRevision bump
+    let mut cfg: BotConfig = serde_json::from_value(created["config"].clone()).unwrap();
+    cfg.avatar = Some("fox".into());
+    let saved = engine
+        .command(yi_proto::methods::BOTS_SAVE, json!({ "config": cfg }))
+        .await
+        .unwrap();
+    assert_eq!(saved["config"]["avatar"].as_str(), Some("fox"));
+    assert_eq!(saved["config"]["promptRevision"].as_u64().unwrap(), rev_before);
+    assert_eq!(backend.calls("session.create").len(), create_calls_before);
+    assert_eq!(backend.calls("session.setSystemPrompt").len(), prompt_calls_before);
+
+    // Reflected in bots.list
+    let listed = engine.command(yi_proto::methods::BOTS_LIST, json!({})).await.unwrap();
+    let found = listed["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["config"]["id"].as_str() == Some(bot_id.as_str()))
+        .unwrap();
+    assert_eq!(found["config"]["avatar"].as_str(), Some("fox"));
+
+    // Invalid avatar slug is rejected
+    let err = engine
+        .command(
+            yi_proto::methods::BOTS_CREATE,
+            json!({
+                "cwd": "/tmp",
+                "tool": "claude",
+                "name": "Bad Avatar",
+                "avatar": "../bad",
+                "onboard": false
+            }),
+        )
+        .await
+        .unwrap_err();
+    let app_err = err.downcast_ref::<yi_proto::AppError>().expect("expected AppError");
+    assert_eq!(app_err.key(), Some("bots.avatarInvalid"));
+}

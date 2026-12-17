@@ -974,6 +974,7 @@ impl Store {
                 BotConfig {
                     id: row_id.clone(),
                     name: format!("Bot ({row_id})"),
+                    avatar: None,
                     enabled: false,
                     dry_run: true,
                     workspaces: vec![],

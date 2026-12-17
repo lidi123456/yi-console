@@ -154,6 +154,7 @@
     "appExiting": "App 正在退出",
     "approvalAlreadyHandled": "这条操作已经处理过了",
     "approvalNotFound": "找不到这条待批准的操作",
+    "avatarInvalid": "无效的 Bot 头像标识",
     "changeAlreadyHandled": "这个修改已经处理过了",
     "computerUseUnsupported": "操作电脑仅支持 Windows x64 和 macOS",
     "cwdRequired": "请选择目录",

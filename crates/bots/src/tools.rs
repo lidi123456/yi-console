@@ -464,6 +464,7 @@ pub fn draft_schema() -> Value {
     json!({
         "id": "",
         "name": "",
+        "avatar": "",
         "enabled": true,
         "dryRun": false,
         "workspaces": [{"host": "", "cwd": "", "name": "", "about": ""}],
