@@ -20,9 +20,19 @@ pub fn fix_path() {
         }
     }
 
-    let mut parts: Vec<PathBuf> = std::env::var_os("PATH")
+    let mut parts: Vec<PathBuf> = Vec::new();
+    let inherited: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
+
+    #[cfg(unix)]
+    let (inherited_front, inherited_sys) = split_unix_system_paths(inherited);
+    #[cfg(windows)]
+    let (inherited_front, inherited_sys) = (inherited, Vec::<PathBuf>::new());
+
+    for p in inherited_front {
+        push_unique(&mut parts, p);
+    }
 
     if let Ok(extra) = std::env::var("YI_CONSOLE_PATH") {
         for p in std::env::split_paths(&extra) {
@@ -49,6 +59,16 @@ pub fn fix_path() {
             home.join(".local").join("bin"),
             PathBuf::from(&appdata).join("npm"),
         ]
+    } else if cfg!(target_os = "macos") {
+        vec![
+            home.join(".local/bin"),
+            home.join(".npm-global/bin"),
+            home.join(".bun/bin"),
+            home.join(".cargo/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/homebrew/sbin"),
+            PathBuf::from("/usr/local/bin"),
+        ]
     } else {
         vec![
             home.join(".local/bin"),
@@ -56,7 +76,6 @@ pub fn fix_path() {
             home.join(".bun/bin"),
             home.join(".cargo/bin"),
             PathBuf::from("/usr/local/bin"),
-            PathBuf::from("/opt/homebrew/bin"),
         ]
     };
     common.extend(crate::agents::AgentRegistry::new(false).common_install_dirs(&home));
@@ -64,6 +83,9 @@ pub fn fix_path() {
         if p.is_dir() {
             push_unique(&mut parts, p);
         }
+    }
+    for p in inherited_sys {
+        push_unique(&mut parts, p);
     }
     // Only write when something changed: on refresh other threads are running, and set_var races with C code calling getenv
     if let Ok(joined) = std::env::join_paths(parts) {
@@ -161,13 +183,33 @@ pub fn host_env_var(name: &str) -> Option<String> {
 #[cfg(unix)]
 const SKIP_ENV: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "PS1", "PS2", "TERM", "COLUMNS", "LINES", "SHELLOPTS", "BASHOPTS"];
 
+/// Partition Unix PATH entries so bare OS system dirs (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`)
+/// move behind user login shell and Homebrew dirs, while preserving any custom inherited prefixes.
+#[cfg(any(unix, test))]
+fn split_unix_system_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut front = Vec::with_capacity(paths.len());
+    let mut sys = Vec::new();
+    for p in paths {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim_end_matches('/');
+        if matches!(trimmed, "/usr/bin" | "/bin" | "/usr/sbin" | "/sbin") {
+            sys.push(p);
+        } else {
+            front.push(p);
+        }
+    }
+    (front, sys)
+}
+
 #[cfg(unix)]
 fn login_shell_env() -> Vec<(String, String)> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    // -i reads .bashrc (where nvm and API keys usually live); wrap the output in markers so anything printed by rc files doesn't get mixed in
+    let shell = default_unix_shell();
+    // Separate `-l -i -c` flags work across bash, zsh, and fish.
+    // Use POSIX `awk` with `printf "%c", 0` instead of GNU-only `env -0` (macOS BSD `/usr/bin/env` rejects `-0`).
+    let script = "printf '__AH__'; awk 'BEGIN{for(k in ENVIRON) printf \"%s=%s%c\", k, ENVIRON[k], 0}'; printf '__AH__'";
     let Some(out) = run_with_timeout(
         std::process::Command::new(&shell)
-            .args(["-lic", "printf '__AH__'; env -0; printf '__AH__'"])
+            .args(["-l", "-i", "-c", script])
             .stdin(std::process::Stdio::null()),
         Duration::from_secs(5),
     ) else {
@@ -177,6 +219,20 @@ fn login_shell_env() -> Vec<(String, String)> {
 }
 
 #[cfg(unix)]
+fn default_unix_shell() -> String {
+    if let Ok(sh) = std::env::var("SHELL") {
+        if !sh.trim().is_empty() {
+            return sh;
+        }
+    }
+    if cfg!(target_os = "macos") {
+        "/bin/zsh".into()
+    } else {
+        "/bin/bash".into()
+    }
+}
+
+#[cfg(any(unix, test))]
 fn parse_env_block(s: &str) -> Vec<(String, String)> {
     let Some(start) = s.find("__AH__").map(|i| i + 6) else {
         return vec![];
@@ -184,44 +240,120 @@ fn parse_env_block(s: &str) -> Vec<(String, String)> {
     let Some(end) = s[start..].rfind("__AH__").map(|i| i + start) else {
         return vec![];
     };
-    s[start..end]
-        .split('\0')
-        .filter_map(|kv| kv.split_once('='))
-        .filter(|(k, _)| !k.is_empty() && !k.contains(char::is_whitespace))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+    let body = &s[start..end];
+    if body.contains('\0') {
+        body.split('\0')
+            .filter_map(|kv| kv.split_once('='))
+            .filter(|(k, _)| !k.is_empty() && !k.contains(char::is_whitespace))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    } else {
+        body.lines()
+            .filter_map(|kv| kv.split_once('='))
+            .filter(|(k, _)| !k.is_empty() && !k.contains(char::is_whitespace))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
 }
 
 pub(crate) fn run_with_timeout(cmd: &mut std::process::Command, t: Duration) -> Option<Vec<u8>> {
     use std::io::Read;
+    use std::sync::mpsc;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Place child in its own process group so timeouts reap grandchildren (e.g. npm wrappers
+        // spawning native CLI binaries) that would otherwise keep the inherited stdout pipe open.
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    #[cfg(unix)]
+    let pid = child.id();
+    // Drain stdout concurrently so chatty shell rc files (>64 KiB) never deadlock on the OS pipe buffer
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let kill_group = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            if let Ok(pgid) = libc::pid_t::try_from(pid) {
+                if pgid > 1 {
+                    // SAFETY: Sending SIGKILL to the child's dedicated process group reaps orphaned grandchildren.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if start.elapsed() > t => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_group(&mut child);
                 return None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => return None,
+            Err(_) => {
+                kill_group(&mut child);
+                return None;
+            }
         }
     }
-    let mut buf = vec![];
-    child.stdout.take()?.read_to_end(&mut buf).ok()?;
-    Some(buf)
+
+    // Child exited: wait briefly for EOF on stdout; if an escaped grandchild still holds the pipe,
+    // kill the process group so we never block indefinitely.
+    match rx.recv_timeout(Duration::from_millis(500)) {
+        Ok(buf) => Some(buf),
+        Err(_) => {
+            kill_group(&mut child);
+            rx.recv_timeout(Duration::from_millis(500)).ok()
+        }
+    }
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return meta.permissions().mode() & 0o111 != 0;
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 /// Find an executable on PATH
 pub fn which(name: &str) -> Option<PathBuf> {
     let p = Path::new(name);
     if p.is_absolute() {
-        return p.is_file().then(|| p.to_path_buf());
+        return is_executable_file(p).then(|| p.to_path_buf());
     }
     let path = std::env::var_os("PATH")?;
     let exts: Vec<String> = if cfg!(windows) {
@@ -237,7 +369,7 @@ pub fn which(name: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(&path) {
         for ext in &exts {
             let cand = dir.join(format!("{name}{ext}"));
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(cand);
             }
         }
@@ -284,7 +416,16 @@ pub fn default_shell() -> String {
             "powershell".into()
         }
     } else {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into())
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    "/bin/zsh".into()
+                } else {
+                    "/bin/bash".into()
+                }
+            })
     }
 }
 
@@ -332,11 +473,72 @@ mod path_tests {
     use super::*;
 
     #[test]
+    fn env_block_supports_nul_and_newline_fallback() {
+        let nul = "welcome!\n__AH__A=1\0KEY=x=y\0MULTI=a\nb\0__AH__";
+        assert_eq!(
+            parse_env_block(nul),
+            vec![
+                ("A".into(), "1".into()),
+                ("KEY".into(), "x=y".into()),
+                ("MULTI".into(), "a\nb".into()),
+            ]
+        );
+        let nl = "banner\n__AH__FOO=bar\nPATH=/opt/homebrew/bin:/usr/bin\n__AH__";
+        assert_eq!(
+            parse_env_block(nl),
+            vec![
+                ("FOO".into(), "bar".into()),
+                ("PATH".into(), "/opt/homebrew/bin:/usr/bin".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_unix_system_paths_defers_usr_bin_behind_custom_and_homebrew() {
+        let (front, sys) = split_unix_system_paths(vec![
+            PathBuf::from("/tmp/custom-bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/sbin"),
+        ]);
+        assert_eq!(
+            front,
+            vec![PathBuf::from("/tmp/custom-bin"), PathBuf::from("/opt/homebrew/bin")]
+        );
+        assert_eq!(
+            sys,
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/sbin"),
+            ]
+        );
+    }
+
+    #[test]
     fn push_unique_ignores_trailing_slash() {
         let mut v = vec![PathBuf::from("/a/bin")];
         push_unique(&mut v, PathBuf::from("/a/bin/"));
         push_unique(&mut v, PathBuf::new());
         assert_eq!(v.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_reaps_grandchild_holding_stdout() {
+        let started = std::time::Instant::now();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 30) & sleep 30"])
+            .stdin(std::process::Stdio::null());
+        let out = run_with_timeout(&mut cmd, Duration::from_millis(250));
+        assert!(out.is_none(), "timed-out command with grandchild must return None");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "run_with_timeout must not deadlock waiting on grandchild stdout pipe"
+        );
     }
 
     #[cfg(windows)]

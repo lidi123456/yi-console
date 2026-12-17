@@ -89,12 +89,65 @@ pub(crate) fn parse(combo: &str) -> Result<(u32, Key)> {
     Ok((bits, k))
 }
 
+/// Map macOS Cmd/Option key combinations to Blink/CDP editing commands.
+/// On macOS Chrome, `Input.dispatchKeyEvent` bypasses AppKit menu translation, so shortcuts like
+/// `Cmd+A/C/V/X/Z` and `Option+Arrow/Backspace` do not execute unless CDP `"commands"` is passed.
+pub(crate) fn mac_editing_commands(key_name: &str, code: &str, mods: u32) -> &'static [&'static str] {
+    const ALT: u32 = 1;
+    const META: u32 = 4;
+    const SHIFT: u32 = 8;
+    let k = key_name.to_ascii_lowercase();
+    match mods {
+        META => match (k.as_str(), code) {
+            ("a", _) | (_, "KeyA") => &["selectAll"],
+            ("c", _) | (_, "KeyC") => &["copy"],
+            ("x", _) | (_, "KeyX") => &["cut"],
+            ("v", _) | (_, "KeyV") => &["paste"],
+            ("z", _) | (_, "KeyZ") => &["undo"],
+            ("backspace", _) | (_, "Backspace") => &["deleteToBeginningOfLine"],
+            ("arrowleft", _) | (_, "ArrowLeft") => &["moveToBeginningOfLine"],
+            ("arrowright", _) | (_, "ArrowRight") => &["moveToEndOfLine"],
+            ("arrowup", _) | (_, "ArrowUp") => &["moveToBeginningOfDocument"],
+            ("arrowdown", _) | (_, "ArrowDown") => &["moveToEndOfDocument"],
+            _ => &[],
+        },
+        m if m == (META | SHIFT) => match (k.as_str(), code) {
+            ("z", _) | (_, "KeyZ") => &["redo"],
+            ("v", _) | (_, "KeyV") => &["pasteAndMatchStyle"],
+            ("arrowleft", _) | (_, "ArrowLeft") => &["moveToBeginningOfLineAndModifySelection"],
+            ("arrowright", _) | (_, "ArrowRight") => &["moveToEndOfLineAndModifySelection"],
+            ("arrowup", _) | (_, "ArrowUp") => &["moveToBeginningOfDocumentAndModifySelection"],
+            ("arrowdown", _) | (_, "ArrowDown") => &["moveToEndOfDocumentAndModifySelection"],
+            _ => &[],
+        },
+        ALT => match (k.as_str(), code) {
+            ("backspace", _) | (_, "Backspace") => &["deleteWordBackward"],
+            ("delete", _) | (_, "Delete") => &["deleteWordForward"],
+            ("arrowleft", _) | (_, "ArrowLeft") => &["moveWordLeft"],
+            ("arrowright", _) | (_, "ArrowRight") => &["moveWordRight"],
+            _ => &[],
+        },
+        m if m == (ALT | SHIFT) => match (k.as_str(), code) {
+            ("arrowleft", _) | (_, "ArrowLeft") => &["moveWordLeftAndModifySelection"],
+            ("arrowright", _) | (_, "ArrowRight") => &["moveWordRightAndModifySelection"],
+            _ => &[],
+        },
+        _ => &[],
+    }
+}
+
 async fn send(b: &Browser, tab: &Tab, kind: &str, k: &Key, mods: u32, with_text: bool) -> Result<bool> {
     let mut p = json!({"type": kind, "modifiers": mods, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.key_code});
     if with_text {
         if let Some(t) = &k.text {
             p["text"] = json!(t);
             p["unmodifiedText"] = json!(t);
+        }
+    }
+    if cfg!(target_os = "macos") && kind != "keyUp" {
+        let cmds = mac_editing_commands(&k.key, &k.code, mods);
+        if !cmds.is_empty() {
+            p["commands"] = json!(cmds);
         }
     }
     b.input(tab, "Input.dispatchKeyEvent", p).await
@@ -147,5 +200,20 @@ mod tests {
         assert_eq!(parse("+").unwrap().1.key, "+");
         assert!(parse("Hyper+x").is_err());
         assert!(parse("Foo").is_err());
+    }
+
+    #[test]
+    fn mac_editing_commands_maps_cmd_and_option_shortcuts() {
+        assert_eq!(mac_editing_commands("a", "KeyA", 4), &["selectAll"]);
+        assert_eq!(mac_editing_commands("c", "KeyC", 4), &["copy"]);
+        assert_eq!(mac_editing_commands("v", "KeyV", 4), &["paste"]);
+        assert_eq!(mac_editing_commands("x", "KeyX", 4), &["cut"]);
+        assert_eq!(mac_editing_commands("z", "KeyZ", 4), &["undo"]);
+        assert_eq!(mac_editing_commands("z", "KeyZ", 4 | 8), &["redo"]);
+        assert_eq!(mac_editing_commands("Backspace", "Backspace", 1), &["deleteWordBackward"]);
+        assert_eq!(mac_editing_commands("ArrowLeft", "ArrowLeft", 1 | 8), &["moveWordLeftAndModifySelection"]);
+        // Control shortcuts and plain keys emit no macOS editing override
+        assert!(mac_editing_commands("a", "KeyA", 2).is_empty());
+        assert!(mac_editing_commands("a", "KeyA", 0).is_empty());
     }
 }

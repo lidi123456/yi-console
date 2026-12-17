@@ -359,13 +359,13 @@ impl VaultIndex {
         if self.notes.contains_key(&with_md) {
             return Some(with_md);
         }
-        let with_md_low = with_md.to_lowercase();
-        if let Some((k, _)) = self.notes.iter().find(|(k, _)| k.to_lowercase() == with_md_low) {
+        let with_md_low = nfc_lower(&with_md);
+        if let Some((k, _)) = self.notes.iter().find(|(k, _)| nfc_lower(k) == with_md_low) {
             return Some(k.clone());
         }
         // 2. Basename (title) match if target has no slash, preferring shortest path
         if !clean.contains('/') {
-            let target_stem = clean.strip_suffix(".md").unwrap_or(clean).to_lowercase();
+            let target_stem = nfc_lower(clean.strip_suffix(".md").unwrap_or(clean));
             let mut matches: Vec<&String> = self
                 .notes
                 .iter()
@@ -382,7 +382,7 @@ impl VaultIndex {
         let mut suffix_matches: Vec<&String> = self
             .notes
             .keys()
-            .filter(|k| k.to_lowercase().ends_with(&suffix))
+            .filter(|k| nfc_lower(k).ends_with(&suffix))
             .collect();
         suffix_matches.sort_by_key(|p| (p.len(), (*p).clone()));
         suffix_matches.first().map(|s| (*s).clone())
@@ -502,8 +502,8 @@ impl VaultIndex {
         if q.is_empty() {
             return vec![];
         }
-        let q_low = q.to_lowercase();
-        let tokens = tokenize_query(q);
+        let q_low = nfc_lower(q);
+        let tokens = tokenize_query(&q_low);
         let mut hits = Vec::new();
         for (path, note) in &self.notes {
             let mut score: i64 = 0;
@@ -512,17 +512,17 @@ impl VaultIndex {
             } else if note.title_lower.contains(&q_low) {
                 score += 70;
             }
-            if path.to_lowercase().contains(&q_low) {
+            if nfc_lower(path).contains(&q_low) {
                 score += 40;
             }
-            if note.meta.tags.iter().any(|t| t.to_lowercase().contains(&q_low)) {
+            if note.meta.tags.iter().any(|t| nfc_lower(t).contains(&q_low)) {
                 score += 45;
             }
             if note
                 .meta
                 .project
                 .as_ref()
-                .is_some_and(|p| p.to_lowercase().contains(&q_low))
+                .is_some_and(|p| nfc_lower(p).contains(&q_low))
             {
                 score += 35;
             }
@@ -533,7 +533,7 @@ impl VaultIndex {
                 if note.title_lower.contains(tok) {
                     score += 16;
                 }
-                if note.meta.tags.iter().any(|t| t.to_lowercase().contains(tok)) {
+                if note.meta.tags.iter().any(|t| nfc_lower(t).contains(tok)) {
                     score += 12;
                 }
                 if note.body_lower.contains(tok) {
@@ -556,6 +556,27 @@ impl VaultIndex {
         });
         hits.truncate(limit.max(1));
         hits
+    }
+
+    fn canonical_note_key<'a>(&'a self, rel_path: &str) -> Option<&'a str> {
+        if let Some((k, _)) = self.notes.get_key_value(rel_path) {
+            return Some(k.as_str());
+        }
+        let target_low = nfc_lower(rel_path);
+        self.notes
+            .keys()
+            .find(|k| nfc_lower(k) == target_low)
+            .map(String::as_str)
+    }
+
+    fn backlinks_for_path(&self, target_path: &str) -> Option<&Vec<BacklinkHit>> {
+        self.backlinks.get(target_path).or_else(|| {
+            let target_low = nfc_lower(target_path);
+            self.backlinks
+                .iter()
+                .find(|(k, _)| nfc_lower(k) == target_low)
+                .map(|(_, v)| v)
+        })
     }
 
     pub fn detail(
@@ -602,8 +623,12 @@ impl VaultIndex {
         for l in &mut outlinks {
             l.resolved_path = self.resolve_wikilink(&l.target);
         }
-        let backlinks = self.backlinks.get(&clean).cloned().unwrap_or_default();
-        let unlinked_mentions = self.unlinked_mentions(&clean, &meta.title);
+        let index_key = self.canonical_note_key(&clean).unwrap_or(&clean);
+        let backlinks = self
+            .backlinks_for_path(index_key)
+            .cloned()
+            .unwrap_or_default();
+        let unlinked_mentions = self.unlinked_mentions(index_key, &meta.title);
         let doc = parse_doc(&raw);
         Ok(NoteDetail {
             meta,
@@ -621,19 +646,20 @@ impl VaultIndex {
     /// Find notes mentioning `target_title` in plain prose (outside code fences and `[[...]]` links)
     /// that do not already link to `target_path`.
     pub fn unlinked_mentions(&self, target_path: &str, target_title: &str) -> Vec<BacklinkHit> {
-        let needle = target_title.trim().to_lowercase();
+        let needle = nfc_lower(target_title.trim());
         if needle.chars().count() < 2 {
             return vec![];
         }
-        let linked_sources: HashSet<&str> = self
-            .backlinks
-            .get(target_path)
-            .map(|list| list.iter().map(|b| b.source_path.as_str()).collect())
+        let target_low = nfc_lower(target_path);
+        let linked_sources: HashSet<String> = self
+            .backlinks_for_path(target_path)
+            .map(|list| list.iter().map(|b| nfc_lower(&b.source_path)).collect())
             .unwrap_or_default();
         let needle_is_ascii = needle.is_ascii();
         let mut out = Vec::new();
         for (src_path, note) in &self.notes {
-            if src_path == target_path || linked_sources.contains(src_path.as_str()) {
+            let src_low = nfc_lower(src_path);
+            if src_low == target_low || linked_sources.contains(&src_low) {
                 continue;
             }
             if !note.body_lower.contains(&needle) {
@@ -865,8 +891,8 @@ fn is_attachment_dir(rel_dir: &str, attachment_folder: &str) -> bool {
     if af.is_empty() {
         return false;
     }
-    let rel_low = rel_dir.to_lowercase();
-    let af_low = af.to_lowercase();
+    let rel_low = nfc_lower(rel_dir);
+    let af_low = nfc_lower(af);
     rel_low == af_low || rel_low.starts_with(&format!("{af_low}/"))
 }
 
@@ -1050,8 +1076,8 @@ pub fn index_from_raw(
         outline,
         outlinks,
         frontmatter_lines: doc.frontmatter_lines,
-        body_lower: doc.body.to_lowercase(),
-        title_lower: title.to_lowercase(),
+        body_lower: nfc_lower(&doc.body),
+        title_lower: nfc_lower(&title),
         raw_len: md.len(),
         mtime_ms,
     }
@@ -1367,4 +1393,265 @@ fn build_match_snippet(body_lower: &str, fallback_excerpt: &str, q_low: &str, to
         }
     }
     fallback_excerpt.to_string()
+}
+
+/// Zero-dependency NFC folding for macOS APFS/HFS+ NFD filenames and user search queries.
+/// Composes Hangul Jamo syllables (Unicode Standard 3.12), Japanese Hiragana/Katakana
+/// dakuten/handakuten, and common Latin/Cyrillic combining diacritics.
+pub fn nfc_fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    let mut out: Vec<char> = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        if let Some(&prev) = out.last() {
+            if let Some(composed) = compose_pair(prev, ch) {
+                *out.last_mut().unwrap() = composed;
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out.into_iter().collect()
+}
+
+/// NFC-normalized lowercase string used for cross-platform path/title/wikilink/search matching.
+pub fn nfc_lower(s: &str) -> String {
+    nfc_fold(s).to_lowercase()
+}
+
+fn compose_pair(base: char, comb: char) -> Option<char> {
+    let b = base as u32;
+    let c = comb as u32;
+
+    // Hangul L + V -> LV syllable (Unicode Standard section 3.12)
+    if (0x1100..=0x1112).contains(&b) && (0x1161..=0x1175).contains(&c) {
+        let l_idx = b - 0x1100;
+        let v_idx = c - 0x1161;
+        return char::from_u32(0xAC00 + (l_idx * 21 + v_idx) * 28);
+    }
+    // Hangul LV + T -> LVT syllable
+    if (0xAC00..=0xD7A3).contains(&b) && (b - 0xAC00) % 28 == 0 && (0x11A8..=0x11C2).contains(&c) {
+        return char::from_u32(b + (c - 0x11A7));
+    }
+
+    // Japanese Hiragana / Katakana combining voiced & semi-voiced marks
+    match comb {
+        '\u{3099}' => {
+            if matches!(
+                b,
+                0x304B | 0x304D | 0x304F | 0x3051 | 0x3053
+                    | 0x3055 | 0x3057 | 0x3059 | 0x305B | 0x305D
+                    | 0x305F | 0x3061 | 0x3064 | 0x3066 | 0x3068
+                    | 0x306F | 0x3072 | 0x3075 | 0x3078 | 0x307B
+                    | 0x309D
+                    | 0x30AB | 0x30AD | 0x30AF | 0x30B1 | 0x30B3
+                    | 0x30B5 | 0x30B7 | 0x30B9 | 0x30BB | 0x30BD
+                    | 0x30BF | 0x30C1 | 0x30C4 | 0x30C6 | 0x30C8
+                    | 0x30CF | 0x30D2 | 0x30D5 | 0x30D8 | 0x30DB
+                    | 0x30FD
+            ) {
+                return char::from_u32(b + 1);
+            }
+            return match base {
+                '\u{3046}' => Some('\u{3094}'), // う + ゙ -> ゔ
+                '\u{30A6}' => Some('\u{30F4}'), // ウ + ゙ -> ヴ
+                '\u{30EF}' => Some('\u{30F7}'), // ワ + ゙ -> ヷ
+                '\u{30F0}' => Some('\u{30F8}'), // ヰ + ゙ -> ヸ
+                '\u{30F1}' => Some('\u{30F9}'), // ヱ + ゙ -> ヹ
+                '\u{30F2}' => Some('\u{30FA}'), // ヲ + ゙ -> ヺ
+                _ => None,
+            };
+        }
+        '\u{309A}' => {
+            if matches!(
+                b,
+                0x306F | 0x3072 | 0x3075 | 0x3078 | 0x307B | 0x30CF | 0x30D2 | 0x30D5 | 0x30D8 | 0x30DB
+            ) {
+                return char::from_u32(b + 2);
+            }
+            return None;
+        }
+        // Combining Grave Accent
+        '\u{0300}' => match base {
+            'A' => Some('\u{00C0}'), 'E' => Some('\u{00C8}'), 'I' => Some('\u{00CC}'),
+            'O' => Some('\u{00D2}'), 'U' => Some('\u{00D9}'),
+            'a' => Some('\u{00E0}'), 'e' => Some('\u{00E8}'), 'i' => Some('\u{00EC}'),
+            'o' => Some('\u{00F2}'), 'u' => Some('\u{00F9}'),
+            '\u{00DC}' => Some('\u{01DB}'), '\u{00FC}' => Some('\u{01DC}'),
+            _ => None,
+        },
+        // Combining Acute Accent
+        '\u{0301}' => match base {
+            'A' => Some('\u{00C1}'), 'C' => Some('\u{0106}'), 'E' => Some('\u{00C9}'),
+            'I' => Some('\u{00CD}'), 'L' => Some('\u{0139}'), 'N' => Some('\u{0143}'),
+            'O' => Some('\u{00D3}'), 'R' => Some('\u{0154}'), 'S' => Some('\u{015A}'),
+            'U' => Some('\u{00DA}'), 'Y' => Some('\u{00DD}'), 'Z' => Some('\u{0179}'),
+            'a' => Some('\u{00E1}'), 'c' => Some('\u{0107}'), 'e' => Some('\u{00E9}'),
+            'i' => Some('\u{00ED}'), 'l' => Some('\u{013A}'), 'n' => Some('\u{0144}'),
+            'o' => Some('\u{00F3}'), 'r' => Some('\u{0155}'), 's' => Some('\u{015B}'),
+            'u' => Some('\u{00FA}'), 'y' => Some('\u{00FD}'), 'z' => Some('\u{017A}'),
+            '\u{00DC}' => Some('\u{01D7}'), '\u{00FC}' => Some('\u{01D8}'),
+            _ => None,
+        },
+        // Combining Circumflex Accent
+        '\u{0302}' => match base {
+            'A' => Some('\u{00C2}'), 'C' => Some('\u{0108}'), 'E' => Some('\u{00CA}'),
+            'G' => Some('\u{011C}'), 'H' => Some('\u{0124}'), 'I' => Some('\u{00CE}'),
+            'J' => Some('\u{0134}'), 'O' => Some('\u{00D4}'), 'S' => Some('\u{015C}'),
+            'U' => Some('\u{00DB}'), 'W' => Some('\u{0174}'), 'Y' => Some('\u{0176}'),
+            'a' => Some('\u{00E2}'), 'c' => Some('\u{0109}'), 'e' => Some('\u{00EA}'),
+            'g' => Some('\u{011D}'), 'h' => Some('\u{0125}'), 'i' => Some('\u{00EE}'),
+            'j' => Some('\u{0135}'), 'o' => Some('\u{00F4}'), 's' => Some('\u{015D}'),
+            'u' => Some('\u{00FB}'), 'w' => Some('\u{0175}'), 'y' => Some('\u{0177}'),
+            _ => None,
+        },
+        // Combining Tilde
+        '\u{0303}' => match base {
+            'A' => Some('\u{00C3}'), 'I' => Some('\u{0128}'), 'N' => Some('\u{00D1}'),
+            'O' => Some('\u{00D5}'), 'U' => Some('\u{0168}'),
+            'a' => Some('\u{00E3}'), 'i' => Some('\u{0129}'), 'n' => Some('\u{00F1}'),
+            'o' => Some('\u{00F5}'), 'u' => Some('\u{0169}'),
+            _ => None,
+        },
+        // Combining Macron
+        '\u{0304}' => match base {
+            'A' => Some('\u{0100}'), 'E' => Some('\u{0112}'), 'I' => Some('\u{012A}'),
+            'O' => Some('\u{014C}'), 'U' => Some('\u{016A}'),
+            'a' => Some('\u{0101}'), 'e' => Some('\u{0113}'), 'i' => Some('\u{012B}'),
+            'o' => Some('\u{014D}'), 'u' => Some('\u{016B}'),
+            '\u{00DC}' => Some('\u{01D5}'), '\u{00FC}' => Some('\u{01D6}'),
+            _ => None,
+        },
+        // Combining Breve
+        '\u{0306}' => match base {
+            'A' => Some('\u{0102}'), 'E' => Some('\u{0114}'), 'G' => Some('\u{011E}'),
+            'I' => Some('\u{012C}'), 'O' => Some('\u{014E}'), 'U' => Some('\u{016C}'),
+            'a' => Some('\u{0103}'), 'e' => Some('\u{0115}'), 'g' => Some('\u{011F}'),
+            'i' => Some('\u{012D}'), 'o' => Some('\u{014F}'), 'u' => Some('\u{016D}'),
+            '\u{0418}' => Some('\u{0419}'), '\u{0438}' => Some('\u{0439}'),
+            _ => None,
+        },
+        // Combining Diaeresis
+        '\u{0308}' => match base {
+            'A' => Some('\u{00C4}'), 'E' => Some('\u{00CB}'), 'I' => Some('\u{00CF}'),
+            'O' => Some('\u{00D6}'), 'U' => Some('\u{00DC}'), 'Y' => Some('\u{0178}'),
+            'a' => Some('\u{00E4}'), 'e' => Some('\u{00EB}'), 'i' => Some('\u{00EF}'),
+            'o' => Some('\u{00F6}'), 'u' => Some('\u{00FC}'), 'y' => Some('\u{00FF}'),
+            '\u{0415}' => Some('\u{0401}'), '\u{0435}' => Some('\u{0451}'),
+            _ => None,
+        },
+        // Combining Ring Above
+        '\u{030A}' => match base {
+            'A' => Some('\u{00C5}'), 'U' => Some('\u{016E}'),
+            'a' => Some('\u{00E5}'), 'u' => Some('\u{016F}'),
+            _ => None,
+        },
+        // Combining Caron
+        '\u{030C}' => match base {
+            'A' => Some('\u{01CD}'), 'C' => Some('\u{010C}'), 'D' => Some('\u{010E}'),
+            'E' => Some('\u{011A}'), 'I' => Some('\u{01CF}'), 'L' => Some('\u{013D}'),
+            'N' => Some('\u{0147}'), 'O' => Some('\u{01D1}'), 'R' => Some('\u{0158}'),
+            'S' => Some('\u{0160}'), 'T' => Some('\u{0164}'), 'U' => Some('\u{01D3}'),
+            'Z' => Some('\u{017D}'),
+            'a' => Some('\u{01CE}'), 'c' => Some('\u{010D}'), 'd' => Some('\u{010F}'),
+            'e' => Some('\u{011B}'), 'i' => Some('\u{01D0}'), 'l' => Some('\u{013E}'),
+            'n' => Some('\u{0148}'), 'o' => Some('\u{01D2}'), 'r' => Some('\u{0159}'),
+            's' => Some('\u{0161}'), 't' => Some('\u{0165}'), 'u' => Some('\u{01D4}'),
+            'z' => Some('\u{017E}'),
+            '\u{00DC}' => Some('\u{01D9}'), '\u{00FC}' => Some('\u{01DA}'),
+            _ => None,
+        },
+        // Combining Cedilla
+        '\u{0327}' => match base {
+            'C' => Some('\u{00C7}'), 'G' => Some('\u{0122}'), 'K' => Some('\u{0136}'),
+            'L' => Some('\u{013B}'), 'N' => Some('\u{0145}'), 'R' => Some('\u{0156}'),
+            'S' => Some('\u{015E}'), 'T' => Some('\u{0162}'),
+            'c' => Some('\u{00E7}'), 'g' => Some('\u{0123}'), 'k' => Some('\u{0137}'),
+            'l' => Some('\u{013C}'), 'n' => Some('\u{0146}'), 'r' => Some('\u{0157}'),
+            's' => Some('\u{015F}'), 't' => Some('\u{0163}'),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nfc_fold_handles_latin_japanese_and_hangul() {
+        // Latin acute & umlaut (macOS NFD -> NFC)
+        assert_eq!(nfc_fold("Cafe\u{0301}"), "Caf\u{00E9}");
+        assert_eq!(nfc_fold("u\u{0308}ber"), "\u{00FC}ber");
+        // Japanese Hiragana/Katakana dakuten & handakuten
+        assert_eq!(nfc_fold("\u{304B}\u{3099}\u{306F}\u{309A}"), "\u{304C}\u{3071}");
+        assert_eq!(nfc_fold("\u{30AB}\u{3099}\u{30CF}\u{309A}"), "\u{30AC}\u{30D1}");
+        // Korean Hangul Jamo L+V+T -> composed syllables (U+D55C U+AE00)
+        assert_eq!(
+            nfc_fold("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"),
+            "\u{D55C}\u{AE00}"
+        );
+    }
+
+    #[test]
+    fn wikilink_and_search_match_across_nfd_and_nfc() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dummy.md");
+        std::fs::write(&file, "hello").unwrap();
+        let md = std::fs::metadata(&file).unwrap();
+
+        let mut idx = VaultIndex::default();
+        let nfd_latin = "Notes/Cafe\u{0301}.md";
+        let nfd_hangul = "Notes/\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.md";
+        let nfd_jp = "Notes/\u{304B}\u{3099}\u{304F}.md";
+
+        idx.notes.insert(
+            nfd_latin.to_string(),
+            index_from_raw("v1", nfd_latin, "Body about cafe\u{0301}", &md, false),
+        );
+        idx.notes.insert(
+            nfd_hangul.to_string(),
+            index_from_raw("v1", nfd_hangul, "Hangul note", &md, false),
+        );
+        idx.notes.insert(
+            nfd_jp.to_string(),
+            index_from_raw("v1", nfd_jp, "Japanese note", &md, false),
+        );
+
+        // NFC wikilinks resolve NFD paths and titles
+        assert_eq!(idx.resolve_wikilink("Caf\u{00E9}").as_deref(), Some(nfd_latin));
+        assert_eq!(idx.resolve_wikilink("Notes/Caf\u{00E9}").as_deref(), Some(nfd_latin));
+        assert_eq!(idx.resolve_wikilink("\u{D55C}\u{AE00}").as_deref(), Some(nfd_hangul));
+        assert_eq!(idx.resolve_wikilink("\u{304C}\u{304F}").as_deref(), Some(nfd_jp));
+
+        // NFC search queries match NFD filenames/titles/bodies
+        let empty = HashMap::new();
+        assert_eq!(idx.search("caf\u{00E9}", &empty, 10)[0].meta.path, nfd_latin);
+        assert_eq!(idx.search("\u{D55C}\u{AE00}", &empty, 10)[0].meta.path, nfd_hangul);
+        assert_eq!(idx.search("\u{304C}\u{304F}", &empty, 10)[0].meta.path, nfd_jp);
+
+        // `unlinked_mentions` excludes both self and already-linked notes across NFC/NFD path variants
+        idx.notes.insert(
+            "Notes/Linked.md".to_string(),
+            index_from_raw(
+                "v1",
+                "Notes/Linked.md",
+                "Links to [[Caf\u{00E9}]] and also mentions caf\u{00E9} in prose",
+                &md,
+                false,
+            ),
+        );
+        idx.notes.insert(
+            "Notes/Plain.md".to_string(),
+            index_from_raw("v1", "Notes/Plain.md", "Mentions caf\u{00E9} without link", &md, false),
+        );
+        idx.rebuild_links();
+
+        // Query using NFC path while index stores NFD path (`Notes/Cafe\u{0301}.md`)
+        let mentions = idx.unlinked_mentions("Notes/Caf\u{00E9}.md", "Caf\u{00E9}");
+        let sources: Vec<&str> = mentions.iter().map(|m| m.source_path.as_str()).collect();
+        assert_eq!(sources, vec!["Notes/Plain.md"]);
+    }
 }

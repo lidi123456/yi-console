@@ -138,6 +138,35 @@ export function App() {
     return () => window.removeEventListener('yi-console:keep-awake-changed', onAwake);
   }, []);
   useEffect(() => {
+    if (!isTauri) return;
+    let off: (() => void) | undefined;
+    let cancelled = false;
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen('app-close-shortcut', async () => {
+          const ev = new CustomEvent('yi-console:close-active-tab', { cancelable: true });
+          window.dispatchEvent(ev);
+          if (!ev.defaultPrevented) {
+            try {
+              const { invoke } = await import('@tauri-apps/api/core');
+              await invoke('hide_main_window');
+            } catch {
+              /* ignore */
+            }
+          }
+        }),
+      )
+      .then((unlisten) => {
+        if (cancelled) unlisten();
+        else off = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, []);
+  useEffect(() => {
     document.title = attn > 0 ? `(${attn}) Yi Console` : 'Yi Console';
   }, [attn]);
   // Sync desktop tray badge & OS keep-awake assertion when running / waiting / unread counts change

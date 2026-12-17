@@ -4,6 +4,7 @@
 // while keeping clean Obsidian-compatible Markdown (.md) as the underlying disk format.
 
 import { Mark, markInputRule, textblockTypeInputRule, type Editor as TiptapEditor, type JSONContent } from '@tiptap/core';
+import { isImeComposing } from '../../keyboard';
 import {
   EditorContent,
   Extension,
@@ -535,6 +536,7 @@ function MermaidNodeView({ node, updateAttributes, deleteNode, selected, getPos 
               placeholder={t('mermaidPlaceholder')}
               onChange={(e) => updateAttributes({ code: e.target.value })}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Escape') {
                   e.preventDefault();
                   setEditing(false);
@@ -629,6 +631,7 @@ function MathNodeView({ node, updateAttributes, deleteNode, selected, getPos }: 
               autoFocus
               onChange={(e) => updateAttributes({ tex: e.target.value })}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Escape' || ((e.metaKey || e.ctrlKey) && e.key === 'Enter')) {
                   e.preventDefault();
                   setEditing(false);
@@ -1825,6 +1828,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         return false;
       },
       handleKeyDown(_view, event) {
+        if (isImeComposing(event)) return false;
         const st = menuStateRef.current;
         if (st.menu) {
           const count = st.menu.kind === 'slash' ? st.filteredSlash.length : st.filteredWiki.length;
@@ -3609,6 +3613,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
                   placeholder={t('wikilinkTargetPh')}
                   onChange={(e) => setWikiEditTarget(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       wikiPreview.onSaveEdit(wikiEditTarget, wikiEditAlias);
@@ -3624,6 +3629,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
                   placeholder={t('wikilinkAliasPh')}
                   onChange={(e) => setWikiEditAlias(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       wikiPreview.onSaveEdit(wikiEditTarget, wikiEditAlias);

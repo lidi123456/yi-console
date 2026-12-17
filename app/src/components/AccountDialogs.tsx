@@ -1,11 +1,13 @@
 // Account manager sub-dialogs: the add chooser, the sign-in dialog (device code / link / paste code / terminal),
 // the API key drawer, import and export. Each tool gets its own options and fields (`TOOL_SPEC`).
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useBack } from '../back';
+import { readClipboard, writeClipboard } from '../clipboard';
 import { getT, trErr, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { isUnknownMethod, rpcErrorDetail, type ErrorDetail } from '../rpcError';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
-import { useBack } from '../back';
 import {
   resolveAgentDisplay,
   type AccountLoginUpdate,
@@ -22,11 +24,8 @@ export const tx = getT('accounts');
 const txDyn = (k: string): string => String(tx(k as never));
 
 export async function copyText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
+  if (await writeClipboard(text)) {
     toast(tx('copied'), 'info');
-  } catch {
-    /* clipboard blocked: the text stays visible for manual copy */
   }
 }
 
@@ -215,6 +214,7 @@ export function Layer({
   useBack(true, onClose);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault();
         onClose();
@@ -594,6 +594,7 @@ export function LoginDialog({
                   disabled={!job}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
                     if (e.key === 'Enter') void send();
                   }}
                 />
@@ -887,11 +888,8 @@ export function AccountDrawer({
     }
   };
   const pasteKey = async () => {
-    try {
-      setApiKey((await navigator.clipboard.readText()).trim());
-    } catch {
-      /* clipboard read not allowed */
-    }
+    const pasted = await readClipboard(true);
+    if (pasted) setApiKey(pasted);
   };
 
   const keyFirstLayout = !!spec.hintKey && !spec.supportsProvider;

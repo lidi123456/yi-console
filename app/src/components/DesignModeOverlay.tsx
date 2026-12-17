@@ -4,6 +4,7 @@ import { addContextRefToChat } from '../contextRefs';
 import { focusComposerAtEnd, insertOrAppendComposerText, setComposerImages } from '../composerState';
 import { filePath } from '../chatImages';
 import { getT, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { sessionInfo, skey as sessionKey, toast } from '../store';
 import { Icon } from './Icon';
 import { openFileInPanel } from './SessionActions';
@@ -235,7 +236,7 @@ export function DesignModeOverlay({
               placeholder={t('designNotePlaceholder')}
               onChange={(e) => setComment(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                if (e.key === 'Enter' && !isImeComposing(e)) {
                   e.preventDefault();
                   addCurrent();
                 } else if (e.key === 'Escape') {

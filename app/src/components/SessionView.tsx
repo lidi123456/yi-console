@@ -7,6 +7,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
+import { hasNoPrimaryOrCtrlMod, isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
 import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
@@ -192,11 +193,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   // Lift Cmd/Ctrl+P QuickOpen globally inside SessionView when FilePanel is closed (FilePanel handles it when open)
   useEffect(() => {
     if (filesOnly || browserOnly || files) return;
-    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || getState().palette) return;
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-      if (!mod || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'p') return;
+      if (isImeComposing(e) || getState().palette) return;
+      if (!isPrimaryMod(e) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'p') return;
       if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim, .qo-scrim')) return;
       const tgt = e.target as HTMLElement | null;
       if (tgt?.closest('.xterm, .term, .modal-bg, .dlg-bg, .palette, .qo')) return;
@@ -492,10 +491,13 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   useEffect(() => {
     if (!isChatMode || prompts.length === 0) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isImeComposing(e)) return;
       if (getState().palette) return;
-      const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? e.metaKey : e.ctrlKey;
-      if (!e.altKey || !e.shiftKey || mod) return;
+      if (!e.altKey || !e.shiftKey || !hasNoPrimaryOrCtrlMod(e)) return;
+      if (isMacPlatform()) {
+        const el = e.target instanceof Element ? e.target : document.activeElement;
+        if (el?.closest('input, textarea, [contenteditable="true"], [contenteditable=""], .cm-editor')) return;
+      }
       if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
         e.preventDefault();
         stepPromptRef.current(e.key === 'ArrowUp' ? -1 : 1);

@@ -601,11 +601,17 @@ export function fmtSize(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function toB64(s: string): string {
-  const bytes = new TextEncoder().encode(s);
+/** Encode raw bytes to standard base64 in chunks (safe for large buffers without call-stack overflow). */
+export function bytesToB64(bytes: Uint8Array): string {
   let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
   return btoa(bin);
+}
+
+export function toB64(s: string): string {
+  return bytesToB64(new TextEncoder().encode(s));
 }
 
 export function isMobile(): boolean {
@@ -682,9 +688,28 @@ export function sessionMarkdown(info: SessionInfo, events: HubEvent[], toolLabel
   return out.join('\n');
 }
 
-/** Download a text file in the browser / desktop app */
-export function downloadText(name: string, text: string, type = 'text/markdown') {
-  const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
+/**
+ * Save bytes as a local file:
+ * - On Tauri desktop, opens the native Save As dialog (`save_file`) because macOS WKWebView has no
+ *   built-in `<a download>` handler. Returns `false` if the user cancels the dialog.
+ * - On web / mobile fallback, triggers a browser Blob download and returns `true`.
+ */
+export async function saveBytesFile(
+  name: string,
+  bytes: Uint8Array,
+  type = 'application/octet-stream',
+): Promise<boolean> {
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return await invoke<boolean>('save_file', { name, data: bytesToB64(bytes) });
+    } catch {
+      // Mobile has no native Save As dialog; fall through to browser download
+    }
+  }
+  const buf = new Uint8Array(bytes.byteLength);
+  buf.set(bytes);
+  const url = URL.createObjectURL(new Blob([buf], { type }));
   const a = document.createElement('a');
   a.href = url;
   a.download = name;
@@ -692,6 +717,12 @@ export function downloadText(name: string, text: string, type = 'text/markdown')
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return true;
+}
+
+/** Download a text file in the browser / desktop app. Returns `false` if cancelled in a native Save dialog. */
+export function downloadText(name: string, text: string, type = 'text/markdown'): Promise<boolean> {
+  return saveBytesFile(name, new TextEncoder().encode(text), `${type};charset=utf-8`);
 }
 
 /** Replace characters not allowed in file names */

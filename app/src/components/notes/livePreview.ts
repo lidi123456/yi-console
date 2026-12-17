@@ -638,10 +638,11 @@ function buildDecorations(view: EditorView, cb: LivePreviewCallbacks, bodyOnly: 
         }
       }
 
-      // Wikilinks `[[target]]` / `[[target|alias]]`
-      const wlRe = /(?<!!)\[\[([^\]\n]+)\]\]/g;
+      // Wikilinks `[[target]]` / `[[target|alias]]` (avoid regex lookbehind for macOS 13.0-13.3 WKWebView compat)
+      const wlRe = /\[\[([^\]\n]+)\]\]/g;
       let wm: RegExpExecArray | null;
       while ((wm = wlRe.exec(text)) !== null) {
+        if (wm.index > 0 && text[wm.index - 1] === '!') continue;
         const a = line.from + wm.index;
         const b = a + wm[0].length;
         if (overlapsReplaced(a, b)) continue;

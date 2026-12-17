@@ -451,6 +451,70 @@ pub(crate) fn native_env_override_vars() -> &'static [&'static str] {
     &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]
 }
 
+/// On macOS, Yi Console runs Cursor with `AGENT_CLI_CREDENTIAL_STORE=file` so account switches never
+/// touch Keychain; however a user who signed in natively via `cursor-agent login` in their terminal has
+/// credentials in macOS Keychain (`cursor-access-token`). Merge Keychain entries read-only when file
+/// auth is absent so native status detection and host capture still see that login.
+#[cfg(target_os = "macos")]
+fn with_macos_keychain_fallback(mut snap: SnapshotBundle) -> SnapshotBundle {
+    if snap.is_empty() {
+        if let Ok(kr) = crate::keyring::snapshot(&super::KEYRING_SPEC) {
+            if !kr.is_empty() {
+                snap.keyring = kr;
+            }
+        }
+    }
+    snap
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_macos_keychain_fallback(snap: SnapshotBundle) -> SnapshotBundle {
+    snap
+}
+
+/// Convert a macOS Keychain-only Cursor snapshot into a `.cursor/auth.json` file snapshot so the
+/// captured account works cleanly under `AGENT_CLI_CREDENTIAL_STORE=file` and passes
+/// `validate_host_snapshot_entries` (which rejects non-empty `snap.keyring` when `keyring_spec()` is `None`).
+/// Returns `true` when `.cursor/auth.json` was materialized from Keychain entries.
+#[cfg(any(target_os = "macos", test))]
+fn materialize_keychain_cursor_auth_json(snap: &mut SnapshotBundle) -> bool {
+    use base64::Engine;
+    if !snap.files.is_empty() || snap.keyring.is_empty() {
+        return false;
+    }
+    let mut access = None::<String>;
+    let mut refresh = None::<String>;
+    for e in &snap.keyring {
+        let secret = e.secret.trim();
+        if secret.is_empty() {
+            continue;
+        }
+        if e.service.contains("cursor-refresh-token") {
+            refresh = Some(secret.to_string());
+        } else if e.service.contains("cursor-access-token") || e.service.eq_ignore_ascii_case("cursor") {
+            access = Some(secret.to_string());
+        }
+    }
+    // Always clear keyring entries on macOS file-store mode so `validate_host_snapshot_entries`
+    // never fails with `account.snapshotInvalidKeyring`.
+    snap.keyring.clear();
+    let Some(access_token) = access else {
+        return false;
+    };
+    let mut obj = serde_json::json!({ "accessToken": access_token });
+    if let Some(rt) = refresh {
+        obj["refreshToken"] = serde_json::json!(rt);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&obj) {
+        snap.files.insert(
+            ".cursor/auth.json".to_string(),
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        );
+        return true;
+    }
+    false
+}
+
 pub(crate) fn probe_native_status(
     mgr: &AccountManager,
     driver: &dyn AgentAccountDriver,
@@ -459,9 +523,10 @@ pub(crate) fn probe_native_status(
 ) -> ToolNativeStatus {
     let env_override = mgr.present_env_overrides(native_env_override_vars());
     let env_key = mgr.host_env("CURSOR_API_KEY");
-    let snap = mgr
-        .with_host_lock(|host| host.take_snapshot(driver))
-        .unwrap_or_default();
+    let snap = with_macos_keychain_fallback(
+        mgr.with_host_lock(|host| host.take_snapshot(driver))
+            .unwrap_or_default(),
+    );
     let file_api_key = cursor_snapshot_api_key(&snap);
     let is_api_key_snap = cursor_snapshot_is_api_key(&snap);
     let has_local_oauth = !snap.is_empty() && !is_api_key_snap;
@@ -572,9 +637,16 @@ pub(crate) fn capture_host(
     driver: &dyn AgentAccountDriver,
     source: Option<&str>,
 ) -> Result<CapturedAccount> {
-    let snap = host.take_snapshot(driver).unwrap_or_default();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut snap = with_macos_keychain_fallback(host.take_snapshot(driver).unwrap_or_default());
+    // Inspect API key & pollution BEFORE materializing/clearing Keychain entries on macOS,
+    // so Keychain-only `cursor-api-key` logins are captured and mixed Keychain state is flagged.
     let file_api_key = cursor_snapshot_api_key(&snap);
     let is_polluted = cursor_snapshot_is_api_key(&snap);
+    #[cfg(target_os = "macos")]
+    let materialized_from_keychain = materialize_keychain_cursor_auth_json(&mut snap);
+    #[cfg(not(target_os = "macos"))]
+    let materialized_from_keychain = false;
     let env_key = mgr.host_env("CURSOR_API_KEY");
     match source {
         Some("oauth") => {
@@ -583,6 +655,11 @@ pub(crate) fn capture_host(
                     "account.cursorNoWebOauthFound",
                     "No Cursor web OAuth credentials found on this host (local credentials are CURSOR_API_KEY); click OAuth / CLI Login to authorize",
                 ));
+            }
+            if materialized_from_keychain {
+                // Persist `.cursor/auth.json` to disk immediately so the first launch under
+                // `AGENT_CLI_CREDENTIAL_STORE=file` finds the captured OAuth token.
+                host.restore_snapshot(agent, driver, &snap)?;
             }
             let identity = parse_host_identity(mgr, &snap);
             Ok(CapturedAccount {
@@ -646,6 +723,9 @@ pub(crate) fn capture_host(
                     "No Cursor web OAuth credentials found on this host (local credentials are CURSOR_API_KEY); click OAuth / CLI Login to authorize",
                 ));
             } else {
+                if materialized_from_keychain {
+                    host.restore_snapshot(agent, driver, &snap)?;
+                }
                 let identity = parse_host_identity(mgr, &snap);
                 Ok(CapturedAccount {
                     auth_kind: AccountAuthKind::Oauth,
@@ -817,5 +897,86 @@ mod tests {
         let restored = std::fs::read_to_string(cursor_dir.join("auth.json")).unwrap();
         assert!(restored.contains(&oauth_jwt));
         assert!(!restored.contains(&key_jwt));
+    }
+
+    #[test]
+    fn materialize_keychain_cursor_auth_json_creates_auth_file_entry_and_passes_file_store_validation() {
+        struct FileStoreOnlyCursorDriver;
+        impl AgentAccountDriver for FileStoreOnlyCursorDriver {
+            fn oauth_isolation(&self) -> AccountIsolation {
+                AccountIsolation::HostActive
+            }
+            fn driver_capabilities(&self) -> AccountDriverCapabilities {
+                driver_capabilities()
+            }
+            fn keyring_spec(&self) -> Option<&'static crate::keyring::KeyringSpec> {
+                None
+            }
+            fn auth_schema(&self) -> yi_proto::AgentAuthSchema {
+                yi_proto::AgentAuthSchema::default()
+            }
+            fn resolve_launch(&self, _mgr: &AccountManager, acc: &StoredAccount) -> AccountLaunchSpec {
+                resolve_launch(acc)
+            }
+            fn host_auth_paths(&self, home_dir: &Path) -> Vec<(String, PathBuf)> {
+                host_auth_paths(home_dir)
+            }
+            fn staging_auth_paths(&self, staging_home: &Path) -> Vec<(String, PathBuf)> {
+                staging_auth_paths(staging_home)
+            }
+        }
+
+        let (_t, _base, home) = temp_dirs();
+        let driver = FileStoreOnlyCursorDriver;
+        let mut snap = SnapshotBundle::default();
+        snap.keyring.push(crate::keyring::KeyringEntry::from_bytes(
+            "cursor-access-token".into(),
+            "cursor-user".into(),
+            None,
+            b"tok_access_123",
+        ));
+        snap.keyring.push(crate::keyring::KeyringEntry::from_bytes(
+            "cursor-refresh-token".into(),
+            "cursor-user".into(),
+            None,
+            b"tok_refresh_456",
+        ));
+
+        // Before materializing, a file-store-only driver rejects non-empty `snap.keyring`.
+        assert!(
+            crate::accounts::validate_host_snapshot_entries_for_test(&driver, &home, &snap).is_err()
+        );
+
+        assert!(materialize_keychain_cursor_auth_json(&mut snap));
+        assert!(
+            snap.keyring.is_empty(),
+            "snap.keyring must be cleared after materializing .cursor/auth.json"
+        );
+        // After materializing, `validate_host_snapshot_entries` passes cleanly.
+        crate::accounts::validate_host_snapshot_entries_for_test(&driver, &home, &snap).unwrap();
+
+        let b64 = snap
+            .files
+            .get(".cursor/auth.json")
+            .expect("auth.json materialized from keychain");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["accessToken"], "tok_access_123");
+        assert_eq!(parsed["refreshToken"], "tok_refresh_456");
+
+        // Keychain-only cursor-api-key (and mixed cursor-api-key + cursor-access-token) must be
+        // detected before `materialize_keychain_cursor_auth_json` clears `snap.keyring`.
+        let mut api_only = SnapshotBundle::default();
+        api_only.keyring.push(crate::keyring::KeyringEntry::from_bytes(
+            "cursor-api-key".into(),
+            "cursor-user".into(),
+            None,
+            b"key_from_keychain_999",
+        ));
+        assert_eq!(cursor_snapshot_api_key(&api_only).as_deref(), Some("key_from_keychain_999"));
+        assert!(cursor_snapshot_is_api_key(&api_only));
+        assert!(!materialize_keychain_cursor_auth_json(&mut api_only));
+        assert!(api_only.keyring.is_empty());
+        assert!(api_only.files.is_empty());
     }
 }

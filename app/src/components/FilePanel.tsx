@@ -4,6 +4,7 @@ import { focusComposerAtEnd, getComposerSnapshot, insertOrAppendComposerText, se
 import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState';
 import { deleteDirtyDraft, getDirtyDraft, setDirtyDraft } from '../draftCache';
 import { getT, trErr, useLang } from '../i18n';
+import { fmtShortcut, isImeComposing, isPrimaryMod } from '../keyboard';
 import { usePageVisible } from '../overview';
 import { isAlreadyExists, isBranchNotMerged, isConflict, isDisconnectedOrTimeout, isUnknownMethod } from '../rpcError';
 import { errorToast, getState, hostStatus, loadSession, navigate, openNewSession, skey, toast, useSessionData, useSessionDiffEvents, useStore } from '../store';
@@ -67,7 +68,7 @@ import {
   resolveSessionWebProfileId,
   useBrowserProfiles,
 } from '../browserProfiles';
-import { BrowserPane, isWebTab, previewFileUrl, supportsStreamingFilePreview, WEB_PREFIX, webTabFile, webTabTitle } from './Browser';
+import { BrowserPane, isWebTab, previewFileUrl, supportsImagePdfStreamPreview, WEB_PREFIX, webTabFile, webTabTitle } from './Browser';
 import { isStreamingImageSrc } from '../previewSupport';
 import { AI_PREFIX, aiTabSession, AiBrowserPane, isAiTab } from './AiBrowser';
 import { registerWebTabs } from './NativeWeb';
@@ -978,7 +979,7 @@ export function FilePanel({
     try {
       let opened: OpenDiskFile;
       if (mime) {
-        if (isLocal && (await supportsStreamingFilePreview())) {
+        if (isLocal && (await supportsImagePdfStreamPreview())) {
           const r = await previewFileUrl(hostId, diskPath, 'image');
           opened = {
             kind: 'image',
@@ -993,7 +994,7 @@ export function FilePanel({
           opened = { kind: 'image', path: unverbatim(r.path || diskPath), size: r.size, modified: r.modified, image: `data:${mime};base64,${r.base64}`, rev: nextFileRev() };
         }
       } else if (extOf(diskPath) === 'pdf') {
-        if (isLocal && (await supportsStreamingFilePreview())) {
+        if (isLocal && (await supportsImagePdfStreamPreview())) {
           const r = await previewFileUrl(hostId, diskPath, 'pdf');
           opened = {
             kind: 'pdf',
@@ -1099,7 +1100,7 @@ export function FilePanel({
     const canStreamCached =
       isLocal &&
       ((cached.kind === 'image' && isStreamingImageSrc(cached.image)) || (cached.kind === 'pdf' && !!cached.pdfSrc)) &&
-      (await supportsStreamingFilePreview());
+      (await supportsImagePdfStreamPreview());
     if (canStreamCached) {
       const mode = cached.kind === 'image' ? 'image' : 'pdf';
       const prevUrl = cached.kind === 'image' ? cached.image : cached.pdfSrc;
@@ -2284,6 +2285,8 @@ export function FilePanel({
   };
   const newUntitledRef = useRef(newUntitled);
   newUntitledRef.current = newUntitled;
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
   const restored = useRef(false);
   /** The panel was opened by "View changes": keep the side column visible when tabs are restored */
   const forChanges = useRef(false);
@@ -3545,12 +3548,31 @@ export function FilePanel({
     );
   };
   const treeKey = (e: React.KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && lastRow.current && !window.getSelection()?.toString()) {
+    if (isPrimaryMod(e, IS_MAC) && e.key.toLowerCase() === 'c' && lastRow.current && !window.getSelection()?.toString()) {
       e.preventDefault();
       return copyRef(lastRow.current.path, lastRow.current.isDir);
     }
-    if (e.target !== e.currentTarget || e.ctrlKey || e.metaKey || e.altKey) return;
     const list = view === 'all' && q ? sRows : view === 'changes' ? cRows : view === 'all' ? rows : [];
+    if (
+      IS_MAC &&
+      e.target === e.currentTarget &&
+      isPrimaryMod(e, true) &&
+      !e.altKey &&
+      !e.shiftKey &&
+      e.key === 'Backspace' &&
+      list.length > 0
+    ) {
+      let idx = list.findIndex((r) => r.key === focusKey);
+      if (idx < 0) idx = Math.max(0, list.findIndex((r) => r.path === (curDiskPath ?? file?.path)));
+      const row = list[idx];
+      if (row && !q && view === 'all') {
+        e.preventDefault();
+        setFocusKey(row.key);
+        void remove(row.path, row.isDir);
+      }
+      return;
+    }
+    if (e.target !== e.currentTarget || e.ctrlKey || e.metaKey || e.altKey) return;
     if (!list.length) return;
     let i = list.findIndex((r) => r.key === focusKey);
     if (i < 0) i = Math.max(0, list.findIndex((r) => r.path === (curDiskPath ?? file?.path)));
@@ -3740,9 +3762,9 @@ export function FilePanel({
       // Old side of a diff: its line numbers don't point into the file on disk
       ...(!isUntitled(path) && !c.oldSide ? [{ label: tx('copyPathWithLine'), icon: 'copy', run: () => copy(`${displayPath}:${lines}`) }] : []),
       '-',
-      { label: wrap ? tx('disableWordWrap') : tx('enableWordWrap'), icon: 'wrap', hint: 'Alt+Z', run: toggleWrap },
-      { label: tx('foldAll'), icon: 'fold-all', hint: `${mod}Alt+[`, run: c.foldAll },
-      { label: tx('unfoldAll'), icon: 'unfold-all', hint: `${mod}Alt+]`, run: c.unfoldAll },
+      { label: wrap ? tx('disableWordWrap') : tx('enableWordWrap'), icon: 'wrap', hint: fmtShortcut('Z', { alt: true, mac: IS_MAC }), run: toggleWrap },
+      { label: tx('foldAll'), icon: 'fold-all', hint: fmtShortcut('[', { mod: true, alt: true, mac: IS_MAC }), run: c.foldAll },
+      { label: tx('unfoldAll'), icon: 'unfold-all', hint: fmtShortcut(']', { mod: true, alt: true, mac: IS_MAC }), run: c.unfoldAll },
     ];
   };
 
@@ -3751,13 +3773,13 @@ export function FilePanel({
     const diskP = file ? stripDiffTabPrefix(file.path) : '';
     const items: (MenuItem | '-')[] = file?.kind === 'untitled'
       ? [
-          { label: tx('goToSymbol'), icon: 'search', hint: `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl+'}Shift+O`, run: () => openQuick('@') },
-          { label: tx('goToLine'), hint: `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl+'}G`, run: () => openQuick(':') },
+          { label: tx('goToSymbol'), icon: 'search', hint: fmtShortcut('O', { mod: true, shift: true, mac: IS_MAC }), run: () => openQuick('@') },
+          { label: tx('goToLine'), hint: fmtShortcut('G', { mod: true, mac: IS_MAC }), run: () => openQuick(':') },
           '-',
           { label: tx('saveAs'), icon: 'save', run: () => save() },
           { label: tx('copyFileContents'), icon: 'copy', run: () => copy(file.draft, tx('fileContentsCopied')) },
           '-',
-          { label: wrap ? tx('disableWordWrap') : tx('enableWordWrap'), icon: 'wrap', hint: 'Alt+Z', run: toggleWrap },
+          { label: wrap ? tx('disableWordWrap') : tx('enableWordWrap'), icon: 'wrap', hint: fmtShortcut('Z', { alt: true, mac: IS_MAC }), run: toggleWrap },
         ]
       : file
       ? [
@@ -3766,8 +3788,8 @@ export function FilePanel({
             : !isDiffTab(file.path) && hasChange(diskP) && file.kind !== 'deleted'
               ? [{ label: tx('openChangesAction'), icon: 'diff', run: () => void openFile(diskP, true) }, '-' as const]
               : []),
-          { label: tx('goToSymbol'), icon: 'search', hint: `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl+'}Shift+O`, run: () => openQuick('@') },
-          { label: tx('goToLine'), hint: `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl+'}G`, run: () => openQuick(':') },
+          { label: tx('goToSymbol'), icon: 'search', hint: fmtShortcut('O', { mod: true, shift: true, mac: IS_MAC }), run: () => openQuick('@') },
+          { label: tx('goToLine'), hint: fmtShortcut('G', { mod: true, mac: IS_MAC }), run: () => openQuick(':') },
           '-',
           { label: tx('download'), icon: 'download', disabled: file.kind === 'deleted', run: () => download(diskP) },
           ...nativeItems(diskP),
@@ -3781,7 +3803,7 @@ export function FilePanel({
                 { label: tx('copyPasteInInputTo'), run: () => copyRef(diskP, false) },
               ]),
           '-',
-          { label: wrap ? tx('disableWordWrap') : tx('enableWordWrap'), icon: 'wrap', hint: 'Alt+Z', run: toggleWrap },
+          { label: wrap ? tx('disableWordWrap') : tx('enableWordWrap'), icon: 'wrap', hint: fmtShortcut('Z', { alt: true, mac: IS_MAC }), run: toggleWrap },
           dirty
             ? { label: tx('discardAndReload'), icon: 'refresh', danger: true, run: async () => (await confirmDiscard()) && reload() }
             : { label: tx('reload'), icon: 'refresh', run: reload },
@@ -3821,7 +3843,9 @@ export function FilePanel({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || getState().palette) return;
+      if (isImeComposing(e) || getState().palette) return;
+      const target = e.target instanceof Element ? e.target : document.activeElement;
+      if (target?.closest('.xterm, .term')) return;
       // Ctrl+Tab / Ctrl+Shift+Tab: MRU tab switcher across open FilePanel tabs
       if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
         const list = openTabsRef.current;
@@ -3837,7 +3861,7 @@ export function FilePanel({
         }
         return;
       }
-      if (!(e.ctrlKey || e.metaKey)) return;
+      if (!isPrimaryMod(e, IS_MAC)) return;
       if (getState().palette || document.querySelector('.modal-bg, .dlg-bg, .palette-scrim')) return;
       const k = e.key.toLowerCase();
       if (e.altKey) {
@@ -3858,13 +3882,22 @@ export function FilePanel({
       if (d?.sessionId && d.sessionId !== sessionId) return;
       openQuick(d?.mode ?? '');
     };
+    const onCloseActiveTab = (ev: Event) => {
+      if (ev.defaultPrevented) return;
+      const curPath = fileRef.current?.path;
+      if (!curPath || openTabsRef.current.length === 0) return;
+      ev.preventDefault();
+      void closeTabRef.current(curPath);
+    };
     window.addEventListener('keydown', onNavKey, true);
     window.addEventListener('keydown', onKey);
     window.addEventListener('yi-console:open-quick', onGlobalQuick);
+    window.addEventListener('yi-console:close-active-tab', onCloseActiveTab);
     return () => {
       window.removeEventListener('keydown', onNavKey, true);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('yi-console:open-quick', onGlobalQuick);
+      window.removeEventListener('yi-console:close-active-tab', onCloseActiveTab);
     };
   }, [visible, openQuick, hostId, sessionId]);
 
@@ -4496,10 +4529,10 @@ export function FilePanel({
           {`${Math.max(1, diffStats.activeIndex + 1)} / ${diffStats.total}`}
         </span>
       )}
-      <button className="icon-btn" title={tx('previousChange')} onClick={() => mergeRef.current?.prev()}>
+      <button className="icon-btn" title={tx('previousChange', { key: fmtShortcut('F5', { shift: true, alt: true, mac: IS_MAC }) })} onClick={() => mergeRef.current?.prev()}>
         <Icon name="up" size={14} />
       </button>
-      <button className="icon-btn" title={tx('nextChange')} onClick={() => mergeRef.current?.next()}>
+      <button className="icon-btn" title={tx('nextChange', { key: fmtShortcut('F5', { alt: true, mac: IS_MAC }) })} onClick={() => mergeRef.current?.next()}>
         <Icon name="down" size={14} />
       </button>
       <button className="icon-btn" title={diffCollapse ? tx('showUnchangedRegions') : tx('collapseUnchangedRegions')} onClick={flipCollapse}>
@@ -4953,7 +4986,7 @@ export function FilePanel({
                 onChange={(e) => setFilter(e.target.value)}
                 placeholder={tx('filterByFileName')}
                 aria-label={tx('filterByFileName2')}
-                onKeyDown={(e) => e.key === 'Escape' && setFilter('')}
+                onKeyDown={(e) => !isImeComposing(e) && e.key === 'Escape' && setFilter('')}
               />
               {filter && (
                 <button className="icon-btn" title={tx('clear')} onClick={() => setFilter('')}>
@@ -5908,7 +5941,7 @@ export function FilePanel({
                   {tx('resolveConflict')}
                 </button>
               ) : (
-                <button className="btn small primary" disabled={!connected || saveState === 'saving'} onClick={() => save()} title={tx('saveCtrlS')}>
+                <button className="btn small primary" disabled={!connected || saveState === 'saving'} onClick={() => save()} title={tx('saveCtrlS', { key: fmtShortcut('S', { mod: true, mac: IS_MAC }) })}>
                   <Icon name="save" size={13} /> {tx('save')}
                 </button>
               ))}

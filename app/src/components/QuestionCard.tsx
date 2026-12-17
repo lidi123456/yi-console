@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { getLocaleResource, getT, trErr, trKey, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { getActivePaneOwner, initPaneFocusTracking, isSecondaryPaneEl } from '../paneFocus';
 import type { ErrorDetail } from '../rpcError';
 import type { Question, QuestionAnswer, QuestionOption } from '../types';
@@ -99,7 +100,7 @@ export function QuestionCard({
     if (resolved || folded || busy) return;
     initPaneFocusTracking();
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || isImeComposing(e)) return;
       if (e.key !== 'Enter' && (e.key < '1' || e.key > '9')) return;
       const card = cardRef.current;
       if (!card || card.offsetParent === null) return;

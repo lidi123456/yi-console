@@ -223,7 +223,9 @@ export function ChatSandboxCodeCard({
   const doDownload = () => {
     const ext = isSvg ? 'svg' : 'html';
     const mime = isSvg ? 'image/svg+xml' : 'text/html';
-    downloadText(`animation.${ext}`, source, mime);
+    void downloadText(`animation.${ext}`, source, mime).catch((e) => {
+      toast(e instanceof Error ? e.message : String(e), 'error');
+    });
   };
 
   const onMenu = (e: React.MouseEvent) => {

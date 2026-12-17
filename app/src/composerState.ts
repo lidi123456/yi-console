@@ -39,7 +39,7 @@ export interface ComposerSnapshot {
 }
 
 export interface ComposerHandlers {
-  insertAtCaret: (s: string, opts?: { focus?: boolean }) => void;
+  insertAtCaret: (s: string, opts?: { focus?: boolean; padSpace?: boolean }) => void;
   focus: () => void;
   focusAtEnd?: () => void;
 }
@@ -242,9 +242,10 @@ export function setComposerText(key: string, next: string | ((cur: string) => st
   notify(key, e);
 }
 
-export function appendComposerText(key: string, fragment: string) {
+export function appendComposerText(key: string, fragment: string, opts?: { padSpace?: boolean }) {
   if (!fragment) return;
-  setComposerText(key, (cur) => (cur && !/\s$/.test(cur) ? `${cur} ` : cur) + fragment);
+  const padSpace = opts?.padSpace !== false;
+  setComposerText(key, (cur) => (padSpace && cur && !/\s$/.test(cur) ? `${cur} ` : cur) + fragment);
 }
 
 export function setComposerImages(key: string, next: Attached[] | ((cur: Attached[]) => Attached[])) {
@@ -387,11 +388,15 @@ export function registerActiveComposer(key: string, handlers: ComposerHandlers):
   };
 }
 
-export function insertOrAppendComposerText(key: string, fragment: string, opts?: { focus?: boolean }) {
+export function insertOrAppendComposerText(
+  key: string,
+  fragment: string,
+  opts?: { focus?: boolean; padSpace?: boolean },
+) {
   if (!fragment) return;
   const h = activeHandlers.get(key);
   if (h) h.insertAtCaret(fragment, opts);
-  else appendComposerText(key, fragment);
+  else appendComposerText(key, fragment, opts);
 }
 
 export function focusComposer(key: string) {

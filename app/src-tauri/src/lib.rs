@@ -264,12 +264,12 @@ async fn hub_call(
 
 /// Open the native OS folder picker (used to mount local Markdown / Obsidian vaults); returns null on cancel
 #[tauri::command]
-async fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, HubCallError> {
+async fn pick_folder(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<Option<String>, HubCallError> {
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
         let picked = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, HubCallError> {
-            let Some(path) = app.dialog().file().blocking_pick_folder() else {
+            let Some(path) = app.dialog().file().set_parent(&window).blocking_pick_folder() else {
                 return Ok(None);
             };
             let path = path.into_path().map_err(|e| HubCallError::from(format!("{e}")))?;
@@ -281,14 +281,56 @@ async fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, HubCallErr
     }
     #[cfg(mobile)]
     {
-        let _ = app;
+        let _ = (app, window);
         Ok(None)
+    }
+}
+
+/// Open the native OS multi-file picker so local desktop sessions (notably macOS WKWebView) can attach
+/// original disk paths directly instead of uploading copies; returns an empty list on cancel.
+#[tauri::command]
+async fn pick_files(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    image_only: Option<bool>,
+) -> Result<Vec<String>, HubCallError> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let picked = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, HubCallError> {
+            let mut dlg = app.dialog().file().set_parent(&window);
+            if image_only.unwrap_or(false) {
+                dlg = dlg.add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
+            }
+            let Some(paths) = dlg.blocking_pick_files() else {
+                return Ok(vec![]);
+            };
+            let mut out = Vec::with_capacity(paths.len());
+            for fp in paths {
+                let p = fp.into_path().map_err(|e| HubCallError::from(format!("{e}")))?;
+                out.push(p.to_string_lossy().to_string());
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| HubCallError::from(format!("{e}")))??;
+        Ok(picked)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, window, image_only);
+        Ok(vec![])
     }
 }
 
 /// Show the system "Save as" dialog and write the base64 content to the chosen location; returns false if the user cancels
 #[tauri::command]
-async fn save_file(app: tauri::AppHandle, name: String, data: String) -> Result<bool, HubCallError> {
+async fn save_file(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    name: String,
+    data: String,
+) -> Result<bool, HubCallError> {
     #[cfg(desktop)]
     {
         use base64::Engine;
@@ -309,9 +351,11 @@ async fn save_file(app: tauri::AppHandle, name: String, data: String) -> Result<
             )
         })??;
         let saved = tauri::async_runtime::spawn_blocking(move || -> Result<bool, HubCallError> {
-            let mut dlg = app.dialog().file().set_file_name(&name);
+            let mut dlg = app.dialog().file().set_parent(&window).set_file_name(&name);
             if let Some(ext) = std::path::Path::new(&name).extension().and_then(|e| e.to_str()) {
-                dlg = dlg.add_filter(ext.to_uppercase(), &[ext]);
+                if !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    dlg = dlg.add_filter(ext.to_uppercase(), &[ext]);
+                }
             }
             let Some(path) = dlg.blocking_save_file() else {
                 return Ok(false);
@@ -336,12 +380,126 @@ async fn save_file(app: tauri::AppHandle, name: String, data: String) -> Result<
     }
     #[cfg(mobile)]
     {
-        let _ = (app, name, data);
+        let _ = (app, window, name, data);
         Err(HubCallError::coded(
             "common.saveAsMobileUnsupported",
             "Save As is not yet supported on mobile",
         ))
     }
+}
+
+/// Set to true when the user explicitly requests quitting (Cmd+Q / tray Quit) so macOS CloseRequested does not hide instead.
+#[cfg(desktop)]
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(desktop)]
+pub(crate) fn mark_quitting() {
+    QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Hide the main window instead of destroying it (used on macOS when Cmd+W has no internal tab left to close).
+#[tauri::command]
+async fn hide_main_window(app: tauri::AppHandle) {
+    #[cfg(desktop)]
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    #[cfg(mobile)]
+    let _ = app;
+}
+
+/// Install a macOS native application menu that keeps standard Edit shortcuts (Cmd+C/V/X/A/Z) working,
+/// routes Cmd+W to the frontend so internal File/Notes/Browser tabs close before hiding the window,
+/// and marks explicit Cmd+Q quits cleanly.
+#[cfg(target_os = "macos")]
+fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{
+        AboutMetadata, Menu, MenuItemBuilder, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID,
+    };
+    let handle = app.handle();
+    let pkg = app.package_info();
+    let cfg = app.config();
+    let about = AboutMetadata {
+        name: Some(pkg.name.clone()),
+        version: Some(pkg.version.to_string()),
+        copyright: cfg.bundle.copyright.clone(),
+        authors: cfg.bundle.publisher.clone().map(|p| vec![p]),
+        ..Default::default()
+    };
+    let quit_item = MenuItemBuilder::with_id("menu-quit", format!("Quit {}", pkg.name))
+        .accelerator("CmdOrCtrl+Q")
+        .build(handle)?;
+    let close_tab_item = MenuItemBuilder::with_id("menu-close-tab", "Close Tab")
+        .accelerator("CmdOrCtrl+W")
+        .build(handle)?;
+    let app_menu = Submenu::with_items(
+        handle,
+        pkg.name.clone(),
+        true,
+        &[
+            &PredefinedMenuItem::about(handle, None, Some(about))?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::services(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::hide(handle, None)?,
+            &PredefinedMenuItem::hide_others(handle, None)?,
+            &PredefinedMenuItem::show_all(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &quit_item,
+        ],
+    )?;
+    let file_menu = Submenu::with_items(handle, "File", true, &[&close_tab_item])?;
+    let edit_menu = Submenu::with_items(
+        handle,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(handle, None)?,
+            &PredefinedMenuItem::redo(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::cut(handle, None)?,
+            &PredefinedMenuItem::copy(handle, None)?,
+            &PredefinedMenuItem::paste(handle, None)?,
+            &PredefinedMenuItem::select_all(handle, None)?,
+        ],
+    )?;
+    let view_menu = Submenu::with_items(
+        handle,
+        "View",
+        true,
+        &[&PredefinedMenuItem::fullscreen(handle, None)?],
+    )?;
+    let window_menu = Submenu::with_id_and_items(
+        handle,
+        WINDOW_SUBMENU_ID,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(handle, None)?,
+            &PredefinedMenuItem::maximize(handle, None)?,
+        ],
+    )?;
+    let help_menu = Submenu::with_id_and_items(handle, HELP_SUBMENU_ID, "Help", true, &[])?;
+    let menu = Menu::with_items(
+        handle,
+        &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu, &help_menu],
+    )?;
+    app.set_menu(menu)?;
+    app.on_menu_event(|app, ev| {
+        use tauri::Emitter;
+        match ev.id().as_ref() {
+            "menu-close-tab" => {
+                let _ = app.emit_to("main", "app-close-shortcut", ());
+            }
+            "menu-quit" => {
+                mark_quitting();
+                desktop_power::release_keep_awake();
+                app.exit(0);
+            }
+            _ => {}
+        }
+    });
+    Ok(())
 }
 
 /// Default window is 1320×800; if the screen can't fit it (e.g. a 1366×768 laptop), shrink to 92% of the work area and center
@@ -468,6 +626,11 @@ pub fn run() {
         show_main(app);
     }));
     let builder = builder
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("main-nav-guard")
+                .on_navigation(|webview, url| !(webview.label() == "main" && url.scheme() == "file"))
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init());
     #[cfg(mobile)]
@@ -531,6 +694,10 @@ pub fn run() {
         .setup(move |app| {
             let data_dir = app.path().app_data_dir()?;
             diagnostics::init(&data_dir, &app.package_info().version.to_string());
+            #[cfg(target_os = "macos")]
+            if let Err(e) = setup_macos_menu(app) {
+                eprintln!("failed to configure macOS menu: {e:#}");
+            }
             #[cfg(desktop)]
             if let Some(w) = app.get_webview_window("main") {
                 fit_to_screen(&w);
@@ -600,9 +767,13 @@ pub fn run() {
             hub_call,
             save_file,
             pick_folder,
+            pick_files,
             clipfiles::clipboard_files,
+            clipfiles::clipboard_entries,
+            clipfiles::write_clipboard_image,
             dropfiles::dropped_files,
             focus_main_window,
+            hide_main_window,
             desktop_power::set_keep_awake,
             desktop_power::set_tray_badge,
             updater::update_check,
@@ -685,8 +856,15 @@ pub fn run() {
     }
     #[cfg(desktop)]
     let builder = builder.on_window_event(|w, event| match event {
-        tauri::WindowEvent::CloseRequested { .. } => {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
             diagnostics::log_event("window.closeRequested", &format!("label={}", w.label()));
+            #[cfg(target_os = "macos")]
+            if w.label() == "main" && !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+                api.prevent_close();
+                let _ = w.hide();
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = api;
         }
         tauri::WindowEvent::Destroyed => {
             diagnostics::log_event("window.destroyed", &format!("label={}", w.label()));
@@ -711,16 +889,26 @@ pub fn run() {
     #[cfg(not(target_os = "ios"))]
     {
         let app = builder.build(tauri::generate_context!()).expect("failed to start Yi Console");
-        app.run(|_handle, event| match event {
+        app.run(|handle, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { has_visible_windows, .. } => {
+                if !has_visible_windows {
+                    show_main(handle);
+                }
+            }
             tauri::RunEvent::ExitRequested { code, .. } => {
+                let _ = handle;
                 diagnostics::log_event("app.exitRequested", &format!("code={code:?}"));
             }
             tauri::RunEvent::Exit => {
+                let _ = handle;
                 #[cfg(desktop)]
                 desktop_power::release_keep_awake();
                 diagnostics::log_event("app.exit", "process exiting normally");
             }
-            _ => {}
+            _ => {
+                let _ = handle;
+            }
         });
     }
 }

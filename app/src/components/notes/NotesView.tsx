@@ -11,6 +11,7 @@ import { unmapHost } from '../../bots';
 import { writeClipboard } from '../../clipboard';
 import { addContextRefToChat, extractNoteImageRefs } from '../../contextRefs';
 import { getT, useLang } from '../../i18n';
+import { isImeComposing, isMacPlatform, isPrimaryMod } from '../../keyboard';
 import {
   dismissNoteActivity,
   effectiveNotesSrc,
@@ -1196,16 +1197,21 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
 
   // Global keyboard shortcuts inside NotesView
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      const hasModal = Boolean(
+    const hasOpenModal = () =>
+      Boolean(
         document.querySelector(
           '.modal, .modal-bg, .ui-modal, .excalidraw-modal-bg, .palette-scrim, .lightbox, .ctx-scrim, [role="dialog"]',
         ),
       );
+    // Capture phase so note-pane Back/Forward runs before Palette's bubbling window listener
+    const onNavKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isImeComposing(e)) return;
+      const mac = isMacPlatform();
+      if (hasOpenModal()) return;
 
-      // Alt+Left / Alt+Right: Back / Forward in active pane history
-      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !hasModal) {
+      // Back / Forward in active pane history: Alt+Left/Right on Windows/Linux, Cmd+[/] on macOS
+      // (keep macOS Option+Left/Right free for native word-by-word cursor navigation)
+      if (!mac && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
           handleStepBack(effectiveSplit ? activePane : 'primary');
@@ -1217,8 +1223,34 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           return;
         }
       }
+      if (
+        mac &&
+        isPrimaryMod(e, mac) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key === '[' ||
+          e.key === ']' ||
+          ((e.key === 'Unidentified' || e.key === 'Process' || (e.key.length === 1 && e.key.charCodeAt(0) > 127)) &&
+            (e.code === 'BracketLeft' || e.code === 'BracketRight')))
+      ) {
+        const targetPane = effectiveSplit ? activePane : 'primary';
+        const isBack = e.key === '[' || e.code === 'BracketLeft';
+        const hist = targetPane === 'secondary' ? secondaryHistory : primaryHistory;
+        const canStep = isBack ? hist.back.length > 0 : hist.forward.length > 0;
+        if (canStep) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (isBack) handleStepBack(targetPane);
+          else handleStepForward(targetPane);
+        }
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isImeComposing(e)) return;
+      const mac = isMacPlatform();
+      const hasModal = hasOpenModal();
 
-      if (!(e.metaKey || e.ctrlKey)) return;
+      if (!isPrimaryMod(e, mac)) return;
       const k = e.key.toLowerCase();
       const inAiSide = Boolean(
         document.activeElement instanceof HTMLElement && document.activeElement.closest('.nai-pane, .nai-sheet'),
@@ -1231,8 +1263,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           return;
         }
         if (
-          (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && k === 'h') ||
-          (e.metaKey && e.altKey && !e.shiftKey && (k === 'f' || e.code === 'KeyF'))
+          (!mac && !e.altKey && !e.shiftKey && k === 'h') ||
+          (mac && e.altKey && !e.shiftKey && (k === 'f' || e.code === 'KeyF'))
         ) {
           e.preventDefault();
           activePaneRef().current?.openFind(true);
@@ -1274,9 +1306,20 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         handleReopenClosedTab();
       }
     };
+    window.addEventListener('keydown', onNavKey, true);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [activeDetail, activePath, effectiveSplit, activePane, handleStepBack, handleStepForward, toggleRightDock, handleReopenClosedTab, handleSaveDraft]);
+    const onCloseActiveTab = (ev: Event) => {
+      if (ev.defaultPrevented || !activePath) return;
+      ev.preventDefault();
+      void handleCloseTab(activePath);
+    };
+    window.addEventListener('yi-console:close-active-tab', onCloseActiveTab);
+    return () => {
+      window.removeEventListener('keydown', onNavKey, true);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('yi-console:close-active-tab', onCloseActiveTab);
+    };
+  }, [activeDetail, activePath, effectiveSplit, activePane, primaryHistory, secondaryHistory, handleStepBack, handleStepForward, handleCloseTab, toggleRightDock, handleReopenClosedTab, handleSaveDraft]);
 
   const toggleFolderExpanded = useCallback((folderPath: string) => {
     setExpandedFolders((cur) =>

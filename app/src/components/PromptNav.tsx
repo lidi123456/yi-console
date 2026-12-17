@@ -4,6 +4,7 @@ import { useBack } from '../back';
 import { writeClipboard } from '../clipboard';
 import { parseContextMessage, type ContextRef } from '../contextRefs';
 import { getT, useLang } from '../i18n';
+import { isMacPlatform } from '../keyboard';
 import {
   formatPromptFullTime,
   formatPromptTime,
@@ -331,8 +332,8 @@ export function PromptStickyBar({
               type="button"
               className="ps-btn"
               disabled={!canPrev}
-              title={t('prevPrompt')}
-              aria-label={t('prevPrompt')}
+              title={t('prevPrompt', { key: isMacPlatform() ? '⌥⇧↑' : 'Alt+Shift+↑' })}
+              aria-label={t('prevPrompt', { key: isMacPlatform() ? '⌥⇧↑' : 'Alt+Shift+↑' })}
               onClick={() => onStep(-1)}
             >
               <Icon name="up" size={14} />
@@ -341,8 +342,8 @@ export function PromptStickyBar({
               type="button"
               className="ps-btn"
               disabled={!canNext}
-              title={t('nextPrompt')}
-              aria-label={t('nextPrompt')}
+              title={t('nextPrompt', { key: isMacPlatform() ? '⌥⇧↓' : 'Alt+Shift+↓' })}
+              aria-label={t('nextPrompt', { key: isMacPlatform() ? '⌥⇧↓' : 'Alt+Shift+↓' })}
               onClick={() => onStep(1)}
             >
               <Icon name="down" size={14} />
@@ -867,7 +868,7 @@ export function PromptOutlinePanel({
             <Icon name="up" size={12} />
             <span>{t('prevShort')}</span>
           </button>
-          {mode === 'popover' && <span className="ol-kbd">{t('shortcutHint')}</span>}
+          {mode === 'popover' && <span className="ol-kbd">{t('shortcutHint', { key: isMacPlatform() ? '⌥⇧↑/↓' : 'Alt+Shift+↑/↓' })}</span>}
           <button
             type="button"
             className="ol-nav-btn"

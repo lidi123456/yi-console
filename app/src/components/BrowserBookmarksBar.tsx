@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useBack } from '../back';
 import { writeClipboard } from '../clipboard';
+import { isPrimaryMod } from '../keyboard';
 import { getT, useLang } from '../i18n';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
@@ -737,9 +738,15 @@ export function BrowserBookmarksBar({
                                   type="button"
                                   className="bs-bm-menu-item"
                                   title={child.url || child.title}
-                                  onClick={() => {
+                                  onClick={(e) => {
                                     closeMenus();
-                                    if (child.url) onOpenUrl(child.url);
+                                    if (!child.url) return;
+                                    if (isPrimaryMod(e)) {
+                                      e.preventDefault();
+                                      onOpenNewTab(child.url);
+                                    } else {
+                                      onOpenUrl(child.url);
+                                    }
                                   }}
                                   onAuxClick={(e) => {
                                     if (e.button === 1 && child.url) {
@@ -786,9 +793,15 @@ export function BrowserBookmarksBar({
                   type="button"
                   className="bs-bm-chip"
                   title={`${item.title}\n${item.url ?? ''}`}
-                  onClick={() => {
+                  onClick={(e) => {
                     closeMenus();
-                    if (item.url) onOpenUrl(item.url);
+                    if (!item.url) return;
+                    if (isPrimaryMod(e)) {
+                      e.preventDefault();
+                      onOpenNewTab(item.url);
+                    } else {
+                      onOpenUrl(item.url);
+                    }
                   }}
                   onAuxClick={(e) => {
                     if (e.button === 1 && item.url) {
@@ -855,9 +868,15 @@ export function BrowserBookmarksBar({
                                         type="button"
                                         className="bs-bm-menu-item nested"
                                         title={child.url || child.title}
-                                        onClick={() => {
+                                        onClick={(e) => {
                                           closeMenus();
-                                          if (child.url) onOpenUrl(child.url);
+                                          if (!child.url) return;
+                                          if (isPrimaryMod(e)) {
+                                            e.preventDefault();
+                                            onOpenNewTab(child.url);
+                                          } else {
+                                            onOpenUrl(child.url);
+                                          }
                                         }}
                                         onAuxClick={(e) => {
                                           if (e.button === 1 && child.url) {
@@ -889,9 +908,15 @@ export function BrowserBookmarksBar({
                           type="button"
                           className="bs-bm-menu-item"
                           title={item.url || item.title}
-                          onClick={() => {
+                          onClick={(e) => {
                             closeMenus();
-                            if (item.url) onOpenUrl(item.url);
+                            if (!item.url) return;
+                            if (isPrimaryMod(e)) {
+                              e.preventDefault();
+                              onOpenNewTab(item.url);
+                            } else {
+                              onOpenUrl(item.url);
+                            }
                           }}
                           onAuxClick={(e) => {
                             if (e.button === 1 && item.url) {

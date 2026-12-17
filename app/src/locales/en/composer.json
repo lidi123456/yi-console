@@ -139,7 +139,7 @@
   "turnCutOffByRestart": "The last turn was cut off by a restart of the background service",
   "turnCutOffQueueHeld": "The last turn was cut off by a restart of the background service; {{n}} message(s) are queued after it",
   "typeAFollowUpAi": "Type a follow-up (AI will read it on the next step); Esc to stop",
-  "typeAMessageEnterTo": "Type a message, Enter to send; / commands & snippets, @ files, Ctrl+K palette",
+  "typeAMessageEnterTo": "Type a message, Enter to send; / commands & snippets, @ files, {{key}} palette",
   "typeAMessageToQueue": "Type a message to queue for after this turn; Esc to stop",
   "undoFileRestore": "Undo file restore (30s)",
   "unsupportedImageFormatUsePng": "Unsupported image format: {{v}}. Use PNG / JPEG / GIF / WebP",

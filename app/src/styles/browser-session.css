@@ -853,10 +853,14 @@
   padding: 5px 7px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: var(--bg);
+  background-color: var(--bg);
   color: var(--text);
   font-size: 12px;
   min-width: 0;
+}
+
+.bs-cookie-form-opts select {
+  padding-right: 24px;
 }
 
 .bs-cookie-form-opts {
@@ -1005,9 +1009,13 @@
   padding: 6px 10px;
   border-radius: 7px;
   border: 1px solid var(--border-2);
-  background: var(--bg-2);
+  background-color: var(--bg-2);
   color: var(--text);
   font-size: 13px;
+}
+
+.bp-create-row select {
+  padding-right: 26px;
 }
 
 .bp-list {

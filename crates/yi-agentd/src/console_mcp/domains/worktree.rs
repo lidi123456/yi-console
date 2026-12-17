@@ -56,20 +56,7 @@ fn resolve_worktree_cwd(hub: &Hub, caller: &CallerContext, args: &Value) -> Resu
 fn path_within_managed_root(wt_root: &Path, candidate: &Path) -> bool {
     let root_c = crate::capabilities::policy::canonicalize_best_effort(wt_root);
     let cand_c = crate::capabilities::policy::canonicalize_best_effort(candidate);
-    if cand_c.starts_with(&root_c) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        let c = cand_c.to_string_lossy().to_ascii_lowercase();
-        let r = root_c.to_string_lossy().to_ascii_lowercase();
-        let r_trim = r.trim_end_matches(['\\', '/']);
-        c == r_trim || c.starts_with(&format!("{r_trim}\\")) || c.starts_with(&format!("{r_trim}/"))
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    crate::capabilities::policy::path_within(&cand_c, &root_c)
 }
 
 /// Shared repo `cwd` + target worktree `path` authorization for `worktree.remove` (used identically

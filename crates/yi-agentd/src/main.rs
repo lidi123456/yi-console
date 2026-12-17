@@ -349,6 +349,16 @@ fn serve(foreground: bool) -> Result<()> {
             });
         }
         let listen = transport::serve(listener, hub.clone());
+        let term_sig = async {
+            #[cfg(unix)]
+            {
+                if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    let _ = sig.recv().await;
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
         tokio::select! {
             r = listen => if let Err(e) = r {
                 // Nobody watches stderr when running in the background, so the reason goes to the log
@@ -357,6 +367,7 @@ fn serve(foreground: bool) -> Result<()> {
             },
             _ = hub.shutdown.notified() => info!("shutdown requested"),
             _ = tokio::signal::ctrl_c() => info!("interrupted"),
+            _ = term_sig => info!("terminated (SIGTERM)"),
         }
         if let Some(engine) = bots {
             engine.shutdown();

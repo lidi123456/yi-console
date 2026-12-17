@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import {
   fmtTokens,
   isValidDay,
@@ -71,7 +72,7 @@ export function DateRangePopover({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.isComposing) return;
+      if (e.key !== 'Escape' || isImeComposing(e)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       onClose();

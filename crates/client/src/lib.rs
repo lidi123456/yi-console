@@ -11,6 +11,7 @@ pub mod ipc_bridge;
 pub mod localbin;
 pub mod localipc;
 pub mod preview;
+pub mod preview_http;
 pub mod rpc;
 pub mod session_cache;
 pub mod settings;

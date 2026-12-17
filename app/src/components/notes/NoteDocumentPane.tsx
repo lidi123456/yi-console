@@ -5,6 +5,7 @@
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../../i18n';
+import { isMacPlatform } from '../../keyboard';
 import {
   loadNoteAssetUrl,
   notesCall,
@@ -822,8 +823,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 type="button"
                 className="icon-btn ne-hist-btn"
                 disabled={!canBack}
-                title={t('navBack')}
-                aria-label={t('navBack')}
+                title={t('navBack', { key: isMacPlatform() ? '⌘[' : 'Alt+←' })}
+                aria-label={t('navBack', { key: isMacPlatform() ? '⌘[' : 'Alt+←' })}
                 onClick={onBack}
               >
                 <Icon name="chevron-left" size={14} />
@@ -832,8 +833,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 type="button"
                 className="icon-btn ne-hist-btn"
                 disabled={!canForward}
-                title={t('navForward')}
-                aria-label={t('navForward')}
+                title={t('navForward', { key: isMacPlatform() ? '⌘]' : 'Alt+→' })}
+                aria-label={t('navForward', { key: isMacPlatform() ? '⌘]' : 'Alt+→' })}
                 onClick={onForward}
               >
                 <Icon name="chevron" size={14} />

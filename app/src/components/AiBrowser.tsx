@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { syncNativeToCdpCookies, useBrowserProfiles } from '../browserProfiles';
 import { getT, useLang } from '../i18n';
+import { isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
 import { errorToast, onBrowserView, sessionInfo, useStore } from '../store';
 import { rpc } from '../transport';
 import type { BrowserViewStatus } from '../types';
@@ -333,10 +334,8 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
 
   useEffect(() => {
     if (!status?.running) return;
-    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
     const onKey = (e: KeyboardEvent) => {
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+      if (isPrimaryMod(e) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
         if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim')) return;
         e.preventDefault();
         void toggleDesignMode();
@@ -421,14 +420,17 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
   // A hidden textarea takes the keyboard: plain keys go as key events, IME and pastes as committed text
   const keyHandlers = {
     onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (!canInput || composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+      if (!canInput || composing.current || isImeComposing(e) || e.key === 'Dead') return;
+      if (isPrimaryMod(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') return;
       e.preventDefault();
-      const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+      const macAltChar = isMacPlatform() && e.altKey && !e.ctrlKey && !e.metaKey;
+      const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && (!e.altKey || macAltChar);
       const text = printable ? e.key : e.key === 'Enter' ? '\r' : '';
       send({ type: 'key', event: 'down', key: e.key, code: e.code, keyCode: e.keyCode, text, modifiers: MOD(e), repeat: e.repeat });
     },
     onKeyUp: (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (!canInput || composing.current || e.keyCode === 229) return;
+      if (!canInput || composing.current || isImeComposing(e)) return;
+      if (isPrimaryMod(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') return;
       e.preventDefault();
       send({ type: 'key', event: 'up', key: e.key, code: e.code, keyCode: e.keyCode, modifiers: MOD(e) });
     },

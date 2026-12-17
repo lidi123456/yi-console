@@ -398,12 +398,23 @@ fn is_noise_entry(e: &HistoryEntry) -> bool {
     if under_dir(&nc, &format!("{base}/probe")) || under_dir(&nc, &format!("{base}/accounts")) {
         return true;
     }
-    if under_dir(&nc, "/tmp") || under_dir(&nc, "/private/tmp") || under_dir(&nc, "/var/folders") {
+    if under_dir(&nc, "/tmp")
+        || under_dir(&nc, "/private/tmp")
+        || under_dir(&nc, "/var/folders")
+        || under_dir(&nc, "/private/var/folders")
+    {
         return true;
     }
-    let sys_tmp = norm_dir(&std::env::temp_dir().to_string_lossy());
+    let tmp_raw = std::env::temp_dir();
+    let sys_tmp = norm_dir(&tmp_raw.to_string_lossy());
     if !sys_tmp.is_empty() && under_dir(&nc, &sys_tmp) {
         return true;
+    }
+    if let Ok(canon_tmp) = std::fs::canonicalize(&tmp_raw) {
+        let sys_tmp_c = norm_dir(&canon_tmp.to_string_lossy());
+        if !sys_tmp_c.is_empty() && under_dir(&nc, &sys_tmp_c) {
+            return true;
+        }
     }
     if e.message_count == Some(0) {
         return true;

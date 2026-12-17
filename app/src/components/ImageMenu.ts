@@ -1,3 +1,5 @@
+import { writeClipboardImage } from '../clipboard';
+import { isMobilePlatform } from '../dropFiles';
 import { getT } from '../i18n';
 import { toast } from '../store';
 import { isTauri } from '../transport';
@@ -18,20 +20,40 @@ function loadImg(src: string) {
   });
 }
 
-/** The clipboard only accepts PNG; draw other formats to a canvas and convert first */
-async function toPng(src: string): Promise<Blob> {
+async function toCanvas(src: string): Promise<HTMLCanvasElement> {
   const img = await loadImg(src);
   const c = document.createElement('canvas');
   c.width = img.naturalWidth;
   c.height = img.naturalHeight;
   c.getContext('2d')!.drawImage(img, 0, 0);
+  return c;
+}
+
+/** The clipboard only accepts PNG; draw other formats to a canvas and convert first */
+async function toPng(src: string): Promise<Blob> {
+  const c = await toCanvas(src);
   return new Promise((resolve, reject) => c.toBlob((b) => (b ? resolve(b) : reject(new Error(t('conversionFailed')))), 'image/png'));
 }
 
 export async function copyImage(src: string) {
   try {
-    const blob = await toPng(src);
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    if (isTauri && !isMobilePlatform()) {
+      const c = await toCanvas(src);
+      const data = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data;
+      const ok = await writeClipboardImage(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), c.width, c.height);
+      if (ok) {
+        toast(t('imageCopied'));
+        return;
+      }
+    }
+    // Pass Promise<Blob> directly to ClipboardItem synchronously so Safari / macOS WebKit keeps user activation
+    const pngPromise = toPng(src);
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngPromise })]);
+    } catch {
+      const blob = await pngPromise;
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    }
     toast(t('imageCopied'));
   } catch (e) {
     toast(t('failedToCopyImage', { v: e instanceof Error ? e.message : String(e) }), 'error');

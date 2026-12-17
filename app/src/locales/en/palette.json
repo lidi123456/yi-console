@@ -6,7 +6,7 @@
     "quickOpen": "Quick open workspace file",
     "findInSession": "Search in current chat or terminal",
     "prioritySession": "Jump to top session inside Command Palette",
-    "newSession": "New Session (Alt+N in browser)",
+    "newSession": "New Session ({{key}} in browser)",
     "switchSession": "Previous / Next session",
     "switchPrompt": "Previous / Next prompt (in session)",
     "backForward": "Back / Forward",

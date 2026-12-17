@@ -1021,7 +1021,47 @@ fn sort_windows_python_dirs(dirs: &mut [PathBuf]) {
     });
 }
 
-/// Resolve cross-platform runtime aliases for Managed Stdio connectors (notably `python3` on Windows).
+/// Choose the best macOS Python interpreter from candidate paths, skipping Apple's `/usr/bin/python3`
+/// xcrun stub / frozen 3.9 and preferring Python 3.10+ (needed by bundled connectors such as feishu-bot).
+#[cfg(any(target_os = "macos", test))]
+fn pick_macos_python(
+    candidates: &[PathBuf],
+    mut probe_version: impl FnMut(&std::path::Path) -> Option<(u32, u32)>,
+) -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+    for cand in candidates {
+        if cand == std::path::Path::new("/usr/bin/python3") || cand == std::path::Path::new("/usr/bin/python") {
+            continue;
+        }
+        if let Some((maj, min)) = probe_version(cand) {
+            if maj > 3 || (maj == 3 && min >= 10) {
+                return Some(cand.clone());
+            }
+            if fallback.is_none() && maj >= 3 {
+                fallback = Some(cand.clone());
+            }
+        }
+    }
+    fallback
+}
+
+#[cfg(target_os = "macos")]
+fn probe_python_version(bin: &std::path::Path) -> Option<(u32, u32)> {
+    let out = std::process::Command::new(bin)
+        .args(["-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let (a, b) = s.trim().split_once('.')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// Resolve cross-platform runtime aliases for Managed Stdio connectors (notably `python3` on Windows and macOS).
 pub(crate) fn resolve_managed_program(prog: &str) -> (String, Option<&'static str>) {
     #[cfg(windows)]
     if prog.eq_ignore_ascii_case("python3") || prog.eq_ignore_ascii_case("python") {
@@ -1053,12 +1093,66 @@ pub(crate) fn resolve_managed_program(prog: &str) -> (String, Option<&'static st
         }
         return ("py".into(), Some("-3"));
     }
+    #[cfg(target_os = "macos")]
+    if prog.eq_ignore_ascii_case("python3") || prog.eq_ignore_ascii_case("python") {
+        let mut cands: Vec<PathBuf> = Vec::new();
+        let mut push = |p: PathBuf| {
+            if p.is_file() && !cands.contains(&p) {
+                cands.push(p);
+            }
+        };
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for bin in ["python3", "python3.13", "python3.12", "python3.11", "python3.10"] {
+                    push(dir.join(bin));
+                }
+            }
+        }
+        for fixed in [
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+        ] {
+            push(PathBuf::from(fixed));
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            push(home.join(".pyenv/shims/python3"));
+            push(home.join(".local/bin/python3"));
+        }
+        if let Some(best) = pick_macos_python(&cands, probe_python_version) {
+            return (best.display().to_string(), None);
+        }
+    }
     (prog.to_string(), None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_macos_python_skips_usr_bin_stub_and_prefers_3_10_plus() {
+        let cands = vec![
+            PathBuf::from("/usr/bin/python3"),
+            PathBuf::from("/usr/local/bin/python3"),
+            PathBuf::from("/opt/homebrew/bin/python3"),
+        ];
+        let picked = pick_macos_python(&cands, |p| match p.to_str()? {
+            "/usr/bin/python3" => Some((3, 9)),
+            "/usr/local/bin/python3" => Some((3, 9)),
+            "/opt/homebrew/bin/python3" => Some((3, 12)),
+            _ => None,
+        });
+        assert_eq!(picked, Some(PathBuf::from("/opt/homebrew/bin/python3")));
+
+        // Falls back to non-/usr/bin 3.9 if no 3.10+ exists, never returning /usr/bin/python3
+        let picked_fb = pick_macos_python(&cands, |p| match p.to_str()? {
+            "/usr/bin/python3" => Some((3, 12)),
+            "/usr/local/bin/python3" => Some((3, 9)),
+            _ => None,
+        });
+        assert_eq!(picked_fb, Some(PathBuf::from("/usr/local/bin/python3")));
+    }
     use crate::backend::{BoxFuture, DaemonBackend, HostInfo};
     use crate::store::Store;
 

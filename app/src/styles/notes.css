@@ -1650,7 +1650,7 @@ textarea.ne-title-input::placeholder {
 .notes-props input.np-bare-input {
   border: 0;
   box-shadow: none;
-  background: transparent;
+  background-color: transparent;
   color: var(--text);
   font-size: 13px;
   font-family: var(--font-chat);
@@ -1663,13 +1663,17 @@ textarea.ne-title-input::placeholder {
   height: auto;
 }
 
+.notes-props select.np-bare-select {
+  padding-right: 22px;
+}
+
 .notes-props select.np-bare-select:hover,
 .notes-props input.np-bare-input:hover,
 .notes-props select.np-bare-select:focus,
 .notes-props input.np-bare-input:focus {
   border: 0;
   box-shadow: none;
-  background: var(--surface);
+  background-color: var(--surface);
 }
 
 .np-bare-select.is-empty,
@@ -2635,10 +2639,10 @@ textarea.ne-title-input::placeholder {
   width: auto;
   height: 24px;
   line-height: 1;
-  padding: 0 7px;
+  padding: 0 22px 0 7px;
   border-radius: 6px;
   border: 1px solid var(--hairline-strong);
-  background: var(--bg);
+  background-color: var(--bg);
   box-shadow: none;
   color: var(--text-2);
   font-family: var(--mono);
@@ -3864,6 +3868,7 @@ textarea.ne-title-input::placeholder {
   cursor: pointer;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 3px;
   width: 100%;
 }

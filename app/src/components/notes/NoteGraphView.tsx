@@ -4,6 +4,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../../i18n';
+import { wheelZoomMultiplier } from '../../wheelZoom';
 import { notesCall, type GraphNode, type VaultGraph } from '../../notes';
 import { Icon } from '../Icon';
 
@@ -227,6 +228,18 @@ export function NoteGraphView({ vaultId, focusPath, src, version, onOpenNote }: 
   const vbX = viewBox.x + (VIEW_W - vbW) / 2;
   const vbY = viewBox.y + (VIEW_H - vbH) / 2;
 
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = wheelZoomMultiplier(e);
+      setViewBox((cur) => ({ ...cur, zoom: Math.max(0.5, Math.min(2.8, cur.zoom * factor)) }));
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, [nodes.length, graph.edges.length, loading]);
+
   return (
     <div className="ng-wrap">
       <div className="ng-bar">
@@ -277,11 +290,6 @@ export function NoteGraphView({ vaultId, focusPath, src, version, onOpenNote }: 
             ref={svgRef}
             className="ng-svg"
             viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
-            onWheel={(e) => {
-              e.preventDefault();
-              const factor = e.deltaY < 0 ? 1.12 : 0.89;
-              setViewBox((cur) => ({ ...cur, zoom: Math.max(0.5, Math.min(2.8, cur.zoom * factor)) }));
-            }}
             onPointerDown={(e) => {
               if ((e.target as Element).closest('.ng-node')) return;
               e.currentTarget.setPointerCapture(e.pointerId);

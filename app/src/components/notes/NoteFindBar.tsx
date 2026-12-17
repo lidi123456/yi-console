@@ -5,6 +5,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, type KeyboardEvent } from 'react';
 import { useBack } from '../../back';
 import { getT, useLang } from '../../i18n';
+import { isImeComposing, isMacPlatform, isPrimaryMod } from '../../keyboard';
 import type { NoteFindQuery, NoteFindState } from './noteSearch';
 
 const tx = getT('filePanel');
@@ -112,8 +113,9 @@ export const NoteFindBar = forwardRef<NoteFindBarHandle, NoteFindBarProps>(funct
   }
 
   const handlePanelKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    const mod = e.metaKey || e.ctrlKey;
+    if (isImeComposing(e)) return;
+    const isMac = isMacPlatform();
+    const mod = isPrimaryMod(e, isMac);
     const keyLower = e.key.toLowerCase();
 
     if (e.key === 'Escape') {
@@ -131,8 +133,8 @@ export const NoteFindBar = forwardRef<NoteFindBarHandle, NoteFindBarProps>(funct
     }
     if (
       !readOnly &&
-      ((e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyLower === 'h') ||
-        (e.metaKey && e.altKey && !e.shiftKey && (keyLower === 'f' || e.code === 'KeyF')))
+      ((!isMac && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyLower === 'h') ||
+        (isMac && e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey && (keyLower === 'f' || e.code === 'KeyF')))
     ) {
       e.preventDefault();
       e.stopPropagation();

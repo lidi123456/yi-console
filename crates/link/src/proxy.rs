@@ -238,7 +238,46 @@ fn system_proxy(secure: bool) -> Option<Proxy> {
     parse_proxy(&pick)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn system_proxy(secure: bool) -> Option<Proxy> {
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_scutil_proxy(&text, secure)
+}
+
+/// Parse `/usr/sbin/scutil --proxy` output (used by ClashX, Clash Verge, Surge, and macOS System Settings).
+#[cfg(any(target_os = "macos", test))]
+fn parse_scutil_proxy(text: &str, secure: bool) -> Option<Proxy> {
+    let val = |key: &str| -> Option<&str> {
+        text.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k.trim() == key).then(|| v.trim())
+        })
+    };
+    let build = |enable_k: &str, host_k: &str, port_k: &str| -> Option<Proxy> {
+        if val(enable_k) != Some("1") {
+            return None;
+        }
+        let host = val(host_k).filter(|s| !s.is_empty())?;
+        let port = val(port_k).filter(|s| !s.is_empty())?;
+        parse_proxy(&format!("{host}:{port}"))
+    };
+    if secure {
+        build("HTTPSEnable", "HTTPSProxy", "HTTPSPort")
+            .or_else(|| build("HTTPEnable", "HTTPProxy", "HTTPPort"))
+    } else {
+        build("HTTPEnable", "HTTPProxy", "HTTPPort")
+            .or_else(|| build("HTTPSEnable", "HTTPSProxy", "HTTPSPort"))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn system_proxy(_secure: bool) -> Option<Proxy> {
     None
 }
@@ -282,6 +321,33 @@ pub async fn connect(p: &Proxy, host: &str, port: u16) -> Result<TcpStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_scutil_proxy_reads_macos_http_and_https_proxies() {
+        let sample = r#"<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : 127.0.0.1
+}
+"#;
+        let https = parse_scutil_proxy(sample, true).unwrap();
+        assert_eq!((https.host.as_str(), https.port), ("127.0.0.1", 7891));
+        let http = parse_scutil_proxy(sample, false).unwrap();
+        assert_eq!((http.host.as_str(), http.port), ("127.0.0.1", 7890));
+
+        // HTTPS falls back to HTTP when only HTTP proxy is enabled
+        let http_only = "  HTTPEnable : 1\n  HTTPProxy : 127.0.0.1\n  HTTPPort : 8080\n  HTTPSEnable : 0\n";
+        let fb = parse_scutil_proxy(http_only, true).unwrap();
+        assert_eq!((fb.host.as_str(), fb.port), ("127.0.0.1", 8080));
+
+        // Disabled proxies return None
+        let off = "  HTTPEnable : 0\n  HTTPProxy : 127.0.0.1\n  HTTPPort : 7890\n  HTTPSEnable : 0\n";
+        assert!(parse_scutil_proxy(off, true).is_none());
+        assert!(parse_scutil_proxy(off, false).is_none());
+    }
 
     #[test]
     fn targets() {

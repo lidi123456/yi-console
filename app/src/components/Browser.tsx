@@ -28,14 +28,16 @@ import { canUseBrowser } from '../browserUse';
 import { clampZoom, isDefaultZoom } from '../browserZoom';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
+import { isMacPlatform, isPrimaryMod } from '../keyboard';
 import {
   getPreviewTransportGen,
   onPreviewTransportOpen,
   previewFileUrl,
   previewUrl,
+  supportsImagePdfStreamPreview,
   supportsStreamingFilePreview,
 } from '../previewUrls';
-export { previewFileUrl, previewUrl, supportsStreamingFilePreview };
+export { previewFileUrl, previewUrl, supportsImagePdfStreamPreview, supportsStreamingFilePreview };
 import { errorToast, hostStatus, sessionInfo, toast, useStore } from '../store';
 import { hubCall, isTauri, rpc } from '../transport';
 import type { BrowserDownload, BrowserEngine, BrowserSessionMeta, BrowserViewStatus } from '../types';
@@ -458,10 +460,8 @@ export function BrowserPane({
 
   useEffect(() => {
     if (!canInspect) return;
-    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
     const onKey = (e: KeyboardEvent) => {
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+      if (isPrimaryMod(e) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
         if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim')) return;
         e.preventDefault();
         void toggleDesignMode();
@@ -721,8 +721,11 @@ export function BrowserPane({
     const enabled = !file && ((native && !!activeNativeLabel) || (isCdpMode && !!cdpStatus?.running));
     if (!enabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
       const isDevtoolsHotkey =
-        e.key === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'i');
+        e.key === 'F12' ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'i') ||
+        (isMacPlatform() && e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey && (k === 'i' || e.code === 'KeyI'));
       if (!isDevtoolsHotkey) return;
       if (document.querySelector('.modal-bg, .palette')) return;
       e.preventDefault();

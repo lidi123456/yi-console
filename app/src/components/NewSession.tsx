@@ -2,10 +2,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { canUseNativeBrowser, isLocalBrowserHost } from '../browserEngine';
 import { getT, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { permModes } from '../perm';
 import { errorToast, getState, hostStatus, navigate, onAccountsUpdated, onModelsUpdated, redetectTools, replaceView, useStore, type NewSessionParams } from '../store';
 import { setComposerText } from '../composerState';
-import { rpc } from '../transport';
+import { isTauri, rpc } from '../transport';
 import { nextContextRefId, serializeContextMessage, type ContextRef } from '../contextRefs';
 import { getNotesClientMcpSpec, notesCall, unmapHost } from '../notes';
 import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../agentAuthMenu';
@@ -14,12 +15,25 @@ import { agentCaps, isHostSession, sessionAgentId, sessionProjectDir, TOOL_LABEL
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
-import { extractDroppedEntries, hasExternalFiles, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
+import {
+  extractDroppedEntries,
+  hasExternalFiles,
+  imageMimeForPath,
+  isMacPlatform,
+  isMobilePlatform,
+  looksLikeFinderFilenamePaste,
+  matchClipboardEntriesToPlainNames,
+  pickNativeLocalFiles,
+  planComposerDrop,
+  readClipboardEntries,
+  resolveDroppedLocalPaths,
+  shouldUseNativeFilePicker,
+} from '../dropFiles';
 import { computeCaretInsertion, type FocusIntent } from '../composerFocus';
 import { useComposerFocusGuard, useImeInsertQueue } from './useComposerFocusGuard';
 import { normalizeUrl } from './Browser';
 import { BROWSER_COLORS, BROWSER_PROFILES_UPDATED, openBrowserProfileModal, type BrowserColor } from './BrowserProfileModal';
-import { type Attached, FILE_MAX, IMAGE_TYPES, localPaths, readImage, refOf, uploadChunked } from './Composer';
+import { type Attached, FILE_MAX, IMAGE_TYPES, localPaths, readImage, readLocalImagePath, refOf, uploadChunked } from './Composer';
 import { useDrives } from './FilesView';
 import { Icon, ToolBadge } from './Icon';
 import { openImage } from './Lightbox';
@@ -62,6 +76,7 @@ export function DirPicker({
   }, [hostId, start]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault();
         onClose();
@@ -766,7 +781,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     });
   };
 
-  const applyInsertNow = (fragment: string, focus: boolean) => {
+  const applyInsertNow = (fragment: string, focus: boolean, padSpace = true) => {
     if (!mountedRef.current || busyRef.current) return;
     const cur = textRef.current;
     const el = ta.current;
@@ -776,6 +791,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       fragment,
       useSel ? el.selectionStart : null,
       useSel ? el.selectionEnd : null,
+      { padSpace },
     );
     textRef.current = nextText;
     setText(nextText);
@@ -786,6 +802,11 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       curEl.focus();
       curEl.setSelectionRange(caret, caret);
     });
+  };
+
+  const insertPlainVerbatim = (plain: string) => {
+    if (!plain) return;
+    imeQueue.enqueueOrRun(plain, true, (frag, f) => applyInsertNow(frag, f, false));
   };
 
   const flushPendingIme = (): string => {
@@ -865,13 +886,54 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     });
   };
 
-  const pasteFiles = (fs: File[]) => {
-    if (!fs.length || !connected || busy || !canAttach) return;
+  const attachFinderEntries = async (entries: Array<{ path: string; isDir: boolean }>) => {
+    const refs: string[] = [];
+    let addedItems = 0;
+    const curInlineImages = aiToolRef.current && effectiveModeRef.current === 'structured';
+    for (const ent of entries) {
+      try {
+        if (curInlineImages && !ent.isDir && imageMimeForPath(ent.path)) {
+          const img = await readLocalImagePath(hostId, ent.path);
+          if (!mountedRef.current || busyRef.current) return;
+          const dummyFile = new File([], img.name, { type: img.mimeType });
+          setItems((l) => [...l, { id: ++pendingSeq, file: dummyFile, img }]);
+          addedItems += 1;
+          continue;
+        }
+        refs.push(refOf(ent.path));
+      } catch (e) {
+        errorToast(e);
+      }
+    }
+    if (!mountedRef.current || busyRef.current) return;
+    if (refs.length) {
+      imeQueue.enqueueOrRun(refs.join(''), true, applyInsertNow);
+    } else if (addedItems > 0) {
+      ta.current?.focus();
+    }
+  };
+
+  const pasteFiles = (fs: File[], fallbackPlain?: string) => {
+    if (!connected || busy || !canAttach) return;
     const isLocalHost = host?.config.kind === 'local';
     const inlineImages = aiTool && effectiveMode === 'structured';
+    const isMacLocalDesktop = isLocalHost && isTauri && !isMobilePlatform() && isMacPlatform();
+    if (!fs.length && !isMacLocalDesktop) return;
     const others = inlineImages ? fs.filter((f) => !IMAGE_TYPES.includes(f.type)) : fs;
-    const pathsPromise = isLocalHost && others.length > 0 ? localPaths(others) : Promise.resolve(null);
+    const pathsPromise = !isMacLocalDesktop && isLocalHost && others.length > 0 ? localPaths(others) : Promise.resolve(null);
     runFileResolve(async () => {
+      if (isMacLocalDesktop) {
+        const entries = await readClipboardEntries();
+        if (!mountedRef.current || busyRef.current) return;
+        if (entries.length > 0) {
+          await attachFinderEntries(entries);
+          return;
+        }
+        if (!fs.length) {
+          if (fallbackPlain) insertPlainVerbatim(fallbackPlain);
+          return;
+        }
+      }
       const paths = await pathsPromise;
       if (!mountedRef.current || busyRef.current) return;
       const stillLocal = hostKindRef.current === 'local';
@@ -881,6 +943,38 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
           ? fs.map((f) => (curInlineImages && IMAGE_TYPES.includes(f.type) ? undefined : paths[others.indexOf(f)]))
           : null;
       await addResolvedFiles(fs, local, undefined, curInlineImages);
+    });
+  };
+
+  const attachNativeDiskPaths = (paths: string[], focusIntent?: FocusIntent) => {
+    if (!paths.length || !connected || busy || !canAttach) return;
+    runFileResolve(async () => {
+      const refs: string[] = [];
+      let addedItems = 0;
+      const curInlineImages = aiToolRef.current && effectiveModeRef.current === 'structured';
+      for (const p of paths) {
+        try {
+          if (curInlineImages && imageMimeForPath(p)) {
+            const img = await readLocalImagePath(hostId, p);
+            if (!mountedRef.current || busyRef.current) return;
+            const dummyFile = new File([], img.name, { type: img.mimeType });
+            setItems((l) => [...l, { id: ++pendingSeq, file: dummyFile, img }]);
+            addedItems += 1;
+            continue;
+          }
+          refs.push(refOf(p));
+        } catch (e) {
+          errorToast(e);
+        }
+      }
+      if (!mountedRef.current || busyRef.current) return;
+      const keepFocus = focusIntent ? focusIntent.isActive() : true;
+      if (refs.length) {
+        imeQueue.enqueueOrRun(refs.join(''), keepFocus, applyInsertNow);
+      } else if (addedItems > 0 && keepFocus) {
+        if (focusIntent) focusIntent.restoreFocus();
+        else ta.current?.focus();
+      }
     });
   };
 
@@ -1458,7 +1552,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                 disabled={!connected || busy}
                 onChange={(e) => setBrowserUrl(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  if (e.key === 'Enter' && !isImeComposing(e)) {
                     e.preventDefault();
                     void create();
                   }
@@ -1474,7 +1568,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   disabled={!connected || busy}
                   onChange={(e) => setBrowserName(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    if (e.key === 'Enter' && !isImeComposing(e)) {
                       e.preventDefault();
                       void create();
                     }
@@ -1535,7 +1629,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               disabled={!connected || busy}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                if (e.key === 'Enter' && !isImeComposing(e)) {
                   e.preventDefault();
                   create();
                 }
@@ -1641,9 +1735,27 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   onKeyDown={onKeyDown}
                   onPaste={(e) => {
                     const fs = Array.from(e.clipboardData.files);
-                    if (fs.length && canAttach && connected && !busy) {
+                    const types = Array.from(e.clipboardData.types ?? []);
+                    const plain = e.clipboardData.getData('text/plain');
+                    const isMacLocalDesktop =
+                      host?.config.kind === 'local' && isTauri && !isMobilePlatform() && isMacPlatform();
+                    if ((fs.length || (isMacLocalDesktop && types.includes('Files'))) && canAttach && connected && !busy) {
                       e.preventDefault();
-                      pasteFiles(fs);
+                      pasteFiles(fs, plain);
+                      return;
+                    }
+                    if (isMacLocalDesktop && plain && canAttach && connected && !busy && looksLikeFinderFilenamePaste(plain)) {
+                      e.preventDefault();
+                      runFileResolve(async () => {
+                        const entries = await readClipboardEntries();
+                        if (!mountedRef.current || busyRef.current) return;
+                        const matched = matchClipboardEntriesToPlainNames(plain, entries);
+                        if (matched?.length) {
+                          await attachFinderEntries(matched);
+                        } else {
+                          insertPlainVerbatim(plain);
+                        }
+                      });
                     }
                   }}
                 />
@@ -1658,7 +1770,16 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                     title={tc('attachImagesOrFilesOr')}
                     disabled={!connected || busy}
                     onClick={(e) => {
-                      if (!isMobile()) return fileInput.current?.click();
+                      if (!isMobile()) {
+                        if (shouldUseNativeFilePicker(host?.config.kind === 'local')) {
+                          const focusIntent = focusGuard.beginFocusIntent({ activateWindow: true });
+                          void pickNativeLocalFiles(false).then((paths) => {
+                            if (paths.length) attachNativeDiskPaths(paths, focusIntent);
+                          });
+                          return;
+                        }
+                        return fileInput.current?.click();
+                      }
                       const r = e.currentTarget.getBoundingClientRect();
                       openMenu({ clientX: r.left, clientY: r.top - 96 }, [
                         { label: tc('photoLibrary'), icon: 'image', run: () => imageInput.current?.click() },

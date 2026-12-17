@@ -8,6 +8,7 @@ import {
 } from '../chatScrollState';
 import { addContextRefToChat, removeReviewContextRef } from '../contextRefs';
 import { getT, isEn, trErr, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { inheritPermMode } from '../perm';
 import {
   emitFocusFinding,
@@ -1321,10 +1322,10 @@ export function ReviewLaunchDialog({
                         placeholder={tx('reviewSearchBranch')}
                         onChange={(e) => setBranchSearch(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                          if (e.key === 'Escape' && !isImeComposing(e)) {
                             e.stopPropagation();
                             setBranchPicker(null);
-                          } else if (e.key === 'Enter' && !e.nativeEvent.isComposing && branchSearch.trim()) {
+                          } else if (e.key === 'Enter' && !isImeComposing(e) && branchSearch.trim()) {
                             e.preventDefault();
                             const first = filteredLocalBranches[0]?.name ?? filteredRemoteBranches[0] ?? branchSearch.trim();
                             pickBranchRef(first);
@@ -1472,7 +1473,7 @@ export function ReviewLaunchDialog({
                         placeholder={tx('reviewSearchCommits')}
                         onChange={(e) => setCommitSearch(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                          if (e.key === 'Escape' && !isImeComposing(e)) {
                             e.stopPropagation();
                             setCommitPickerMode(null);
                           }
@@ -1550,7 +1551,7 @@ export function ReviewLaunchDialog({
                   placeholder={tx('reviewRangePlaceholder')}
                   onChange={(e) => setRangeInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    if (e.key === 'Enter' && !isImeComposing(e)) {
                       e.preventDefault();
                       setDebouncedRange(rangeInput);
                     }
@@ -1715,7 +1716,7 @@ export function ReviewLaunchDialog({
               placeholder={tx('reviewFocusPlaceholder')}
               onChange={(e) => setFocus(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                if (e.key === 'Enter' && !isImeComposing(e)) {
                   e.preventDefault();
                   void start();
                 }

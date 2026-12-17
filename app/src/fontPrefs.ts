@@ -89,9 +89,11 @@ function apply() {
     if (u) s.setProperty(v, `${u}, ${base}`);
     else s.removeProperty(v);
   }
+  const z = canZoom ? zoomFactor(p.zoom) : 1;
+  s.setProperty('--app-zoom', String(z));
   if (canZoom) {
     import('@tauri-apps/api/webview')
-      .then((m) => m.getCurrentWebview().setZoom(zoomFactor(p.zoom)))
+      .then((m) => m.getCurrentWebview().setZoom(z))
       .catch(() => {});
   }
 }

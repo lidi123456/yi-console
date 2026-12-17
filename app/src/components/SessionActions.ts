@@ -118,7 +118,7 @@ export async function exportSession(hostId: string, info: SessionInfo, how: 'cop
     const acpAgents = hostStatus(hostId).hello?.acpAgents;
     const md = sessionMarkdown(info, await allEvents(hostId, info.id), sessionToolLabel(info, acpAgents, hostAgents(hostId)));
     if (how === 'copy') toast((await writeClipboard(md)) ? tx('copiedAsMarkdown') : tx('failedToCopy'));
-    else downloadText(`${safeFileName(info.title)}.md`, md);
+    else await downloadText(`${safeFileName(info.title)}.md`, md);
   } catch (e) {
     errorToast(e);
   }

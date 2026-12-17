@@ -188,21 +188,45 @@ fn trusted_in(cfg: &Value, cwd: &str) -> bool {
     let norm = |p: &str| {
         let p = p.replace('\\', "/");
         let p = p.trim_end_matches('/');
-        if cfg!(windows) { p.to_lowercase() } else { p.to_string() }
-    };
-    let trusted: Vec<String> = projects
-        .iter()
-        .filter(|(_, v)| v["hasTrustDialogAccepted"].as_bool() == Some(true))
-        .map(|(k, _)| norm(k))
-        .filter(|k| !k.is_empty())
-        .collect();
-    let mut dir = Some(Path::new(cwd));
-    while let Some(d) = dir {
-        let n = norm(&d.to_string_lossy());
-        if !n.is_empty() && trusted.contains(&n) {
-            return true;
+        if cfg!(any(windows, target_os = "macos")) {
+            p.to_lowercase()
+        } else {
+            p.to_string()
         }
-        dir = d.parent();
+    };
+    let mut trusted: Vec<String> = Vec::new();
+    for (k, v) in projects {
+        if v["hasTrustDialogAccepted"].as_bool() != Some(true) {
+            continue;
+        }
+        let n = norm(k);
+        if !n.is_empty() {
+            trusted.push(n);
+        }
+        // On macOS, `/var` vs `/private/var` or `/tmp` vs `/private/tmp` symlinks may differ from cwd
+        if let Ok(canon) = std::fs::canonicalize(k) {
+            let cn = norm(&canon.to_string_lossy());
+            if !cn.is_empty() && !trusted.contains(&cn) {
+                trusted.push(cn);
+            }
+        }
+    }
+    let check_chain = |start: &Path| {
+        let mut dir = Some(start);
+        while let Some(d) = dir {
+            let n = norm(&d.to_string_lossy());
+            if !n.is_empty() && trusted.contains(&n) {
+                return true;
+            }
+            dir = d.parent();
+        }
+        false
+    };
+    if check_chain(Path::new(cwd)) {
+        return true;
+    }
+    if let Ok(canon_cwd) = std::fs::canonicalize(cwd) {
+        return check_chain(&canon_cwd);
     }
     false
 }
@@ -261,7 +285,12 @@ fn shell(cmd: &str, bash: bool) -> tokio::process::Command {
         c.raw_arg(format!("/D /S /C \"{cmd}\""));
         c
     } else {
-        let mut c = tokio::process::Command::new("sh");
+        let prog = if bash && Path::new("/bin/bash").is_file() {
+            "/bin/bash"
+        } else {
+            "sh"
+        };
+        let mut c = tokio::process::Command::new(prog);
         c.args(["-c", cmd]);
         c
     }

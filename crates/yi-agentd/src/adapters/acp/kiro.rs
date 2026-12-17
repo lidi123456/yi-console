@@ -265,7 +265,48 @@ fn kiro_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn kiro_alive(pid: u32) -> bool {
+    let Ok(p) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    let exists = unsafe { libc::kill(p, 0) == 0 }
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if !exists {
+        return false;
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            p,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if n != size {
+        return false;
+    }
+    let name_bytes: Vec<u8> = info
+        .pbi_name
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    let comm_bytes: Vec<u8> = info
+        .pbi_comm
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    let name = String::from_utf8_lossy(&name_bytes).to_ascii_lowercase();
+    let comm = String::from_utf8_lossy(&comm_bytes).to_ascii_lowercase();
+    name.contains("kiro") || comm.contains("kiro")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn kiro_alive(pid: u32) -> bool {
     let Ok(p) = libc::pid_t::try_from(pid) else {
         return false;

@@ -243,7 +243,13 @@ impl LoginManager {
                 driver.prepare_login_staging(dir)?;
             } else if let Some(ref home) = login_home {
                 let _ = std::fs::remove_dir_all(home);
-                for sub in ["AppData/Roaming", "AppData/Local", ".local/share", ".config"] {
+                for sub in [
+                    "AppData/Roaming",
+                    "AppData/Local",
+                    "Library/Application Support",
+                    ".local/share",
+                    ".config",
+                ] {
                     std::fs::create_dir_all(home.join(sub))?;
                 }
                 if driver.login_writes_global_keyring() {

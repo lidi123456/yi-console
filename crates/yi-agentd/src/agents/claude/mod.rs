@@ -309,6 +309,10 @@ impl AgentAccountDriver for ClaudeAgent {
         accounts::has_isolated_login_credentials(staging_dir)
     }
 
+    fn on_profile_deleted(&self, profile_home: &Path) {
+        accounts::cleanup_profile_keychain(profile_home);
+    }
+
     fn preserve_history_on_switch(
         &self,
         accounts: &AccountManager,

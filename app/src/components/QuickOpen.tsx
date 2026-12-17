@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
+import { isImeComposing, isPrimaryMod } from '../keyboard';
 import { rpc } from '../transport';
 import { fuzzyScore } from '../util';
 import { KIND_LABEL, outline } from '../outline';
@@ -161,7 +162,8 @@ export function QuickOpen({
             placeholder={t('fileNameSymbolsLine')}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
-              const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? e.metaKey : e.ctrlKey;
+              if (isImeComposing(e)) return;
+              const mod = isPrimaryMod(e);
               const k = e.key.toLowerCase();
               if (mod && !e.altKey) {
                 if (e.shiftKey && k === 'o') {

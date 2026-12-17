@@ -5,6 +5,7 @@ import {
   isStreamingImageSrc,
   parseSvgDataUrlDimensions,
   resolveImageDimensions,
+  supportsDirectProtocolPreview,
 } from '../src/previewSupport.ts';
 
 function toSvgBase64Url(svg) {
@@ -19,6 +20,15 @@ describe('previewSupport helpers', () => {
     assert.equal(isHttpPreviewBase('ahfs://localhost/'), false);
     assert.equal(isHttpPreviewBase('ahfs://tok/a.png'), false);
     assert.equal(isHttpPreviewBase(''), false);
+  });
+
+  test('supportsDirectProtocolPreview allows HTTP(S) and Tauri ahfs:// bases for images and PDFs', () => {
+    assert.equal(supportsDirectProtocolPreview('http://ahfs.localhost/'), true);
+    assert.equal(supportsDirectProtocolPreview('https://example.com/fsv/'), true);
+    assert.equal(supportsDirectProtocolPreview('ahfs://localhost/'), true);
+    assert.equal(supportsDirectProtocolPreview('AHFS://localhost/'), true);
+    assert.equal(supportsDirectProtocolPreview('data:image/png;base64,AA=='), false);
+    assert.equal(supportsDirectProtocolPreview(''), false);
   });
 
   test('isStreamingImageSrc distinguishes URLs from inline data/blob URLs', () => {

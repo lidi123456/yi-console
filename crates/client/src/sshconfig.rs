@@ -78,6 +78,105 @@ fn expand_home(p: &str) -> String {
     p.to_string()
 }
 
+/// Resolved `IdentityAgent` directive from `~/.ssh/config` for a target host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityAgentSpec {
+    None,
+    EnvVar(String),
+    SocketPath(String),
+}
+
+fn host_pattern_matches(pattern: &str, target: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    // Simple glob match supporting `*` and `?` (matching OpenSSH `Host` patterns)
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = target.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn host_list_matches(patterns: &str, target: &str) -> bool {
+    let mut matched = false;
+    for tok in patterns.split_whitespace() {
+        if let Some(neg) = tok.strip_prefix('!') {
+            if host_pattern_matches(neg, target) {
+                return false;
+            }
+        } else if host_pattern_matches(tok, target) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Resolve the first matching `IdentityAgent` directive in an OpenSSH config file (per ssh_config(5) first-match-wins).
+pub fn resolve_identity_agent(text: &str, target_host: &str) -> Option<IdentityAgentSpec> {
+    let mut active = true; // directives before the first Host apply globally
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
+            Some((k, v)) => (k.trim().to_lowercase(), v.trim().trim_start_matches('=').trim()),
+            None => continue,
+        };
+        match k.as_str() {
+            "host" => active = host_list_matches(v, target_host),
+            "match" => active = false,
+            "identityagent" if active => {
+                let unquoted = v.trim_matches('"').trim_matches('\'').trim();
+                if unquoted.eq_ignore_ascii_case("none") {
+                    return Some(IdentityAgentSpec::None);
+                }
+                if unquoted == "SSH_AUTH_SOCK" {
+                    return Some(IdentityAgentSpec::EnvVar("SSH_AUTH_SOCK".into()));
+                }
+                if let Some(env_name) = unquoted.strip_prefix('$') {
+                    let name = env_name.trim_matches(|c| c == '{' || c == '}');
+                    if !name.is_empty() {
+                        return Some(IdentityAgentSpec::EnvVar(name.to_string()));
+                    }
+                }
+                if !unquoted.is_empty() {
+                    return Some(IdentityAgentSpec::SocketPath(expand_home(unquoted)));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Load `IdentityAgent` for `target_host` from `~/.ssh/config`, if configured.
+pub fn identity_agent_for(target_host: &str) -> Option<IdentityAgentSpec> {
+    let home = dirs::home_dir()?;
+    let text = std::fs::read_to_string(home.join(".ssh").join("config")).ok()?;
+    resolve_identity_agent(&text, target_host)
+}
+
 pub fn load_default() -> Vec<SshConfigEntry> {
     let Some(home) = dirs::home_dir() else {
         return vec![];
@@ -103,5 +202,33 @@ mod tests {
         assert_eq!(v[0].proxy_jump, "bastion");
         assert_eq!(v[2].host, "b.example.com");
         assert_eq!(v[2].port, 22);
+    }
+
+    #[test]
+    fn resolve_identity_agent_handles_1password_wildcard_and_none() {
+        let cfg = r#"
+Host no-agent.internal
+  IdentityAgent none
+
+Host *.prod.example.com !bastion.prod.example.com
+  IdentityAgent $CUSTOM_SOCK
+
+Host *
+  IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+"#;
+        assert_eq!(
+            resolve_identity_agent(cfg, "no-agent.internal"),
+            Some(IdentityAgentSpec::None)
+        );
+        assert_eq!(
+            resolve_identity_agent(cfg, "app.prod.example.com"),
+            Some(IdentityAgentSpec::EnvVar("CUSTOM_SOCK".into()))
+        );
+        match resolve_identity_agent(cfg, "bastion.prod.example.com") {
+            Some(IdentityAgentSpec::SocketPath(p)) => {
+                assert!(p.ends_with("2BUA8C4S2C.com.1password/t/agent.sock"), "unexpected path: {p}");
+            }
+            other => panic!("expected SocketPath, got {other:?}"),
+        }
     }
 }

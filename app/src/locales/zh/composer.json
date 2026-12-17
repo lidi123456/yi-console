@@ -138,7 +138,7 @@
   "turnCutOffByRestart": "上一轮回复被后台服务重启打断了",
   "turnCutOffQueueHeld": "上一轮回复被后台服务重启打断了，后面还有 {{n}} 条排队消息",
   "typeAFollowUpAi": "继续输入，AI 会在下一步读到；Esc 中断",
-  "typeAMessageEnterTo": "输入消息，Enter 发送；/ 命令和片段，@ 引用文件，Ctrl+K 命令面板",
+  "typeAMessageEnterTo": "输入消息，Enter 发送；/ 命令和片段，@ 引用文件，{{key}} 命令面板",
   "typeAMessageToQueue": "继续输入，本轮结束后自动发送；Esc 中断",
   "undoFileRestore": "撤销文件恢复 (30s)",
   "unsupportedImageFormatUsePng": "不支持的图片格式：{{v}}，请用 PNG / JPEG / GIF / WebP",

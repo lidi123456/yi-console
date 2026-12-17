@@ -411,10 +411,15 @@ impl AiAgent for KiroAgent {
         }
     }
 
-    fn common_install_dirs(&self, _home: &Path) -> Vec<PathBuf> {
+    fn common_install_dirs(&self, home: &Path) -> Vec<PathBuf> {
         if cfg!(windows) {
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
             if local.is_empty() { vec![] } else { vec![PathBuf::from(local).join("Kiro-Cli")] }
+        } else if cfg!(target_os = "macos") {
+            vec![
+                PathBuf::from("/Applications/Kiro.app/Contents/Resources/app/bin"),
+                home.join("Applications/Kiro.app/Contents/Resources/app/bin"),
+            ]
         } else {
             vec![]
         }

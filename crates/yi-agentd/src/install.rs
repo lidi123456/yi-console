@@ -136,10 +136,12 @@ fn platform_uninstall() -> Result<String> {
 #[cfg(target_os = "macos")]
 fn platform_install(exe: &Path) -> Result<String> {
     let path = std::env::var("PATH").unwrap_or_default();
+    let shell = crate::tools::default_shell();
     let dir = crate::paths::home().join("Library/LaunchAgents");
     std::fs::create_dir_all(&dir)?;
     let plist = dir.join(format!("{LABEL}.plist"));
     let log = crate::paths::base_dir().join("launchd.log");
+    // KeepAlive only on non-zero (crash) exit so `yi-agentd stop` / `daemon.shutdown` (exit 0) does not respawn
     let content = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -147,20 +149,27 @@ fn platform_install(exe: &Path) -> Result<String> {
   <key>Label</key><string>{LABEL}</string>
   <key>ProgramArguments</key><array><string>{}</string><string>serve</string></array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{}</string></dict>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{}</string><key>SHELL</key><string>{}</string></dict>
   <key>StandardErrorPath</key><string>{}</string>
 </dict></plist>
 "#,
         xml_escape(&exe.display().to_string()),
         xml_escape(&path),
+        xml_escape(&shell),
         xml_escape(&log.display().to_string())
     );
     std::fs::write(&plist, content)?;
     let uid = unsafe { libc::getuid() };
-    let target = format!("gui/{uid}");
-    let _ = run(Command::new("launchctl").args(["bootout", &target, &plist.display().to_string()]));
+    for d in ["gui", "user"] {
+        let _ = run(Command::new("launchctl").args([
+            "bootout",
+            &format!("{d}/{uid}"),
+            &plist.display().to_string(),
+        ]));
+    }
     stop_running();
+    let target = format!("gui/{uid}");
     let (ok, out) = run(Command::new("launchctl").args(["bootstrap", &target, &plist.display().to_string()]));
     if !ok {
         // SSH logins have no gui domain; fall back to the user domain
@@ -287,6 +296,25 @@ pub fn status() -> String {
     {
         let (_, out) = run(Command::new("systemctl").args(["--user", "is-enabled", UNIT]));
         s.push_str(&format!("\nsystemd service: {out}"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let plist = crate::paths::home()
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist"));
+        if plist.is_file() {
+            let uid = unsafe { libc::getuid() };
+            let loaded = ["gui", "user"].iter().any(|d| {
+                run(Command::new("launchctl").args(["print", &format!("{d}/{uid}/{LABEL}")])).0
+            });
+            s.push_str(&format!(
+                "\nLaunchAgent: {} ({})",
+                if loaded { "loaded" } else { "installed (not loaded)" },
+                plist.display()
+            ));
+        } else {
+            s.push_str("\nLaunchAgent: not installed");
+        }
     }
     let relay = crate::relay::load_config();
     if let Some(r) = relay.filter(|r| r.enabled) {

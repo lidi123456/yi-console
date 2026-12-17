@@ -98,7 +98,62 @@ pub(crate) fn parse_host_identity(snap: &SnapshotBundle) -> AccountIdentity {
     AccountIdentity::default()
 }
 
+/// Keychain service name Claude Code uses on macOS when `CLAUDE_CONFIG_DIR` is set:
+/// `Claude Code-credentials-<sha256(CLAUDE_CONFIG_DIR)[..8]>`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn claude_config_dir_keychain_service(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(dir.to_string_lossy().as_bytes());
+    let prefix: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("Claude Code-credentials-{prefix}")
+}
+
+#[cfg(target_os = "macos")]
+fn read_claude_profile_keychain_secret(dir: &Path) -> Option<(String, Vec<u8>)> {
+    let mut candidates = vec![dir.to_path_buf()];
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        if canon != dir {
+            candidates.push(canon);
+        }
+    }
+    for cand in candidates {
+        let svc = claude_config_dir_keychain_service(&cand);
+        if let Some(bytes) = keyring::read_macos_service_secret(&svc) {
+            if !bytes.is_empty() {
+                return Some((svc, bytes));
+            }
+        }
+    }
+    None
+}
+
+/// Remove any macOS Keychain credentials bound to an isolated Claude `CLAUDE_CONFIG_DIR` when the account is deleted.
+pub(crate) fn cleanup_profile_keychain(profile_home: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let mut candidates = vec![profile_home.to_path_buf()];
+        if let Ok(canon) = std::fs::canonicalize(profile_home) {
+            if canon != profile_home {
+                candidates.push(canon);
+            }
+        }
+        for cand in candidates {
+            let svc = claude_config_dir_keychain_service(&cand);
+            keyring::delete_macos_service_secret(&svc);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = profile_home;
+}
+
 pub(crate) fn parse_profile_dir_identity(dir: &Path) -> AccountIdentity {
+    // On macOS, `claude auth login` with `CLAUDE_CONFIG_DIR` updates Keychain directly rather than
+    // `.credentials.json`, so check Keychain first so re-login reflects fresh credentials over any stale file.
+    #[cfg(target_os = "macos")]
+    let cred = read_claude_profile_keychain_secret(dir)
+        .map(|(_, bytes)| bytes)
+        .unwrap_or_else(|| std::fs::read(dir.join(".credentials.json")).unwrap_or_default());
+    #[cfg(not(target_os = "macos"))]
     let cred = std::fs::read(dir.join(".credentials.json")).unwrap_or_default();
     let meta = std::fs::read_to_string(dir.join(".claude.json"))
         .ok()
@@ -302,13 +357,34 @@ pub(crate) fn login_command(staging_dir: Option<&Path>) -> LoginCommandSpec {
 }
 
 pub(crate) fn has_isolated_login_credentials(staging_dir: &Path) -> bool {
-    staging_dir.join(".credentials.json").is_file()
+    let cred_path = staging_dir.join(".credentials.json");
+    // On macOS, `claude auth login` with `CLAUDE_CONFIG_DIR=<profile_home>` writes OAuth credentials
+    // into macOS Keychain (`Claude Code-credentials-<sha256(dir)[..8]>`). Always check Keychain FIRST
+    // so re-login refreshes an existing `.credentials.json` on disk, and keep the Keychain entry
+    // intact because `staging_dir` is the account's final `profile_home` (cleaned up on account delete).
+    #[cfg(target_os = "macos")]
+    if let Some((_, bytes)) = read_claude_profile_keychain_secret(staging_dir) {
+        if std::fs::write(&cred_path, &bytes).is_ok() {
+            crate::util::restrict_file(&cred_path);
+        }
+        return true;
+    }
+    cred_path.is_file()
 }
 
 #[cfg(test)]
 mod tests {
     use crate::accounts::{test_manager, SaveAccountRequest};
     use yi_proto::{AccountAuthKind, AgentId, ApiKeyConfig};
+
+    #[test]
+    fn claude_config_dir_keychain_service_formats_8_hex_hash() {
+        let svc = super::claude_config_dir_keychain_service(std::path::Path::new("/Users/me/.yi-console/accounts/claude/p1"));
+        assert!(svc.starts_with("Claude Code-credentials-"));
+        let suffix = svc.strip_prefix("Claude Code-credentials-").unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
 
     #[test]
     fn isolated_claude_and_qoder_accounts_link_host_skills_and_unlink_safely_on_delete() {

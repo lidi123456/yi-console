@@ -452,7 +452,7 @@ impl AiAgent for AntigravityAgent {
         PERMS
     }
 
-    fn common_install_dirs(&self, _home: &Path) -> Vec<PathBuf> {
+    fn common_install_dirs(&self, home: &Path) -> Vec<PathBuf> {
         if cfg!(windows) {
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
             if local.is_empty() {
@@ -460,6 +460,12 @@ impl AiAgent for AntigravityAgent {
             } else {
                 vec![PathBuf::from(local).join("agy").join("bin")]
             }
+        } else if cfg!(target_os = "macos") {
+            vec![
+                home.join(".antigravity/bin"),
+                PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin"),
+                home.join("Applications/Antigravity.app/Contents/Resources/app/bin"),
+            ]
         } else {
             vec![]
         }

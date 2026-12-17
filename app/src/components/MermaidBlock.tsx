@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
+import { wheelZoomMultiplier } from '../wheelZoom';
 import { diagramPng, renderDiagram, type Diagram } from '../mermaid';
 import { toast } from '../store';
 import { useTheme } from '../theme';
@@ -213,6 +214,18 @@ function DiagramViewer({ url, diagram, close }: { url: string; diagram: Diagram;
     window.addEventListener('keydown', key, true);
     return () => window.removeEventListener('keydown', key, true);
   });
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  useEffect(() => {
+    const el = view.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      zoomRef.current(wheelZoomMultiplier(e));
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, []);
   const measure = () => {
     const points = [...pointers.current.values()];
     if (!points.length) return undefined;
@@ -259,10 +272,8 @@ function DiagramViewer({ url, diagram, close }: { url: string; diagram: Diagram;
       </div>
       <div
         className="diagram-viewport"
-        ref={view}
-        onWheel={(e) => {
-          e.preventDefault();
-          zoom(e.deltaY < 0 ? 1.1 : 1 / 1.1);
+        ref={(node) => {
+          view.current = node;
         }}
         onDoubleClick={fit}
         onDragStart={(e) => e.preventDefault()}

@@ -10,10 +10,64 @@ pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 720);
 /// Device scale factor of a headless browser with `hi_dpi`
 pub const HI_DPI_SCALE: u32 = 2;
 
+/// Resolve a macOS `.app` bundle directory (e.g. `/Applications/Google Chrome.app`) to its Mach-O executable
+/// inside `Contents/MacOS/`. Returns `None` if not a `.app` directory or no executable is found.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_app_executable(p: &Path) -> Option<PathBuf> {
+    let is_app = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+    if !is_app || !p.is_dir() {
+        return None;
+    }
+    let macos_dir = p.join("Contents").join("MacOS");
+    if !macos_dir.is_dir() {
+        return None;
+    }
+    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+        let direct = macos_dir.join(stem);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    // Check CFBundleExecutable in Info.plist if the binary name differs from the .app bundle name
+    if let Ok(plist) = std::fs::read_to_string(p.join("Contents").join("Info.plist")) {
+        if let Some(idx) = plist.find("<key>CFBundleExecutable</key>") {
+            let rest = &plist[idx + "<key>CFBundleExecutable</key>".len()..];
+            if let Some(s) = rest.find("<string>") {
+                let after = &rest[s + "<string>".len()..];
+                if let Some(e) = after.find("</string>") {
+                    let bin = after[..e].trim();
+                    if !bin.is_empty() {
+                        let cand = macos_dir.join(bin);
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: first regular file in Contents/MacOS
+    std::fs::read_dir(&macos_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|cand| cand.is_file())
+}
+
 /// The browser to use: an explicit path if it exists, else the first known Chrome / Edge / Chromium install
 pub fn find_browser(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        return p.is_file().then(|| p.to_path_buf());
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(exe) = resolve_macos_app_executable(p) {
+            return Some(exe);
+        }
+        return None;
     }
     candidates().into_iter().find(|p| p.is_file()).or_else(test_caches)
 }
@@ -39,8 +93,16 @@ fn candidates() -> Vec<PathBuf> {
         }
         for r in roots {
             out.push(r.join("Google Chrome.app/Contents/MacOS/Google Chrome"));
+            out.push(r.join("Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"));
             out.push(r.join("Chromium.app/Contents/MacOS/Chromium"));
             out.push(r.join("Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+            out.push(r.join("Brave Browser.app/Contents/MacOS/Brave Browser"));
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for name in ["google-chrome", "chromium", "chromium-browser"] {
+            for dir in std::env::split_paths(&path) {
+                out.push(dir.join(name));
+            }
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -75,11 +137,18 @@ fn test_caches() -> Option<PathBuf> {
     let exe: &[&str] = if cfg!(windows) {
         &["chrome-win64/chrome.exe", "chrome-win/chrome.exe"]
     } else if cfg!(target_os = "macos") {
-        &[
-            "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-            "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-            "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
-        ]
+        if cfg!(target_arch = "aarch64") {
+            &[
+                "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+            ]
+        } else {
+            &[
+                "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+            ]
+        }
     } else {
         &["chrome-linux64/chrome", "chrome-linux/chrome"]
     };
@@ -129,7 +198,23 @@ pub fn has_display() -> bool {
     {
         std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty())
     }
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    #[cfg(target_os = "macos")]
+    {
+        // Headless SSH sessions without an active Aqua console session cannot open a headed Chrome window
+        use std::os::unix::fs::MetadataExt;
+        let console_uid = std::fs::metadata("/dev/console").ok().map(|m| m.uid());
+        let me = std::env::var("UID")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .or_else(|| {
+                std::fs::metadata(std::env::var_os("HOME")?).ok().map(|m| m.uid())
+            });
+        match (console_uid, me) {
+            (Some(c), Some(u)) => c == u,
+            _ => true,
+        }
+    }
+    #[cfg(windows)]
     true
 }
 
@@ -363,5 +448,27 @@ mod tests {
         assert_eq!(find_browser(Some(&f)), None);
         std::fs::write(&f, b"").unwrap();
         assert_eq!(find_browser(Some(&f)), Some(f));
+    }
+
+    #[test]
+    fn resolve_macos_app_executable_finds_bundle_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Google Chrome.app");
+        let exe = app.join("Contents/MacOS/Google Chrome");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(resolve_macos_app_executable(&app), Some(exe));
+
+        // Info.plist CFBundleExecutable fallback when binary name differs from .app name
+        let app2 = dir.path().join("CustomBrowser.app");
+        let exe2 = app2.join("Contents/MacOS/real-bin");
+        std::fs::create_dir_all(exe2.parent().unwrap()).unwrap();
+        std::fs::write(&exe2, b"").unwrap();
+        std::fs::write(
+            app2.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>real-bin</string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(resolve_macos_app_executable(&app2), Some(exe2));
     }
 }

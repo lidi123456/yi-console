@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { getPanelCdpNavState, recordPanelCdpNavState, shouldSkipPanelCdpOpen } from '../browserProfiles';
 import { getT } from '../i18n';
+import { isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
 import { errText, errorToast, onBrowserView, openSettings } from '../store';
 import { rpc } from '../transport';
 import type { BrowserViewStatus } from '../types';
@@ -466,14 +467,17 @@ export function CdpViewportPane({
           autoComplete="off"
           spellCheck={false}
           onKeyDown={(e) => {
-            if (!canInput || composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (!canInput || composingRef.current || isImeComposing(e) || e.key === 'Dead') return;
+            if (isPrimaryMod(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') return;
             e.preventDefault();
-            const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+            const macAltChar = isMacPlatform() && e.altKey && !e.ctrlKey && !e.metaKey;
+            const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && (!e.altKey || macAltChar);
             const text = printable ? e.key : e.key === 'Enter' ? '\r' : '';
             send({ type: 'key', event: 'down', key: e.key, code: e.code, keyCode: e.keyCode, text, modifiers: MOD(e), repeat: e.repeat });
           }}
           onKeyUp={(e) => {
-            if (!canInput || composingRef.current || e.keyCode === 229) return;
+            if (!canInput || composingRef.current || isImeComposing(e)) return;
+            if (isPrimaryMod(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') return;
             e.preventDefault();
             send({ type: 'key', event: 'up', key: e.key, code: e.code, keyCode: e.keyCode, modifiers: MOD(e) });
           }}

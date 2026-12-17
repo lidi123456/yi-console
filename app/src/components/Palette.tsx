@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
+import { hasNoPrimaryOrCtrlMod, isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
 import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessions, openNewSession, setState, toggleSidebar, useStore } from '../store';
 import { openQuickCapture, openQuickSwitcher } from '../notes';
 import { openFileInPanel, renameSession } from './SessionActions';
@@ -26,8 +27,14 @@ interface Entry {
   run: () => void;
 }
 
-const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+const isMac = isMacPlatform();
 export const MOD = isMac ? '⌘' : 'Ctrl';
+
+function isEditableFocusTarget(target: EventTarget | null): boolean {
+  const el = target instanceof Element ? target : document.activeElement;
+  if (!el) return false;
+  return Boolean(el.closest('input, textarea, [contenteditable="true"], [contenteditable=""], .cm-editor, .xterm, .term'));
+}
 
 export function getShortcuts(): [string, string][] {
   return [
@@ -36,9 +43,9 @@ export function getShortcuts(): [string, string][] {
     [`${MOD}+F`, t('shortcuts.findInSession')],
     [`${MOD}+1..6`, t('shortcuts.prioritySession')],
     [`${MOD}+Shift+F`, t('search.all')],
-    [`${MOD}+N`, t('shortcuts.newSession')],
-    ['Alt+↑ / Alt+↓', t('shortcuts.switchSession')],
-    ['Alt+Shift+↑ / ↓', t('shortcuts.switchPrompt')],
+    [`${MOD}+N`, t('shortcuts.newSession', { key: isMac ? '⌥N' : 'Alt+N' })],
+    [isMac ? '⌥↑ / ⌥↓' : 'Alt+↑ / Alt+↓', t('shortcuts.switchSession')],
+    [isMac ? '⌥⇧↑ / ↓' : 'Alt+Shift+↑ / ↓', t('shortcuts.switchPrompt')],
     [isMac ? '⌘[ / ⌘]' : 'Alt+← / Alt+→', t('shortcuts.backForward')],
     [isMac ? 'Ctrl+- / Ctrl+Shift+-' : 'Alt+Shift+← / →', t('shortcuts.fileBackForward')],
     [`${MOD}+B`, t('shortcuts.sidebar')],
@@ -78,25 +85,35 @@ function stepSession(d: 1 | -1) {
 export function useShortcuts() {
   useEffect(() => {
     const f = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      const mod = isMac ? e.metaKey : e.ctrlKey;
+      if (isImeComposing(e)) return;
+      const mod = isPrimaryMod(e, isMac);
+      const noMod = hasNoPrimaryOrCtrlMod(e);
       const k = e.key.toLowerCase();
-      if (mod && !e.shiftKey && k === 'k') {
+      if (mod && !e.shiftKey && !e.altKey && k === 'k') {
         e.preventDefault();
         setState((s) => ({ palette: !s.palette }));
-      } else if (mod && e.shiftKey && k === 'f') {
+      } else if (mod && e.shiftKey && !e.altKey && k === 'f') {
         e.preventDefault();
         navigate({ kind: 'search' });
       } else if (mod && e.shiftKey && !e.altKey && k === 'n') {
         e.preventDefault();
         openQuickCapture();
-      } else if ((mod && !e.shiftKey && !e.altKey && k === 'n') || (e.altKey && !mod && !e.shiftKey && k === 'n')) {
+      } else if (
+        (mod && !e.shiftKey && !e.altKey && k === 'n') ||
+        (e.altKey && noMod && !e.shiftKey && (k === 'n' || e.code === 'KeyN') && (!isMac || !isEditableFocusTarget(e.target)))
+      ) {
         e.preventDefault();
         newSession();
-      } else if (e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      } else if (
+        e.altKey &&
+        noMod &&
+        !e.shiftKey &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+        (!isMac || !isEditableFocusTarget(e.target))
+      ) {
         e.preventDefault();
         stepSession(e.key === 'ArrowUp' ? -1 : 1);
-      } else if (!isMac && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      } else if (!isMac && !e.defaultPrevented && e.altKey && noMod && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
         e.preventDefault();
         if (e.key === 'ArrowLeft') goBack();
         else goForward();
@@ -115,10 +132,10 @@ export function useShortcuts() {
         e.preventDefault();
         if (e.key === '[' || e.code === 'BracketLeft') goBack();
         else goForward();
-      } else if (mod && !e.shiftKey && k === 'b') {
+      } else if (mod && !e.shiftKey && !e.altKey && k === 'b') {
         e.preventDefault();
         toggleSidebar();
-      } else if (e.key === 'F2' && !mod && !e.altKey) {
+      } else if (e.key === 'F2' && noMod && !e.altKey) {
         const v = getState().view;
         const info = v.kind === 'session' ? getState().sessions[v.hostId]?.find((x) => x.id === v.sessionId) : undefined;
         if (info && v.kind === 'session') {
@@ -315,8 +332,8 @@ export function Palette() {
             placeholder={t('placeholder')}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
-              const mod = isMac ? e.metaKey : e.ctrlKey;
+              if (isImeComposing(e)) return;
+              const mod = isPrimaryMod(e);
               if (mod && !e.shiftKey && !e.altKey && !q.trim() && e.key >= '1' && e.key <= '6') {
                 const idx = Number(e.key) - 1;
                 if (entries[idx]?.hotkey === `${MOD}+${idx + 1}`) {

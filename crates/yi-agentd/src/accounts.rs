@@ -1416,6 +1416,9 @@ impl AccountManager {
             .unwrap()
             .remove(&(agent.clone(), account_id.to_string()));
         let prof_home = self.profile_home(agent, account_id);
+        if let Some(driver) = self.driver(agent) {
+            driver.on_profile_deleted(&prof_home);
+        }
         for sub in ["skills", "commands"] {
             unlink_dir_link(&prof_home.join(sub));
         }
@@ -2359,6 +2362,15 @@ pub(crate) fn validate_account_id(raw: &str) -> Result<&str> {
         .param("id", raw));
     }
     Ok(trimmed)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_host_snapshot_entries_for_test<D: AgentAccountDriver + ?Sized>(
+    driver: &D,
+    home_dir: &Path,
+    snap: &SnapshotBundle,
+) -> Result<()> {
+    validate_host_snapshot_entries(driver, home_dir, snap)
 }
 
 fn validate_host_snapshot_entries<D: AgentAccountDriver + ?Sized>(

@@ -769,6 +769,8 @@ pub struct ClientHub {
     devtools: Mutex<HashMap<String, Arc<DevToolsProxy>>>,
     /// File server for previewing HTML, media, and inline artifacts (see preview.rs)
     previews: crate::preview::Previews,
+    /// Lazy loopback HTTP/1.1 Range server for streaming audio/video on custom-scheme (`ahfs://`) platforms
+    media_http: tokio::sync::OnceCell<Arc<crate::preview_http::MediaHttpServer>>,
     /// Per-host concurrency cap (`Semaphore(2)`) for remote media Range fetches so scrubbing never starves `BulkLane::Io`
     media_sems: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     /// Bounded 2-entry in-memory buffer for legacy remote daemons that lack byte-range `fs.read`
@@ -953,6 +955,7 @@ impl ClientHub {
             forwards: Mutex::new(HashMap::new()),
             devtools: Mutex::new(HashMap::new()),
             previews: Default::default(),
+            media_http: tokio::sync::OnceCell::new(),
             media_sems: Mutex::new(HashMap::new()),
             legacy_media_cache: Mutex::new(LegacyMediaCache::default()),
             #[cfg(test)]
@@ -985,6 +988,25 @@ impl ClientHub {
 
     fn emit(&self, v: Value) {
         (self.sink)(v);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_test_local_host(&self) {
+        let mut store = self.store.lock().unwrap();
+        store.upsert(HostConfig {
+            id: "local".into(),
+            name: "Local".into(),
+            kind: HostKind::Local,
+            ssh: None,
+            pairing: None,
+            auto_connect: false,
+            install_service: false,
+            remote_os: None,
+            remote_arch: None,
+            relay_share: false,
+            via_host_id: None,
+            target_id: None,
+        });
     }
 
     #[cfg(test)]
@@ -1674,6 +1696,8 @@ impl ClientHub {
                     })?;
                 let kind_str = args["kind"].as_str().unwrap_or("");
                 let file_kind = crate::preview::PreviewFileKind::from_str_opt(kind_str);
+                let want_http_stream =
+                    args["httpStream"].as_bool() == Some(true) && file_kind.is_stream_media();
                 let allow_external =
                     matches!(file_kind, crate::preview::PreviewFileKind::Html) && args["allowExternal"].as_bool() == Some(true);
                 let h = self.host(&id)?;
@@ -1791,6 +1815,11 @@ impl ClientHub {
                     if let Some(m) = mime_opt {
                         out["mimeType"] = json!(m);
                     }
+                    if want_http_stream {
+                        if let Ok(base) = self.ensure_media_http_base().await {
+                            out["httpBase"] = json!(base);
+                        }
+                    }
                     out
                 } else if matches!(
                     file_kind,
@@ -1835,14 +1864,20 @@ impl ClientHub {
                         allow_external,
                         range_supported,
                     );
-                    json!({
+                    let mut out = json!({
                         "token": token,
                         "path": resolved,
                         "size": size,
                         "modified": modified,
                         "mimeType": r["mimeType"],
                         "rangeSupported": range_supported,
-                    })
+                    });
+                    if want_http_stream {
+                        if let Ok(base) = self.ensure_media_http_base().await {
+                            out["httpBase"] = json!(base);
+                        }
+                    }
+                    out
                 } else if matches!(file_kind, crate::preview::PreviewFileKind::Image) {
                     let r = self
                         .rpc(&id, "fs.read", json!({ "path": raw_path, "image": true, "probe": true }))
@@ -5045,6 +5080,20 @@ impl ClientHub {
         Ok((resp.body, mime))
     }
 
+    /// Resolve a preview token path without reading file bytes (used by `preview_http`).
+    pub(crate) fn resolve_preview_target(&self, url_path: &str) -> Result<crate::preview::ResolvedTarget> {
+        self.previews.resolve(url_path)
+    }
+
+    /// Lazily start the loopback HTTP/1.1 Range server for streaming audio/video on custom-scheme platforms.
+    async fn ensure_media_http_base(self: &Arc<Self>) -> Result<String> {
+        let srv = self
+            .media_http
+            .get_or_try_init(|| crate::preview_http::MediaHttpServer::start(Arc::downgrade(self)))
+            .await?;
+        Ok(srv.base_url.clone())
+    }
+
     /// Preview files and sandboxed inline artifacts with full HTTP `HEAD` / `Range` (`206` / `416`)
     /// and unified CSP headers. Both Tauri `ahfs`, Android `ipc_bridge`, and `yi-web` `/fsv/` go through here.
     pub async fn serve_preview_range(
@@ -6137,7 +6186,16 @@ fn open_url(url: &str) -> Result<()> {
         }
     }
     #[cfg(target_os = "macos")]
-    std::process::Command::new("open").arg(url).spawn()?;
+    {
+        let out = std::process::Command::new("/usr/bin/open")
+            .arg("--")
+            .arg(url)
+            .output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("open failed ({}): {}", out.status, err.trim());
+        }
+    }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     std::process::Command::new("xdg-open").arg(url).spawn()?;
     #[cfg(target_os = "android")]

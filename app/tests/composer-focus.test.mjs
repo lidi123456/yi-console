@@ -167,6 +167,21 @@ describe('computeCaretInsertion', () => {
       caret: 13,
     });
   });
+
+  test('supports padSpace: false for verbatim plain-text fallback pastes', () => {
+    assert.deepEqual(computeCaretInsertion('src/', 'index.ts', 4, 4, { padSpace: false }), {
+      nextText: 'src/index.ts',
+      caret: 12,
+    });
+    assert.deepEqual(computeCaretInsertion('""', 'package.json', 1, 1, { padSpace: false }), {
+      nextText: '"package.json"',
+      caret: 13,
+    });
+    assert.deepEqual(computeCaretInsertion('src/old.ts', 'new.ts', 4, 10, { padSpace: false }), {
+      nextText: 'src/new.ts',
+      caret: 10,
+    });
+  });
 });
 
 describe('focusDesktopWindow', () => {

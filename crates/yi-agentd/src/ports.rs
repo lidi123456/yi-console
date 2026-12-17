@@ -145,17 +145,42 @@ fn parse_proc_line(l: &str, v6: bool) -> Option<(Listen, u64)> {
     Some((Listen { port, addr, pid: None, process: None }, inode))
 }
 
+/// Decode `\xHH` escapes that macOS `lsof -F` emits in command names (e.g. `Google\x20Chrome`).
+#[cfg(any(target_os = "macos", test))]
+fn unescape_lsof_cmd(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1] == b'x' {
+            if let Some(byte) = std::str::from_utf8(&b[i + 2..i + 4])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(target_os = "macos")]
 fn listening() -> Result<Vec<Listen>> {
-    // lsof -F: p<pid> c<command> n<addr:port>
-    let o = std::process::Command::new("lsof").args(["-nP", "-iTCP", "-sTCP:LISTEN", "-FpcnT"]).output()?;
+    // `+c 0` disables macOS lsof's default 9-char command truncation; `-F` emits p<pid> c<command> n<addr:port>
+    let o = std::process::Command::new("/usr/sbin/lsof")
+        .args(["+c", "0", "-nP", "-iTCP", "-sTCP:LISTEN", "-FpcnT"])
+        .output()?;
     let mut out = Vec::new();
     let (mut pid, mut cmd) = (None, None);
     for l in String::from_utf8_lossy(&o.stdout).lines() {
         let (k, v) = l.split_at(1.min(l.len()));
         match k {
             "p" => pid = v.parse().ok(),
-            "c" => cmd = Some(v.to_string()),
+            "c" => cmd = Some(unescape_lsof_cmd(v)),
             "n" => {
                 if let Some((a, p)) = v.rsplit_once(':') {
                     if let Ok(port) = p.parse() {
@@ -416,5 +441,12 @@ mod tests {
         let mut resp = Vec::new();
         ar.read_to_end(&mut resp).await.unwrap();
         assert!(String::from_utf8_lossy(&resp).contains("HALF_CLOSE_OK"), "{resp:?}");
+    }
+
+    #[test]
+    fn unescape_lsof_cmd_decodes_hex_escapes() {
+        assert_eq!(unescape_lsof_cmd(r"Google\x20Chrome"), "Google Chrome");
+        assert_eq!(unescape_lsof_cmd(r"node"), "node");
+        assert_eq!(unescape_lsof_cmd(r"bad\xZZ"), r"bad\xZZ");
     }
 }

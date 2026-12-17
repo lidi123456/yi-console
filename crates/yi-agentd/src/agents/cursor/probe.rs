@@ -455,13 +455,40 @@ fn cursor_auth_file() -> PathBuf {
 
 fn cursor_usage(endpoint: &str) -> Result<Value> {
     let path = cursor_auth_file();
-    let bytes = std::fs::read(&path).map_err(|_| {
-        AppError::unauthorized(
-            "account.cursorAuthFileNotFound",
-            "cursor-agent login credentials not found",
-        )
-    })?;
-    let token = cursor_token_from_bytes(&bytes)?;
+    let token = match std::fs::read(&path) {
+        Ok(bytes) => cursor_token_from_bytes(&bytes)?,
+        Err(_) => {
+            #[cfg(target_os = "macos")]
+            {
+                let kr = crate::keyring::snapshot(&super::KEYRING_SPEC).unwrap_or_default();
+                let from_kr = kr
+                    .into_iter()
+                    .find(|e| {
+                        !e.secret.trim().is_empty()
+                            && (e.service.contains("cursor-access-token")
+                                || e.service.eq_ignore_ascii_case("cursor"))
+                    })
+                    .map(|e| e.secret.trim().to_string());
+                if let Some(tok) = from_kr {
+                    tok
+                } else {
+                    return Err(AppError::unauthorized(
+                        "account.cursorAuthFileNotFound",
+                        "cursor-agent login credentials not found",
+                    )
+                    .into());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Err(AppError::unauthorized(
+                    "account.cursorAuthFileNotFound",
+                    "cursor-agent login credentials not found",
+                )
+                .into());
+            }
+        }
+    };
     cursor_usage_with_token(endpoint, &token)
 }
 

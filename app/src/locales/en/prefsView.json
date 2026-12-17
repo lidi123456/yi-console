@@ -108,6 +108,8 @@
   "systemNotificationsGranted": "System notifications granted",
   "systemWillPromptForPermission": "System will prompt for permission on first notification",
   "terminalAppearance": "Terminal Appearance",
+  "macOptionAsMeta": "Option as Meta key (macOS)",
+  "macOptionAsMetaDesc": "Send Esc+key when pressing Option (useful for readline Alt+B/F); turn off to type Option symbols such as @ # \\ | on non-US keyboards",
   "terminalFont": "Terminal font",
   "terminalFontDesc": "Font of the terminal; a monospace font is recommended. Separate several fonts with commas. Empty uses the default monospace fonts such as Cascadia Mono",
   "testNotificationSent": "Test notification sent",

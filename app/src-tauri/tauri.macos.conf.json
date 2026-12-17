@@ -5,10 +5,12 @@
         "title": "Yi Console",
         "width": 1280,
         "height": 820,
+        "center": true,
         "minWidth": 360,
         "minHeight": 480,
         "decorations": true,
         "shadow": true,
+        "dragDropEnabled": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true
       }

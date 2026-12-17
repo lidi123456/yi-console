@@ -650,22 +650,42 @@ pub fn open_native(path: &str, reveal: bool) -> Result<Value> {
         open_native_windows(&p, reveal)?;
         return Ok(Value::Null);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let mut cmd;
-        #[cfg(target_os = "macos")]
-        {
-            cmd = std::process::Command::new("open");
-            if reveal {
-                cmd.arg("-R");
-            }
-            cmd.arg(&p);
+        let abs = std::fs::canonicalize(&p).unwrap_or(p);
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if reveal {
+            cmd.arg("-R");
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            cmd = std::process::Command::new("xdg-open");
-            cmd.arg(if reveal { p.parent().unwrap_or(&p) } else { &p });
+        cmd.arg("--").arg(&abs);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        let out = cmd.output().map_err(|e| {
+            let key = if reveal { "fs.revealFailed" } else { "fs.openFailed" };
+            let msg = if reveal {
+                format!("Failed to reveal in file manager: {e}")
+            } else {
+                format!("Failed to open path: {e}")
+            };
+            AppError::i18n(key, msg).param("cause", e.to_string())
+        })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let cause = if stderr.is_empty() { out.status.to_string() } else { stderr };
+            let key = if reveal { "fs.revealFailed" } else { "fs.openFailed" };
+            let msg = if reveal {
+                format!("Failed to reveal in file manager: {cause}")
+            } else {
+                format!("Failed to open path: {cause}")
+            };
+            return Err(AppError::i18n(key, msg).param("cause", cause).into());
         }
+        Ok(Value::Null)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(if reveal { p.parent().unwrap_or(&p) } else { &p });
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -760,9 +780,9 @@ pub(crate) fn glob_set(list: &str) -> Result<Option<regex::Regex>> {
         return Ok(None);
     }
     let src = format!("^(?:{})(?:/.*)?$", alts.join("|"));
-    // Windows paths are case-insensitive, so are the globs there
+    // Windows and default macOS APFS paths are case-insensitive, so match globs accordingly
     let re = regex::RegexBuilder::new(&src)
-        .case_insensitive(cfg!(windows))
+        .case_insensitive(cfg!(any(windows, target_os = "macos")))
         .build()
         .map_err(|e| {
             AppError::coded(

@@ -2,6 +2,7 @@ import type { ReactNode, RefObject } from 'react';
 import { DRAG_REF } from '../../dropFiles';
 import { isDiffTab, isWorkspaceFileTab, stripDiffTabPrefix, type OpenFile } from '../../fileTabPredicates';
 import { getT } from '../../i18n';
+import { fmtShortcut } from '../../keyboard';
 import { writeClipboard } from '../../clipboard';
 import { toast } from '../../store';
 import type { SessionInfo } from '../../types';
@@ -417,7 +418,7 @@ export function TabBar({
           );
         })}
       </div>
-      <button className="icon-btn wp-tab-new" title={tx('newUntitledFileTip')} onClick={newUntitled}>
+      <button className="icon-btn wp-tab-new" title={tx('newUntitledFileTip', { key: fmtShortcut('N', { mod: true, alt: true }) })} onClick={newUntitled}>
         <Icon name="plus" size={14} />
       </button>
       {tabsOverflow && (

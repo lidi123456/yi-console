@@ -17,7 +17,7 @@
   "useRegularExpression": "使用正则表达式",
   "replaceWith": "替换为",
   "preserveCase": "保留大小写",
-  "replaceAllCtrlAltEnter": "全部替换（Ctrl+Alt+Enter）",
+  "replaceAllCtrlAltEnter": "全部替换（{{key}}）",
   "filesToIncludeEG": "包含的文件，例如 src, *.ts",
   "filesToInclude": "包含的文件",
   "searchOnlyInOpenFiles": "仅在打开的文件中搜索",

@@ -545,6 +545,10 @@ pub trait AgentAccountDriver: Send + Sync {
         Ok(())
     }
 
+    /// Hook called right before an isolated account's `profile_home` is deleted (e.g. cleaning up
+    /// OS Keychain entries keyed by `profile_home`).
+    fn on_profile_deleted(&self, _profile_home: &Path) {}
+
     /// Relative files under `profile_home` included in `export_bundle` for isolated profiles.
     fn exportable_profile_files(&self, _auth_kind: AccountAuthKind) -> &'static [&'static str] {
         &[]

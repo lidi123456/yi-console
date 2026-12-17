@@ -5,6 +5,7 @@ import { getT, useLang } from '../i18n';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
 import type { BrowserCookie, BrowserProfileView, BrowserSessionMeta } from '../types';
+import { isImeComposing } from '../keyboard';
 import { downloadText, safeFileName } from '../util';
 import { BROWSER_COLORS, BROWSER_PROFILES_UPDATED, fmtBytes, notifyBrowserProfilesUpdated, type BrowserColor } from './BrowserProfileModal';
 import { Icon } from './Icon';
@@ -287,9 +288,17 @@ export function BrowserCookieDrawer({
     }
   };
 
-  const exportCookies = () => {
-    downloadText(`${safeFileName(profileName || safeHost(activeUrl) || 'browser')}-cookies.json`, JSON.stringify(cookies, null, 2));
-    toast(t('cookiesExported', { count: cookies.length }));
+  const exportCookies = async () => {
+    try {
+      const saved = await downloadText(
+        `${safeFileName(profileName || safeHost(activeUrl) || 'browser')}-cookies.json`,
+        JSON.stringify(cookies, null, 2),
+        'application/json',
+      );
+      if (saved) toast(t('cookiesExported', { count: cookies.length }));
+    } catch (e) {
+      errorToast(e);
+    }
   };
 
   const importCookiesFile = async (file: File) => {
@@ -397,7 +406,7 @@ export function BrowserCookieDrawer({
                   autoFocus
                   onChange={(e) => setEditName(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void saveMeta();
+                    if (e.key === 'Enter' && !isImeComposing(e)) void saveMeta();
                   }}
                 />
                 <button type="button" className="btn primary small" disabled={busy || !editName.trim()} onClick={() => void saveMeta()}>

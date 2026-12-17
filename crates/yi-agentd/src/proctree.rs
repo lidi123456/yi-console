@@ -218,7 +218,21 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    let st = s.trim();
+                    !st.is_empty() && !st.starts_with('Z')
+                })
+                .unwrap_or(false)
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             // Reaped by init once its parent is gone; a zombie counts as dead
             std::fs::read_to_string(format!("/proc/{pid}/stat"))

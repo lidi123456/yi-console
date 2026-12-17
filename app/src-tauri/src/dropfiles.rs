@@ -83,7 +83,7 @@ fn read_os_drag_entries() -> Vec<DroppedEntry> {
           }\
         }\
         JSON.stringify(out)";
-    std::process::Command::new("osascript")
+    std::process::Command::new("/usr/bin/osascript")
         .args(["-l", "JavaScript", "-e", script])
         .output()
         .ok()

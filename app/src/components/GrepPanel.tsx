@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { buildGrepReplaceOpts, dirtyDraftSignature, isGrepStale, isGrepStaleWithLiveDirty, type GrepParams } from '../grepState';
 import { getT, trErr } from '../i18n';
+import { fmtShortcut } from '../keyboard';
 import { isUnknownMethod, rpcErrorMessage, type ErrorDetail } from '../rpcError';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
@@ -680,7 +681,7 @@ export function GrepPanel({
               <button className={`grep-opt ${pc ? 'on' : ''}`} title={tx('preserveCase')} onClick={() => toggle('pc')}>
                 AB
               </button>
-              <button className="grep-opt" disabled={!canReplace} title={tx('replaceAllCtrlAltEnter')} onClick={replaceAll}>
+              <button className="grep-opt" disabled={!canReplace} title={tx('replaceAllCtrlAltEnter', { key: fmtShortcut('Enter', { mod: true, alt: true }) })} onClick={replaceAll}>
                 <Icon name="check" size={13} />
               </button>
             </div>

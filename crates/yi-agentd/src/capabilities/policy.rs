@@ -528,7 +528,37 @@ pub fn canonicalize_best_effort(p: &Path) -> PathBuf {
     normalized
 }
 
-fn path_within(child: &Path, root: &Path) -> bool {
+#[cfg(any(target_os = "macos", test))]
+fn posix_path_within_case_insensitive(child: &Path, root: &Path) -> bool {
+    let c = child.to_string_lossy().to_ascii_lowercase();
+    let r = root.to_string_lossy().to_ascii_lowercase();
+    let r_trim = r.trim_end_matches('/');
+    if r_trim.is_empty() {
+        return r.starts_with('/') && c.starts_with('/');
+    }
+    c == r_trim || c.starts_with(&format!("{r_trim}/"))
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_volume_case_insensitive(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() || !anc.exists() {
+            continue;
+        }
+        let Ok(cstr) = CString::new(anc.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `cstr` is a valid NUL-terminated path passed to POSIX `pathconf`.
+        // On macOS `_PC_CASE_SENSITIVE` returns `0` for case-insensitive volumes, `1` for case-sensitive, `-1` on error.
+        let res = unsafe { libc::pathconf(cstr.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        return res == 0;
+    }
+    false
+}
+
+pub(crate) fn path_within(child: &Path, root: &Path) -> bool {
     if child.starts_with(root) {
         return true;
     }
@@ -539,7 +569,14 @@ fn path_within(child: &Path, root: &Path) -> bool {
         let r_trim = r.trim_end_matches(['\\', '/']);
         c == r_trim || c.starts_with(&format!("{r_trim}\\")) || c.starts_with(&format!("{r_trim}/"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if !is_macos_volume_case_insensitive(root) {
+            return false;
+        }
+        posix_path_within_case_insensitive(child, root)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }
@@ -641,4 +678,22 @@ pub fn check_external_session_access(
 
 pub fn external_can_access_session(hub: &Hub, ext: &ExternalCaller, target: &SessionInfo) -> bool {
     check_external_session_access(hub, ext, target, false).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posix_case_insensitive_path_within_never_treats_backslash_as_separator() {
+        let root = Path::new("/Users/me/repo");
+        assert!(posix_path_within_case_insensitive(Path::new("/Users/me/repo"), root));
+        assert!(posix_path_within_case_insensitive(Path::new("/Users/me/REPO/src/lib.rs"), root));
+        assert!(!posix_path_within_case_insensitive(Path::new("/Users/me/repo-other/secret"), root));
+        // Backslash is a legal filename character on macOS/POSIX, NEVER a path separator.
+        assert!(!posix_path_within_case_insensitive(Path::new(r"/Users/me/repo\evil/secret"), root));
+        // Root `/` matches absolute POSIX paths only.
+        assert!(posix_path_within_case_insensitive(Path::new("/Users/me"), Path::new("/")));
+        assert!(!posix_path_within_case_insensitive(Path::new("relative/path"), Path::new("/")));
+    }
 }

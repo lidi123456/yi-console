@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getLang, getT, trErr } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import type { ErrorDetail } from '../rpcError';
 import { errorToast, toast, useStore } from '../store';
 import { isAppDark } from '../theme';
@@ -182,7 +183,7 @@ export function PortsView({ hostId }: { hostId: string }) {
                     onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))}
                     placeholder={t('eG3000')}
                     inputMode="numeric"
-                    onKeyDown={(e) => e.key === 'Enter' && submit()}
+                    onKeyDown={(e) => !isImeComposing(e) && e.key === 'Enter' && submit()}
                   />
                 </label>
                 <label className="ports-field">
@@ -193,7 +194,7 @@ export function PortsView({ hostId }: { hostId: string }) {
                     onChange={(e) => setLocalPort(e.target.value.replace(/\D/g, ''))}
                     placeholder={t('sameNumberByDefaultPicks')}
                     inputMode="numeric"
-                    onKeyDown={(e) => e.key === 'Enter' && submit()}
+                    onKeyDown={(e) => !isImeComposing(e) && e.key === 'Enter' && submit()}
                   />
                 </label>
                 <button type="button" className="btn primary" disabled={busy || !port || !connected} onClick={submit}>

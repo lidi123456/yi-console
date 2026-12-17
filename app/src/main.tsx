@@ -35,6 +35,16 @@ function guardLink(e: MouseEvent) {
 document.addEventListener('click', guardLink);
 document.addEventListener('auxclick', guardLink);
 
+// Prevent unhandled OS file drops outside explicit drop zones (Settings, Sidebar, TitleBar, modals)
+// from triggering default WKWebView / WebView2 navigation to `file:///...`, which replaces the app UI.
+function guardFileDrop(e: DragEvent) {
+  if (e.defaultPrevented || !e.dataTransfer?.types?.includes('Files')) return;
+  e.preventDefault();
+  if (e.type === 'dragover') e.dataTransfer.dropEffect = 'none';
+}
+window.addEventListener('dragover', guardFileDrop);
+window.addEventListener('drop', guardFileDrop);
+
 // Right-click on a link (long press on mobile): open, open in another browser, copy link. Handled before the global edit menu
 function linkMenu(e: MouseEvent) {
   if (e.defaultPrevented) return;

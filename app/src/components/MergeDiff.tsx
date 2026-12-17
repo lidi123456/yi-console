@@ -1,6 +1,7 @@
 import { forwardRef, type ReactNode, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
+import { isImeComposing } from '../keyboard';
 import { ChangeSet, Compartment, EditorState, StateEffect, StateField, Text, type Extension } from '@codemirror/state';
 import {
   BlockType,
@@ -1953,10 +1954,10 @@ export const MergeDiff = forwardRef<
               placeholder={tx('reviewCommentPlaceholder')}
               onChange={(e) => setCommentDraft((c) => c && { ...c, text: e.target.value })}
               onKeyDown={(e) => {
-                if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                if (e.key === 'Escape' && !isImeComposing(e)) {
                   e.preventDefault();
                   setCommentDraft(null);
-                } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isImeComposing(e)) {
                   e.preventDefault();
                   submitComment();
                 }

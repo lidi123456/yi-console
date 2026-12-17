@@ -139,11 +139,13 @@ export function computeCaretInsertion(
   fragment: string,
   selStart: number | null,
   selEnd: number | null,
+  opts?: { padSpace?: boolean },
 ): { nextText: string; caret: number } {
   const a = selStart == null ? cur.length : Math.max(0, Math.min(selStart, cur.length));
   const b = selEnd == null ? a : Math.max(a, Math.min(selEnd, cur.length));
   const pre = cur.slice(0, a);
-  const ins = (pre && !/\s$/.test(pre) ? ' ' : '') + fragment;
+  const padSpace = opts?.padSpace !== false;
+  const ins = (padSpace && pre && !/\s$/.test(pre) ? ' ' : '') + fragment;
   return {
     nextText: pre + ins + cur.slice(b),
     caret: a + ins.length,

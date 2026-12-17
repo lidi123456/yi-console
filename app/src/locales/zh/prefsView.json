@@ -105,6 +105,8 @@
   "systemNotificationsGranted": "系统已允许通知",
   "systemWillPromptForPermission": "首次发送时系统会询问是否允许",
   "terminalAppearance": "终端外观",
+  "macOptionAsMeta": "Option 作为 Meta 键（macOS）",
+  "macOptionAsMetaDesc": "按 Option 发送 Esc+键（用于终端 Alt+B/F 跳词）；关闭后可在非美式键盘上通过 Option 输入 @ # \\ | 等符号",
   "terminalFont": "终端字体",
   "terminalFontDesc": "终端的字体，建议用等宽字体。逗号分隔多个字体，留空用 Cascadia Mono 等默认等宽字体",
   "testNotificationSent": "已发送测试通知",

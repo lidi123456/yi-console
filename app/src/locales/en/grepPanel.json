@@ -17,7 +17,7 @@
   "useRegularExpression": "Use regular expression",
   "replaceWith": "Replace with",
   "preserveCase": "Preserve case",
-  "replaceAllCtrlAltEnter": "Replace all (Ctrl+Alt+Enter)",
+  "replaceAllCtrlAltEnter": "Replace all ({{key}})",
   "filesToIncludeEG": "Files to include, e.g. src, *.ts",
   "filesToInclude": "Files to include",
   "searchOnlyInOpenFiles": "Search only in open files",

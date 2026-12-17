@@ -4,6 +4,7 @@ import { extractUserMediaPaths } from '../embedMarkdown';
 import { Fragment, createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
+import { isImeComposing, isPrimaryMod } from '../keyboard';
 import { ENGINE_ORIGIN, EngineNote, OWNER_SYNC_ORIGIN, splitLeadingEngineBlocks, summarizeEngineText } from './EngineNote';
 import { ContextRefBar } from './ContextRefBar';
 import { addContextRefToChat, parseContextMessage } from '../contextRefs';
@@ -575,7 +576,7 @@ function SelectTextModal({ text, sessionId, onClose }: { text: string; sessionId
   }, []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.isComposing) return;
+      if (e.key !== 'Escape' || isImeComposing(e)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       onClose();
@@ -2901,10 +2902,8 @@ export const ChatView = memo(function ChatView({
   useEffect(() => {
     if (inSubagentView) return;
     initPaneFocusTracking();
-    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
     const onKey = (e: KeyboardEvent) => {
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-      if (!mod || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'f') return;
+      if (!isPrimaryMod(e) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'f') return;
       const el = ref.current;
       // Ignore hidden keep-alive panes (e.g. closed FilePanel side-chat tabs)
       if (!el || el.offsetParent === null) return;

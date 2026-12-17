@@ -9,6 +9,13 @@ export function isHttpPreviewBase(baseUrl: string): boolean {
   return /^https?:\/\//i.test(baseUrl.trim());
 }
 
+/** True when the preview base URL supports direct streaming for images and PDFs
+ *  (both HTTP(S) bases and Tauri's `ahfs://` custom scheme on macOS/Linux). */
+export function supportsDirectProtocolPreview(baseUrl: string): boolean {
+  const trimmed = baseUrl.trim();
+  return isHttpPreviewBase(trimmed) || /^ahfs:\/\//i.test(trimmed);
+}
+
 /** True when an image `src` is a network or custom-protocol URL rather than an inline `data:` or `blob:` URL. */
 export function isStreamingImageSrc(src: string): boolean {
   const s = src.trim().toLowerCase();

@@ -10,6 +10,7 @@ import {
   useStore,
 } from '../store';
 import { isTauri } from '../transport';
+import { isImeComposing } from '../keyboard';
 import { getAndroidBridge, hasAndroidBg } from '../androidBridge';
 import type { BackgroundPrefs, NotifyPrefs } from '../types';
 import { setTermPrefs, useTermPrefs, type TermScheme } from './TerminalView';
@@ -245,7 +246,7 @@ function FontInput({ value, example, onSave }: { value: string; example: string;
       placeholder={tx('fontPlaceholder', { example })}
       onChange={(e) => setV(e.target.value)}
       onBlur={save}
-      onKeyDown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
+      onKeyDown={(e) => !isImeComposing(e) && e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
     />
   );
 }

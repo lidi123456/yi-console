@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react';
+import { writeClipboard } from '../clipboard';
 import { getT, trErr, useLang } from '../i18n';
 import { errorToast, onAccountLogin, onAccountsUpdated, toast, useStore } from '../store';
 import { rpc } from '../transport';
@@ -464,11 +465,8 @@ export function AccountManagerModal({
       const bundle = await rpc<unknown>(hostId, 'agents.accounts.export', { agent: tool, tool, accountId: acc.id });
       const text = JSON.stringify(bundle, null, 2);
       setLayer({ k: 'export', text });
-      try {
-        await navigator.clipboard.writeText(text);
+      if (await writeClipboard(text)) {
         toast(tx('exportedToast'), 'info');
-      } catch {
-        /* the dialog shows it for manual copy */
       }
     });
 

@@ -1926,16 +1926,26 @@ fn is_generic_non_project_dir(dir: &Path) -> bool {
     if norm.is_empty() || norm == "/" {
         return true;
     }
-    let home = normalize_path_key(crate::paths::home());
-    if norm == home {
+    let home_raw = crate::paths::home();
+    let home = normalize_path_key(&home_raw);
+    let home_canon = normalize_path_key(std::fs::canonicalize(&home_raw).unwrap_or(home_raw));
+    if norm == home || norm == home_canon {
         return true;
     }
-    let tmp = normalize_path_key(std::env::temp_dir());
-    if norm == tmp || norm == "/tmp" {
+    let tmp_raw = std::env::temp_dir();
+    let tmp = normalize_path_key(&tmp_raw);
+    let tmp_canon = normalize_path_key(std::fs::canonicalize(&tmp_raw).unwrap_or(tmp_raw));
+    if norm == tmp || norm == tmp_canon || norm == "/tmp" || norm == "/private/tmp" {
         return true;
     }
-    let bots_root = normalize_path_key(crate::paths::base_dir().join("bots"));
-    if norm == bots_root || norm.starts_with(&format!("{bots_root}/")) {
+    let bots_raw = crate::paths::base_dir().join("bots");
+    let bots_root = normalize_path_key(&bots_raw);
+    let bots_canon = normalize_path_key(std::fs::canonicalize(&bots_raw).unwrap_or(bots_raw));
+    if norm == bots_root
+        || norm.starts_with(&format!("{bots_root}/"))
+        || norm == bots_canon
+        || norm.starts_with(&format!("{bots_canon}/"))
+    {
         return true;
     }
     false

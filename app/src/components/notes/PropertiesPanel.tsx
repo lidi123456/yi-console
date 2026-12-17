@@ -5,6 +5,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { getT, useLang } from '../../i18n';
+import { isImeComposing } from '../../keyboard';
 import type { NoteMeta, NotePriority, NoteStatus, TagCount } from '../../notes';
 import { Icon } from '../Icon';
 
@@ -297,6 +298,7 @@ export function PropertiesPanel({ meta, properties, allTags = [], onPatch }: Pro
                   }
                 }}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
                   if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                 }}
               />

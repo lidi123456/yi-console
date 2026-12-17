@@ -601,6 +601,7 @@ export function editorSearchExtension(): Extension {
 
 export const editorSearchKeymap: readonly KeyBinding[] = [
   ...searchKeymap,
-  { key: 'Ctrl-h', run: openReplacePanel, scope: 'editor search-panel', preventDefault: true },
+  // Keep Ctrl+H free on macOS (native Cocoa deleteBackward) where Cmd+Opt+F opens Replace
+  ...(!IS_MAC ? [{ key: 'Ctrl-h', run: openReplacePanel, scope: 'editor search-panel', preventDefault: true }] : []),
   { key: 'Mod-Alt-f', run: openReplacePanel, scope: 'editor search-panel', preventDefault: true },
 ];

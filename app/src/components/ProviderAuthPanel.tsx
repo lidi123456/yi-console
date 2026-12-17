@@ -1,6 +1,7 @@
 // Multi-provider credential management panel inside AccountManagerModal (OpenCode and Pi).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getT, trErr, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { errorToast, notifyModelsUpdated, onAccountLogin, onAccountsUpdated, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import {
@@ -633,7 +634,7 @@ function AddProviderDialog({
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder="sk-…"
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && apiKey.trim() && effectiveId) void submitKey();
+                    if (e.key === 'Enter' && !isImeComposing(e) && apiKey.trim() && effectiveId) void submitKey();
                   }}
                 />
                 <button type="button" className="icon-btn" title={tx('reveal')} onClick={() => setShowKey((v) => !v)}>
@@ -814,7 +815,7 @@ function ProviderDeviceLoginDialog({
                     onChange={(e) => setPasteInput(e.target.value)}
                     placeholder={tx('providerPastePlaceholder')}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && pasteInput.trim()) void submitInput();
+                      if (e.key === 'Enter' && !isImeComposing(e) && pasteInput.trim()) void submitInput();
                     }}
                   />
                   <button

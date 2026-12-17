@@ -292,16 +292,24 @@ impl Browser {
                 }
                 let up = ev["event"] == "up";
                 let t = if up { "keyUp" } else if text.is_empty() { "rawKeyDown" } else { "keyDown" };
+                let key_str = ev["key"].as_str().unwrap_or("");
+                let code_str = ev["code"].as_str().unwrap_or("");
                 let code = ev["keyCode"].as_u64().unwrap_or(0).min(255);
                 let mut p = json!({
                     "type": t, "modifiers": modifiers,
-                    "key": ev["key"].as_str().unwrap_or(""), "code": ev["code"].as_str().unwrap_or(""),
+                    "key": key_str, "code": code_str,
                     "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code,
                     "autoRepeat": ev["repeat"].as_bool().unwrap_or(false),
                 });
                 if !up && !text.is_empty() {
                     p["text"] = json!(text);
                     p["unmodifiedText"] = json!(text);
+                }
+                if cfg!(target_os = "macos") && !up {
+                    let cmds = crate::keys::mac_editing_commands(key_str, code_str, modifiers as u32);
+                    if !cmds.is_empty() {
+                        p["commands"] = json!(cmds);
+                    }
                 }
                 self.cdp().notify(session, "Input.dispatchKeyEvent", p);
             }

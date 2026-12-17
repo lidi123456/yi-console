@@ -3,6 +3,7 @@ import { useBack } from '../back';
 import { canUseNativeBrowser, isLocalBrowserHost } from '../browserEngine';
 import { BROWSER_PROFILES_UPDATED } from '../browserProfiles';
 import { getT, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { errorToast, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import type { BrowserProfileView } from '../types';
@@ -71,7 +72,7 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.isComposing) return;
+      if (e.key !== 'Escape' || isImeComposing(e)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       if (editingId) setEditingId(null);
@@ -212,7 +213,7 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
               disabled={busy}
               onChange={(e) => setNewName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void createProfile();
+                if (e.key === 'Enter' && !isImeComposing(e)) void createProfile();
               }}
             />
             {profiles.length > 0 && (
@@ -270,7 +271,7 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
                           autoFocus
                           onChange={(e) => setEditName(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) void saveEdit(p.id);
+                            if (e.key === 'Enter' && !isImeComposing(e)) void saveEdit(p.id);
                           }}
                         />
                         <button type="button" className="btn primary small" disabled={busy || !editName.trim()} onClick={() => void saveEdit(p.id)}>

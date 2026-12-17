@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { KIND_LABEL } from '../outline';
 import type { NavLocation, NavReferenceHit, NavReferencesResult } from '../types';
 import type { NavCoords } from './EditorCodeNav';
@@ -72,7 +73,7 @@ export function DefinitionPicker({
       if (boxRef.current && !boxRef.current.contains(e.target as Node)) onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -269,7 +270,7 @@ export function PeekReferences({
       if (boxRef.current && !boxRef.current.contains(e.target as Node)) onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();

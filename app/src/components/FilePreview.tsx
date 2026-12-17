@@ -1,5 +1,6 @@
 import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../i18n';
+import { wheelZoomMultiplier } from '../wheelZoom';
 import { createPromiseByteLru } from '../lruByteCache';
 import { resolveImageDimensions } from '../previewSupport';
 import { Marked, type Token, type Tokens, type TokensList } from 'marked';
@@ -758,10 +759,19 @@ export function ImageView({
     return [e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2] as const;
   };
 
-  const onWheel = (e: React.WheelEvent) => {
+  const wheelZoomRef = useRef<(e: WheelEvent) => void>(() => {});
+  wheelZoomRef.current = (e: WheelEvent) => {
+    e.preventDefault();
     const [cx, cy] = center(e);
-    zoomTo(s * (e.deltaY < 0 ? 1.15 : 1 / 1.15), cx, cy);
+    zoomTo(s * wheelZoomMultiplier(e), cx, cy);
   };
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => wheelZoomRef.current(e);
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, []);
   const onDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest('.iv-bar')) return;
     box.current!.setPointerCapture(e.pointerId);
@@ -806,7 +816,7 @@ export function ImageView({
   };
 
   return (
-    <div className="wp-image iv" ref={box} tabIndex={0} onWheel={onWheel} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onKeyDown={onKey} onDoubleClick={(e) => {
+    <div className="wp-image iv" ref={box} tabIndex={0} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onKeyDown={onKey} onDoubleClick={(e) => {
       if ((e.target as HTMLElement).closest('.iv-bar')) return;
       if (scale === null || Math.abs(s - fitScale) < 0.01) {
         const [cx, cy] = center(e);

@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { readClipboard, writeClipboard } from '../clipboard';
 import { getT } from '../i18n';
+import { isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
 import { getSession, getState, loadSession, notifySessionDetached, sessionInfo, skey } from '../store';
 import { drainTermBacklog } from '../sessionStream';
 import { rpc } from '../transport';
@@ -74,12 +75,18 @@ export type TermScheme = 'auto' | 'dark' | 'light';
 export interface TermPrefs {
   scheme: TermScheme;
   fontSize: number;
+  macOptionIsMeta: boolean;
 }
 const PREFS_EVENT = 'ah:term-prefs';
 const mobile = () => window.matchMedia('(max-width: 760px)').matches;
 
 export function termPrefs(): TermPrefs {
-  return { scheme: 'auto', fontSize: mobile() ? 12 : 13, ...lsGet<Partial<TermPrefs>>('term-prefs', {}) };
+  return {
+    scheme: 'auto',
+    fontSize: mobile() ? 12 : 13,
+    macOptionIsMeta: true,
+    ...lsGet<Partial<TermPrefs>>('term-prefs', {}),
+  };
 }
 
 export function setTermPrefs(p: Partial<TermPrefs>) {
@@ -278,7 +285,7 @@ export function TerminalView({
       scrollback: 10000,
       theme: isDark(p.scheme) ? DARK : LIGHT,
       allowProposedApi: true,
-      macOptionIsMeta: true,
+      macOptionIsMeta: p.macOptionIsMeta,
       rightClickSelectsWord: false,
     });
     const fit = new FitAddon();
@@ -350,7 +357,9 @@ export function TerminalView({
       else resizeTimer = setTimeout(push, 200);
     };
     fitRef.current = doFit;
-    // Like Windows Terminal: Ctrl+C copies when there's a selection, Ctrl+Shift+C / V copy and paste, Ctrl+V pastes
+    // On macOS, only Cmd triggers terminal copy/paste/find so Ctrl+C/V/F/P/G always reach the PTY (SIGINT/Vim/readline).
+    // On Windows/Linux, follow Windows Terminal: Ctrl+C copies when there's a selection, Ctrl+Shift+C / V copy and paste, Ctrl+V pastes.
+    const mac = isMacPlatform();
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true;
       const k = e.key.toLowerCase();
@@ -358,18 +367,19 @@ export function TerminalView({
         scrollBy((e.key === 'PageUp' ? 1 : -1) * Math.max(1, term.rows - 2));
         return false;
       }
-      if ((e.ctrlKey || e.metaKey) && k === 'c' && (e.shiftKey || term.hasSelection())) {
+      const mod = isPrimaryMod(e, mac);
+      if (mod && k === 'c' && (e.shiftKey || term.hasSelection())) {
         const t = term.getSelection();
         if (t) writeClipboard(t);
         term.clearSelection();
         return false;
       }
-      if ((e.ctrlKey || e.metaKey) && k === 'v') {
+      if (mod && k === 'v') {
         e.preventDefault();
         readClipboard(false).then((t) => t && term.paste(t));
         return false;
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && k === 'f') {
+      if (mod && !e.shiftKey && !e.altKey && k === 'f') {
         e.preventDefault();
         setSearchOpen(true);
         requestAnimationFrame(() => {
@@ -378,7 +388,7 @@ export function TerminalView({
         });
         return false;
       }
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'l' && cbRef.current.onAddSelection && term.hasSelection()) {
+      if (mod && e.shiftKey && k === 'l' && cbRef.current.onAddSelection && term.hasSelection()) {
         const sel = term.getSelection().trim();
         if (sel) {
           cbRef.current.onAddSelection(sel);
@@ -586,18 +596,19 @@ export function TerminalView({
     if (scroll.inTmux && termRef.current) termRef.current.options.scrollback = 0;
   }, [scroll.inTmux]);
 
-  // Settings changed: switch color scheme, font size and font
+  // Settings changed: switch color scheme, font size, font and macOS Option-as-Meta
   useEffect(() => {
     const t = termRef.current;
     if (!t) return;
     t.options.theme = dark ? DARK : LIGHT;
+    t.options.macOptionIsMeta = prefs.macOptionIsMeta;
     const family = termFontFamily();
     if (t.options.fontSize !== prefs.fontSize || t.options.fontFamily !== family) {
       t.options.fontSize = prefs.fontSize;
       t.options.fontFamily = family;
       fitRef.current();
     }
-  }, [dark, prefs.fontSize, termFont]);
+  }, [dark, prefs.fontSize, prefs.macOptionIsMeta, termFont]);
 
   const copy = () => {
     const t = termRef.current?.getSelection();
@@ -677,7 +688,7 @@ export function TerminalView({
             placeholder={t('searchTerminalPlaceholder')}
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (isImeComposing(e)) return;
               if (e.key === 'Escape') {
                 e.preventDefault();
                 setSearchOpen(false);

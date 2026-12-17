@@ -8,7 +8,9 @@ import {
   isWebMediaAllowed,
   registerActiveMedia,
 } from '../embedRuntime';
+import { isMobilePlatform } from '../dropFiles';
 import { getT, trErr, useLang } from '../i18n';
+import { isHttpPreviewBase } from '../previewSupport';
 import {
   getPreviewTransportGen,
   onPreviewTransportOpen,
@@ -16,8 +18,8 @@ import {
   supportsStreamingFilePreview,
 } from '../previewUrls';
 import { toast } from '../store';
-import { rpc } from '../transport';
-import { basename, fmtSize } from '../util';
+import { isTauri, rpc } from '../transport';
+import { basename, fmtSize, saveBytesFile } from '../util';
 import { EmbedFrame } from './EmbedFrame';
 import { Icon } from './Icon';
 import { askConfirm, openMenu } from './Overlay';
@@ -221,7 +223,7 @@ export function ChatMediaCard({
       (size == null || size <= 50 * 1024 * 1024)
     ) {
       retryCountRef.current = 2;
-      const isHttp = await supportsStreamingFilePreview();
+      const isHttp = isHttpPreviewBase(mediaUrl) || (await supportsStreamingFilePreview());
       if (!isHttp) {
         try {
           const resp = await fetch(mediaUrl);
@@ -264,6 +266,29 @@ export function ChatMediaCard({
     }
     const targetUrl = blobFallbackUrl || mediaUrl;
     if (!targetUrl) return;
+    if (isTauri && !isMobilePlatform()) {
+      try {
+        const resp = await fetch(targetUrl);
+        if (resp.ok) {
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          await saveBytesFile(label, bytes, resp.headers.get('content-type') || 'application/octet-stream');
+          return;
+        }
+      } catch {
+        // Fall through to daemon fs.read for local/remote host files
+      }
+      if (sourceKind === 'file' && ctx) {
+        try {
+          const r = await rpc<{ base64: string }>(ctx.hostId, 'fs.read', { path: absPath, raw: true });
+          const { invoke } = await import('@tauri-apps/api/core');
+          await invoke<boolean>('save_file', { name: label, data: r.base64 });
+          return;
+        } catch (e) {
+          toast(trErr(e), 'error');
+          return;
+        }
+      }
+    }
     const a = document.createElement('a');
     a.href = targetUrl;
     a.download = label;

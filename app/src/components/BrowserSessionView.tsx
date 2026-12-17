@@ -20,6 +20,7 @@ import {
 import { clampZoom, MAX_ZOOM, MIN_ZOOM, stepZoom } from '../browserZoom';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
+import { isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
 import {
   errText,
   errorToast,
@@ -34,6 +35,7 @@ import {
   toast,
   useStore,
 } from '../store';
+import { createSteppedWheelAccumulator } from '../wheelZoom';
 import { hubCall, isTauri, rpc } from '../transport';
 import type { BrowserCookie, BrowserDownload, BrowserTabState, BrowserViewStatus, SessionInfo } from '../types';
 import { lsGet, lsSet } from '../util';
@@ -1010,10 +1012,8 @@ export function BrowserSessionView({
   // Cmd/Ctrl+Shift+C toggles Design Mode; Escape exits Design Mode in standalone BrowserSessionView
   useEffect(() => {
     if (!canDesignMode) return;
-    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
     const onKey = (e: KeyboardEvent) => {
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+      if (isPrimaryMod(e) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
         if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim')) return;
         e.preventDefault();
         void toggleDesignMode();
@@ -1079,8 +1079,11 @@ export function BrowserSessionView({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
       const isDevtoolsHotkey =
-        e.key === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'i');
+        e.key === 'F12' ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'i') ||
+        (isMacPlatform() && e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey && (k === 'i' || e.code === 'KeyI'));
       if (!isDevtoolsHotkey) return;
       if (document.querySelector('.modal-bg, .palette')) return;
       e.preventDefault();
@@ -1232,14 +1235,19 @@ export function BrowserSessionView({
     onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
   };
 
+  const cdpZoomAccRef = useRef(createSteppedWheelAccumulator());
   const cdpWheelRef = useRef<(e: WheelEvent) => void>(() => {});
   cdpWheelRef.current = (e: WheelEvent) => {
-    if (e.ctrlKey && !e.metaKey) {
+    const isZoomGesture = (e.ctrlKey && !e.metaKey) || (isMacPlatform() && e.metaKey && !e.ctrlKey);
+    if (isZoomGesture) {
       e.preventDefault();
       e.stopPropagation();
-      if (canInput && Math.abs(e.deltaY) >= 1) {
-        const next = stepZoom(pageZoom, e.deltaY < 0 ? 1 : -1, pageMinZoom, pageMaxZoom);
-        if (Math.abs(next - pageZoom) >= 0.005) applyZoom(next);
+      if (canInput) {
+        const dir = cdpZoomAccRef.current.push(e);
+        if (dir !== 0) {
+          const next = stepZoom(pageZoom, dir, pageMinZoom, pageMaxZoom);
+          if (Math.abs(next - pageZoom) >= 0.005) applyZoom(next);
+        }
       }
       return;
     }
@@ -1267,20 +1275,29 @@ export function BrowserSessionView({
 
   const keyHandlers = {
     onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (e.key === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'i')) {
+      const k = e.key.toLowerCase();
+      if (
+        e.key === 'F12' ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'i') ||
+        (isMacPlatform() && e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey && (k === 'i' || e.code === 'KeyI'))
+      ) {
         e.preventDefault();
         e.stopPropagation();
         void openDevTools();
         return;
       }
-      if (!canInput || composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+      if (!canInput || composingRef.current || isImeComposing(e) || e.key === 'Dead') return;
+      // Let native Cmd+V / Ctrl+V fire `onPaste` on the hidden textarea so pasted text works on macOS and remote Chrome
+      if (isPrimaryMod(e) && !e.altKey && !e.shiftKey && k === 'v') return;
       e.preventDefault();
-      const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+      const macAltChar = isMacPlatform() && e.altKey && !e.ctrlKey && !e.metaKey;
+      const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && (!e.altKey || macAltChar);
       const text = printable ? e.key : e.key === 'Enter' ? '\r' : '';
       sendInput({ type: 'key', event: 'down', key: e.key, code: e.code, keyCode: e.keyCode, text, modifiers: MOD(e), repeat: e.repeat });
     },
     onKeyUp: (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (!canInput || composingRef.current || e.keyCode === 229) return;
+      if (!canInput || composingRef.current || isImeComposing(e)) return;
+      if (isPrimaryMod(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') return;
       e.preventDefault();
       sendInput({ type: 'key', event: 'up', key: e.key, code: e.code, keyCode: e.keyCode, modifiers: MOD(e) });
     },
@@ -1402,8 +1419,8 @@ export function BrowserSessionView({
     }
   };
 
-  const closeTab = async (tabId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const closeTab = async (tabId: string, e?: React.MouseEvent) => {
+    e?.stopPropagation();
     if (cdpTabs.length <= 1) return;
     if (effectiveEngine === 'native' || !cdpStatus?.running) {
       pendingNavByTabRef.current.delete(tabId);
@@ -1432,6 +1449,20 @@ export function BrowserSessionView({
       setCdpBusy(false);
     }
   };
+  const closeActiveTabRef = useRef<() => boolean>(() => false);
+  closeActiveTabRef.current = () => {
+    if (cdpTabs.length <= 1 || !curTab?.id) return false;
+    void closeTab(curTab.id);
+    return true;
+  };
+  useEffect(() => {
+    const onCloseActiveTab = (ev: Event) => {
+      if (ev.defaultPrevented) return;
+      if (closeActiveTabRef.current()) ev.preventDefault();
+    };
+    window.addEventListener('yi-console:close-active-tab', onCloseActiveTab);
+    return () => window.removeEventListener('yi-console:close-active-tab', onCloseActiveTab);
+  }, []);
 
   const switchEngine = async (to: 'native' | 'cdp') => {
     if (!meta || switching || !canUseNative || to === effectiveEngine) return;

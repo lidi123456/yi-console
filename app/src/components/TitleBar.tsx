@@ -48,9 +48,43 @@ export function TitleBar() {
   const canBack = useStore((s) => s.canBack);
   const canForward = useStore((s) => s.canForward);
   const hidden = useStore((s) => s.sidebarHidden);
+  const [macFullscreen, setMacFullscreen] = useState(false);
+  useEffect(() => {
+    if (!customFrame || !isMac) return;
+    let cancelled = false;
+    let off: (() => void) | undefined;
+    win().then(async (w) => {
+      if (cancelled) return;
+      const sync = async () => {
+        try {
+          const fs = await w.isFullscreen();
+          if (!cancelled) setMacFullscreen(fs);
+        } catch {
+          /* ignore */
+        }
+      };
+      await sync();
+      if (cancelled) return;
+      const unlisten = await w.onResized(() => {
+        void sync();
+      });
+      if (cancelled) {
+        unlisten();
+      } else {
+        off = unlisten;
+      }
+    });
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, []);
   const drag = customFrame ? { 'data-tauri-drag-region': true } : {};
   return (
-    <div className={`titlebar ${customFrame && isMac ? 'mac' : ''} ${customFrame ? 'framed' : ''}`} {...drag}>
+    <div
+      className={`titlebar ${customFrame && isMac ? 'mac' : ''} ${macFullscreen ? 'fullscreen' : ''} ${customFrame ? 'framed' : ''}`}
+      {...drag}
+    >
       <div className="tb-nav">
         <button
           title={hidden ? t('showSidebar', { mod: MOD }) : t('hideSidebar', { mod: MOD })}

@@ -27,8 +27,99 @@ export function isMobilePlatform(): boolean {
   return typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 }
 
-function isMacPlatform(): boolean {
+export function isMacPlatform(): boolean {
   return typeof navigator !== 'undefined' && /Macintosh|Mac OS X/i.test(navigator.userAgent);
+}
+
+/**
+ * True when the desktop shell should use the native Tauri `pick_files` dialog for local hosts
+ * instead of `<input type="file">` (macOS / Linux webviews cannot resolve `<input type="file">`
+ * selections back to original local disk paths like Windows WebView2 `AdditionalObjects` does).
+ */
+export function shouldUseNativeFilePicker(isLocalHost: boolean): boolean {
+  if (!isLocalHost || typeof window === 'undefined') return false;
+  if (!('__TAURI_INTERNALS__' in window) || isMobilePlatform()) return false;
+  return !getWebView2Bridge();
+}
+
+const IMAGE_EXT_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+};
+
+/** Return the inline multimodal image MIME type for a file path, or null for non-image files. */
+export function imageMimeForPath(path: string): string | null {
+  const name = baseName(path);
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return null;
+  return IMAGE_EXT_MIME[name.slice(dot + 1).toLowerCase()] ?? null;
+}
+
+/**
+ * Heuristic for macOS WKWebView when Finder copies files and WebKit omits `'Files'` from
+ * `clipboardData.types`, leaving only bare newline-separated filename(s) in `text/plain`.
+ * Returns false for URLs, paths with separators, or ordinary prose so normal text paste has zero delay.
+ */
+export function looksLikeFinderFilenamePaste(plain: string): boolean {
+  const trimmed = plain.trim();
+  if (!trimmed || trimmed.length > 4096) return false;
+  const lines = trimmed.split(/\r?\n/).filter(Boolean);
+  if (lines.length === 0 || lines.length > 20) return false;
+  return lines.every((line) => {
+    const l = line.trim();
+    if (!l || l.length > 255) return false;
+    if (/^https?:\/\//i.test(l) || /[\\/\t]/.test(l)) return false;
+    return /\.[A-Za-z0-9]{1,12}$/.test(l);
+  });
+}
+
+/** Match newline-separated bare filenames from `text/plain` against OS clipboard entries (NFC-normalized). */
+export function matchClipboardEntriesToPlainNames(
+  plain: string,
+  entries: readonly DroppedLocalEntry[],
+): DroppedLocalEntry[] | null {
+  const lines = plain
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!lines.length || entries.length !== lines.length) return null;
+  const matched = matchDroppedEntriesByName(
+    lines.map((name) => ({ name })),
+    entries,
+  );
+  if (!matched || matched.some((m) => !m)) return null;
+  return matched as DroppedLocalEntry[];
+}
+
+/** Read OS clipboard file/folder entries via Tauri (`clipboard_entries`). Returns `[]` on web/mobile/error. */
+export async function readClipboardEntries(): Promise<DroppedLocalEntry[]> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window) || isMobilePlatform()) {
+    return [];
+  }
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const entries = await invoke<DroppedLocalEntry[]>('clipboard_entries');
+    return Array.isArray(entries) ? entries.filter((e) => Boolean(e?.path)) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Open the native multi-file picker on desktop via Tauri (`pick_files`). Returns `[]` on cancel/error. */
+export async function pickNativeLocalFiles(imageOnly = false): Promise<string[]> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window) || isMobilePlatform()) {
+    return [];
+  }
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const paths = await invoke<string[]>('pick_files', { imageOnly });
+    return Array.isArray(paths) ? paths.filter(Boolean) : [];
+  } catch {
+    return [];
+  }
 }
 
 /** True when this desktop shell can resolve dropped OS files directly to local disk paths (Windows WebView2 or macOS Tauri) */

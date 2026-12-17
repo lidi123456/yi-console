@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
+import { fmtShortcut } from '../keyboard';
 import { agentCapsOf, errorToast, hostAgents, hostSnippets, hostStatus, navigate, openNewSession, peekSession, sessionInfo, toast, useStore } from '../store';
 import {
   addComposerUpload,
@@ -35,7 +36,20 @@ import { clearSession, openFilesInPanel, showChanges } from './SessionActions';
 import { isTauri, rpc } from '../transport';
 import { agentCaps, isAiSession, sessionAgentId, sessionToolLabel, type ImageRef, type SendDelivery, type SessionInfo, type SlashCommand, type Snippet } from '../types';
 import { fuzzyScore, isMobile, toB64 as toB64Str } from '../util';
-import { DRAG_REF, extractDroppedEntries, isMobilePlatform, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
+import {
+  DRAG_REF,
+  extractDroppedEntries,
+  imageMimeForPath,
+  isMacPlatform,
+  isMobilePlatform,
+  looksLikeFinderFilenamePaste,
+  matchClipboardEntriesToPlainNames,
+  pickNativeLocalFiles,
+  planComposerDrop,
+  readClipboardEntries,
+  resolveDroppedLocalPaths,
+  shouldUseNativeFilePicker,
+} from '../dropFiles';
 import { computeCaretInsertion, type FocusIntent } from '../composerFocus';
 import { useComposerFocusGuard, useImeInsertQueue } from './useComposerFocusGuard';
 import {
@@ -231,11 +245,26 @@ export async function localPaths(files: File[]): Promise<string[] | null> {
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const paths = await invoke<string[]>('clipboard_files');
-    const out = files.map((f) => paths.find((p) => baseName(p) === f.name));
+    const out = files.map((f) => {
+      const target = f.name.normalize('NFC');
+      return paths.find((p) => baseName(p).normalize('NFC') === target);
+    });
     return out.every(Boolean) ? (out as string[]) : null;
   } catch {
     return null;
   }
+}
+
+/** Read a local image file on the daemon into an inline `Attached` image (for native `pick_files` on macOS/Linux). */
+export async function readLocalImagePath(hostId: string, path: string): Promise<Attached> {
+  const mime = imageMimeForPath(path);
+  if (!mime) throw new Error(t('unsupportedImageFormatUsePng', { v: baseName(path) }));
+  const r = await rpc<{ base64: string }>(hostId, 'fs.read', { path, raw: true });
+  const approxBytes = Math.floor((r.base64.length * 3) / 4);
+  if (approxBytes > IMAGE_MAX) {
+    throw new Error(t('imageExceeds5mbMbPlease', { v: (approxBytes / 1048576).toFixed(1) }));
+  }
+  return { mimeType: mime, data: r.base64, url: `data:${mime};base64,${r.base64}`, name: baseName(path) };
 }
 
 export function readImage(f: File): Promise<Attached> {
@@ -783,7 +812,7 @@ export function Composer({
 
   // ---------- Sending ----------
   /** Apply a text insertion immediately at the current caret (or end), optionally focusing the textarea */
-  const applyInsertNow = (s: string, focus = true) => {
+  const applyInsertNow = (s: string, focus = true, padSpace = true) => {
     const cur = getComposerSnapshot(key).text;
     const el = ta.current;
     const useSel = !!el && el.value === cur;
@@ -792,6 +821,7 @@ export function Composer({
       s,
       useSel ? el.selectionStart : null,
       useSel ? el.selectionEnd : null,
+      { padSpace },
     );
     setComposerText(key, nextText);
     if (!focus) return;
@@ -811,9 +841,11 @@ export function Composer({
     if (pending?.text) applyInsertNow(pending.text, false);
   };
 
-  /** Insert text at the cursor (padding with spaces on both sides), deferring while an IME composition is active */
-  const insertAtCaret = (s: string, opts?: { focus?: boolean }) => {
-    imeQueue.enqueueOrRun(s, opts?.focus !== false, applyInsertNow);
+  /** Insert text at the cursor (padding with a leading space unless `padSpace: false`), deferring while an IME composition is active */
+  const insertAtCaret = (s: string, opts?: { focus?: boolean; padSpace?: boolean }) => {
+    const focus = opts?.focus !== false;
+    const padSpace = opts?.padSpace !== false;
+    imeQueue.enqueueOrRun(s, focus, (frag, f) => applyInsertNow(frag, f, padSpace));
   };
 
   useEffect(
@@ -978,13 +1010,89 @@ export function Composer({
     });
   };
 
-  /** Pasting files: in a local session, non-image local files on the clipboard are referenced by path; everything else is handled as usual */
-  const pasteFiles = (fs: File[]) => {
+  /** Attach disk paths picked via Tauri's native `pick_files` sheet on macOS/Linux local sessions. */
+  const attachLocalDiskPaths = (paths: string[], focusIntent?: FocusIntent) => {
+    if (!paths.length) return;
+    const from = key;
+    const hId = hostId;
+    const inlineImages = info.mode !== 'terminal';
+    return runUploadJob(from, async () => {
+      const refs: string[] = [];
+      let attachedImages = 0;
+      for (const p of paths) {
+        try {
+          if (inlineImages && imageMimeForPath(p)) {
+            const a = await readLocalImagePath(hId, p);
+            setComposerImages(from, (cur) => [...cur, a]);
+            attachedImages += 1;
+            continue;
+          }
+          refs.push(refOf(p));
+        } catch (e) {
+          clearWaitSend(from);
+          errorToast(e);
+        }
+      }
+      const keepFocus = focusIntent ? focusIntent.isActive() : true;
+      if (refs.length) {
+        insertOrAppendComposerText(from, refs.join(''), { focus: keepFocus });
+      } else if (attachedImages > 0 && keepFocus) {
+        if (focusIntent) focusIntent.restoreFocus();
+        else focusComposer(from);
+      }
+    });
+  };
+
+  /** Attach macOS Finder clipboard entries: inline images for image files when supported, `@path` refs for other files and folders. */
+  const attachFinderEntries = async (
+    from: string,
+    hId: string,
+    entries: Array<{ path: string; isDir: boolean }>,
+    inlineImages: boolean,
+  ) => {
+    const refs: string[] = [];
+    let attachedImages = 0;
+    for (const ent of entries) {
+      try {
+        if (inlineImages && !ent.isDir && imageMimeForPath(ent.path)) {
+          const a = await readLocalImagePath(hId, ent.path);
+          setComposerImages(from, (cur) => [...cur, a]);
+          attachedImages += 1;
+          continue;
+        }
+        refs.push(refOf(ent.path));
+      } catch (e) {
+        clearWaitSend(from);
+        errorToast(e);
+      }
+    }
+    if (refs.length) {
+      insertOrAppendComposerText(from, refs.join(''), { focus: true });
+    } else if (attachedImages > 0) {
+      focusComposer(from);
+    }
+  };
+
+  /** Pasting files: on macOS local desktop prioritize OS Finder file URLs (avoiding Finder icon PNGs); otherwise reference non-images by path */
+  const pasteFiles = (fs: File[], fallbackPlain?: string) => {
     const from = key;
     const hId = hostId;
     const sid = info.id;
     const isLocalHost = hostKind === 'local';
+    const inlineImages = info.mode !== 'terminal';
     return runUploadJob(from, async () => {
+      if (isLocalHost && isTauri && !isMobilePlatform() && isMacPlatform()) {
+        const entries = await readClipboardEntries();
+        if (entries.length > 0) {
+          await attachFinderEntries(from, hId, entries, inlineImages);
+          return;
+        }
+        if (!fs.length) {
+          if (fallbackPlain) insertOrAppendComposerText(from, fallbackPlain, { focus: true, padSpace: false });
+          return;
+        }
+      }
+      if (!fs.length) return;
       const others = fs.filter((f) => !IMAGE_TYPES.includes(f.type));
       const paths = isLocalHost ? await localPaths(others) : null;
       const local = fs.map((f) => (paths ? paths[others.indexOf(f)] : undefined));
@@ -1486,7 +1594,7 @@ export function Composer({
                       ? t('sessionExitedSendAMessage')
                       : isMobile()
                         ? t('messageCommandsFiles')
-                        : t('typeAMessageEnterTo')
+                        : t('typeAMessageEnterTo', { key: fmtShortcut('K', { mod: true }) })
             }
             disabled={!connected}
             onChange={(e) => {
@@ -1516,19 +1624,38 @@ export function Composer({
               setDismissed('');
             }}
             onPaste={(e) => {
-              // Files copied in the system (Ctrl+C in Explorer) and screenshots: attach images, reference other files
+              // Files copied in the system (Ctrl+C in Explorer / Cmd+C in Finder) and screenshots
               const fs = Array.from(e.clipboardData.files);
-              if (fs.length) {
+              const types = Array.from(e.clipboardData.types ?? []);
+              const plain = e.clipboardData.getData('text/plain');
+              const isMacLocalDesktop = hostKind === 'local' && isTauri && !isMobilePlatform() && isMacPlatform();
+              if (fs.length || (isMacLocalDesktop && types.includes('Files'))) {
                 e.preventDefault();
-                pasteFiles(fs);
+                void pasteFiles(fs, plain);
                 return;
               }
               // Files copied from the file panel: paste as an @reference
-              const plain = e.clipboardData.getData('text/plain');
               const copied = getCopiedRef();
               if (copied && plain === copied.plain) {
                 e.preventDefault();
                 insertAtCaret(copied.ref);
+                return;
+              }
+              // macOS Finder fallback when WKWebView omits 'Files' from types and exposes only bare filename(s) in text/plain
+              if (isMacLocalDesktop && plain && looksLikeFinderFilenamePaste(plain)) {
+                e.preventDefault();
+                const from = key;
+                const hId = hostId;
+                const inlineImages = info.mode !== 'terminal';
+                void runUploadJob(from, async () => {
+                  const entries = await readClipboardEntries();
+                  const matched = matchClipboardEntriesToPlainNames(plain, entries);
+                  if (matched?.length) {
+                    await attachFinderEntries(from, hId, matched, inlineImages);
+                  } else {
+                    insertOrAppendComposerText(from, plain, { focus: true, padSpace: false });
+                  }
+                });
                 return;
               }
               // Auto-collapse large multi-line / long pasted text (>=15 lines or >=1200 chars) into a compact paste pill
@@ -1563,7 +1690,16 @@ export function Composer({
             title={t('attachImagesOrFilesOr')}
             disabled={!connected}
             onClick={(e) => {
-              if (!isMobile()) return fileInput.current?.click();
+              if (!isMobile()) {
+                if (shouldUseNativeFilePicker(hostKind === 'local')) {
+                  const focusIntent = focusGuard.beginFocusIntent({ activateWindow: true });
+                  void pickNativeLocalFiles(false).then((paths) => {
+                    if (paths.length) void attachLocalDiskPaths(paths, focusIntent);
+                  });
+                  return;
+                }
+                return fileInput.current?.click();
+              }
               const r = e.currentTarget.getBoundingClientRect();
               openMenu({ clientX: r.left, clientY: r.top - 96 }, [
                 { label: t('photoLibrary'), icon: 'image', run: () => imageInput.current?.click() },

@@ -141,7 +141,9 @@ pub fn release_keep_awake() {
 #[cfg(desktop)]
 pub fn setup_tray(app: &tauri::App) {
     use tauri::menu::{MenuBuilder, MenuItemBuilder};
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tauri::tray::TrayIconBuilder;
+    #[cfg(not(target_os = "macos"))]
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 
     let Ok(show_item) = MenuItemBuilder::with_id("tray-show", "Show Yi Console").build(app) else {
         return;
@@ -156,16 +158,18 @@ pub fn setup_tray(app: &tauri::App) {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Yi Console")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, ev| match ev.id().as_ref() {
             "tray-show" => crate::show_main(app),
             "tray-quit" => {
+                crate::mark_quitting();
                 release_keep_awake();
                 app.exit(0);
             }
             _ => {}
         })
         .on_tray_icon_event(|tray, ev| {
+            #[cfg(not(target_os = "macos"))]
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -174,9 +178,13 @@ pub fn setup_tray(app: &tauri::App) {
             {
                 crate::show_main(tray.app_handle());
             }
+            #[cfg(target_os = "macos")]
+            let _ = (tray, ev);
         });
 
     if let Some(icon) = app.default_window_icon() {
+        // Keep full-color rendering on macOS until a dedicated monochrome transparent template PNG is bundled;
+        // enabling `icon_as_template(true)` on the opaque rounded-rect app icon turns it into a solid block.
         builder = builder.icon(icon.clone());
     }
     let _ = builder.build(app);

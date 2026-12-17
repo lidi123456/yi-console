@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { focusComposerAtEnd, insertOrAppendComposerText } from '../composerState';
 import { rpcErrorDetail, rpcErrorKey } from '../rpcError';
 import { errorToast, skey as sessionKey, toast } from '../store';
@@ -299,7 +300,7 @@ export function CommitDialog({
             placeholder={tx('commitMessagePlaceholder')}
             onChange={(e) => setMessage(e.target.value)}
             onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isImeComposing(e)) {
                 e.preventDefault();
                 void submit();
               }
@@ -451,7 +452,7 @@ export function NewWorktreeDialog({
             placeholder={tx('newBranchPlaceholder')}
             onChange={(e) => setBranch(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSubmit) {
+              if (e.key === 'Enter' && !isImeComposing(e) && canSubmit) {
                 e.preventDefault();
                 void submit();
               }

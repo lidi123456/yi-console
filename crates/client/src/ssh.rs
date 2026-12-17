@@ -352,7 +352,7 @@ async fn authenticate(h: &mut Handle<H>, t: &SshTarget) -> Result<()> {
                 .await?
                 .success()
         }
-        _ => auth_agent(h, &user).await? || auth_default_keys(h, &user).await?,
+        _ => auth_agent(h, &user, &t.host).await? || auth_default_keys(h, &user).await?,
     };
     if !ok {
         return Err(AppError::unauthorized(
@@ -367,10 +367,11 @@ async fn authenticate(h: &mut Handle<H>, t: &SshTarget) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn auth_agent(h: &mut Handle<H>, user: &str) -> Result<bool> {
-    let Ok(mut agent) = keys::agent::client::AgentClient::connect_env().await else {
-        return Ok(false);
-    };
+async fn try_auth_with_agent(
+    h: &mut Handle<H>,
+    user: &str,
+    mut agent: keys::agent::client::AgentClient<tokio::net::UnixStream>,
+) -> Result<bool> {
     let ids = agent.request_identities().await.unwrap_or_default();
     let hash = h.best_supported_rsa_hash().await?.flatten();
     for id in ids {
@@ -387,8 +388,60 @@ async fn auth_agent(h: &mut Handle<H>, user: &str) -> Result<bool> {
     Ok(false)
 }
 
+#[cfg(unix)]
+async fn auth_agent(h: &mut Handle<H>, user: &str, host: &str) -> Result<bool> {
+    use crate::sshconfig::{identity_agent_for, IdentityAgentSpec};
+    // Honor `~/.ssh/config` `IdentityAgent` first (1Password / Secretive / gpg-agent on macOS GUI apps)
+    let configured = identity_agent_for(host);
+    match &configured {
+        Some(IdentityAgentSpec::None) => return Ok(false),
+        Some(IdentityAgentSpec::SocketPath(p)) => {
+            if let Ok(agent) = keys::agent::client::AgentClient::connect_uds(p).await {
+                if try_auth_with_agent(h, user, agent).await? {
+                    return Ok(true);
+                }
+            }
+        }
+        Some(IdentityAgentSpec::EnvVar(name)) => {
+            if let Ok(sock) = std::env::var(name) {
+                if let Ok(agent) = keys::agent::client::AgentClient::connect_uds(&sock).await {
+                    if try_auth_with_agent(h, user, agent).await? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    if let Ok(agent) = keys::agent::client::AgentClient::connect_env().await {
+        if try_auth_with_agent(h, user, agent).await? {
+            return Ok(true);
+        }
+    }
+    // macOS GUI apps don't inherit ~/.zshrc SSH_AUTH_SOCK; probe 1Password's default agent socket as a fallback
+    #[cfg(target_os = "macos")]
+    if configured.is_none() {
+        if let Some(home) = dirs::home_dir() {
+            let one_pass = home
+                .join("Library")
+                .join("Group Containers")
+                .join("2BUA8C4S2C.com.1password")
+                .join("t")
+                .join("agent.sock");
+            if one_pass.exists() {
+                if let Ok(agent) = keys::agent::client::AgentClient::connect_uds(&one_pass).await {
+                    if try_auth_with_agent(h, user, agent).await? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(windows)]
-async fn auth_agent(h: &mut Handle<H>, user: &str) -> Result<bool> {
+async fn auth_agent(h: &mut Handle<H>, user: &str, _host: &str) -> Result<bool> {
     // The ssh-agent of Windows' built-in OpenSSH uses a named pipe
     let Ok(mut agent) =
         keys::agent::client::AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
@@ -412,7 +465,7 @@ async fn auth_agent(h: &mut Handle<H>, user: &str) -> Result<bool> {
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn auth_agent(_h: &mut Handle<H>, _user: &str) -> Result<bool> {
+async fn auth_agent(_h: &mut Handle<H>, _user: &str, _host: &str) -> Result<bool> {
     Ok(false)
 }
 

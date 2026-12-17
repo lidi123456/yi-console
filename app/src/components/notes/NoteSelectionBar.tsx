@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useBack } from '../../back';
 import { writeClipboard } from '../../clipboard';
 import { getT, useLang } from '../../i18n';
+import { fmtShortcut } from '../../keyboard';
 import { toast } from '../../store';
 import { Icon } from '../Icon';
 import {
@@ -374,8 +375,8 @@ export function NoteSelectionBar({
             <button
               type="button"
               className={`nsb-btn nsb-ico ${activeMarks?.bold ? 'active' : ''}`}
-              title={t('fmtBold')}
-              aria-label={t('fmtBold')}
+              title={t('fmtBold', { key: fmtShortcut('B', { mod: true }) })}
+              aria-label={t('fmtBold', { key: fmtShortcut('B', { mod: true }) })}
               aria-pressed={Boolean(activeMarks?.bold)}
               onClick={() => {
                 setSubPanel(null);
@@ -389,8 +390,8 @@ export function NoteSelectionBar({
             <button
               type="button"
               className={`nsb-btn nsb-ico ${activeMarks?.italic ? 'active' : ''}`}
-              title={t('fmtItalic')}
-              aria-label={t('fmtItalic')}
+              title={t('fmtItalic', { key: fmtShortcut('I', { mod: true }) })}
+              aria-label={t('fmtItalic', { key: fmtShortcut('I', { mod: true }) })}
               aria-pressed={Boolean(activeMarks?.italic)}
               onClick={() => {
                 setSubPanel(null);
@@ -419,8 +420,8 @@ export function NoteSelectionBar({
             <button
               type="button"
               className={`nsb-btn nsb-ico ${activeMarks?.code ? 'active' : ''}`}
-              title={t('fmtCode')}
-              aria-label={t('fmtCode')}
+              title={t('fmtCode', { key: fmtShortcut('`', { mod: true }) })}
+              aria-label={t('fmtCode', { key: fmtShortcut('`', { mod: true }) })}
               aria-pressed={Boolean(activeMarks?.code)}
               onClick={() => {
                 setSubPanel(null);

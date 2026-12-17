@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useBack } from '../back';
 import { getT } from '../i18n';
+import { wheelZoomMultiplier } from '../wheelZoom';
 import { useStore } from '../store';
 import { Icon } from './Icon';
 import { imageMenu, saveImage } from './ImageMenu';
@@ -117,6 +118,19 @@ function Viewer({ src, target }: { src: string; target?: LightboxTarget }) {
     if (g && !g.moved && (e.target as HTMLElement).tagName !== 'IMG') close();
   };
 
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  useEffect(() => {
+    const el = box.current;
+    if (!el || annotating || !src) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      zoomRef.current(wheelZoomMultiplier(e));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [annotating, src]);
+
   if (annotating) {
     return (
       <div className="lightbox" onClick={(e) => e.stopPropagation()}>
@@ -129,7 +143,6 @@ function Viewer({ src, target }: { src: string; target?: LightboxTarget }) {
     <div
       ref={box}
       className="lightbox"
-      onWheel={(e) => zoom(e.deltaY < 0 ? 1.12 : 0.9)}
       onPointerDown={onDown}
       onPointerMove={onMove}
       onPointerUp={onUp}

@@ -141,6 +141,14 @@ fn default_log_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir).join("dev.yiconsole.app").join("app-crash.log");
     }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("dev.yiconsole.app")
+            .join("app-crash.log");
+    }
     std::env::temp_dir().join("yi-console-app-crash.log")
 }
 

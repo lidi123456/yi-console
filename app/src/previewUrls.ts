@@ -5,7 +5,7 @@
 // - `previewInlineUrl`: bounded in-memory sandbox token for inline HTML / scripted SVG
 import { resolveRelativeInsideRoot } from './embedMarkdown';
 import { getT } from './i18n';
-import { isHttpPreviewBase } from './previewSupport';
+import { isHttpPreviewBase, supportsDirectProtocolPreview } from './previewSupport';
 import { hubCall, isTauri, onHubEvent } from './transport';
 
 const tx = getT('browser');
@@ -54,6 +54,10 @@ export async function supportsStreamingFilePreview(): Promise<boolean> {
   return isHttpPreviewBase(await previewBaseUrl());
 }
 
+export async function supportsImagePdfStreamPreview(): Promise<boolean> {
+  return supportsDirectProtocolPreview(await previewBaseUrl());
+}
+
 export function isPathInsideRoot(root: string, abs: string): boolean {
   return resolveRelativeInsideRoot(root, abs) !== null;
 }
@@ -96,6 +100,8 @@ export async function previewFileUrl(
   kind?: PreviewFileKind,
   opts?: { allowExternal?: boolean; cacheBust?: number },
 ): Promise<{ url: string; path: string; size?: number; modified?: number; mimeType?: string; rangeSupported?: boolean }> {
+  const defaultBase = await previewBaseUrl();
+  const wantHttpStream = (kind === 'video' || kind === 'audio') && !isHttpPreviewBase(defaultBase);
   const r = await hubCall<{
     token: string;
     path: string;
@@ -103,13 +109,15 @@ export async function previewFileUrl(
     modified?: number;
     mimeType?: string;
     rangeSupported?: boolean;
+    httpBase?: string;
   }>('preview.file', {
     id: hostId,
     path,
     kind,
     ...(opts?.allowExternal ? { allowExternal: true } : {}),
+    ...(wantHttpStream ? { httpStream: true } : {}),
   });
-  const base = await previewBaseUrl();
+  const base = wantHttpStream && r.httpBase ? r.httpBase.replace(/\/?$/, '/') : defaultBase;
   const fallbackName = kind === 'pdf' ? 'file.pdf' : kind === 'html' ? 'index.html' : 'file';
   const name = (r.path || path).split(/[\\/]/).pop() || fallbackName;
   const ver = opts?.cacheBust ?? r.modified;

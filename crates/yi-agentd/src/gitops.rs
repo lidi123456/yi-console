@@ -4031,6 +4031,7 @@ fn run_checked_out_merge(
             "source": source,
             "target": target_branch,
             "output": combined,
+            "alreadyUpToDate": false,
         }))
     } else {
         let out = git(target_dir, &["merge", "--no-edit", source])?;
@@ -7380,6 +7381,7 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "1\n").unwrap();
         run(&repo, &["add", "."]);
         run(&repo, &["commit", "-qm", "init"]);
+        let repo = main_repo_root(&repo).unwrap();
 
         let cwd = repo.to_string_lossy().to_string();
         let nature1 = pick_worktree_codename(&wt_root, &cwd, "11111111-1111-1111-1111-111111111111", yi_proto::WorktreeCodenameStyle::Nature);

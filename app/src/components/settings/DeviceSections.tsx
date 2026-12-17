@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getAndroidBridge, hasAndroidBg } from '../../androidBridge';
+import { isImeComposing, isMacPlatform } from '../../keyboard';
 import { botsState, useBots } from '../../bots';
 import {
   canZoom,
@@ -68,7 +69,7 @@ function FontInput({ value, example, onSave }: { value: string; example: string;
       placeholder={tx('fontPlaceholder', { example })}
       onChange={(e) => setV(e.target.value)}
       onBlur={save}
-      onKeyDown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
+      onKeyDown={(e) => !isImeComposing(e) && e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
     />
   );
 }
@@ -369,6 +370,15 @@ export function AppearanceSection() {
             ))}
           </select>
         </SettingRow>
+        {isMacPlatform() && (
+          <SettingRow title={tx('macOptionAsMeta')} desc={tx('macOptionAsMetaDesc')}>
+            <Switch
+              checked={term.macOptionIsMeta}
+              onChange={(macOptionIsMeta) => setTermPrefs({ macOptionIsMeta })}
+              ariaLabel={tx('macOptionAsMeta')}
+            />
+          </SettingRow>
+        )}
       </SettingSection>
 
       <SettingSection title={ts('sectionSidebar')}>

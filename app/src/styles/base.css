@@ -74,6 +74,15 @@ button:disabled {
   opacity: 0.5;
 }
 
+button:focus:not(:focus-visible) {
+  outline: none;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
 input,
 select,
 textarea {
@@ -95,6 +104,27 @@ input:where(:not([type='checkbox']):not([type='radio']):not([type='range'])),
 select {
   height: 28px;
   padding: 0 10px;
+}
+
+input[type='search'] {
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 26px;
+  background-color: var(--elevated);
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-3) 50%), linear-gradient(135deg, var(--text-3) 50%, transparent 50%);
+  background-position: calc(100% - 14px) 50%, calc(100% - 10px) 50%;
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+}
+
+select option {
+  background-color: var(--elevated);
+  color: var(--text);
 }
 
 input:where([type='checkbox'], [type='radio']) {
@@ -203,7 +233,11 @@ textarea {
 }
 
 .titlebar.mac {
-  padding-left: 78px;
+  padding-left: calc(78px / var(--app-zoom, 1));
+}
+
+.titlebar.mac.fullscreen {
+  padding-left: 10px;
 }
 
 .tb-nav {

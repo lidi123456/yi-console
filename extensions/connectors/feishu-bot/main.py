@@ -99,7 +99,31 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(NoRedirectHandler)
+def _build_ssl_context() -> ssl.SSLContext:
+    """Create a verified TLS context that also works with python.org macOS installers whose OpenSSL CA store is empty."""
+    ctx = ssl.create_default_context()
+    try:
+        if ctx.cert_store_stats().get("x509_ca", 0) == 0:
+            ca_file = None
+            try:
+                import certifi  # type: ignore
+
+                ca_file = certifi.where()
+            except Exception:
+                if os.path.isfile("/etc/ssl/cert.pem"):
+                    ca_file = "/etc/ssl/cert.pem"
+            if ca_file:
+                ctx.load_verify_locations(cafile=ca_file)
+    except Exception:
+        pass
+    return ctx
+
+
+_SSL_CONTEXT = _build_ssl_context()
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    NoRedirectHandler,
+    urllib.request.HTTPSHandler(context=_SSL_CONTEXT),
+)
 
 
 def validate_feishu_id(value: Any, field_name: str = "id") -> str:
@@ -162,7 +186,7 @@ class BinaryWsClient:
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        ssl_ctx = ssl.create_default_context() if use_ssl else None
+        ssl_ctx = _build_ssl_context() if use_ssl else None
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=ssl_ctx, server_hostname=host if use_ssl else None),
             timeout=timeout,

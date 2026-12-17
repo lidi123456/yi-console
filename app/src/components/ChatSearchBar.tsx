@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { Icon } from './Icon';
 
 const t = getT('composer');
@@ -118,7 +119,7 @@ export function ChatSearchBar({
         placeholder={t('searchInChatPlaceholder')}
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing) return;
+          if (isImeComposing(e)) return;
           if (e.key === 'Escape') {
             e.preventDefault();
             onClose();

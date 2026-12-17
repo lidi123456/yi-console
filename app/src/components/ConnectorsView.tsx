@@ -6,6 +6,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
+import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
 import { errorToast, navigate, toast, useStore } from '../store';
 import { lsGet, lsSet, timeAgo } from '../util';
@@ -60,10 +61,9 @@ const ALL_SCOPES = ['inbox:write', 'outbox:write', 'mcp:expose', 'interactions:r
 const DEV_MODE_KEY = 'conn-dev-mode';
 
 async function copyClip(text: string, label: string) {
-  try {
-    await navigator.clipboard.writeText(text);
+  if (await writeClipboard(text)) {
     toast(t('copiedLabel', { label }), 'info');
-  } catch {
+  } else {
     toast(t('copyFailed'), 'error');
   }
 }

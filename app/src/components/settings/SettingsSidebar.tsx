@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../../back';
 import { getT, useLang } from '../../i18n';
+import { isImeComposing } from '../../keyboard';
 import {
   isSettingsView,
   leaveSettings,
@@ -129,7 +130,7 @@ export function SettingsSidebarPane({ active, attn }: { active: boolean; attn: n
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (isImeComposing(e)) return;
       const target = e.target as HTMLElement | null;
       const inField = !!target?.closest('input, textarea, select, [contenteditable="true"]');
       const hasModal = !!document.querySelector('.modal-bg, .ctx-menu, .menu, .palette-scrim, .lightbox');
@@ -226,6 +227,7 @@ export function SettingsSidebarPane({ active, attn }: { active: boolean; attn: n
           placeholder={ts('searchPlaceholder')}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
             if (e.key === 'Escape') {
               setQuery('');
               (e.currentTarget as HTMLInputElement).blur();

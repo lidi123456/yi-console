@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import {
   buildDefaultSquashMessage,
   inspectWorktreeSessionBinding,
@@ -282,7 +283,7 @@ export function MergeBranchDialog({
       setPickerOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.key === 'Escape' && !isImeComposing(e)) {
         e.preventDefault();
         e.stopImmediatePropagation();
         setPickerOpen(false);
@@ -299,7 +300,7 @@ export function MergeBranchDialog({
   // Modal Escape key when picker is closed
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.isComposing || pickerOpen) return;
+      if (e.key !== 'Escape' || isImeComposing(e) || pickerOpen) return;
       if (document.querySelector('.dlg-bg')) return;
       e.preventDefault();
       handleClose();
