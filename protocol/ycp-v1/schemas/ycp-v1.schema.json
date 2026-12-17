@@ -192,7 +192,7 @@
       "required": ["interactionId", "kind", "title", "options"],
       "properties": {
         "interactionId": { "type": "string" },
-        "kind": { "type": "string", "enum": ["reply", "send", "tool", "spawn_task", "task_decision", "upgrade_worktree", "config_change", "confirm"] },
+        "kind": { "type": "string", "enum": ["reply", "send", "tool", "spawn_task", "task_decision", "task_ready", "upgrade_worktree", "config_change", "confirm"] },
         "title": { "type": "string" },
         "summary": { "type": "string" },
         "details": { "type": ["string", "null"] },

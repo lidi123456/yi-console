@@ -1037,6 +1037,13 @@ impl Engine {
             Ok(Some(()))
         })?;
         self.store.resolve_attention(None, Some(tid), now_ms())?;
+        let (decision, status_line) = if next_state == TaskState::Done {
+            ("allow_once", "Closed as done by Bot")
+        } else {
+            ("superseded", "Closed as failed by Bot")
+        };
+        self.settle_task_ready_interactions(tid, decision, "bot", status_line, Some(summary))
+            .await;
         self.journal_task_completion(&c.id, tid, result, &t.title, summary);
         self.release_task_desktop(&t).await;
         self.start_queued(&c.id).await;
@@ -2315,20 +2322,17 @@ impl Engine {
                 let review_count = t.spec["reviewCount"].as_u64().unwrap_or(0) as u32;
                 let need_review = has_sop && review_count < MAX_SOP_REVIEWS;
                 let next_state = if need_review { TaskState::Reviewing } else { TaskState::Ready };
-                if self
-                    .store
-                    .update_task(&t.id, |fresh| {
-                        if fresh.state.is_terminal() || fresh.manual {
-                            return Ok(None);
-                        }
-                        fresh.state = next_state;
-                        fresh.last_report = Some(report_json.clone());
-                        Ok(Some(()))
-                    })?
-                    .is_none()
-                {
+                let Some(fresh_task) = self.store.update_task(&t.id, |fresh| {
+                    if fresh.state.is_terminal() || fresh.manual {
+                        return Ok(None);
+                    }
+                    fresh.state = next_state;
+                    fresh.last_report = Some(report_json.clone());
+                    Ok(Some(fresh.clone()))
+                })? else {
                     bail!("Task {} is already ended or under manual takeover.", t.id);
-                }
+                };
+                *t = fresh_task;
                 let mut body = format!("Summary: {}", clip(summary));
                 if let Some(d) = details {
                     body.push_str(&format!("\nDetails: {}", clip(d)));
@@ -2337,6 +2341,14 @@ impl Engine {
                     body.push_str(&format!("\nLearned: {}", truncate(l, 300)));
                 }
                 if need_review {
+                    self.settle_task_ready_interactions(
+                        &t.id,
+                        "superseded",
+                        "system",
+                        "Returned to SOP review",
+                        Some("Returned to SOP review"),
+                    )
+                    .await;
                     self.push_item(
                         &c.id,
                         Inbox {
@@ -2360,12 +2372,9 @@ impl Engine {
                         },
                     );
                 } else {
-                    self.attention(
-                        &c.id,
-                        Some(&t.id),
-                        &format!("{} (ready): {}", t.title, truncate(summary, 240)),
-                        "normal",
-                    );
+                    let _ = self
+                        .create_task_ready_interaction(c, t, summary, details, true)
+                        .await;
                     self.push_trusted(
                         &c.id,
                         format!("<report task=\"{}\" title=\"{}\" state=\"ready\">\n{body}\n</report>", t.id, attr(&t.title)),
@@ -2394,6 +2403,14 @@ impl Engine {
                     bail!("Task {} is already ended or under manual takeover.", t.id);
                 }
                 let q = question.unwrap_or(summary);
+                self.settle_task_ready_interactions(
+                    &t.id,
+                    "superseded",
+                    "system",
+                    "Task blocked and needs decision",
+                    Some("Task blocked and needs decision"),
+                )
+                .await;
                 let inter_opts: Vec<InteractionOption> = options
                     .iter()
                     .enumerate()
@@ -2452,8 +2469,17 @@ impl Engine {
                 {
                     bail!("Task {} is already ended or under manual takeover.", t.id);
                 }
+                let (status_line, settle_res) = if state_str == "failed" {
+                    ("Task reported failure", format!("Task failed: {}", truncate(summary, 200)))
+                } else {
+                    ("Task dropped", format!("Task dropped: {}", truncate(summary, 200)))
+                };
+                self.settle_task_ready_interactions(&t.id, "superseded", "system", status_line, Some(&settle_res))
+                    .await;
                 if state_str == "failed" {
                     self.attention(&c.id, Some(&t.id), &format!("{} failed: {}", t.title, truncate(summary, 240)), "high");
+                } else {
+                    let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
                 }
                 self.push_trusted(
                     &c.id,

@@ -28,6 +28,13 @@ const DEFAULT_SCOPES: &[&str] = &[
     "resources:read",
 ];
 
+/// Whether a pending interaction belongs to today's inbound-event funnel ("Pending" / `autoDone` math).
+/// Excludes `task_ready` (post-task owner reviews, potentially cross-day or owner-initiated) and
+/// `claim_owner` (identity bootstrap rather than a routed reply/action awaiting approval).
+fn is_funnel_pending_interaction(i: &crate::store::InteractionRow) -> bool {
+    i.kind != "task_ready" && i.kind != "claim_owner"
+}
+
 fn validate_connector_id(id: &str) -> Result<()> {
     let valid_chars = !id.is_empty()
         && id.len() <= 40
@@ -562,20 +569,8 @@ impl Engine {
             }
             methods::TASKS_MARK_DONE => {
                 let tid = req_str(&a, "id")?;
-                let t = self.store.task(tid)?;
-                if let Some(sid) = t.session_id.as_deref() {
-                    let _ = self.rpc("session.interrupt", json!({ "sessionId": sid })).await;
-                }
-                self.store.update_task(tid, |fresh| {
-                    fresh.state = TaskState::Done;
-                    fresh.ended_at = Some(now_ms());
-                    Ok(Some(()))
-                })?;
-                self.store.resolve_attention(None, Some(tid), now_ms())?;
-                self.journal_task_completion(&t.bot_id, tid, "done", &t.title, "Marked done by owner");
-                self.release_task_desktop(&t).await;
-                self.start_queued(&t.bot_id).await;
-                self.changed();
+                self.mark_task_done_inner(tid, None, "Marked done by owner", true, "owner (app)")
+                    .await?;
                 Ok(json!({ "ok": true }))
             }
             methods::TASKS_CONTINUE => {
@@ -611,21 +606,19 @@ impl Engine {
                 let answer = req_str(&a, "answer")?;
                 self.apply_task_answer(tid, answer).await?;
                 // Also mark any pending `task_decision` interactions for this task as resolved
-                for inter in self.store.interactions(None, Some(InteractionState::Pending), 50)? {
-                    if inter.kind == "task_decision" && inter.task_id.as_deref() == Some(tid) {
-                        if let Ok(Some(claimed)) = self.store.claim_interaction(
-                            &inter.id,
-                            InteractionState::Resolved,
-                            "reply",
-                            None,
-                            Some(answer),
-                            None,
-                            "owner (app)",
-                            now_ms(),
-                        ) {
-                            self.sync_interaction_cards(&claimed, "Answered in App").await;
-                            self.emit_interaction_card(&claimed);
-                        }
+                for inter in self.store.pending_interactions_for_task(tid, Some("task_decision"))? {
+                    if let Ok(Some(claimed)) = self.store.claim_interaction(
+                        &inter.id,
+                        InteractionState::Resolved,
+                        "reply",
+                        None,
+                        Some(answer),
+                        None,
+                        "owner (app)",
+                        now_ms(),
+                    ) {
+                        self.sync_interaction_cards(&claimed, "Answered in App").await;
+                        self.emit_interaction_card(&claimed);
                     }
                 }
                 self.changed();
@@ -754,9 +747,15 @@ impl Engine {
                 let option_id = opt_str(&a, "optionId");
                 let edited_text = opt_str(&a, "editedText");
                 let comment = opt_str(&a, "comment");
-                let resolved = self
-                    .resolve_interaction(id, decision, option_id, edited_text, comment, "owner (app)")
-                    .await?;
+                let resolved = Box::pin(self.resolve_interaction(
+                    id,
+                    decision,
+                    option_id,
+                    edited_text,
+                    comment,
+                    "owner (app)",
+                ))
+                .await?;
                 Ok(json!({ "interaction": resolved }))
             }
 
@@ -1100,7 +1099,7 @@ impl Engine {
                         EventDisposition::Held | EventDisposition::Observed => {}
                     }
                 }
-                let f_pending = my_int.len();
+                let f_pending = my_int.iter().filter(|i| is_funnel_pending_interaction(i)).count();
                 let f_auto = f_routed.saturating_sub(f_pending);
                 json!({
                     "config": b.config,
@@ -1280,7 +1279,9 @@ impl Engine {
         let pending = self
             .store
             .interactions(Some(bot_id), Some(InteractionState::Pending), 100)?
-            .len();
+            .into_iter()
+            .filter(is_funnel_pending_interaction)
+            .count();
         let mut filtered = 0usize;
         let mut recorded = 0usize;
         let mut routed = 0usize;
@@ -1367,6 +1368,15 @@ impl Engine {
                         Ok(Some(()))
                     })?;
                     t.session_id = None;
+                    let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
+                    self.settle_task_ready_interactions(
+                        &t.id,
+                        "superseded",
+                        "owner (app)",
+                        "Task retried",
+                        Some("Task retried"),
+                    )
+                    .await;
                     self.try_start(&t.id).await?;
                     return Ok(());
                 }
@@ -1380,6 +1390,15 @@ impl Engine {
             fresh.cleaned_at = None;
             Ok(Some(()))
         })?;
+        let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
+        self.settle_task_ready_interactions(
+            &t.id,
+            "superseded",
+            "owner (app)",
+            "Task retried",
+            Some("Task retried"),
+        )
+        .await;
         self.try_start(&t.id).await?;
         Ok(())
     }
@@ -2020,6 +2039,17 @@ impl Engine {
                 }
             }
         }
+        // Settle pending `task_ready` cards BEFORE clearing `session_id`/`worktree` on the task row
+        // so `emit_interaction_card_with_fallback` still recognizes `sid` as owned by this task and
+        // delivers the settled receipt (with branch metadata) to both the Bot and released session.
+        self.settle_task_ready_interactions(
+            &task.id,
+            "superseded",
+            "owner (app)",
+            "Released back to standalone session",
+            Some("Released back to standalone session"),
+        )
+        .await;
         let now = now_ms();
         self.store.update_task(&task.id, |fresh| {
             fresh.state = TaskState::Done;

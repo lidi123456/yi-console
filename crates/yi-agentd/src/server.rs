@@ -3777,7 +3777,7 @@ async fn dispatch_inner(
             hub.shutdown.notify_waiters();
             Value::Null
         }
-        m if methods::is_bot_rpc(m) => hub.bots()?.command(m, p).await?,
+        m if methods::is_bot_rpc(m) => Box::pin(hub.bots()?.command(m, p)).await?,
         _ => return Err(AppError::method_not_found(method).into()),
     })
 }

@@ -43,7 +43,8 @@ import {
 } from '../sessionStream';
 import { errorToast, getHostClockOffset, navigate, skey, toast, useStore } from '../store';
 import { BotInteractionCard, BotMemoryReceiptRow, ConnectorOfferCard, interactionRowToEvent } from './BotChatCards';
-import { TaskQuestionCard, pendingInteractions, questionTasks } from './BotsSection';
+import { TaskQuestionCard, fallbackReadyTasks, pendingInteractions, questionTasks } from './BotsSection';
+import { taskReadyRowToEvent } from '../botPending';
 import { normSrc, useBots } from '../bots';
 import { unmapHost } from '../bots';
 import { effectiveNotesSrc, openQuickCapture } from '../notes';
@@ -2975,10 +2976,22 @@ export const ChatView = memo(function ChatView({
     return filtered
       .filter((x) => !shownInteractionIds.has(x.id))
       .map((x) => {
-        const taskTitle = x.taskId ? sessionBot.tasks.find((tk) => tk.id === x.taskId)?.title : undefined;
-        return interactionRowToEvent(x, taskTitle);
+        const task = x.taskId ? sessionBot.tasks.find((tk) => tk.id === x.taskId) : undefined;
+        return interactionRowToEvent(x, task?.title, task);
       });
   }, [info?.bot, info?.id, sessionBot, loaded, shownInteractionIds]);
+  const fallbackReadyEvents = useMemo(() => {
+    if (!info?.bot || !sessionBot || !loaded) return [];
+    const list = fallbackReadyTasks(sessionBot);
+    let filtered = list;
+    if (info.bot.role === 'task') {
+      const task = sessionBot.tasks.find((tk) => tk.id === info.bot!.taskId);
+      if (task?.sessionId && task.sessionId !== info.id) return [];
+      filtered = list.filter((tk) => tk.id === info.bot!.taskId);
+    }
+    const labels = { defaultSummary: tBots('taskReadyDefaultSummary'), markDone: tBots('markDone') };
+    return filtered.map((tk) => taskReadyRowToEvent(sessionBot.config.id, tk, labels));
+  }, [info?.bot, info?.id, sessionBot, loaded, lang]);
   const fallbackQuestionTasks = useMemo(() => {
     if (!isBotChat || !sessionBot) return [];
     return questionTasks(sessionBot);
@@ -3904,6 +3917,9 @@ export const ChatView = memo(function ChatView({
         {fallbackPendingInteractions.map((ev) => (
           <BotInteractionCard key={`bi-fb-${ev.interactionId}`} ev={ev} hostId={hostId} sessionId={info?.id} />
         ))}
+        {fallbackReadyEvents.map((ev) => (
+          <BotInteractionCard key={`br-fb-${ev.interactionId}`} ev={ev} hostId={hostId} sessionId={info?.id} />
+        ))}
         {fallbackQuestionTasks.map((qt) => (
           <div key={`qt-fb-${qt.id}:${qt.lastReport?.at ?? 0}`} className="bot-chat-question-wrap">
             <TaskQuestionCard task={qt} src={normSrc(hostId)} showTaskLink />
@@ -3911,6 +3927,7 @@ export const ChatView = memo(function ChatView({
         ))}
         {blocks.length === 0 &&
           fallbackPendingInteractions.length === 0 &&
+          fallbackReadyEvents.length === 0 &&
           fallbackQuestionTasks.length === 0 &&
           !busy &&
           rawSyncState.phase === 'none' &&

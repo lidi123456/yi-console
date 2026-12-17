@@ -1628,7 +1628,7 @@ pub enum EventBody {
         bot_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
-        /// reply | send | tool | spawn_task | upgrade_worktree | task_decision | config_change | claim_owner | confirm
+        /// reply | send | tool | spawn_task | upgrade_worktree | task_decision | task_ready | config_change | claim_owner | confirm
         interaction_kind: String,
         /// pending | resolved | rejected | expired
         state: String,
@@ -1639,7 +1639,7 @@ pub enum EventBody {
         /// Initial editable draft text when `allow_edit` is true (e.g. reply/send drafts)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         draft_text: Option<String>,
-        /// Compact display metadata (e.g. claim_owner sender/connector info, task title)
+        /// Compact display metadata (e.g. claim_owner sender/connector info, task title, worktree branch)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         meta: Option<Value>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

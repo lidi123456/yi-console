@@ -809,6 +809,7 @@ export type BotInteractionEvent = {
     | 'spawn_task'
     | 'upgrade_worktree'
     | 'task_decision'
+    | 'task_ready'
     | 'config_change'
     | 'claim_owner'
     | 'confirm'

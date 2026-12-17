@@ -1,5 +1,5 @@
 //! Unified human-in-the-loop Interactions (`reply`, `send`, `tool`, `spawn_task`, `task_decision`,
-//! `config_change`, `confirm`) + scheduled routines.
+//! `task_ready`, `upgrade_worktree`, `config_change`, `claim_owner`, `confirm`) + scheduled routines.
 //!
 //! Interactions sync bidirectionally between Yi Console UI and external interactive connectors
 //! (e.g. Feishu interactive cards), supporting `allow_once`, `allow_always` (auto-saving rules/policy),
@@ -11,7 +11,7 @@ use crate::builtin::APP_INSTANCE;
 use crate::builtin::cron::Cron;
 use crate::config::{BotConfig, PolicyDecision, Routine};
 use crate::store::{
-    EventDisposition, ExternalCardRef, InteractionRow, InteractionState, OutboxRow, RoutineRun, TaskState,
+    EventDisposition, ExternalCardRef, InteractionRow, InteractionState, OutboxRow, RoutineRun, TaskRow, TaskState,
 };
 use crate::ycp::protocol::{
     InteractionOption, InteractionPayload, InteractionResolveParams, OutboxPayload, OutboxTarget,
@@ -134,7 +134,17 @@ impl Engine {
 
     /// Persist a new pending `InteractionRow`, emit a UI notification, and dispatch `confirm` cards
     /// to every external notify channel configured on `c.notify`.
-    pub(super) async fn create_interaction(&self, c: &BotConfig, mut inter: InteractionRow) -> Result<InteractionRow> {
+    pub(super) async fn create_interaction(&self, c: &BotConfig, inter: InteractionRow) -> Result<InteractionRow> {
+        let notify_external = inter.kind != "claim_owner";
+        self.create_interaction_with_notify(c, inter, notify_external).await
+    }
+
+    pub(super) async fn create_interaction_with_notify(
+        &self,
+        c: &BotConfig,
+        mut inter: InteractionRow,
+        notify_external: bool,
+    ) -> Result<InteractionRow> {
         let now = now_ms();
         if inter.id.is_empty() {
             inter.id = short_id("int");
@@ -142,7 +152,7 @@ impl Engine {
         inter.bot_id = c.id.clone();
         inter.state = InteractionState::Pending;
         inter.created_at = now;
-        if inter.expires_at.is_none() {
+        if inter.expires_at.is_none() && inter.kind != "task_ready" {
             inter.expires_at = Some(now + INTERACTION_DEFAULT_HOURS * 3_600_000);
         }
         if inter.options.is_empty() {
@@ -168,48 +178,49 @@ impl Engine {
 
         // Pre-allocate outbox IDs for external notify channels so ack can link externalMessageId back.
         // Security: `claim_owner` is strictly verified in Yi Console App and NEVER sent to external channels.
+        let send_external = notify_external && inter.kind != "claim_owner";
         let mut to_send: Vec<OutboxRow> = vec![];
-        if inter.kind != "claim_owner" {
+        if send_external {
             for target in &c.notify {
-            let ob_id = short_id("ob");
-            let binding_id = self.store.binding(target, &c.id).ok().flatten().map(|b| b.id);
-            if target != APP_INSTANCE {
-                inter.external_refs.push(ExternalCardRef {
+                let ob_id = short_id("ob");
+                let binding_id = self.store.binding(target, &c.id).ok().flatten().map(|b| b.id);
+                if target != APP_INSTANCE {
+                    inter.external_refs.push(ExternalCardRef {
+                        connector_id: target.clone(),
+                        outbox_id: ob_id.clone(),
+                        channel_id: None,
+                        thread_id: None,
+                        external_message_id: None,
+                    });
+                }
+                let payload_inter = InteractionPayload {
+                    interaction_id: inter.id.clone(),
+                    kind: inter.kind.clone(),
+                    title: inter.title.clone(),
+                    summary: inter.summary.clone(),
+                    details: inter.details.clone(),
+                    allow_edit: inter.allow_edit,
+                    allow_always: inter.allow_always,
+                    expires_at: inter.expires_at,
+                    options: inter.options.clone(),
+                };
+                to_send.push(OutboxRow {
+                    id: ob_id,
+                    idempotency_key: format!("confirm:{}:{target}", inter.id),
                     connector_id: target.clone(),
-                    outbox_id: ob_id.clone(),
-                    channel_id: None,
-                    thread_id: None,
-                    external_message_id: None,
+                    bot_id: Some(c.id.clone()),
+                    binding_id,
+                    action: "confirm".into(),
+                    target: OutboxTarget::default(),
+                    payload: OutboxPayload {
+                        text: format!("{}: {}", inter.title, inter.summary),
+                        format: "markdown".into(),
+                        interaction: Some(payload_inter),
+                        attachments: vec![],
+                        meta: json!({ "interactionId": inter.id }),
+                    },
+                    ..Default::default()
                 });
-            }
-            let payload_inter = InteractionPayload {
-                interaction_id: inter.id.clone(),
-                kind: inter.kind.clone(),
-                title: inter.title.clone(),
-                summary: inter.summary.clone(),
-                details: inter.details.clone(),
-                allow_edit: inter.allow_edit,
-                allow_always: inter.allow_always,
-                expires_at: inter.expires_at,
-                options: inter.options.clone(),
-            };
-            to_send.push(OutboxRow {
-                id: ob_id,
-                idempotency_key: format!("confirm:{}:{target}", inter.id),
-                connector_id: target.clone(),
-                bot_id: Some(c.id.clone()),
-                binding_id,
-                action: "confirm".into(),
-                target: OutboxTarget::default(),
-                payload: OutboxPayload {
-                    text: format!("{}: {}", inter.title, inter.summary),
-                    format: "markdown".into(),
-                    interaction: Some(payload_inter),
-                    attachments: vec![],
-                    meta: json!({ "interactionId": inter.id }),
-                },
-                ..Default::default()
-            });
             }
         }
 
@@ -235,21 +246,120 @@ impl Engine {
 
         self.store.save_interaction(&inter)?;
         self.emit_interaction_card(&inter);
-        self.backend.emit_bot_event(json!({
-            "type": "bots.interaction",
-            "botId": c.id,
-            "botName": c.name,
-            "id": inter.id,
-            "kind": inter.kind,
-            "title": inter.title,
-            "summary": truncate(&inter.summary, 240),
-        }));
+        if notify_external || inter.kind == "claim_owner" {
+            self.backend.emit_bot_event(json!({
+                "type": "bots.interaction",
+                "botId": c.id,
+                "botName": c.name,
+                "id": inter.id,
+                "kind": inter.kind,
+                "title": inter.title,
+                "summary": truncate(&inter.summary, 240),
+            }));
+        }
         self.changed();
 
         for row in to_send {
             self.enqueue_outbox(row).await;
         }
         Ok(inter)
+    }
+
+    /// Create an inline `task_ready` acceptance card on the Bot (and linked Task) chat timeline
+    /// when a task finishes and is ready for owner review. Never auto-expires.
+    pub(super) async fn create_task_ready_interaction(
+        &self,
+        c: &BotConfig,
+        t: &TaskRow,
+        summary: &str,
+        details: Option<&str>,
+        notify_external: bool,
+    ) -> Result<InteractionRow> {
+        self.settle_task_ready_interactions(
+            &t.id,
+            "superseded",
+            "system",
+            "Superseded by newer report",
+            Some("Superseded by newer report"),
+        )
+        .await;
+        let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
+        let branch = t
+            .worktree
+            .as_ref()
+            .and_then(|w| w["branch"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let trimmed = summary.trim();
+        let summary_text = if trimmed.is_empty() {
+            "Ready for your review".to_string()
+        } else {
+            truncate(trimmed, 500)
+        };
+        self.create_interaction_with_notify(
+            c,
+            InteractionRow {
+                kind: "task_ready".into(),
+                task_id: Some(t.id.clone()),
+                title: t.title.clone(),
+                summary: summary_text,
+                details: details.map(|d| truncate(d, 1500)),
+                options: vec![InteractionOption {
+                    id: "allow_once".into(),
+                    label: "Mark done".into(),
+                    style: "primary".into(),
+                }],
+                allow_edit: false,
+                allow_always: false,
+                expires_at: None,
+                payload: json!({
+                    "taskId": t.id,
+                    "branch": branch,
+                    "hasWorktree": t.worktree.is_some(),
+                    "mode": t.mode(),
+                }),
+                ..Default::default()
+            },
+            notify_external,
+        )
+        .await
+    }
+
+    /// Settle any pending `task_ready` interactions for `task_id` in place (updating both external
+    /// interactive cards and the inline chat timeline card).
+    pub(super) async fn settle_task_ready_interactions(
+        &self,
+        task_id: &str,
+        decision: &str,
+        resolved_by: &str,
+        status_line: &str,
+        result: Option<&str>,
+    ) {
+        let Ok(pending) = self.store.pending_interactions_for_task(task_id, Some("task_ready")) else {
+            return;
+        };
+        let now = now_ms();
+        for inter in pending {
+            if let Ok(Some(mut claimed)) = self.store.claim_interaction(
+                &inter.id,
+                InteractionState::Resolved,
+                decision,
+                None,
+                None,
+                None,
+                resolved_by,
+                now,
+            ) {
+                if let Some(res) = result {
+                    claimed.result = Some(res.to_string());
+                    let _ = self.store.update_interaction_result(&claimed.id, claimed.result.as_deref());
+                }
+                let latest = self.store.interaction(&claimed.id).unwrap_or(claimed);
+                self.sync_interaction_cards(&latest, status_line).await;
+                self.emit_interaction_card(&latest);
+            }
+        }
     }
 
     /// Create a Yi-Console-only `claim_owner` card when an external DM arrives for a connector
@@ -366,6 +476,12 @@ impl Engine {
             ))
             .into());
         }
+        if existing.kind == "task_ready" && p.decision == "reject" {
+            return Err(AppError::invalid_params(
+                "Task review (`task_ready`) cannot be rejected; use `allow_once` to mark done",
+            )
+            .into());
+        }
 
         let actor_label = p
             .actor
@@ -418,6 +534,12 @@ impl Engine {
             .into());
         }
         let existing = self.store.interaction(id)?;
+        if existing.kind == "task_ready" && decision == "reject" {
+            return Err(AppError::invalid_params(
+                "Task review (`task_ready`) cannot be rejected; use `allow_once` to mark done or reply in Bot chat with feedback",
+            )
+            .into());
+        }
         let effective_edited = if existing.allow_edit { edited_text } else { None };
         let next_state = if decision == "reject" {
             InteractionState::Rejected
@@ -506,10 +628,16 @@ impl Engine {
             .filter(|t| t.bot_id == inter.bot_id)
             .and_then(|t| t.session_id);
 
-        // Carry out the confirmed action
-        let outcome = self
-            .execute_resolved_interaction(&inter, decision, option_id, effective_edited, comment)
-            .await;
+        // Carry out the confirmed action (boxed so deep async chains stay within Windows thread stack limits)
+        let outcome = Box::pin(self.execute_resolved_interaction(
+            &inter,
+            decision,
+            option_id,
+            effective_edited,
+            comment,
+            resolved_by,
+        ))
+        .await;
         let result_str = match outcome {
             Ok(s) => format!("{s}{learned_policy_note}"),
             Err(e) => format!("failed: {e:#}"),
@@ -520,16 +648,19 @@ impl Engine {
         let inter_id = inter.id.clone();
         let inter = self.store.interaction(&inter_id).unwrap_or(inter);
 
-        let badge_text = match (decision, option_id) {
-            ("option", Some(o)) => format!("Confirmed ({o}) by {resolved_by}"),
-            ("allow_always", _) => format!("Always allowed by {resolved_by}"),
+        let badge_text = match (inter.kind.as_str(), decision, option_id) {
+            ("task_ready", _, _) => format!("Marked done by {resolved_by}"),
+            (_, "option", Some(o)) => format!("Confirmed ({o}) by {resolved_by}"),
+            (_, "allow_always", _) => format!("Always allowed by {resolved_by}"),
             _ => format!("Approved by {resolved_by}"),
         };
         self.sync_interaction_cards(&inter, &badge_text).await;
         self.emit_interaction_card_with_fallback(&inter, pre_exec_task_sid.as_deref());
 
-        // Wake the Bot with Review trust (except task_decision on worktree/scratch which resumed the task directly)
-        let wake = !(inter.kind == "task_decision" && inter.payload["mode"].as_str() != Some("repo"));
+        // Wake the Bot with Review trust (except task_ready mark-done, and task_decision on worktree/scratch
+        // which resumed the task directly)
+        let wake = inter.kind != "task_ready"
+            && !(inter.kind == "task_decision" && inter.payload["mode"].as_str() != Some("repo"));
         let edited_info = effective_edited
             .filter(|t| !t.trim().is_empty())
             .map(|t| format!("\nEdited text: {}", truncate(t, 400)))
@@ -597,6 +728,7 @@ impl Engine {
         option_id: Option<&str>,
         edited_text: Option<&str>,
         comment: Option<&str>,
+        resolved_by: &str,
     ) -> Result<String> {
         let p = &inter.payload;
         match inter.kind.as_str() {
@@ -714,6 +846,17 @@ impl Engine {
                 };
                 self.apply_task_answer(tid, &full_answer).await?;
                 Ok(format!("answered task {tid}: {full_answer}"))
+            }
+            "task_ready" => {
+                let tid = inter
+                    .task_id
+                    .as_deref()
+                    .or_else(|| p["taskId"].as_str())
+                    .ok_or_else(|| anyhow!("Missing taskId"))?;
+                let note = format!("Marked done by {resolved_by}");
+                Box::pin(self.mark_task_done_inner(tid, Some(&inter.bot_id), &note, true, resolved_by))
+                    .await?;
+                Ok(format!("marked task {tid} done"))
             }
             "config_change" => {
                 if let Some(patch) = p.get("changes").filter(|v| v.is_object()).cloned() {
@@ -855,6 +998,33 @@ impl Engine {
         }
         if let Some(t) = &task_row {
             meta_obj.insert("taskTitle".into(), json!(t.title));
+            if let Some(br) = t
+                .worktree
+                .as_ref()
+                .and_then(|w| w["branch"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                meta_obj.insert("branch".into(), json!(br));
+            }
+            if t.worktree.is_some() {
+                meta_obj.insert("hasWorktree".into(), json!(true));
+            }
+        }
+        if !meta_obj.contains_key("branch") {
+            if let Some(br) = inter
+                .payload
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                meta_obj.insert("branch".into(), json!(br));
+            }
+        }
+        if !meta_obj.contains_key("hasWorktree") && inter.payload.get("hasWorktree").and_then(Value::as_bool) == Some(true)
+        {
+            meta_obj.insert("hasWorktree".into(), json!(true));
         }
         let meta = if meta_obj.is_empty() {
             None

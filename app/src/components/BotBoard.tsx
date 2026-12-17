@@ -1,9 +1,11 @@
 // Overview board grouped by Bot across all connected hosts, showing pending Interactions first.
 
 import { getT, useLang } from '../i18n';
-import { errorToast, useStore } from '../store';
-import { ACTIVE_TASK, requestBotSuggestionsDrawer, resolveBotAttentionManual, useBots, type BotEntry, type TaskRow } from '../bots';
+import { requestChatScrollToBottom } from '../chatScrollState';
+import { errorToast, navigate, skey, useStore } from '../store';
+import { ACTIVE_TASK, normSrc, requestBotSuggestionsDrawer, resolveBotAttentionManual, useBots, type BotEntry, type TaskRow } from '../bots';
 import {
+  FallbackReadyCard,
   InteractionCard,
   TaskAnsweredBanner,
   TaskQuestionCard,
@@ -13,7 +15,7 @@ import {
   botStateLabel,
   needsYouCount,
   openOn,
-  pendingInteractions,
+  prioritizeBoardPending,
   questionTasks,
   taskDot,
   taskMenu,
@@ -88,7 +90,7 @@ function BoardTask({ task, src }: { task: TaskRow; src: string }) {
 
 function BotCard({ b, src, device }: Row) {
   const dot = botDot(b);
-  const interactions = pendingInteractions(b);
+  const boardPending = prioritizeBoardPending(b, 2);
   const questions = questionTasks(b);
   const answered = answeredWaitingTasks(b);
   const attn = visibleAttention(b);
@@ -120,9 +122,31 @@ function BotCard({ b, src, device }: Row) {
         </button>
       </div>
       {b.state === 'error' && b.error && <div className="bot-card-err small">{b.error}</div>}
-      {interactions.slice(0, 2).map((item) => (
-        <InteractionCard key={item.id} item={item} src={src} compact />
-      ))}
+      {boardPending.shown.map((entry) =>
+        entry.kind === 'interaction' ? (
+          <InteractionCard key={entry.item.id} item={entry.item} src={src} compact />
+        ) : (
+          <FallbackReadyCard key={`ready:${entry.task.id}`} task={entry.task} src={src} compact />
+        ),
+      )}
+      {boardPending.overflow > 0 && (
+        <div className="bot-card-more">
+          <button
+            type="button"
+            className="link-btn small"
+            onClick={() => {
+              if (b.session) {
+                requestChatScrollToBottom(skey(normSrc(src), b.session.sessionId));
+                openOn(src, b.session.host, b.session.sessionId);
+              } else {
+                navigate({ kind: 'bot', botId: b.config.id, src: normSrc(src) });
+              }
+            }}
+          >
+            {t('boardMorePending', { n: boardPending.overflow })}
+          </button>
+        </div>
+      )}
       {questions.map((qt) => (
         <TaskQuestionCard key={qt.id} task={qt} src={src} showTaskLink compact />
       ))}
@@ -142,7 +166,7 @@ function BotCard({ b, src, device }: Row) {
       {[...active, ...ready].map((x) => (
         <BoardTask key={x.id} task={x} src={src} />
       ))}
-      {active.length === 0 && ready.length === 0 && attn.length === 0 && questions.length === 0 && interactions.length === 0 && (
+      {active.length === 0 && ready.length === 0 && attn.length === 0 && questions.length === 0 && boardPending.total === 0 && (
         <div className="muted small">{t('boardIdle')}</div>
       )}
       <div className="bot-card-foot muted small">

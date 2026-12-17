@@ -816,6 +816,7 @@ class TestYcpProtocolContracts(unittest.TestCase):
 
         inter_kinds = schema["$defs"]["InteractionPayload"]["properties"]["kind"]["enum"]
         self.assertIn("send", inter_kinds)
+        self.assertIn("task_ready", inter_kinds)
         self.assertIn("upgrade_worktree", inter_kinds)
 
     def test_manifest_id_pattern_rejects_leading_dash_or_underscore(self):

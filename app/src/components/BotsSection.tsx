@@ -37,6 +37,18 @@ import {
 } from '../bots';
 import { pickNextDefaultBotAvatar, type BotAvatarId } from '../botAvatars';
 import { autoResolvableAttentionIds, isDocumentForeground, shouldAutoResolveBotAttention } from '../botAttention';
+import {
+  answeredWaitingTasks,
+  chatPendingSummary,
+  fallbackReadyTasks,
+  isQuestionTask,
+  needsYouCount,
+  pendingInteractions,
+  prioritizeBoardPending,
+  questionTasks,
+  visibleAttention,
+  type BoardPendingItem,
+} from '../botPending';
 import { AdoptSessionModalHost } from './AdoptSessionModal';
 import { BotAvatar } from './BotAvatar';
 import { BotAvatarModalHost } from './BotAvatarModal';
@@ -55,54 +67,18 @@ import { resolveAgentDisplay, resolveSessionBadge, type SessionInfo, type ToolKi
 
 const t = getT('bots');
 
-/** Pending interactions for a Bot sorted oldest-first */
-export function pendingInteractions(b: BotEntry): InteractionRow[] {
-  return [...(b.interactions ?? [])]
-    .filter((i) => i.state === 'pending')
-    .sort((x, y) => x.createdAt - y.createdAt);
-}
-
-/** Whether a blocked task should render a fallback decision card (skipped if already covered by a pending task_decision Interaction) */
-export function isQuestionTask(task: TaskRow, coveredTaskIds?: Set<string>): boolean {
-  if (coveredTaskIds?.has(task.id)) return false;
-  return (
-    task.state === 'needsYou' &&
-    !task.manual &&
-    task.lastReport?.state === 'blocked' &&
-    !task.spec.pendingBrief &&
-    !task.lastReport?.answered &&
-    !!task.lastReport?.question
-  );
-}
-
-export function questionTasks(b: BotEntry): TaskRow[] {
-  const covered = new Set(
-    pendingInteractions(b)
-      .filter((i) => i.kind === 'task_decision' && i.taskId)
-      .map((i) => i.taskId!),
-  );
-  return b.tasks.filter((task) => isQuestionTask(task, covered));
-}
-
-export function answeredWaitingTasks(b: BotEntry): TaskRow[] {
-  return b.tasks.filter((x) => x.state === 'needsYou' && !x.manual && !!x.lastReport?.answered);
-}
-
-/** Attention items excluding those already represented by an interactive card */
-export function visibleAttention(b: BotEntry) {
-  const covered = new Set([
-    ...questionTasks(b).map((x) => x.id),
-    ...answeredWaitingTasks(b).map((x) => x.id),
-    ...pendingInteractions(b)
-      .filter((i) => i.taskId)
-      .map((i) => i.taskId!),
-  ]);
-  return (b.attention ?? []).filter((a) => !a.taskId || !covered.has(a.taskId));
-}
-
-export function needsYouCount(b: BotEntry) {
-  return visibleAttention(b).length + questionTasks(b).length + pendingInteractions(b).length;
-}
+export {
+  answeredWaitingTasks,
+  chatPendingSummary,
+  fallbackReadyTasks,
+  isQuestionTask,
+  needsYouCount,
+  pendingInteractions,
+  prioritizeBoardPending,
+  questionTasks,
+  visibleAttention,
+  type BoardPendingItem,
+};
 
 export function botDot(b: BotEntry) {
   if (needsYouCount(b) > 0) return 'attn';
@@ -647,6 +623,11 @@ export function InteractionCard({ item, src, compact }: { item: InteractionRow; 
   const [comment, setComment] = useState('');
   const [showDetails, setShowDetails] = useState(false);
   const mountedRef = useRef(true);
+  const linkedTask = useBots((s) => {
+    if (!item.taskId) return null;
+    const bot = s.byHost[normSrc(src)]?.list?.find((b) => b.config.id === item.botId);
+    return bot?.tasks.find((tk) => tk.id === item.taskId) ?? null;
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -687,6 +668,56 @@ export function InteractionCard({ item, src, compact }: { item: InteractionRow; 
 
   const customOpts = (item.options ?? []).filter((o) => !['allow_once', 'allow_always', 'reject'].includes(o.id));
   const hasCustomOpts = customOpts.length > 0;
+  const stackCustomOpts = customOpts.length >= 3 || customOpts.some((o) => o.label.length > 14);
+  const hasDangerOpt = customOpts.some((o) => o.style === 'danger');
+
+  if (item.kind === 'task_ready') {
+    const branch =
+      (typeof item.payload?.branch === 'string' && item.payload.branch.trim()) ||
+      linkedTask?.worktree?.branch ||
+      '';
+    const taskSessionId = linkedTask?.sessionId ?? null;
+    const openDiff = () => {
+      if (!taskSessionId) return;
+      openOn(src, linkedTask?.host ?? 'local', taskSessionId);
+      window.setTimeout(() => showChanges(src, taskSessionId), 120);
+    };
+    return (
+      <div className={`bot-approval bot-interaction bot-ready-card ${compact ? 'compact' : ''}`}>
+        <div className="bot-approval-head">
+          <div className="bot-approval-meta">
+            <span className="pill bot-task-ready">{t('stateReady')}</span>
+            {branch && <span className="muted small mono bot-ready-branch truncate">{branch}</span>}
+          </div>
+          {taskSessionId ? (
+            <button
+              type="button"
+              className="link-btn bot-approval-heading"
+              title={item.title}
+              onClick={() => openOn(src, linkedTask?.host ?? 'local', taskSessionId)}
+            >
+              {item.title}
+            </button>
+          ) : (
+            <div className="bot-approval-heading" title={item.title}>
+              {item.title}
+            </div>
+          )}
+        </div>
+        {item.summary && <div className="bot-approval-text">{item.summary}</div>}
+        <div className="bot-approval-actions">
+          {taskSessionId && (
+            <button type="button" className="btn small" disabled={busy} onClick={openDiff}>
+              <Icon name="diff" size={12} /> {t('viewDiff')}
+            </button>
+          )}
+          <button type="button" className="btn small primary" disabled={busy} onClick={() => resolve('allow_once')}>
+            <Icon name="check" size={12} /> {t('markDone')}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (item.kind === 'claim_owner') {
     const connId = typeof item.payload?.connectorId === 'string' ? item.payload.connectorId : '';
@@ -698,22 +729,22 @@ export function InteractionCard({ item, src, compact }: { item: InteractionRow; 
     return (
       <div className={`bot-approval bot-interaction bot-claim-card ${compact ? 'compact' : ''}`}>
         <div className="bot-approval-head">
-          <ConnectorAppIcon iconKey={normalizeIconKey(connId || 'feishu')} size="xs" />
-          <span className="pill bot-claim-pill">{t('interKindClaimOwner')}</span>
-          <span className="bot-approval-title truncate">{t('claimOwnerTitle', { sender: who })}</span>
-          <span className="bot-bar-fill" />
-          {item.expiresAt && (
-            <span className="bot-approval-time" title={fmtTime(item.createdAt)}>
-              {expiresLabel(item.expiresAt)}
-            </span>
-          )}
+          <div className="bot-approval-meta">
+            <ConnectorAppIcon iconKey={normalizeIconKey(connId || 'feishu')} size="xs" />
+            <span className="pill bot-claim-pill">{t('interKindClaimOwner')}</span>
+            {item.expiresAt && (
+              <span className="bot-approval-time" title={fmtTime(item.createdAt)}>
+                {expiresLabel(item.expiresAt)}
+              </span>
+            )}
+          </div>
+          <div className="bot-approval-heading">{t('claimOwnerTitle', { sender: who })}</div>
         </div>
         <div className="bot-approval-text">{sampleLine}</div>
         <div className="muted small">
           {t('claimOwnerHint', { sender: who })}
         </div>
-        <div className="bot-approval-actions wrap">
-          <span className="bot-bar-fill" />
+        <div className="bot-approval-actions">
           <button type="button" className="btn small" disabled={busy} onClick={() => resolve('reject')}>
             {t('claimOwnerNotMe')}
           </button>
@@ -728,17 +759,20 @@ export function InteractionCard({ item, src, compact }: { item: InteractionRow; 
   return (
     <div className={`bot-approval bot-interaction ${compact ? 'compact' : ''}`}>
       <div className="bot-approval-head">
-        <span className="bot-approval-icon">
-          <Icon name={interactionIcon(item.kind)} size={13} />
-        </span>
-        <span className="pill">{interactionKindLabel(item.kind)}</span>
-        <span className="bot-approval-title truncate">{item.title}</span>
-        <span className="bot-bar-fill" />
-        {item.expiresAt && (
-          <span className="bot-approval-time" title={fmtTime(item.createdAt)}>
-            {expiresLabel(item.expiresAt)}
+        <div className="bot-approval-meta">
+          <span className="bot-approval-icon">
+            <Icon name={interactionIcon(item.kind)} size={13} />
           </span>
-        )}
+          <span className="pill">{interactionKindLabel(item.kind)}</span>
+          {item.expiresAt && (
+            <span className="bot-approval-time" title={fmtTime(item.createdAt)}>
+              {expiresLabel(item.expiresAt)}
+            </span>
+          )}
+        </div>
+        <div className="bot-approval-heading" title={item.title}>
+          {item.title}
+        </div>
       </div>
 
       {editing ? (
@@ -773,60 +807,135 @@ export function InteractionCard({ item, src, compact }: { item: InteractionRow; 
         />
       )}
 
-      <div className="bot-approval-actions wrap">
-        {item.allowEdit && !editing && (
-          <button className="btn small ghost" type="button" disabled={busy} onClick={() => setEditing(true)}>
-            <Icon name="edit" size={13} /> {t('edit')}
-          </button>
-        )}
-        {editing && (
-          <button className="btn small ghost" type="button" disabled={busy} onClick={() => setEditing(false)}>
-            {t('cancelEdit')}
-          </button>
-        )}
-        <span className="bot-bar-fill" />
-        {hasCustomOpts && !editing ? (
-          <>
+      {hasCustomOpts && !editing ? (
+        <>
+          <div className={`bot-approval-options${stackCustomOpts ? ' is-stacked' : ''}`}>
             {customOpts.map((opt) => (
               <button
                 key={opt.id}
                 type="button"
-                className={`btn small ${opt.style === 'primary' ? 'primary' : opt.style === 'danger' ? 'danger' : ''}`}
+                className={`btn small ${opt.style === 'primary' ? 'primary' : opt.style === 'danger' ? 'danger-soft' : ''}`}
                 disabled={busy}
                 onClick={() => resolve('option', opt.id)}
               >
                 {opt.label}
               </button>
             ))}
-            <button type="button" className="btn small" disabled={busy} onClick={() => resolve('reject')}>
-              {t('reject')}
-            </button>
-          </>
-        ) : (
-          <>
-            <button type="button" className="btn small" disabled={busy} onClick={() => resolve('reject')}>
-              {t('reject')}
-            </button>
-            {item.allowAlways && !hasCustomOpts && (
-              <button
-                type="button"
-                className="btn small"
-                disabled={busy || (editing && !editedText.trim())}
-                onClick={() => resolve('allow_always')}
-              >
-                {t('allowAlways')}
+          </div>
+          <div className="bot-approval-actions is-secondary">
+            {item.allowEdit && (
+              <button className="btn small ghost bot-approval-edit-btn" type="button" disabled={busy} onClick={() => setEditing(true)}>
+                <Icon name="edit" size={13} /> {t('edit')}
               </button>
             )}
+            <button type="button" className={`btn small${hasDangerOpt ? ' ghost' : ''}`} disabled={busy} onClick={() => resolve('reject')}>
+              {t('reject')}
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="bot-approval-actions">
+          {item.allowEdit && !editing && (
+            <button className="btn small ghost bot-approval-edit-btn" type="button" disabled={busy} onClick={() => setEditing(true)}>
+              <Icon name="edit" size={13} /> {t('edit')}
+            </button>
+          )}
+          {editing && (
+            <button className="btn small ghost bot-approval-edit-btn" type="button" disabled={busy} onClick={() => setEditing(false)}>
+              {t('cancelEdit')}
+            </button>
+          )}
+          <button type="button" className="btn small" disabled={busy} onClick={() => resolve('reject')}>
+            {t('reject')}
+          </button>
+          {item.allowAlways && !hasCustomOpts && (
             <button
               type="button"
-              className="btn small primary"
+              className="btn small"
               disabled={busy || (editing && !editedText.trim())}
-              onClick={() => resolve(hasCustomOpts ? 'reply' : 'allow_once')}
+              onClick={() => resolve('allow_always')}
             >
-              {editing ? (hasCustomOpts ? t('answerSubmit') : t('approveEdited')) : t('approveOnce')}
+              {t('allowAlways')}
             </button>
-          </>
+          )}
+          <button
+            type="button"
+            className="btn small primary"
+            disabled={busy || (editing && !editedText.trim())}
+            onClick={() => resolve(hasCustomOpts ? 'reply' : 'allow_once')}
+          >
+            {editing ? (hasCustomOpts ? t('answerSubmit') : t('approveEdited')) : t('approveOnce')}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Compact ready-for-review fallback card for BotBoard when an older daemon / pre-upgrade task has no `task_ready` Interaction. */
+export function FallbackReadyCard({ task, src, compact }: { task: TaskRow; src: string; compact?: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const branch = task.worktree?.branch ?? '';
+  const taskSessionId = task.sessionId ?? null;
+  const summary = task.lastReport?.reviewNote?.trim() || task.lastReport?.summary?.trim() || t('taskReadyDefaultSummary');
+  const openDiff = () => {
+    if (!taskSessionId) return;
+    openOn(src, task.host, taskSessionId);
+    window.setTimeout(() => showChanges(src, taskSessionId), 120);
+  };
+  const markDone = async () => {
+    setBusy(true);
+    try {
+      await botCall('tasks.markDone', { id: task.id }, src);
+      void refreshBots(src);
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  return (
+    <div className={`bot-approval bot-interaction bot-ready-card ${compact ? 'compact' : ''}`}>
+      <div className="bot-approval-head">
+        <div className="bot-approval-meta">
+          <span className="pill bot-task-ready">{t('stateReady')}</span>
+          {branch && <span className="muted small mono bot-ready-branch truncate">{branch}</span>}
+        </div>
+        {taskSessionId ? (
+          <button
+            type="button"
+            className="link-btn bot-approval-heading"
+            title={task.title}
+            onClick={() => openOn(src, task.host, taskSessionId)}
+          >
+            {task.title}
+          </button>
+        ) : (
+          <div className="bot-approval-heading" title={task.title}>
+            {task.title}
+          </div>
         )}
+      </div>
+      {summary && <div className="bot-approval-text">{summary}</div>}
+      <div className="bot-approval-actions">
+        {taskSessionId && (
+          <button type="button" className="btn small" disabled={busy} onClick={openDiff}>
+            <Icon name="diff" size={12} /> {t('viewDiff')}
+          </button>
+        )}
+        <button type="button" className="btn small primary" disabled={busy} onClick={() => void markDone()}>
+          <Icon name="check" size={12} /> {t('markDone')}
+        </button>
       </div>
     </div>
   );

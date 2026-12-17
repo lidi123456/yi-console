@@ -246,7 +246,7 @@ export interface InteractionRow {
   botId: string;
   taskId?: string | null;
   eventId?: string | null;
-  kind: 'reply' | 'send' | 'tool' | 'spawn_task' | 'task_decision' | 'config_change' | 'claim_owner' | 'confirm' | string;
+  kind: 'reply' | 'send' | 'tool' | 'spawn_task' | 'task_decision' | 'task_ready' | 'upgrade_worktree' | 'config_change' | 'claim_owner' | 'confirm' | string;
   state: 'pending' | 'resolved' | 'rejected' | 'expired' | string;
   title: string;
   summary: string;

@@ -4075,3 +4075,657 @@ async fn bot_avatar_persists_on_create_and_updates_without_restarting_session() 
     let app_err = err.downcast_ref::<yi_proto::AppError>().expect("expected AppError");
     assert_eq!(app_err.key(), Some("bots.avatarInvalid"));
 }
+
+#[tokio::test]
+async fn task_ready_report_emits_inline_chat_card_without_duplicate_attention_and_settles_on_resolve() {
+    let (engine, backend) = make_engine();
+    let (bot, bot_sid) = create_bot(&engine, "ReviewBot", json!({})).await;
+
+    let task_sid = "sess_task_ready_1".to_string();
+    let task_id = "task_ready_1".to_string();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: task_id.clone(),
+                bot_id: bot.id.clone(),
+                title: "Add Devin AI Agent".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/demo-wt".into(),
+                workspace: "/tmp/demo".into(),
+                worktree: Some(json!({
+                    "path": "/tmp/demo-wt",
+                    "branch": "feat/add-devin-agent",
+                    "repo": "/tmp/demo"
+                })),
+                session_id: Some(task_sid.clone()),
+                spec: json!({ "mode": "worktree" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+
+    // Task reports ready: emits inline `task_ready` BotInteraction (no expires_at, no duplicate attention)
+    let rep = engine
+        .mcp_call(
+            &task_sid,
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({
+                "action": "report",
+                "args": {
+                    "state": "ready",
+                    "summary": "All 994 Rust and 475 UI tests passed.",
+                    "details": "Playwright E2E green with screenshots."
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let rep_txt = rep["content"][0]["text"].as_str().unwrap_or("");
+    let rep_parsed: Value = serde_json::from_str(rep_txt).expect("valid task report JSON");
+    assert_eq!(rep_parsed["state"].as_str(), Some("ready"), "unexpected response: {rep_txt}");
+
+    let pending = engine
+        .store
+        .pending_interactions_for_task(&task_id, Some("task_ready"))
+        .unwrap();
+    assert_eq!(pending.len(), 1, "must create exactly one pending task_ready interaction");
+    let inter = &pending[0];
+    assert_eq!(inter.kind, "task_ready");
+    assert_eq!(inter.title, "Add Devin AI Agent");
+    assert_eq!(inter.expires_at, None, "task_ready must never auto-expire");
+    assert_eq!(inter.payload["branch"].as_str(), Some("feat/add-devin-agent"));
+    assert_eq!(inter.payload["hasWorktree"].as_bool(), Some(true));
+    assert!(
+        engine.store.attention(Some(&bot.id)).unwrap().is_empty(),
+        "ready report must not duplicate a legacy attention row"
+    );
+
+    // Tick must NOT expire task_ready
+    engine.tick().await;
+    assert_eq!(
+        engine.store.interaction(&inter.id).unwrap().state,
+        InteractionState::Pending
+    );
+
+    // Emitted pending BotInteraction to both Bot and Task sessions with worktree branch metadata
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        for target_sid in [&bot_sid, &task_sid] {
+            assert!(
+                emitted.iter().any(|(s, b)| {
+                    s == target_sid
+                        && matches!(
+                            b,
+                            yi_proto::EventBody::BotInteraction {
+                                interaction_id,
+                                interaction_kind,
+                                state,
+                                expires_at: None,
+                                meta: Some(m),
+                                ..
+                            } if interaction_id == &inter.id
+                                && interaction_kind == "task_ready"
+                                && state == "pending"
+                                && m["branch"].as_str() == Some("feat/add-devin-agent")
+                                && m["hasWorktree"].as_bool() == Some(true)
+                        )
+                }),
+                "pending task_ready card must be emitted to {target_sid}"
+            );
+        }
+    }
+
+    // Resolving via interactions.resolve marks task Done, settles both sessions, and does NOT wake Bot LLM
+    let sends_before = backend.calls("session.send").len();
+    let resolved = engine
+        .resolve_interaction(&inter.id, "allow_once", None, None, None, "owner (app)")
+        .await
+        .unwrap();
+    assert_eq!(resolved.state, InteractionState::Resolved);
+    assert_eq!(engine.store.task(&task_id).unwrap().state, TaskState::Done);
+    assert_eq!(
+        backend.calls("session.send").len(),
+        sends_before,
+        "marking task_ready done must not wake Bot LLM"
+    );
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        for target_sid in [&bot_sid, &task_sid] {
+            assert!(
+                emitted.iter().any(|(s, b)| {
+                    s == target_sid
+                        && matches!(
+                            b,
+                            yi_proto::EventBody::BotInteraction {
+                                interaction_id,
+                                interaction_kind,
+                                state,
+                                decision,
+                                ..
+                            } if interaction_id == &inter.id
+                                && interaction_kind == "task_ready"
+                                && state == "resolved"
+                                && decision.as_deref() == Some("allow_once")
+                        )
+                }),
+                "resolved task_ready receipt must be emitted to {target_sid}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_ready_interactions_settle_across_mark_done_reopen_stop_and_notify_false() {
+    let (engine, backend) = make_engine();
+    let (bot, bot_sid) = create_bot(&engine, "LifecycleBot", json!({})).await;
+
+    // 1. tasks.markDone settles pending task_ready interaction + clears any legacy attention
+    let tid1 = "task_ready_markdone".to_string();
+    let tsid1 = "sess_ready_markdone".to_string();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: tid1.clone(),
+                bot_id: bot.id.clone(),
+                title: "Refactor parser".into(),
+                state: TaskState::Reviewing,
+                host: "local".into(),
+                cwd: "/tmp/demo".into(),
+                session_id: Some(tsid1.clone()),
+                spec: json!({ "mode": "repo" }),
+                last_report: Some(json!({ "state": "ready", "summary": "Parser refactored" })),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    // promote_reviewing_to_ready with notify=false emits inline chat card without bots.interaction popup
+    backend.events.lock().unwrap().clear();
+    engine
+        .promote_reviewing_to_ready(&tid1, false, Some("Quietly ready"))
+        .await
+        .unwrap();
+    assert!(
+        !backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"].as_str() == Some("bots.interaction")),
+        "notify=false must not emit external bots.interaction alert"
+    );
+    let inter1 = engine
+        .store
+        .pending_interactions_for_task(&tid1, Some("task_ready"))
+        .unwrap()
+        .pop()
+        .expect("task_ready interaction created");
+    assert_eq!(inter1.summary, "Quietly ready");
+
+    engine
+        .command(yi_proto::methods::TASKS_MARK_DONE, json!({ "id": tid1 }))
+        .await
+        .unwrap();
+    let settled1 = engine.store.interaction(&inter1.id).unwrap();
+    assert_eq!(settled1.state, InteractionState::Resolved);
+    assert_eq!(settled1.decision.as_deref(), Some("allow_once"));
+    assert_eq!(engine.store.task(&tid1).unwrap().state, TaskState::Done);
+
+    // 2. Reopening via send_to_task settles pending task_ready as superseded
+    let tid2 = "task_ready_reopen".to_string();
+    let tsid2 = "sess_ready_reopen".to_string();
+    let mut t2 = crate::store::TaskRow {
+        id: tid2.clone(),
+        bot_id: bot.id.clone(),
+        title: "Polish styles".into(),
+        state: TaskState::Ready,
+        host: "local".into(),
+        cwd: "/tmp/demo".into(),
+        session_id: Some(tsid2.clone()),
+        spec: json!({ "mode": "repo" }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.spawn(&t2, &[], None).unwrap();
+    let inter2 = engine
+        .create_task_ready_interaction(&bot, &t2, "Done polishing", None, true)
+        .await
+        .unwrap();
+    engine.send_to_task(&mut t2, "Adjust dark border contrast".into()).await.unwrap();
+    let settled2 = engine.store.interaction(&inter2.id).unwrap();
+    assert_eq!(settled2.state, InteractionState::Resolved);
+    assert_eq!(settled2.decision.as_deref(), Some("superseded"));
+    assert_eq!(engine.store.task(&tid2).unwrap().state, TaskState::Working);
+
+    // 3. Stopping a ready task settles pending task_ready as superseded and emits receipt to Bot session
+    let tid3 = "task_ready_stop".to_string();
+    let t3 = crate::store::TaskRow {
+        id: tid3.clone(),
+        bot_id: bot.id.clone(),
+        title: "Draft docs".into(),
+        state: TaskState::Ready,
+        host: "local".into(),
+        cwd: "/tmp/demo".into(),
+        session_id: Some("sess_ready_stop".into()),
+        spec: json!({ "mode": "scratch" }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.spawn(&t3, &[], None).unwrap();
+    let inter3 = engine
+        .create_task_ready_interaction(&bot, &t3, "Draft ready", None, true)
+        .await
+        .unwrap();
+    engine.stop_task(&tid3, None).await.unwrap();
+    let settled3 = engine.store.interaction(&inter3.id).unwrap();
+    assert_eq!(settled3.state, InteractionState::Resolved);
+    assert_eq!(settled3.decision.as_deref(), Some("superseded"));
+    assert!(
+        backend.session_events.lock().unwrap().iter().any(|(s, b)| {
+            s == &bot_sid
+                && matches!(
+                    b,
+                    yi_proto::EventBody::BotInteraction {
+                        interaction_id,
+                        state,
+                        decision,
+                        ..
+                    } if interaction_id == &inter3.id
+                        && state == "resolved"
+                        && decision.as_deref() == Some("superseded")
+                )
+        }),
+        "stopping a ready task must emit superseded receipt to Bot session"
+    );
+}
+
+#[tokio::test]
+async fn task_ready_review_hardening_guards() {
+    let (engine, backend) = make_engine();
+    let (bot, bot_sid) = create_bot(&engine, "GuardBot", json!({})).await;
+
+    // 1. [ri-0] Releasing an adopted Ready task delivers the settled receipt (with branch) to BOTH Bot and released session
+    let rel_tid = "tsk_rel_ready".to_string();
+    let rel_sid = "sess_rel_ready".to_string();
+    let rel_task = crate::store::TaskRow {
+        id: rel_tid.clone(),
+        bot_id: bot.id.clone(),
+        title: "Adopted feature".into(),
+        state: TaskState::Ready,
+        host: "local".into(),
+        cwd: "/tmp/wt-rel".into(),
+        workspace: "/tmp/repo".into(),
+        worktree: Some(json!({ "path": "/tmp/wt-rel", "branch": "feat/adopted-ready", "repo": "/tmp/repo" })),
+        session_id: Some(rel_sid.clone()),
+        spec: json!({ "adopted": true, "mode": "worktree" }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.spawn(&rel_task, &[], None).unwrap();
+    let rel_inter = engine
+        .create_task_ready_interaction(&bot, &rel_task, "Adopted work ready", None, true)
+        .await
+        .unwrap();
+    backend.session_events.lock().unwrap().clear();
+    engine
+        .command(yi_proto::methods::BOTS_RELEASE_SESSION, json!({ "taskId": rel_tid }))
+        .await
+        .unwrap();
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        for target_sid in [&bot_sid, &rel_sid] {
+            assert!(
+                emitted.iter().any(|(s, b)| {
+                    s == target_sid
+                        && matches!(
+                            b,
+                            yi_proto::EventBody::BotInteraction {
+                                interaction_id,
+                                state,
+                                decision,
+                                meta: Some(m),
+                                ..
+                            } if interaction_id == &rel_inter.id
+                                && state == "resolved"
+                                && decision.as_deref() == Some("superseded")
+                                && m["branch"].as_str() == Some("feat/adopted-ready")
+                        )
+                }),
+                "releaseSession must emit settled task_ready card with branch metadata to {target_sid}"
+            );
+        }
+    }
+
+    // 2. [ri-1] Ready task reporting `failed`, `blocked`, `dropped`, or re-entering `reviewing` settles prior `task_ready` card
+    for (idx, next_report_state) in ["failed", "blocked", "dropped"].iter().enumerate() {
+        let tid = format!("tsk_leave_{idx}");
+        let sid = format!("sess_leave_{idx}");
+        let row = crate::store::TaskRow {
+            id: tid.clone(),
+            bot_id: bot.id.clone(),
+            title: format!("Leave ready via {next_report_state}"),
+            state: TaskState::Ready,
+            host: "local".into(),
+            cwd: "/tmp/repo".into(),
+            session_id: Some(sid.clone()),
+            spec: json!({ "mode": "repo" }),
+            created_at: now_ms(),
+            ..Default::default()
+        };
+        engine.store.spawn(&row, &[], None).unwrap();
+        let old_ready = engine
+            .create_task_ready_interaction(&bot, &row, "Previously ready", None, false)
+            .await
+            .unwrap();
+        let mut report_args = json!({ "state": next_report_state, "summary": "State changed" });
+        if *next_report_state == "blocked" {
+            report_args["question"] = json!("Need your choice?");
+        }
+        let _ = engine
+            .mcp_call(
+                &sid,
+                crate::tools::TASK_SERVER,
+                "task_call",
+                json!({ "action": "report", "args": report_args }),
+            )
+            .await
+            .unwrap();
+        let settled = engine.store.interaction(&old_ready.id).unwrap();
+        assert_eq!(
+            settled.state,
+            InteractionState::Resolved,
+            "report({next_report_state}) must settle prior task_ready card"
+        );
+        assert_eq!(settled.decision.as_deref(), Some("superseded"));
+        assert!(
+            engine
+                .store
+                .pending_interactions_for_task(&tid, Some("task_ready"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // Re-entering SOP reviewing from Ready also settles prior task_ready card
+    engine
+        .save_mut_with(&bot.id, "user", false, |c| {
+            c.sops.push(crate::config::Sop {
+                id: "sop_code".into(),
+                name: "Code SOP".into(),
+                enabled: true,
+                when: "code".into(),
+                how: "test".into(),
+                delivery: "all green".into(),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let cfg_with_sop = engine.store.bot(&bot.id).unwrap().config;
+    let sop_tid = "tsk_sop_rereview".to_string();
+    let sop_sid = "sess_sop_rereview".to_string();
+    let sop_row = crate::store::TaskRow {
+        id: sop_tid.clone(),
+        bot_id: bot.id.clone(),
+        title: "SOP task".into(),
+        state: TaskState::Ready,
+        host: "local".into(),
+        cwd: "/tmp/repo".into(),
+        session_id: Some(sop_sid.clone()),
+        spec: json!({ "mode": "repo", "sop": "sop_code", "reviewCount": 0 }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.spawn(&sop_row, &[], None).unwrap();
+    let sop_old_ready = engine
+        .create_task_ready_interaction(&cfg_with_sop, &sop_row, "Ready v1", None, false)
+        .await
+        .unwrap();
+    let _ = engine
+        .mcp_call(
+            &sop_sid,
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "report", "args": { "state": "ready", "summary": "Ready v2" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(engine.store.task(&sop_tid).unwrap().state, TaskState::Reviewing);
+    assert_eq!(
+        engine.store.interaction(&sop_old_ready.id).unwrap().decision.as_deref(),
+        Some("superseded")
+    );
+
+    // 3. [ri-2] Rejecting `task_ready` is refused via both resolve_interaction and ycp_resolve_interaction
+    let rej_tid = "tsk_no_reject".to_string();
+    let rej_row = crate::store::TaskRow {
+        id: rej_tid.clone(),
+        bot_id: bot.id.clone(),
+        title: "Cannot reject".into(),
+        state: TaskState::Ready,
+        host: "local".into(),
+        cwd: "/tmp/repo".into(),
+        session_id: Some("sess_no_reject".into()),
+        spec: json!({ "mode": "repo" }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.spawn(&rej_row, &[], None).unwrap();
+    let rej_inter = engine
+        .create_task_ready_interaction(&cfg_with_sop, &rej_row, "Ready", None, false)
+        .await
+        .unwrap();
+    let rej_err = engine
+        .resolve_interaction(&rej_inter.id, "reject", None, None, None, "owner (app)")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rej_err.downcast_ref::<yi_proto::AppError>().map(|e| e.code),
+        Some(yi_proto::error_codes::INVALID_PARAMS)
+    );
+    assert_eq!(engine.store.interaction(&rej_inter.id).unwrap().state, InteractionState::Pending);
+    assert_eq!(engine.store.task(&rej_tid).unwrap().state, TaskState::Ready);
+
+    // Also test external connector `ycp_resolve_interaction` rejects `decision = "reject"` on `task_ready`
+    engine
+        .save_mut_with(&bot.id, "user", false, |c| {
+            c.owners.push(crate::config::OwnerIdentity {
+                connector_id: "ext_test".into(),
+                ids: vec!["ou_owner".into()],
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    engine
+        .store
+        .replace_connector_bindings(
+            "ext_test",
+            &[crate::store::ConnectorBindingRow {
+                id: "bnd_test".into(),
+                connector_id: "ext_test".into(),
+                bot_id: bot.id.clone(),
+                enabled: true,
+                scopes: vec!["interactions:resolve".into()],
+                meta: json!({}),
+                created_at: now_ms(),
+            }],
+        )
+        .unwrap();
+    let ycp_err = engine
+        .ycp_resolve_interaction(
+            "ext_test",
+            crate::ycp::protocol::InteractionResolveParams {
+                interaction_id: rej_inter.id.clone(),
+                bot_id: bot.id.clone(),
+                idempotency_key: None,
+                decision: "reject".into(),
+                option_id: None,
+                edited_text: None,
+                comment: None,
+                actor: crate::ycp::protocol::Sender {
+                    id: "ou_owner".into(),
+                    name: Some("Owner".into()),
+                    role: "owner".into(),
+                    meta: json!({}),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ycp_err.downcast_ref::<yi_proto::AppError>().map(|e| e.code),
+        Some(yi_proto::error_codes::INVALID_PARAMS)
+    );
+    assert_eq!(engine.store.interaction(&rej_inter.id).unwrap().state, InteractionState::Pending);
+
+    // 4. [ri-4] Today's funnel counts exclude `task_ready` & `claim_owner` from `pending` and `autoDone`
+    // Clean any other interactions on a dedicated bot for exact funnel math verification
+    let (fbot, _) = create_bot(&engine, "FunnelBot", json!({})).await;
+    let ftask = crate::store::TaskRow {
+        id: "tsk_funnel".into(),
+        bot_id: fbot.id.clone(),
+        title: "Funnel ready".into(),
+        state: TaskState::Ready,
+        host: "local".into(),
+        cwd: "/tmp/repo".into(),
+        spec: json!({ "mode": "repo" }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.spawn(&ftask, &[], None).unwrap();
+    let _ = engine
+        .create_task_ready_interaction(&fbot, &ftask, "Ready", None, false)
+        .await
+        .unwrap();
+    let _ = engine
+        .create_interaction(
+            &fbot,
+            crate::store::InteractionRow {
+                kind: "claim_owner".into(),
+                title: "Claim".into(),
+                summary: "Claim".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Seed 2 routed inbound events today
+    for eid in ["ev_f1", "ev_f2"] {
+        engine
+            .store
+            .add_event_with_inbox(
+                &EventRow {
+                    id: eid.into(),
+                    connector_id: "ext_test".into(),
+                    bot_id: fbot.id.clone(),
+                    event_key: eid.into(),
+                    event_type: "im.message.created".into(),
+                    thread: "th_1".into(),
+                    sender: "u1".into(),
+                    sender_name: "Alice".into(),
+                    sender_role: "user".into(),
+                    addressed: true,
+                    text: "hi".into(),
+                    at: now_ms(),
+                    disposition: EventDisposition::Delivered,
+                    ..Default::default()
+                },
+                None,
+                now_ms(),
+            )
+            .unwrap();
+    }
+    let funnel = engine
+        .command(yi_proto::methods::BOTS_FUNNEL, json!({ "id": fbot.id, "limit": 10 }))
+        .await
+        .unwrap();
+    assert_eq!(funnel["counts"]["routed"], 2);
+    assert_eq!(funnel["counts"]["pending"], 0, "task_ready and claim_owner must not count as funnel pending");
+    assert_eq!(funnel["counts"]["autoDone"], 2, "autoDone must not be reduced by task_ready or claim_owner");
+
+    let listed = engine.command(yi_proto::methods::BOTS_LIST, json!({})).await.unwrap();
+    let fentry = listed["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["config"]["id"].as_str() == Some(fbot.id.as_str()))
+        .unwrap();
+    assert_eq!(fentry["funnelToday"]["pending"], 0);
+    assert_eq!(fentry["funnelToday"]["autoDone"], 2);
+
+    // 5. [ri-5] Resolving `task_ready` settles any extra concurrent pending `task_ready` rows and is idempotent on journal
+    let dup_tid = "tsk_dup_ready".to_string();
+    let dup_row = crate::store::TaskRow {
+        id: dup_tid.clone(),
+        bot_id: fbot.id.clone(),
+        title: "Dup ready".into(),
+        state: TaskState::Ready,
+        host: "local".into(),
+        cwd: "/tmp/repo".into(),
+        spec: json!({ "mode": "repo" }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.spawn(&dup_row, &[], None).unwrap();
+    let dup_i1 = engine
+        .create_task_ready_interaction(&fbot, &dup_row, "Ready 1", None, false)
+        .await
+        .unwrap();
+    // Simulate a second concurrent pending `task_ready` row persisted for the same task
+    let dup_i2 = crate::store::InteractionRow {
+        id: "int_dup_2".into(),
+        bot_id: fbot.id.clone(),
+        task_id: Some(dup_tid.clone()),
+        kind: "task_ready".into(),
+        state: InteractionState::Pending,
+        title: dup_row.title.clone(),
+        summary: "Ready 2".into(),
+        payload: json!({ "taskId": dup_tid }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.save_interaction(&dup_i2).unwrap();
+
+    engine
+        .resolve_interaction(&dup_i1.id, "allow_once", None, None, None, "owner (app)")
+        .await
+        .unwrap();
+    assert_eq!(engine.store.task(&dup_tid).unwrap().state, TaskState::Done);
+    assert_eq!(
+        engine.store.interaction(&dup_i2.id).unwrap().state,
+        InteractionState::Resolved,
+        "concurrent sibling task_ready interaction must also be settled"
+    );
+    // Calling tasks.markDone again on an already-Done task must not append a duplicate journal entry
+    let journal_dir = crate::memory_files::bot_home_dir(&backend.data_dir(), &fbot)
+        .join("memory")
+        .join("journal");
+    let count_entries = || {
+        std::fs::read_dir(&journal_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .map(|s| s.matches("Dup ready").count())
+            .sum::<usize>()
+    };
+    let before = count_entries();
+    assert_eq!(before, 1);
+    engine
+        .command(yi_proto::methods::TASKS_MARK_DONE, json!({ "id": dup_tid }))
+        .await
+        .unwrap();
+    assert_eq!(count_entries(), before, "idempotent markDone must not duplicate journal entries");
+}

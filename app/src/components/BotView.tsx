@@ -38,15 +38,14 @@ import {
   answeredWaitingTasks,
   botMenu,
   botStateLabel,
+  chatPendingSummary,
   deleteBotWithConfirm,
   openOn,
-  pendingInteractions,
   questionTasks,
   visibleAttention,
 } from './BotsSection';
 import { EventLine, fmtTime, PromptDiff, StatsCard } from './BotActivity';
 import { askConfirm, openMenu } from './Overlay';
-import { showChanges } from './SessionActions';
 import { Icon } from './Icon';
 import { BotAvatar } from './BotAvatar';
 
@@ -910,18 +909,20 @@ export function BotView({ botId }: { botId: string }) {
     [t('promptDelivery'), c.prompt.delivery],
   ];
 
-  const interactions = entry ? pendingInteractions(entry) : [];
+  const chatPending = entry ? chatPendingSummary(entry) : null;
+  const chatPendingCount = chatPending?.total ?? 0;
+  const chatPendingText =
+    chatPending && chatPending.total > 0
+      ? chatPending.approvals === 0
+        ? t('pendingReviewsBanner', { n: chatPending.reviews })
+        : chatPending.reviews === 0
+          ? t('pendingApprovalsBanner', { n: chatPending.approvals })
+          : t('pendingChatActionsBanner', { n: chatPending.total })
+      : '';
   const questions = entry ? questionTasks(entry) : [];
   const answered = entry ? answeredWaitingTasks(entry) : [];
   const attn = entry ? visibleAttention(entry) : [];
-  const readyTasks = entry ? entry.tasks.filter((x) => x.state === 'ready') : [];
-  const otherNeedsTotal = questions.length + readyTasks.length + attn.length;
-
-  const openTaskDiff = (task: { host: string; sessionId?: string | null }) => {
-    if (!task.sessionId) return;
-    openOn(src, task.host, task.sessionId);
-    window.setTimeout(() => showChanges(src, task.sessionId!), 120);
-  };
+  const otherNeedsTotal = questions.length + attn.length;
 
   const baseVisible = showBasePrompt || sops.length === 0;
 
@@ -974,13 +975,11 @@ export function BotView({ botId }: { botId: string }) {
       </p>
       {entry?.error && <div className="card bot-error">{entry.error}</div>}
 
-      {/* Lightweight 1-line notice redirecting pending approvals to Bot chat cards */}
-      {entry && interactions.length > 0 && (
+      {/* Lightweight 1-line notice redirecting pending approvals & task reviews to Bot chat cards */}
+      {entry && chatPendingCount > 0 && (
         <div className="bot-pending-banner">
           <span className="bot-inline-dot" aria-hidden="true" />
-          <span className="bot-pending-banner-text">
-            {t('pendingApprovalsBanner', { n: interactions.length })}
-          </span>
+          <span className="bot-pending-banner-text">{chatPendingText}</span>
           <span className="bot-bar-fill" />
           {entry.session ? (
             <button
@@ -999,7 +998,7 @@ export function BotView({ botId }: { botId: string }) {
         </div>
       )}
 
-      {/* Section 1: Needs You (tasks & reminders outside chat approval cards) */}
+      {/* Section 1: Needs You (system & fallback alerts outside chat cards) */}
       {entry && (otherNeedsTotal > 0 || answered.length > 0) && (
         <div className="card bot-needs-card">
           <div className="card-title">
@@ -1012,34 +1011,6 @@ export function BotView({ botId }: { botId: string }) {
           ))}
           {answered.map((at) => (
             <TaskAnsweredBanner key={at.id} task={at} />
-          ))}
-          {readyTasks.map((rt) => (
-            <div key={rt.id} className="bot-ready-row">
-              <div className="bot-ready-main">
-                <div className="row wrap">
-                  <span className="pill bot-task-ready">{t('stateReady')}</span>
-                  {rt.sessionId ? (
-                    <button className="link-btn" onClick={() => openOn(src, rt.host, rt.sessionId!)}>
-                      {rt.title}
-                    </button>
-                  ) : (
-                    <strong>{rt.title}</strong>
-                  )}
-                  {rt.worktree?.branch && <span className="muted small mono">{rt.worktree.branch}</span>}
-                </div>
-                {rt.lastReport?.summary && <div className="muted small">{rt.lastReport.summary}</div>}
-              </div>
-              <div className="row">
-                {rt.sessionId && (
-                  <button className="btn small" onClick={() => openTaskDiff(rt)}>
-                    <Icon name="diff" size={12} /> {t('viewDiff')}
-                  </button>
-                )}
-                <button className="btn small primary" onClick={() => botCall('tasks.markDone', { id: rt.id }).catch(errorToast)}>
-                  <Icon name="check" size={12} /> {t('markDone')}
-                </button>
-              </div>
-            </div>
           ))}
           {attn.map((a) => (
             <div key={a.id} className="bot-attn">

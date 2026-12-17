@@ -473,7 +473,7 @@ pub struct InteractionRow {
     pub task_id: Option<String>,
     #[serde(default)]
     pub event_id: Option<String>,
-    /// `reply` | `send` | `tool` | `spawn_task` | `task_decision` | `config_change` | `confirm`
+    /// `reply` | `send` | `tool` | `spawn_task` | `task_decision` | `task_ready` | `upgrade_worktree` | `config_change` | `claim_owner` | `confirm`
     pub kind: String,
     pub state: InteractionState,
     pub title: String,
@@ -2241,6 +2241,33 @@ impl Store {
         let c = self.db.lock().unwrap();
         c.execute("UPDATE interactions SET result = ?2 WHERE id = ?1", params![id, result])?;
         Ok(())
+    }
+
+    /// Return all `pending` interactions linked to `task_id` (optionally filtered by `kind`), oldest first.
+    pub fn pending_interactions_for_task(&self, task_id: &str, kind: Option<&str>) -> Result<Vec<InteractionRow>> {
+        let c = self.db.lock().unwrap();
+        let rows = if let Some(k) = kind {
+            let sql = format!(
+                "SELECT {} FROM interactions WHERE task_id = ?1 AND state = 'pending' AND kind = ?2 ORDER BY created_at ASC",
+                Self::INTERACTION_COLS
+            );
+            let mut st = c.prepare(&sql)?;
+            let out = st
+                .query_map(params![task_id, k], Self::parse_interaction)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        } else {
+            let sql = format!(
+                "SELECT {} FROM interactions WHERE task_id = ?1 AND state = 'pending' ORDER BY created_at ASC",
+                Self::INTERACTION_COLS
+            );
+            let mut st = c.prepare(&sql)?;
+            let out = st
+                .query_map([task_id], Self::parse_interaction)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        Ok(rows)
     }
 
     /// Return all event IDs referenced by any `pending` interaction (no row limit).

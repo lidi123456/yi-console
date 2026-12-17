@@ -83,6 +83,9 @@ function describe(b: Block): { icon: string; title: string; detail?: string; ton
             : t('noteClaimOwnerExpired', { who });
         return { icon: 'key', title, tone: ok ? 'ok' : undefined };
       }
+      if (a.kind === 'task_ready' && ok) {
+        return { icon: 'check', title: t('noteTaskReadyAccepted', { title: rawTitle }), tone: 'ok' };
+      }
       const title = ok
         ? t('noteInteractionResolved', { title: rawTitle })
         : rejected
