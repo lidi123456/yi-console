@@ -347,6 +347,7 @@ try {
   // Auto-expanded folded old section should reveal Old Build Failure Trace
   assert.equal(await page.locator('.batch-old-sep').count(), 1, 'batch mode must auto-expand folded old sessions');
   assert.equal(await page.locator('.batch-row', { hasText: 'Old Build Failure Trace' }).count(), 1);
+  await saveShot(page, 'e2e-3a-inline-batch-empty-light.png');
 
   // Test tri-state checkbox on yi/feat-merged worktree group
   const wtGroup = page.locator('.wt-group', { hasText: 'yi/feat-merged' });

@@ -1528,12 +1528,10 @@ body.resizing .side-resizer::after {
 
 .batch-foot-bar {
   flex: none;
-  margin: 4px 8px calc(8px + env(safe-area-inset-bottom));
-  padding: 8px 9px;
-  border-radius: var(--r-md);
-  background: var(--panel);
-  border: 1px solid var(--border);
-  box-shadow: var(--card-shadow);
+  margin: 0;
+  padding: 8px 10px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--hairline);
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1542,8 +1540,8 @@ body.resizing .side-resizer::after {
 .batch-foot-warn {
   font-size: 11px;
   line-height: 1.35;
-  padding: 4px 7px;
-  border-radius: 6px;
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
   background: var(--warn-bg);
   color: var(--warn);
 }
@@ -1551,8 +1549,38 @@ body.resizing .side-resizer::after {
 .batch-foot-row {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
   gap: 6px;
+}
+
+.batch-foot-row .batch-cancel-btn {
+  flex: 1;
+  height: 30px;
+  background: var(--side-search-bg);
+  border-color: var(--side-search-border);
+  color: var(--text-2);
+  box-shadow: none;
+}
+
+.batch-foot-row .batch-cancel-btn:hover:not(:disabled) {
+  background: var(--side-active);
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+.batch-foot-row .batch-del-btn {
+  flex: 1.35;
+  height: 30px;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.batch-foot-row .batch-del-btn:disabled {
+  background: transparent;
+  border-color: var(--hairline);
+  color: var(--shell-muted);
+  box-shadow: none;
+  opacity: 0.65;
+  cursor: not-allowed;
 }
 
 @media (max-width: 760px) {
@@ -1635,6 +1663,10 @@ body.resizing .side-resizer::after {
   .batch-cb {
     width: 16px;
     height: 16px;
+  }
+  .batch-foot-row .batch-cancel-btn,
+  .batch-foot-row .batch-del-btn {
+    height: 34px;
   }
   .row-actions {
     display: none !important;

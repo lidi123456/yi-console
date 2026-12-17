@@ -457,16 +457,17 @@ export function SidebarBatchPane({
       <div className="batch-foot-bar">
         {warnText && <div className="batch-foot-warn">{warnText}</div>}
         <div className="batch-foot-row">
-          <button type="button" className="btn small" onClick={onExit}>
+          <button type="button" className="btn small batch-cancel-btn" onClick={onExit}>
             {tx('batchCancel')}
           </button>
           <button
             type="button"
-            className="btn small danger"
+            className="btn small danger batch-del-btn"
             disabled={!connected || selectedList.length === 0}
             onClick={openConfirm}
           >
-            {tx('batchDeleteBtn', { n: selectedList.length })}
+            <Icon name="trash" size={12} />
+            <span>{tx('batchDeleteBtn', { n: selectedList.length })}</span>
           </button>
         </div>
       </div>
