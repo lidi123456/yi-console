@@ -449,8 +449,16 @@ where
                                 match hub.info(sid) {
                                     Ok(info) if info.tool == ToolKind::Browser => {
                                         if let Some(meta) = info.browser.as_ref() {
-                                            let settings = hub.settings.read().unwrap().clone();
-                                            hub.browsers.configure_container(sid, &meta.profile_id, &settings)
+                                            if meta.engine != yi_proto::BrowserEngine::Cdp {
+                                                Err(AppError::unsupported(
+                                                    "browser.requiresCdpMode",
+                                                    "Browser session is in native WebView mode; switch to Host Chrome (CDP) mode first",
+                                                )
+                                                .into())
+                                            } else {
+                                                let settings = hub.settings.read().unwrap().clone();
+                                                hub.browsers.configure_container(sid, &meta.profile_id, &settings)
+                                            }
                                         } else {
                                             Ok(())
                                         }
@@ -4728,7 +4736,7 @@ mod tests {
         let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
         let (mut client, server) = tokio::io::duplex(8192);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, "local")));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub.clone(), r, w, "local")));
 
         let req1 = json!({"id": 1, "method": methods::SESSION_CREATE, "params": {"tool": "browser", "cwd": ""}});
         client.write_all(format!("{req1}\n").as_bytes()).await.unwrap();
@@ -4736,6 +4744,26 @@ mod tests {
         let resp1 = read_resp(&mut reader, 1).await;
         assert_eq!(resp1["result"]["browser"]["engine"], "native");
         let sid = resp1["result"]["id"].as_str().unwrap().to_string();
+
+        // While in Native engine, CDP-only session RPCs must be rejected without creating a stray resident CDP slot
+        for (id, method, params) in [
+            (10, methods::BROWSER_VIEW_ATTACH, json!({"sessionId": sid})),
+            (11, methods::BROWSER_SESSION_TABS, json!({"sessionId": sid, "action": "start"})),
+            (12, methods::BROWSER_SESSION_COOKIES, json!({"sessionId": sid, "action": "list"})),
+            (13, methods::BROWSER_SESSION_DEVTOOLS, json!({"sessionId": sid})),
+        ] {
+            let req = json!({"id": id, "method": method, "params": params});
+            reader.get_mut().write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            let resp = read_resp(&mut reader, id).await;
+            assert_eq!(
+                resp["error"]["data"]["key"], "browser.requiresCdpMode",
+                "method={method} resp={resp}"
+            );
+            assert!(
+                !hub.browsers.enabled(&sid),
+                "native browser session must not register a CDP slot on {method}"
+            );
+        }
 
         let req2 = json!({"id": 2, "method": methods::BROWSER_SESSION_UPDATE, "params": {"sessionId": sid, "engine": "cdp"}});
         reader.get_mut().write_all(format!("{req2}\n").as_bytes()).await.unwrap();
@@ -4746,6 +4774,13 @@ mod tests {
         reader.get_mut().write_all(format!("{req3}\n").as_bytes()).await.unwrap();
         let resp3 = read_resp(&mut reader, 3).await;
         assert_eq!(resp3["result"]["browser"]["engine"], "native");
+        assert!(!hub.browsers.enabled(&sid), "switching back to native must release the CDP slot");
+
+        let req4 = json!({"id": 4, "method": methods::BROWSER_VIEW_ATTACH, "params": {"sessionId": sid}});
+        reader.get_mut().write_all(format!("{req4}\n").as_bytes()).await.unwrap();
+        let resp4 = read_resp(&mut reader, 4).await;
+        assert_eq!(resp4["error"]["data"]["key"], "browser.requiresCdpMode");
+        assert!(!hub.browsers.enabled(&sid));
 
         drop(reader);
         task.await.unwrap();

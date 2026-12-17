@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { canZoom, getFontPrefs, zoomFactor } from '../fontPrefs';
+import {
+  browserSessionIdFromPoolKey,
+  createNativeWebPool,
+  shouldCloseBrowserPoolKeyForSession,
+  shouldCloseBrowserPoolKeyOnSync,
+} from '../nativeWebPool';
 import { createNativeWebStateTracker } from '../nativeWebState';
+import { onHostEvicted, onHostSessionsSynced, onSessionEvicted, onSessionUpdated } from '../store';
 import type { BrowserCookie } from '../types';
 
 // Web tab as a native child webview of the main window (app/src-tauri/src/webtab.rs). A placeholder div keeps
@@ -12,8 +19,12 @@ import type { BrowserCookie } from '../types';
 // the rest of the page stays live. Something covering most of the view (a modal with its backdrop) swaps the
 // view for a screen shot of the page until it closes, like VS Code's integrated browser does.
 //
-// Webviews outlive the component: unmounting (switching tabs, closing the panel) only hides and parks them by
-// tab key, so coming back doesn't reload the page. At most POOL parked webviews are kept.
+// Webviews outlive the component: unmounting (switching tabs, closing the panel, switching sessions) hides and
+// parks them in two isolated pools (`nativeWebPool.ts`):
+// - resident pool (standalone Browser Sessions): no idle TTL, generous LRU safety cap (`RESIDENT_POOL = 16`),
+//   explicitly closed on tab close / engine switch / session or container delete / host removal / renderer crash.
+// - transient pool (FilePanel web tabs): bounded LRU cap (`FILE_PANEL_POOL = 5`) plus 10 min idle TTL.
+// Parked views hint `SetMemoryUsageTargetLevel(LOW)` without suspending JS, restoring `NORMAL` on show.
 
 /** Desktop app on Windows: the only platform with multiple webviews per window enabled (Cargo.toml) */
 export const NATIVE_WEB = canZoom && /Windows/.test(navigator.userAgent);
@@ -53,23 +64,11 @@ const labelDownloadKey = new Map<string, string>();
 const downloadIdRoute = new Map<string, string>();
 const downloadListeners = new Set<(downloadKey: string, e: WebEvent) => void>();
 let seq = 0;
-type ParkedWebTab = { label: string; ready: Promise<unknown>; idleTimer?: ReturnType<typeof setTimeout> };
+type ParkedWebTab = { label: string; ready: Promise<unknown> };
 
-const POOL = 3;
-/** Close parked hidden WebView2 instances automatically after 10 minutes of inactivity to release renderer/GPU RAM. */
-const PARKED_TTL_MS = 10 * 60_000;
-/** Parked webviews by tab key, oldest first */
-const pool = new Map<string, ParkedWebTab>();
-/** Web tabs open in each file panel (`registerWebTabs`): a webview whose tab is gone is closed, not parked */
+/** Web tabs open in each panel/browser session (`registerWebTabs`): a webview whose tab is gone is closed, not parked */
 const openTabs = new Map<string, Set<string>>();
 const isOpen = (k: string) => [...openTabs.values()].some((s) => s.has(k));
-
-function clearParkedTimer(parked: ParkedWebTab) {
-  if (parked.idleTimer !== undefined) {
-    clearTimeout(parked.idleTimer);
-    parked.idleTimer = undefined;
-  }
-}
 
 function closeWebTabLabel(label: string) {
   labelDownloadKey.delete(label);
@@ -78,9 +77,12 @@ function closeWebTabLabel(label: string) {
 }
 
 function closeParkedWebTab(parked: ParkedWebTab) {
-  clearParkedTimer(parked);
   void parked.ready.catch(() => {}).then(() => closeWebTabLabel(parked.label));
 }
+
+const webPool = createNativeWebPool<ParkedWebTab>({
+  onEvict: (parked) => closeParkedWebTab(parked),
+});
 
 export function onNativeDownloadEvent(fn: (downloadKey: string, e: WebEvent) => void): () => void {
   downloadListeners.add(fn);
@@ -120,14 +122,8 @@ if (NATIVE_WEB) {
       }
       const handler = handlers.get(p.label);
       if (p.kind === 'error' && !handler) {
-        // Evict crashed parked webviews immediately so they are never reused later
-        for (const [k, parked] of [...pool.entries()]) {
-          if (parked.label === p.label) {
-            pool.delete(k);
-            closeParkedWebTab(parked);
-            break;
-          }
-        }
+        // Evict crashed parked webviews immediately across both resident and FilePanel pools
+        webPool.evictByLabel(p.label);
         webState.recordEvent(p.label, p);
         return;
       }
@@ -225,6 +221,7 @@ export function NativeWeb({
   src,
   navSeq,
   poolKey,
+  resident,
   profileId,
   downloadKey,
   reload,
@@ -241,6 +238,8 @@ export function NativeWeb({
   navSeq?: number;
   /** Tab key: a parked webview with this key is taken over instead of opening a new one */
   poolKey: string;
+  /** Keep parked webview in the resident Browser Session pool (no idle TTL, isolated from FilePanel LRU). */
+  resident?: boolean;
   /** Persistent container id (`AppData/web-profiles/<profileId>`) for WebView2 data_directory isolation */
   profileId?: string;
   /** Persistent session key for routing downloadStart/downloadDone events even while unmounted */
@@ -270,6 +269,8 @@ export function NativeWeb({
   onInitialCookiesErrorRef.current = onInitialCookiesError;
   const keyRef = useRef(poolKey);
   keyRef.current = poolKey;
+  const residentRef = useRef(!!resident);
+  residentRef.current = !!resident;
   const mountedRef = useRef(false);
   const ready = useRef<Promise<unknown> | null>(null);
   const shownSrc = useRef(src);
@@ -282,13 +283,11 @@ export function NativeWeb({
 
   useEffect(() => {
     mountedRef.current = true;
-    const parked = pool.get(poolKey);
+    const parked = webPool.take(poolKey);
     const reused = !!parked;
     let label: string;
     let prevReady: Promise<unknown> | null = null;
     if (parked) {
-      clearParkedTimer(parked);
-      pool.delete(poolKey);
       label = parked.label;
       prevReady = parked.ready;
       shownSrc.current = webState.lastUrl(label) ?? src;
@@ -334,19 +333,29 @@ export function NativeWeb({
     });
     // Bounds updates go one at a time, and only the newest pending one is sent
     let busy = false;
-    let pending: { b: Rect; visible: boolean; holes: Rect[] } | null = null;
+    let boundsChain: Promise<unknown> = Promise.resolve();
+    let pending: { b: Rect; visible: boolean; holes: Rect[]; lowMemory?: boolean } | null = null;
     const flush = () => {
       if (busy || !pending || !ready.current) return;
       const p = pending;
       pending = null;
       busy = true;
-      ready.current
-        .then(() => invoke('webtab_bounds', { label, bounds: p.b, visible: p.visible, holes: p.holes }))
-        .catch(() => {})
-        .finally(() => {
-          busy = false;
-          if (!dead) flush();
-        });
+      const run = ready.current
+        .then(() =>
+          invoke('webtab_bounds', {
+            label,
+            bounds: p.b,
+            visible: p.visible,
+            holes: p.holes,
+            ...(p.lowMemory !== undefined ? { lowMemory: p.lowMemory } : {}),
+          }),
+        )
+        .catch(() => {});
+      boundsChain = run;
+      void run.finally(() => {
+        busy = false;
+        if (!dead) flush();
+      });
     };
     const zoom = () => (canZoom ? zoomFactor(getFontPrefs().zoom) : 1);
     const rect = () => {
@@ -396,11 +405,7 @@ export function NativeWeb({
           openFailed = true;
           webState.finishNav(openLabel, src, navSeq, false);
           webState.markLoading(openLabel, false);
-          const cur = pool.get(keyRef.current);
-          if (cur && cur.label === openLabel) {
-            pool.delete(keyRef.current);
-            closeWebTabLabel(openLabel);
-          }
+          webPool.evictByLabel(openLabel);
           if (!dead) {
             if (typeof navSeq === 'number' && navSeq > 0) {
               onNavSettledRef.current?.(navSeq, false);
@@ -582,7 +587,8 @@ export function NativeWeb({
               ...(h.r ? { r: h.r * z } : {}),
             }))
           : [];
-      const key = `${next}|${b.x},${b.y},${b.w},${b.h}|${holes.map((h) => `${h.x},${h.y},${h.w},${h.h},${h.r ?? 0}`).join(';')}`;
+      const lowMemory = next === 'hidden' && document.hidden;
+      const key = `${next}|${lowMemory ? 1 : 0}|${b.x},${b.y},${b.w},${b.h}|${holes.map((h) => `${h.x},${h.y},${h.w},${h.h},${h.r ?? 0}`).join(';')}`;
       if (key !== last) {
         last = key;
         // What the native view does now: 1 live, h live with holes, 0 hidden or replaced by the screen shot (for tests)
@@ -597,7 +603,7 @@ export function NativeWeb({
             })
             .finally(() => {
               if (dead || mode !== 'still') return;
-              pending = { b, visible: false, holes: [] };
+              pending = { b, visible: false, holes: [], lowMemory: false };
               flush();
             });
         } else {
@@ -612,7 +618,7 @@ export function NativeWeb({
             cancelClearStill();
             setStill('');
           }
-          pending = { b, visible: next === 'live', holes };
+          pending = { b, visible: next === 'live', holes, lowMemory };
           flush();
         }
         mode = next;
@@ -659,36 +665,33 @@ export function NativeWeb({
       ro?.disconnect();
       handlers.delete(label!);
       onReadyRef.current?.('');
-      // Park it hidden, right away so a FilePanel effect closing the tab in the same commit finds it;
-      // the oldest parked ones beyond POOL are closed, and idle parked views expire after PARKED_TTL_MS
+      // Park it hidden, right away so a panel effect closing the tab in the same commit finds it;
+      // resident Browser Session views stay in the resident pool (no TTL), while FilePanel views use the bounded transient pool
       const k = keyRef.current;
-      const parkedReady = ready.current ?? Promise.resolve();
+      const baseReady = ready.current ?? Promise.resolve();
+      // Serialize teardown/park hide strictly after open/nav and any in-flight bounds update
+      const settledBounds = baseReady.catch(() => {}).then(() => boundsChain.catch(() => {}));
       if (openFailed || !isOpen(k)) {
-        closeParkedWebTab({ label: label!, ready: parkedReady });
+        closeParkedWebTab({ label: label!, ready: settledBounds });
         return;
       }
-      const old = pool.get(k);
-      if (old && old.label !== label) closeParkedWebTab(old);
-      else if (old) clearParkedTimer(old);
-      pool.delete(k);
-      const entry: ParkedWebTab = { label: label!, ready: parkedReady };
-      entry.idleTimer = setTimeout(() => {
-        if (pool.get(k) !== entry) return;
-        pool.delete(k);
-        closeParkedWebTab(entry);
-      }, PARKED_TTL_MS);
-      pool.set(k, entry);
-      while (pool.size > POOL) {
-        const [ok, op] = pool.entries().next().value as [string, ParkedWebTab];
-        pool.delete(ok);
-        closeParkedWebTab(op);
-      }
-      void parkedReady
-        .then(() => {
-          if (handlers.has(label!)) return;
-          return invoke('webtab_bounds', { label, bounds: first?.b ?? { x: 0, y: 0, w: 1, h: 1 }, visible: false, holes: [] });
-        })
-        .catch(() => {});
+      const parkHide = settledBounds.then(() => {
+        if (handlers.has(label!)) return;
+        return invoke('webtab_bounds', {
+          label,
+          bounds: first?.b ?? { x: 0, y: 0, w: 1, h: 1 },
+          visible: false,
+          holes: [],
+          lowMemory: true,
+        }).catch(() => {});
+      });
+      // Preserve open/nav error propagation while forcing any immediate remount to wait for parkHide before showing
+      const parkedReady = baseReady.then(
+        () => parkHide,
+        (err) => parkHide.then(() => Promise.reject(err)),
+      );
+      parkedReady.catch(() => {});
+      webPool.park(k, { label: label!, ready: parkedReady }, residentRef.current);
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -777,33 +780,42 @@ export function NativeWeb({
   return <div ref={ref} className="wb-native">{still && <img className="wb-still" src={still} alt="" draggable={false} />}</div>;
 }
 
-/** A file panel's open web tabs (keys `${hostId}|${tab}`); parked webviews of tabs it closed go. `null`: the panel is gone */
+/** A panel's open web tabs; parked webviews of tabs it closed go across both pools. `null`: the panel is gone */
 export function registerWebTabs(panel: string, keys: string[] | null) {
   const before = openTabs.get(panel);
   if (keys) openTabs.set(panel, new Set(keys));
   else openTabs.delete(panel);
   if (!keys) return;
-  for (const k of before ?? []) {
-    const parked = pool.get(k);
-    if (parked && !isOpen(k)) {
-      pool.delete(k);
-      closeParkedWebTab(parked);
-    }
+  if (before) {
+    webPool.closeClosedTabs(before, isOpen);
   }
 }
 
 export function closeWebTabsMatching(predicate: (poolKey: string) => boolean) {
-  for (const [k, parked] of [...pool.entries()]) {
-    if (!predicate(k)) continue;
-    pool.delete(k);
-    closeParkedWebTab(parked);
-  }
+  webPool.closeMatching(predicate);
   for (const [, set] of openTabs) {
     for (const k of [...set]) {
       if (predicate(k)) set.delete(k);
     }
   }
 }
+
+// Module-level lifecycle subscriptions: parked resident Browser Session WebView2 instances remain
+// alive after BrowserSessionView unmounts, so cleanup must not depend on component mount lifetime.
+onSessionEvicted((hostId, sid) => {
+  closeWebTabsMatching((k) => browserSessionIdFromPoolKey(k, hostId) === sid);
+});
+onHostEvicted((hostId) => {
+  closeWebTabsMatching((k) => k.startsWith(`bs:${hostId}:`) || k.startsWith(`${hostId}|`));
+});
+onSessionUpdated((hostId, info) => {
+  if (info.tool !== 'browser') return;
+  closeWebTabsMatching((k) => shouldCloseBrowserPoolKeyForSession(k, hostId, info));
+});
+onHostSessionsSynced((hostId, sessions) => {
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  closeWebTabsMatching((k) => shouldCloseBrowserPoolKeyOnSync(k, hostId, byId));
+});
 
 export function nativeCookiesList(label: string, all = true, url?: string): Promise<BrowserCookie[]> {
   return invoke<BrowserCookie[]>('webtab_cookies_list', { label, all, ...(url ? { url } : {}) });

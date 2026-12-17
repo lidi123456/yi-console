@@ -241,10 +241,23 @@ impl ProfileHost {
         out
     }
 
-    fn has_viewers(&self) -> bool {
-        self.active_slots()
-            .iter()
-            .any(|s| !s.viewers.lock().unwrap().is_empty())
+    /// True when this shared Chrome process is headless, has no active viewers or resident
+    /// standalone Browser Sessions, and has been idle longer than `idle_limit`.
+    fn can_reap_idle(&self, headless: bool, idle_limit: Duration) -> bool {
+        if !headless {
+            return false;
+        }
+        let slots = self.active_slots();
+        if slots.iter().any(|s| {
+            matches!(s.kind, SlotKind::BrowserSession)
+                || !s.viewers.lock().unwrap().is_empty()
+        }) {
+            return false;
+        }
+        self.last_used
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() > idle_limit)
     }
 }
 
@@ -1703,7 +1716,7 @@ impl Browsers {
     pub async fn start(&self, sid: &str, settings: &DaemonSettings) -> Result<()> {
         let slot = self.slot(sid)?;
         ensure(&slot, settings).await?;
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        slot.touch();
         Ok(())
     }
 
@@ -1748,7 +1761,7 @@ impl Browsers {
                         let _ = b.call("browser_tabs", &json!({"action": "select", "tab": tid})).await;
                     }
                 }
-                *slot.last_used.lock().unwrap() = Some(Instant::now());
+                slot.touch();
                 slot.tick();
                 return Ok(());
             }
@@ -1760,7 +1773,7 @@ impl Browsers {
                     json!({"action": "new", "url": url})
                 };
                 let r = b.call("browser_tabs", &args).await;
-                *slot.last_used.lock().unwrap() = Some(Instant::now());
+                slot.touch();
                 r?;
                 slot.tick();
                 if slot.needs_ai_note(has_shared) {
@@ -1774,7 +1787,7 @@ impl Browsers {
             "close" => {
                 let tab = p["tab"].as_str().unwrap_or("");
                 let r = b.call("browser_tabs", &json!({"action": "close", "tab": tab})).await;
-                *slot.last_used.lock().unwrap() = Some(Instant::now());
+                slot.touch();
                 r?;
                 slot.tick();
                 return Ok(());
@@ -2303,7 +2316,7 @@ impl Browsers {
             _ => None,
         };
         let note = b.set_view_size(size, p["device"].as_str().filter(|d| !d.is_empty())).await;
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        slot.touch();
         *slot.note.lock().unwrap() = Some(note?);
         slot.tick();
         Ok(())
@@ -2314,7 +2327,7 @@ impl Browsers {
         let slot = self.slot(sid)?;
         let (b, _) = ensure(&slot, settings).await?;
         let note = b.set_view_zoom(zoom).await;
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        slot.touch();
         *slot.note.lock().unwrap() = Some(note?);
         slot.tick();
         Ok(())
@@ -2445,7 +2458,7 @@ impl Browsers {
         for ev in events {
             b.human_input(ev)?;
         }
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        slot.touch();
         Ok(())
     }
 
@@ -2455,7 +2468,7 @@ impl Browsers {
         let b = slot.live().ok_or_else(|| {
             AppError::i18n("browser.notRunning", "Browser is not running")
         })?;
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        slot.touch();
         b.inspect_toggle(enabled).await
     }
 
@@ -2465,7 +2478,7 @@ impl Browsers {
         let b = slot.live().ok_or_else(|| {
             AppError::i18n("browser.notRunning", "Browser is not running")
         })?;
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        slot.touch();
         b.inspect_pick(x, y).await
     }
 
@@ -2523,6 +2536,7 @@ impl Browsers {
         let slot = self.slot(sid)?;
         let id = NEXT.fetch_add(1, Ordering::SeqCst);
         slot.viewers.lock().unwrap().insert(id, CastConfig { max_width: opts.max_width, max_height: opts.max_width, quality: opts.quality });
+        slot.touch();
         slot.apply_cast();
         slot.tick();
         let (ack, mut acks) = watch::channel(0u64);
@@ -2681,6 +2695,7 @@ impl Drop for View {
         self.task.abort();
         if let Some(slot) = self.slot.upgrade() {
             slot.viewers.lock().unwrap().remove(&self.id);
+            slot.touch();
             slot.apply_cast();
             slot.tick();
         }
@@ -2821,11 +2836,7 @@ async fn launch_profile_host(host: &Arc<ProfileHost>, settings: &DaemonSettings)
                 }
                 break;
             }
-            let idle_check = || {
-                b.headless()
-                    && !h.has_viewers()
-                    && h.last_used.lock().unwrap().is_some_and(|t| t.elapsed() > IDLE)
-            };
+            let idle_check = || h.can_reap_idle(b.headless(), IDLE);
             if idle_check() {
                 // Hold `h.lock` across slot detach + `b.close().await` (`host.lock` -> `slot.browser` -> `host.root`)
                 // so a concurrent `ensure` cannot launch a new Chrome before the old process releases `SingletonLock`.
@@ -3780,5 +3791,103 @@ mod tests {
         b.close_profile_slots(&pid_b).await;
         remove_container_dir(&pid_a);
         remove_container_dir(&pid_b);
+    }
+
+    #[tokio::test]
+    async fn profile_host_resident_browser_session_blocks_idle_reap_and_resumes_after_close() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = settings_with_browser(home.path());
+        let b = Browsers::new();
+        let pid = format!("bp-idle-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let ai_sid = format!("ai-{}", uuid::Uuid::new_v4());
+        let panel_sid = format!("fpweb-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let bs_sid = format!("bs-{}", uuid::Uuid::new_v4());
+
+        b.configure_with_profile(&ai_sid, Some(&pid), &settings).unwrap();
+        b.configure_panel_view(&panel_sid, &pid, &settings).unwrap();
+        b.configure_container(&bs_sid, &pid, &settings).unwrap();
+
+        let (host, ai_slot, panel_slot, bs_slot) = {
+            let g = b.grants.lock().unwrap();
+            let ai = g[&ai_sid].slot.clone();
+            let panel = g[&panel_sid].slot.clone();
+            let bs = g[&bs_sid].slot.clone();
+            let host = bs.profile_host().unwrap();
+            (host, ai, panel, bs)
+        };
+
+        // Simulate Chrome launched > 2 hours ago with only AI + FilePanel consumers registered
+        let stale = Instant::now().checked_sub(IDLE + Duration::from_secs(600)).unwrap();
+        *host.last_used.lock().unwrap() = Some(stale);
+        host.register_slot(&ai_slot);
+        host.register_slot(&panel_slot);
+
+        // Headless with no viewers and no resident BrowserSession -> eligible for idle reap
+        assert!(host.can_reap_idle(true, IDLE));
+        // Headed window stays alive
+        assert!(!host.can_reap_idle(false, IDLE));
+
+        // Attaching a viewer blocks idle reap
+        ai_slot.viewers.lock().unwrap().insert(1, CastConfig { max_width: 640, max_height: 640, quality: 40 });
+        assert!(!host.can_reap_idle(true, IDLE));
+        ai_slot.viewers.lock().unwrap().clear();
+        assert!(host.can_reap_idle(true, IDLE));
+
+        // Registering a standalone BrowserSession keeps ProfileHost resident indefinitely (even with 0 viewers and stale last_used)
+        host.register_slot(&bs_slot);
+        assert!(!host.can_reap_idle(true, IDLE));
+
+        // Closing the standalone BrowserSession unregisters it and immediately restores normal idle reaping
+        b.close_container_slot(&bs_sid).await;
+        assert!(host.can_reap_idle(true, IDLE));
+
+        b.change(&ai_sid, "stop").unwrap();
+        b.close_container_slot(&panel_sid).await;
+        b.close_profile_slots(&pid).await;
+        remove_container_dir(&pid);
+    }
+
+    #[tokio::test]
+    async fn slot_touch_and_view_attach_drop_refresh_profile_host_last_used() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = settings_with_browser(home.path());
+        let hub = crate::hub::Hub::new(crate::store::Store::open_memory().unwrap(), settings.clone());
+        let pid = format!("bp-touch-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let panel_sid = format!("fpweb-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+
+        hub.browsers.configure_panel_view(&panel_sid, &pid, &settings).unwrap();
+        let (host, slot) = {
+            let g = hub.browsers.grants.lock().unwrap();
+            let s = g[&panel_sid].slot.clone();
+            let h = s.profile_host().unwrap();
+            (h, s)
+        };
+        host.register_slot(&slot);
+
+        let stale = Instant::now().checked_sub(IDLE + Duration::from_secs(600)).unwrap();
+        *host.last_used.lock().unwrap() = Some(stale);
+        assert!(host.can_reap_idle(true, IDLE));
+
+        // slot.touch() refreshes both slot.last_used and host.last_used
+        slot.touch();
+        assert!(!host.can_reap_idle(true, IDLE));
+
+        // Make host stale again while a viewer is attached, then drop View: Drop must touch host.last_used
+        let (tx, _rx) = mpsc::channel(8);
+        let view = hub
+            .browsers
+            .attach(hub.clone(), &panel_sid, ViewOpts::new(true, &json!({})), tx)
+            .unwrap();
+        *host.last_used.lock().unwrap() = Some(stale);
+        assert!(!host.can_reap_idle(true, IDLE));
+        drop(view);
+        assert!(
+            !host.can_reap_idle(true, IDLE),
+            "dropping the last viewer must refresh ProfileHost.last_used so idle timeout counts from detach"
+        );
+
+        hub.browsers.close_container_slot(&panel_sid).await;
+        hub.browsers.close_profile_slots(&pid).await;
+        remove_container_dir(&pid);
     }
 }

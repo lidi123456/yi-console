@@ -5420,7 +5420,9 @@ impl Hub {
             None
         };
         let settings = self.settings.read().unwrap().clone();
-        if cur_meta.engine == BrowserEngine::Cdp && (target_engine == BrowserEngine::Native || target_profile_id != cur_meta.profile_id) {
+        let switching_cdp_profile =
+            cur_meta.engine == BrowserEngine::Cdp && target_engine == BrowserEngine::Cdp && target_profile_id != cur_meta.profile_id;
+        if switching_cdp_profile {
             self.browsers.close_container_slot(sid).await;
         }
         if target_engine == BrowserEngine::Cdp {
@@ -5459,6 +5461,16 @@ impl Hub {
             info.updated_at = now_ms();
             true
         })?;
+        if target_engine == BrowserEngine::Native {
+            // Persist `Native` before closing the CDP slot so concurrent CDP RPCs are rejected immediately
+            // and cannot re-register a stray resident BrowserSession slot during the async close window.
+            if cur_meta.engine == BrowserEngine::Cdp || self.browsers.enabled(sid) {
+                self.browsers.close_container_slot(sid).await;
+            }
+        } else if switching_cdp_profile {
+            // Re-ensure target profile slot in case a concurrent RPC re-configured the old profile during await
+            self.browsers.configure_container(sid, &target_profile_id, &settings)?;
+        }
         let needs_copilot_sync =
             target_engine != cur_meta.engine || target_profile_id != cur_meta.profile_id;
         if needs_copilot_sync {
@@ -5507,6 +5519,13 @@ impl Hub {
             .browser
             .as_ref()
             .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
+        if meta.engine != BrowserEngine::Cdp {
+            return Err(AppError::unsupported(
+                "browser.requiresCdpMode",
+                "Browser session is in native WebView mode; switch to Host Chrome (CDP) mode first",
+            )
+            .into());
+        }
         let settings = self.settings.read().unwrap().clone();
         self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
         let action = p["action"].as_str().unwrap_or("start");
@@ -5536,6 +5555,13 @@ impl Hub {
                 .browser
                 .as_ref()
                 .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
+            if meta.engine != BrowserEngine::Cdp {
+                return Err(AppError::unsupported(
+                    "browser.requiresCdpMode",
+                    "Browser session is in native WebView mode; switch to Host Chrome (CDP) mode first",
+                )
+                .into());
+            }
             self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
             return self.browsers.session_cookies(sid, p, &settings).await;
         }
@@ -5601,6 +5627,13 @@ impl Hub {
                 .browser
                 .as_ref()
                 .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
+            if meta.engine != BrowserEngine::Cdp {
+                return Err(AppError::unsupported(
+                    "browser.requiresCdpMode",
+                    "Browser session is in native WebView mode; switch to Host Chrome (CDP) mode first",
+                )
+                .into());
+            }
             self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
             return self.browsers.session_devtools(sid, &settings).await;
         }

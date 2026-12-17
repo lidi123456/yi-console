@@ -40,8 +40,8 @@ mod webtab {
         Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_bounds(label: String, bounds: Bounds, visible: bool, holes: Option<Vec<Bounds>>) -> Result<(), crate::HubCallError> {
-        let _ = (label, bounds, visible, holes);
+    pub async fn webtab_bounds(label: String, bounds: Bounds, visible: bool, holes: Option<Vec<Bounds>>, low_memory: Option<bool>) -> Result<(), crate::HubCallError> {
+        let _ = (label, bounds, visible, holes, low_memory);
         Err(unsupported())
     }
     #[tauri::command]

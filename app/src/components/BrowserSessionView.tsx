@@ -20,7 +20,20 @@ import {
 import { clampZoom, MAX_ZOOM, MIN_ZOOM, stepZoom } from '../browserZoom';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
-import { errText, errorToast, onBrowserView, OPEN_BROWSER_COPILOT, openSettings, skey, toast, useStore } from '../store';
+import {
+  errText,
+  errorToast,
+  onBrowserView,
+  onHostEvicted,
+  onHostSessionsSynced,
+  onSessionEvicted,
+  onSessionUpdated,
+  OPEN_BROWSER_COPILOT,
+  openSettings,
+  skey,
+  toast,
+  useStore,
+} from '../store';
 import { hubCall, isTauri, rpc } from '../transport';
 import type { BrowserCookie, BrowserDownload, BrowserTabState, BrowserViewStatus, SessionInfo } from '../types';
 import { lsGet, lsSet } from '../util';
@@ -35,6 +48,7 @@ import { BrowserZoomControl } from './BrowserZoomControl';
 import { beginWidthDrag } from './FilePanel';
 import { Icon } from './Icon';
 import {
+  closeWebTabsMatching,
   NATIVE_WEB,
   NativeWeb,
   nativeCaptureElement,
@@ -54,6 +68,69 @@ import { openUrlExternal } from './PortsView';
 const nativeTabsCache = new Map<string, { profileId: string; tabs: BrowserTabState[]; activeId: string }>();
 let nextNativeNavSeq = 0;
 const nativeNavSeqByTab = new Map<string, number>();
+
+function clearNativeSessionCache(hostId: string, sid: string) {
+  const k = skey(hostId, sid);
+  nativeTabsCache.delete(k);
+  const navPrefix = `${k}:`;
+  for (const nk of [...nativeNavSeqByTab.keys()]) {
+    if (nk.startsWith(navPrefix)) nativeNavSeqByTab.delete(nk);
+  }
+}
+
+function reconcileNativeSessionCache(hostId: string, info: SessionInfo) {
+  if (info.tool !== 'browser') return;
+  const k = skey(hostId, info.id);
+  const cached = nativeTabsCache.get(k);
+  const nonNative = info.browser?.engine !== 'native';
+  const profileChanged = !!cached && !!info.browser?.profileId && cached.profileId !== info.browser.profileId;
+  if (nonNative || profileChanged) {
+    clearNativeSessionCache(hostId, info.id);
+  }
+}
+
+onSessionEvicted((hostId, sid) => {
+  clearNativeSessionCache(hostId, sid);
+});
+onHostEvicted((hostId) => {
+  const prefix = `${hostId}::`;
+  for (const k of [...nativeTabsCache.keys()]) {
+    if (k.startsWith(prefix)) nativeTabsCache.delete(k);
+  }
+  for (const nk of [...nativeNavSeqByTab.keys()]) {
+    if (nk.startsWith(prefix)) nativeNavSeqByTab.delete(nk);
+  }
+});
+onSessionUpdated((hostId, info) => {
+  reconcileNativeSessionCache(hostId, info);
+});
+onHostSessionsSynced((hostId, sessions) => {
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  const prefix = `${hostId}::`;
+  for (const [k, cached] of [...nativeTabsCache.entries()]) {
+    if (!k.startsWith(prefix)) continue;
+    const sid = k.slice(prefix.length);
+    const info = byId.get(sid);
+    if (
+      !info ||
+      info.tool !== 'browser' ||
+      info.browser?.engine !== 'native' ||
+      (info.browser?.profileId && info.browser.profileId !== cached.profileId)
+    ) {
+      clearNativeSessionCache(hostId, sid);
+    }
+  }
+  for (const nk of [...nativeNavSeqByTab.keys()]) {
+    if (!nk.startsWith(prefix)) continue;
+    const rest = nk.slice(prefix.length);
+    const sep = rest.indexOf(':');
+    const sid = sep > 0 ? rest.slice(0, sep) : '';
+    const info = sid ? byId.get(sid) : undefined;
+    if (sid && (!info || info.tool !== 'browser' || info.browser?.engine !== 'native')) {
+      nativeNavSeqByTab.delete(nk);
+    }
+  }
+});
 
 function bumpNativeNavSeq(tabKey: string): number {
   const next = ++nextNativeNavSeq;
@@ -1378,6 +1455,8 @@ export function BrowserSessionView({
           tabs: snapshotTabs,
           activeTab: nativeActiveId,
         });
+        // Guarantee no resident native WebView2 instances remain parked after switching this session to CDP
+        closeWebTabsMatching((k) => k.startsWith(`bs:${hostId}:${sessionId}:`));
         let migrated = 0;
         if (cookies.length > 0) {
           const imp = await rpc<{ imported: number }>(hostId, 'browser.session.cookies', {
@@ -1966,6 +2045,7 @@ export function BrowserSessionView({
                 src={nativeResolved.src}
                 navSeq={nativeResolved.navSeq}
                 poolKey={nativePoolKey(activeNativeTab.id)}
+                resident
                 profileId={nativeStorageId}
                 downloadKey={key}
                 reload={nativeReload}

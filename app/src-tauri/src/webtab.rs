@@ -67,7 +67,43 @@ static ISOLATED_LABELS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mute
 static NAV_TRACKERS: LazyLock<Mutex<HashMap<String, NavTracker>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Active Design Mode nonces per webtab label (present only while inspection is toggled on).
 static INSPECT_NONCES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Per-label desired vs applied WebView2 memory target state (converged strictly on the UI thread).
+static MEM_TARGET_STATE: LazyLock<Mutex<HashMap<String, MemTargetState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_DL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MemTargetState {
+    desired_low: bool,
+    applied_low: bool,
+    in_flight: bool,
+}
+
+fn request_mem_target(map: &mut HashMap<String, MemTargetState>, label: &str, low: bool) -> bool {
+    let st = map.entry(label.to_string()).or_default();
+    st.desired_low = low;
+    if st.in_flight || st.applied_low == st.desired_low {
+        return false;
+    }
+    st.in_flight = true;
+    true
+}
+
+fn take_mem_target_on_ui(map: &mut HashMap<String, MemTargetState>, label: &str) -> Option<bool> {
+    let st = map.get_mut(label)?;
+    st.in_flight = false;
+    if st.applied_low == st.desired_low {
+        return None;
+    }
+    st.applied_low = st.desired_low;
+    Some(st.applied_low)
+}
+
+fn clear_mem_target_in_flight(map: &mut HashMap<String, MemTargetState>, label: &str) {
+    if let Some(st) = map.get_mut(label) {
+        st.in_flight = false;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingExplicitNav {
@@ -1419,6 +1455,8 @@ pub async fn webtab_open(
         lock_or_recover(&PROFILES).remove(&label);
         lock_or_recover(&ISOLATED_LABELS).remove(&label);
         lock_or_recover(&NAV_TRACKERS).remove(&label);
+        lock_or_recover(&INSPECT_NONCES).remove(&label);
+        lock_or_recover(&MEM_TARGET_STATE).remove(&label);
         let _ = webview.clone().close();
         err
     };
@@ -1480,18 +1518,72 @@ pub async fn webtab_open_devtools(app: AppHandle, label: String) -> WtResult<()>
     .map_err(|e| HubCallError::from(e.to_string()))
 }
 
+/// Hint WebView2 to release idle caches while parked/hidden (`low = true`) or restore normal budget (`low = false`),
+/// keeping page DOM and JS state intact without suspending execution.
+/// Target/applied state is converged on the UI thread so concurrent hide/show calls never leave a live view stuck in LOW.
+fn set_webview_memory_usage_low(w: &tauri::Webview, label: &str, low: bool) {
+    let should_dispatch = {
+        let mut map = lock_or_recover(&MEM_TARGET_STATE);
+        request_mem_target(&mut map, label, low)
+    };
+    if !should_dispatch {
+        return;
+    }
+    let label_ui = label.to_string();
+    let label_err = label_ui.clone();
+    if w.with_webview(move |pw| {
+        catch_ui("webtab.memory_target", move || unsafe {
+            let Some(target_low) = take_mem_target_on_ui(&mut lock_or_recover(&MEM_TARGET_STATE), &label_ui) else {
+                return;
+            };
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+            };
+            use windows::core::Interface;
+            let Ok(core) = pw.controller().CoreWebView2() else {
+                return;
+            };
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let level = if target_low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = core19.SetMemoryUsageTargetLevel(level);
+            }
+        });
+    })
+    .is_err()
+    {
+        clear_mem_target_in_flight(&mut lock_or_recover(&MEM_TARGET_STATE), &label_err);
+    }
+}
+
 /// Move / resize, show or hide, and cut `holes` (logical px, relative to the view) out of it
 #[tauri::command]
-pub async fn webtab_bounds(app: AppHandle, label: String, bounds: Bounds, visible: bool, holes: Option<Vec<Bounds>>) -> WtResult<()> {
+pub async fn webtab_bounds(
+    app: AppHandle,
+    label: String,
+    bounds: Bounds,
+    visible: bool,
+    holes: Option<Vec<Bounds>>,
+    low_memory: Option<bool>,
+) -> WtResult<()> {
     check_label(&label)?;
     let Some(w) = app.get_webview(&label) else { return Ok(()) };
     if visible {
+        set_webview_memory_usage_low(&w, &label, false);
         w.set_bounds(rect(&bounds)).map_err(|e| e.to_string())?;
         let scale = w.window().scale_factor().unwrap_or(1.0);
         set_holes(&w, &bounds, holes.unwrap_or_default(), scale);
         w.show().map_err(|e| HubCallError::from(e.to_string()))
     } else {
-        w.hide().map_err(|e| HubCallError::from(e.to_string()))
+        let res = w.hide().map_err(|e| HubCallError::from(e.to_string()));
+        if let Some(low) = low_memory {
+            set_webview_memory_usage_low(&w, &label, low);
+        }
+        res
     }
 }
 
@@ -1970,6 +2062,7 @@ pub async fn webtab_close(app: AppHandle, label: String) -> WtResult<()> {
     lock_or_recover(&ISOLATED_LABELS).remove(&label);
     lock_or_recover(&NAV_TRACKERS).remove(&label);
     lock_or_recover(&INSPECT_NONCES).remove(&label);
+    lock_or_recover(&MEM_TARGET_STATE).remove(&label);
     if let Some(w) = app.get_webview(&label) {
         w.close().map_err(|e| e.to_string())?;
     }
@@ -1992,6 +2085,7 @@ pub async fn webtab_reset(app: AppHandle) {
     lock_or_recover(&ISOLATED_LABELS).clear();
     lock_or_recover(&NAV_TRACKERS).clear();
     lock_or_recover(&INSPECT_NONCES).clear();
+    lock_or_recover(&MEM_TARGET_STATE).clear();
     if let Some(m) = app.get_webview("main") {
         let _ = m.with_webview(|_| {
             catch_ui("webtab.reset_downloads", || {
@@ -2373,6 +2467,7 @@ pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> WtResu
         lock_or_recover(&ISOLATED_LABELS).remove(l);
         lock_or_recover(&NAV_TRACKERS).remove(l);
         lock_or_recover(&INSPECT_NONCES).remove(l);
+        lock_or_recover(&MEM_TARGET_STATE).remove(l);
         if let Some(w) = app.get_webview(l) {
             let _ = w.close();
         }
@@ -2806,5 +2901,39 @@ mod tests {
                 ok: Some(false),
             }
         );
+    }
+
+    #[test]
+    fn mem_target_state_converges_under_concurrent_hide_and_show() {
+        let mut map = HashMap::new();
+
+        // Duplicate NORMAL when already NORMAL does not dispatch
+        assert!(!request_mem_target(&mut map, "webtab-1", false));
+
+        // Fast hide(LOW) followed by show(NORMAL) before the UI callback executes:
+        // show coalesces into desired_low = false, so UI skips the stale LOW transition completely
+        assert!(request_mem_target(&mut map, "webtab-1", true));
+        assert!(!request_mem_target(&mut map, "webtab-1", false));
+        assert_eq!(take_mem_target_on_ui(&mut map, "webtab-1"), None);
+        assert_eq!(map["webtab-1"], MemTargetState { desired_low: false, applied_low: false, in_flight: false });
+
+        // Hide(LOW) applied on UI thread, then concurrent show(NORMAL) dispatches a second UI update
+        assert!(request_mem_target(&mut map, "webtab-1", true));
+        assert_eq!(take_mem_target_on_ui(&mut map, "webtab-1"), Some(true));
+        assert_eq!(map["webtab-1"], MemTargetState { desired_low: true, applied_low: true, in_flight: false });
+        assert!(!request_mem_target(&mut map, "webtab-1", true));
+
+        assert!(request_mem_target(&mut map, "webtab-1", false));
+        assert_eq!(take_mem_target_on_ui(&mut map, "webtab-1"), Some(false));
+        assert_eq!(map["webtab-1"], MemTargetState { desired_low: false, applied_low: false, in_flight: false });
+
+        // Failed dispatch clears in_flight so subsequent attempts can retry
+        assert!(request_mem_target(&mut map, "webtab-1", true));
+        clear_mem_target_in_flight(&mut map, "webtab-1");
+        assert!(request_mem_target(&mut map, "webtab-1", true));
+
+        // Removing the label before UI executes (e.g. webtab_close / webtab_profile_delete) is a no-op
+        map.remove("webtab-1");
+        assert_eq!(take_mem_target_on_ui(&mut map, "webtab-1"), None);
     }
 }

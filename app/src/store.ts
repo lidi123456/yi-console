@@ -1269,6 +1269,8 @@ if (typeof document !== 'undefined') {
 
 const sessionEvictListeners = new Set<(hostId: string, sid: string) => void>();
 const hostEvictListeners = new Set<(hostId: string) => void>();
+const sessionUpdatedListeners = new Set<(hostId: string, info: SessionInfo) => void>();
+const hostSessionsSyncedListeners = new Set<(hostId: string, sessions: readonly SessionInfo[]) => void>();
 
 export function onSessionEvicted(fn: (hostId: string, sid: string) => void): () => void {
   sessionEvictListeners.add(fn);
@@ -1281,6 +1283,20 @@ export function onHostEvicted(fn: (hostId: string) => void): () => void {
   hostEvictListeners.add(fn);
   return () => {
     hostEvictListeners.delete(fn);
+  };
+}
+
+export function onSessionUpdated(fn: (hostId: string, info: SessionInfo) => void): () => void {
+  sessionUpdatedListeners.add(fn);
+  return () => {
+    sessionUpdatedListeners.delete(fn);
+  };
+}
+
+export function onHostSessionsSynced(fn: (hostId: string, sessions: readonly SessionInfo[]) => void): () => void {
+  hostSessionsSyncedListeners.add(fn);
+  return () => {
+    hostSessionsSyncedListeners.delete(fn);
   };
 }
 
@@ -1505,6 +1521,7 @@ export async function refreshSessions(hostId: string) {
   try {
     const list = await rpc<SessionInfo[]>(hostId, 'session.list');
     pruneHostSessions(hostId, list);
+    for (const fn of hostSessionsSyncedListeners) fn(hostId, list);
     seedSideChatBaseline(hostId, list);
     const before = new Map((state.sessions[hostId] ?? []).map((x) => [x.id, x]));
     const seenNow: { hostId: string; sessionId: string; endedAt: number }[] = [];
@@ -2891,6 +2908,7 @@ function onNotification(hostId: string, method: string, p: any) {
       break;
     case 'session.updated': {
       upsertSession(hostId, p);
+      for (const fn of sessionUpdatedListeners) fn(hostId, p);
       const updKey = skey(hostId, p.id);
       const updData = sessionData.get(updKey);
       if (updData && invalidateStaleLivePlaceholder(updData, p)) {
