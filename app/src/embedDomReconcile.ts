@@ -67,8 +67,9 @@ function reconcileContainer(
   const usedLive = new Set<ChildNode>();
   let lastLiveIdx = -1;
 
-  // Snapshot all live placeholders remaining in this subtree to check containment cleanly
+  // Snapshot all live placeholders and target hosts so we never mistake a portal host itself for a wrapper element
   const allLivePairs = Array.from(livePlaceholderMap.entries());
+  const liveTargets = new Set<Element>(livePlaceholderMap.values());
 
   for (let i = 0; i < nextChildren.length; i++) {
     const nextChild = nextChildren[i];
@@ -93,6 +94,9 @@ function reconcileContainer(
     const anc = directChildOf(liveParent, insidePairs[0][1]);
     if (!anc || anc.nodeType !== 1) continue;
     const ancEl = anc as Element;
+    // Never treat a portal host itself (e.g. `div.md-embed-portal`) as a mutable wrapper ancestor
+    // if the new DOM wraps its placeholder inside another `<div>` (would wipe Portal children / throw HierarchyRequestError).
+    if (liveTargets.has(ancEl)) continue;
     const pos = liveIndex.get(ancEl);
     if (
       ancEl.tagName !== nextEl.tagName ||

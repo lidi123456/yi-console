@@ -12,6 +12,7 @@ import {
   svgHasScripts,
 } from '../src/embedMarkdown.ts';
 import { reconcileMarkdownWithPortals } from '../src/embedDomReconcile.ts';
+import { activateSandbox, deactivateSandbox, setSandboxVisible } from '../src/embedRuntime.ts';
 import {
   isCacheableDiskFile,
   isDiskFileTab,
@@ -180,6 +181,9 @@ function createMockDom() {
       if (node.nodeType === 11) {
         for (const c of [...node.childNodes]) this.insertBefore(c, refNode);
         return node;
+      }
+      if (node.contains(this)) {
+        throw new Error('HierarchyRequestError: The new child element contains the parent.');
       }
       node._detach();
       const idx = refNode ? this.childNodes.indexOf(refNode) : -1;
@@ -372,5 +376,63 @@ describe('embedDomReconcile: zero-detach streaming portal preservation', () => {
     reconcileMarkdownWithPortals(root, f2, '[data-embed="s2"]', (p) => p.dataset.slot, targets);
     assert.equal(root.firstChild.tagName, 'BLOCKQUOTE');
     assert.equal(root.firstChild.firstChild, target0);
+  });
+
+  test('does not mistake a direct-child div.md-embed-portal for a mutable wrapper when wrapped in another div', () => {
+    const { doc, root } = createMockDom();
+    const target0 = doc.createElement('div', { class: 'md-embed-portal' });
+    const iframe0 = doc.createElement('iframe', { src: 'http://127.0.0.1/fsv/tok0/index.html' });
+    target0.append(iframe0);
+    const targets = new Map([['html-code:0', target0]]);
+
+    // Mount directly under root
+    const f1 = doc.createDocumentFragment();
+    f1.append(doc.createElement('div', { 'data-embed': 'd1', 'data-slot': 'html-code:0' }));
+    reconcileMarkdownWithPortals(root, f1, '[data-embed="d1"]', (p) => p.dataset.slot, targets);
+    assert.equal(root.firstChild, target0);
+
+    // Next render wraps the placeholder in a same-tag <div class="wrapper">
+    const f2 = doc.createDocumentFragment();
+    const wrapper = doc.createElement('div', { class: 'wrapper' });
+    wrapper.append(doc.createElement('div', { 'data-embed': 'd2', 'data-slot': 'html-code:0' }));
+    f2.append(wrapper);
+    reconcileMarkdownWithPortals(root, f2, '[data-embed="d2"]', (p) => p.dataset.slot, targets);
+
+    assert.equal(root.firstChild.tagName, 'DIV');
+    assert.equal(root.firstChild.getAttribute('class'), 'wrapper');
+    assert.equal(root.firstChild.firstChild, target0);
+    assert.equal(target0.getAttribute('class'), 'md-embed-portal', 'portal host class must not be clobbered');
+    assert.equal(target0.contains(iframe0), true, 'portal children must remain intact');
+  });
+});
+
+describe('embedRuntime: bounded sandbox pool eviction priority', () => {
+  test('evicts off-screen sandboxes before visible or pinned ones when exceeding 16', () => {
+    const suspended = [];
+    const ids = [];
+    try {
+      // Mount 16 sandboxes: #0 visible, #1 pinned off-screen, #2..#15 off-screen
+      for (let i = 0; i < 16; i++) {
+        const id = `test-pool-${i}`;
+        ids.push(id);
+        activateSandbox(id, () => suspended.push(id), i === 1, i === 0);
+      }
+      assert.deepEqual(suspended, []);
+
+      // Adding #16 (visible) must evict #2 (oldest non-pinned off-screen), NOT #0 (visible) or #1 (pinned)
+      const extra = 'test-pool-16';
+      ids.push(extra);
+      activateSandbox(extra, () => suspended.push(extra), false, true);
+      assert.deepEqual(suspended, ['test-pool-2']);
+
+      // Marking #3 visible and adding #17 must skip #3 and evict #4
+      setSandboxVisible('test-pool-3', true);
+      const extra2 = 'test-pool-17';
+      ids.push(extra2);
+      activateSandbox(extra2, () => suspended.push(extra2), false, true);
+      assert.deepEqual(suspended, ['test-pool-2', 'test-pool-4']);
+    } finally {
+      for (const id of ids) deactivateSandbox(id);
+    }
   });
 });

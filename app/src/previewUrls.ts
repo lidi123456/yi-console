@@ -140,13 +140,16 @@ export async function previewInlineUrl(
   html: string,
   kind: 'html' | 'svg' = 'html',
   allowExternal = false,
+  forceRefresh = false,
 ): Promise<string> {
   const key = inlineCacheKey(html, kind, allowExternal);
-  const cached = inlineUrlCache.get(key);
-  if (cached) {
-    inlineUrlCache.delete(key);
-    inlineUrlCache.set(key, cached);
-    return cached;
+  if (!forceRefresh) {
+    const cached = inlineUrlCache.get(key);
+    if (cached) {
+      inlineUrlCache.delete(key);
+      inlineUrlCache.set(key, cached);
+      return cached;
+    }
   }
   const r = await hubCall<{ token: string }>('preview.inline', {
     html,

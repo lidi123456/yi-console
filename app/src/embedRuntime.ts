@@ -5,7 +5,7 @@
 //   sandboxes beyond the cap are evicted and auto-resume when scrolled back into view)
 // - DOMPurify v3 declarative SVG sanitizer preserving CSS/SMIL animations while blocking scripts & external refs
 import DOMPurify from 'dompurify';
-import { isUnsafeCssStyle, SVG_URL_ATTRS } from './cssFilter';
+import { isUnsafeCssStyle, SVG_URL_ATTRS } from './cssFilter.ts';
 
 // ---------- Global Media Playback Mutual Exclusion ----------
 
@@ -62,9 +62,14 @@ export function nextSandboxId(): string {
   return `sb-${++sandboxSeq}`;
 }
 
-export function activateSandbox(id: string, onSuspend: () => void, pinned = false): void {
+export function activateSandbox(
+  id: string,
+  onSuspend: () => void,
+  pinned = false,
+  initialVisible?: boolean,
+): void {
   const prev = activeSandboxes.get(id);
-  const visible = prev ? prev.visible : true;
+  const visible = initialVisible ?? (prev ? prev.visible : false);
   if (prev) {
     activeSandboxes.delete(id);
     activeSandboxes.set(id, { onSuspend, pinned, visible });

@@ -44,6 +44,15 @@ function looksLikeHtmlText(s: string): boolean {
   return /<(?:!doctype|html|head|body|script|style|svg|canvas|div|section|main|header|article|meta|link|title)\b/i.test(s);
 }
 
+/** Synchronous check matching the IntersectionObserver `200px` rootMargin so bulk-mounted
+ *  off-screen sandboxes report `visible = false` before the first async IO callback fires. */
+function isNearViewport(el: HTMLElement | null): boolean {
+  if (!el || typeof window === 'undefined') return false;
+  const r = el.getBoundingClientRect();
+  if (r.width === 0 && r.height === 0) return false;
+  return r.bottom >= -200 && r.top <= window.innerHeight + 200;
+}
+
 export function ChatSandboxCodeCard({
   kind,
   source,
@@ -69,20 +78,26 @@ export function ChatSandboxCodeCard({
   const isSvg = kind === 'svg-code';
   const lang = isSvg ? 'svg' : 'html';
   const shouldAutoShow = autoPreview && embedMode === 'full';
-  const [activeTab, setActiveTab] = useState<'preview' | 'source'>(() => (shouldAutoShow || previewOpen ? 'preview' : 'source'));
+  const inFrameMode = shouldAutoShow || previewOpen;
+  const [activeTab, setActiveTab] = useState<'preview' | 'source'>(() => (inFrameMode ? 'preview' : 'source'));
   const [copied, setCopied] = useState(false);
   const [allowExternal, setAllowExternal] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const [height, setHeight] = useState(360);
   const [hibernated, setHibernated] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [iframeUrl, setIframeUrl] = useState<string | null>(() =>
-    closed && !svgHasScripts(source) && isSvg ? null : closed ? getCachedPreviewInlineUrl(source, isSvg ? 'svg' : 'html', false) : null,
-  );
+  const [iframeUrl, setIframeUrl] = useState<string | null>(() => {
+    if (!inFrameMode || !closed) return null;
+    if (isSvg && !svgHasScripts(source)) return null;
+    return getCachedPreviewInlineUrl(source, isSvg ? 'svg' : 'html', false);
+  });
   const [error, setError] = useState<string | null>(null);
   const [tGen, setTGen] = useState(getPreviewTransportGen);
   const sandboxIdRef = useRef<string | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
+  const hibernatedRef = useRef(hibernated);
+  hibernatedRef.current = hibernated;
+  const lastVisibleRef = useRef<boolean | null>(null);
 
   useEffect(() => onPreviewTransportOpen(() => setTGen(getPreviewTransportGen())), []);
 
@@ -110,8 +125,8 @@ export function ChatSandboxCodeCard({
   }, [useSvgImg, declarativeSvg]);
 
   const externalHosts = useMemo(() => (closed ? detectExternalHosts(source) : []), [closed, source]);
-  const inFrameMode = shouldAutoShow || previewOpen;
-  const needsIframe = inFrameMode && activeTab === 'preview' && closed && !useSvgImg && !hibernated;
+  const wantsIframePreview = inFrameMode && activeTab === 'preview' && closed && !useSvgImg;
+  const needsIframe = wantsIframePreview && !hibernated;
 
   // Bounded resident sandbox pool (up to 16 concurrent iframes; fullscreen sandboxes stay pinned)
   useEffect(() => {
@@ -124,33 +139,47 @@ export function ChatSandboxCodeCard({
     }
     const id = sandboxIdRef.current ?? nextSandboxId();
     sandboxIdRef.current = id;
-    activateSandbox(id, () => setHibernated(true), isFullscreen);
+    const vis = lastVisibleRef.current ?? isNearViewport(hostRef.current);
+    activateSandbox(id, () => setHibernated(true), isFullscreen, vis);
     return () => {
       deactivateSandbox(id);
       if (sandboxIdRef.current === id) sandboxIdRef.current = null;
     };
   }, [needsIframe, isFullscreen]);
 
-  // Sandboxes stay resident when scrolled off-screen (browsers natively throttle off-screen rAF/timers).
-  // Track visibility for LRU eviction priority (>16 cap) and seamlessly auto-resume if ever evicted.
+  // Persistent IntersectionObserver (never torn down when `hibernated` changes):
+  // - Reports latest visibility for LRU eviction priority (>16 cap)
+  // - Auto-resumes ONLY on a genuine off-screen -> visible (`false -> true`) scroll transition,
+  //   so a sandbox evicted while visible stays paused for manual resume with zero eviction loop.
   useEffect(() => {
     const el = hostRef.current;
-    if (!el || (!needsIframe && !hibernated) || typeof IntersectionObserver === 'undefined') return;
+    if (!el || !wantsIframePreview || typeof IntersectionObserver === 'undefined') {
+      lastVisibleRef.current = null;
+      return;
+    }
+    lastVisibleRef.current = isNearViewport(el);
     const io = new IntersectionObserver(
       (entries) => {
-        const visible = entries.some((e) => e.isIntersecting);
+        const latest = entries[entries.length - 1];
+        if (!latest) return;
+        const visible = latest.isIntersecting;
+        const prevVisible = lastVisibleRef.current;
+        lastVisibleRef.current = visible;
         if (sandboxIdRef.current) setSandboxVisible(sandboxIdRef.current, visible);
-        if (visible && hibernated) setHibernated(false);
+        if (prevVisible === false && visible && hibernatedRef.current) {
+          setHibernated(false);
+        }
       },
       { rootMargin: '200px' },
     );
     io.observe(el);
     return () => {
       io.disconnect();
+      lastVisibleRef.current = null;
     };
-  }, [needsIframe, hibernated]);
+  }, [wantsIframePreview]);
 
-  // Issue preview.inline token for sandbox iframe (synchronous cache hit avoids spinner flash across Live -> Final handoff)
+  // Issue preview.inline token for sandbox iframe (synchronous cache hit on initial load; manual reload forces fresh token)
   useEffect(() => {
     if (!needsIframe) {
       setIframeUrl(null);
@@ -159,12 +188,15 @@ export function ChatSandboxCodeCard({
     let alive = true;
     setError(null);
     const kindParam = isSvg ? 'svg' : 'html';
-    const cached = getCachedPreviewInlineUrl(source, kindParam, allowExternal);
-    if (cached) {
-      setIframeUrl(`${cached}${reloadTick ? `?r=${reloadTick}` : ''}`);
-      return;
+    const forceRefresh = reloadTick > 0;
+    if (!forceRefresh) {
+      const cached = getCachedPreviewInlineUrl(source, kindParam, allowExternal);
+      if (cached) {
+        setIframeUrl(cached);
+        return;
+      }
     }
-    previewInlineUrl(source, kindParam, allowExternal)
+    previewInlineUrl(source, kindParam, allowExternal, forceRefresh)
       .then((u) => {
         if (!alive) return;
         setIframeUrl(`${u}${reloadTick ? `?r=${reloadTick}` : ''}`);
@@ -345,7 +377,7 @@ export function ChatSandboxCodeCard({
             </div>
           )
         ) : hibernated ? (
-          <div className="embed-hibernated">
+          <div className="embed-hibernated" style={{ minHeight: height }}>
             <span>{t('sandboxPaused')}</span>
             <button type="button" className="btn small" onClick={() => setHibernated(false)}>
               {t('resumePreview')}
@@ -402,10 +434,14 @@ export function ChatHtmlFileCard({
   const [tGen, setTGen] = useState(getPreviewTransportGen);
   const sandboxIdRef = useRef<string | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
+  const hibernatedRef = useRef(hibernated);
+  hibernatedRef.current = hibernated;
+  const lastVisibleRef = useRef<boolean | null>(null);
 
   useEffect(() => onPreviewTransportOpen(() => setTGen(getPreviewTransportGen())), []);
 
-  const active = started && !hibernated && !!ctx;
+  const wantsActive = started && !!ctx;
+  const active = wantsActive && !hibernated;
 
   useEffect(() => {
     if (!active) {
@@ -417,29 +453,42 @@ export function ChatHtmlFileCard({
     }
     const id = sandboxIdRef.current ?? nextSandboxId();
     sandboxIdRef.current = id;
-    activateSandbox(id, () => setHibernated(true), isFullscreen);
+    const vis = lastVisibleRef.current ?? isNearViewport(hostRef.current);
+    activateSandbox(id, () => setHibernated(true), isFullscreen, vis);
     return () => {
       deactivateSandbox(id);
       if (sandboxIdRef.current === id) sandboxIdRef.current = null;
     };
   }, [active, isFullscreen]);
 
+  // Persistent IntersectionObserver: auto-resumes only on off-screen -> visible transitions (prevents >16 eviction loop)
   useEffect(() => {
     const el = hostRef.current;
-    if (!el || (!active && !hibernated) || typeof IntersectionObserver === 'undefined') return;
+    if (!el || !wantsActive || typeof IntersectionObserver === 'undefined') {
+      lastVisibleRef.current = null;
+      return;
+    }
+    lastVisibleRef.current = isNearViewport(el);
     const io = new IntersectionObserver(
       (entries) => {
-        const visible = entries.some((e) => e.isIntersecting);
+        const latest = entries[entries.length - 1];
+        if (!latest) return;
+        const visible = latest.isIntersecting;
+        const prevVisible = lastVisibleRef.current;
+        lastVisibleRef.current = visible;
         if (sandboxIdRef.current) setSandboxVisible(sandboxIdRef.current, visible);
-        if (visible && hibernated) setHibernated(false);
+        if (prevVisible === false && visible && hibernatedRef.current) {
+          setHibernated(false);
+        }
       },
       { rootMargin: '200px' },
     );
     io.observe(el);
     return () => {
       io.disconnect();
+      lastVisibleRef.current = null;
     };
-  }, [active, hibernated]);
+  }, [wantsActive]);
 
   useEffect(() => {
     if (!active || !ctx) {
@@ -619,7 +668,7 @@ export function ChatHtmlFileCard({
             </div>
           </div>
         ) : hibernated ? (
-          <div className="embed-hibernated">
+          <div className="embed-hibernated" style={{ minHeight: height }}>
             <span>{t('sandboxPaused')}</span>
             <button type="button" className="btn small" onClick={() => setHibernated(false)}>
               {t('resumePreview')}
