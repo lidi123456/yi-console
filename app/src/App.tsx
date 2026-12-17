@@ -34,6 +34,7 @@ import { AccountManagerHost } from './components/AccountManagerModal';
 import { QuotaDialogHost } from './homeQuick';
 import { BrowserProfileModalHost } from './components/BrowserProfileModal';
 import { WorktreeSpaceModalHost } from './components/WorktreeSpaceModal';
+import { BatchDeleteModalHost } from './components/BatchDeleteModal';
 import { getT, useLang } from './i18n';
 
 const t = getT('app');
@@ -184,6 +185,7 @@ export function App() {
       <QuotaDialogHost />
       <BrowserProfileModalHost />
       <WorktreeSpaceModalHost />
+      <BatchDeleteModalHost />
       <ConnectAppModalHost />
       <Palette />
       <QuickCaptureHost />

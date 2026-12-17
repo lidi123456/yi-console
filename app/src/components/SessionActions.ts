@@ -2,18 +2,19 @@ import { botCall, refreshBots, requestAdoptSession, switchBotTool, type BotConfi
 import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { selectableTools } from '../newSessionTools';
-import { agentCapsOf, errorToast, getState, handleSessionsRemoved, hostAgents, hostStatus, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
+import { agentCapsOf, errorToast, getState, handleSessionsRemoved, hostAgents, hostStatus, loadSession, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
-import { agentCaps, isAiSession, isHostSession, sessionAcpAgent, sessionAgentId, sessionProjectDir, sessionToolLabel, TOOL_LABEL, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
+import { agentCaps, isAiSession, isHostSession, sessionAcpAgent, sessionAgentId, sessionToolLabel, TOOL_LABEL, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { markSeen, markUnread, unseenTurn } from '../overview';
-import { normDirKey } from '../sidebarOrder';
 import { canToggleReadState } from '../sidebarStatus';
 import { canReferenceSessions, sessionDigest } from '../sessionRefs';
 import { writeClipboard } from '../clipboard';
 import { hasAgentAuth } from '../agentAuthMenu';
+import { selectDeletable, type BatchDeleteRule } from '../sessionBatchDelete';
 import { openAccountManager } from './AccountManagerModal';
+import { openBatchDeleteModal } from './BatchDeleteModal';
 import { openBrowserProfileModal } from './BrowserProfileModal';
 import { closeWebTabsMatching, NATIVE_WEB, nativeProfileDelete, nativeProfileStorageId } from './NativeWeb';
 import { askConfirm, askText, openMenu, type MenuItem } from './Overlay';
@@ -261,71 +262,36 @@ async function readableSessionsMenu(hostId: string, info: SessionInfo) {
   );
 }
 
-/** Delete every session in one working directory (the sidebar's directory row). Bottom-panel terminals go with their chat in Hub::delete */
-export async function deleteDirSessions(hostId: string, cwd: string) {
-  const targetDir = normDirKey(cwd);
-  const list = (getState().sessions[hostId] ?? []).filter(
-    (s) => isHostSession(s) && s.tool !== 'browser' && normDirKey(sessionProjectDir(s)) === targetDir,
-  );
-  if (list.length === 0) return;
-  const busy = list.filter((s) => s.status === 'running' || s.status === 'starting' || s.status === 'waiting-permission').length;
-  const name = cwd.split(/[\\/]/).filter(Boolean).pop() || cwd;
-  const ok = await askConfirm({
-    title: tx('deleteAllSessionsIn', { name, length: list.length }),
-    message:
-      tx('onlyRemovesTheRecordsIn') +
-      (busy ? tx('ofThemAreRunningAnd', { busy }) : ''),
-    okText: tx('deleteAll'),
-    danger: true,
+/** Open the unified batch-delete confirmation checklist for one directory using a quick-clean rule. */
+export function openDirBatchDelete(
+  hostId: string,
+  cwd: string,
+  rule: BatchDeleteRule,
+  staleDays: number,
+  now = Date.now(),
+) {
+  const st = getState();
+  const allHostSessions = st.sessions[hostId] ?? [];
+  const activeSessionId =
+    st.view.kind === 'session' && st.view.hostId === hostId ? st.view.sessionId : null;
+  const sel = selectDeletable(allHostSessions, cwd, rule, {
+    staleDays,
+    now,
+    isUnseen: (s) => unseenTurn(hostId, s),
+    activeSessionId,
   });
-  if (!ok) return;
-  const v = getState().view;
-  const activeSid = v.kind === 'session' && v.hostId === hostId ? v.sessionId : null;
-  const ordered = activeSid
-    ? [...list.filter((s) => s.id !== activeSid), ...list.filter((s) => s.id === activeSid)]
-    : list;
-  // Also reap hidden workspace-scoped shared terminals whose directory is no longer owned by any surviving session.
-  const deletingIds = new Set(ordered.map((s) => s.id));
-  const allHostSessions = getState().sessions[hostId] ?? [];
-  const survivingCwds = new Set(
-    allHostSessions
-      .filter((s) => isHostSession(s) && !deletingIds.has(s.id))
-      .map((s) => normDirKey(s.cwd)),
-  );
-  const removedCwds = new Set([targetDir, ...ordered.map((s) => normDirKey(s.cwd))]);
-  const wsTerms = allHostSessions.filter(
-    (s) =>
-      !!s.workspaceDir &&
-      !deletingIds.has(s.id) &&
-      removedCwds.has(normDirKey(s.workspaceDir)) &&
-      !survivingCwds.has(normDirKey(s.workspaceDir)),
-  );
-  const allToDelete = [...ordered, ...wsTerms];
-  const release = markSessionsDeleting(
-    hostId,
-    allToDelete.map((s) => s.id),
-  );
-  const deleted: string[] = [];
-  let failed = 0;
-  try {
-    for (const s of allToDelete) {
-      try {
-        await rpc(hostId, 'session.delete', { sessionId: s.id });
-        deleted.push(s.id);
-      } catch {
-        if (deletingIds.has(s.id)) failed++;
-      }
-    }
-  } finally {
-    release();
+  if (sel.candidates.length === 0) {
+    toast(tx('batchNothingToClean'), 'info');
+    return;
   }
-  if (deleted.length) handleSessionsRemoved(hostId, deleted);
-  toast(
-    failed
-      ? tx('deletedSessionsFailed', { v: list.length - failed, failed })
-      : tx('deletedSessions', { length: list.length }),
-    failed ? 'error' : 'info',
-  );
+  openBatchDeleteModal({
+    hostId,
+    cwd,
+    rule,
+    candidates: sel.candidates,
+    defaultSelectedIds: sel.defaultSelectedIds,
+    protectedCount: sel.protectedCount,
+  });
 }
 
 export async function deleteSession(hostId: string, info: SessionInfo, deleteProfile?: boolean) {
@@ -510,7 +476,13 @@ function idItems(hostId: string, info: SessionInfo, opts?: { omitResume?: boolea
 }
 
 /** Files sessions have no process or conversation: only the session-record actions and directory shortcuts make sense */
-function filesMenu(hostId: string, info: SessionInfo, inSession?: boolean, reorderItems?: MenuItem[]): (MenuItem | '-')[] {
+function filesMenu(
+  hostId: string,
+  info: SessionInfo,
+  inSession?: boolean,
+  reorderItems?: MenuItem[],
+  onSelectMultiple?: () => void,
+): (MenuItem | '-')[] {
   const sid = info.id;
   return [
     ...(inSession ? [] : [{ label: tx('open'), icon: 'folder', run: () => navigate({ kind: 'session', hostId, sessionId: sid }) }]),
@@ -521,6 +493,9 @@ function filesMenu(hostId: string, info: SessionInfo, inSession?: boolean, reord
       run: () => renameSession(hostId, info),
     },
     { label: info.pinned ? tx('unpin') : tx('pin'), icon: 'pin', run: () => call(hostId, sid, 'session.pin', { pinned: !info.pinned }) },
+    ...(!inSession && onSelectMultiple
+      ? [{ label: tx('selectMultiple'), icon: 'check-sq', run: onSelectMultiple }]
+      : []),
     ...(reorderItems?.length ? ['-' as const, ...reorderItems] : []),
     '-',
     ...(inSession ? [] : [{ label: tx('viewChanges'), icon: 'diff', run: () => showChanges(hostId, sid) }]),
@@ -702,6 +677,8 @@ export function sessionMenu(
     onNotes?: () => void;
     /** Desktop exposes "New Side Chat" in the top bar, so this entry only appears in the menu on mobile */
     onNewSideChat?: () => void;
+    /** Sidebar-only entry point into inline workspace multi-select (also used by mobile touch long-press) */
+    onSelectMultiple?: () => void;
     onPromptOutline?: () => void;
     outlineActive?: boolean;
     promptCount?: number;
@@ -718,7 +695,7 @@ export function sessionMenu(
   const mobile = isMobile();
   const curView = getState().view;
   const isCurrentSession = !!opts.inSession || (curView.kind === 'session' && curView.hostId === hostId && curView.sessionId === sid);
-  if (info.tool === 'files') return filesMenu(hostId, info, opts.inSession, opts.reorderItems);
+  if (info.tool === 'files') return filesMenu(hostId, info, opts.inSession, opts.reorderItems, opts.onSelectMultiple);
   if (info.tool === 'browser') return browserMenu(hostId, info, opts.inSession, opts.reorderItems);
   if (info.bot?.role === 'bot') return botSessionMenu(hostId, info, opts);
   return [
@@ -739,6 +716,9 @@ export function sessionMenu(
             icon: 'pin',
             run: () => call(hostId, sid, 'session.pin', { pinned: !info.pinned }),
           },
+          ...(!opts.inSession && opts.onSelectMultiple
+            ? [{ label: tx('selectMultiple'), icon: 'check-sq', run: opts.onSelectMultiple }]
+            : []),
           ...(!isCurrentSession && canToggleReadState(info)
             ? [
                 unseenTurn(hostId, info)

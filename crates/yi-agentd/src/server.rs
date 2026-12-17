@@ -1040,6 +1040,17 @@ fn is_bot_session_control_rpc(hub: &Hub, method: &str, p: &Value) -> bool {
                 check_item(p)
             }
         }
+        methods::SESSION_BATCH_DELETE => p
+            .get("sessionIds")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|sid| is_bot_session(hub, sid))
+                })
+            }),
         methods::SESSION_SEND
         | methods::SESSION_INTERRUPT
         | methods::SESSION_INTERRUPTED
@@ -3410,6 +3421,66 @@ async fn dispatch_inner(
             tokio::task::spawn_blocking(move || hub2.delete_with_opts(&sid, delete_profile)).await??;
             Value::Null
         }
+        SESSION_BATCH_DELETE => {
+            let raw_ids = p
+                .get("sessionIds")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing parameter: sessionIds",
+                    )
+                    .param("param", "sessionIds")
+                })?;
+            let delete_profile = p["deleteProfile"].as_bool().unwrap_or(false);
+            let mut seen = std::collections::HashSet::with_capacity(raw_ids.len());
+            let mut ordered_ids: Vec<String> = Vec::with_capacity(raw_ids.len());
+            for item in raw_ids {
+                if let Some(sid) = item.as_str().map(str::trim).filter(|id| !id.is_empty()) {
+                    if seen.insert(sid.to_string()) {
+                        ordered_ids.push(sid.to_string());
+                    }
+                }
+            }
+            let mut deleted: Vec<String> = Vec::new();
+            let mut missing: Vec<String> = Vec::new();
+            let mut failed: Vec<Value> = Vec::new();
+            // Execute strictly sequentially in caller order so sessions sharing a worktree never race
+            // archive hooks or `worktree_remove`, and the caller's active-last ordering is preserved.
+            for sid in ordered_ids {
+                hub.prepare_session_delete(&sid, delete_profile).await;
+                let hub2 = hub.clone();
+                let sid_clone = sid.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    hub2.delete_with_opts(&sid_clone, delete_profile)
+                })
+                .await?;
+                match res {
+                    Ok(()) => deleted.push(sid),
+                    Err(e) => {
+                        let app = e.chain().find_map(|c| c.downcast_ref::<AppError>());
+                        if app.is_some_and(|a| a.code == error_codes::NOT_FOUND) {
+                            missing.push(sid);
+                        } else {
+                            let mut entry = json!({
+                                "sessionId": sid,
+                                "error": e.to_string(),
+                            });
+                            if let Some(d) = app.and_then(|a| a.detail.clone()) {
+                                entry["errorDetail"] = json!(d);
+                            }
+                            failed.push(entry);
+                        }
+                    }
+                }
+            }
+            json!({
+                "deleted": deleted,
+                "missing": missing,
+                "failed": failed,
+            })
+        }
         SESSION_RENAME => {
             let sid = s(&p, "sessionId")?.to_string();
             let title = s(&p, "title")?.to_string();
@@ -4216,6 +4287,22 @@ mod tests {
                 "expected {m} targeting normal session to be allowed"
             );
         }
+        assert!(
+            is_bot_session_control_rpc(
+                &hub,
+                methods::SESSION_BATCH_DELETE,
+                &json!({ "sessionIds": ["norm_sess_1", "bot_sess_1"] })
+            ),
+            "expected session.batchDelete targeting a bot session to be blocked"
+        );
+        assert!(
+            !is_bot_session_control_rpc(
+                &hub,
+                methods::SESSION_BATCH_DELETE,
+                &json!({ "sessionIds": ["norm_sess_1"] })
+            ),
+            "expected session.batchDelete targeting normal sessions to be allowed"
+        );
         assert!(!is_bot_session_control_rpc(
             &hub,
             methods::SESSION_CREATE,
@@ -5023,5 +5110,84 @@ mod tests {
         drop(lines2);
         drop(cw2);
         task_local.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_batch_delete_deduplicates_deletes_in_order_and_classifies_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().display().to_string();
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+
+        let s1 = dispatch_inner(
+            &hub,
+            None,
+            true,
+            methods::SESSION_CREATE,
+            json!({ "tool": "files", "cwd": cwd, "title": "first" }),
+        )
+        .await
+        .unwrap();
+        let s2 = dispatch_inner(
+            &hub,
+            None,
+            true,
+            methods::SESSION_CREATE,
+            json!({ "tool": "files", "cwd": cwd, "title": "second" }),
+        )
+        .await
+        .unwrap();
+        let sid1 = s1["id"].as_str().unwrap().to_string();
+        let sid2 = s2["id"].as_str().unwrap().to_string();
+
+        let (client, server_side) = tokio::io::duplex(16 * 1024);
+        let (cr, mut cw) = tokio::io::split(client);
+        let (sr, sw) = tokio::io::split(server_side);
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(
+            Some(u32::MAX),
+            serve_conn(hub.clone(), sr, sw, "local"),
+        ));
+        let mut lines = tokio::io::BufReader::new(cr).lines();
+
+        // Missing sessionIds param -> INVALID_PARAMS
+        let bad_req = serde_json::to_string(&json!({
+            "id": 1,
+            "method": methods::SESSION_BATCH_DELETE,
+            "params": {}
+        }))
+        .unwrap();
+        cw.write_all(format!("{bad_req}\n").as_bytes()).await.unwrap();
+        let bad_resp: Value = loop {
+            let v: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if v["id"] == 1 {
+                break v;
+            }
+        };
+        assert_eq!(bad_resp["error"]["code"], error_codes::INVALID_PARAMS, "{bad_resp}");
+
+        // Valid batch with duplicates + one missing session ID
+        let ok_req = serde_json::to_string(&json!({
+            "id": 2,
+            "method": methods::SESSION_BATCH_DELETE,
+            "params": {
+                "sessionIds": [&sid1, &sid1, "nonexistent-sid", &sid2]
+            }
+        }))
+        .unwrap();
+        cw.write_all(format!("{ok_req}\n").as_bytes()).await.unwrap();
+        let ok_resp: Value = loop {
+            let v: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if v["id"] == 2 {
+                break v;
+            }
+        };
+        assert!(ok_resp["error"].is_null(), "{ok_resp}");
+        assert_eq!(ok_resp["result"]["deleted"], json!([sid1, sid2]));
+        assert_eq!(ok_resp["result"]["missing"], json!(["nonexistent-sid"]));
+        assert_eq!(ok_resp["result"]["failed"], json!([]));
+        assert!(hub.list().is_empty());
+
+        drop(lines);
+        drop(cw);
+        task.await.unwrap();
     }
 }

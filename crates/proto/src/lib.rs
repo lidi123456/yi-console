@@ -3099,6 +3099,8 @@ pub mod methods {
     pub const SESSION_PERMISSION: &str = "session.permission";
     pub const SESSION_KILL: &str = "session.kill";
     pub const SESSION_DELETE: &str = "session.delete";
+    /// {sessionIds: string[], deleteProfile?: bool} -> {deleted: string[], missing: string[], failed: [{sessionId, error, errorDetail?}]}
+    pub const SESSION_BATCH_DELETE: &str = "session.batchDelete";
     pub const SESSION_RENAME: &str = "session.rename";
     pub const PTY_INPUT: &str = "pty.input";
     pub const PTY_RESIZE: &str = "pty.resize";

@@ -29,7 +29,9 @@ import { isLocalBrowserHost, resolveBrowserEngine } from '../browserEngine';
 import { openBrowserProfileModal } from './BrowserProfileModal';
 import { openWorktreeSpaceModal } from './WorktreeSpaceModal';
 import { NATIVE_WEB } from './NativeWeb';
-import { deleteDirSessions, openTerminal, renameSession, sessionMenu, sideSessionMenu } from './SessionActions';
+import { openDirBatchDelete, openTerminal, renameSession, sessionMenu, sideSessionMenu } from './SessionActions';
+import { dirWorkspaceSessions, isFoldedOldSession, selectDeletable, type BatchDeleteRule } from '../sessionBatchDelete';
+import { SidebarBatchPane } from './SidebarBatchPane';
 import { sideChatTitle } from '../sideChat';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { MOD } from './Palette';
@@ -299,6 +301,7 @@ function SessionRow({
   now,
   drag,
   reorderItems,
+  onSelectMultiple,
 }: {
   hostId: string;
   s: SessionInfo;
@@ -309,6 +312,7 @@ function SessionRow({
   now: number;
   drag?: RowDragBind;
   reorderItems?: MenuItem[];
+  onSelectMultiple?: () => void;
 }) {
   const cls = sessionStatusClass(s);
   const hostKind = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind);
@@ -429,7 +433,13 @@ function SessionRow({
       ? `${s.title || tx('newSession')}\n${s.browser.profileName} · ${browserEngine === 'cdp' ? 'Chrome (CDP)' : tx('nativeWebviewEngine')}${s.browser.tabs?.length ? ` · ${tx('tabsCount', { count: s.browser.tabs.length })}` : ''}${sideTip ? `\n${sideTip}` : ''}`
       : `${s.title || tx('newSession')}\n${s.cwd}\n${mainStateLabel}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
 
-  const menuOpts = reorderItems?.length ? { reorderItems } : undefined;
+  const menuOpts =
+    reorderItems?.length || onSelectMultiple
+      ? {
+          ...(reorderItems?.length ? { reorderItems } : {}),
+          ...(onSelectMultiple ? { onSelectMultiple } : {}),
+        }
+      : undefined;
   const wrapClass = [
     'session-row-wrap',
     active ? 'active' : '',
@@ -555,12 +565,26 @@ function dirMenu(
   hostId: string,
   cwd: string,
   connected: boolean,
-  opts?: {
+  opts: {
+    sessions: readonly SessionInfo[];
+    staleDays: number;
+    now: number;
+    activeSessionId: string | null;
+    onEnterBatch: () => void;
     hasCustomOrder?: boolean;
     onResetOrder?: () => void;
     reorderItems?: MenuItem[];
   },
 ): (MenuItem | '-')[] {
+  const ctx = {
+    staleDays: opts.staleDays,
+    now: opts.now,
+    isUnseen: (s: SessionInfo) => unseenTurn(hostId, s),
+    activeSessionId: opts.activeSessionId,
+  };
+  const exitedSel = selectDeletable(opts.sessions, cwd, 'exited', ctx);
+  const foldedOldSel = opts.staleDays > 0 ? selectDeletable(opts.sessions, cwd, 'foldedOld', ctx) : null;
+  const allSel = selectDeletable(opts.sessions, cwd, 'all', ctx);
   return [
     { label: tx('searchHistoryInDirectory'), icon: 'history', disabled: !connected, run: () => openCliImportModal(hostId, cwd) },
     { label: tx('newSessionInDirectory'), icon: 'plus', disabled: !connected, run: () => openNewSession({ hostId, cwd }) },
@@ -581,7 +605,38 @@ function dirMenu(
         ]
       : []),
     '-',
-    { label: tx('deleteAllSessionsInDirectory'), icon: 'trash', danger: true, disabled: !connected, run: () => deleteDirSessions(hostId, cwd) },
+    {
+      label: tx('selectSessionsInDirectory'),
+      icon: 'check-sq',
+      disabled: !connected || allSel.dirTotal === 0,
+      run: opts.onEnterBatch,
+    },
+    {
+      label: tx('cleanExitedSessions'),
+      icon: 'trash',
+      hint: String(exitedSel.candidates.length),
+      disabled: !connected || exitedSel.candidates.length === 0,
+      run: () => openDirBatchDelete(hostId, cwd, 'exited', opts.staleDays, opts.now),
+    },
+    ...(foldedOldSel
+      ? [
+          {
+            label: tx('cleanFoldedOldSessions'),
+            icon: 'clock',
+            hint: String(foldedOldSel.candidates.length),
+            disabled: !connected || foldedOldSel.candidates.length === 0,
+            run: () => openDirBatchDelete(hostId, cwd, 'foldedOld', opts.staleDays, opts.now),
+          },
+        ]
+      : []),
+    {
+      label: tx('cleanAllSessionsInDirectory'),
+      icon: 'trash',
+      hint: String(allSel.dirTotal),
+      danger: true,
+      disabled: !connected || allSel.dirTotal === 0,
+      run: () => openDirBatchDelete(hostId, cwd, 'all', opts.staleDays, opts.now),
+    },
   ];
 }
 
@@ -636,6 +691,7 @@ function OldList({
   now,
   makeRowDrag,
   makeRowReorderItems,
+  onSelectMultipleFor,
 }: {
   k: string;
   old: SessionInfo[];
@@ -648,6 +704,7 @@ function OldList({
   now: number;
   makeRowDrag?: (s: SessionInfo) => RowDragBind | undefined;
   makeRowReorderItems?: (s: SessionInfo, idx: number) => MenuItem[] | undefined;
+  onSelectMultipleFor?: (s: SessionInfo) => (() => void) | undefined;
 }) {
   if (old.length === 0) return null;
   const rows = open ? old : old.filter(isActive);
@@ -664,6 +721,7 @@ function OldList({
           now={now}
           drag={open ? makeRowDrag?.(s) : undefined}
           reorderItems={open ? makeRowReorderItems?.(s, idx) : undefined}
+          onSelectMultiple={onSelectMultipleFor?.(s)}
         />
       ))}
       <button
@@ -721,6 +779,17 @@ function HostScopePane({
   const [folded, setFolded] = useState<string[]>(() => lsGet(`fold-dirs-${id}`, []));
   const [foldedWt, setFoldedWt] = useState<string[]>(() => lsGet(`fold-wt-${id}`, []));
   const [foldWeb, setFoldWeb] = useState<boolean>(() => lsGet(`fold-web-${id}`, false));
+  const [batchCwd, setBatchCwd] = useState<string | null>(null);
+  const [batchSelected, setBatchSelected] = useState<Set<string>>(() => new Set());
+  const [batchPreset, setBatchPreset] = useState<BatchDeleteRule | 'none' | ''>('');
+
+  const exitBatch = () => {
+    setBatchCwd(null);
+    setBatchSelected(new Set());
+    setBatchPreset('');
+  };
+
+  useBack(!!batchCwd, exitBatch);
 
   // Direct drag-and-drop state (no grip handle; strict per-scope isolation; click-vs-drag guard)
   const dragRef = useRef<SidebarDrag | null>(null);
@@ -745,7 +814,49 @@ function HostScopePane({
     dragRef.current = null;
     setDragging(null);
     setDropTarget(null);
+    exitBatch();
   }, [id]);
+
+  useEffect(() => {
+    if (!batchCwd) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+      if (document.querySelector('.modal-bg, .dlg-bg, .ctx-menu, .palette-scrim, .qo-scrim, .lightbox')) return;
+      const el = (e.target instanceof HTMLElement ? e.target : document.activeElement) as HTMLElement | null;
+      if (el) {
+        if (el.closest('.xterm, .cm-editor, textarea, [contenteditable="true"]')) return;
+        const input = el.closest('input');
+        if (input && input.type !== 'checkbox' && input.type !== 'radio' && input.type !== 'button') return;
+      }
+      e.preventDefault();
+      exitBatch();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [batchCwd]);
+
+  useEffect(() => {
+    if (!batchCwd) return;
+    const dirList = dirWorkspaceSessions(sessions ?? [], batchCwd);
+    if (dirList.length === 0) {
+      exitBatch();
+      return;
+    }
+    const valid = new Set(dirList.map((s) => s.id));
+    setBatchSelected((prev) => {
+      let changed = false;
+      for (const sid of prev) {
+        if (!valid.has(sid)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const sid of prev) if (valid.has(sid)) next.add(sid);
+      return next;
+    });
+  }, [batchCwd, sessions]);
 
   const toggleWtFold = (k: string) => {
     const next = foldedWt.includes(k) ? foldedWt.filter((x) => x !== k) : [...foldedWt, k];
@@ -771,6 +882,19 @@ function HostScopePane({
     setFolded(next);
   };
   const connected = h.status.status === 'connected';
+  const enterBatch = (cwd: string, initialIds: readonly string[] = []) => {
+    if (!connected) return;
+    setBatchCwd(cwd);
+    setBatchSelected(new Set(initialIds));
+    setBatchPreset('');
+  };
+  const selectMultipleFor = (s: SessionInfo): (() => void) | undefined => {
+    if (!connected || s.tool === 'browser') return undefined;
+    return () => enterBatch(sessionProjectDir(s), [s.id]);
+  };
+  useEffect(() => {
+    if (!connected && batchCwd) exitBatch();
+  }, [connected, batchCwd]);
   const isActive = (s: SessionInfo) => view.kind === 'session' && view.hostId === id && view.sessionId === s.id;
   const activeSid = view.kind === 'session' && view.hostId === id ? view.sessionId : null;
 
@@ -825,15 +949,15 @@ function HostScopePane({
     ).map((s) => s.id);
     const nonBrowserRest = rest.filter((s) => s.tool !== 'browser');
 
-    const staleMs = staleDays * 86400_000;
     const isOld = (s: SessionInfo) =>
       !q &&
       statusTab === 'all' &&
-      staleMs > 0 &&
-      (s.status === 'exited' || s.status === 'error') &&
-      now - s.updatedAt > staleMs &&
-      !isSessionUnread(s, { unseen: unseenTurn(id, s), active: false }) &&
-      summarizeActiveSides(id, sideByParent.get(s.id), now).cls === null;
+      isFoldedOldSession(s, {
+        staleDays,
+        now,
+        unseen: unseenTurn(id, s),
+        hasActiveSide: summarizeActiveSides(id, sideByParent.get(s.id), now).cls !== null,
+      });
     const split = (list: SessionInfo[]) => ({ recent: list.filter((s) => !isOld(s)), old: list.filter(isOld) });
 
     // Directory layout uses stable creation-time + manual order (immune to updatedAt changes).
@@ -1057,6 +1181,25 @@ function HostScopePane({
         </div>
       </div>
 
+      {batchCwd ? (
+        <SidebarBatchPane
+          hostId={id}
+          cwd={batchCwd}
+          connected={connected}
+          sessions={sessions ?? []}
+          staleDays={staleDays}
+          now={now}
+          activeSessionId={activeSid}
+          selectedIds={batchSelected}
+          activePreset={batchPreset}
+          onSelectionChange={(next, preset) => {
+            setBatchSelected(next);
+            setBatchPreset(preset);
+          }}
+          onExit={exitBatch}
+        />
+      ) : (
+        <>
       <div className="side-search">
         <Icon name="search" size={14} />
         <input
@@ -1152,6 +1295,7 @@ function HostScopePane({
                       ? buildTouchReorderItems(idx, pinnedIds.length, (dir) => commitPinned(moveIdByStep(pinnedIds, s.id, dir)))
                       : undefined
                   }
+                  onSelectMultiple={selectMultipleFor(s)}
                 />
               ))}
             </div>
@@ -1160,9 +1304,29 @@ function HostScopePane({
             <div className="project">
               {pinned.length > 0 && flat.recent.length + flat.old.length > 0 && <div className="project-name">{tx('recent')}</div>}
               {flat.recent.map((s) => (
-                <SessionRow key={s.id} hostId={id} s={s} active={isActive(s)} showDir sides={sideByParent.get(s.id)} now={now} />
+                <SessionRow
+                  key={s.id}
+                  hostId={id}
+                  s={s}
+                  active={isActive(s)}
+                  showDir
+                  sides={sideByParent.get(s.id)}
+                  now={now}
+                  onSelectMultiple={selectMultipleFor(s)}
+                />
               ))}
-              <OldList k="" old={flat.old} open={showOld.includes('')} onToggle={toggleOld} showDir hostId={id} isActive={isActive} sideByParent={sideByParent} now={now} />
+              <OldList
+                k=""
+                old={flat.old}
+                open={showOld.includes('')}
+                onToggle={toggleOld}
+                showDir
+                hostId={id}
+                isActive={isActive}
+                sideByParent={sideByParent}
+                now={now}
+                onSelectMultipleFor={selectMultipleFor}
+              />
             </div>
           ) : (
             <>
@@ -1288,14 +1452,26 @@ function HostScopePane({
                     }}
                   >
                     <div className="project-head">
-                      <button
-                        className={`project-add ${connected ? '' : 'hidden'}`}
-                        draggable={false}
-                        title={tx('newSessionIn', { v: basename(cwd) })}
-                        onClick={() => openNewSession({ hostId: id, cwd })}
-                      >
-                        <Icon name="plus" size={13} />
-                      </button>
+                      <div className={`project-head-acts ${connected ? '' : 'hidden'}`}>
+                        <button
+                          type="button"
+                          className="project-act"
+                          draggable={false}
+                          title={tx('selectSessionsIn', { v: basename(cwd) })}
+                          onClick={() => enterBatch(cwd)}
+                        >
+                          <Icon name="check-sq" size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="project-act"
+                          draggable={false}
+                          title={tx('newSessionIn', { v: basename(cwd) })}
+                          onClick={() => openNewSession({ hostId: id, cwd })}
+                        >
+                          <Icon name="plus" size={13} />
+                        </button>
+                      </div>
                       <div
                         role="button"
                         tabIndex={0}
@@ -1318,6 +1494,11 @@ function HostScopePane({
                           openMenu(
                             e,
                             dirMenu(id, cwd, connected, {
+                              sessions: sessions ?? [],
+                              staleDays,
+                              now,
+                              activeSessionId: activeSid,
+                              onEnterBatch: () => enterBatch(cwd),
                               hasCustomOrder: hasCustomDirOrder(sidebarOrder, dirKey),
                               onResetOrder: () => {
                                 void updateSidebarOrder(id, { scope: 'dir', dir: dirKey, reset: true }).then((ok) => {
@@ -1343,7 +1524,15 @@ function HostScopePane({
                     </div>
                     {isFolded ? (
                       list.filter(isActive).map((s) => (
-                        <SessionRow key={s.id} hostId={id} s={s} active sides={sideByParent.get(s.id)} now={now} />
+                        <SessionRow
+                          key={s.id}
+                          hostId={id}
+                          s={s}
+                          active
+                          sides={sideByParent.get(s.id)}
+                          now={now}
+                          onSelectMultiple={selectMultipleFor(s)}
+                        />
                       ))
                     ) : (
                       <>
@@ -1380,6 +1569,7 @@ function HostScopePane({
                                       )
                                     : undefined
                                 }
+                                onSelectMultiple={selectMultipleFor(s)}
                               />
                             );
                           }
@@ -1492,6 +1682,12 @@ function HostScopePane({
                                         run: () => openNewSession({ hostId: id, cwd: item.cwd }),
                                       },
                                       {
+                                        label: tx('selectSessionsInBranch'),
+                                        icon: 'check-sq',
+                                        disabled: !connected,
+                                        run: () => enterBatch(cwd, members.map((m) => m.id)),
+                                      },
+                                      {
                                         label: tx('manageWorktreeSpace'),
                                         icon: 'git-worktree',
                                         disabled: !connected,
@@ -1570,6 +1766,7 @@ function HostScopePane({
                                           )
                                         : undefined
                                     }
+                                    onSelectMultiple={selectMultipleFor(m)}
                                   />
                                 ))}
                               </div>
@@ -1613,6 +1810,7 @@ function HostScopePane({
                                   )
                               : undefined
                           }
+                          onSelectMultipleFor={selectMultipleFor}
                         />
                       </>
                     )}
@@ -1634,6 +1832,8 @@ function HostScopePane({
           )}
         </div>
       </div>
+        </>
+      )}
     </>
   );
 }

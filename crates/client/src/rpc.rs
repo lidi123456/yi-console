@@ -106,9 +106,12 @@ pub struct RpcConn {
     cancel_tx: watch::Sender<bool>,
 }
 
-/// Per-method RPC timeout budget in seconds (model probing and history pages allow 120s).
+/// Per-method RPC timeout budget in seconds (model probing and history pages allow 120s;
+/// sequential batch deletions that may trigger worktree archive hooks allow 300s).
 pub(crate) fn rpc_timeout_secs(method: &str) -> u64 {
     match method {
+        // Sequential batch delete may run per-worktree archive hooks (up to 120s each) and `git worktree remove`
+        "session.batchDelete" => 300,
         // Model lists and quota probes may start the tool to ask it (`probe::MODELS_BUDGET`, 100 s)
         "history.list"
         | "history.read"
@@ -461,6 +464,7 @@ mod tests {
         assert_eq!(rpc_timeout_secs("tools.modelConfig"), 120);
         assert_eq!(rpc_timeout_secs("tools.quotas"), 120);
         assert_eq!(rpc_timeout_secs("tools.models"), 120);
+        assert_eq!(rpc_timeout_secs("session.batchDelete"), 300);
         assert_eq!(rpc_timeout_secs("fs.read"), 60);
     }
 
