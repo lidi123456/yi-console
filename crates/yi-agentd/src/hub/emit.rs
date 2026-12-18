@@ -1576,6 +1576,8 @@ impl Hub {
         let Some(rt) = self.alive(sid, gen) else {
             return;
         };
+        // Abort any in-flight in-chat desktop confirmation prompts and hooks for this exited session.
+        self.desktop.cancel_pending_confirms(self, sid);
         let pending: Vec<String> = rt.turn.lock().unwrap().pending.drain().collect();
         for request_id in pending {
             self.emit_inner(

@@ -32,7 +32,7 @@ fn is_browser_tool(t: &str) -> bool {
     crate::browser::is_known_tool(t)
 }
 fn is_desktop_guide_tool(t: &str) -> bool {
-    t == crate::computer_use::GUIDE_TOOL
+    t == crate::computer_use::GUIDE_TOOL || t == crate::computer_use::OBSERVE_TOOL
 }
 fn is_memory_tool(t: &str) -> bool {
     crate::memory::tool_names().any(|x| x == t)

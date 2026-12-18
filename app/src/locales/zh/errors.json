@@ -355,6 +355,8 @@
     "openSettingsFailed": "无法打开系统设置",
     "paused": "操作电脑已暂停，用户发下一条消息后恢复",
     "planModeReadOnly": "只读规划模式不能操作桌面输入",
+    "forbiddenHotkey": "出于安全限制，该快捷键已被拦截",
+    "protectedTarget": "目标窗口属于 Yi Console，已开启防误触保护",
     "proxyDenied": "操作电脑只接受 AI Agent 自己启动的桌面代理，请直接调用 yi_computer_use 工具",
     "proxyPidUnknown": "无法确认桌面代理进程",
     "settingsMacOnly": "只有 macOS 需要在系统设置里授权",

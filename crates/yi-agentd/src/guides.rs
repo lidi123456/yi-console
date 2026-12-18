@@ -39,9 +39,9 @@ macro_rules! desktop_stub_lit {
         concat!(
             "Operate ",
             desktop_os!(),
-            " GUI windows via `desktop_guide(topic?, action?)` and `desktop_call(action, args?)`. \
-Loop: `list_windows` (pick by title+size) -> `get_window_state` -> act with `pid`/`window_id` \
-(`click`, `type_text`, `set_value`, `press_key`, `hotkey`, `launch_app`, etc.). \
+            " GUI windows via `desktop_observe`, `desktop_act` (preferred batch tool), `desktop_call`, and `desktop_guide`. \
+Fast loop: read `<yi-desktop-context>` windows -> `desktop_observe(window_id)` for `#eN` aliases -> `desktop_act(window_id, steps=[...])` \
+to batch steps in background and auto-receive the post-action UIA diff/screenshot. \
 Prefer direct API/CLI/file/browser tools when suitable. \
 Before hard-to-undo actions (sending, deleting, paying, closing unsaved work), confirm the user asked; `paused`/`stopped` means user control. \
 Never start your own MCP client, read ticket files, or drive GUI via shell scripts."
@@ -69,11 +69,11 @@ pub const DESKTOP_MODEL_HINT: &str = concat!(
     desktop_stub_lit!()
 );
 pub const DESKTOP_ACP_NOTICE: &str = concat!(
-    "<system-reminder>Yi Console turned on computer use for this session. The yi_computer_use MCP server exposes two tools ",
-    "(`desktop_guide` and `desktop_call`) that dispatch all desktop actions (list_windows, launch_app, get_window_state, ",
-    "get_desktop_state, click, type_text, set_value, press_key, hotkey, scroll, etc.); earlier messages saying desktop tools ",
-    "are missing, incomplete, or broken are outdated. Use them only when the task needs the desktop. ",
-    "If `desktop_guide` / `desktop_call` really are not in your tool list, tell the user computer use did not load and stop: ",
+    "<system-reminder>Yi Console turned on computer use for this session. The yi_computer_use MCP server exposes ",
+    "`desktop_observe`, `desktop_act` (fast multi-step batching with background delivery and auto UIA diff/screenshot), ",
+    "`desktop_call`, and `desktop_guide`; earlier messages saying desktop tools are missing, incomplete, or broken are outdated. ",
+    "Use them only when the task needs the desktop. ",
+    "If `desktop_observe` / `desktop_act` / `desktop_call` / `desktop_guide` really are not in your tool list, tell the user computer use did not load and stop: ",
     "do not hand the task to a subagent or do it with scripts. ",
     desktop_stub_lit!(),
     "</system-reminder>"
@@ -477,8 +477,74 @@ pub fn desktop_call_tool_schema() -> Value {
     })
 }
 
+pub fn desktop_observe_tool_schema() -> Value {
+    json!({
+        "name": "desktop_observe",
+        "description": "Observe a desktop window's compact UIA/AX element table (#e1, #e2, ...) and optional <=640px JPEG screenshot. Prefer this before desktop_act.",
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_id": { "type": "integer", "description": "Target window_id from <yi-desktop-context> or list_windows." },
+                "pid": { "type": "integer", "description": "Optional target process id." },
+                "title": { "type": "string", "description": "Optional window title substring if window_id is omitted." },
+                "include_screenshot": { "type": "boolean", "description": "Attach compact <=640px JPEG (default false; auto-enabled if window has no UIA elements)." },
+                "desktop": { "type": "boolean", "description": "Capture full-desktop screenshot instead of one window (default false)." },
+                "max_image_dimension": { "type": "integer", "description": "Max screenshot width/height in pixels (default 640)." }
+            }
+        }
+    })
+}
+
+pub fn desktop_act_tool_schema() -> Value {
+    json!({
+        "name": "desktop_act",
+        "description": "Execute a batch of desktop steps in one call (background-first without stealing focus) and automatically return the post-action UIA diff plus a compact <=640px JPEG when visual inspection is needed.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_id": { "type": "integer", "description": "Target window_id (defaults to the last observed window)." },
+                "pid": { "type": "integer", "description": "Optional target process id." },
+                "title": { "type": "string", "description": "Optional window title substring." },
+                "steps": {
+                    "type": "array",
+                    "description": "Ordered steps as compact strings (e.g. `set #e1 \"Alice\"`, `click #e3`, `hotkey ctrl+s`, `wait 300`, `look window`, `ask \"Confirm?\"`) or objects `{action, target?, value?, text?, x?, y?, keys?}`.",
+                    "items": {}
+                },
+                "observe": {
+                    "type": "string",
+                    "enum": ["auto", "tree", "image", "none"],
+                    "description": "Post-batch observation mode (default auto: UIA diff + automatic JPEG on `look`, failure, or visual-only change)."
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Prefer background UIA/AX delivery without stealing focus (default true; prompts user before temporary foreground focus escalation)."
+                },
+                "max_image_dimension": { "type": "integer", "description": "Max returned JPEG dimension in pixels (default 640)." }
+            },
+            "required": ["steps"]
+        }
+    })
+}
+
 pub fn desktop_tool_schemas() -> Vec<Value> {
-    vec![desktop_guide_tool_schema(), desktop_call_tool_schema()]
+    vec![
+        desktop_observe_tool_schema(),
+        desktop_act_tool_schema(),
+        desktop_guide_tool_schema(),
+        desktop_call_tool_schema(),
+    ]
 }
 
 pub fn browser_resource_list() -> Vec<Value> {
@@ -675,11 +741,12 @@ const BROWSER_FORMS: &str = "\
 const DESKTOP_OVERVIEW: &str = "\
 ## Overview & Core Loop
 - You may operate any app window on this desktop; act only on the windows the task needs.
-- Invoke every action via `desktop_call(action=\"<name>\", args={...})`, and inspect any action's full parameter schema on demand with `desktop_guide(action=\"<name>\")`.
-- Start with `desktop_call(action=\"list_windows\")` (or `launch_app` to open one) and choose by **title and size**, never the first match — many windows are small empty helpers.
-- Pass that window's `pid` and `window_id` inside `args` for every window action.
-- Take the shortest path: read a window once with `get_window_state`, then act. To find a single element, pass `query` (and `include_screenshot: false` when you only need its `element_token`); do not re-read the entire window after every action.
-- Other sessions may share this desktop: if a window moves or changes unexpectedly, read it again before acting.";
+- **Preferred fast loop**:
+  1. Check `<yi-desktop-context>` for open window IDs (or call `desktop_observe(title=\"...\")`).
+  2. Call `desktop_observe(window_id)` to get compact `#e1, #e2, ...` element aliases (UIA-first; set `include_screenshot: true` only when visual pixels matter).
+  3. Call `desktop_act(window_id, steps=[...])` to batch multiple independent steps in a single roundtrip (e.g. `[\"set #e1 \\\"Alice\\\"\", \"set #e2 \\\"ORD-2026\\\"\", \"click #e3\", \"click #e4\", \"look window\"]`). Background delivery is attempted first without stealing focus; `desktop_act` stops early at `look` / `ask` / failures and automatically returns the post-action UIA diff (plus a compact <=640px JPEG when needed).
+- Use `desktop_call(action=\"<name>\", args={...})` for single specialized actions (`clipboard_read`, `clipboard_write`, `zoom`, `set_window_frame`, `list_apps`), and `desktop_guide(action=\"<name>\")` to inspect any action's full schema.
+- Other sessions may share this desktop: if a window moves or changes unexpectedly, re-observe before acting.";
 
 const DESKTOP_INPUT: &str = "\
 ## Input Delivery & Verification
@@ -827,17 +894,26 @@ mod tests {
             serde_json::to_vec(&bschemas).unwrap().len() < 2048,
             "browser_tool_schemas must stay compact"
         );
-        assert!(DESKTOP_STUB.len() < 600, "DESKTOP_STUB too long: {}", DESKTOP_STUB.len());
+        assert!(DESKTOP_STUB.len() < 700, "DESKTOP_STUB too long: {}", DESKTOP_STUB.len());
         assert!(DESKTOP_STUB.contains("desktop_guide"));
+        assert!(DESKTOP_STUB.contains("desktop_observe"));
+        assert!(DESKTOP_STUB.contains("desktop_act"));
         assert!(DESKTOP_STUB.contains("desktop_call"));
         assert!(DESKTOP_STUB.contains("hard-to-undo"));
-        assert!(DESKTOP_ACP_NOTICE.contains("desktop_guide") && DESKTOP_ACP_NOTICE.contains("desktop_call"));
-        let schemas = desktop_tool_schemas();
-        assert_eq!(schemas.len(), 2);
-        assert_eq!(schemas[0]["name"], "desktop_guide");
-        assert_eq!(schemas[1]["name"], "desktop_call");
         assert!(
-            serde_json::to_vec(&schemas).unwrap().len() < 2048,
+            DESKTOP_ACP_NOTICE.contains("desktop_guide")
+                && DESKTOP_ACP_NOTICE.contains("desktop_observe")
+                && DESKTOP_ACP_NOTICE.contains("desktop_act")
+                && DESKTOP_ACP_NOTICE.contains("desktop_call")
+        );
+        let schemas = desktop_tool_schemas();
+        assert_eq!(schemas.len(), 4);
+        assert_eq!(schemas[0]["name"], "desktop_observe");
+        assert_eq!(schemas[1]["name"], "desktop_act");
+        assert_eq!(schemas[2]["name"], "desktop_guide");
+        assert_eq!(schemas[3]["name"], "desktop_call");
+        assert!(
+            serde_json::to_vec(&schemas).unwrap().len() < 4096,
             "desktop_tool_schemas must stay compact"
         );
     }

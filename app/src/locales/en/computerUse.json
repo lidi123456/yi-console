@@ -14,6 +14,7 @@
   "completed": "Request returned; verify the result in the app",
   "failed": "Action failed",
   "interrupted": "Interrupted; result needs verification",
+  "stopped": "Emergency stopped",
   "control": "Control state updated",
   "action": "Desktop action: {{tool}}",
   "elapsed": "{{seconds}} seconds",

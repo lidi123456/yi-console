@@ -1240,6 +1240,7 @@ impl Hub {
     /// Kill, delete, /clear and mode switches end computer use and the AI browser
     fn revoke_desktop(&self, sid: &str) {
         let _ = self.desktop.change(sid, "stop");
+        self.desktop.cancel_pending_confirms(self, sid);
         let _ = self.browsers.change(sid, "stop");
         if let Ok(rt) = self.get(sid) {
             self.persist_info_best_effort(&rt, |info| {
@@ -1477,7 +1478,13 @@ impl Hub {
             }
             // Scope covers the whole desktop so the model picks windows itself
             self.desktop.configure(sid)?;
-        } else { self.desktop.change(sid, action)?; self.desktop.close_if_idle().await; }
+        } else {
+            self.desktop.change(sid, action)?;
+            if matches!(action, "disable" | "stop" | "pause") {
+                self.desktop.cancel_pending_confirms(self, sid);
+            }
+            self.desktop.close_if_idle().await;
+        }
         self.persist_info(&rt, |info| {
             info.computer_use = self.desktop.status(Some(sid))["enabled"] == true;
             true
@@ -1485,6 +1492,12 @@ impl Hub {
         if action == "enable" {
             // Attach the new MCP entry while continuing the same CLI session.
             if let Err(error) = self.relaunch(&rt) { self.revoke_desktop(sid); self.desktop.close_if_idle().await; return Err(error); }
+            // Pre-warm the native desktop driver & window list cache only after relaunch succeeds
+            // so a failed enable never leaves an orphan driver process behind.
+            let warm_hub = self.clone();
+            tokio::spawn(async move {
+                warm_hub.desktop.warmup().await;
+            });
         }
         // Turning off does not interrupt the reply (the user stops it if they want); the revoked ticket refuses further desktop calls.
         self.desktop_event(sid, EventBody::ComputerUse { action_id: uuid::Uuid::new_v4().to_string(), tool: action.into(), status: "control".into(), message: String::new(), duration_ms: 0, images: vec![] });
@@ -2237,6 +2250,14 @@ impl Hub {
             .lock()
             .unwrap()
             .insert(info.id.clone(), rt.clone());
+        if info.computer_use {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let warm_hub = self.clone();
+                handle.spawn(async move {
+                    warm_hub.desktop.warmup().await;
+                });
+            }
+        }
         if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) {
             let settings = self.settings.read().unwrap().clone();
             if crate::gitops::effective_worktree_naming_mode(&settings) == WorktreeNamingMode::BackgroundCli {
@@ -3454,6 +3475,7 @@ impl Hub {
 
     pub fn interrupt(&self, id: &str) -> Result<()> {
         let _ = self.desktop.change(id, "pause");
+        self.desktop.cancel_pending_confirms(self, id);
         let _ = self.browsers.change(id, "pause");
         let rt = self.get(id)?;
         let tx = self.running_tx(&rt).ok_or_else(|| AppError::i18n("session.notRunning", "Session is not running"))?;

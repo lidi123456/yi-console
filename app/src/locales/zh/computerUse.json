@@ -14,6 +14,7 @@
   "completed": "请求已返回，请核验界面结果",
   "failed": "操作失败",
   "interrupted": "已中断，结果待核验",
+  "stopped": "已急停",
   "control": "控制状态已更新",
   "action": "桌面操作：{{tool}}",
   "elapsed": "耗时 {{seconds}} 秒",

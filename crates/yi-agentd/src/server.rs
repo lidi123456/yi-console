@@ -132,6 +132,11 @@ where
         }
     }
     let local = peer == "local";
+    let _protected_pid_guard = if local && !is_tool {
+        peer_pid.and_then(|pid| hub.desktop.register_protected_pid(pid))
+    } else {
+        None
+    };
     crate::info!("client connected ({peer})");
     // If the first message is proxy.connect or port.connect, reject tool subprocesses before handing off the raw stream.
     if let Ok(req) = serde_json::from_str::<Request>(&first) {
@@ -2068,6 +2073,11 @@ async fn dispatch_inner(
                 .unwrap_or(yi_proto::SendDelivery::Auto);
             let origin = p["origin"].as_str().filter(|o| !o.is_empty()).map(|o| o.chars().take(32).collect::<String>());
             let reads = read_sessions(&p);
+            if hub.info(&sid).is_ok_and(|i| i.computer_use) {
+                hub.desktop
+                    .refresh_window_cache_if_stale(std::time::Duration::from_secs(2))
+                    .await;
+            }
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || hub2.send_with_delivery(&sid, &text, images, queue, delivery, origin, reads)).await??;
             Value::Null
@@ -3413,14 +3423,19 @@ async fn dispatch_inner(
             Value::Null
         }
         SESSION_PERMISSION => {
-            hub.command(
-                s(&p, "sessionId")?,
-                AdapterCmd::Permission {
-                    request_id: s(&p, "requestId")?.to_string(),
-                    option_id: s(&p, "optionId")?.to_string(),
-                    answers: serde_json::from_value(p["answers"].clone()).unwrap_or_default(),
-                },
-            )?;
+            let sid = s(&p, "sessionId")?;
+            let req_id = s(&p, "requestId")?;
+            let opt_id = s(&p, "optionId")?;
+            if !hub.desktop.try_resolve_confirm(hub, sid, req_id, opt_id) {
+                hub.command(
+                    sid,
+                    AdapterCmd::Permission {
+                        request_id: req_id.to_string(),
+                        option_id: opt_id.to_string(),
+                        answers: serde_json::from_value(p["answers"].clone()).unwrap_or_default(),
+                    },
+                )?;
+            }
             Value::Null
         }
         SESSION_KILL => {

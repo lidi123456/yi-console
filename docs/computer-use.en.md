@@ -34,6 +34,15 @@ With Bots, you can ask a Bot in its session to allow computer use for its tasks 
 
 Kiro CLI currently cannot pass MCP images directly to its model. Yi Console supplies the captured image as a session artifact for Kiro’s built-in image reader. If file approval is requested, review and allow only that session screenshot.
 
+## Fast batch execution & background control
+
+Once Computer Use is turned on in a chat session, Yi Console automatically accelerates desktop control without any separate window or mode switch:
+
+- **Driver warmup & per-turn context**: Enabling Computer Use immediately pre-warms the native desktop driver in the background, and each turn automatically attaches a compact open-window digest so the model skips redundant `desktop_guide` and `list_windows` roundtrips.
+- **Multi-step batching (`desktop_act` / `desktop_observe`)**: The model reads compact `#e1, #e2, ...` element aliases with `desktop_observe`, executes multiple steps in one `desktop_act` call, and automatically receives the post-action UIA diff plus a compact `<=640px` JPEG screenshot whenever visual inspection is needed.
+- **Background-first delivery**: Element actions default to background Windows UIA / macOS AX delivery without stealing OS focus so you can keep working in other apps. When an action requires temporary foreground focus (for example, a custom canvas or global shortcut), Yi Console asks once via an in-chat confirmation card, briefly fronts the target window, and restores your previous window afterward.
+- **High-risk confirmations & double-Esc emergency stop**: Destructive clicks, credential fields, dangerous hotkeys, and explicit `ask` barriers pause on a native in-chat confirmation card. Pressing **Escape twice** during a batch (or moving/clicking/typing physically during a temporary foreground step) immediately stops execution and pauses the session's desktop grant.
+
 ## Stopping and turning off
 
 The UI exposes only an on/off switch, with no separate pause or capture buttons.

@@ -150,7 +150,7 @@ function gatewayText(ev: GatewayEvent) {
   const tx = getT('computerUse');
   return {
     notes: { enable: tx('noteEnabled'), pause: tx('notePaused'), resume: tx('noteResumed'), stop: tx('noteStopped'), disable: tx('noteStopped') } as Record<string, string>,
-    status: { running: tx('running'), completed: tx('completed'), failed: tx('failed'), control: tx('control'), unverified: tx('unverified'), interrupted: tx('interrupted') } as Record<string, string>,
+    status: { running: tx('running'), completed: tx('completed'), failed: tx('failed'), control: tx('control'), unverified: tx('unverified'), interrupted: tx('interrupted'), stopped: tx('stopped') } as Record<string, string>,
     action: tx('action', { tool: ev.tool }),
     elapsed: tx('elapsed', { seconds }),
   };
@@ -176,6 +176,7 @@ function desktopStatus(ev?: GatewayEvent) {
   const tx = getT('computerUse');
   if (ev.status === 'unverified') return tx('unverified');
   if (ev.status === 'interrupted') return tx('interrupted');
+  if (ev.status === 'stopped') return tx('stopped');
   return null;
 }
 
@@ -1493,7 +1494,7 @@ function toolView(it: Item & { k: 'tool' }, cwd?: string) {
   const parsed = parseOutput(it.result?.output ?? '');
   const err = !!it.result?.isError || (parsed.exitCode ?? 0) !== 0;
   if (it.desktop) {
-    const desktopErr = err || it.desktop.status === 'failed';
+    const desktopErr = err || it.desktop.status === 'failed' || it.desktop.status === 'stopped';
     return { shown, kind, arg: it.desktop.message, parsed, err: desktopErr, label: gatewayText(it.desktop).action };
   }
   const consoleInfo = consoleToolInfo(it);

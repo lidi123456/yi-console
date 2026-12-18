@@ -355,6 +355,8 @@
     "openSettingsFailed": "Failed to open System Settings",
     "paused": "Computer use is paused and will resume on the user's next message",
     "planModeReadOnly": "Desktop input actions are not allowed in read-only plan mode",
+    "forbiddenHotkey": "This hotkey is blocked for desktop safety",
+    "protectedTarget": "Target belongs to Yi Console and is protected from automation",
     "proxyDenied": "Computer use only accepts the desktop proxy started by the AI Agent itself; call yi_computer_use tools directly",
     "proxyPidUnknown": "Unable to verify desktop proxy process",
     "settingsMacOnly": "Opening System Settings permissions is only supported on macOS",

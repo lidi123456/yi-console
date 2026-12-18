@@ -552,11 +552,27 @@ impl Hub {
         } else {
             None
         };
+        let desktop_ctx = if !is_control_slash
+            && !is_sys_continue
+            && info.mode == SessionMode::Structured
+            && info.computer_use
+        {
+            self.desktop.prompt_context_reminder(id, Some(text))
+        } else {
+            None
+        };
         let mut prefix_parts: Vec<&str> = Vec::new();
         let mut suffix_parts: Vec<&str> = Vec::new();
         if let Some(ref h) = handoff {
             if !h.is_empty() {
                 prefix_parts.push(h.as_str());
+            }
+        }
+        if let Some(ref dc) = desktop_ctx {
+            if defer_handoff {
+                suffix_parts.push(dc.as_str());
+            } else {
+                prefix_parts.push(dc.as_str());
             }
         }
         if let Some(ref nh) = naming_hint {
