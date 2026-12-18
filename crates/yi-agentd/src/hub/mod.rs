@@ -684,6 +684,10 @@ struct Queued {
     /// to whichever session delivers it, so they follow the message through a hand-off
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reads: Vec<String>,
+    /// True when queued by a human client `session.send` without `origin`; applied atomically
+    /// when the queued item is actually delivered into `emit_user_message`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    human_takeover: bool,
 }
 
 impl Queued {
@@ -871,6 +875,9 @@ pub struct CreateParams {
     /// Multi-agent collaboration Worker metadata (`collab` domain, daemon-internal only)
     #[serde(skip)]
     pub collab: Option<yi_proto::CollabWorkerMeta>,
+    /// True when created by an internal AI-dispatch workflow (`console_mcp` / `collab`), daemon-internal only.
+    #[serde(skip)]
+    pub ai_dispatched: bool,
 }
 
 impl Hub {
@@ -1642,6 +1649,9 @@ impl Hub {
                 .param("tool", name.as_str())
                 .into());
             }
+            if bot.as_ref().is_some_and(|b| b.role == "task") {
+                info.user_taken_over = false;
+            }
             info.bot = bot;
             Ok(false)
         })
@@ -2234,6 +2244,8 @@ impl Hub {
             browser: browser_meta,
             acp_agent_id,
             acp_agent_name,
+            ai_dispatched: p.ai_dispatched,
+            user_taken_over: false,
         };
         if let Err(e) = self.store.save_session(&info) {
             if p.computer_use {
@@ -4854,6 +4866,8 @@ impl Hub {
             browser: None,
             acp_agent_id: None,
             acp_agent_name: None,
+            ai_dispatched: false,
+            user_taken_over: false,
         };
 
         self.store.save_session_with_events(&info, &offline_evs, orig_ts)?;

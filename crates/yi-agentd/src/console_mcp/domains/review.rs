@@ -400,6 +400,7 @@ async fn call_review_start(
         account_id: args["accountId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         permission_mode,
         focus: args["focus"].as_str().map(str::to_string),
+        ai_dispatched: true,
     };
     let h_clone = hub.clone();
     let started = match tokio::task::spawn_blocking(move || review_service::start_review(&h_clone, input)).await {

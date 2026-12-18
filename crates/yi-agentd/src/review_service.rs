@@ -82,6 +82,8 @@ pub struct StartReviewInput {
     pub account_id: Option<String>,
     pub permission_mode: Option<String>,
     pub focus: Option<String>,
+    /// True when initiated programmatically by an AI agent via `console_mcp`.
+    pub ai_dispatched: bool,
 }
 
 /// Normalize a file path emitted by an AI reviewer into repo-relative forward-slash form.
@@ -1325,6 +1327,7 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         side_chat: true,
         account_id: input.account_id,
         review: Some(meta.clone()),
+        ai_dispatched: input.ai_dispatched,
         ..Default::default()
     })?;
     broadcast_review_updated(hub, &info.id, Some(&parent.id));

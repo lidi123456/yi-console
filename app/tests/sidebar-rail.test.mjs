@@ -15,6 +15,8 @@ import {
   resolveTriageBarState,
   summarizeHostForRail,
 } from '../src/sidebarRail.ts';
+import { isTurnUnseen } from '../src/sidebarStatus.ts';
+import { isSideChatSession, suppressesCompletionNotice } from '../src/types.ts';
 
 const ZERO_USAGE = {
   inputTokens: 0,
@@ -400,5 +402,82 @@ describe('sidebarRail pure helpers', () => {
     assert.equal('collapseSidebarDrawer' in enSidebar, false, 'en/sidebar.json must remove collapseSidebarDrawer');
     assert.equal('expandSidebarDrawer' in zhSidebar, false, 'zh/sidebar.json must remove expandSidebarDrawer');
     assert.equal('collapseSidebarDrawer' in zhSidebar, false, 'zh/sidebar.json must remove collapseSidebarDrawer');
+  });
+
+  test('AI-dispatched sessions, side chats, and legacy collab workers stay silent across Host Rail and Inbox until userTakenOver', () => {
+    const since = 1_700_000_000_000;
+    const now = since + 100_000;
+    const endedAt = since + 50_000;
+    const isUnseen = (_hid, s) =>
+      isTurnUnseen({
+        endedAt: s.turn?.endedAt,
+        since,
+        isSideChat: isSideChatSession(s),
+        sideHostInitialized: true,
+        silentCompletion: suppressesCompletionNotice(s),
+      });
+
+    const parent = makeSession({ id: 'parent', status: 'idle', updatedAt: since - 1000 });
+    const aiTop = makeSession({ id: 'ai-top', aiDispatched: true, status: 'idle', turn: { endedAt }, updatedAt: endedAt });
+    const aiSide = makeSession({
+      id: 'ai-side',
+      parentId: 'parent',
+      sideChat: true,
+      aiDispatched: true,
+      status: 'idle',
+      turn: { endedAt },
+      updatedAt: endedAt,
+    });
+    const legacyCollab = makeSession({
+      id: 'collab-w1',
+      parentId: 'parent',
+      sideChat: true,
+      collab: { runId: 'r1', taskId: 't1', attemptId: 'a1', attemptNo: 1, coordinatorPrincipalId: 'sess:parent' },
+      status: 'idle',
+      turn: { endedAt },
+      updatedAt: endedAt,
+    });
+
+    const hosts = [{ id: 'local', name: 'Local', kind: 'local' }];
+    const silentSessions = [parent, aiTop, aiSide, legacyCollab];
+    const sumSilent = summarizeHostForRail('local', silentSessions, { isUnseen, now });
+    assert.equal(sumSilent.unread, 0);
+    assert.equal(sumSilent.pending, 0);
+    assert.equal(sumSilent.summary, null);
+    assert.deepEqual(resolveHostRailIndicator('connected', sumSilent), { kind: 'none' });
+
+    const inboxSilent = buildInboxBuckets(hosts, { local: silentSessions }, [], { isUnseen, now });
+    assert.equal(inboxSilent.toReview.length, 0);
+    assert.equal(inboxSilent.needsYou.length, 0);
+
+    // 2A: Permission request on an AI-dispatched session still surfaces in Host Rail and Inbox Needs You
+    const aiPerm = makeSession({
+      id: 'ai-perm',
+      aiDispatched: true,
+      status: 'waiting-permission',
+      pendingPermissions: 1,
+      updatedAt: now - 1000,
+    });
+    const sumPerm = summarizeHostForRail('local', [...silentSessions, aiPerm], { isUnseen, now });
+    assert.equal(sumPerm.attn, 1);
+    assert.deepEqual(resolveHostRailIndicator('connected', sumPerm), { kind: 'attn', count: 1 });
+    const inboxPerm = buildInboxBuckets(hosts, { local: [...silentSessions, aiPerm] }, [], { isUnseen, now });
+    assert.equal(inboxPerm.needsYou.length, 1);
+    assert.equal(inboxPerm.needsYou[0].s?.id, 'ai-perm');
+
+    // 3A: Human takeover (userTakenOver: true) restores unread dot on Host Rail and Inbox To Review
+    const takenTop = { ...aiTop, userTakenOver: true };
+    const takenSide = { ...aiSide, userTakenOver: true };
+    const sumTaken = summarizeHostForRail('local', [parent, takenTop, takenSide, legacyCollab], { isUnseen, now });
+    assert.equal(sumTaken.unread, 2);
+    assert.deepEqual(resolveHostRailIndicator('connected', sumTaken), { kind: 'unread' });
+    const inboxTaken = buildInboxBuckets(hosts, { local: [parent, takenTop, takenSide, legacyCollab] }, [], {
+      isUnseen,
+      now,
+    });
+    assert.deepEqual(
+      inboxTaken.toReview.map((item) => item.s?.id).sort(),
+      ['ai-side', 'ai-top'],
+    );
   });
 });

@@ -717,6 +717,7 @@ pub(crate) async fn execute_confirm_with_detail(
                 worktree: args["worktree"].as_bool().unwrap_or(false),
                 worktree_base: args["worktreeBase"].as_str().map(str::to_string),
                 worktree_branch: args["worktreeBranch"].as_str().map(str::to_string),
+                ai_dispatched: true,
                 ..Default::default()
             };
             match hub.create(p) {
@@ -1638,6 +1639,7 @@ async fn call_session_spawn_side_chat(
         parent_id: Some(anchor.id.clone()),
         side_chat: true,
         account_id: same_tool.then(|| anchor.account_id.clone()).flatten(),
+        ai_dispatched: true,
         ..Default::default()
     }) {
         Ok(info) => info,

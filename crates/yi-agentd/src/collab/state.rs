@@ -722,6 +722,7 @@ impl CollabManager {
                 yi_proto::SendDelivery::Queue,
                 Some("collab".into()),
                 vec![],
+                false,
             );
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {

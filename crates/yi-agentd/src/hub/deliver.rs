@@ -121,7 +121,7 @@ impl Hub {
         origin: Option<String>,
         reads: Vec<String>,
     ) -> Result<()> {
-        self.send_with_delivery(id, text, images, queue, SendDelivery::Auto, origin, reads)
+        self.send_with_delivery(id, text, images, queue, SendDelivery::Auto, origin, reads, false)
     }
 
     /// `send_with_reads` with explicit delivery policy (`Auto` / `Queue` / `Steer`).
@@ -135,6 +135,7 @@ impl Hub {
         delivery: SendDelivery,
         origin: Option<String>,
         reads: Vec<String>,
+        human_takeover: bool,
     ) -> Result<()> {
         let rt = self.get(id)?;
         if let Some(err) = rt.busy_transition_error() {
@@ -233,11 +234,12 @@ impl Hub {
                 now: false,
                 origin,
                 reads,
+                human_takeover,
             });
             self.sync_queue(&rt);
             return Ok(());
         }
-        self.deliver_with_reads_tracked(&rt, &info, text, refs, prompt_images, origin, &reads)
+        self.deliver_with_reads_tracked(&rt, &info, text, refs, prompt_images, origin, &reads, human_takeover)
             .map_err(DeliverError::into_anyhow)
     }
 
@@ -253,6 +255,7 @@ impl Hub {
         prompt_images: Vec<PromptImage>,
         origin: Option<String>,
         reads: &[String],
+        human_takeover: bool,
     ) -> std::result::Result<(), DeliverError> {
         let mut added = vec![];
         for t in reads {
@@ -264,7 +267,7 @@ impl Hub {
                 Err(e) => crate::warn!("failed to grant session read access {} -> {t}: {e}", info.id),
             }
         }
-        let r = self.deliver_tracked(rt, info, text, refs, prompt_images, origin);
+        let r = self.deliver_tracked(rt, info, text, refs, prompt_images, origin, human_takeover);
         if r.is_err() {
             for t in &added {
                 let _ = self.store.revoke_session_read(&info.id, t);
@@ -317,6 +320,7 @@ impl Hub {
             prompt_images,
             item.origin.clone(),
             &item.reads,
+            item.human_takeover,
         ) {
             Ok(()) => Ok(()),
             Err(DeliverError::BeforeCommit(e)) => {
@@ -349,11 +353,12 @@ impl Hub {
         prompt_images: Vec<PromptImage>,
         origin: Option<String>,
     ) -> Result<()> {
-        self.deliver_tracked(rt, info, text, refs, prompt_images, origin)
+        self.deliver_tracked(rt, info, text, refs, prompt_images, origin, false)
             .map_err(DeliverError::into_anyhow)
     }
 
     /// Hand a message to the tool, starting its process if it has exited
+    #[allow(clippy::too_many_arguments)]
     fn deliver_tracked(
         self: &Arc<Self>,
         rt: &Arc<SessionRt>,
@@ -362,6 +367,7 @@ impl Hub {
         refs: Vec<ImageRef>,
         prompt_images: Vec<PromptImage>,
         origin: Option<String>,
+        human_takeover: bool,
     ) -> std::result::Result<(), DeliverError> {
         let id = info.id.as_str();
         let settings_snap = self.settings.read().unwrap().clone();
@@ -593,8 +599,8 @@ impl Hub {
             parts.join("\n\n")
         };
 
-        let (user_seq, prev_turn, started_new_turn) =
-            self.emit_user_message(id, text.to_string(), refs, origin);
+        let commit = self.emit_user_message(id, text.to_string(), refs, origin, human_takeover);
+        let user_seq = commit.seq;
         if user_seq == 0 {
             if handoff.is_some() {
                 rt.turn.lock().unwrap().pending_handoff = handoff;
@@ -669,13 +675,23 @@ impl Hub {
                 if let Some(aborted) = aborted {
                     crate::gitops::delete_ref(&info.cwd, &aborted.base_ref);
                 }
-                if started_new_turn {
+                if commit.started_new_turn || commit.user_taken_over_changed {
                     self.persist_info_best_effort(rt, |i| {
-                        i.turn = prev_turn;
-                        if i.status == SessionStatus::Running {
-                            i.status = SessionStatus::Exited;
+                        let mut dirty = false;
+                        if commit.started_new_turn {
+                            i.turn = commit.prev_turn;
+                            if i.status == SessionStatus::Running {
+                                i.status = SessionStatus::Exited;
+                            }
+                            dirty = true;
                         }
-                        true
+                        if commit.user_taken_over_changed
+                            && i.user_taken_over != commit.prev_user_taken_over
+                        {
+                            i.user_taken_over = commit.prev_user_taken_over;
+                            dirty = true;
+                        }
+                        dirty
                     });
                 }
                 return Err(DeliverError::AfterCommit(
@@ -906,6 +922,7 @@ impl Hub {
                     let mut reads = Vec::new();
                     let mut seen_reads = std::collections::HashSet::new();
                     let mut origin = None;
+                    let mut human_takeover = false;
                     for it in items {
                         if !it.text.trim().is_empty() {
                             texts.push(it.text);
@@ -919,6 +936,7 @@ impl Hub {
                         if origin.is_none() {
                             origin = it.origin;
                         }
+                        human_takeover |= it.human_takeover;
                     }
                     q.push_back(Queued {
                         id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
@@ -927,6 +945,7 @@ impl Hub {
                         now: false,
                         origin,
                         reads,
+                        human_takeover,
                     });
                     count
                 };

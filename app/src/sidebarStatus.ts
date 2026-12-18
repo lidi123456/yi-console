@@ -1,5 +1,5 @@
 // Pure status-classification helpers for sidebar rows, side-chat rollups, folded directories, and read/unread toggles.
-import type { SessionInfo } from './types';
+import { suppressesCompletionNotice, type ErrorDetail, type SessionInfo } from './types.ts';
 
 export type SessionDotClass = 'attn' | 'busy' | 'err' | 'off' | 'idle';
 
@@ -218,7 +218,7 @@ export function pruneHostSeen(
   return { seenChanged, unreadChanged, floorChanged, sideInitChanged };
 }
 
-/** Whether a session's latest completed turn is unseen on this device (explicit manual unread overrides `since` and `seen`). */
+/** Whether a session's latest completed turn is unseen on this device (explicit manual unread overrides `since`, `seen`, and `silentCompletion`). */
 export function isTurnUnseen(params: {
   endedAt?: number;
   seenAt?: number;
@@ -228,14 +228,66 @@ export function isTurnUnseen(params: {
   since: number;
   isSideChat: boolean;
   sideHostInitialized: boolean;
+  /** Suppress automatic unread marking for AI-dispatched / Bot-task turns */
+  silentCompletion?: boolean;
 }): boolean {
-  const { endedAt, seenAt, manualUnreadAt, floorAt, since, isSideChat, sideHostInitialized } = params;
+  const { endedAt, seenAt, manualUnreadAt, floorAt, since, isSideChat, sideHostInitialized, silentCompletion } = params;
   if (!endedAt) return false;
   if (manualUnreadAt !== undefined && endedAt >= manualUnreadAt) return true;
+  if (silentCompletion) return false;
   const mark = Math.max(seenAt ?? 0, floorAt ?? 0);
   if (isSideChat) {
     if (!sideHostInitialized) return false;
     return endedAt > mark;
   }
   return endedAt > Math.max(since, mark);
+}
+
+export type FeedEventDraft =
+  | { kind: 'permission' | 'question'; text: string }
+  | { kind: 'error' }
+  | { kind: 'limit'; resumeAt: number }
+  | { kind: 'rejected'; text: string }
+  | { kind: 'done'; files: number };
+
+function feedRelPath(p: string, cwd: string): string {
+  const c = cwd.replace(/[\\/]+$/, '');
+  return p.startsWith(c + '/') || p.startsWith(c + '\\') ? p.slice(c.length + 1) : p;
+}
+
+/** Pure diff between two snapshots of an overview session, producing activity feed entries.
+ *  AI-dispatched / Bot-task sessions suppress `done` and `limit` while keeping `permission`, `question`, `error`, and `rejected`. */
+export function deriveFeedEvents(
+  prev: SessionInfo,
+  next: SessionInfo,
+  formatTitle: (title: string, detail?: ErrorDetail | null) => string = (title) => title,
+): FeedEventDraft[] {
+  const out: FeedEventDraft[] = [];
+  const silent = suppressesCompletionNotice(next);
+  if (next.pending && next.pending.requestId !== prev.pending?.requestId) {
+    const p = next.pending;
+    out.push({
+      kind: p.question ? 'question' : 'permission',
+      text:
+        (p.detailKind === 'file' && p.detail ? feedRelPath(p.detail, next.cwd) : p.detail) ||
+        formatTitle(p.title, p.titleDetail),
+    });
+  }
+  if (next.status === 'error' && prev.status !== 'error') {
+    out.push({ kind: 'error' });
+  }
+  if (!silent && next.autoResume && !prev.autoResume) {
+    out.push({ kind: 'limit', resumeAt: next.autoResume.at });
+  }
+  const end = next.turn?.endedAt;
+  // A turn closed by the process exiting isn't "finished"
+  if (end && end !== prev.turn?.endedAt && next.status !== 'error' && next.status !== 'exited' && !next.autoResume) {
+    const rejected = next.turn?.rejected;
+    if (rejected) {
+      out.push({ kind: 'rejected', text: feedRelPath(rejected, next.cwd) });
+    } else if (!silent) {
+      out.push({ kind: 'done', files: next.turn?.filesChanged ?? 0 });
+    }
+  }
+  return out;
 }

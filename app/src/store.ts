@@ -73,6 +73,7 @@ import {
   isHostSession,
   isSideChatSession,
   localizeHostEntries,
+  suppressesCompletionNotice,
   type AccountLoginUpdate,
   type AcpAgentInfo,
   type AgentCapabilities,
@@ -3174,6 +3175,9 @@ function onNotification(hostId: string, method: string, p: any) {
       const prefs = state.client?.notify ?? DEFAULT_NOTIFY;
       const v = state.view;
       const sess = sessionInfo(hostId, p.sessionId);
+      if (p.kind !== 'permission' && sess && suppressesCompletionNotice(sess)) {
+        break;
+      }
       const parentId = sess?.parentId ?? (typeof p.parentId === 'string' && p.parentId ? p.parentId : undefined);
       const isReview = !!(sess?.review ?? p.review);
       const sideChat = !!(sess?.sideChat ?? p.sideChat ?? isReview);

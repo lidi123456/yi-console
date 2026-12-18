@@ -583,6 +583,16 @@ pub struct SessionInfo {
     /// Snapshot of the custom ACP agent display name at session creation time
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent_name: Option<String>,
+    /// True when this session was dispatched programmatically by an AI agent
+    /// (`yi_console` `session.create` / `session.spawn_side_chat` / `review.start` /
+    /// `collab.spawn` / `collab.retry`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ai_dispatched: bool,
+    /// True once a human user explicitly took over an AI-dispatched or Bot-task session
+    /// by delivering a message from a client RPC, restoring completion notifications and
+    /// unread tracking until handed back to a Bot task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_taken_over: bool,
 }
 
 impl SessionInfo {
@@ -600,6 +610,20 @@ impl SessionInfo {
             return a.as_str().to_string();
         }
         crate::agent::canonical_session_kind_str(self.tool, self.acp_agent_id.as_deref())
+    }
+
+    /// True when this session originates from an AI-dispatched workflow or a Bot task
+    /// (including pre-upgrade `collab` and `bot.role == "task"` records).
+    pub fn is_ai_dispatched_source(&self) -> bool {
+        self.ai_dispatched
+            || self.collab.is_some()
+            || self.bot.as_ref().is_some_and(|b| b.role == "task")
+    }
+
+    /// True when turn-completion notifications (`EV_NOTIFY` for `TurnEnd` / `rate_limit`)
+    /// and automatic unread markers should be suppressed for this session.
+    pub fn suppresses_completion_notice(&self) -> bool {
+        self.is_ai_dispatched_source() && !self.user_taken_over
     }
 }
 
@@ -4351,5 +4375,94 @@ mod tests {
         assert!(drop_wildcard.tools.is_empty());
         assert!(drop_wildcard.matches_agent(&foo));
         assert!(!drop_wildcard.matches_agent(&bar));
+    }
+
+    #[test]
+    fn session_info_ai_dispatched_serde_and_suppression_matrix() {
+        let legacy_json = serde_json::json!({
+            "id": "s-legacy",
+            "tool": "claude",
+            "mode": "structured",
+            "cwd": "/tmp",
+            "title": "Legacy",
+            "status": "idle",
+            "externalId": null,
+            "createdAt": 1,
+            "updatedAt": 2,
+            "lastSeq": 1,
+            "pendingPermissions": 0,
+            "usage": {}
+        });
+        let mut info: SessionInfo = serde_json::from_value(legacy_json).unwrap();
+        assert!(!info.ai_dispatched);
+        assert!(!info.user_taken_over);
+        assert!(!info.is_ai_dispatched_source());
+        assert!(!info.suppresses_completion_notice());
+
+        // False flags are omitted from wire JSON for backward compatibility.
+        let wire = serde_json::to_value(&info).unwrap();
+        assert!(wire.get("aiDispatched").is_none());
+        assert!(wire.get("userTakenOver").is_none());
+
+        // 1) Explicit ai_dispatched = true
+        info.ai_dispatched = true;
+        assert!(info.is_ai_dispatched_source());
+        assert!(info.suppresses_completion_notice());
+        let wire_ai = serde_json::to_value(&info).unwrap();
+        assert_eq!(wire_ai["aiDispatched"], serde_json::json!(true));
+        assert!(wire_ai.get("userTakenOver").is_none());
+
+        info.user_taken_over = true;
+        assert!(info.is_ai_dispatched_source());
+        assert!(!info.suppresses_completion_notice());
+        let wire_taken = serde_json::to_value(&info).unwrap();
+        assert_eq!(wire_taken["userTakenOver"], serde_json::json!(true));
+        let roundtrip: SessionInfo = serde_json::from_value(wire_taken).unwrap();
+        assert!(roundtrip.ai_dispatched);
+        assert!(roundtrip.user_taken_over);
+
+        // 2) Pre-upgrade collab worker (ai_dispatched == false, collab == Some)
+        info.ai_dispatched = false;
+        info.user_taken_over = false;
+        info.collab = Some(CollabWorkerMeta {
+            run_id: "r1".into(),
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            attempt_no: 1,
+            coordinator_principal_id: "sess:p1".into(),
+            read_only: false,
+            read_scope: CollabReadScope::None,
+            snapshot_commit: None,
+        });
+        assert!(info.is_ai_dispatched_source());
+        assert!(info.suppresses_completion_notice());
+        info.user_taken_over = true;
+        assert!(!info.suppresses_completion_notice());
+
+        // 3) Bot task vs Bot main session
+        info.collab = None;
+        info.user_taken_over = false;
+        info.bot = Some(BotLink {
+            bot_id: "b1".into(),
+            bot_name: "Bot".into(),
+            role: "task".into(),
+            task_id: Some("task-1".into()),
+            client_id: String::new(),
+        });
+        assert!(info.is_ai_dispatched_source());
+        assert!(info.suppresses_completion_notice());
+        info.user_taken_over = true;
+        assert!(!info.suppresses_completion_notice());
+
+        info.user_taken_over = false;
+        info.bot = Some(BotLink {
+            bot_id: "b1".into(),
+            bot_name: "Bot".into(),
+            role: "bot".into(),
+            task_id: None,
+            client_id: String::new(),
+        });
+        assert!(!info.is_ai_dispatched_source());
+        assert!(!info.suppresses_completion_notice());
     }
 }

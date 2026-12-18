@@ -280,6 +280,12 @@ async fn authoritative_state_machine_finishing_unknown_error_and_retry_isolation
         )
         .unwrap();
     assert_eq!(retry["attemptNo"], 2);
+    let retry_sid = retry["sessionId"].as_str().unwrap().to_string();
+    assert!(
+        hub.info(&retry_sid).unwrap().ai_dispatched,
+        "collab.retry worker must set ai_dispatched = true"
+    );
+    assert!(!hub.info(&retry_sid).unwrap().user_taken_over);
     let att2_id = retry["attemptId"].as_str().unwrap().to_string();
     let late_rep = hub
         .collab
@@ -1464,6 +1470,12 @@ async fn review_fixes_collab_queueing_cursor_order_blocked_self_replace_and_run_
         )
         .unwrap();
     assert_eq!(retry["attemptNo"], 2);
+    let retry_sid = retry["sessionId"].as_str().unwrap().to_string();
+    assert!(
+        hub.info(&retry_sid).unwrap().ai_dispatched,
+        "collab.retry worker must set ai_dispatched = true"
+    );
+    assert!(!hub.info(&retry_sid).unwrap().user_taken_over);
     // Old Blocked worker must have received AdapterCmd::Interrupt
     let mut saw_interrupt = false;
     while let Ok(cmd) = w0_rx.try_recv() {
@@ -1501,4 +1513,121 @@ async fn review_fixes_collab_queueing_cursor_order_blocked_self_replace_and_run_
             .any(|r| r["runId"] == foreign_run.id),
         "get_status list must filter out runs outside allowedRoots: {listed:?}"
     );
+}
+
+#[tokio::test]
+async fn collab_spawn_retry_send_and_reply_keep_workers_silent_and_preserve_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    let hub = test_hub_enabled();
+    let parent = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            title: Some("Human Coordinator".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!parent.ai_dispatched);
+    let _parent_rx = crate::hub::test_attach_mock_adapter(&hub, &parent.id, SessionStatus::Idle);
+    let caller = CallerContext::from_session(parent.clone(), repo.clone(), false, "c-coord".into());
+
+    // 1) collab.spawn creates ai_dispatched == true worker; TurnEnd is silent.
+    let sp = hub
+        .collab
+        .spawn_worker(
+            &hub,
+            &caller,
+            SpawnWorkerInput {
+                run_id: None,
+                run_title: Some("Silent Collab".into()),
+                title: Some("Worker 1".into()),
+                prompt: "Implement feature".into(),
+                agent: Some("claude".into()),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                read_only: false,
+                read_scope: CollabReadScope::None,
+                workspace_mode: CollabWorkspaceMode::Shared,
+                workspace_source: CollabWorkspaceSource::Head,
+                base_branch: None,
+                branch: None,
+                cwd: Some(repo.to_string_lossy().into_owned()),
+                notify_parent: true,
+            },
+        )
+        .unwrap();
+    let task_id = sp["taskId"].as_str().unwrap().to_string();
+    let worker_sid = sp["sessionId"].as_str().unwrap().to_string();
+    let worker_info = hub.info(&worker_sid).unwrap();
+    assert!(worker_info.ai_dispatched);
+    assert!(!worker_info.user_taken_over);
+
+    // 2) collab.send & collab.reply deliver turn 2 without setting user_taken_over; TurnEnd stays silent.
+    let mut worker_rx = crate::hub::test_attach_mock_adapter(&hub, &worker_sid, SessionStatus::Idle);
+    hub.collab
+        .send_to_task(&hub, &caller, &task_id, "Follow-up instruction")
+        .unwrap();
+    assert!(matches!(worker_rx.try_recv(), Ok(crate::adapters::AdapterCmd::Send(_))));
+    assert!(!hub.info(&worker_sid).unwrap().user_taken_over);
+
+    let mut bus_w = hub.bus.subscribe();
+    hub.emit(
+        &worker_sid,
+        0,
+        yi_proto::EventBody::TurnEnd {
+            stop_reason: Some("end_turn".into()),
+            model: None,
+        },
+    );
+    while let Ok(msg) = bus_w.try_recv() {
+        assert_ne!(msg.method, yi_proto::methods::EV_NOTIFY, "collab worker TurnEnd must remain silent");
+    }
+
+    let worker_meta = hub.info(&worker_sid).unwrap().collab.unwrap();
+    let q_res = hub
+        .collab
+        .record_question(&hub, &worker_meta, "Need confirmation?", vec![])
+        .unwrap();
+    let qid = q_res["questionId"].as_str().unwrap().to_string();
+    hub.collab
+        .reply_to_question(&hub, &caller, Some(&qid), None, "Go ahead")
+        .unwrap();
+    assert!(matches!(worker_rx.try_recv(), Ok(crate::adapters::AdapterCmd::Send(_))));
+    assert!(!hub.info(&worker_sid).unwrap().user_taken_over);
+
+    // 3) Worker completion notifying parent never silences the human parent session.
+    let latest_worker = hub.info(&worker_sid).unwrap();
+    hub.collab
+        .record_report(&hub, &latest_worker, &worker_meta, "done", "Finished", vec![])
+        .unwrap();
+    // Wait briefly for spawn_blocking parent wake message if scheduled.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let parent_after = hub.info(&parent.id).unwrap();
+    assert!(!parent_after.ai_dispatched);
+    assert!(!parent_after.suppresses_completion_notice());
+    let mut bus_p = hub.bus.subscribe();
+    hub.emit(
+        &parent.id,
+        0,
+        yi_proto::EventBody::TurnEnd {
+            stop_reason: Some("end_turn".into()),
+            model: None,
+        },
+    );
+    let mut parent_notified = false;
+    while let Ok(msg) = bus_p.try_recv() {
+        if msg.method == yi_proto::methods::EV_NOTIFY
+            && msg.params["sessionId"] == parent.id
+            && msg.params["kind"] == "turn_end"
+        {
+            parent_notified = true;
+        }
+    }
+    assert!(parent_notified, "human parent woken by collab notify must still emit TurnEnd EV_NOTIFY");
 }

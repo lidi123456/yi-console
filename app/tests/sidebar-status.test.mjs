@@ -4,6 +4,7 @@ import {
   applyMarkSeen,
   applyMarkUnread,
   canToggleReadState,
+  deriveFeedEvents,
   isChatRunningSession,
   isSessionUnread,
   isTerminalLiveSession,
@@ -15,6 +16,7 @@ import {
   SEEN_MAX,
   sessionStatusClass,
 } from '../src/sidebarStatus.ts';
+import { isAiDispatchedSource, suppressesCompletionNotice } from '../src/types.ts';
 
 const ZERO_USAGE = {
   inputTokens: 0,
@@ -283,5 +285,138 @@ describe('sidebarStatus', () => {
     assert.deepEqual(manualUnread, { 'h2::keep': 200 });
     assert.deepEqual(floor, { h2: 50 });
     assert.deepEqual(sideHostInit, { h2: true });
+  });
+
+  test('suppressesCompletionNotice covers aiDispatched, collab, and bot task while restoring on userTakenOver', () => {
+    const ordinary = makeSession();
+    assert.equal(isAiDispatchedSource(ordinary), false);
+    assert.equal(suppressesCompletionNotice(ordinary), false);
+
+    const ai = makeSession({ aiDispatched: true });
+    assert.equal(isAiDispatchedSource(ai), true);
+    assert.equal(suppressesCompletionNotice(ai), true);
+    assert.equal(suppressesCompletionNotice({ ...ai, userTakenOver: true }), false);
+
+    const legacyCollab = makeSession({
+      collab: { runId: 'r1', taskId: 't1', attemptId: 'a1', attemptNo: 1, coordinatorPrincipalId: 'sess:p' },
+    });
+    assert.equal(isAiDispatchedSource(legacyCollab), true);
+    assert.equal(suppressesCompletionNotice(legacyCollab), true);
+    assert.equal(suppressesCompletionNotice({ ...legacyCollab, userTakenOver: true }), false);
+
+    const botTask = makeSession({ bot: { botId: 'b1', botName: 'Bot', role: 'task', taskId: 'tk1' } });
+    assert.equal(isAiDispatchedSource(botTask), true);
+    assert.equal(suppressesCompletionNotice(botTask), true);
+    assert.equal(suppressesCompletionNotice({ ...botTask, userTakenOver: true }), false);
+
+    const botMain = makeSession({ bot: { botId: 'b1', botName: 'Bot', role: 'bot' } });
+    assert.equal(isAiDispatchedSource(botMain), false);
+    assert.equal(suppressesCompletionNotice(botMain), false);
+  });
+
+  test('isTurnUnseen and resolveMainStatus silence automatic unread for AI-dispatched turns while keeping manual unread and approvals', () => {
+    const since = 1_700_000_000_000;
+    const endedAt = since + 50_000;
+
+    // Silent completion suppresses automatic unread for both main and side chats
+    assert.equal(
+      isTurnUnseen({ endedAt, since, isSideChat: false, sideHostInitialized: true, silentCompletion: true }),
+      false,
+    );
+    assert.equal(
+      isTurnUnseen({ endedAt, since, isSideChat: true, sideHostInitialized: true, silentCompletion: true }),
+      false,
+    );
+
+    // Explicit manual unread overrides silentCompletion
+    assert.equal(
+      isTurnUnseen({
+        endedAt,
+        manualUnreadAt: endedAt,
+        since,
+        isSideChat: false,
+        sideHostInitialized: true,
+        silentCompletion: true,
+      }),
+      true,
+    );
+
+    // After takeover (silentCompletion: false), unread resumes
+    assert.equal(
+      isTurnUnseen({ endedAt, since, isSideChat: false, sideHostInitialized: true, silentCompletion: false }),
+      true,
+    );
+
+    // resolveMainStatus returns none for silent idle turn, but preserves attn / attn-count for permissions
+    const silentDone = makeSession({ aiDispatched: true, status: 'idle', turn: { endedAt } });
+    assert.deepEqual(resolveMainStatus(silentDone, { unseen: false, active: false }), { kind: 'none' });
+    assert.deepEqual(
+      resolveMainStatus(makeSession({ aiDispatched: true, pendingPermissions: 1, status: 'waiting-permission' }), {
+        unseen: false,
+        active: false,
+      }),
+      { kind: 'attn-count', count: 1 },
+    );
+    assert.deepEqual(
+      resolveMainStatus(makeSession({ aiDispatched: true, status: 'waiting-permission' }), {
+        unseen: false,
+        active: false,
+      }),
+      { kind: 'attn' },
+    );
+  });
+
+  test('deriveFeedEvents skips done and limit for silent sessions while preserving permission, question, error, and rejected', () => {
+    const base = makeSession({ id: 'ai-1', aiDispatched: true, cwd: '/repo/app', status: 'running', turn: { startedAt: 100 } });
+
+    // Done is skipped for silent AI session
+    assert.deepEqual(
+      deriveFeedEvents(base, { ...base, status: 'idle', turn: { startedAt: 100, endedAt: 200, filesChanged: 2 } }),
+      [],
+    );
+
+    // Rate-limit autoResume is skipped for silent AI session
+    assert.deepEqual(
+      deriveFeedEvents(base, { ...base, status: 'idle', autoResume: { at: 999 }, turn: { startedAt: 100, endedAt: 200 } }),
+      [],
+    );
+
+    // Permission, question, error, and explicit user-rejected turn are preserved
+    assert.deepEqual(
+      deriveFeedEvents(base, {
+        ...base,
+        status: 'waiting-permission',
+        pending: { requestId: 'r1', title: 'Run bash', detail: 'npm test' },
+      }),
+      [{ kind: 'permission', text: 'npm test' }],
+    );
+    assert.deepEqual(
+      deriveFeedEvents(base, {
+        ...base,
+        status: 'waiting-permission',
+        pending: { requestId: 'r2', title: 'Pick option', question: true, detail: 'Which target?' },
+      }),
+      [{ kind: 'question', text: 'Which target?' }],
+    );
+    assert.deepEqual(deriveFeedEvents(base, { ...base, status: 'error' }), [{ kind: 'error' }]);
+    assert.deepEqual(
+      deriveFeedEvents(base, {
+        ...base,
+        status: 'idle',
+        turn: { startedAt: 100, endedAt: 200, rejected: '/repo/app/src/index.ts' },
+      }),
+      [{ kind: 'rejected', text: 'src/index.ts' }],
+    );
+
+    // Once userTakenOver is true, done and limit feed items resume normally
+    const taken = { ...base, userTakenOver: true };
+    assert.deepEqual(
+      deriveFeedEvents(taken, { ...taken, status: 'idle', turn: { startedAt: 100, endedAt: 200, filesChanged: 3 } }),
+      [{ kind: 'done', files: 3 }],
+    );
+    assert.deepEqual(
+      deriveFeedEvents(taken, { ...taken, status: 'idle', autoResume: { at: 999 }, turn: { startedAt: 100, endedAt: 200 } }),
+      [{ kind: 'limit', resumeAt: 999 }],
+    );
   });
 });

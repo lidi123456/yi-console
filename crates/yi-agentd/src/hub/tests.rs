@@ -832,6 +832,8 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         browser: None,
         acp_agent_id: None,
         acp_agent_name: None,
+        ai_dispatched: false,
+        user_taken_over: false,
     };
     let rt = new_rt(info);
     let (tx, rx) = mpsc::unbounded_channel();
@@ -1104,7 +1106,7 @@ async fn auto_resume_flow() {
     );
     let mut rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
     let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
-    hub.get("s").unwrap().queue.lock().unwrap().push_back(Queued { id: "q".into(), text: "later".into(), images: vec![], now: false, origin: None, reads: vec![] });
+    hub.get("s").unwrap().queue.lock().unwrap().push_back(Queued { id: "q".into(), text: "later".into(), images: vec![], now: false, origin: None, reads: vec![], human_takeover: false });
 
     // The turn fails on the limit: scheduled, the queue is held
     let resets = now_ms() + 3_600_000;
@@ -1270,6 +1272,7 @@ fn release_idle_covers_waiting_and_error() {
         now: false,
         origin: None,
         reads: vec![],
+        human_takeover: false,
     });
     hub.release_idle();
     assert!(killed(&mut idle) && killed(&mut asking) && killed(&mut err));
@@ -2742,6 +2745,8 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         browser: None,
         acp_agent_id: None,
         acp_agent_name: None,
+        ai_dispatched: false,
+        user_taken_over: false,
     };
 
     // 1) Polluted exited session with prior turn
@@ -3817,6 +3822,7 @@ fn send_and_send_queued_reject_while_worktree_busy() {
         now: false,
         origin: None,
         reads: vec![],
+        human_takeover: false,
     };
     assert!(hub.send_queued(sid, item).is_err());
     assert_eq!(rt.queue.lock().unwrap().len(), 1);
@@ -3937,6 +3943,7 @@ async fn clear_and_set_mode_reject_concurrent_sends_and_resumes() {
         now: false,
         origin: None,
         reads: vec![],
+        human_takeover: false,
     });
     rt.turn.lock().unwrap().last_text = "leftover".into();
     rt.turn.lock().unwrap().pending.insert("req1".into());
@@ -4034,6 +4041,7 @@ fn queue_dispatch_failure_requeues_before_commit_and_pauses_after_turn() {
         now: false,
         origin: None,
         reads: vec![],
+        human_takeover: false,
     });
     hub.set_queue_paused(&rt, Some("user"));
     hub.sync_queue(&rt);
@@ -4113,6 +4121,7 @@ fn queue_dispatch_failure_requeues_before_commit_and_pauses_after_turn() {
         now: false,
         origin: None,
         reads: vec![],
+        human_takeover: false,
     });
     hub.sync_queue(&rt_b);
 
@@ -4245,6 +4254,7 @@ fn process_and_turn_rt_reset_clears_all_transient_fields_on_clear_and_mode_switc
         now: false,
         origin: None,
         reads: vec![],
+        human_takeover: false,
     });
     rt.term.lock().unwrap().extend(b"hello");
     rt.watch_active.store(true, Ordering::Relaxed);
@@ -6160,6 +6170,7 @@ async fn console_mcp_review_mixed_multi_round_and_crashed_queued_wait() {
             now: false,
             origin: None,
             reads: vec![],
+            human_takeover: false,
         });
         hub.sync_queue(&rt);
     }
@@ -7623,12 +7634,12 @@ fn send_delivery_queue_holds_message_while_running_and_merge_all_combines() {
     hub.get("s-q").unwrap().info.lock().unwrap().tool = ToolKind::Claude;
 
     // Explicit Queue mode never steers into the live process while Running.
-    hub.send_with_delivery("s-q", "first follow-up", vec![], true, SendDelivery::Queue, None, vec![])
+    hub.send_with_delivery("s-q", "first follow-up", vec![], true, SendDelivery::Queue, None, vec![], false)
         .unwrap();
     assert_eq!(hub.info("s-q").unwrap().queued.len(), 1);
     assert!(rx.try_recv().is_err(), "Queue delivery must not write to live running process");
 
-    hub.send_with_delivery("s-q", "second follow-up", vec![], true, SendDelivery::Queue, None, vec![])
+    hub.send_with_delivery("s-q", "second follow-up", vec![], true, SendDelivery::Queue, None, vec![], false)
         .unwrap();
     assert_eq!(hub.info("s-q").unwrap().queued.len(), 2);
 
@@ -8066,6 +8077,7 @@ async fn generic_acp_rejects_terminal_and_missing_or_disabled_agent() {
         browser_persist: None,
         browser_engine: None,
         collab: None,
+        ai_dispatched: false,
         acp_agent_id: acp_agent_id.map(str::to_string),
     };
 
@@ -8880,6 +8892,768 @@ fn sidebar_order_persists_scopes_enforces_rev_and_preserves_pinned_slots() {
         .unwrap();
     assert_eq!(o6.rev, 8);
     assert!(o6.pinned.is_empty() && o6.dirs.is_empty() && o6.browsers.is_empty() && o6.flat.is_empty() && o6.groups.is_empty());
+}
+
+#[test]
+fn ai_dispatched_and_bot_task_suppress_turn_end_notify_but_keep_permission_and_async_question() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx_ai = live(&hub, "s-ai", SessionMode::Structured, SessionStatus::Running, 100);
+    let _rx_collab = live(&hub, "s-collab", SessionMode::Structured, SessionStatus::Running, 100);
+    let _rx_task = live(&hub, "s-task", SessionMode::Structured, SessionStatus::Running, 100);
+    let _rx_bot = live(&hub, "s-bot", SessionMode::Structured, SessionStatus::Running, 100);
+    let _rx_human = live(&hub, "s-human", SessionMode::Structured, SessionStatus::Running, 100);
+
+    {
+        let rt = hub.get("s-ai").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.ai_dispatched = true;
+        info.title = "AI task".into();
+        info.turn = Some(TurnInfo {
+            started_at: 100,
+            ended_at: None,
+            activity: None,
+            files_changed: 0,
+            rejected: None,
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    {
+        // Pre-upgrade collab worker: ai_dispatched == false, collab == Some
+        let rt = hub.get("s-collab").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.collab = Some(yi_proto::CollabWorkerMeta {
+            run_id: "r1".into(),
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            attempt_no: 1,
+            coordinator_principal_id: "sess:main".into(),
+            read_only: false,
+            read_scope: yi_proto::CollabReadScope::None,
+            snapshot_commit: None,
+        });
+        info.turn = Some(TurnInfo {
+            started_at: 100,
+            ended_at: None,
+            activity: None,
+            files_changed: 0,
+            rejected: None,
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    {
+        let rt = hub.get("s-task").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.bot = Some(BotLink {
+            bot_id: "b1".into(),
+            bot_name: "Bot".into(),
+            role: "task".into(),
+            task_id: Some("tk-1".into()),
+            client_id: String::new(),
+        });
+        info.turn = Some(TurnInfo {
+            started_at: 100,
+            ended_at: None,
+            activity: None,
+            files_changed: 0,
+            rejected: None,
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    {
+        let rt = hub.get("s-bot").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.bot = Some(BotLink {
+            bot_id: "b1".into(),
+            bot_name: "Bot".into(),
+            role: "bot".into(),
+            task_id: None,
+            client_id: String::new(),
+        });
+        info.turn = Some(TurnInfo {
+            started_at: 100,
+            ended_at: None,
+            activity: None,
+            files_changed: 0,
+            rejected: None,
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    {
+        let rt = hub.get("s-human").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.turn = Some(TurnInfo {
+            started_at: 100,
+            ended_at: None,
+            activity: None,
+            files_changed: 0,
+            rejected: None,
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+
+    let drain_notifies = |rx: &mut broadcast::Receiver<Arc<Outbound>>| -> Vec<Value> {
+        let mut out = vec![];
+        while let Ok(msg) = rx.try_recv() {
+            if msg.method == methods::EV_NOTIFY {
+                out.push(msg.params.clone());
+            }
+        }
+        out
+    };
+
+    // 1) 2A invariant: PermissionRequest and AsyncQuestion ALWAYS emit EV_NOTIFY(kind="permission")
+    //    for ai_dispatched, legacy collab, and bot.role == "task".
+    let mut bus = hub.bus.subscribe();
+    for sid in ["s-ai", "s-collab", "s-task"] {
+        hub.emit(
+            sid,
+            0,
+            EventBody::PermissionRequest {
+                request_id: format!("req-{sid}"),
+                tool_name: "Bash".into(),
+                title: "Run command".into(),
+                title_detail: None,
+                input: json!({ "command": "echo hi" }),
+                options: vec![],
+                questions: vec![],
+            },
+        );
+        let perm_notifies = drain_notifies(&mut bus);
+        assert_eq!(perm_notifies.len(), 1, "{sid} must emit EV_NOTIFY for PermissionRequest");
+        assert_eq!(perm_notifies[0]["kind"], "permission");
+        assert_eq!(perm_notifies[0]["sessionId"], sid);
+
+        hub.emit(
+            sid,
+            0,
+            EventBody::AsyncQuestion {
+                id: format!("aq-{sid}"),
+                questions: vec![yi_proto::Question {
+                    id: format!("q-{sid}"),
+                    header: "Clarify".into(),
+                    question: "Proceed?".into(),
+                    options: vec![],
+                    multi_select: false,
+                    allow_other: true,
+                    secret: false,
+                }],
+            },
+        );
+        let aq_notifies = drain_notifies(&mut bus);
+        assert_eq!(aq_notifies.len(), 1, "{sid} must emit EV_NOTIFY for AsyncQuestion");
+        assert_eq!(aq_notifies[0]["kind"], "permission");
+        assert_eq!(aq_notifies[0]["sessionId"], sid);
+    }
+
+    // 2) TurnEnd (normal, error, failed, interrupted, cancelled, rate_limit) emits ZERO EV_NOTIFY
+    //    for ai_dispatched, legacy collab, and bot.role == "task", while still updating status/turn/events.
+    for (reason, limited) in [
+        ("end_turn", false),
+        ("error", false),
+        ("failed", false),
+        ("interrupted", false),
+        ("cancelled", false),
+        ("error", true),
+    ] {
+        {
+            let rt = hub.get("s-ai").unwrap();
+            let mut info = rt.info.lock().unwrap();
+            info.status = SessionStatus::Running;
+            info.turn = Some(TurnInfo {
+                started_at: 200,
+                ended_at: None,
+                activity: Some(yi_proto::TurnActivity {
+                    name: "Bash".into(),
+                    title: "working".into(),
+                    at: 200,
+                }),
+                files_changed: 0,
+                rejected: None,
+            });
+            rt.turn.lock().unwrap().limited = limited;
+        }
+        let mut bus2 = hub.bus.subscribe();
+        hub.emit(
+            "s-ai",
+            0,
+            EventBody::TurnEnd {
+                stop_reason: Some(reason.into()),
+                model: None,
+            },
+        );
+        let mut saw_event = false;
+        let mut saw_updated = false;
+        let mut saw_notify = false;
+        while let Ok(msg) = bus2.try_recv() {
+            if msg.method == methods::EV_SESSION_EVENT
+                && msg.params["event"]["kind"] == "turn_end"
+            {
+                saw_event = true;
+            }
+            if msg.method == methods::EV_SESSION_UPDATED && msg.params["id"] == "s-ai" {
+                saw_updated = true;
+            }
+            if msg.method == methods::EV_NOTIFY {
+                saw_notify = true;
+            }
+        }
+        assert!(saw_event, "TurnEnd event must still publish for reason={reason} limited={limited}");
+        assert!(saw_updated, "session.updated must still publish for reason={reason} limited={limited}");
+        assert!(!saw_notify, "ai_dispatched must suppress EV_NOTIFY for reason={reason} limited={limited}");
+        let info = hub.info("s-ai").unwrap();
+        assert_eq!(info.status, SessionStatus::Idle);
+        assert!(info.turn.as_ref().and_then(|t| t.ended_at).is_some());
+        assert!(info.turn.as_ref().and_then(|t| t.activity.as_ref()).is_none());
+    }
+
+    for sid in ["s-collab", "s-task"] {
+        let mut b = hub.bus.subscribe();
+        hub.emit(
+            sid,
+            0,
+            EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        assert!(
+            drain_notifies(&mut b).is_empty(),
+            "{sid} must suppress TurnEnd EV_NOTIFY"
+        );
+    }
+
+    // 3) Positive controls: ordinary human session and bot main session (role=="bot") emit EV_NOTIFY(turn_end).
+    for sid in ["s-human", "s-bot"] {
+        let mut b = hub.bus.subscribe();
+        hub.emit(
+            sid,
+            0,
+            EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        let notifies = drain_notifies(&mut b);
+        assert_eq!(notifies.len(), 1, "{sid} must still emit EV_NOTIFY on TurnEnd");
+        assert_eq!(notifies[0]["kind"], "turn_end");
+    }
+}
+
+#[test]
+fn create_params_ignores_external_ai_dispatched_field() {
+    let p_camel: CreateParams = serde_json::from_value(json!({
+        "tool": "claude",
+        "cwd": "/tmp",
+        "aiDispatched": true
+    }))
+    .unwrap();
+    assert!(!p_camel.ai_dispatched, "CreateParams.ai_dispatched must ignore external camelCase JSON");
+
+    let p_snake: CreateParams = serde_json::from_value(json!({
+        "tool": "claude",
+        "cwd": "/tmp",
+        "ai_dispatched": true
+    }))
+    .unwrap();
+    assert!(!p_snake.ai_dispatched, "CreateParams.ai_dispatched must ignore external snake_case JSON");
+}
+
+#[test]
+fn ai_dispatched_queue_takeover_merge_remove_clear_and_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("hub.db");
+    let store = Store::open(&db_path).unwrap();
+    let hub = Hub::new(
+        store,
+        DaemonSettings {
+            session_auto_rename: Some(false),
+            ..Default::default()
+        },
+    );
+
+    // 1) Queue while running -> current AI turn stays silent; dequeue triggers atomic takeover -> next turn notifies.
+    let mut rx = live(&hub, "s-q-ai", SessionMode::Structured, SessionStatus::Running, 100);
+    {
+        let rt = hub.get("s-q-ai").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.ai_dispatched = true;
+        info.turn = Some(TurnInfo {
+            started_at: 100,
+            ended_at: None,
+            activity: None,
+            files_changed: 0,
+            rejected: None,
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    hub.send_with_delivery(
+        "s-q-ai",
+        "human queued follow-up",
+        vec![],
+        true,
+        SendDelivery::Queue,
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+    assert!(
+        !hub.info("s-q-ai").unwrap().user_taken_over,
+        "queuing a human message must NOT mark user_taken_over before delivery"
+    );
+
+    // Original AI turn ends silently; after_turn dequeues and delivers atomically.
+    let mut bus = hub.bus.subscribe();
+    hub.emit(
+        "s-q-ai",
+        0,
+        EventBody::TurnEnd {
+            stop_reason: Some("end_turn".into()),
+            model: None,
+        },
+    );
+    let mut notifies_after_ai = 0;
+    while let Ok(msg) = bus.try_recv() {
+        if msg.method == methods::EV_NOTIFY {
+            notifies_after_ai += 1;
+        }
+    }
+    assert_eq!(notifies_after_ai, 0, "in-flight AI turn must still end silently while human message is queued");
+
+    let mut bus_deq = hub.bus.subscribe();
+    hub.after_turn("s-q-ai", 0, Some("end_turn"));
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "human queued follow-up"));
+    assert!(hub.info("s-q-ai").unwrap().user_taken_over);
+    let mut saw_atomic_takeover = false;
+    while let Ok(msg) = bus_deq.try_recv() {
+        if msg.method == methods::EV_SESSION_UPDATED && msg.params["id"] == "s-q-ai" {
+            if msg.params["userTakenOver"] == true {
+                assert!(
+                    msg.params["turn"]["endedAt"].is_null(),
+                    "atomic takeover update must never expose stale turn.endedAt: {}",
+                    msg.params
+                );
+                saw_atomic_takeover = true;
+            }
+        }
+    }
+    assert!(saw_atomic_takeover, "expected atomic EV_SESSION_UPDATED with userTakenOver=true and endedAt=null");
+
+    let mut bus_human = hub.bus.subscribe();
+    hub.emit(
+        "s-q-ai",
+        0,
+        EventBody::TurnEnd {
+            stop_reason: Some("end_turn".into()),
+            model: None,
+        },
+    );
+    let mut human_notifies = 0;
+    while let Ok(msg) = bus_human.try_recv() {
+        if msg.method == methods::EV_NOTIFY && msg.params["kind"] == "turn_end" {
+            human_notifies += 1;
+        }
+    }
+    assert_eq!(human_notifies, 1, "taken-over human turn must emit EV_NOTIFY(turn_end)");
+
+    // 2) Removing or clearing a queued human message before delivery never sets user_taken_over.
+    let _rx_rm = live(&hub, "s-q-rm", SessionMode::Structured, SessionStatus::Running, 100);
+    {
+        let rt = hub.get("s-q-rm").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.ai_dispatched = true;
+        hub.store.save_session(&info).unwrap();
+    }
+    hub.send_with_delivery("s-q-rm", "cancel me", vec![], true, SendDelivery::Queue, None, vec![], true).unwrap();
+    let qid = hub.info("s-q-rm").unwrap().queued[0].id.clone();
+    hub.queue_action("s-q-rm", &json!({ "action": "remove", "id": qid })).unwrap();
+    assert!(!hub.info("s-q-rm").unwrap().user_taken_over);
+
+    hub.send_with_delivery("s-q-rm", "clear me", vec![], true, SendDelivery::Queue, None, vec![], true).unwrap();
+    hub.queue_action("s-q-rm", &json!({ "action": "clear" })).unwrap();
+    assert!(!hub.info("s-q-rm").unwrap().user_taken_over);
+
+    // 3) mergeAll OR-merges human_takeover and lets human intent beat bot-engine origin on bot.role == "task".
+    let mut rx_merge = live(&hub, "s-q-merge", SessionMode::Structured, SessionStatus::Running, 100);
+    {
+        let rt = hub.get("s-q-merge").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.bot = Some(BotLink {
+            bot_id: "b1".into(),
+            bot_name: "Bot".into(),
+            role: "task".into(),
+            task_id: Some("tk-merge".into()),
+            client_id: String::new(),
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    hub.send_with_delivery(
+        "s-q-merge",
+        "bot msg",
+        vec![],
+        true,
+        SendDelivery::Queue,
+        Some("bot-engine".into()),
+        vec![],
+        false,
+    )
+    .unwrap();
+    hub.send_with_delivery(
+        "s-q-merge",
+        "human override",
+        vec![],
+        true,
+        SendDelivery::Queue,
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+    hub.queue_action("s-q-merge", &json!({ "action": "mergeAll" })).unwrap();
+    assert_eq!(hub.info("s-q-merge").unwrap().queued.len(), 1);
+    hub.emit("s-q-merge", 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    hub.after_turn("s-q-merge", 0, Some("end_turn"));
+    assert!(matches!(rx_merge.try_recv(), Ok(AdapterCmd::Send(_))));
+    assert!(
+        hub.info("s-q-merge").unwrap().user_taken_over,
+        "mergeAll containing a human message must take over even when merged with origin=bot-engine"
+    );
+
+    // 4) Restart persistence: Queued.human_takeover survives SQLite save + Hub::restore and applies on resume.
+    let _rx_rest = live(&hub, "s-q-restore", SessionMode::Structured, SessionStatus::Running, 100);
+    {
+        let rt = hub.get("s-q-restore").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.ai_dispatched = true;
+        hub.store.save_session(&info).unwrap();
+    }
+    hub.send_with_delivery(
+        "s-q-restore",
+        "survive restart",
+        vec![],
+        true,
+        SendDelivery::Queue,
+        None,
+        vec![],
+        true,
+    )
+    .unwrap();
+    drop(hub);
+
+    let hub2 = Hub::new(
+        Store::open(&db_path).unwrap(),
+        DaemonSettings {
+            session_auto_rename: Some(false),
+            ..Default::default()
+        },
+    );
+    assert!(!hub2.info("s-q-restore").unwrap().user_taken_over);
+    assert_eq!(hub2.info("s-q-restore").unwrap().queued.len(), 1);
+    // Clear restart_interrupted so resume delivers the persisted queued item directly.
+    hub2.interrupted_action("s-q-restore", "dismiss").unwrap();
+    let mut rx_rest2 = crate::hub::test_attach_mock_adapter(&hub2, "s-q-restore", SessionStatus::Idle);
+    hub2.queue_action("s-q-restore", &json!({ "action": "resume" })).unwrap();
+    assert!(matches!(rx_rest2.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "survive restart"));
+    assert!(
+        hub2.info("s-q-restore").unwrap().user_taken_over,
+        "Queued.human_takeover must persist across daemon restart and apply on resume delivery"
+    );
+}
+
+#[test]
+fn ai_dispatched_takeover_preflight_failures_and_after_commit_rollback() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+
+    // 1) Preflight failures: busy_transition_error, save_images, unknown agent, spec_for failure.
+    let _rx_pre = live(&hub, "s-pre", SessionMode::Structured, SessionStatus::Idle, 100);
+    {
+        let rt = hub.get("s-pre").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.ai_dispatched = true;
+        hub.store.save_session(&info).unwrap();
+    }
+    let rt_pre = hub.get("s-pre").unwrap();
+    rt_pre.transitioning.store(true, Ordering::Release);
+    assert!(hub.send_with_delivery("s-pre", "hi", vec![], false, SendDelivery::Auto, None, vec![], true).is_err());
+    rt_pre.transitioning.store(false, Ordering::Release);
+    assert!(!hub.info("s-pre").unwrap().user_taken_over);
+
+    // Invalid image MIME fails save_images before commit.
+    let bad_img = IncomingImage { data: "AAAA".into(), mime_type: "application/x-bad".into() };
+    assert!(hub.send_with_delivery("s-pre", "hi", vec![bad_img], false, SendDelivery::Auto, None, vec![], true).is_err());
+    assert!(!hub.info("s-pre").unwrap().user_taken_over);
+
+    // Unregistered custom ACP agent fails pre-send resolution.
+    {
+        let mut info = rt_pre.info.lock().unwrap();
+        info.agent = Some(AgentId::custom_acp("missing-acp").unwrap());
+        info.tool = ToolKind::Acp;
+        info.acp_agent_id = Some("missing-acp".into());
+    }
+    assert!(hub.send_with_delivery("s-pre", "hi", vec![], false, SendDelivery::Auto, None, vec![], true).is_err());
+    assert!(!hub.info("s-pre").unwrap().user_taken_over);
+
+    // spec_for failure on exited session never mutates user_taken_over.
+    {
+        let mut info = rt_pre.info.lock().unwrap();
+        info.agent = None;
+        info.tool = ToolKind::Claude;
+        info.acp_agent_id = None;
+        info.status = SessionStatus::Exited;
+        rt_pre.proc.lock().unwrap().cmd = None;
+        hub.store.save_session(&info).unwrap();
+    }
+    hub.fail_next_spec_for.store(true, Ordering::Release);
+    assert!(hub.send_with_delivery("s-pre", "hi", vec![], false, SendDelivery::Auto, None, vec![], true).is_err());
+    assert!(!hub.info("s-pre").unwrap().user_taken_over);
+    assert!(!hub.store.load_sessions().unwrap().into_iter().find(|s| s.id == "s-pre").unwrap().user_taken_over);
+
+    // 2) AfterCommit rollback for new turn on Idle AI-dispatched session:
+    //    restores both prev_turn (ended_at = Some(555)) AND user_taken_over = false.
+    let rx_idle = live(&hub, "s-ac-idle", SessionMode::Structured, SessionStatus::Idle, 555);
+    {
+        let rt = hub.get("s-ac-idle").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.ai_dispatched = true;
+        info.turn = Some(TurnInfo {
+            started_at: 500,
+            ended_at: Some(555),
+            activity: None,
+            files_changed: 0,
+            rejected: None,
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    let rx_idle_cell = std::sync::Mutex::new(Some(rx_idle));
+    let hub_for_hook = hub.clone();
+    *hub.after_user_emit_hook.lock().unwrap() = Some(Box::new(move |_| {
+        drop(rx_idle_cell.lock().unwrap().take());
+        hub_for_hook.fail_next_spec_for.store(true, Ordering::Release);
+    }));
+    assert!(
+        hub.send_with_delivery("s-ac-idle", "dead channel", vec![], false, SendDelivery::Auto, None, vec![], true)
+            .is_err()
+    );
+    let after_idle = hub.info("s-ac-idle").unwrap();
+    assert!(!after_idle.user_taken_over, "AfterCommit failure must roll back user_taken_over");
+    assert_eq!(after_idle.turn.as_ref().and_then(|t| t.ended_at), Some(555));
+    assert!(
+        !hub.store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "s-ac-idle")
+            .unwrap()
+            .user_taken_over
+    );
+
+    // 3) AfterCommit rollback for mid-turn steer (started_new_turn == false, user_taken_over_changed == true).
+    let rx_steer = live(&hub, "s-ac-steer", SessionMode::Structured, SessionStatus::Running, 600);
+    {
+        let rt = hub.get("s-ac-steer").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.ai_dispatched = true;
+        info.turn = Some(TurnInfo {
+            started_at: 600,
+            ended_at: None,
+            activity: None,
+            files_changed: 0,
+            rejected: None,
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    let rx_steer_cell = std::sync::Mutex::new(Some(rx_steer));
+    let hub_for_hook2 = hub.clone();
+    *hub.after_user_emit_hook.lock().unwrap() = Some(Box::new(move |_| {
+        drop(rx_steer_cell.lock().unwrap().take());
+        hub_for_hook2.fail_next_spec_for.store(true, Ordering::Release);
+    }));
+    assert!(
+        hub.send_with_delivery("s-ac-steer", "mid steer", vec![], true, SendDelivery::Steer, None, vec![], true)
+            .is_err()
+    );
+    assert!(
+        !hub.info("s-ac-steer").unwrap().user_taken_over,
+        "AfterCommit failure on mid-turn steer must roll back user_taken_over"
+    );
+
+    // 4) AfterCommit rollback for bot-engine hand-back steer on bot.role == "task" with user_taken_over == true.
+    let rx_bot = live(&hub, "s-ac-bot", SessionMode::Structured, SessionStatus::Running, 700);
+    {
+        let rt = hub.get("s-ac-bot").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.user_taken_over = true;
+        info.bot = Some(BotLink {
+            bot_id: "b1".into(),
+            bot_name: "Bot".into(),
+            role: "task".into(),
+            task_id: Some("tk-ac".into()),
+            client_id: String::new(),
+        });
+        info.turn = Some(TurnInfo {
+            started_at: 700,
+            ended_at: None,
+            activity: None,
+            files_changed: 0,
+            rejected: None,
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    let rx_bot_cell = std::sync::Mutex::new(Some(rx_bot));
+    let hub_for_hook3 = hub.clone();
+    *hub.after_user_emit_hook.lock().unwrap() = Some(Box::new(move |_| {
+        drop(rx_bot_cell.lock().unwrap().take());
+        hub_for_hook3.fail_next_spec_for.store(true, Ordering::Release);
+    }));
+    assert!(
+        hub.send_with_delivery(
+            "s-ac-bot",
+            "bot hand-back steer",
+            vec![],
+            true,
+            SendDelivery::Steer,
+            Some("bot-engine".into()),
+            vec![],
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        hub.info("s-ac-bot").unwrap().user_taken_over,
+        "AfterCommit failure on bot-engine hand-back must restore user_taken_over=true"
+    );
+
+    // 5) append_event failure rolls back user_taken_over via prev_info and skips EV_SESSION_UPDATED.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("fail_append.db");
+    let hub_db = Hub::new(Store::open(&db_path).unwrap(), DaemonSettings::default());
+    let _rx_db = live(&hub_db, "s-append-fail", SessionMode::Structured, SessionStatus::Idle, 100);
+    {
+        let rt = hub_db.get("s-append-fail").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.ai_dispatched = true;
+        info.cwd = dir.path().to_string_lossy().to_string();
+        hub_db.store.save_session(&info).unwrap();
+    }
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "CREATE TRIGGER fail_events_insert BEFORE INSERT ON events \
+         BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    let mut bus_db = hub_db.bus.subscribe();
+    assert!(
+        hub_db
+            .send_with_delivery("s-append-fail", "human msg", vec![], false, SendDelivery::Auto, None, vec![], true)
+            .is_err()
+    );
+    assert!(!hub_db.info("s-append-fail").unwrap().user_taken_over);
+    assert!(
+        !hub_db
+            .store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "s-append-fail")
+            .unwrap()
+            .user_taken_over
+    );
+    while let Ok(msg) = bus_db.try_recv() {
+        assert_ne!(msg.method, methods::EV_SESSION_UPDATED);
+    }
+}
+
+#[tokio::test]
+async fn bot_task_set_bot_and_internal_continuations_preserve_takeover_semantics() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx = live(&hub, "s-adopt", SessionMode::Structured, SessionStatus::Idle, 100);
+    {
+        let rt = hub.get("s-adopt").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.ai_dispatched = true;
+        info.user_taken_over = true;
+        hub.store.save_session(&info).unwrap();
+    }
+
+    // Binding role == "bot" does NOT reset user_taken_over.
+    hub.set_bot(
+        "s-adopt",
+        Some(BotLink {
+            bot_id: "b1".into(),
+            bot_name: "Bot".into(),
+            role: "bot".into(),
+            task_id: None,
+            client_id: String::new(),
+        }),
+    )
+    .unwrap();
+    assert!(hub.info("s-adopt").unwrap().user_taken_over);
+
+    // Binding role == "task" (bots.adoptSession) atomically resets user_taken_over, persists, and broadcasts.
+    let mut bus = hub.bus.subscribe();
+    let updated = hub
+        .set_bot(
+            "s-adopt",
+            Some(BotLink {
+                bot_id: "b1".into(),
+                bot_name: "Bot".into(),
+                role: "task".into(),
+                task_id: Some("tk-adopted".into()),
+                client_id: String::new(),
+            }),
+        )
+        .unwrap();
+    assert!(!updated.user_taken_over);
+    assert!(updated.suppresses_completion_notice());
+    let persisted = hub
+        .store
+        .load_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == "s-adopt")
+        .unwrap();
+    assert!(!persisted.user_taken_over);
+
+    let mut saw_broadcast = false;
+    while let Ok(msg) = bus.try_recv() {
+        if msg.method == methods::EV_SESSION_UPDATED && msg.params["id"] == "s-adopt" {
+            assert!(msg.params.get("userTakenOver").is_none());
+            saw_broadcast = true;
+        }
+    }
+    assert!(saw_broadcast);
+
+    // Internal interrupted_action("continue") and hub.send do NOT trigger human takeover.
+    let mut rx_after_bot = crate::hub::test_attach_mock_adapter(&hub, "s-adopt", SessionStatus::Idle);
+    {
+        let rt = hub.get("s-adopt").unwrap();
+        rt.info.lock().unwrap().restart_interrupted = true;
+    }
+    hub.interrupted_action("s-adopt", "continue").unwrap();
+    assert!(matches!(rx_after_bot.try_recv(), Ok(AdapterCmd::Send(_))));
+    assert!(!hub.info("s-adopt").unwrap().user_taken_over);
+
+    hub.send("s-adopt", "internal auto-resume", vec![], false, None).unwrap();
+    assert!(matches!(rx_after_bot.try_recv(), Ok(AdapterCmd::Send(_))));
+    assert!(!hub.info("s-adopt").unwrap().user_taken_over);
+
+    let mut bus2 = hub.bus.subscribe();
+    hub.emit("s-adopt", 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    while let Ok(msg) = bus2.try_recv() {
+        assert_ne!(msg.method, methods::EV_NOTIFY, "adopted Bot task must remain silent");
+    }
 }
 
 #[test]

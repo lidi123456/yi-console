@@ -840,7 +840,7 @@ where
                 }
                 return;
             } else {
-                dispatch_inner(&hub, None, local, &req.method, req.params).await
+                dispatch_inner(&hub, None, local, true, &req.method, req.params).await
             };
             let resp = match r {
                 Ok(result) => Response {
@@ -1419,13 +1419,14 @@ pub async fn dispatch(
     method: &str,
     p: Value,
 ) -> Result<Value> {
-    dispatch_inner(hub, Some(subs), true, method, p).await
+    dispatch_inner(hub, Some(subs), true, false, method, p).await
 }
 
 async fn dispatch_inner(
     hub: &Arc<Hub>,
     subs: Option<&Mutex<HashSet<String>>>,
     local: bool,
+    from_client_rpc: bool,
     method: &str,
     p: Value,
 ) -> Result<Value> {
@@ -1874,6 +1875,7 @@ async fn dispatch_inner(
                 account_id: p["accountId"].as_str().map(str::to_string),
                 permission_mode: p["permissionMode"].as_str().map(str::to_string),
                 focus: p["focus"].as_str().map(str::to_string),
+                ai_dispatched: false,
             };
             let (session, meta) = tokio::task::spawn_blocking(move || {
                 crate::review_service::start_review(&h, input)
@@ -2072,6 +2074,7 @@ async fn dispatch_inner(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or(yi_proto::SendDelivery::Auto);
             let origin = p["origin"].as_str().filter(|o| !o.is_empty()).map(|o| o.chars().take(32).collect::<String>());
+            let human_takeover = from_client_rpc && origin.is_none();
             let reads = read_sessions(&p);
             if hub.info(&sid).is_ok_and(|i| i.computer_use) {
                 hub.desktop
@@ -2079,7 +2082,10 @@ async fn dispatch_inner(
                     .await;
             }
             let hub2 = hub.clone();
-            tokio::task::spawn_blocking(move || hub2.send_with_delivery(&sid, &text, images, queue, delivery, origin, reads)).await??;
+            tokio::task::spawn_blocking(move || {
+                hub2.send_with_delivery(&sid, &text, images, queue, delivery, origin, reads, human_takeover)
+            })
+            .await??;
             Value::Null
         }
         SESSION_QUEUE => {
@@ -4982,8 +4988,8 @@ mod tests {
         });
 
         let (r1, r2) = tokio::join!(
-            dispatch_inner(&hub, None, true, methods::SESSION_CREATE, p_agent),
-            dispatch_inner(&hub, None, true, methods::SESSION_CREATE, p_tool),
+            dispatch_inner(&hub, None, true, true, methods::SESSION_CREATE, p_agent),
+            dispatch_inner(&hub, None, true, true, methods::SESSION_CREATE, p_tool),
         );
         let s1 = r1.unwrap();
         let s2 = r2.unwrap();
@@ -5062,6 +5068,7 @@ mod tests {
             &hub,
             None,
             true,
+            true,
             methods::HISTORY_LIST,
             json!({ "agent": "future-agent", "envelope": true }),
         )
@@ -5072,6 +5079,7 @@ mod tests {
         let empty_arr = dispatch_inner(
             &hub,
             None,
+            true,
             true,
             methods::HISTORY_LIST,
             json!({ "agent": "acp:copilot", "envelope": false }),
@@ -5084,6 +5092,7 @@ mod tests {
         let err = dispatch_inner(
             &hub,
             None,
+            true,
             true,
             methods::HISTORY_LIST,
             json!({ "agent": "Not Valid!", "envelope": true }),
@@ -5191,6 +5200,7 @@ mod tests {
             &hub,
             None,
             true,
+            true,
             methods::SESSION_CREATE,
             json!({ "tool": "files", "cwd": cwd, "title": "first" }),
         )
@@ -5199,6 +5209,7 @@ mod tests {
         let s2 = dispatch_inner(
             &hub,
             None,
+            true,
             true,
             methods::SESSION_CREATE,
             json!({ "tool": "files", "cwd": cwd, "title": "second" }),
@@ -5258,5 +5269,313 @@ mod tests {
         drop(lines);
         drop(cw);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_send_takeover_rpc_boundary_atomic_transition_and_bot_task_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "init"]);
+        std::fs::write(repo.join("a.txt"), "v2\n").unwrap();
+
+        let cwd = repo.to_string_lossy().into_owned();
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        crate::hub::test_hold_launches(&hub);
+
+        // 1) Client SESSION_CREATE cannot spoof aiDispatched=true.
+        let created_human = dispatch_inner(
+            &hub,
+            None,
+            true,
+            true,
+            methods::SESSION_CREATE,
+            json!({ "agent": "claude", "cwd": cwd, "aiDispatched": true }),
+        )
+        .await
+        .unwrap();
+        let human_sid = created_human["id"].as_str().unwrap().to_string();
+        assert!(!hub.info(&human_sid).unwrap().ai_dispatched);
+
+        // 2) UI RPC REVIEW_START creates a non-silent review side chat (ai_dispatched == false).
+        let ui_rev = dispatch_inner(
+            &hub,
+            None,
+            true,
+            true,
+            methods::REVIEW_START,
+            json!({
+                "parentSessionId": human_sid,
+                "agent": "claude",
+                "scope": "uncommitted"
+            }),
+        )
+        .await
+        .unwrap();
+        let ui_rev_sid = ui_rev["session"]["id"].as_str().unwrap().to_string();
+        assert!(!hub.info(&ui_rev_sid).unwrap().ai_dispatched);
+
+        // 3) AI-dispatched session completes turn 1 (Idle, endedAt = Some(t1)).
+        let ai_sess = hub
+            .create(crate::hub::CreateParams {
+                agent: Some("claude".into()),
+                tool: "claude".into(),
+                cwd: cwd.clone(),
+                ai_dispatched: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let _ai_rx = crate::hub::test_attach_mock_adapter(&hub, &ai_sess.id, yi_proto::SessionStatus::Running);
+        hub.emit(
+            &ai_sess.id,
+            0,
+            yi_proto::EventBody::UserMessage {
+                text: "ai turn 1".into(),
+                images: vec![],
+                origin: None,
+            },
+        );
+        // Simulate idle completed turn 1 with ended_at = Some(t1)
+        hub.emit(
+            &ai_sess.id,
+            0,
+            yi_proto::EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        let t1 = hub
+            .info(&ai_sess.id)
+            .unwrap()
+            .turn
+            .as_ref()
+            .and_then(|t| t.ended_at)
+            .unwrap_or_else(|| {
+                // Ensure a concrete ended_at for the atomic zero-flash assertion.
+                let info = hub.info(&ai_sess.id).unwrap();
+                let ts = info.updated_at;
+                hub.store.save_session(&info).unwrap();
+                ts
+            });
+        // Re-set a concrete turn with ended_at = Some(t1) via a completed user message delivery if needed
+        if hub.info(&ai_sess.id).unwrap().turn.is_none() {
+            hub.send(&ai_sess.id, "ai turn 1b", vec![], false, None).unwrap();
+            hub.emit(
+                &ai_sess.id,
+                0,
+                yi_proto::EventBody::TurnEnd {
+                    stop_reason: Some("end_turn".into()),
+                    model: None,
+                },
+            );
+        }
+        let ended_t1 = hub.info(&ai_sess.id).unwrap().turn.as_ref().unwrap().ended_at.unwrap();
+        assert!(ended_t1 >= t1 || ended_t1 > 0);
+        assert!(!hub.info(&ai_sess.id).unwrap().user_taken_over);
+
+        // 3a) In-process server::dispatch (from_client_rpc = false) omitting origin MUST NOT trigger takeover.
+        let subs = std::sync::Mutex::new(std::collections::HashSet::new());
+        dispatch(
+            &hub,
+            &subs,
+            methods::SESSION_SEND,
+            json!({ "sessionId": ai_sess.id, "text": "in-process bot send without origin" }),
+        )
+        .await
+        .unwrap();
+        assert!(!hub.info(&ai_sess.id).unwrap().user_taken_over);
+        hub.emit(
+            &ai_sess.id,
+            0,
+            yi_proto::EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        let ended_t2 = hub.info(&ai_sess.id).unwrap().turn.as_ref().unwrap().ended_at.unwrap();
+
+        // 3b) Client RPC with explicit origin ("collab") MUST NOT trigger takeover.
+        dispatch_inner(
+            &hub,
+            None,
+            true,
+            true,
+            methods::SESSION_SEND,
+            json!({ "sessionId": ai_sess.id, "text": "tagged send", "origin": "collab" }),
+        )
+        .await
+        .unwrap();
+        assert!(!hub.info(&ai_sess.id).unwrap().user_taken_over);
+        hub.emit(
+            &ai_sess.id,
+            0,
+            yi_proto::EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        let ended_t3 = hub.info(&ai_sess.id).unwrap().turn.as_ref().unwrap().ended_at.unwrap();
+        assert!(ended_t3 >= ended_t2);
+
+        // 3c) Client RPC without origin triggers ATOMIC takeover: no EV_SESSION_UPDATED may ever carry
+        //     userTakenOver == true together with stale turn.endedAt == ended_t3.
+        let mut bus = hub.bus.subscribe();
+        dispatch_inner(
+            &hub,
+            None,
+            true,
+            true,
+            methods::SESSION_SEND,
+            json!({ "sessionId": ai_sess.id, "text": "human takeover message" }),
+        )
+        .await
+        .unwrap();
+        assert!(hub.info(&ai_sess.id).unwrap().user_taken_over);
+        let mut saw_first_takeover = false;
+        while let Ok(msg) = bus.try_recv() {
+            if msg.method == methods::EV_SESSION_UPDATED && msg.params["id"] == ai_sess.id {
+                if msg.params["userTakenOver"] == true {
+                    assert!(
+                        msg.params["turn"]["endedAt"].is_null(),
+                        "EV_SESSION_UPDATED must atomically clear turn.endedAt when setting userTakenOver=true: {}",
+                        msg.params
+                    );
+                    saw_first_takeover = true;
+                }
+            }
+        }
+        assert!(saw_first_takeover, "expected EV_SESSION_UPDATED carrying userTakenOver=true");
+
+        // TurnEnd after human takeover emits EV_NOTIFY(kind="turn_end").
+        let mut bus_after = hub.bus.subscribe();
+        hub.emit(
+            &ai_sess.id,
+            0,
+            yi_proto::EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        let mut saw_turn_notify = false;
+        while let Ok(msg) = bus_after.try_recv() {
+            if msg.method == methods::EV_NOTIFY
+                && msg.params["sessionId"] == ai_sess.id
+                && msg.params["kind"] == "turn_end"
+            {
+                saw_turn_notify = true;
+            }
+        }
+        assert!(saw_turn_notify, "taken-over AI session must emit EV_NOTIFY on TurnEnd");
+
+        // 4) Bot task full lifecycle: bot-engine turn 1 silent -> human client takeover notifies ->
+        //    bot-engine hand-back resets user_taken_over=false -> subsequent turn silent again.
+        let task_sess = hub
+            .create(crate::hub::CreateParams {
+                agent: Some("claude".into()),
+                tool: "claude".into(),
+                cwd: cwd.clone(),
+                bot: Some(yi_proto::BotLink {
+                    bot_id: "b1".into(),
+                    bot_name: "OpsBot".into(),
+                    role: "task".into(),
+                    task_id: Some("tk-life".into()),
+                    client_id: String::new(),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let _task_rx = crate::hub::test_attach_mock_adapter(&hub, &task_sess.id, yi_proto::SessionStatus::Idle);
+
+        // Turn 1 driven by bot-engine via server::dispatch
+        dispatch(
+            &hub,
+            &subs,
+            methods::SESSION_SEND,
+            json!({ "sessionId": task_sess.id, "text": "run task", "origin": "bot-engine" }),
+        )
+        .await
+        .unwrap();
+        assert!(!hub.info(&task_sess.id).unwrap().user_taken_over);
+        let mut bus_t1 = hub.bus.subscribe();
+        hub.emit(
+            &task_sess.id,
+            0,
+            yi_proto::EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        while let Ok(msg) = bus_t1.try_recv() {
+            assert_ne!(msg.method, methods::EV_NOTIFY, "bot task turn 1 must be silent");
+        }
+
+        // Turn 2: human client sends message -> user_taken_over = true -> TurnEnd emits EV_NOTIFY
+        dispatch_inner(
+            &hub,
+            None,
+            true,
+            true,
+            methods::SESSION_SEND,
+            json!({ "sessionId": task_sess.id, "text": "human intervention" }),
+        )
+        .await
+        .unwrap();
+        assert!(hub.info(&task_sess.id).unwrap().user_taken_over);
+        let mut bus_t2 = hub.bus.subscribe();
+        hub.emit(
+            &task_sess.id,
+            0,
+            yi_proto::EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        let mut saw_bot_human_notify = false;
+        while let Ok(msg) = bus_t2.try_recv() {
+            if msg.method == methods::EV_NOTIFY
+                && msg.params["sessionId"] == task_sess.id
+                && msg.params["kind"] == "turn_end"
+            {
+                saw_bot_human_notify = true;
+            }
+        }
+        assert!(saw_bot_human_notify, "human takeover on bot task must restore EV_NOTIFY(turn_end)");
+
+        // Turn 3: bot-engine resumes (tasks.handBack / tasks.continue) -> resets user_taken_over = false -> silent again
+        dispatch(
+            &hub,
+            &subs,
+            methods::SESSION_SEND,
+            json!({ "sessionId": task_sess.id, "text": "resume task", "origin": "bot-engine" }),
+        )
+        .await
+        .unwrap();
+        assert!(!hub.info(&task_sess.id).unwrap().user_taken_over);
+        let mut bus_t3 = hub.bus.subscribe();
+        hub.emit(
+            &task_sess.id,
+            0,
+            yi_proto::EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        while let Ok(msg) = bus_t3.try_recv() {
+            assert_ne!(msg.method, methods::EV_NOTIFY, "handed-back bot task must return to silent");
+        }
     }
 }

@@ -314,6 +314,10 @@ export interface SessionInfo {
   acpAgentId?: string | null;
   /** Snapshot display name of the custom ACP agent at creation time */
   acpAgentName?: string | null;
+  /** True when created programmatically by an AI agent via `yi_console` */
+  aiDispatched?: boolean;
+  /** True once a human user took over an AI-dispatched or Bot-task session via client send */
+  userTakenOver?: boolean;
 }
 
 export interface ReviewSessionMeta {
@@ -393,6 +397,20 @@ export function isHostSession(s: SessionInfo): boolean {
 /** Hidden child side chat or AI code review session attached to a parent session */
 export function isSideChatSession(s: SessionInfo): boolean {
   return !!s.parentId && !s.bot && (!!s.sideChat || !!s.review);
+}
+
+/** True when this session originates from an AI-dispatched workflow or a Bot task (including pre-upgrade collab/task records) */
+export function isAiDispatchedSource(
+  s: Pick<SessionInfo, 'aiDispatched' | 'collab' | 'bot'>,
+): boolean {
+  return Boolean(s.aiDispatched || s.collab || s.bot?.role === 'task');
+}
+
+/** True when turn-completion notifications and automatic unread markers should be suppressed for this session */
+export function suppressesCompletionNotice(
+  s: Pick<SessionInfo, 'aiDispatched' | 'collab' | 'bot' | 'userTakenOver'>,
+): boolean {
+  return isAiDispatchedSource(s) && !s.userTakenOver;
 }
 
 /** Main repository directory for grouping a session (resolves a bound worktree back to its main repository) */

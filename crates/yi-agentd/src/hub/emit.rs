@@ -5,6 +5,16 @@ use super::*;
 /// Activity-only `session.updated` broadcasts go out at most this often per session
 const ACTIVITY_PUSH_MS: i64 = 5000;
 
+/// Atomic commit metadata returned by `Hub::emit_user_message` for `AfterCommit` rollback.
+#[derive(Default)]
+pub(super) struct EmitUserCommit {
+    pub seq: i64,
+    pub prev_turn: Option<TurnInfo>,
+    pub started_new_turn: bool,
+    pub prev_user_taken_over: bool,
+    pub user_taken_over_changed: bool,
+}
+
 /// Handle adapters use to report events to the hub
 #[derive(Clone)]
 pub struct Emitter {
@@ -875,7 +885,8 @@ impl Hub {
         text: String,
         images: Vec<ImageRef>,
         origin: Option<String>,
-    ) -> (i64, Option<TurnInfo>, bool) {
+        human_takeover: bool,
+    ) -> EmitUserCommit {
         self.emit_inner_impl(
             sid,
             0,
@@ -883,13 +894,15 @@ impl Hub {
             true,
             false,
             true,
+            human_takeover,
         )
     }
 
     pub(super) fn emit_inner(&self, sid: &str, gen: u64, body: EventBody, update_activity_time: bool, wake: bool) -> i64 {
-        self.emit_inner_impl(sid, gen, body, update_activity_time, wake, false).0
+        self.emit_inner_impl(sid, gen, body, update_activity_time, wake, false, false).seq
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_inner_impl(
         &self,
         sid: &str,
@@ -898,9 +911,10 @@ impl Hub {
         mut update_activity_time: bool,
         wake: bool,
         start_turn: bool,
-    ) -> (i64, Option<TurnInfo>, bool) {
+        human_takeover: bool,
+    ) -> EmitUserCommit {
         let Some(rt) = self.alive(sid, gen) else {
-            return (0, None, false);
+            return EmitUserCommit::default();
         };
         if let EventBody::TurnEnd { model, .. } = &mut body {
             if model.is_none() {
@@ -931,17 +945,17 @@ impl Hub {
                 methods::EV_SESSION_EVENT,
                 json!({ "sessionId": sid, "event": Event { seq: 0, ts, body } }),
             );
-            return (0, None, false);
+            return EmitUserCommit::default();
         }
 
         let kind_turn_end = matches!(body, EventBody::TurnEnd { .. });
         let _delivery = kind_turn_end.then(|| rt.delivery_lock.lock().unwrap());
         let Some(rt) = self.alive(sid, gen) else {
-            return (0, None, false);
+            return EmitUserCommit::default();
         };
         // Check wake TurnEnd guard BEFORE consuming active_checkpoint so an active user turn never loses its checkpoint.
         if wake && kind_turn_end && rt.info.lock().unwrap().turn.as_ref().is_some_and(|t| t.ended_at.is_none()) {
-            return (0, None, false);
+            return EmitUserCommit::default();
         }
         let finalize_ckpt = kind_turn_end
             || matches!(
@@ -972,12 +986,13 @@ impl Hub {
             if let Some(ckpt) = prepared_ckpt {
                 crate::gitops::delete_refs(&ckpt.cwd, &[ckpt.base_ref, ckpt.end_ref]);
             }
-            return (0, None, false);
+            return EmitUserCommit::default();
         }
-        let (prev_info, prev_turn, started_new_turn, ev, info, changed) = {
+        let (prev_info, prev_turn, started_new_turn, prev_user_taken_over, user_taken_over_changed, ev, info, changed) = {
             let mut info = rt.info.lock().unwrap();
             let prev_info = info.clone();
             let prev_turn = prev_info.turn.clone();
+            let prev_user_taken_over = prev_info.user_taken_over;
             let started_new_turn = if start_turn {
                 // A turn starts with a message delivered to the tool (history imported on a mode switch starts none);
                 // persisted under the same `persist_lock` as UserMessage so append_event failure rolls back atomically.
@@ -986,6 +1001,23 @@ impl Hub {
                 false
             };
             let mut changed = started_new_turn;
+            let mut user_taken_over_changed = false;
+            if start_turn {
+                if human_takeover {
+                    if info.is_ai_dispatched_source() && !info.user_taken_over {
+                        info.user_taken_over = true;
+                        user_taken_over_changed = true;
+                        changed = true;
+                    }
+                } else if info.bot.as_ref().is_some_and(|b| b.role == "task")
+                    && matches!(&body, EventBody::UserMessage { origin: Some(o), .. } if o == "bot-engine")
+                    && info.user_taken_over
+                {
+                    info.user_taken_over = false;
+                    user_taken_over_changed = true;
+                    changed = true;
+                }
+            }
             match &body {
                 EventBody::Status { status, .. } => {
                     if info.status != *status {
@@ -1136,7 +1168,7 @@ impl Hub {
                     // A synthetic wakeup TurnEnd must not end a real user turn: begin_turn holds this same lock,
                     // so checking here serializes the wake's settle with a prompt opening a turn (no check-then-emit gap)
                     if wake && info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()) {
-                        return (0, None, false);
+                        return EmitUserCommit::default();
                     }
                     let (reply, is_limited, failover_pending, limit_probing) = {
                         let turn_rt = rt.turn.lock().unwrap();
@@ -1155,47 +1187,49 @@ impl Hub {
                         t.activity = None;
                     }
                     changed = true;
-                    let (what, key_plain, key_titled) = match stop_reason.as_deref() {
-                        Some("error" | "failed") => ("failed", "notify.turnError", "notify.turnErrorTitled"),
-                        Some("interrupted" | "cancelled") => ("interrupted", "notify.turnInterrupted", "notify.turnInterruptedTitled"),
-                        _ => ("replied", "notify.turnDone", "notify.turnDoneTitled"),
-                    };
-                    let name = self.display_name(&info);
-                    let (title, title_detail) = if info.title.trim().is_empty() {
-                        (
-                            format!("{name} {what}"),
-                            ErrorDetail::new(key_plain).param("name", name.clone()),
-                        )
-                    } else {
-                        let topic = snippet(&info.title, 60);
-                        (
-                            format!("{name} {what}: {topic}"),
-                            ErrorDetail::new(key_titled).param("name", name.clone()).param("title", topic),
-                        )
-                    };
-                    if is_limited {
-                        if !failover_pending {
-                            // The client builds the text in its own language from these fields
-                            let at = info.auto_resume.as_ref().map(|a| a.at);
-                            let probing = limit_probing && self.settings.read().unwrap().auto_resume.unwrap_or(true);
-                            notify = Some((
-                                format!("{name} usage limit reached"),
-                                Some(ErrorDetail::new("notify.usageLimitReached").param("name", name.clone())),
-                                if at.is_some() || probing {
-                                    "Will continue automatically after reset".into()
-                                } else {
-                                    "Will not continue automatically".into()
-                                },
-                                Some(ErrorDetail::new(if at.is_some() || probing {
-                                    "notify.usageLimitAutoContinue"
-                                } else {
-                                    "notify.usageLimitNoAutoContinue"
-                                })),
-                            ));
-                            limit_notice = Some(json!({ "name": name, "tool": info.tool, "resumeAt": at, "probing": probing }));
+                    if !info.suppresses_completion_notice() {
+                        let (what, key_plain, key_titled) = match stop_reason.as_deref() {
+                            Some("error" | "failed") => ("failed", "notify.turnError", "notify.turnErrorTitled"),
+                            Some("interrupted" | "cancelled") => ("interrupted", "notify.turnInterrupted", "notify.turnInterruptedTitled"),
+                            _ => ("replied", "notify.turnDone", "notify.turnDoneTitled"),
+                        };
+                        let name = self.display_name(&info);
+                        let (title, title_detail) = if info.title.trim().is_empty() {
+                            (
+                                format!("{name} {what}"),
+                                ErrorDetail::new(key_plain).param("name", name.clone()),
+                            )
+                        } else {
+                            let topic = snippet(&info.title, 60);
+                            (
+                                format!("{name} {what}: {topic}"),
+                                ErrorDetail::new(key_titled).param("name", name.clone()).param("title", topic),
+                            )
+                        };
+                        if is_limited {
+                            if !failover_pending {
+                                // The client builds the text in its own language from these fields
+                                let at = info.auto_resume.as_ref().map(|a| a.at);
+                                let probing = limit_probing && self.settings.read().unwrap().auto_resume.unwrap_or(true);
+                                notify = Some((
+                                    format!("{name} usage limit reached"),
+                                    Some(ErrorDetail::new("notify.usageLimitReached").param("name", name.clone())),
+                                    if at.is_some() || probing {
+                                        "Will continue automatically after reset".into()
+                                    } else {
+                                        "Will not continue automatically".into()
+                                    },
+                                    Some(ErrorDetail::new(if at.is_some() || probing {
+                                        "notify.usageLimitAutoContinue"
+                                    } else {
+                                        "notify.usageLimitNoAutoContinue"
+                                    })),
+                                ));
+                                limit_notice = Some(json!({ "name": name, "tool": info.tool, "resumeAt": at, "probing": probing }));
+                            }
+                        } else {
+                            notify = Some((title, Some(title_detail), snippet(&reply, 240), None));
                         }
-                    } else {
-                        notify = Some((title, Some(title_detail), snippet(&reply, 240), None));
                     }
                 }
                 EventBody::Rewound { .. } => {
@@ -1240,7 +1274,16 @@ impl Hub {
                 ts,
                 body,
             };
-            (prev_info, prev_turn, started_new_turn, ev, info.clone(), changed)
+            (
+                prev_info,
+                prev_turn,
+                started_new_turn,
+                prev_user_taken_over,
+                user_taken_over_changed,
+                ev,
+                info.clone(),
+                changed,
+            )
         };
 
         if let Err(e) = self.store.append_event(sid, &ev) {
@@ -1251,7 +1294,7 @@ impl Hub {
             if let Some(ckpt) = prepared_ckpt {
                 crate::gitops::delete_refs(&ckpt.cwd, &[ckpt.base_ref, ckpt.end_ref]);
             }
-            return (0, None, false);
+            return EmitUserCommit::default();
         }
         rt.last_seq.store(ev.seq, Ordering::Release);
         {
@@ -1355,7 +1398,13 @@ impl Hub {
             }
             self.publish(None, methods::EV_NOTIFY, p);
         }
-        (ev.seq, prev_turn, started_new_turn)
+        EmitUserCommit {
+            seq: ev.seq,
+            prev_turn,
+            started_new_turn,
+            prev_user_taken_over,
+            user_taken_over_changed,
+        }
     }
 
     /// Capture the post-turn hidden git snapshot and compute per-turn diff stats before persisting `TurnEnd`.

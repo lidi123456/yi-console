@@ -3,8 +3,8 @@
 // (`markSeen` on navigation, `recordChange` on session.updated).
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { trErr } from './i18n';
-import { applyMarkSeen, applyMarkUnread, isTurnUnseen, pruneHostSeen, pruneSeenKeys } from './sidebarStatus';
-import { isHostSession, isSideChatSession, type SessionInfo } from './types';
+import { applyMarkSeen, applyMarkUnread, deriveFeedEvents, isTurnUnseen, pruneHostSeen, pruneSeenKeys } from './sidebarStatus';
+import { isHostSession, isSideChatSession, suppressesCompletionNotice, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
 
 const key = (hostId: string, sid: string) => `${hostId}::${sid}`;
@@ -148,6 +148,7 @@ export function unseenTurn(hostId: string, s: SessionInfo): boolean {
     since,
     isSideChat: isSideChatSession(s),
     sideHostInitialized: !!sideHostInit[hostId],
+    silentCompletion: suppressesCompletionNotice(s),
   });
 }
 
@@ -268,18 +269,8 @@ const push = (it: Omit<FeedItem, 'id' | 'at'>) => {
  *  the feed is in memory, so it starts empty on every launch */
 export function recordChange(hostId: string, prev: SessionInfo | undefined, next: SessionInfo, sessions?: readonly SessionInfo[]) {
   if (!prev || !isOverviewSession(sessions, next)) return;
-  const base = { hostId, sessionId: next.id };
-  if (next.pending && next.pending.requestId !== prev.pending?.requestId) {
-    const p = next.pending;
-    push({ ...base, kind: p.question ? 'question' : 'permission', text: (p.detailKind === 'file' && p.detail ? relPath(p.detail, next.cwd) : p.detail) || trErr(p.title, p.titleDetail) });
-  }
-  if (next.status === 'error' && prev.status !== 'error') push({ ...base, kind: 'error' });
-  if (next.autoResume && !prev.autoResume) push({ ...base, kind: 'limit', resumeAt: next.autoResume.at });
-  const end = next.turn?.endedAt;
-  // A turn closed by the process exiting isn't "finished"
-  if (end && end !== prev.turn?.endedAt && next.status !== 'error' && next.status !== 'exited' && !next.autoResume) {
-    const rejected = next.turn?.rejected;
-    push(rejected ? { ...base, kind: 'rejected', text: relPath(rejected, next.cwd) } : { ...base, kind: 'done', files: next.turn?.filesChanged ?? 0 });
+  for (const ev of deriveFeedEvents(prev, next, trErr)) {
+    push({ hostId, sessionId: next.id, ...ev });
   }
 }
 

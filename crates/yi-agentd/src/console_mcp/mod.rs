@@ -2421,4 +2421,170 @@ mod tests {
             .unwrap();
         assert_eq!(send_worker_err["isError"], true, "session.send_side_chat must reject collab Workers: {send_worker_err:?}");
     }
+
+    #[tokio::test]
+    async fn ai_dispatched_flags_and_mcp_followup_keep_sessions_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "init"]);
+        std::fs::write(repo.join("main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+
+        let cwd = repo.to_string_lossy().into_owned();
+        let mut settings = yi_proto::DaemonSettings::default();
+        settings.console_mcp.autonomous_domains = vec!["session".into(), "review".into()];
+        let hub = test_hub_with(settings);
+        crate::hub::test_hold_launches(&hub);
+
+        let anchor = hub
+            .create(crate::hub::CreateParams {
+                agent: Some("claude".into()),
+                tool: "claude".into(),
+                cwd: cwd.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!anchor.ai_dispatched);
+        let caller = CallerContext::from_session(anchor.clone(), repo.clone(), false, "c-ai-disp".into());
+
+        // 1) console_mcp `session.create` sets ai_dispatched = true
+        let created = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &caller,
+                json!({"id": 1, "method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.create", "args": {"agent": "claude", "cwd": cwd, "title": "AI child"}}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["isError"], false, "{created:?}");
+        let child_sid = created["structuredContent"]["sessionId"].as_str().unwrap().to_string();
+        assert!(hub.info(&child_sid).unwrap().ai_dispatched);
+        assert!(!hub.info(&child_sid).unwrap().user_taken_over);
+
+        // Follow-up via console_mcp `session.send` must NOT set user_taken_over and keeps TurnEnd silent
+        let _child_rx = crate::hub::test_attach_mock_adapter(&hub, &child_sid, yi_proto::SessionStatus::Idle);
+        let sent = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &caller,
+                json!({"id": 2, "method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.send", "args": {"sessionId": child_sid, "text": "round 2 from AI"}}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent["isError"], false, "{sent:?}");
+        assert!(!hub.info(&child_sid).unwrap().user_taken_over);
+        let mut bus1 = hub.bus.subscribe();
+        hub.emit(&child_sid, 0, yi_proto::EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+        while let Ok(msg) = bus1.try_recv() {
+            assert_ne!(msg.method, yi_proto::methods::EV_NOTIFY, "session.send turn 2 must remain silent");
+        }
+
+        // 2) console_mcp `session.spawn_side_chat` sets ai_dispatched = true and `session.send_side_chat` keeps silent
+        let side = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &caller,
+                json!({"id": 3, "method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.spawn_side_chat", "args": {"prompt": "inspect code", "agent": "claude"}}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(side["isError"], false, "{side:?}");
+        let side_sid = side["structuredContent"]["sessionId"].as_str().unwrap().to_string();
+        assert!(hub.info(&side_sid).unwrap().ai_dispatched);
+        assert!(!hub.info(&side_sid).unwrap().user_taken_over);
+
+        let _side_rx = crate::hub::test_attach_mock_adapter(&hub, &side_sid, yi_proto::SessionStatus::Idle);
+        let side_send = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &caller,
+                json!({"id": 4, "method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.send_side_chat", "args": {"sessionId": side_sid, "text": "side round 2"}}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(side_send["isError"], false, "{side_send:?}");
+        assert!(!hub.info(&side_sid).unwrap().user_taken_over);
+        let mut bus2 = hub.bus.subscribe();
+        hub.emit(&side_sid, 0, yi_proto::EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+        while let Ok(msg) = bus2.try_recv() {
+            assert_ne!(msg.method, yi_proto::methods::EV_NOTIFY, "send_side_chat turn 2 must remain silent");
+        }
+
+        // 3) console_mcp `review.start` sets ai_dispatched = true; `review.follow_up` and `review.rerun` keep silent
+        let rev = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &caller,
+                json!({"id": 5, "method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "review.start", "args": {"agent": "claude", "scope": "uncommitted"}}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev["isError"], false, "{rev:?}");
+        let rev_sid = rev["structuredContent"]["reviewSessionId"].as_str().unwrap().to_string();
+        assert!(hub.info(&rev_sid).unwrap().ai_dispatched);
+        assert!(!hub.info(&rev_sid).unwrap().user_taken_over);
+
+        let _rev_rx = crate::hub::test_attach_mock_adapter(&hub, &rev_sid, yi_proto::SessionStatus::Idle);
+        let fu = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &caller,
+                json!({"id": 6, "method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "review.follow_up", "args": {"reviewSessionId": rev_sid, "question": "Any edge cases?"}}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fu["isError"], false, "{fu:?}");
+        assert!(!hub.info(&rev_sid).unwrap().user_taken_over);
+
+        let rr = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &caller,
+                json!({"id": 7, "method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "review.rerun", "args": {"reviewSessionId": rev_sid, "note": "Applied fix"}}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rr["isError"], false, "{rr:?}");
+        assert!(!hub.info(&rev_sid).unwrap().user_taken_over);
+        let mut bus3 = hub.bus.subscribe();
+        hub.emit(&rev_sid, 0, yi_proto::EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+        while let Ok(msg) = bus3.try_recv() {
+            assert_ne!(msg.method, yi_proto::methods::EV_NOTIFY, "review follow_up/rerun must remain silent");
+        }
+
+        // 4) console_mcp `session.handoff` is NOT silenced (ai_dispatched == false)
+        let ho = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &caller,
+                json!({"id": 8, "method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.handoff", "args": {"agent": "codex"}}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho["isError"], false, "{ho:?}");
+        let ho_sid = ho["structuredContent"]["newSessionId"].as_str().unwrap().to_string();
+        assert!(!hub.info(&ho_sid).unwrap().ai_dispatched, "session.handoff must not be silenced");
+    }
 }

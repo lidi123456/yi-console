@@ -736,6 +736,7 @@ impl CollabManager {
             worktree_branch,
             worktree_base,
             collab: Some(worker_meta.clone()),
+            ai_dispatched: true,
             ..Default::default()
         })
     }

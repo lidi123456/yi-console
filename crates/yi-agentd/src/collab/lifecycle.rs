@@ -128,6 +128,7 @@ impl CollabManager {
             yi_proto::SendDelivery::Queue,
             None,
             vec![],
+            false,
         ) {
             let _guard = self.state_lock.lock().unwrap();
             if hub

@@ -899,6 +899,8 @@ pub(crate) fn test_session_info(
         browser: None,
         acp_agent_id: None,
         acp_agent_name: None,
+        ai_dispatched: false,
+        user_taken_over: false,
     }
 }
 
