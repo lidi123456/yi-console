@@ -2860,7 +2860,7 @@ export function Sidebar() {
 
             <button
               type="button"
-              className={`nav-rail-btn ${!inSettings && scope.kind === 'notes' ? 'active' : ''}`}
+              className={`nav-rail-btn is-notes ${!inSettings && scope.kind === 'notes' ? 'active' : ''}`}
               aria-label={tn('notes')}
               onClick={selectNotes}
               onMouseEnter={(e) => showTip(e.currentTarget, tn('notes'), activeTodos > 0 ? tx('railNotesTodos', { n: activeTodos }) : undefined)}
@@ -2870,6 +2870,35 @@ export function Sidebar() {
               <Icon name="note" size={17} />
               {activeTodos > 0 && <span className="rail-badge rail-badge-blue">{activeTodos > 9 ? '9+' : activeTodos}</span>}
             </button>
+
+            {hasBotHosts && (
+              <button
+                type="button"
+                className={`nav-rail-btn is-bots ${!inSettings && scope.kind === 'bots' ? 'active' : ''}`}
+                aria-label={tx('botsWorkspace')}
+                onClick={selectBots}
+                onMouseEnter={(e) =>
+                  showTip(
+                    e.currentTarget,
+                    tx('botsWorkspace'),
+                    botSummary.attn > 0
+                      ? tx('railTipWaiting', { n: botSummary.attn })
+                      : tx('botsCountShort', { n: botSummary.count }),
+                  )
+                }
+                onMouseLeave={hideTip}
+                onBlur={hideTip}
+              >
+                <Icon name="bot" size={17} />
+                {botSummary.attn > 0 ? (
+                  <span className="rail-badge rail-badge-attn">{botSummary.attn > 99 ? '99+' : botSummary.attn}</span>
+                ) : botSummary.busy ? (
+                  <span className="rail-spin-badge">
+                    <StatusSpinner size={11} />
+                  </span>
+                ) : null}
+              </button>
+            )}
 
             <div className="nav-rail-div" />
           </div>
@@ -2922,38 +2951,6 @@ export function Sidebar() {
                 </button>
               );
             })}
-
-            {hasBotHosts && (
-              <>
-                <div className="nav-rail-div" />
-                <button
-                  type="button"
-                  className={`nav-rail-btn is-bots ${!inSettings && scope.kind === 'bots' ? 'active' : ''}`}
-                  aria-label={tx('botsWorkspace')}
-                  onClick={selectBots}
-                  onMouseEnter={(e) =>
-                    showTip(
-                      e.currentTarget,
-                      tx('botsWorkspace'),
-                      botSummary.attn > 0
-                        ? tx('railTipWaiting', { n: botSummary.attn })
-                        : tx('botsCountShort', { n: botSummary.count }),
-                    )
-                  }
-                  onMouseLeave={hideTip}
-                  onBlur={hideTip}
-                >
-                  <Icon name="bot" size={17} />
-                  {botSummary.attn > 0 ? (
-                    <span className="rail-badge rail-badge-attn">{botSummary.attn > 99 ? '99+' : botSummary.attn}</span>
-                  ) : botSummary.busy ? (
-                    <span className="rail-spin-badge">
-                      <StatusSpinner size={11} />
-                    </span>
-                  ) : null}
-                </button>
-              </>
-            )}
 
             <button
               type="button"

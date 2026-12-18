@@ -11,9 +11,48 @@ const DL_DIR = process.env.YI_DOWNLOAD_DIR || '';
 await fs.mkdir(OUT_DIR, { recursive: true });
 if (DL_DIR) await fs.mkdir(DL_DIR, { recursive: true });
 
-const PORT = 4195;
+const PORT = Number(process.env.YI_VITE_PORT || 4195);
 const APP_DIR = process.env.YI_APP_DIR || 'D:\\agent-build\\yi-console\\app';
 const BASE = `http://127.0.0.1:${PORT}/tests/sidebar-rail.html`;
+const BOT_OPTION_A_PATH =
+  'M9.5 3.4h5M12 3.4V6.2M7.5 6.2h9a4 4 0 0 1 4 4v5.3a4 4 0 0 1-4 4h-9a4 4 0 0 1-4-4v-5.3a4 4 0 0 1 4-4zM9.2 12.25a.6.6 0 1 0 0 1.2a.6.6 0 1 0 0-1.2M14.8 12.25a.6.6 0 1 0 0 1.2a.6.6 0 1 0 0-1.2';
+
+async function assertBotsRailOrder(targetPage, ctx) {
+  assert.equal(
+    await targetPage.locator('.nav-rail-top .nav-rail-btn.is-bots').count(),
+    1,
+    `${ctx}: Bots button must live inside .nav-rail-top`,
+  );
+  assert.equal(
+    await targetPage.locator('.nav-rail-scopes .nav-rail-btn.is-bots').count(),
+    0,
+    `${ctx}: Bots button must not remain inside .nav-rail-scopes`,
+  );
+  assert.equal(await targetPage.locator('.nav-rail-div').count(), 1, `${ctx}: rail must render exactly one divider`);
+  assert.equal(
+    await targetPage.locator('.nav-rail-top .nav-rail-div').count(),
+    1,
+    `${ctx}: sole divider must live inside .nav-rail-top`,
+  );
+  assert.equal(
+    await targetPage.locator('.nav-rail-scopes .nav-rail-div').count(),
+    0,
+    `${ctx}: .nav-rail-scopes must not contain a second divider`,
+  );
+  const botPathD = await targetPage.locator('.nav-rail-top .nav-rail-btn.is-bots > svg.icon path').getAttribute('d');
+  assert.equal(botPathD, BOT_OPTION_A_PATH, `${ctx}: Bots rail icon must use Option A SVG path`);
+
+  const homeBox = await targetPage.locator('.nav-rail-top .nav-rail-btn.is-home').boundingBox();
+  const notesBox = await targetPage.locator('.nav-rail-top .nav-rail-btn.is-notes').boundingBox();
+  const botsBox = await targetPage.locator('.nav-rail-top .nav-rail-btn.is-bots').boundingBox();
+  const divBox = await targetPage.locator('.nav-rail-top .nav-rail-div').boundingBox();
+  const firstHostBox = await targetPage.locator('.nav-rail-scopes .nav-rail-btn.is-host').first().boundingBox();
+  assert.ok(homeBox && notesBox && botsBox && divBox && firstHostBox, `${ctx}: rail entries must have bounding boxes`);
+  assert.ok(
+    homeBox.y < notesBox.y && notesBox.y < botsBox.y && botsBox.y < divBox.y && divBox.y < firstHostBox.y,
+    `${ctx}: expected Home(${homeBox.y}) < Notes(${notesBox.y}) < Bots(${botsBox.y}) < divider(${divBox.y}) < firstHost(${firstHostBox.y})`,
+  );
+}
 
 const vite = spawn('cmd.exe', ['/c', `npx vite --host 127.0.0.1 --port ${PORT} --strictPort`], {
   cwd: APP_DIR,
@@ -196,7 +235,7 @@ try {
 
     // Notes owns the secondary sidebar slot: entering Notes ALWAYS collapses .sidebar to 52px rail-only (no Inbox drawer next to Notes!),
     // Settings round-trips expand then restore 52px rail-only, and clicking a Host expands drawer with single active indicator
-    await page.locator('.nav-rail-btn[aria-label="笔记"]').click();
+    await page.locator('.nav-rail-top .nav-rail-btn.is-notes').click();
     await page.waitForTimeout(150);
     const notesRailBox = await page.locator('aside.sidebar').boundingBox();
     assert.equal(Math.round(notesRailBox.width), 52, 'Notes view must automatically collapse app sidebar to 52px rail-only (no duplicate Inbox drawer)');
@@ -450,7 +489,8 @@ try {
       assert.equal(await hostBtn('ER').locator('.rail-mono.is-off').count(), 1, `${theme}: error host is grayed out`);
       assert.equal((await hostBtn('ER').locator('.rail-badge-err').innerText()).trim(), '!', `${theme}: error host shows red ! badge`);
 
-      // Bots rail button: running task shows cobalt loading spinner
+      // Bots rail button: directly below Notes in .nav-rail-top, single divider, Option A icon, running task shows cobalt spinner
+      await assertBotsRailOrder(p, `${theme} running bots`);
       assert.equal(await p.locator('.nav-rail-btn.is-bots .rail-spin-badge .status-spin svg').count(), 1, `${theme}: running Bots icon displays cobalt loading spinner`);
 
       // Capture full-window and 2x closeup rail screenshots
@@ -480,6 +520,35 @@ try {
       await p.waitForTimeout(150);
       assert.equal((await p.locator('.nav-rail-btn.is-bots .rail-badge-attn').innerText()).trim(), '1', `${theme}: Bots attention pill overrides spinner`);
       assert.equal(await p.locator('.nav-rail-btn.is-bots .rail-spin-badge').count(), 0);
+
+      // Verify empty Bot list still keeps Bots directly under Notes with zero badges/spinners
+      await p.evaluate(async () => {
+        await window.__RAIL_TEST__.setMockBots({ local: [] });
+      });
+      await p.waitForTimeout(150);
+      await assertBotsRailOrder(p, `${theme} empty bot list`);
+      assert.equal(
+        await p.locator('.nav-rail-top .nav-rail-btn.is-bots .rail-badge, .nav-rail-top .nav-rail-btn.is-bots .rail-spin-badge').count(),
+        0,
+        `${theme}: empty bot list renders zero badges or spinners`,
+      );
+
+      // Verify no Bot hosts removes Bots button while preserving exactly one divider above hosts
+      await p.evaluate(async () => {
+        await window.__RAIL_TEST__.setMockBots({});
+      });
+      await p.waitForTimeout(150);
+      assert.equal(await p.locator('.nav-rail-btn.is-bots').count(), 0, `${theme}: no Bot hosts hides Bots rail entry`);
+      assert.equal(await p.locator('.nav-rail-div').count(), 1, `${theme}: no Bot hosts keeps exactly one divider`);
+      assert.equal(await p.locator('.nav-rail-top .nav-rail-div').count(), 1, `${theme}: sole divider remains inside .nav-rail-top`);
+      const homeNoBots = await p.locator('.nav-rail-top .nav-rail-btn.is-home').boundingBox();
+      const notesNoBots = await p.locator('.nav-rail-top .nav-rail-btn.is-notes').boundingBox();
+      const divNoBots = await p.locator('.nav-rail-top .nav-rail-div').boundingBox();
+      const hostNoBots = await p.locator('.nav-rail-scopes .nav-rail-btn.is-host').first().boundingBox();
+      assert.ok(
+        homeNoBots && notesNoBots && divNoBots && hostNoBots && homeNoBots.y < notesNoBots.y && notesNoBots.y < divNoBots.y && divNoBots.y < hostNoBots.y,
+        `${theme}: no Bot hosts preserves Home < Notes < divider < firstHost ordering`,
+      );
       await p.close();
     }
 
@@ -496,6 +565,9 @@ try {
     assert.equal(await mob.locator('.nav-rail-foot .nav-rail-btn').count(), 1, 'mobile rail footer must only render Settings gear');
     assert.equal(await mob.locator('.nav-rail-foot .nav-rail-btn.nav-rail-settings').count(), 1, 'sole mobile rail footer button must be Settings gear');
     assert.equal(await mob.locator('.side-pane-main .kbd-btn.hide-mobile').isVisible(), false, 'desktop kbd shortcut chip must stay hidden on mobile');
+    // Before Bot hosts load (hasBotHosts === false): no Bots rail entry and strictly one divider
+    assert.equal(await mob.locator('.nav-rail-btn.is-bots').count(), 0, 'mobile rail hides Bots when hasBotHosts is false');
+    assert.equal(await mob.locator('.nav-rail-div').count(), 1, 'mobile rail keeps exactly one divider when hasBotHosts is false');
     await mob.locator('.nav-rail-btn.is-host', { hasText: 'PG' }).click();
     await mob.waitForTimeout(120);
     const mobIndLeft = await mob.locator('.nav-rail-btn.is-host.active').evaluate((el) => {
@@ -509,6 +581,35 @@ try {
     await mob.waitForTimeout(120);
     assert.equal(await mob.locator('.sidebar.open').count(), 1, 'mobile drawer must stay open when switching from Host back to Inbox');
     assert.equal((await mob.locator('.scope-title').innerText()).trim(), '收件箱', 'mobile drawer switched cleanly to Inbox');
+
+    // Inject Bot hosts on mobile: verify Home < Notes < Bots < divider < firstHost, active indicator unclipped, drawer stays open on click
+    await mob.evaluate(async () => {
+      const now = Date.now();
+      await window.__RAIL_TEST__.setMockBots({
+        local: [
+          {
+            config: { id: 'ops-bot', name: 'OpsBot', tool: 'claude', cwd: '/repo', enabled: true },
+            session: null,
+            tasks: [{ id: 't1', botId: 'ops-bot', host: 'local', state: 'working', title: 'Deploy staging', eventIds: [], threads: [], cwd: '/repo', workspace: '/repo', spec: {}, hold: false, manual: false, createdAt: now - 10_000 }],
+            interactions: [],
+            attention: [],
+            suggestions: [],
+          },
+        ],
+      });
+    });
+    await mob.waitForTimeout(150);
+    await assertBotsRailOrder(mob, 'mobile');
+    await mob.locator('.nav-rail-top .nav-rail-btn.is-bots').click();
+    await mob.waitForTimeout(120);
+    assert.equal(await mob.locator('.sidebar.open').count(), 1, 'mobile drawer must stay open when switching to Bots');
+    assert.equal(await mob.locator('.nav-rail-top .nav-rail-btn.is-bots.active').count(), 1, 'mobile Bots rail button becomes active');
+    const mobBotsIndLeft = await mob.locator('.nav-rail-top .nav-rail-btn.is-bots.active').evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const beforeLeft = parseFloat(getComputedStyle(el, '::before').left);
+      return rect.left + beforeLeft;
+    });
+    assert.ok(mobBotsIndLeft >= -0.5, `mobile active Bots rail indicator must not be clipped off-left, got x=${mobBotsIndLeft}`);
     await shot(mob, 'rail-6-mobile-drawer-dark');
     await mob.close();
 

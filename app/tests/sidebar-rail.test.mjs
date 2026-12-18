@@ -404,6 +404,38 @@ describe('sidebarRail pure helpers', () => {
     assert.equal('collapseSidebarDrawer' in zhSidebar, false, 'zh/sidebar.json must remove collapseSidebarDrawer');
   });
 
+  test('Bots rail entry stays below Notes above single divider and Icon.tsx preserves Option A bot path', () => {
+    const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const sidebarSrc = fs.readFileSync(path.join(appDir, 'src/components/Sidebar.tsx'), 'utf8');
+    const iconSrc = fs.readFileSync(path.join(appDir, 'src/components/Icon.tsx'), 'utf8');
+
+    const topStart = sidebarSrc.indexOf('<div className="nav-rail-top">');
+    const scopesStart = sidebarSrc.indexOf('<div className="nav-rail-scopes"');
+    const footStart = sidebarSrc.indexOf('<div className="nav-rail-foot">');
+    assert.ok(topStart >= 0 && scopesStart > topStart && footStart > scopesStart, 'Sidebar.tsx must contain nav-rail-top, nav-rail-scopes, and nav-rail-foot sections');
+
+    const topSection = sidebarSrc.slice(topStart, scopesStart);
+    const scopesSection = sidebarSrc.slice(scopesStart, footStart);
+
+    const homeIdx = topSection.indexOf('is-home');
+    const notesIdx = topSection.indexOf('is-notes');
+    const botsIdx = topSection.indexOf('is-bots');
+    const divIdx = topSection.indexOf('nav-rail-div');
+    assert.ok(homeIdx >= 0 && notesIdx > homeIdx && botsIdx > notesIdx && divIdx > botsIdx, 'nav-rail-top must order is-home < is-notes < is-bots < nav-rail-div');
+    assert.equal((topSection.match(/nav-rail-div/g) ?? []).length, 1, 'nav-rail-top must render exactly one nav-rail-div');
+
+    assert.equal(scopesSection.includes('nav-rail-div'), false, 'nav-rail-scopes must not contain a redundant nav-rail-div');
+    assert.equal(scopesSection.includes('is-bots'), false, 'nav-rail-scopes must not contain is-bots');
+
+    const expectedBotPath =
+      'M9.5 3.4h5M12 3.4V6.2M7.5 6.2h9a4 4 0 0 1 4 4v5.3a4 4 0 0 1-4 4h-9a4 4 0 0 1-4-4v-5.3a4 4 0 0 1 4-4zM9.2 12.25a.6.6 0 1 0 0 1.2a.6.6 0 1 0 0-1.2M14.8 12.25a.6.6 0 1 0 0 1.2a.6.6 0 1 0 0-1.2';
+    assert.equal(
+      iconSrc.includes(`bot: '${expectedBotPath}'`),
+      true,
+      'Icon.tsx must keep the exact Option A geometric bot SVG path',
+    );
+  });
+
   test('AI-dispatched sessions, side chats, and legacy collab workers stay silent across Host Rail and Inbox until userTakenOver', () => {
     const since = 1_700_000_000_000;
     const now = since + 100_000;
