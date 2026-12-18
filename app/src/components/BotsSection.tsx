@@ -2,9 +2,9 @@
 // Interaction confirmation cards, and SessionBotBar for Bot & Task sessions.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getAgentMru, queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { getLang, getT, useLang } from '../i18n';
 import { errorToast, goBack, hostAgents, navigate, replaceView, setState, toast, useStore, getState } from '../store';
-import { resolveInitialTool, selectableTools } from '../newSessionTools';
 import { permModes } from '../perm';
 import { fuzzyScore, lsGet, lsSet } from '../util';
 import {
@@ -63,7 +63,7 @@ import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { ConnectorAppIcon, normalizeIconKey } from './ConnectorIcons';
 import { ConnectAppModal, TokenRevealModal, type ConnectRevealInfo } from './ConnectAppModal';
 import { TodayFunnelDrawer } from './TodayFunnelDrawer';
-import { resolveAgentDisplay, resolveSessionBadge, type SessionInfo, type ToolKind } from '../types';
+import { resolveAgentDisplay, resolveSessionBadge, type AgentId, type SessionInfo } from '../types';
 
 const t = getT('bots');
 
@@ -450,7 +450,7 @@ export function BotCreatingView({
 }: {
   hostId?: string;
   name: string;
-  tool: ToolKind;
+  tool: AgentId;
   avatar?: string;
 }) {
   useLang();
@@ -510,7 +510,7 @@ let creatingBot = false;
 /** Create a new Bot immediately: jump straight into the Bot chat shell on frame 0 and let AI speak first. */
 export async function newBot(
   src = 'local',
-  pickedTool?: ToolKind,
+  pickedTool?: AgentId,
   opts?: {
     name?: string;
     avatar?: BotAvatarId;
@@ -531,21 +531,28 @@ export async function newBot(
     return false;
   }
   const targetHostId = pick.config.id;
-  const tools = pick.status.hello?.tools ?? [];
-  const ctx = { isBot: true };
-  const visible = selectableTools(tools, ctx);
-  if (tools.length > 0 && visible.length === 0) {
+  const hello = pick.status.hello;
+  const catalog = resolveHostAgentCatalog(hello);
+  const visible = queryAgentCatalog(catalog, { isBot: true }).flat;
+  const hasAnyProbed = (hello?.agents?.length ?? 0) > 0 || (hello?.tools?.length ?? 0) > 0;
+  if (hasAnyProbed && visible.length === 0) {
     toast(t('noAiToolForBot'), 'error');
     return false;
   }
-  const tool =
-    pickedTool && (visible.length === 0 || visible.some((item) => item.kind === pickedTool))
+  const visibleIds = new Set(visible.map((item) => item.id));
+  const lastBot = lsGet<AgentId>('last-bot-tool', '');
+  const mruHit = getAgentMru().find((id) => visibleIds.has(id));
+  const lastTool = lsGet<AgentId>('last-tool', '');
+  const tool: AgentId =
+    pickedTool && (visible.length === 0 || visibleIds.has(pickedTool))
       ? pickedTool
-      : resolveInitialTool({
-          lastTool: lsGet<ToolKind>('last-bot-tool', lsGet<ToolKind>('last-tool', 'claude')),
-          tools,
-          ctx,
-        });
+      : lastBot && visibleIds.has(lastBot)
+        ? lastBot
+        : mruHit
+          ? mruHit
+          : lastTool && visibleIds.has(lastTool)
+            ? lastTool
+            : visible[0]?.id ?? (lastBot || lastTool || 'claude');
   lsSet('last-bot-tool', tool);
   const prefs =
     lsGet<Record<string, { perm?: string; model?: string; effort?: string }>>('new-session-prefs', {})[tool] ?? {};
@@ -554,7 +561,7 @@ export async function newBot(
       ? (opts.model ?? '').split('[')[0] || undefined
       : (prefs.model ?? '').split('[')[0] || undefined;
   const effort = opts && 'effort' in opts ? opts.effort || undefined : prefs.effort || undefined;
-  const perm = prefs.perm && permModes(tool, 'structured').some((x) => x[0] === prefs.perm) ? prefs.perm : 'default';
+  const perm = prefs.perm && permModes(tool, 'structured', hello?.agents).some((x) => x[0] === prefs.perm) ? prefs.perm : 'default';
 
   const existing = botsState().byHost[targetHostId]?.list ?? [];
   const customName = opts?.name?.trim();
@@ -594,6 +601,7 @@ export async function newBot(
       targetHostId,
     );
     await refreshBots(targetHostId).catch(() => {});
+    recordAgentUse(tool);
     if (getState().view.kind === 'botCreating') {
       replaceView(
         r.sessionId

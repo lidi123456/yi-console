@@ -1,7 +1,7 @@
+import { queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { botCall, refreshBots, requestAdoptSession, requestEditBotAvatar, switchBotTool, type BotConfig } from '../bots';
 import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
-import { selectableTools } from '../newSessionTools';
 import { agentCapsOf, errorToast, getState, handleSessionsRemoved, hostAgents, hostStatus, loadSession, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
 import { agentCaps, isAiSession, isHostSession, resolveAgentDisplay, resolveSessionBadge, sessionAgentId, sessionToolLabel, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
@@ -14,6 +14,7 @@ import { writeClipboard } from '../clipboard';
 import { hasAgentAuth } from '../agentAuthMenu';
 import { selectDeletable, type BatchDeleteRule } from '../sessionBatchDelete';
 import { openAccountManager } from './AccountManagerModal';
+import { openAgentPicker } from './AgentPicker';
 import { openBatchDeleteModal } from './BatchDeleteModal';
 import { openBrowserProfileModal } from './BrowserProfileModal';
 import { closeWebTabsMatching, NATIVE_WEB, nativeProfileDelete, nativeProfileStorageId } from './NativeWeb';
@@ -596,8 +597,8 @@ function botSessionMenu(
   const botId = info.bot?.botId;
   const tBots = getT('bots');
   const host = getState().hosts.find((h) => h.config.id === hostId);
-  const tools = host?.status.status === 'connected' ? (host.status.hello?.tools ?? []) : [];
-  const botTools = selectableTools(tools, { isBot: true }).map((item) => item.kind);
+  const hostHello = host?.status.status === 'connected' ? host.status.hello : undefined;
+  const botCandidates = queryAgentCatalog(resolveHostAgentCatalog(hostHello), { isBot: true }).flat;
   return [
     ...(opts.inSession ? [] : [{ label: tx('open'), icon: 'chat', run: () => navigate({ kind: 'session', hostId, sessionId: sid }) }]),
     {
@@ -625,7 +626,7 @@ function botSessionMenu(
           },
         ]
       : []),
-    ...(botId && botTools.length > 1
+    ...(botId && botCandidates.length > 1
       ? (() => {
           const agentsList = hostAgents(hostId);
           const curBotAgent = sessionAgentId(info) ?? info.tool;
@@ -640,31 +641,25 @@ function botSessionMenu(
                   clientX: Math.max(16, window.innerWidth - 240),
                   clientY: 52,
                 };
-                openMenu(
-                  anchor,
-                  botTools.map((tk) => {
+                openAgentPicker({
+                  items: botCandidates,
+                  value: curBotAgent,
+                  point: anchor,
+                  onSelect: (tk) => {
+                    if (tk === curBotAgent) return;
                     const disp = resolveAgentDisplay(tk, agentsList);
-                    return {
-                      label: disp.label,
-                      tool: tk,
-                      toolLabel: disp.label,
-                      toolColor: disp.color,
-                      active: tk === curBotAgent,
-                      run: () => {
-                        if (tk === curBotAgent) return;
-                        void switchBotTool(hostId, botId, tk, 'bot')
-                          .then((res) => {
-                            toast(tBots('botToolSwitched', { tool: disp.label }));
-                            const nextSid = res.session?.sessionId;
-                            if (nextSid && nextSid !== sid) {
-                              replaceView({ kind: 'session', hostId, sessionId: nextSid });
-                            }
-                          })
-                          .catch(errorToast);
-                      },
-                    };
-                  }),
-                );
+                    void switchBotTool(hostId, botId, tk, 'bot')
+                      .then((res) => {
+                        recordAgentUse(tk);
+                        toast(tBots('botToolSwitched', { tool: disp.label }));
+                        const nextSid = res.session?.sessionId;
+                        if (nextSid && nextSid !== sid) {
+                          replaceView({ kind: 'session', hostId, sessionId: nextSid });
+                        }
+                      })
+                      .catch(errorToast);
+                  },
+                });
               },
             },
           ];

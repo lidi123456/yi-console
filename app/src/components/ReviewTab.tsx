@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { recordAgentUse, resolveHostAgentCatalog, type AgentCatalogItem } from '../agentCatalog';
 import { useBack } from '../back';
+import { AgentPicker } from './AgentPicker';
 import {
   deleteChatScrollState,
   deleteReviewPaneState,
@@ -35,7 +37,6 @@ import { effectiveNotesSrc, openQuickCapture } from '../notes';
 import { rpc } from '../transport';
 import {
   agentCaps,
-  defaultCapabilitiesFor,
   resolveAgentDisplay,
   resolveSessionBadge,
   sessionAcpAgent,
@@ -43,7 +44,6 @@ import {
   splitAgentId,
   TOOL_LABEL,
   type AgentId,
-  type AgentInfo,
   type CommitInfo,
   type HubEvent,
   type ModelConfigOption,
@@ -92,6 +92,7 @@ function pickModelConfig(options: ModelConfigOption[] | null | undefined, config
 
 const tx = getT('filePanel');
 const tn = getT('newSession');
+const tap = getT('agentPicker');
 const GIT_HEAD_REF = 'HEAD';
 
 export const REVIEW_PREFIX = 'review:';
@@ -458,41 +459,11 @@ export function ReviewLaunchDialog({
   const hostStatusObj = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status);
   const connected = hostStatusObj?.status === 'connected';
   const hostAgentsList = hostStatusObj?.hello?.agents;
-  const availableAgents = useMemo<AgentInfo[]>(() => {
-    if (hostAgentsList && hostAgentsList.length > 0) {
-      return hostAgentsList.filter((a) => a.enabled && a.available && a.capabilities.structured);
-    }
-    const out: AgentInfo[] = [];
-    for (const t of hostStatusObj?.hello?.tools ?? []) {
-      if (!t.available || t.kind === 'shell' || t.kind === 'files' || t.kind === 'browser' || t.kind === 'acp') continue;
-      out.push({
-        id: t.kind,
-        displayName: TOOL_LABEL[t.kind] || t.kind,
-        custom: false,
-        enabled: true,
-        available: true,
-        path: t.path,
-        version: t.version,
-        capabilities: defaultCapabilitiesFor(t.kind),
-      });
-    }
-    for (const a of hostStatusObj?.hello?.acpAgents ?? []) {
-      if (!a.enabled || !a.available) continue;
-      out.push({
-        id: `acp:${a.id}`,
-        displayName: a.name,
-        custom: true,
-        enabled: true,
-        available: true,
-        path: a.path,
-        version: a.version,
-        color: a.color,
-        loginHint: a.loginHint,
-        capabilities: defaultCapabilitiesFor('acp'),
-      });
-    }
-    return out;
-  }, [hostAgentsList, hostStatusObj?.hello?.tools, hostStatusObj?.hello?.acpAgents]);
+  const availableAgents = useMemo<AgentCatalogItem[]>(() => {
+    return resolveHostAgentCatalog(hostStatusObj?.hello).filter(
+      (a) => a.category === 'ai' && a.enabled && a.available && a.capabilities.structured,
+    );
+  }, [hostStatusObj?.hello]);
   const effectiveCurrentAgent =
     currentAgent ??
     (currentTool && currentTool !== 'shell' && currentTool !== 'files' && currentTool !== 'browser' && currentTool !== 'acp'
@@ -1011,6 +982,7 @@ export function ReviewLaunchDialog({
         title: tx('reviewSessionTitle', { tool: reviewerLabel, scope: scopeLabel }),
         review: reviewPayload,
       });
+      recordAgentUse(agentId);
 
       const savedPrefs = lsGet<Record<string, ReviewModelPref>>(REVIEW_MODEL_PREFS_KEY, {});
       savedPrefs[`${hostId}::${agentId}`] = {
@@ -1099,20 +1071,51 @@ export function ReviewLaunchDialog({
         <div className="wp-review-form">
           <div className="wp-review-field">
             <span>{tx('reviewToolLabel')}</span>
-            <div className="wp-review-tools">
-              {availableAgents.map((a) => (
-                <button
-                  key={a.id}
-                  type="button"
-                  className={`wp-review-tool ${agentId === a.id ? 'active' : ''}`}
-                  onClick={() => selectAgent(a.id)}
-                >
-                  <ToolBadge tool={a.id} size={15} label={a.displayName} color={a.color} />
-                  <span>{a.displayName}</span>
-                  {effectiveCurrentAgent && a.id !== effectiveCurrentAgent && <span className="wp-review-badge">{tx('crossToolBadge')}</span>}
-                </button>
-              ))}
-            </div>
+            <AgentPicker
+              items={availableAgents}
+              value={agentId}
+              disabled={availableAgents.length === 0}
+              onSelect={(id) => selectAgent(id)}
+              renderBadge={(item) =>
+                effectiveCurrentAgent && item.id !== effectiveCurrentAgent ? (
+                  <span className="wp-review-badge">{tx('crossToolBadge')}</span>
+                ) : item.custom ? (
+                  <span className="ap-badge">{tap('acpBadge')}</span>
+                ) : null
+              }
+              renderTrigger={({ open, toggle, ref, selected }) => {
+                const disp = selected ?? availableAgents[0];
+                const isCross = !!effectiveCurrentAgent && agentId !== effectiveCurrentAgent;
+                return (
+                  <button
+                    ref={ref}
+                    type="button"
+                    className={`ap-trigger ap-trigger-review${open ? ' is-open' : ''}`}
+                    disabled={availableAgents.length === 0}
+                    aria-expanded={open}
+                    aria-haspopup="dialog"
+                    onClick={toggle}
+                  >
+                    {disp && (
+                      <ToolBadge
+                        tool={disp.custom ? 'acp' : disp.id}
+                        size={15}
+                        label={disp.displayName}
+                        color={disp.color}
+                      />
+                    )}
+                    <span className="truncate">{disp?.displayName ?? agentId}</span>
+                    {isCross && <span className="wp-review-badge">{tx('crossToolBadge')}</span>}
+                    {availableAgents.length > 1 && (
+                      <span className="ap-trigger-meta">
+                        {tap('availableCount', { count: availableAgents.length })}
+                      </span>
+                    )}
+                    <Icon name="down" size={11} />
+                  </button>
+                );
+              }}
+            />
           </div>
 
           <div className="wp-review-row-fields">

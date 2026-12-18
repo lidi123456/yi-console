@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { resolveHostAgentCatalog } from '../agentCatalog';
 import { useBack } from '../back';
 import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState';
 import { getT, useLang } from '../i18n';
@@ -7,7 +8,6 @@ import { getActiveReviewId, setActiveReviewId } from '../reviewState';
 import {
   bringSideChatToMain,
   isSideChatBusy,
-  sideChatAgents,
   sideChatMenuHint,
   sideChatNeedsDeleteConfirm,
   sideChatTitle,
@@ -16,6 +16,7 @@ import { resolveChatSyncState } from '../sessionStream';
 import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, retrySessionSync, skey, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { resolveSessionBadge, sessionAgentId, sessionToolLabel, type QuestionAnswer, type SessionInfo } from '../types';
+import { openAgentPicker } from './AgentPicker';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { BgTasks } from './BgTasks';
 import { Composer, startReeditToComposer } from './Composer';
@@ -31,6 +32,7 @@ export * from '../sideChat';
 
 const tx = getT('filePanel');
 const tsv = getT('sessionView');
+const tap = getT('agentPicker');
 
 /** Permanently delete a side chat (or review side chat) and clear any client-side review tracking attached to it */
 export async function deleteSideChatSession(
@@ -62,6 +64,7 @@ export interface SideChatsMenuProps {
   sideChats: SessionInfo[];
   connected: boolean;
   anchor: { right: number; bottom: number };
+  triggerEl?: HTMLElement | null;
   onClose: () => void;
   onOpenSideChat: (sc: SessionInfo) => void;
   onCreateSideChat: (agent?: string) => void;
@@ -74,12 +77,15 @@ export function SideChatsMenu({
   sideChats,
   connected,
   anchor,
+  triggerEl,
   onClose,
   onOpenSideChat,
   onCreateSideChat,
 }: SideChatsMenuProps) {
   useLang();
   const menuRef = useRef<HTMLDivElement>(null);
+  const handedOffRef = useRef(false);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [deletingIds, setDeletingIds] = useState<string[]>([]);
   const [pos, setPos] = useState(() => ({
@@ -136,11 +142,16 @@ export function SideChatsMenu({
   useBack(true, onClose);
   useBack(confirmId !== null, () => setConfirmId(null));
 
-  // Keyboard access: focus the menu on open, restore the trigger on close
+  // Keyboard access: focus the menu on open, restore the trigger on close (unless handed off to AgentPicker)
   useEffect(() => {
-    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prev =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null;
+    prevFocusRef.current = prev;
     menuRef.current?.querySelector<HTMLElement>('button:not(:disabled)')?.focus();
     return () => {
+      if (handedOffRef.current) return;
       if (prev?.isConnected) prev.focus();
     };
   }, []);
@@ -233,10 +244,16 @@ export function SideChatsMenu({
   };
 
   const parentAgent = sessionAgentId(parent);
-  const otherAgents = sideChatAgents(hostId).filter((a) => a.id !== parentAgent);
   const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
   const hostAcpAgents = hostHello?.acpAgents;
   const hostAgentsList = hostHello?.agents;
+  const otherAgents = useMemo(
+    () =>
+      resolveHostAgentCatalog(hostHello).filter(
+        (a) => a.category === 'ai' && a.enabled && a.available && a.capabilities.structured && a.id !== parentAgent,
+      ),
+    [hostHello, parentAgent],
+  );
 
   return createPortal(
     <div
@@ -357,24 +374,64 @@ export function SideChatsMenu({
           <span className="grow">{tsv('newSideChat')}</span>
           <span className="ctx-hint">{sessionToolLabel(parent, hostAcpAgents, hostAgentsList)}</span>
         </button>
-        {otherAgents.map((a) => (
+        {otherAgents.length === 1 && (
           <button
-            key={a.id}
+            key={otherAgents[0].id}
             type="button"
             role="menuitem"
             disabled={!connected}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
               onClose();
-              onCreateSideChat(a.id);
+              onCreateSideChat(otherAgents[0].id);
             }}
           >
             <span className="ctx-icon">
-              {a.custom ? <ToolBadge tool={a.id} size={14} label={a.displayName} color={a.color} /> : <Icon name="sideChat" size={14} />}
+              <ToolBadge
+                tool={otherAgents[0].custom ? 'acp' : otherAgents[0].id}
+                size={14}
+                label={otherAgents[0].displayName}
+                color={otherAgents[0].color}
+              />
             </span>
-            <span className="grow">{tsv('newSideChatWithTool', { tool: a.displayName })}</span>
+            <span className="grow">{tsv('newSideChatWithTool', { tool: otherAgents[0].displayName })}</span>
           </button>
-        ))}
+        )}
+        {otherAgents.length >= 2 && (
+          <button
+            type="button"
+            role="menuitem"
+            className="scm-other-agents-btn"
+            disabled={!connected}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              handedOffRef.current = true;
+              const validTrigger = triggerEl?.isConnected && triggerEl !== document.body ? triggerEl : null;
+              const validReturn =
+                validTrigger ??
+                (prevFocusRef.current?.isConnected && prevFocusRef.current !== document.body
+                  ? prevFocusRef.current
+                  : null);
+              onClose();
+              openAgentPicker({
+                items: otherAgents,
+                align: 'right',
+                ...(validTrigger
+                  ? { anchorEl: validTrigger }
+                  : { point: { clientX: anchor.right, clientY: anchor.bottom } }),
+                returnFocusEl: validReturn,
+                onSelect: (id) => onCreateSideChat(id),
+              });
+            }}
+          >
+            <span className="ctx-icon">
+              <Icon name="sideChatPlus" size={14} />
+            </span>
+            <span className="grow">{tap('otherAgentsSideChat')}</span>
+            <span className="ctx-hint">{otherAgents.length}</span>
+            <Icon name="chevron" size={12} />
+          </button>
+        )}
       </div>
     </div>,
     document.body,

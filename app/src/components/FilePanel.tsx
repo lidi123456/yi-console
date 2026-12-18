@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { resolveHostAgentCatalog } from '../agentCatalog';
 import { useBack } from '../back';
 import { focusComposerAtEnd, getComposerSnapshot, insertOrAppendComposerText, setComposerRefs, subscribeComposer } from '../composerState';
 import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState';
@@ -42,6 +43,7 @@ import {
   type FileIssueBadge,
   type ReviewIssue,
 } from '../reviewState';
+import { openAgentPicker } from './AgentPicker';
 import { Icon, ToolBadge } from './Icon';
 import { askConfirm, askText, openMenu, type MenuItem } from './Overlay';
 import { CodeEditor, type CodeEditorHandle, type EditorMenuCtx, type GotoTarget } from './CodeEditor';
@@ -131,7 +133,6 @@ import { INSERT_COMPOSER, setCopiedRef, toB64 } from '../composerBridge';
 import { FileIcon, gitMark, LineStat } from './fileIcons';
 import {
   isSideTab,
-  sideChatAgents,
   sideChatHasMessages,
   SideChatPane,
   sideChatTitle,
@@ -206,6 +207,7 @@ export { beginWidthDrag } from './filepanel/utils';
 const tx = getT('filePanel');
 const aiT = getT('browserUse');
 const tBg = getT('bgTasks');
+const tap = getT('agentPicker');
 
 // The "workspace files" panel on the right of the session page, modeled on the VS Code / Cursor explorer:
 // - on desktop the panel always shows the preview area on the left and the tree on the right (collapsible), with a placeholder until a file is opened;
@@ -2009,11 +2011,49 @@ export function FilePanel({
   };
 
   const openPlusMenu = (e: React.MouseEvent<HTMLElement>) => {
-    const r = e.currentTarget.getBoundingClientRect();
+    const triggerBtn = e.currentTarget;
+    const r = triggerBtn.getBoundingClientRect();
     const hello = hostStatus(hostId).hello;
     const acpAgents = hello?.acpAgents;
     const currentAgent = sessInfo ? sessionAgentId(sessInfo) : null;
-    const otherAgents = canSideChat && sessInfo ? sideChatAgents(hostId).filter((a) => a.id !== currentAgent) : [];
+    const otherAgents =
+      canSideChat && sessInfo
+        ? resolveHostAgentCatalog(hello).filter(
+            (a) => a.category === 'ai' && a.enabled && a.available && a.capabilities.structured && a.id !== currentAgent,
+          )
+        : [];
+    const otherAgentMenuItems: MenuItem[] =
+      otherAgents.length === 1
+        ? [
+            {
+              label: tx('sideChatNewWithTool', { tool: otherAgents[0].displayName }),
+              tool: otherAgents[0].custom ? 'acp' : otherAgents[0].id,
+              toolLabel: otherAgents[0].displayName,
+              toolColor: otherAgents[0].color,
+              run: () => void startSideChat({ hostId, parent: sessInfo!, agent: otherAgents[0].id }).catch(errorToast),
+            },
+          ]
+        : otherAgents.length >= 2
+          ? [
+              {
+                label: tap('otherAgentsSideChat'),
+                icon: 'sideChatPlus',
+                hint: String(otherAgents.length),
+                run: () => {
+                  const validTrigger = triggerBtn.isConnected && triggerBtn !== document.body ? triggerBtn : null;
+                  openAgentPicker({
+                    items: otherAgents,
+                    align: 'right',
+                    ...(validTrigger
+                      ? { anchorEl: validTrigger }
+                      : { point: { clientX: r.right, clientY: r.bottom + 4 } }),
+                    returnFocusEl: validTrigger,
+                    onSelect: (id) => void startSideChat({ hostId, parent: sessInfo!, agent: id }).catch(errorToast),
+                  });
+                },
+              },
+            ]
+          : [];
     const items: (MenuItem | '-')[] = [
       ...(canSideChat && sessInfo
         ? [
@@ -2023,21 +2063,7 @@ export function FilePanel({
               hint: sessionToolLabel(sessInfo, acpAgents, hello?.agents),
               run: () => void startSideChat({ hostId, parent: sessInfo }).catch(errorToast),
             },
-            ...otherAgents.map((a) =>
-              a.custom
-                ? {
-                    label: tx('sideChatNewWithTool', { tool: a.displayName }),
-                    tool: 'acp' as const,
-                    toolLabel: a.displayName,
-                    toolColor: a.color,
-                    run: () => void startSideChat({ hostId, parent: sessInfo, agent: a.id }).catch(errorToast),
-                  }
-                : {
-                    label: tx('sideChatNewWithTool', { tool: a.displayName }),
-                    icon: 'sideChat',
-                    run: () => void startSideChat({ hostId, parent: sessInfo, agent: a.id }).catch(errorToast),
-                  },
-            ),
+            ...otherAgentMenuItems,
             '-' as const,
           ]
         : []),

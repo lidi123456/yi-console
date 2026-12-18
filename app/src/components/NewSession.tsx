@@ -9,8 +9,10 @@ import { setComposerText } from '../composerState';
 import { isTauri, rpc } from '../transport';
 import { nextContextRefId, serializeContextMessage, type ContextRef } from '../contextRefs';
 import { getNotesClientMcpSpec, notesCall, unmapHost } from '../notes';
+import { recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../agentAuthMenu';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
+import { AgentPicker } from './AgentPicker';
 import { agentCaps, isHostSession, resolveAgentDisplay, sessionAgentId, sessionProjectDir, TOOL_LABEL, type AcpAgentInfo, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
@@ -419,10 +421,31 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     () => (tool === 'acp' ? enabledAcpAgents.find((a) => a.id === acpAgentId) ?? acpAgents.find((a) => a.id === acpAgentId) : undefined),
     [tool, enabledAcpAgents, acpAgents, acpAgentId],
   );
-  const hasAnyUsable = visibleBuiltinTools.length > 0 || enabledAcpAgents.length > 0;
-  const noUsableTool = !ns.resumeId && tools.length > 0 && !hasAnyUsable;
+  const hostAgentsList = host?.status.hello?.agents;
+  const pickerItems = useMemo(() => {
+    const raw = resolveHostAgentCatalog(st.hello, {
+      includeWorkspace: !ns.handoff && !ns.resumeId,
+    });
+    return raw.filter((item) => {
+      if (!item.available) return false;
+      if (item.custom && !item.enabled) return false;
+      if (ns.handoff) {
+        if (item.category !== 'ai') return false;
+        if (ns.handoff.from === 'acp') {
+          if (ns.handoff.fromAcpAgentId && item.id === `acp:${ns.handoff.fromAcpAgentId}`) return false;
+        } else if (item.id === ns.handoff.from) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [st.hello, ns.handoff, ns.resumeId]);
+  const hasAnyUsable = pickerItems.length > 0 || visibleBuiltinTools.length > 0 || enabledAcpAgents.length > 0;
+  const noUsableTool = !ns.resumeId && (tools.length > 0 || (hostAgentsList?.length ?? 0) > 0) && !hasAnyUsable;
+  const selectedAgentId = tool === 'acp' && acpAgentId ? `acp:${acpAgentId}` : tool;
   const toolReady =
     !!ns.resumeId ||
+    pickerItems.some((item) => item.id === selectedAgentId) ||
     (tool === 'acp'
       ? enabledAcpAgents.some((a) => a.id === acpAgentId)
       : tools.length > 0 && visibleBuiltinTools.some((t) => t.kind === tool));
@@ -432,8 +455,6 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const isFilesMode = !noUsableTool && !ns.handoff && tool === 'files';
   const isShellMode = !noUsableTool && !ns.handoff && tool === 'shell';
   const isBrowserMode = !noUsableTool && !ns.handoff && tool === 'browser';
-  const hostAgentsList = host?.status.hello?.agents;
-  const selectedAgentId = isAcpTool && acpAgentId ? `acp:${acpAgentId}` : tool;
   const authCtxRef = useRef({ hostId, agentId: selectedAgentId });
   authCtxRef.current = { hostId, agentId: selectedAgentId };
   useEffect(() => {
@@ -612,6 +633,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   // Keep the selected tool (and custom ACP agent id) aligned with installed and mode-allowed tools
   useEffect(() => {
     if (ns.resumeId) return;
+    if (pickerItems.some((item) => item.id === selectedAgentId)) return;
     if (tool === 'acp') {
       if (enabledAcpAgents.length > 0) {
         if (!enabledAcpAgents.some((a) => a.id === acpAgentId)) {
@@ -626,6 +648,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         setTool(next);
       } else if (visibleBuiltinTools[0]) {
         setTool(visibleBuiltinTools[0].kind);
+      } else if (pickerItems[0]) {
+        const first = pickerItems[0];
+        if (first.id.startsWith('acp:')) {
+          setTool('acp');
+          setAcpAgentId(first.id.slice(4));
+        } else {
+          setTool(first.id as ToolKind);
+        }
       }
       return;
     }
@@ -636,8 +666,17 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         const saved = lsGet<string>(LAST_ACP_AGENT_KEY, '');
         setAcpAgentId(enabledAcpAgents.some((a) => a.id === saved) ? saved : enabledAcpAgents[0].id);
       }
+    } else if (pickerItems.length > 0 && !pickerItems.some((item) => item.id === selectedAgentId)) {
+      const firstAi = pickerItems.find((item) => item.category === 'ai');
+      const fallback = firstAi ?? pickerItems.find((item) => item.id === 'files') ?? pickerItems[0];
+      if (fallback.id.startsWith('acp:')) {
+        setTool('acp');
+        setAcpAgentId(fallback.id.slice(4));
+      } else {
+        setTool(fallback.id as ToolKind);
+      }
     }
-  }, [ns.resumeId, ctx, hostId, tools, tool, enabledAcpAgents, acpAgentId, visibleBuiltinTools]);
+  }, [ns.resumeId, ctx, hostId, tools, tool, enabledAcpAgents, acpAgentId, visibleBuiltinTools, pickerItems, selectedAgentId]);
 
   useEffect(() => {
     if (ns.hostId) return;
@@ -1144,6 +1183,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       lsSet('last-tool', tool);
       if (isAcpTool && acpAgentId) lsSet(LAST_ACP_AGENT_KEY, acpAgentId);
       if (aiTool) {
+        recordAgentUse(selectedAgentId);
         // Continue with another tool and generic ACP always use chat mode; don't record that as the user's chosen UI
         if (!ns.handoff && !isAcpTool) lsSet('last-mode', mode);
         const all = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {});
@@ -1263,7 +1303,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             <NewSessionStats
               hosts={connectedHosts}
               currentHostId={hostId}
-              currentTool={tool}
+              currentTool={selectedAgentId}
               collapsed={!statsOpen}
             />
           )}
@@ -1363,83 +1403,77 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               )}
             </>
           )}
-          <button
-            type="button"
-            className="ns-chip"
+          <AgentPicker
+            items={pickerItems}
+            value={noUsableTool ? '' : selectedAgentId}
             disabled={toolLocked || !hostId || !connected}
-            title={
-              noUsableTool
-                ? tx('noAvailableTool')
-                : isAcpTool
-                  ? curAcp?.version ?? curAcp?.path ?? curAcp?.name ?? tx('tool')
-                  : (curTool?.version ?? curTool?.path ?? tx('tool'))
-            }
-            onClick={(e) => {
-              const items: (MenuItem | '-')[] = [
-                ...visibleBuiltinTools.map((t) => {
-                  const disp = resolveAgentDisplay(t.kind, hostAgentsList);
-                  return {
-                    label: disp.label,
-                    tool: t.kind,
-                    toolLabel: disp.label,
-                    toolColor: disp.color,
-                    active: t.kind === tool,
-                    run: () => setTool(t.kind),
-                  };
-                }),
-              ];
-              if (enabledAcpAgents.length > 0) {
-                if (items.length > 0) items.push('-');
-                for (const a of enabledAcpAgents) {
-                  items.push({
-                    label: a.name,
-                    tool: 'acp',
-                    toolLabel: a.name,
-                    toolColor: a.color,
-                    hint: 'ACP',
-                    active: tool === 'acp' && acpAgentId === a.id,
-                    run: () => {
-                      setTool('acp');
-                      setAcpAgentId(a.id);
-                    },
-                  });
-                }
+            onSelect={(id) => {
+              if (id.startsWith('acp:')) {
+                setTool('acp');
+                setAcpAgentId(id.slice(4));
+              } else {
+                setTool(id as ToolKind);
               }
-              items.push(
-                '-',
-                {
-                  label: tx('manageAcpAgents'),
-                  icon: 'settings',
-                  run: () => navigate({ kind: 'settings', section: 'tools', hostId }),
-                },
-                { label: detecting ? tx('redetecting') : tx('redetectTools'), icon: 'refresh', disabled: detecting, run: redetect },
-              );
-              menuUnder(e, items);
             }}
-          >
-            {noUsableTool ? (
-              <Icon name="alert" size={14} />
-            ) : (() => {
+            footerActions={[
+              {
+                key: 'manage-acp',
+                label: tx('manageAcpAgents'),
+                icon: 'settings',
+                run: () => navigate({ kind: 'settings', section: 'tools', hostId }),
+              },
+              {
+                key: 'redetect',
+                label: detecting ? tx('redetecting') : tx('redetectTools'),
+                icon: 'refresh',
+                disabled: detecting,
+                run: redetect,
+              },
+            ]}
+            renderTrigger={({ open, toggle, ref }) => {
+              const selectedItem = pickerItems.find((x) => x.id === selectedAgentId);
               const disp = isAcpTool ? null : resolveAgentDisplay(selectedAgentId, hostAgentsList);
               return (
-                <ToolBadge
-                  tool={tool}
-                  size={14}
-                  label={isAcpTool ? curAcp?.name : disp?.label}
-                  color={isAcpTool ? curAcp?.color : disp?.color}
-                />
+                <button
+                  ref={ref}
+                  type="button"
+                  className={`ns-chip${open ? ' active' : ''}`}
+                  disabled={toolLocked || !hostId || !connected}
+                  aria-expanded={open}
+                  aria-haspopup="dialog"
+                  title={
+                    noUsableTool
+                      ? tx('noAvailableTool')
+                      : selectedItem?.version ?? selectedItem?.path ?? (isAcpTool
+                        ? curAcp?.version ?? curAcp?.path ?? curAcp?.name ?? tx('tool')
+                        : (curTool?.version ?? curTool?.path ?? tx('tool')))
+                  }
+                  onClick={toggle}
+                >
+                  {noUsableTool ? (
+                    <Icon name="alert" size={14} />
+                  ) : (
+                    <ToolBadge
+                      tool={tool}
+                      size={14}
+                      label={isAcpTool ? (selectedItem?.displayName ?? curAcp?.name) : disp?.label}
+                      color={isAcpTool ? (selectedItem?.color ?? curAcp?.color) : disp?.color}
+                    />
+                  )}
+                  <span className="truncate">
+                    {noUsableTool
+                      ? tx('noAvailableTool')
+                      : selectedItem?.displayName ||
+                        (isAcpTool
+                          ? curAcp?.name || TOOL_LABEL.acp
+                          : hostAgentsList?.find((a) => a.id === selectedAgentId)?.displayName || TOOL_LABEL[tool] || tool)}
+                  </span>
+                  {detecting && <span className="spinner mini" />}
+                  {!toolLocked && <Icon name="down" size={11} />}
+                </button>
               );
-            })()}
-            <span className="truncate">
-              {noUsableTool
-                ? tx('noAvailableTool')
-                : isAcpTool
-                  ? curAcp?.name || TOOL_LABEL.acp
-                  : hostAgentsList?.find((a) => a.id === selectedAgentId)?.displayName || TOOL_LABEL[tool] || tool}
-            </span>
-            {detecting && <span className="spinner mini" />}
-            {!toolLocked && <Icon name="down" size={11} />}
-          </button>
+            }}
+          />
           {aiTool && !ns.handoff && selectedCaps.terminal && (
             <button
               type="button"

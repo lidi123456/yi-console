@@ -5,11 +5,17 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium } from 'playwright';
 
-await fs.mkdir('out', { recursive: true });
-const PORT = 4192;
-const APP_DIR = process.env.APP_DIR ?? 'D:\\agent-build\\yi-console-ov-quota-d\\app';
+const OUT_DIR = (process.env.OUT_DIR ?? 'out').trim();
+await fs.mkdir(OUT_DIR, { recursive: true });
+const PORT = Number((process.env.PORT || '').trim() || 4192);
+const APP_DIR = (process.env.APP_DIR ?? 'D:\\agent-build\\yi-console-ov-quota-d\\app').trim();
 const BASE = `http://127.0.0.1:${PORT}/tests/overview-quota-d.html`;
-const DL_DIR = process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'Downloads', 'yi-ov-quota-d-e2e') : null;
+const DL_DIR =
+  process.env.DL_DIR !== undefined
+    ? process.env.DL_DIR.trim() || null
+    : process.env.USERPROFILE
+      ? path.join(process.env.USERPROFILE, 'Downloads', 'yi-ov-quota-d-e2e')
+      : null;
 if (DL_DIR) await fs.mkdir(DL_DIR, { recursive: true });
 
 const vite = spawn('cmd.exe', ['/c', `npx vite --host 127.0.0.1 --port ${PORT} --strictPort`], {
@@ -32,7 +38,7 @@ async function waitServer(url, timeoutMs = 45000) {
 
 async function shot(page, name, opts = {}) {
   await page.waitForTimeout(250);
-  const f = `out/${name}.png`;
+  const f = path.join(OUT_DIR, `${name}.png`);
   await page.screenshot({ path: f, ...opts });
   if (DL_DIR) await fs.copyFile(f, path.join(DL_DIR, `${name}.png`));
   console.error('shot:', name);
@@ -103,19 +109,61 @@ try {
     assert.equal(codexFirstAcc?.trim(), 'bob@example.com', 'Active Codex account must sort first');
     const codexDupEmail = await page.locator('.modal.ov-quota .qd-tool', { hasText: 'Codex' }).locator('.qd-acc-email').count();
     assert.equal(codexDupEmail, 0, 'Duplicate email matching account label must be suppressed');
-    const claudeOpen = await page.locator('.modal.ov-quota .qd-tool', { hasText: 'Claude Code' }).evaluate((el) => el.classList.contains('open'));
-    assert.equal(claudeOpen, false, 'API-key-only tool should start collapsed in QuotaDialog');
+    // 5A contract: 4 configured tools are probed in the primary list while unconfigured Claude Code stays folded with 0 RPCs
+    assert.equal(await page.locator('.modal.ov-quota .qd-tool').count(), 4, 'Primary list should show the 4 configured quota tools');
+    const claudeRpcsInitial = await page.evaluate(
+      () =>
+        window.__RPC_LOG__.filter(
+          (x) => (x.method === 'agents.quotas' || x.method === 'tools.quotas') && (x.params?.agent === 'claude' || x.params?.tool === 'claude'),
+        ).length,
+    );
+    assert.equal(claudeRpcsInitial, 0, 'Unconfigured folded secondary tool (claude) must fire 0 RPCs before expansion');
+    const otherToggle = page.locator('.modal.ov-quota .qd-other-toggle');
+    assert.equal(await otherToggle.count(), 1, 'Secondary tools disclosure toggle should be visible');
+    assert.match((await otherToggle.textContent()) ?? '', /1/, 'Secondary tools toggle should display count 1');
     assert.equal(await page.locator('.modal.ov-quota button', { hasText: '检查全部' }).count(), 1, 'Check all button should appear for hostActive multi-account tools');
     await shot(page, 'E2E-4-quota-dialog-d-light');
 
-    // ri-3: Clicking Expand all opens all 5 tools and button immediately flips to Collapse all
-    await page.locator('.modal.ov-quota button', { hasText: '全部展开' }).click();
-    await page.waitForTimeout(100);
-    assert.equal(await page.locator('.modal.ov-quota .qd-tool.open').count(), 5, 'Expand all should open all tools');
-    assert.equal(await page.locator('.modal.ov-quota button', { hasText: '全部收起' }).count(), 1, 'Button should reflect real all-expanded state');
+    // All 4 configured primary tools have quota windows so all 4 start open and toggle button reads "Collapse all"
+    assert.equal(await page.locator('.modal.ov-quota .qd-tool.open').count(), 4, 'All 4 primary tools with quota should start open');
+    assert.equal(await page.locator('.modal.ov-quota button', { hasText: '全部收起' }).count(), 1, 'Button should reflect all 4 revealed primary tools open');
+    // Collapse all then Expand all operates strictly on the 4 revealed primary tools without probing folded claude
     await page.locator('.modal.ov-quota button', { hasText: '全部收起' }).click();
     await page.waitForTimeout(100);
-    assert.equal(await page.locator('.modal.ov-quota .qd-tool.open').count(), 0, 'Collapse all should close all tools on first click');
+    assert.equal(await page.locator('.modal.ov-quota .qd-tool.open').count(), 0, 'Collapse all should close all 4 revealed primary tools');
+    await page.locator('.modal.ov-quota button', { hasText: '全部展开' }).click();
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('.modal.ov-quota .qd-tool.open').count(), 4, 'Expand all should open all 4 revealed primary tools');
+    assert.equal(await page.locator('.modal.ov-quota button', { hasText: '全部收起' }).count(), 1, 'Button should flip back to Collapse all');
+    const claudeRpcsAfterExpandPrimary = await page.evaluate(
+      () =>
+        window.__RPC_LOG__.filter(
+          (x) => (x.method === 'agents.quotas' || x.method === 'tools.quotas') && (x.params?.agent === 'claude' || x.params?.tool === 'claude'),
+        ).length,
+    );
+    assert.equal(claudeRpcsAfterExpandPrimary, 0, 'Expand all must not silently expand or probe folded secondary tools');
+
+    // Expanding secondary disclosure probes claude on demand; API-key-only Claude Code renders collapsed by default
+    await otherToggle.click();
+    await page.waitForSelector('.modal.ov-quota .qd-tool:has-text("Claude Code")');
+    await page.waitForTimeout(250);
+    const claudeRpcsAfterReveal = await page.evaluate(
+      () =>
+        window.__RPC_LOG__.filter(
+          (x) => (x.method === 'agents.quotas' || x.method === 'tools.quotas') && (x.params?.agent === 'claude' || x.params?.tool === 'claude'),
+        ).length,
+    );
+    assert.ok(claudeRpcsAfterReveal >= 1, 'Expanding secondary tools must trigger claude quota RPC on demand');
+    const claudeOpen = await page.locator('.modal.ov-quota .qd-tool', { hasText: 'Claude Code' }).evaluate((el) => el.classList.contains('open'));
+    assert.equal(claudeOpen, false, 'API-key-only tool should start collapsed in QuotaDialog after reveal');
+
+    // Now Expand all covers all 5 revealed tools and Collapse all closes all 5 on first click
+    await page.locator('.modal.ov-quota button', { hasText: '全部展开' }).click();
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('.modal.ov-quota .qd-tool.open').count(), 5, 'Expand all should open all 5 tools once secondary section is expanded');
+    await page.locator('.modal.ov-quota button', { hasText: '全部收起' }).click();
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('.modal.ov-quota .qd-tool.open').count(), 0, 'Collapse all should close all 5 tools on first click');
 
     // ri-1: Open AccountManagerModal from inside QuotaDialog -> Escape must close AccountManagerModal ONLY, keeping QuotaDialog open!
     await page.locator('.modal.ov-quota .qd-mng').first().click();

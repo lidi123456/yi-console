@@ -17,9 +17,10 @@ import {
   type WorktreeCodenameStyle,
   type WorktreeNamingMode,
 } from '../../types';
+import { AgentScopeSummary } from '../AgentMultiSelect';
 import { Icon } from '../Icon';
 import { openBrowserProfileModal } from '../BrowserProfileModal';
-import { blankMcpServer, effectiveMcpScopes, McpEditorModal, mcpScopeLabel } from '../McpSettingsCard';
+import { blankMcpServer, effectiveMcpScopes, McpEditorModal, mcpScopeLabel, type McpAcpAgentRef } from '../McpSettingsCard';
 import { askConfirm } from '../Overlay';
 import { getStatusFields, TEMPLATE_VARS } from '../StatusLine';
 import { ExternalMcpSection } from './ExternalMcpSection';
@@ -408,10 +409,41 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
   const browser: BrowserSettings = draft.browser ?? {};
   const denied = new Set(browser.deniedActions ?? []);
   const servers: McpServerConfig[] = draft.mcpServers ?? [];
-  const acpAgents = (() => {
-    const byId = new Map<string, { id: string; name: string }>();
-    for (const a of host.status.hello?.acpAgents ?? []) byId.set(a.id, { id: a.id, name: a.name });
-    for (const a of draft.acpAgents ?? []) byId.set(a.id, { id: a.id, name: a.name });
+  const acpAgents: McpAcpAgentRef[] = (() => {
+    const byId = new Map<string, McpAcpAgentRef>();
+    for (const a of host.status.hello?.acpAgents ?? []) {
+      byId.set(a.id, {
+        id: a.id,
+        name: a.name,
+        enabled: a.enabled,
+        available: a.available,
+        color: a.color,
+      });
+    }
+    for (const a of host.status.hello?.agents ?? []) {
+      if (!a.custom) continue;
+      const slug = a.id.startsWith('acp:') ? a.id.slice(4) : a.id;
+      const prev = byId.get(slug);
+      byId.set(slug, {
+        id: slug,
+        name: a.displayName || prev?.name || slug,
+        enabled: a.enabled,
+        available: a.available,
+        color: a.color ?? prev?.color,
+        passMcpServers: a.capabilities.mcp,
+      });
+    }
+    for (const a of draft.acpAgents ?? []) {
+      const prev = byId.get(a.id);
+      byId.set(a.id, {
+        id: a.id,
+        name: a.name,
+        enabled: a.enabled,
+        available: prev ? prev.available : undefined,
+        color: a.color ?? prev?.color,
+        passMcpServers: a.passMcpServers,
+      });
+    }
     return Array.from(byId.values());
   })();
   const supportsPerAcp = (host.status.hello?.protocol ?? 2) >= 2;
@@ -644,15 +676,12 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
                   <>
                     <span>{server.name}</span>
                     <StatusPill>{server.transport === 'http' ? tmcp('http') : tmcp('stdio')}</StatusPill>
-                    {effectiveMcpScopes(server).length === 0 ? (
-                      <StatusPill>{tmcp('allTools')}</StatusPill>
-                    ) : (
-                      effectiveMcpScopes(server).map((scope) => (
-                        <StatusPill key={scope} tone="info">
-                          {mcpScopeLabel(scope, acpAgents, host.status.hello?.agents)}
-                        </StatusPill>
-                      ))
-                    )}
+                    <AgentScopeSummary
+                      scopes={effectiveMcpScopes(server)}
+                      max={3}
+                      allLabel={tmcp('allTools')}
+                      resolveLabel={(scope) => mcpScopeLabel(scope, acpAgents, host.status.hello?.agents)}
+                    />
                   </>
                 }
                 desc={
@@ -694,6 +723,7 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
         <McpEditorModal
           initial={editingMcp < 0 ? blankMcpServer() : servers[editingMcp]}
           agents={host.status.hello?.agents}
+          tools={host.status.hello?.tools}
           acpAgents={acpAgents}
           supportsPerAcp={supportsPerAcp}
           close={() => setEditingMcp(null)}

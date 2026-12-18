@@ -6,13 +6,13 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-const OUT_DIR = path.resolve('out');
-const DOWNLOAD_DIR = process.env.YI_DOWNLOAD_DIR || '';
+const OUT_DIR = path.resolve((process.env.YI_OUT_DIR || 'out').trim());
+const DOWNLOAD_DIR = (process.env.YI_DOWNLOAD_DIR || '').trim();
 await fs.mkdir(OUT_DIR, { recursive: true });
 if (DOWNLOAD_DIR) await fs.mkdir(DOWNLOAD_DIR, { recursive: true });
 
-const PORT = 4189;
-const APP_DIR = process.env.YI_APP_DIR || 'D:\\agent-build\\yi-console\\app';
+const PORT = Number((process.env.YI_PORT || '').trim() || 4189);
+const APP_DIR = (process.env.YI_APP_DIR || 'D:\\agent-build\\yi-console\\app').trim();
 const BASE = `http://127.0.0.1:${PORT}`;
 
 const vite = spawn('cmd.exe', ['/c', `npx vite --host 127.0.0.1 --port ${PORT} --strictPort`], {
@@ -193,6 +193,38 @@ try {
     );
     deletes = await page.evaluate(() => window.fixtureCalls.filter((c) => c.method === 'session.delete').map((c) => c.params.sessionId));
     assert.deepEqual(deletes, ['sc-empty-3', 'sc-used-2']);
+
+    // 1c. >= 2 other agents collapse into single row and hand off to right-aligned AgentPicker with clean focus restore
+    await page.evaluate(() => window.fixtureReset());
+    await trigger.click();
+    await menu.waitFor();
+    const otherBtn = menu.locator('.scm-other-agents-btn');
+    assert.equal(await otherBtn.count(), 1, '3 other agents should collapse into single secondary AgentPicker row');
+    await otherBtn.click();
+    await menu.waitFor({ state: 'hidden' });
+    const picker = page.locator('[data-agent-picker]');
+    await picker.waitFor();
+    const triggerBox = await trigger.boundingBox();
+    const pickerBox = await picker.boundingBox();
+    assert.ok(
+      triggerBox && pickerBox && Math.abs((pickerBox.x + pickerBox.width) - (triggerBox.x + triggerBox.width)) <= 16,
+      `AgentPicker should right-align to trigger button: trigger=${JSON.stringify(triggerBox)} picker=${JSON.stringify(pickerBox)}`,
+    );
+    await page.keyboard.press('Escape');
+    await picker.waitFor({ state: 'hidden' });
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.classList.contains('head-side-btn')),
+      true,
+      'Closing handed-off AgentPicker via Escape restores focus to trigger',
+    );
+    await trigger.click();
+    await menu.waitFor();
+    await menu.locator('.scm-other-agents-btn').click();
+    await picker.waitFor();
+    await picker.locator('.ap-item', { hasText: 'Codex' }).click();
+    await picker.waitFor({ state: 'hidden' });
+    const picked = await page.evaluate(() => window.fixtureCreatedTools);
+    assert.deepEqual(picked, ['codex'], 'Picking Codex from handed-off AgentPicker creates side chat for codex');
 
     // 2. Dark mode screenshot
     await page.evaluate(() => {

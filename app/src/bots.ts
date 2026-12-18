@@ -9,7 +9,7 @@ import { createContext, useContext, useSyncExternalStore } from 'react';
 import { createBotAttentionAutoResolver, type AutoResolveResult } from './botAttention';
 import { getT } from './i18n';
 import { rpc } from './transport';
-import type { SessionInfo, ToolKind } from './types';
+import type { AgentId, SessionInfo } from './types';
 
 const tBots = getT('bots');
 
@@ -143,15 +143,15 @@ export interface BotConfig {
   bot: {
     host: string;
     cwd: string;
-    tool: ToolKind;
+    tool: AgentId;
     model?: string | null;
     effort?: string | null;
     permissionMode?: string | null;
     accountId?: string | null;
   };
   task: {
-    tool: ToolKind;
-    tools?: ToolKind[];
+    tool: AgentId;
+    tools?: AgentId[];
     model?: string | null;
     effort?: string | null;
     accountId?: string | null;
@@ -838,7 +838,7 @@ export function requestAdoptSession(hostId: string, sessionId: string) {
 }
 
 /** Open the streamlined Create Bot dialog (name + built-in avatar picker). */
-export function requestCreateBot(hostId?: string, tool?: ToolKind) {
+export function requestCreateBot(hostId?: string, tool?: AgentId) {
   window.dispatchEvent(
     new CustomEvent(OPEN_CREATE_BOT_EVENT, {
       detail: { hostId: hostId ? normSrc(hostId) : undefined, tool },
@@ -1045,7 +1045,7 @@ export function noteOwnerMessage(hostId: string, s: SessionInfo) {
 export async function switchBotTool(
   hostId: string,
   botId: string,
-  tool: ToolKind,
+  tool: AgentId,
   target: 'bot' | 'task' = 'bot',
 ): Promise<{ config: BotConfig; session?: { host: string; sessionId: string } | null }> {
   const src = normSrc(hostId);

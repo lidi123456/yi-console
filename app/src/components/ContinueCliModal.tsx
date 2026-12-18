@@ -21,6 +21,8 @@ import {
   type HistoryImportResponse,
 } from '../types';
 import { shortPath, timeAgo } from '../util';
+import { AgentFilterStrip } from './AgentFilterStrip';
+import { useNarrowViewport } from './AgentPicker';
 import { Icon, ToolBadge } from './Icon';
 
 const t = getT('historyView');
@@ -34,6 +36,8 @@ export function ContinueCliModalHost() {
 
 function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?: string }) {
   const [, lang] = useLang();
+  const isMobileVp = useNarrowViewport(760);
+  const maxFilterVisible = isMobileVp ? 2 : 3;
   const liveSessions = useStore((s) => s.sessions[hostId]);
   const hello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
   const home = hello?.home;
@@ -357,21 +361,26 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
             )}
           </div>
           <div className="qm-pills-row">
-            <button type="button" className={`qm-pill ${tool === '' ? 'active' : ''}`} onClick={() => setTool('')}>
-              {t('all')} {totalTabCount}
-            </button>
-            {visibleTools.map((tk) => (
-              <button
-                key={tk}
-                type="button"
-                className={`qm-pill ${tool === tk ? 'active' : ''}`}
-                onClick={() => setTool(tk)}
-              >
-                <ToolBadge tool={tk} size={14} label={agentDisplay(tk).label} color={agentDisplay(tk).color} />
-                <span>{agentLabel(tk)}</span>
-                <span>{pending.includes(tk) ? '…' : (counts[tk] ?? 0)}</span>
-              </button>
-            ))}
+            <AgentFilterStrip
+              items={visibleTools.map((tk) => {
+                const disp = agentDisplay(tk);
+                return {
+                  id: tk,
+                  label: disp.label,
+                  color: disp.color,
+                  count: counts[tk] ?? 0,
+                  pending: pending.includes(tk),
+                };
+              })}
+              activeId={tool}
+              onSelect={setTool}
+              allLabel={t('all')}
+              allCount={totalTabCount}
+              maxVisible={maxFilterVisible}
+              freezeOrder={pending.length > 0}
+              keepZeroCountInOverflow
+              compact
+            />
             <button
               type="button"
               className="qm-only-new"

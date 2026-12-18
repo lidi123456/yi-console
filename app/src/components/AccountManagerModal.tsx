@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react';
+import { resolveHostAgentCatalog } from '../agentCatalog';
 import { writeClipboard } from '../clipboard';
 import { getT, trErr, useLang } from '../i18n';
+import { isImeComposing } from '../keyboard';
 import { errorToast, onAccountLogin, onAccountsUpdated, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import {
   agentCaps,
-  offlineBuiltinAgentIds,
   resolveAgentDisplay,
   type AccountLoginUpdate,
   type AccountProfileView,
@@ -16,6 +17,7 @@ import {
   type ToolsQuotasResponse,
 } from '../types';
 import { useBack } from '../back';
+import { AgentRailList } from './AgentRailList';
 import { Icon, ToolBadge } from './Icon';
 import { QuotaBody, quotaErrText } from './QuotaBody';
 import { askConfirm, askText, openMenu, type MenuItem } from './Overlay';
@@ -39,6 +41,7 @@ import {
 import { ProviderAuthPanel } from './ProviderAuthPanel';
 
 const tx = getT('accounts');
+const tap = getT('agentPicker');
 
 /** The provider replaces the account's ChatGPT login (an OAuth account that doesn't send that login anywhere) */
 function actualMismatch(acc: AccountProfileView) {
@@ -156,12 +159,25 @@ export function AccountManagerModal({
   const [hostId, setHostId] = useState(initialHostId);
   const activeHost = hosts.find((h) => h.config.id === hostId);
   const hostAgents = activeHost?.status.hello?.agents;
-  const accountTools = useMemo<AgentId[]>(() => {
-    const fromHello = (hostAgents ?? [])
-      .filter((a) => a.capabilities.authMode !== 'none')
-      .map((a) => a.id);
-    return fromHello.length > 0 ? fromHello : offlineBuiltinAgentIds((caps) => caps.authMode !== 'none');
-  }, [hostAgents]);
+  const authCatalogItems = useMemo(
+    () =>
+      resolveHostAgentCatalog(activeHost?.status.hello, { offlineFallback: true }).filter(
+        (item) => item.category === 'ai' && !item.custom && item.capabilities.authMode !== 'none',
+      ),
+    [activeHost?.status.hello],
+  );
+  const accountTools = useMemo<AgentId[]>(() => authCatalogItems.map((a) => a.id), [authCatalogItems]);
+  const pickDefaultToolFor = (hello: typeof activeHost extends undefined ? never : NonNullable<typeof activeHost>['status']['hello']) => {
+    const items = resolveHostAgentCatalog(hello, { offlineFallback: true }).filter(
+      (item) => item.category === 'ai' && !item.custom && item.capabilities.authMode !== 'none',
+    );
+    return (
+      items.find((x) => x.accountCount > 0)?.id ??
+      items.find((x) => x.available)?.id ??
+      items[0]?.id ??
+      ''
+    );
+  };
   const isProviderToolOf = useCallback(
     (k: AgentId) => agentCaps(k, hostAgents).authMode === 'providerAuth',
     [hostAgents],
@@ -175,18 +191,19 @@ export function AccountManagerModal({
   const [tool, setTool] = useState<AgentId>(() =>
     initialTool && agentCaps(initialTool, activeHost?.status.hello?.agents).authMode !== 'none'
       ? initialTool
-      : (accountTools[0] ?? ''),
+      : pickDefaultToolFor(activeHost?.status.hello),
   );
   useEffect(() => {
     if (accountTools.length > 0 && !accountTools.includes(tool)) {
-      setTool(accountTools[0]);
+      setTool(pickDefaultToolFor(activeHost?.status.hello));
       setLayer(null);
       setProviderLayerOpen(false);
       setLoginJob(null);
       setDetails(false);
       setOrder(null);
     }
-  }, [accountTools, tool]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountTools, tool, activeHost?.status.hello]);
   const activeAgentDisplay = resolveAgentDisplay(tool, hostAgents);
   const activeAgentName = activeAgentDisplay.label;
   const [summaries, setSummaries] = useState<Record<string, ToolAccountsSummary>>({});
@@ -221,7 +238,7 @@ export function AccountManagerModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && !layer && !providerLayerOpen) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !isImeComposing(e) && !layer && !providerLayerOpen) {
         e.preventDefault();
         onClose();
       }
@@ -600,12 +617,13 @@ export function AccountManagerModal({
 
   const switchHost = (nextHostId: string) => {
     if (nextHostId === hostId || busy || loginJob?.running) return;
-    const nextAgents = hosts.find((h) => h.config.id === nextHostId)?.status.hello?.agents;
-    const fromNextHello = (nextAgents ?? []).filter((a) => a.capabilities.authMode !== 'none').map((a) => a.id);
-    const nextTools =
-      fromNextHello.length > 0 ? fromNextHello : offlineBuiltinAgentIds((caps) => caps.authMode !== 'none');
+    const nextHello = hosts.find((h) => h.config.id === nextHostId)?.status.hello;
+    const nextItems = resolveHostAgentCatalog(nextHello, { offlineFallback: true }).filter(
+      (item) => item.category === 'ai' && !item.custom && item.capabilities.authMode !== 'none',
+    );
+    const nextTools = nextItems.map((x) => x.id);
     if (nextTools.length > 0 && !nextTools.includes(tool)) {
-      setTool(nextTools[0]);
+      setTool(pickDefaultToolFor(nextHello));
     }
     hostIdRef.current = nextHostId;
     hostEpochRef.current += 1;
@@ -637,70 +655,136 @@ export function AccountManagerModal({
 
   const isProviderTool = isProviderToolOf(tool);
 
+  const countFor = (k: AgentId): number => {
+    const isProv = isProviderToolOf(k);
+    const s = summaries[k];
+    const helloAgent = hostAgents?.find((a) => a.id === k);
+    const helloCnt = helloAgent?.accountCount ?? activeHost?.status.hello?.tools.find((t) => t.kind === k)?.accountCount ?? 0;
+    return isProv ? (providerCounts[k] ?? helloCnt) : (s ? s.accounts.length : helloCnt);
+  };
+
+  const hostSwitcherButton = canSwitchHost ? (
+    <button
+      type="button"
+      className="acc2-host-btn"
+      disabled={busy || !!loginJob?.running}
+      title={tx('switchHost')}
+      onClick={(e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        openMenu(
+          { clientX: r.left, clientY: r.bottom + 4 },
+          connectedHosts.map((h) => {
+            const hAgents = h.status.hello?.agents;
+            const cnt =
+              hAgents && hAgents.length > 0
+                ? hAgents.reduce((sum, ai) => sum + (ai.capabilities.authMode !== 'none' ? (ai.accountCount ?? 0) : 0), 0)
+                : (h.status.hello?.tools ?? []).reduce(
+                    (sum, ti) => sum + (agentCaps(ti.kind).authMode !== 'none' ? (ti.accountCount ?? 0) : 0),
+                    0,
+                  );
+            return {
+              label: h.config.name,
+              hint: cnt > 0 ? tx('hostAccountCount', { count: cnt }) : undefined,
+              active: h.config.id === hostId,
+              run: () => switchHost(h.config.id),
+            };
+          }),
+        );
+      }}
+    >
+      <span className={`sdot ${activeHost?.status.status === 'connected' ? 'sdot-ok' : 'sdot-idle'}`} />
+      <span className="acc2-host-name truncate">{activeHost?.config.name ?? hostId}</span>
+      <Icon name="down" size={11} />
+    </button>
+  ) : null;
+
+  const curCount = countFor(tool);
+
   return (
     <div className="modal-bg" onMouseDown={() => { if (!layer && !providerLayerOpen) onClose(); }}>
       <div className="modal acc2" role="dialog" onMouseDown={(e) => e.stopPropagation()}>
-        <nav className="acc2-rail" aria-label={tx('toolSelector')}>
-          <div className="acc2-rail-title">{tx('title')}</div>
-          {canSwitchHost && (
-            <button
-              type="button"
-              className="acc2-host-btn"
-              disabled={busy || !!loginJob?.running}
-              title={tx('switchHost')}
-              onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect();
-                openMenu(
-                  { clientX: r.left, clientY: r.bottom + 4 },
-                  connectedHosts.map((h) => {
-                    const hAgents = h.status.hello?.agents;
-                    const cnt =
-                      hAgents && hAgents.length > 0
-                        ? hAgents.reduce((sum, ai) => sum + (ai.capabilities.authMode !== 'none' ? (ai.accountCount ?? 0) : 0), 0)
-                        : (h.status.hello?.tools ?? []).reduce(
-                            (sum, ti) => sum + (agentCaps(ti.kind).authMode !== 'none' ? (ti.accountCount ?? 0) : 0),
-                            0,
-                          );
-                    return {
-                      label: h.config.name,
-                      hint: cnt > 0 ? tx('hostAccountCount', { count: cnt }) : undefined,
-                      active: h.config.id === hostId,
-                      run: () => switchHost(h.config.id),
-                    };
-                  }),
-                );
-              }}
-            >
-              <span className={`sdot ${activeHost?.status.status === 'connected' ? 'sdot-ok' : 'sdot-idle'}`} />
-              <span className="acc2-host-name truncate">{activeHost?.config.name ?? hostId}</span>
-              <Icon name="down" size={11} />
-            </button>
-          )}
-          {accountTools.map((k) => {
+        <AgentRailList
+          className="acc2-rail"
+          role="navigation"
+          ariaLabel={tx('toolSelector')}
+          items={authCatalogItems}
+          selectedId={tool}
+          onSelect={switchTool}
+          revealTargetId={initialTool}
+          isPromoted={(item) => countFor(item.id) > 0}
+          sortPrimary={(a, b) => (countFor(b.id) > 0 ? 1 : 0) - (countFor(a.id) > 0 ? 1 : 0)}
+          primarySectionTitle={tap('configuredAndInstalled')}
+          header={
+            <>
+              <div className="acc2-rail-title">{tx('title')}</div>
+              {hostSwitcherButton}
+            </>
+          }
+          renderItem={(item) => {
+            const k = item.id;
             const isProv = isProviderToolOf(k);
             const s = summaries[k];
-            const helloAgent = hostAgents?.find((a) => a.id === k);
-            const helloCnt = helloAgent?.accountCount ?? activeHost?.status.hello?.tools.find((t) => t.kind === k)?.accountCount ?? 0;
-            const n = isProv ? (providerCounts[k] ?? helloCnt) : (s?.accounts.length ?? 0);
+            const n = countFor(k);
             const dot = isProv ? (n > 0 ? 'ok' : '') : toolDot(s);
-            const disp = resolveAgentDisplay(k, hostAgents);
             return (
-              <button key={k} type="button" className={`acc2-ti ${tool === k ? 'on' : ''}`} onClick={() => switchTool(k)}>
-                <ToolBadge tool={k} size={18} label={disp.label} color={disp.color} />
-                <span className="acc2-ti-name">{disp.label}</span>
+              <button type="button" className={`acc2-ti ${tool === k ? 'on' : ''}`} onClick={() => switchTool(k)}>
+                <ToolBadge tool={k} size={18} label={item.displayName} color={item.color} />
+                <span className="acc2-ti-name">{item.displayName}</span>
+                {!item.available && n > 0 && <span className="acc2-ti-tag">{tap('notInstalledBadge')}</span>}
+                {item.available && isProv && <span className="acc2-ti-tag info">{tap('providerAuthChip')}</span>}
                 <span className="acc2-ti-n">
                   {dot && <span className={`acc-dot ${dot}`} />}
                   {n > 0 ? n : '—'}
                 </span>
               </button>
             );
-          })}
-          <span className="grow" />
-          <button type="button" className="acc2-ti small" onClick={() => setLayer({ k: 'import' })}>
-            <Icon name="upload" size={14} />
-            <span className="acc2-ti-name">{tx('importBundle')}</span>
-          </button>
-        </nav>
+          }}
+          footer={
+            <button type="button" className="acc2-ti small" onClick={() => setLayer({ k: 'import' })}>
+              <Icon name="upload" size={14} />
+              <span className="acc2-ti-name">{tx('importBundle')}</span>
+            </button>
+          }
+          mobileLeading={hostSwitcherButton}
+          mobileSelectedBadge={
+            curCount > 0 ? <span className="arl-mobile-trigger-badge">{curCount}</span> : null
+          }
+          mobileTrailing={
+            !isProviderTool ? (
+              <button
+                type="button"
+                className="arl-mobile-action icon-only"
+                title={tx('importBundle')}
+                aria-label={tx('importBundle')}
+                onClick={() => setLayer({ k: 'import' })}
+              >
+                <Icon name="upload" size={14} />
+              </button>
+            ) : null
+          }
+          mobileSheetTitle={tx('title')}
+          mobileSheetFooterActions={
+            isProviderTool
+              ? [
+                  {
+                    key: 'import-bundle',
+                    label: tx('importBundle'),
+                    icon: 'upload',
+                    run: () => setLayer({ k: 'import' }),
+                  },
+                ]
+              : undefined
+          }
+          renderSheetBadge={(item) => {
+            const n = countFor(item.id);
+            return (
+              <>
+                {!item.available && n > 0 && <span className="ap-badge warn">{tap('notInstalledBadge')}</span>}
+                {n > 0 && <span className="ap-badge muted">{n}</span>}
+              </>
+            );
+          }}
+        />
 
         {isProviderTool ? (
           <ProviderAuthPanel

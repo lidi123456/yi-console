@@ -3,6 +3,7 @@ import { useBack } from '../back';
 import { readClipboard, writeClipboard } from '../clipboard';
 import { getT } from '../i18n';
 import { Icon, ToolBadge } from './Icon';
+import { AgentPickerHost } from './AgentPicker';
 
 const t = getT('overlay');
 
@@ -118,12 +119,12 @@ export function openMenu(e: { clientX: number; clientY: number; preventDefault?:
   bump();
 }
 
-const closeMenu = () => {
+export function closeMenu() {
   if (menu) {
     menu = null;
     bump();
   }
-};
+}
 
 function Dialog({ d }: { d: TextReq | ConfirmReq | ChoiceReq }) {
   const [v, setV] = useState(d.kind === 'text' ? d.value : '');
@@ -153,7 +154,7 @@ function Dialog({ d }: { d: TextReq | ConfirmReq | ChoiceReq }) {
   useEffect(() => {
     // Handle Escape globally in capture phase so modals underneath don't also close when dismissing this dialog
     const key = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || menu) return;
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || menu || document.querySelector('[data-agent-picker]')) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       cancelRef.current();
@@ -314,6 +315,7 @@ export function Overlays() {
     <>
       {dialog && <Dialog key={dialogVersion} d={dialog} />}
       {menu && <ContextMenu m={menu} />}
+      <AgentPickerHost />
     </>
   );
 }

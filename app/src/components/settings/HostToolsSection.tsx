@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { resolveHostAgentCatalog, type AgentCatalogItem } from '../../agentCatalog';
 import { getT, trErr, useLang } from '../../i18n';
 import { isUnknownMethod } from '../../rpcError';
 import {
@@ -29,6 +30,7 @@ import {
 } from '../../types';
 import { openAccountManager } from '../AccountManagerModal';
 import { AcpAgentModal, AcpTestResultPanel, formatArgsInput } from '../AcpAgentModal';
+import { AgentRailList } from '../AgentRailList';
 import { older, semver } from '../HostTools';
 import { Icon, ToolBadge } from '../Icon';
 import { askConfirm } from '../Overlay';
@@ -39,6 +41,7 @@ const tx = getT('hostTools');
 const tv = getT('settingsView');
 const ts = getT('settingsSpace');
 const ta = getT('acpSettings');
+const tap = getT('agentPicker');
 
 function HostOffline({ host }: { host?: HostEntry }) {
   return (
@@ -71,7 +74,52 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   const jobs = useStore((s) => s.toolJobs[hostId]) ?? {};
   const { saved, draft, dirty, saving, setDraft, saveImmediate, commitDraft, discardDraft } = useHostSettings();
 
-  const [selected, setSelected] = useState<AgentId>(() => builtinAiIds[0] ?? 'shell');
+  const acpConfigs = draft?.acpAgents ?? saved?.acpAgents ?? [];
+  const overrideOf = (d: typeof draft, k: AgentId) => d?.agents?.[k] ?? d?.tools[k];
+  // Strictly read `saved` (never `draft`) so typing in path/extraArgs never moves an item across groups mid-edit.
+  const hasSavedOverride = (k: AgentId) => {
+    const ov = overrideOf(saved, k);
+    return !!(ov && (ov.command?.trim() || (ov.extraArgs?.length ?? 0) > 0));
+  };
+
+  const catalog = useMemo(
+    () =>
+      resolveHostAgentCatalog(host?.status.hello, {
+        includeShellOnly: true,
+        offlineFallback: true,
+        draftAcpAgents: acpConfigs,
+      }),
+    [host?.status.hello, acpConfigs],
+  );
+  const builtinItems = useMemo(
+    () => catalog.filter((item) => item.category === 'ai' && !item.custom),
+    [catalog],
+  );
+  const customAcpItems = useMemo(
+    () => catalog.filter((item) => item.category === 'ai' && item.custom),
+    [catalog],
+  );
+  const shellItems = useMemo(
+    () => catalog.filter((item) => item.category === 'workspace' && item.id === 'shell'),
+    [catalog],
+  );
+
+  const defaultSelectedId = useMemo<AgentId>(() => {
+    const primaryBuiltin = builtinItems.find(
+      (item) => item.available || item.accountCount > 0 || hasSavedOverride(item.id),
+    );
+    if (primaryBuiltin) return primaryBuiltin.id;
+    if (customAcpItems[0]) return customAcpItems[0].id;
+    if (shellItems[0]) return shellItems[0].id;
+    return builtinItems[0]?.id ?? builtinAiIds[0] ?? 'shell';
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [builtinItems, customAcpItems, shellItems, builtinAiIds, saved]);
+
+  const [selected, setSelected] = useState<AgentId>(() => defaultSelectedId);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'installed' | 'updates'>('all');
+  const prevHostIdRef = useRef(hostId);
+  const userSelectedRef = useRef(false);
+  const savedAlignedHostRef = useRef<string | null>(null);
   const [acpModal, setAcpModal] = useState<{ mode: 'add' } | { mode: 'edit'; agent: AcpAgentConfig } | null>(null);
   const [acpTesting, setAcpTesting] = useState<string | null>(null);
   const [acpTests, setAcpTests] = useState<Record<string, AcpTestResult>>({});
@@ -80,14 +128,36 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
   const [refreshingModels, setRefreshingModels] = useState<Set<string>>(() => new Set());
   const latestReqRef = useRef(0);
 
+  const selectAgent = (id: AgentId) => {
+    userSelectedRef.current = true;
+    setSelected(id);
+  };
+
   const selectedBuiltin: AgentId | null = selected.startsWith('acp:') ? null : selected;
   const selectedAcpId: string | null = selected.startsWith('acp:') ? selected.slice(4) : null;
-  const acpConfigs = draft?.acpAgents ?? saved?.acpAgents ?? [];
 
   const argsKey = `${hostId}:${selectedBuiltin ?? ''}`;
-  const overrideOf = (d: typeof draft, k: AgentId) => d?.agents?.[k] ?? d?.tools[k];
   const [argsText, setArgsText] = useState(() => (selectedBuiltin ? overrideOf(draft, selectedBuiltin)?.extraArgs ?? [] : []).join(' '));
   const argsKeyRef = useRef<string | null>(draft && selectedBuiltin ? argsKey : null);
+
+  useEffect(() => {
+    if (prevHostIdRef.current !== hostId) {
+      prevHostIdRef.current = hostId;
+      userSelectedRef.current = false;
+      savedAlignedHostRef.current = null;
+      setStatusFilter('all');
+      setSelected(defaultSelectedId);
+    }
+  }, [hostId, defaultSelectedId]);
+
+  useEffect(() => {
+    if (saved && savedAlignedHostRef.current !== hostId) {
+      savedAlignedHostRef.current = hostId;
+      if (!userSelectedRef.current) {
+        setSelected(defaultSelectedId);
+      }
+    }
+  }, [hostId, saved, defaultSelectedId]);
 
   useEffect(() => {
     if (!draft || !selectedBuiltin) {
@@ -103,11 +173,11 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
 
   useEffect(() => {
     if (selectedAcpId && saved && !acpConfigs.some((a) => a.id === selectedAcpId)) {
-      setSelected(builtinAiIds[0] ?? 'shell');
+      setSelected(defaultSelectedId);
     } else if (selectedBuiltin && !railTools.includes(selectedBuiltin)) {
-      setSelected(builtinAiIds[0] ?? 'shell');
+      setSelected(defaultSelectedId);
     }
-  }, [acpConfigs, builtinAiIds, railTools, saved, selectedAcpId, selectedBuiltin]);
+  }, [acpConfigs, defaultSelectedId, railTools, saved, selectedAcpId, selectedBuiltin]);
 
   const loadLatest = async (refresh: boolean) => {
     if (!hostId || !connected) return;
@@ -256,7 +326,7 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
       }),
       { redetect: true },
     );
-    if (removed && selected === `acp:${agent.id}`) setSelected(builtinAiIds[0] ?? 'shell');
+    if (removed && selected === `acp:${agent.id}`) setSelected(defaultSelectedId);
   };
 
   const runAcpTest = async (agent: AcpAgentConfig) => {
@@ -352,121 +422,237 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
       </div>
 
       <div className="ss-studio">
-        <div className="ss-tool-rail" role="tablist" aria-label={ts('navTools')}>
-          {railTools.map((k, idx) => {
+        {(() => {
+          const allCount = builtinItems.length + customAcpItems.length + shellItems.length;
+          const installedCount =
+            builtinItems.filter((x) => x.available).length +
+            customAcpItems.filter((x) => x.available).length +
+            shellItems.filter((x) => x.available).length;
+          const updatesCount = [...builtinItems, ...shellItems].filter((x) => hasNewer(x.id)).length;
+          const filterBuiltin =
+            statusFilter === 'installed'
+              ? builtinItems.filter((x) => x.available)
+              : statusFilter === 'updates'
+                ? builtinItems.filter((x) => hasNewer(x.id))
+                : builtinItems;
+          const filterCustom =
+            statusFilter === 'installed'
+              ? customAcpItems.filter((x) => x.available)
+              : statusFilter === 'updates'
+                ? []
+                : customAcpItems;
+          const filterShell =
+            statusFilter === 'installed'
+              ? shellItems.filter((x) => x.available)
+              : statusFilter === 'updates'
+                ? shellItems.filter((x) => hasNewer(x.id))
+                : shellItems;
+
+          const renderRailItem = (item: AgentCatalogItem) => {
+            if (item.custom) {
+              const slug = item.id.startsWith('acp:') ? item.id.slice(4) : item.id;
+              const cfg = acpConfigs.find((x) => x.id === slug);
+              const info = acpInfos.find((x) => x.id === slug);
+              const active = selected === item.id;
+              const enabled = cfg ? cfg.enabled : item.enabled;
+              return (
+                <div className={`ss-tool-item ${active ? 'active' : ''}`}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className="ss-tool-item-main"
+                    onClick={() => selectAgent(item.id)}
+                  >
+                    <ToolBadge tool="acp" size={22} label={item.displayName} color={item.color} />
+                    <div className="grow min0">
+                      <div className="ss-tool-item-name truncate">
+                        {item.displayName}
+                        {!enabled && <span className="ss-tool-item-tag muted">{ta('disabled')}</span>}
+                      </div>
+                      <div className="ss-tool-item-ver truncate">
+                        {!enabled
+                          ? ta('disabled')
+                          : info?.available || item.available
+                            ? info?.version || item.version || ts('installed')
+                            : ts('notInstalled')}
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              );
+            }
+            const k = item.id;
             const d = infoOf(k);
             const v = semver(d?.version);
             const lat = latest?.[k];
             const upd = hasNewer(k);
             const j = jobs[k];
+            const promotedOvr = !d?.available && hasSavedOverride(k);
             return (
-              <div key={k}>
-                {idx === builtinAiIds.length && <div className="ss-tool-sep" />}
-                <div className={`ss-tool-item ${selected === k ? 'active' : ''}`}>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={selected === k}
-                    className="ss-tool-item-main"
-                    onClick={() => setSelected(k)}
-                  >
-                    <ToolBadge
-                      tool={k}
-                      size={22}
-                      label={resolveAgentDisplay(k, hostAgents).label}
-                      color={resolveAgentDisplay(k, hostAgents).color}
-                    />
-                    <div className="grow min0">
-                      <div className="ss-tool-item-name truncate">{displayNameOf(k)}</div>
-                      <div className="ss-tool-item-ver truncate">
-                        {d?.available ? (
-                          <>
-                            <span>{v ?? d.version ?? ts('installed')}</span>
-                            {upd && lat?.latest && <span className="ss-tool-item-new"> → {lat.latest}</span>}
-                          </>
-                        ) : (
-                          ts('notInstalled')
-                        )}
-                      </div>
-                    </div>
-                  </button>
-                  {j?.running ? (
-                    <span className="ss-tool-upd-busy" aria-label={tx('updating')}>
-                      <span className="spinner" />
-                    </span>
-                  ) : upd && lat?.latest && lat.canUpdate ? (
-                    <button
-                      type="button"
-                      className="ss-tool-upd-btn"
-                      disabled={anyRunning}
-                      title={ts('toolQuickUpdateTitle', { version: lat.latest })}
-                      onClick={() => {
-                        setSelected(k);
-                        void runUpdate(k);
-                      }}
-                    >
-                      <Icon name="arrowUp" size={11} />
-                      <span>{tx('update')}</span>
-                    </button>
-                  ) : upd ? (
-                    <span className="ss-dot ss-dot-info" />
-                  ) : null}
-                </div>
-              </div>
-            );
-          })}
-
-          <div className="ss-tool-sep" />
-          <div className="ss-tool-group-hd">
-            <span className="truncate">{ta('railTitle')}</span>
-            <button
-              type="button"
-              className="icon-btn"
-              title={ta('addTitle')}
-              aria-label={ta('addTitle')}
-              onClick={() => setAcpModal({ mode: 'add' })}
-            >
-              <Icon name="plus" size={13} />
-            </button>
-          </div>
-          {acpConfigs.map((a) => {
-            const info = acpInfos.find((x) => x.id === a.id);
-            const active = selected === `acp:${a.id}`;
-            return (
-              <div key={a.id} className={`ss-tool-item ${active ? 'active' : ''}`}>
+              <div className={`ss-tool-item ${selected === k ? 'active' : ''}`}>
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={active}
+                  aria-selected={selected === k}
                   className="ss-tool-item-main"
-                  onClick={() => setSelected(`acp:${a.id}`)}
+                  onClick={() => selectAgent(k)}
                 >
-                  <ToolBadge tool="acp" size={22} label={a.name} color={a.color} />
+                  <ToolBadge
+                    tool={k}
+                    size={22}
+                    label={item.displayName}
+                    color={item.color}
+                  />
                   <div className="grow min0">
-                    <div className="ss-tool-item-name truncate">{a.name}</div>
+                    <div className="ss-tool-item-name truncate">
+                      {item.displayName}
+                      {promotedOvr && <span className="ss-tool-item-tag">{tap('configuredBadge')}</span>}
+                    </div>
                     <div className="ss-tool-item-ver truncate">
-                      {!a.enabled
-                        ? ta('disabled')
-                        : info?.available
-                          ? info.version || ts('installed')
-                          : ts('notInstalled')}
+                      {d?.available ? (
+                        <>
+                          <span>{v ?? d.version ?? ts('installed')}</span>
+                          {upd && lat?.latest && <span className="ss-tool-item-new"> → {lat.latest}</span>}
+                        </>
+                      ) : (
+                        ts('notInstalled')
+                      )}
                     </div>
                   </div>
                 </button>
+                {j?.running ? (
+                  <span className="ss-tool-upd-busy" aria-label={tx('updating')}>
+                    <span className="spinner" />
+                  </span>
+                ) : upd && lat?.latest && lat.canUpdate ? (
+                  <button
+                    type="button"
+                    className="ss-tool-upd-btn"
+                    disabled={anyRunning}
+                    title={ts('toolQuickUpdateTitle', { version: lat.latest })}
+                    onClick={() => {
+                      selectAgent(k);
+                      void runUpdate(k);
+                    }}
+                  >
+                    <Icon name="arrowUp" size={11} />
+                    <span>{tx('update')}</span>
+                  </button>
+                ) : upd ? (
+                  <span className="ss-dot ss-dot-info" />
+                ) : null}
               </div>
             );
-          })}
-          {acpConfigs.length === 0 && (
-            <button
-              type="button"
-              className="ss-tool-add-empty"
-              onClick={() => setAcpModal({ mode: 'add' })}
-            >
-              <Icon name="plus" size={13} />
-              <span>{ta('addFirst')}</span>
-            </button>
-          )}
-        </div>
+          };
+
+          const mobileSelectedBadge =
+            selectedBuiltin && hasNewer(selectedBuiltin) ? (
+              <span className="arl-mobile-trigger-badge info">{tap('hasUpdateBadge')}</span>
+            ) : curAcp && !curAcp.enabled ? (
+              <span className="arl-mobile-trigger-badge">{ta('disabled')}</span>
+            ) : null;
+
+          return (
+            <AgentRailList
+              className="ss-tool-rail"
+              role="tablist"
+              ariaLabel={ts('navTools')}
+              items={filterBuiltin}
+              selectedId={selected}
+              onSelect={selectAgent}
+              isPromoted={(item) => item.accountCount > 0 || hasSavedOverride(item.id)}
+              renderItem={renderRailItem}
+              filters={[
+                { key: 'all', label: tap('filterAll', { count: allCount }) },
+                { key: 'installed', label: tap('filterInstalled', { count: installedCount }) },
+                { key: 'updates', label: tap('filterUpdates', { count: updatesCount }) },
+              ]}
+              activeFilter={statusFilter}
+              onFilterChange={(f) => setStatusFilter(f as 'all' | 'installed' | 'updates')}
+              hideUninstalledWhenFiltered={statusFilter !== 'all'}
+              extraSections={[
+                {
+                  key: 'custom-acp',
+                  title: ta('railTitle'),
+                  sheetTitle: ta('railTitle'),
+                  separatorBefore: true,
+                  items: filterCustom,
+                  headerAction: (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title={ta('addTitle')}
+                      aria-label={ta('addTitle')}
+                      onClick={() => setAcpModal({ mode: 'add' })}
+                    >
+                      <Icon name="plus" size={13} />
+                    </button>
+                  ),
+                  emptyNode:
+                    statusFilter === 'all' ? (
+                      <button
+                        type="button"
+                        className="ss-tool-add-empty"
+                        onClick={() => setAcpModal({ mode: 'add' })}
+                      >
+                        <Icon name="plus" size={13} />
+                        <span>{ta('addFirst')}</span>
+                      </button>
+                    ) : null,
+                },
+                {
+                  key: 'workspace-shell',
+                  sheetTitle: tap('groupWorkspace'),
+                  separatorBefore: true,
+                  items: filterShell,
+                },
+              ]}
+              mobileSelectedBadge={mobileSelectedBadge}
+              mobileTrailing={
+                <button
+                  type="button"
+                  className="arl-mobile-action"
+                  title={ta('addTitle')}
+                  onClick={() => setAcpModal({ mode: 'add' })}
+                >
+                  <span>{tap('addAcpShort')}</span>
+                </button>
+              }
+              mobileSheetTitle={ts('navTools')}
+              renderSheetSub={(item) => {
+                if (item.custom) {
+                  return !item.enabled
+                    ? ta('disabled')
+                    : item.available
+                      ? item.version || ts('installed')
+                      : ts('notInstalled');
+                }
+                const d = infoOf(item.id);
+                const v = semver(d?.version);
+                const lat = latest?.[item.id];
+                const upd = hasNewer(item.id);
+                return d?.available
+                  ? `${v ?? d.version ?? ts('installed')}${upd && lat?.latest ? ` → ${lat.latest}` : ''}`
+                  : ts('notInstalled');
+              }}
+              renderSheetBadge={(item) => {
+                if (item.custom) {
+                  return !item.enabled ? (
+                    <span className="ap-badge muted">{ta('disabled')}</span>
+                  ) : (
+                    <span className="ap-badge">{tap('acpBadge')}</span>
+                  );
+                }
+                if (hasNewer(item.id)) return <span className="ap-badge">{tap('hasUpdateBadge')}</span>;
+                if (!item.available && hasSavedOverride(item.id)) {
+                  return <span className="ap-badge warn">{tap('configuredBadge')}</span>;
+                }
+                return null;
+              }}
+            />
+          );
+        })()}
 
         <div className="ss-tool-insp">
           {curAcp ? (

@@ -27,11 +27,14 @@ import {
   type HubEvent,
 } from '../types';
 import { shortPath, timeAgo } from '../util';
+import { AgentBadgeStack, AgentFilterStrip } from './AgentFilterStrip';
+import { useNarrowViewport } from './AgentPicker';
 import { ChatView } from './ChatView';
 import { Icon, ToolBadge } from './Icon';
 import { openMenu } from './Overlay';
 
 const t = getT('historyView');
+const tap = getT('agentPicker');
 const PAGE = 100;
 
 interface PreviewState {
@@ -42,6 +45,9 @@ interface PreviewState {
 
 export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
   const [, lang] = useLang();
+  const isMobileVp = useNarrowViewport(760);
+  const isNarrowVp = useNarrowViewport(1024);
+  const maxFilterVisible = isMobileVp ? 2 : isNarrowVp ? 3 : 5;
   const hosts = useStore((s) => s.hosts);
   const liveSessions = useStore((s) => s.sessions[hostId]);
   const hostName = hosts.find((h) => h.config.id === hostId)?.config.name ?? '';
@@ -538,15 +544,25 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
               </span>
             )}
             {pending.length > 0 && (
-              <span className="hi-status-pill sync">
+              <span
+                className="hi-status-pill sync"
+                title={pending.map((tk) => agentLabel(tk)).join(getT('util')('listSep'))}
+              >
                 <span className="spinner mini" />
-                {t('reading')} {pending.map((tk) => agentLabel(tk)).join(getT('util')('listSep'))}…
+                {pending.length > 2
+                  ? tap('scanningCount', { count: pending.length })
+                  : `${t('reading')} ${pending.map((tk) => agentLabel(tk)).join(getT('util')('listSep'))}…`}
               </span>
             )}
             {syncingTools.length > 0 && (
-              <span className="hi-status-pill sync">
+              <span
+                className="hi-status-pill sync"
+                title={syncingTools.map((tk) => agentLabel(tk)).join(getT('util')('listSep'))}
+              >
                 <span className="spinner mini" />
-                {t('bgSyncing', { tools: syncingTools.map((tk) => agentLabel(tk)).join(getT('util')('listSep')) })}
+                {syncingTools.length > 2
+                  ? tap('syncingCount', { count: syncingTools.length })
+                  : t('bgSyncing', { tools: syncingTools.map((tk) => agentLabel(tk)).join(getT('util')('listSep')) })}
               </span>
             )}
             <div className="hi-head-right">
@@ -621,24 +637,27 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
             </button>
           </div>
 
-          {/* Tool Filter Pills */}
+          {/* Tool Filter Strip */}
           <div className="hi-tool-pills">
-            <button type="button" className={`hi-tpill ${tool === '' ? 'active' : ''}`} onClick={() => setTool('')}>
-              <span>{t('all')}</span>
-              <span className="cnt">{totalTabCount ?? ''}</span>
-            </button>
-            {visibleTools.map((tk) => (
-              <button
-                key={tk}
-                type="button"
-                className={`hi-tpill ${tool === tk ? 'active' : ''}`}
-                onClick={() => setTool(tk)}
-              >
-                <ToolBadge tool={tk} size={15} label={agentDisplay(tk).label} color={agentDisplay(tk).color} />
-                <span>{agentLabel(tk)}</span>
-                <span className="cnt">{pending.includes(tk) ? '…' : (counts[tk] ?? 0)}</span>
-              </button>
-            ))}
+            <AgentFilterStrip
+              items={visibleTools.map((tk) => {
+                const disp = agentDisplay(tk);
+                return {
+                  id: tk,
+                  label: disp.label,
+                  color: disp.color,
+                  count: counts[tk] ?? 0,
+                  pending: pending.includes(tk),
+                };
+              })}
+              activeId={tool}
+              onSelect={setTool}
+              allLabel={t('all')}
+              allCount={totalTabCount}
+              maxVisible={maxFilterVisible}
+              freezeOrder={pending.length > 0}
+              keepZeroCountInOverflow
+            />
           </div>
         </div>
 
@@ -670,11 +689,15 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
                           <span className="hi-wt-pill">{t('worktreesMerged', { count: g.worktreeCount })}</span>
                         )}
                         {collapsed && (
-                          <span className="hi-mini-badges">
-                            {g.tools.map((tk) => (
-                              <ToolBadge key={tk} tool={tk} size={15} label={agentDisplay(tk).label} color={agentDisplay(tk).color} />
-                            ))}
-                          </span>
+                          <AgentBadgeStack
+                            className="hi-mini-badges"
+                            max={4}
+                            size={15}
+                            items={g.tools.map((tk) => {
+                              const d = agentDisplay(tk);
+                              return { id: tk, label: d.label, color: d.color };
+                            })}
+                          />
                         )}
                         <div className="hi-proj-right">
                           <span>

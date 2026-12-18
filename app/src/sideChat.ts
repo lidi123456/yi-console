@@ -1,3 +1,4 @@
+import { recordAgentUse } from './agentCatalog';
 import { getComposerSnapshot } from './composerState';
 import { addContextRefToChat, type ContextRefInput } from './contextRefs';
 import { getT } from './i18n';
@@ -152,6 +153,7 @@ export async function startSideChat(opts: {
     ...(sameAgent && parent.accountId ? { accountId: parent.accountId } : {}),
     ...(prompt ? { prompt } : {}),
   });
+  recordAgentUse(targetAgent);
   openFileInPanel(hostId, parent.id, sideTabPath(created.id));
   return created;
 }

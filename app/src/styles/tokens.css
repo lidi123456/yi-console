@@ -125,6 +125,7 @@
   --c-acp: #4f46e5;
   --c-shell: #64748b;
   --c-browser: #0284c7;
+  --c-other: #94a3b8;
   --hm-0: #eef2f7;
   --hm-1: #dbeafe;
   --hm-2: #93c5fd;
@@ -245,6 +246,7 @@
     --df-ruler-rev-med: #f59e0b;
     --df-ruler-rev-low: #60a5fa;
     --code-bg: #0c1017;
+    --c-other: #64748b;
     --hm-0: #1b2230;
     --hm-1: #1e3252;
     --hm-2: #244880;
@@ -352,6 +354,7 @@
   --df-ruler-rev-med: #f59e0b;
   --df-ruler-rev-low: #60a5fa;
   --code-bg: #0c1017;
+  --c-other: #64748b;
   --hm-0: #1b2230;
   --hm-1: #1e3252;
   --hm-2: #244880;

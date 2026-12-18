@@ -758,3 +758,148 @@ export function buildHeatmapGrid(
 
   return { weeks: weeksCount, cells, monthLabels, maxTokens, maxCredits };
 }
+
+export const OTHER_TOOL_KEY = '__other__';
+
+export type UsageMetricKind = 'tokens' | 'credits' | 'cost';
+
+function metricValueOf(u: Usage, metric: UsageMetricKind): number {
+  if (metric === 'cost') return u.costUsd;
+  if (metric === 'credits') return u.credits;
+  return tokensOf(u);
+}
+
+/** Rank tools descending by the active metric (`tokens`/`credits`/`cost`), tie-breaking by tokens, cost, then id. */
+export function rankUsageToolsByMetric(
+  totals: Record<string, Usage> | undefined,
+  metric: UsageMetricKind,
+): string[] {
+  if (!totals) return [];
+  return Object.keys(totals).sort((a, b) => {
+    const ua = totals[a];
+    const ub = totals[b];
+    const diff = metricValueOf(ub, metric) - metricValueOf(ua, metric);
+    if (diff !== 0) return diff;
+    const tokDiff = tokensOf(ub) - tokensOf(ua);
+    if (tokDiff !== 0) return tokDiff;
+    const costDiff = ub.costUsd - ua.costUsd;
+    if (costDiff !== 0) return costDiff;
+    return a.localeCompare(b);
+  });
+}
+
+export interface TopNChartData {
+  topTools: string[];
+  tailTools: string[];
+  totalsByTool: Record<string, number>;
+  tailTotal: number;
+  buckets: Array<{
+    key: string;
+    label: string;
+    rangeText: string;
+    total: number;
+    byTool: Record<string, number>;
+    otherValue: number;
+  }>;
+}
+
+/** Rank chart tools across buckets, keep top N distinct series, and aggregate tail tools under `OTHER_TOOL_KEY`. */
+export function buildTopNChartData(
+  buckets: readonly ChartBucket[],
+  tools: readonly string[],
+  topN = 6,
+): TopNChartData {
+  const uniqueTools: string[] = [];
+  const seen = new Set<string>();
+  const add = (t: string) => {
+    if (!seen.has(t)) {
+      seen.add(t);
+      uniqueTools.push(t);
+    }
+  };
+  for (const t of tools) add(t);
+  for (const bk of buckets) {
+    for (const t of Object.keys(bk.byTool)) add(t);
+  }
+
+  const totalsByTool: Record<string, number> = {};
+  for (const t of uniqueTools) totalsByTool[t] = 0;
+  for (const bk of buckets) {
+    for (const [t, v] of Object.entries(bk.byTool)) {
+      totalsByTool[t] = (totalsByTool[t] ?? 0) + (v || 0);
+    }
+  }
+
+  const orderIndex = new Map(uniqueTools.map((t, idx) => [t, idx]));
+  const ranked = [...uniqueTools].sort((a, b) => {
+    const diff = (totalsByTool[b] ?? 0) - (totalsByTool[a] ?? 0);
+    if (diff !== 0) return diff;
+    return (orderIndex.get(a) ?? 0) - (orderIndex.get(b) ?? 0);
+  });
+
+  const cap = Math.max(0, topN);
+  const topTools = ranked.slice(0, cap);
+  const tailTools = ranked.slice(cap);
+  const tailSet = new Set(tailTools);
+  let tailTotal = 0;
+  for (const t of tailTools) tailTotal += totalsByTool[t] ?? 0;
+
+  const aggregated = buckets.map((bk) => {
+    let otherValue = 0;
+    const byTool: Record<string, number> = {};
+    for (const t of topTools) {
+      const v = bk.byTool[t] ?? 0;
+      if (v > 0) byTool[t] = v;
+    }
+    for (const [t, v] of Object.entries(bk.byTool)) {
+      if (tailSet.has(t) && v > 0) otherValue += v;
+    }
+    if (otherValue > 0) byTool[OTHER_TOOL_KEY] = otherValue;
+    return {
+      key: bk.key,
+      label: bk.label,
+      rangeText: bk.rangeText,
+      total: bk.total,
+      byTool,
+      otherValue,
+    };
+  });
+
+  return {
+    topTools,
+    tailTools,
+    totalsByTool,
+    tailTotal,
+    buckets: aggregated,
+  };
+}
+
+export interface HoverBreakdown {
+  items: Array<{ tool: string; value: number }>;
+  other: { count: number; value: number; tools: Array<{ tool: string; value: number }> } | null;
+}
+
+/** Build a bounded hover breakdown for a single bucket: top N non-zero real tools descending + collapsed Other (+K). */
+export function buildHoverBreakdown(
+  bucket: Pick<ChartBucket, 'byTool'>,
+  tools: readonly string[],
+  maxItems = 6,
+): HoverBreakdown {
+  const keys = new Set<string>(tools);
+  for (const k of Object.keys(bucket.byTool)) keys.add(k);
+  const entries: Array<{ tool: string; value: number }> = [];
+  for (const tool of keys) {
+    const value = bucket.byTool[tool] ?? 0;
+    if (value > 0) entries.push({ tool, value });
+  }
+  entries.sort((a, b) => (b.value !== a.value ? b.value - a.value : a.tool.localeCompare(b.tool)));
+  const cap = Math.max(0, maxItems);
+  const items = entries.slice(0, cap);
+  const rest = entries.slice(cap);
+  if (rest.length === 0) return { items, other: null };
+  const value = rest.reduce((acc, item) => acc + item.value, 0);
+  return {
+    items,
+    other: { count: rest.length, value, tools: rest },
+  };
+}

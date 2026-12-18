@@ -18,6 +18,12 @@ const APP_SRC = path.resolve(__dirname, '../src');
 describe('frontend AI Agent OCP guards', () => {
   test('business components and chat.css contain zero hardcoded agent arrays or tool-specific badge rules', () => {
     const files = [
+      'agentCatalog.ts',
+      'quotaScheduler.ts',
+      'components/AgentPicker.tsx',
+      'components/AgentRailList.tsx',
+      'components/AgentMultiSelect.tsx',
+      'components/AgentFilterStrip.tsx',
       'components/AccountManagerModal.tsx',
       'components/AccountDialogs.tsx',
       'loginDialogState.ts',

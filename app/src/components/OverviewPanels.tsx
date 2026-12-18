@@ -25,8 +25,9 @@ import {
 } from '../stats';
 import { basename, clock, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { isAccountManagerOpen } from './AccountManagerModal';
+import { AgentBadgeStack } from './AgentFilterStrip';
 import type { Item } from './Home';
-import { Icon, ToolBadge } from './Icon';
+import { Icon } from './Icon';
 import { showChanges } from './SessionActions';
 import { QuotaAccordion, quotaToolsFor, useHostQuotas, useQuotaExpandState } from './StatsView';
 import { DateRangePopover, UsageBarChart, UsageHeatmap } from './StatsWidgets';
@@ -199,11 +200,19 @@ export function ProjectPanel({
                 </div>
               )}
               <div className="ov-proj-tools">
-                {p.tools.slice(0, 4).map((k) => {
+                {(() => {
                   const hostHello = hosts.find((h) => h.config.id === p.hostId)?.status.hello;
-                  const disp = resolveAgentDisplay(k, hostHello?.agents, hostHello?.acpAgents);
-                  return <ToolBadge key={k} tool={k} size={16} label={disp.label} color={disp.color} />;
-                })}
+                  return (
+                    <AgentBadgeStack
+                      max={4}
+                      size={16}
+                      items={p.tools.map((k) => {
+                        const disp = resolveAgentDisplay(k, hostHello?.agents, hostHello?.acpAgents);
+                        return { id: k, label: disp.label, color: disp.color };
+                      })}
+                    />
+                  );
+                })()}
               </div>
               <div className="ov-proj-acts" onClick={(e) => e.stopPropagation()}>
                 {!!g?.v?.changed && (
@@ -605,7 +614,7 @@ export function QuotaDialog({
   const quotas = useHostQuotas(host?.config.id);
   const expand = useQuotaExpandState({
     hostId: host?.config.id,
-    tools: quotas.tools,
+    tools: quotas.revealedTools,
     byTool: quotas.byTool,
     defaultExpand: 'withQuota',
   });
@@ -634,7 +643,7 @@ export function QuotaDialog({
             {quotas.lastUpdatedAt && (
               <span className="qd-upd">{ts('updatedAgo', { v: timeAgo(quotas.lastUpdatedAt) })}</span>
             )}
-            {hasTools && quotas.tools.length > 1 && (
+            {hasTools && quotas.revealedTools.length > 1 && (
               <button type="button" className="btn small" onClick={expand.toggleAll}>
                 {expand.allExpanded ? ts('collapseAll') : ts('expandAll')}
               </button>
@@ -688,7 +697,12 @@ export function QuotaDialog({
             <QuotaAccordion
               key={host.config.id}
               hostId={host.config.id}
-              tools={quotas.tools}
+              tools={quotas.revealedTools}
+              primaryTools={quotas.primaryTools}
+              secondaryTools={quotas.secondaryTools}
+              othersExpanded={quotas.othersExpanded}
+              onToggleOthers={quotas.setOthersExpanded}
+              onProbeTool={quotas.probeTool}
               byTool={quotas.byTool}
               defaultExpand="withQuota"
               expand={expand}

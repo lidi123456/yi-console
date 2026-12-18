@@ -1,16 +1,18 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { getAgentMru, queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { canUseNativeBrowser } from '../browserEngine';
 import { getT, useLang } from '../i18n';
-import { sideChatTools } from '../sideChat';
 import { errorToast, useStore } from '../store';
 import { rpc } from '../transport';
-import { resolveAgentDisplay, resolveSessionBadge, type SessionInfo, type ToolKind } from '../types';
+import { resolveSessionBadge, splitAgentId, type AgentId, type SessionInfo } from '../types';
+import { AgentPicker } from './AgentPicker';
 import { Icon, ToolBadge } from './Icon';
 import { NATIVE_WEB } from './NativeWeb';
 import { openMenu } from './Overlay';
 import { SideChatPane } from './SideChatTab';
 
 const t = getT('browserSession');
+const tap = getT('agentPicker');
 
 export function BrowserCopilotDrawer({
   hostId,
@@ -48,14 +50,37 @@ export function BrowserCopilotDrawer({
   const resolvedIdx = activeIdx >= 0 ? activeIdx : copilotChats.length - 1;
   const active = resolvedIdx >= 0 ? copilotChats[resolvedIdx] : null;
   const copilotLabel = (c: SessionInfo, idx: number) => c.title?.trim() || t('copilotDefaultTitle', { n: idx + 1 });
-  const availableTools = sideChatTools(hostId);
+  const availableAgents = useMemo(
+    () =>
+      queryAgentCatalog(resolveHostAgentCatalog(hostHello), {
+        requireAvailable: true,
+        requireEnabled: true,
+        requireStructured: true,
+        requireMcp: true,
+        category: 'ai',
+      }).flat,
+    [hostHello],
+  );
 
-  const createCopilot = async (tool: ToolKind) => {
+  const primaryAgent = useMemo(() => {
+    if (!availableAgents.length) return null;
+    const byId = new Map(availableAgents.map((a) => [a.id, a]));
+    for (const id of getAgentMru()) {
+      const hit = byId.get(id);
+      if (hit) return hit;
+    }
+    return availableAgents[0];
+  }, [availableAgents]);
+
+  const createCopilot = async (agentId: AgentId) => {
     if (creating || !connected) return;
     setCreating(true);
     try {
+      const { tool, acpAgentId } = splitAgentId(agentId);
       const created = await rpc<SessionInfo>(hostId, 'session.create', {
+        agent: agentId,
         tool,
+        ...(acpAgentId ? { acpAgentId } : {}),
         mode: 'structured',
         cwd: info.cwd,
         parentId: sessionId,
@@ -63,6 +88,7 @@ export function BrowserCopilotDrawer({
         browserUse: true,
         permissionMode: 'default',
       });
+      recordAgentUse(agentId);
       onSelectSide(created.id);
     } catch (e) {
       errorToast(e);
@@ -97,7 +123,7 @@ export function BrowserCopilotDrawer({
     );
   }
 
-  if (!availableTools.length && copilotChats.length === 0) {
+  if (!availableAgents.length && copilotChats.length === 0) {
     return (
       <div className="bs-copilot-upgrade">
         <Icon name="bot" size={24} />
@@ -147,35 +173,40 @@ export function BrowserCopilotDrawer({
           </span>
         )}
         <span className="grow" />
-        {availableTools.length > 0 && (
+        {availableAgents.length === 1 && (
           <button
             type="button"
             className="btn small"
             disabled={!connected || creating}
-            onClick={(e) => {
-              if (availableTools.length === 1) {
-                void createCopilot(availableTools[0]);
-                return;
-              }
-              const r = e.currentTarget.getBoundingClientRect();
-              openMenu(
-                { clientX: r.right - 180, clientY: r.bottom + 4 },
-                availableTools.map((tk) => {
-                  const disp = resolveAgentDisplay(tk, hostHello?.agents, hostHello?.acpAgents);
-                  return {
-                    label: disp.label,
-                    tool: tk,
-                    toolLabel: disp.label,
-                    toolColor: disp.color,
-                    run: () => void createCopilot(tk),
-                  };
-                }),
-              );
-            }}
+            onClick={() => void createCopilot(availableAgents[0].id)}
           >
             <Icon name="plus" size={12} />
             <span>{t('newCopilotChat')}</span>
           </button>
+        )}
+        {availableAgents.length > 1 && (
+          <AgentPicker
+            items={availableAgents}
+            align="right"
+            disabled={!connected || creating}
+            footerNote={tap('mcpOnlyFooterHint')}
+            onSelect={(id) => void createCopilot(id)}
+            renderTrigger={({ open, toggle, ref }) => (
+              <button
+                ref={ref}
+                type="button"
+                className={`btn small${open ? ' active' : ''}`}
+                disabled={!connected || creating}
+                aria-expanded={open}
+                aria-haspopup="dialog"
+                onClick={toggle}
+              >
+                <Icon name="plus" size={12} />
+                <span>{t('newCopilotChat')}</span>
+                <Icon name="down" size={10} />
+              </button>
+            )}
+          />
         )}
       </div>
 
@@ -198,23 +229,49 @@ export function BrowserCopilotDrawer({
           </div>
           <div className="bs-copilot-upgrade-title">{t('copilotReadyTitle')}</div>
           <p className="muted small">{t('copilotReadyDesc')}</p>
-          <div className="bs-copilot-tool-btns">
-            {availableTools.map((tk) => {
-              const disp = resolveAgentDisplay(tk, hostHello?.agents, hostHello?.acpAgents);
-              return (
-                <button
-                  key={tk}
-                  type="button"
-                  className="btn small"
+          {primaryAgent && (
+            <div className="bs-copilot-cta-row">
+              <button
+                type="button"
+                className="bs-copilot-cta-main"
+                disabled={!connected || creating}
+                onClick={() => void createCopilot(primaryAgent.id)}
+              >
+                <ToolBadge
+                  tool={primaryAgent.custom ? 'acp' : primaryAgent.id}
+                  size={15}
+                  label={primaryAgent.displayName}
+                  color={primaryAgent.color}
+                />
+                <span className="truncate">{tap('startWithAgent', { name: primaryAgent.displayName })}</span>
+              </button>
+              {availableAgents.length > 1 && (
+                <AgentPicker
+                  items={availableAgents}
+                  value={primaryAgent.id}
+                  align="right"
                   disabled={!connected || creating}
-                  onClick={() => void createCopilot(tk)}
-                >
-                  <ToolBadge tool={tk} size={14} label={disp.label} color={disp.color} />
-                  <span>{disp.label}</span>
-                </button>
-              );
-            })}
-          </div>
+                  footerNote={tap('mcpOnlyFooterHint')}
+                  onSelect={(id) => void createCopilot(id)}
+                  renderTrigger={({ open, toggle, ref }) => (
+                    <button
+                      ref={ref}
+                      type="button"
+                      className="bs-copilot-cta-pick"
+                      disabled={!connected || creating}
+                      aria-expanded={open}
+                      aria-haspopup="dialog"
+                      aria-label={tap('switchAgent')}
+                      title={tap('switchAgent')}
+                      onClick={toggle}
+                    >
+                      <Icon name="down" size={12} />
+                    </button>
+                  )}
+                />
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

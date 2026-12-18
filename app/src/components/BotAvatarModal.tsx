@@ -2,11 +2,11 @@
 // Bot avatar change dialog, hosted globally alongside ConnectAppModalHost.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { getAgentMru, queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { errorToast, getState, notifyModelsUpdated, onModelsUpdated, toast, useStore } from '../store';
 import { rpc } from '../transport';
-import { resolveInitialTool, selectableTools } from '../newSessionTools';
 import { isMobile, lsGet, lsSet } from '../util';
 import {
   OPEN_CREATE_BOT_EVENT,
@@ -24,7 +24,8 @@ import {
   resolveBotAvatarId,
   type BotAvatarId,
 } from '../botAvatars';
-import { resolveAgentDisplay, type ModelOption, type ToolKind } from '../types';
+import { resolveAgentDisplay, type AgentId, type ModelOption } from '../types';
+import { AgentPicker } from './AgentPicker';
 import { Icon } from './Icon';
 import { ModelMenu } from './ModelPicker';
 import { askText, openMenu } from './Overlay';
@@ -40,7 +41,7 @@ interface BotModelPref {
   effort?: string;
 }
 
-function readInitialModelPref(hostId: string, tool: ToolKind): { model: string; effort: string } {
+function readInitialModelPref(hostId: string, tool: AgentId): { model: string; effort: string } {
   const botSaved = lsGet<Record<string, BotModelPref>>(BOT_MODEL_PREFS_KEY, {})[`${hostId}::${tool}`];
   const fallback = lsGet<Record<string, BotModelPref>>('new-session-prefs', {})[tool];
   const pref = botSaved ?? fallback;
@@ -102,12 +103,12 @@ function CreateBotModal({
   onClose,
 }: {
   initialHostId?: string;
-  initialTool?: ToolKind;
+  initialTool?: AgentId;
   onCreate: (opts: {
     hostId: string;
     name: string;
     avatar: BotAvatarId;
-    tool: ToolKind;
+    tool: AgentId;
     model?: string;
     effort?: string;
     onStarted?: () => void;
@@ -144,23 +145,30 @@ function CreateBotModal({
 
   const hostEntry = hosts.find((h) => h.config.id === hostId);
   const hostConnected = hostEntry?.status.status === 'connected';
-  const hostTools = hostConnected ? (hostEntry.status.hello?.tools ?? []) : [];
-  const hostAgents = hostConnected ? hostEntry.status.hello?.agents : undefined;
-  const visibleTools = useMemo(() => selectableTools(hostTools, { isBot: true }).map((x) => x.kind), [hostTools]);
+  const hostHello = hostConnected ? hostEntry.status.hello : undefined;
+  const hostTools = hostHello?.tools ?? [];
+  const hostAgents = hostHello?.agents;
+  const botCandidates = useMemo(
+    () => queryAgentCatalog(resolveHostAgentCatalog(hostHello), { isBot: true }).flat,
+    [hostHello],
+  );
+  const visibleTools = useMemo(() => botCandidates.map((x) => x.id), [botCandidates]);
 
-  const resolveToolForHost = (hid: string, preferred?: ToolKind): ToolKind => {
+  const resolveToolForHost = (hid: string, preferred?: AgentId): AgentId => {
     const h = getState().hosts.find((x) => x.config.id === hid);
-    const tools = h?.status.status === 'connected' ? (h.status.hello?.tools ?? []) : [];
-    const vis = selectableTools(tools, { isBot: true }).map((x) => x.kind);
+    const hello = h?.status.status === 'connected' ? h.status.hello : undefined;
+    const vis = queryAgentCatalog(resolveHostAgentCatalog(hello), { isBot: true }).flat.map((x) => x.id);
     if (preferred && (vis.length === 0 || vis.includes(preferred))) return preferred;
-    return resolveInitialTool({
-      lastTool: lsGet<ToolKind>('last-bot-tool', lsGet<ToolKind>('last-tool', 'claude')),
-      tools,
-      ctx: { isBot: true },
-    });
+    const lastBot = lsGet<AgentId>('last-bot-tool', '');
+    if (lastBot && vis.includes(lastBot)) return lastBot;
+    const mruHit = getAgentMru().find((id) => vis.includes(id));
+    if (mruHit) return mruHit;
+    const lastTool = lsGet<AgentId>('last-tool', '');
+    if (lastTool && vis.includes(lastTool)) return lastTool;
+    return vis[0] ?? (lastBot || lastTool || 'claude');
   };
 
-  const [tool, setTool] = useState<ToolKind>(() => resolveToolForHost(hostId, initialTool));
+  const [tool, setTool] = useState<AgentId>(() => resolveToolForHost(hostId, initialTool));
   const [model, setModel] = useState<string>(() => readInitialModelPref(hostId, tool).model);
   const [effort, setEffort] = useState<string>(() => readInitialModelPref(hostId, tool).effort);
   const [models, setModels] = useState<ModelOption[] | null>(null);
@@ -173,7 +181,7 @@ function CreateBotModal({
   const [avatarTouched, setAvatarTouched] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const loadPrefFor = (hid: string, tk: ToolKind) =>
+  const loadPrefFor = (hid: string, tk: AgentId) =>
     draftModelPrefsRef.current[`${hid}::${tk}`] ?? readInitialModelPref(hid, tk);
 
   // Keep available models synced for the selected (hostId, tool)
@@ -250,7 +258,7 @@ function CreateBotModal({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape' && !busy && !document.querySelector('.dlg-bg, .ctx-menu, [data-model-pane]')) {
+      if (e.key === 'Escape' && !busy && !document.querySelector('.dlg-bg, .ctx-menu, [data-model-pane], [data-agent-picker]')) {
         e.preventDefault();
         onClose();
       }
@@ -259,7 +267,7 @@ function CreateBotModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [busy, onClose]);
 
-  const switchTool = (nextTool: ToolKind) => {
+  const switchTool = (nextTool: AgentId) => {
     if (nextTool === tool) return;
     draftModelPrefsRef.current[`${hostId}::${tool}`] = { model, effort };
     const nextPref = loadPrefFor(hostId, nextTool);
@@ -317,7 +325,10 @@ function CreateBotModal({
           onClose();
         },
       });
-      if (ok && !closedEarly && mountedRef.current) onClose();
+      if (ok) {
+        recordAgentUse(tool);
+        if (!closedEarly && mountedRef.current) onClose();
+      }
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -420,32 +431,27 @@ function CreateBotModal({
               </button>
             )}
             {showToolPicker && (
-              <button
-                type="button"
-                className="bot-av-meta-chip"
+              <AgentPicker
+                items={botCandidates}
+                value={tool}
                 disabled={busy}
-                title={t('tool')}
-                onClick={(e) => {
-                  const r = e.currentTarget.getBoundingClientRect();
-                  openMenu(
-                    { clientX: r.left, clientY: r.bottom + 4 },
-                    visibleTools.map((tk) => {
-                      const disp = resolveAgentDisplay(tk, hostAgents);
-                      return {
-                        label: disp.label,
-                        tool: tk,
-                        toolLabel: disp.label,
-                        toolColor: disp.color,
-                        active: tk === tool,
-                        run: () => switchTool(tk),
-                      };
-                    }),
-                  );
-                }}
-              >
-                <span className="truncate">{resolveAgentDisplay(tool, hostAgents).label}</span>
-                <Icon name="down" size={11} />
-              </button>
+                onSelect={(tk) => switchTool(tk)}
+                renderTrigger={({ open, toggle, ref }) => (
+                  <button
+                    ref={ref}
+                    type="button"
+                    className={`bot-av-meta-chip${open ? ' active' : ''}`}
+                    disabled={busy}
+                    title={t('tool')}
+                    aria-expanded={open}
+                    aria-haspopup="dialog"
+                    onClick={toggle}
+                  >
+                    <span className="truncate">{resolveAgentDisplay(tool, hostAgents).label}</span>
+                    <Icon name="down" size={11} />
+                  </button>
+                )}
+              />
             )}
             {showModelPicker && (
               <ModelMenu
@@ -616,20 +622,20 @@ export function BotAvatarModalHost({
     hostId: string;
     name: string;
     avatar: BotAvatarId;
-    tool: ToolKind;
+    tool: AgentId;
     model?: string;
     effort?: string;
     onStarted?: () => void;
   }) => Promise<boolean>;
 }) {
   useLang();
-  const [createReq, setCreateReq] = useState<{ hostId?: string; tool?: ToolKind; seq: number } | null>(null);
+  const [createReq, setCreateReq] = useState<{ hostId?: string; tool?: AgentId; seq: number } | null>(null);
   const [editReq, setEditReq] = useState<{ hostId: string; botId: string; seq: number; loading: boolean } | null>(null);
   const seqRef = useRef(0);
 
   useEffect(() => {
     const onCreate = (e: Event) => {
-      const d = (e as CustomEvent<{ hostId?: string; tool?: ToolKind }>).detail;
+      const d = (e as CustomEvent<{ hostId?: string; tool?: AgentId }>).detail;
       setEditReq(null);
       setCreateReq({ hostId: d?.hostId ? normSrc(d.hostId) : undefined, tool: d?.tool, seq: ++seqRef.current });
     };

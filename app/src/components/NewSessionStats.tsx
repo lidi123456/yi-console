@@ -17,7 +17,7 @@ import {
   type StatsRangePreset,
 } from '../stats';
 import type { HostEntry } from '../store';
-import { parseUsageToolKey, type AcpAgentInfo, type AgentInfo, type ToolKind } from '../types';
+import { parseUsageToolKey, type AcpAgentInfo, type AgentId, type AgentInfo } from '../types';
 import { lsGet, lsSet, timeAgo } from '../util';
 import { Icon, ToolBadge } from './Icon';
 import { openMenu } from './Overlay';
@@ -44,7 +44,7 @@ export function NewSessionStats({
 }: {
   hosts: HostEntry[];
   currentHostId: string;
-  currentTool?: ToolKind;
+  currentTool?: AgentId;
   collapsed: boolean;
 }) {
   const [, lang] = useLang();
@@ -149,7 +149,10 @@ export function NewSessionStats({
 
   const activeQuotaHost = hosts.find((h) => h.config.id === quotaHostId) ?? hosts[0];
   // Lazy-load quotas only when the Quota tab is actually open and expanded
-  const quotas = useHostQuotas(!collapsed && tab === 'quota' ? activeQuotaHost?.config.id : undefined);
+  const quotas = useHostQuotas(
+    !collapsed && tab === 'quota' ? activeQuotaHost?.config.id : undefined,
+    { currentTool },
+  );
 
   if (collapsed || !hosts.length) return null;
 
@@ -477,7 +480,12 @@ export function NewSessionStats({
           {activeQuotaHost && hasQuotaTools ? (
             <QuotaAccordion
               hostId={activeQuotaHost.config.id}
-              tools={quotas.tools}
+              tools={quotas.revealedTools}
+              primaryTools={quotas.primaryTools}
+              secondaryTools={quotas.secondaryTools}
+              othersExpanded={quotas.othersExpanded}
+              onToggleOthers={quotas.setOthersExpanded}
+              onProbeTool={quotas.probeTool}
               byTool={quotas.byTool}
               currentTool={currentTool}
               defaultExpand="current"

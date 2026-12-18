@@ -15,6 +15,7 @@ import { openMenu } from './components/Overlay';
 
 const th = getT('home');
 const ts = getT('sidebar');
+const tap = getT('agentPicker');
 
 const OPEN_QUOTA_EVENT = 'yi-console:open-quota-dialog';
 
@@ -116,7 +117,7 @@ export function collectAccountStats(connected: readonly HostEntry[]): { total: n
   let total = 0;
   const lines: string[] = [];
   for (const h of connected) {
-    const parts: string[] = [];
+    const entries: Array<{ text: string; hasActive: boolean; count: number }> = [];
     const hAgents = h.status.hello?.agents;
     if (hAgents && hAgents.length > 0) {
       for (const ai of hAgents) {
@@ -124,8 +125,11 @@ export function collectAccountStats(connected: readonly HostEntry[]): { total: n
         const cnt = ai.accountCount ?? 0;
         total += cnt;
         const label = ai.displayName || TOOL_LABEL[ai.id as ToolKind] || ai.id;
-        if (ai.activeAccountLabel) parts.push(`${label}: ${ai.activeAccountLabel}`);
-        else if (cnt > 0) parts.push(`${label} (${cnt})`);
+        if (ai.activeAccountLabel) {
+          entries.push({ text: `${label}: ${ai.activeAccountLabel}`, hasActive: true, count: cnt });
+        } else if (cnt > 0) {
+          entries.push({ text: `${label} (${cnt})`, hasActive: false, count: cnt });
+        }
       }
     } else {
       for (const ti of h.status.hello?.tools ?? []) {
@@ -133,11 +137,21 @@ export function collectAccountStats(connected: readonly HostEntry[]): { total: n
         const cnt = ti.accountCount ?? 0;
         total += cnt;
         const label = TOOL_LABEL[ti.kind] || ti.kind;
-        if (ti.activeAccountLabel) parts.push(`${label}: ${ti.activeAccountLabel}`);
-        else if (cnt > 0) parts.push(`${label} (${cnt})`);
+        if (ti.activeAccountLabel) {
+          entries.push({ text: `${label}: ${ti.activeAccountLabel}`, hasActive: true, count: cnt });
+        } else if (cnt > 0) {
+          entries.push({ text: `${label} (${cnt})`, hasActive: false, count: cnt });
+        }
       }
     }
-    if (parts.length) lines.push(connected.length > 1 ? `${h.config.name} · ${parts.join(' · ')}` : parts.join(' · '));
+    if (entries.length) {
+      entries.sort((a, b) => (b.hasActive ? 1 : 0) - (a.hasActive ? 1 : 0) || b.count - a.count);
+      const shown = entries.slice(0, 4).map((e) => e.text);
+      if (entries.length > 4) {
+        shown.push(tap('moreTooltipCount', { count: entries.length - 4 }));
+      }
+      lines.push(connected.length > 1 ? `${h.config.name} · ${shown.join(' · ')}` : shown.join(' · '));
+    }
   }
   return { total, tip: lines.length ? lines.join('\n') : th('accountsTip') };
 }

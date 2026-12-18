@@ -163,6 +163,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const browserOnly = info?.tool === 'browser';
   // Minimum .session-split width (px) to show main chat + FilePanel side by side; narrower desktop splits open in overlay (full) mode so the sidebar stays open without collapsing the panel.
   const NARROW_SPLIT_OVERLAY_PX = 720;
+  const sideTriggerRef = useRef<HTMLButtonElement>(null);
   const split = useRef<HTMLDivElement>(null);
   // Width of the workspace file panel (drag the left edge) and full screen
   const [panelW, setPanelW] = useState(() => lsGet('file-panel-w', 640));
@@ -856,6 +857,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
           {sideChats.length > 0 && isChatMode && (
             <>
               <button
+                ref={sideTriggerRef}
                 type="button"
                 className={`head-side-btn ${files || sideMenuAnchor ? 'open' : ''}`}
                 aria-expanded={!!sideMenuAnchor}
@@ -880,6 +882,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                   sideChats={sideChats}
                   connected={connected}
                   anchor={sideMenuAnchor}
+                  triggerEl={sideTriggerRef.current}
                   onClose={() => setSideMenuAnchor(null)}
                   onOpenSideChat={(sc) => openFileInPanel(hostId, sessionId, sideTabPath(sc.id))}
                   onCreateSideChat={(agent) => void startSideChat({ hostId, parent: info, agent }).catch(errorToast)}

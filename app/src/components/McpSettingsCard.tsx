@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { useBack } from '../back';
 import { getT } from '../i18n';
-import { resolveAgentDisplay, resolveBuiltinAgentIds, type AgentInfo, type McpServerConfig } from '../types';
+import { isImeComposing } from '../keyboard';
+import { resolveAgentDisplay, type AgentInfo, type McpServerConfig, type ToolInfo } from '../types';
 import { buildMcpSelectionFields, effectiveMcpScopes } from '../mcpScope';
+import { AgentMultiSelect } from './AgentMultiSelect';
 import { Icon } from './Icon';
 import { askConfirm } from './Overlay';
 import { Segmented, Switch } from './settings/primitives';
@@ -14,6 +16,10 @@ const t = getT('mcpSettings');
 export interface McpAcpAgentRef {
   id: string;
   name: string;
+  enabled?: boolean;
+  available?: boolean;
+  color?: string | null;
+  passMcpServers?: boolean;
 }
 
 export const blankMcpServer = (): McpServerConfig => ({
@@ -42,12 +48,14 @@ export function mcpScopeLabel(
 export function McpSettingsCard({
   servers,
   agents,
+  tools,
   acpAgents,
   supportsPerAcp = true,
   onChange,
 }: {
   servers: McpServerConfig[];
   agents?: readonly AgentInfo[];
+  tools?: readonly ToolInfo[];
   acpAgents?: readonly McpAcpAgentRef[];
   supportsPerAcp?: boolean;
   onChange: (servers: McpServerConfig[]) => void;
@@ -96,6 +104,7 @@ export function McpSettingsCard({
         <McpEditorModal
           initial={editing < 0 ? blankMcpServer() : servers[editing]}
           agents={agents}
+          tools={tools}
           acpAgents={acpAgents}
           supportsPerAcp={supportsPerAcp}
           close={() => setEditing(null)}
@@ -113,6 +122,7 @@ export function McpSettingsCard({
 export function McpEditorModal({
   initial,
   agents,
+  tools,
   acpAgents,
   supportsPerAcp = true,
   close,
@@ -120,6 +130,7 @@ export function McpEditorModal({
 }: {
   initial: McpServerConfig;
   agents?: readonly AgentInfo[];
+  tools?: readonly ToolInfo[];
   acpAgents?: readonly McpAcpAgentRef[];
   supportsPerAcp?: boolean;
   close: () => void;
@@ -137,18 +148,6 @@ export function McpEditorModal({
   const [all, setAll] = useState(initialScopes.length === 0);
   const [error, setError] = useState('');
   useBack(true, close);
-
-  const builtinOptions: string[] = resolveBuiltinAgentIds(agents, (caps) => caps.mcp);
-  const scopeOptions: string[] = [...builtinOptions, 'acp'];
-  if (supportsPerAcp && acpAgents) {
-    for (const a of acpAgents) {
-      const id = `acp:${a.id}`;
-      if (!scopeOptions.includes(id)) scopeOptions.push(id);
-    }
-  }
-  for (const s of selectedScopes) {
-    if (!scopeOptions.includes(s)) scopeOptions.push(s);
-  }
 
   const stringMap = (text: string): Record<string, string> => {
     const value = JSON.parse(text);
@@ -186,7 +185,7 @@ export function McpEditorModal({
         aria-label={t('editor')}
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key === 'Escape') close();
+          if (e.key === 'Escape' && !e.defaultPrevented && !isImeComposing(e)) close();
           if (e.key === 'Tab') {
             const fields = Array.from(
               e.currentTarget.querySelectorAll<HTMLElement>(
@@ -266,30 +265,22 @@ export function McpEditorModal({
               <Switch checked={all} onChange={setAll} />
             </div>
             {!all && (
-              <div className="mcp-tool-scopes">
-                {scopeOptions.map((scope) => {
-                  const on = selectedScopes.includes(scope);
-                  return (
-                    <button
-                      key={scope}
-                      type="button"
-                      aria-pressed={on}
-                      className={`ui-chip ${on ? 'active' : ''}`}
-                      onClick={() => {
-                        const nextScopes = on ? selectedScopes.filter((v) => v !== scope) : [...selectedScopes, scope];
-                        setSelectedScopes(nextScopes);
-                        setDraft({
-                          ...draft,
-                          ...buildMcpSelectionFields(false, nextScopes),
-                        });
-                      }}
-                    >
-                      {on && <Icon name="check" size={11} />}
-                      <span>{mcpScopeLabel(scope, acpAgents, agents)}</span>
-                    </button>
-                  );
-                })}
-              </div>
+              <AgentMultiSelect
+                agents={agents}
+                tools={tools}
+                acpAgents={acpAgents}
+                supportsPerAcp={supportsPerAcp}
+                selectedScopes={selectedScopes}
+                allAcpLabel={t('allAcp')}
+                scopeLabel={(scope) => mcpScopeLabel(scope, acpAgents, agents)}
+                onChange={(nextScopes) => {
+                  setSelectedScopes(nextScopes);
+                  setDraft((cur) => ({
+                    ...cur,
+                    ...buildMcpSelectionFields(false, nextScopes),
+                  }));
+                }}
+              />
             )}
           </div>
           {error && (

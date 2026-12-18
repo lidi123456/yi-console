@@ -133,7 +133,7 @@ export function SettingsSidebarPane({ active, attn }: { active: boolean; attn: n
       if (isImeComposing(e)) return;
       const target = e.target as HTMLElement | null;
       const inField = !!target?.closest('input, textarea, select, [contenteditable="true"]');
-      const hasModal = !!document.querySelector('.modal-bg, .ctx-menu, .menu, .palette-scrim, .lightbox');
+      const hasModal = !!document.querySelector('.modal-bg, .ctx-menu, .menu, .palette-scrim, .lightbox, [data-agent-picker]');
       if (e.key === '/' && !inField && !hasModal && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         searchRef.current?.focus();

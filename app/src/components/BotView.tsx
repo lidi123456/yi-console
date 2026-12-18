@@ -1,13 +1,14 @@
 // Bot details page: Needs You (Unified Interactions & Tasks) -> L1 Ingress Rules & Dry-Run Tester
 // -> Action Policy & Owners -> SOPs & Prompt -> Memories & Notes -> Connectors, Routines, Stats & Events.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { requestChatScrollToBottom } from '../chatScrollState';
 import { errorToast, navigate, skey, toast, useStore } from '../store';
-import { selectableTools } from '../newSessionTools';
 import { resolveAgentDisplay, type AgentInfo } from '../types';
+import { AgentPicker } from './AgentPicker';
 import { permLabel } from '../perm';
 import {
   CONNECTORS_CHANGED_EVENT,
@@ -717,11 +718,12 @@ export function BotView({ botId }: { botId: string }) {
   const botCall = useBotCall();
   const list = useBotList(src);
   const hostEntry = useStore((s) => s.hosts.find((h) => h.config.id === src));
-  const hostAgentsList = hostEntry?.status.status === 'connected' ? hostEntry.status.hello?.agents : undefined;
-  const botTools = selectableTools(
-    hostEntry?.status.status === 'connected' ? (hostEntry.status.hello?.tools ?? []) : [],
-    { isBot: true },
-  ).map((item) => item.kind);
+  const hostHello = hostEntry?.status.status === 'connected' ? hostEntry.status.hello : undefined;
+  const hostAgentsList = hostHello?.agents;
+  const botCandidates = useMemo(
+    () => queryAgentCatalog(resolveHostAgentCatalog(hostHello), { isBot: true }).flat,
+    [hostHello],
+  );
   const entry = list?.find((b) => b.config.id === botId);
   const available = list !== null;
   const [row, setRow] = useState<BotRowFull | null>(null);
@@ -1120,38 +1122,34 @@ export function BotView({ botId }: { botId: string }) {
                 {toolLine(c.bot.tool, c.bot.model, c.bot.effort, hostAgentsList)}
                 {c.bot.permissionMode && <span className="muted small"> · {permLabel(c.bot.permissionMode)}</span>}
               </span>
-              {botTools.length > 1 && (
-                <button
-                  type="button"
-                  className="link-btn small"
-                  onClick={(e) => {
-                    const r = e.currentTarget.getBoundingClientRect();
-                    openMenu(
-                      { clientX: r.left, clientY: r.bottom + 4 },
-                      botTools.map((tk) => {
-                        const disp = resolveAgentDisplay(tk, hostAgentsList);
-                        return {
-                          label: disp.label,
-                          tool: tk,
-                          toolLabel: disp.label,
-                          toolColor: disp.color,
-                          active: tk === c.bot.tool,
-                          run: () => {
-                            if (tk === c.bot.tool) return;
-                            void switchBotTool(src, botId, tk, 'bot')
-                              .then((res) => {
-                                setRow((prev) => (prev ? { ...prev, config: res.config, session: res.session ?? prev.session } : prev));
-                                toast(t('botToolSwitched', { tool: disp.label }));
-                              })
-                              .catch(errorToast);
-                          },
-                        };
-                      }),
-                    );
+              {botCandidates.length > 1 && (
+                <AgentPicker
+                  items={botCandidates}
+                  value={c.bot.tool}
+                  onSelect={(tk) => {
+                    if (tk === c.bot.tool) return;
+                    const disp = resolveAgentDisplay(tk, hostAgentsList);
+                    void switchBotTool(src, botId, tk, 'bot')
+                      .then((res) => {
+                        recordAgentUse(tk);
+                        setRow((prev) => (prev ? { ...prev, config: res.config, session: res.session ?? prev.session } : prev));
+                        toast(t('botToolSwitched', { tool: disp.label }));
+                      })
+                      .catch(errorToast);
                   }}
-                >
-                  {t('switchTool')}
-                </button>
+                  renderTrigger={({ open, toggle, ref }) => (
+                    <button
+                      ref={ref}
+                      type="button"
+                      className="link-btn small"
+                      aria-expanded={open}
+                      aria-haspopup="dialog"
+                      onClick={toggle}
+                    >
+                      {t('switchTool')}
+                    </button>
+                  )}
+                />
               )}
             </span>
           </Row>
@@ -1171,38 +1169,34 @@ export function BotView({ botId }: { botId: string }) {
           <Row label={t('tasks')}>
             <span className="row wrap">
               <span>{toolLine(c.task.tool, c.task.model, c.task.effort, hostAgentsList)}</span>
-              {botTools.length > 1 && (
-                <button
-                  type="button"
-                  className="link-btn small"
-                  onClick={(e) => {
-                    const r = e.currentTarget.getBoundingClientRect();
-                    openMenu(
-                      { clientX: r.left, clientY: r.bottom + 4 },
-                      botTools.map((tk) => {
-                        const disp = resolveAgentDisplay(tk, hostAgentsList);
-                        return {
-                          label: disp.label,
-                          tool: tk,
-                          toolLabel: disp.label,
-                          toolColor: disp.color,
-                          active: tk === c.task.tool,
-                          run: () => {
-                            if (tk === c.task.tool) return;
-                            void switchBotTool(src, botId, tk, 'task')
-                              .then((res) => {
-                                setRow((prev) => (prev ? { ...prev, config: res.config } : prev));
-                                toast(t('botToolSwitched', { tool: disp.label }));
-                              })
-                              .catch(errorToast);
-                          },
-                        };
-                      }),
-                    );
+              {botCandidates.length > 1 && (
+                <AgentPicker
+                  items={botCandidates}
+                  value={c.task.tool}
+                  onSelect={(tk) => {
+                    if (tk === c.task.tool) return;
+                    const disp = resolveAgentDisplay(tk, hostAgentsList);
+                    void switchBotTool(src, botId, tk, 'task')
+                      .then((res) => {
+                        recordAgentUse(tk);
+                        setRow((prev) => (prev ? { ...prev, config: res.config } : prev));
+                        toast(t('botToolSwitched', { tool: disp.label }));
+                      })
+                      .catch(errorToast);
                   }}
-                >
-                  {t('switchTool')}
-                </button>
+                  renderTrigger={({ open, toggle, ref }) => (
+                    <button
+                      ref={ref}
+                      type="button"
+                      className="link-btn small"
+                      aria-expanded={open}
+                      aria-haspopup="dialog"
+                      onClick={toggle}
+                    >
+                      {t('switchTool')}
+                    </button>
+                  )}
+                />
               )}
             </span>
             <div className="muted small">

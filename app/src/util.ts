@@ -10,12 +10,13 @@ import {
   parseFenceMeta,
   type EmbedSpec,
 } from './embedMarkdown';
+import { fuzzyScore } from './fuzzy';
 import { getT } from './i18n';
 import { createMathMarkdownExtensions, isClosedMathFence, type MathItem } from './mathMarkdown';
 import { fmtTokens } from './statsCore';
 import type { HubEvent, SessionInfo, SessionStatus, Usage } from './types';
 
-export { fmtTokens, isUnsafeCssStyle, normalizeCssForFilter };
+export { fmtTokens, fuzzyScore, isUnsafeCssStyle, normalizeCssForFilter };
 
 const tx = getT('util');
 
@@ -728,21 +729,4 @@ export function downloadText(name: string, text: string, type = 'text/markdown')
 /** Replace characters not allowed in file names */
 export function safeFileName(s: string): string {
   return (s.replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim() || 'session').slice(0, 60);
-}
-
-/** Matches if the characters appear in order; higher scores rank first; returns -1 on no match */
-export function fuzzyScore(text: string, q: string): number {
-  const t = text.toLowerCase();
-  const query = q.toLowerCase().trim();
-  if (!query) return 0;
-  const i = t.indexOf(query);
-  if (i >= 0) return 1000 - i - t.length / 100;
-  let pos = 0;
-  for (const c of query) {
-    if (c === ' ') continue;
-    pos = t.indexOf(c, pos);
-    if (pos < 0) return -1;
-    pos++;
-  }
-  return 100 - t.length / 100;
 }

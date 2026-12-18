@@ -1,9 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { isImeComposing } from '../keyboard';
 import {
+  buildHoverBreakdown,
+  buildTopNChartData,
   fmtTokens,
   isValidDay,
   quickCustomRange,
@@ -17,6 +19,7 @@ import {
 import { parseUsageToolKey, type AcpAgentInfo, type AgentInfo } from '../types';
 
 const t = getT('statsWidgets');
+const tap = getT('agentPicker');
 
 const QUICK_KINDS: { id: QuickCustomKind; key: 'quickThisWeek' | 'quickLastWeek' | 'quickThisMonth' | 'quickLastMonth' | 'quickLast90' }[] = [
   { id: 'thisWeek', key: 'quickThisWeek' },
@@ -302,7 +305,7 @@ export function UsageBarChart({
   acpAgents?: readonly AcpAgentInfo[];
   agents?: readonly AgentInfo[];
 }) {
-  useLang();
+  const [, lang] = useLang();
   const [hover, setHover] = useState<string | null>(null);
   const W = compact ? 420 : 640;
   const H = compact ? 100 : 180;
@@ -314,7 +317,20 @@ export function UsageBarChart({
   const fmt = (v: number) =>
     metric === 'tokens' ? fmtTokens(v) : metric === 'credits' ? t('creditsVal', { v: v.toFixed(2) }) : `$${v.toFixed(2)}`;
 
+  const topData = useMemo(() => buildTopNChartData(buckets, tools, 6), [buckets, tools]);
   const hovered = hover ? buckets.find((b) => b.key === hover) : null;
+  const hoverBreakdown = useMemo(
+    () => (hovered ? buildHoverBreakdown(hovered, tools, 6) : null),
+    [hovered, tools],
+  );
+  const tailTooltip = useMemo(
+    () =>
+      topData.tailTools
+        .map((tool) => `${parseUsageToolKey(tool, acpAgents, agents).label}: ${fmt(topData.totalsByTool[tool] ?? 0)}`)
+        .join('\n'),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [topData.tailTools, topData.totalsByTool, acpAgents, agents, metric, lang],
+  );
 
   return (
     <div>
@@ -322,9 +338,9 @@ export function UsageBarChart({
         {[0.25, 0.5, 0.75, 1].map((f) => (
           <line key={f} x1={0} x2={W} y1={H - H * f} y2={H - H * f} className="grid" />
         ))}
-        {buckets.map((bk, i) => {
+        {topData.buckets.map((bk, i) => {
           let y = H;
-          const segs = tools.map((tool) => {
+          const segs = topData.topTools.map((tool) => {
             const v = bk.byTool[tool] ?? 0;
             const h = (v / max) * (H - 6);
             y -= h;
@@ -340,11 +356,28 @@ export function UsageBarChart({
               />
             ) : null;
           });
+          let otherRect = null;
+          if (bk.otherValue > 0) {
+            const h = (bk.otherValue / max) * (H - 6);
+            y -= h;
+            otherRect = (
+              <rect
+                key="__other__"
+                x={i * bw + bw * barGap}
+                y={y}
+                width={Math.max(bw * (1 - barGap * 2), 1)}
+                height={Math.max(h - 1, 0.8)}
+                fill="var(--c-other)"
+                rx={bw > 8 ? 1.5 : 0.75}
+              />
+            );
+          }
           const showLabel = i === 0 || i === count - 1 || ((count - 1 - i) % labelEvery === 0 && i > 0);
           return (
             <g key={bk.key} onMouseEnter={() => setHover(bk.key)} onMouseLeave={() => setHover(null)}>
               <rect x={i * bw} y={0} width={bw} height={H} fill="transparent" />
               {segs}
+              {otherRect}
               {showLabel && (
                 <text
                   x={i === 0 ? 0 : i === count - 1 ? (i + 1) * bw : i * bw + bw / 2}
@@ -360,25 +393,42 @@ export function UsageBarChart({
         })}
       </svg>
       <div className="chart-foot small">
-        {hovered ? (
+        {hovered && hoverBreakdown ? (
           <>
             <b>{t('chartHover', { range: hovered.rangeText, total: fmt(hovered.total) })}</b>
-            {tools
-              .filter((tool) => (hovered.byTool[tool] ?? 0) > 0)
-              .map((tool) => (
-                <span key={tool} className="legend">
-                  <i style={{ background: usageToolColor(tool, acpAgents, agents) }} />
-                  {parseUsageToolKey(tool, acpAgents, agents).label} {fmt(hovered.byTool[tool] ?? 0)}
-                </span>
-              ))}
+            {hoverBreakdown.items.map(({ tool, value }) => (
+              <span key={tool} className="legend">
+                <i style={{ background: usageToolColor(tool, acpAgents, agents) }} />
+                {parseUsageToolKey(tool, acpAgents, agents).label} {fmt(value)}
+              </span>
+            ))}
+            {hoverBreakdown.other && (
+              <span
+                className="legend chart-legend-other"
+                title={hoverBreakdown.other.tools
+                  .map(({ tool, value }) => `${parseUsageToolKey(tool, acpAgents, agents).label}: ${fmt(value)}`)
+                  .join('\n')}
+              >
+                <i style={{ background: 'var(--c-other)' }} />
+                {tap('otherToolsCount', { count: hoverBreakdown.other.count })} {fmt(hoverBreakdown.other.value)}
+              </span>
+            )}
           </>
         ) : (
-          tools.map((tool) => (
-            <span key={tool} className="legend">
-              <i style={{ background: usageToolColor(tool, acpAgents, agents) }} />
-              {parseUsageToolKey(tool, acpAgents, agents).label}
-            </span>
-          ))
+          <>
+            {topData.topTools.map((tool) => (
+              <span key={tool} className="legend">
+                <i style={{ background: usageToolColor(tool, acpAgents, agents) }} />
+                {parseUsageToolKey(tool, acpAgents, agents).label}
+              </span>
+            ))}
+            {topData.tailTools.length > 0 && (
+              <span className="legend chart-legend-other" title={tailTooltip}>
+                <i style={{ background: 'var(--c-other)' }} />
+                {tap('otherToolsCount', { count: topData.tailTools.length })}
+              </span>
+            )}
+          </>
         )}
       </div>
     </div>

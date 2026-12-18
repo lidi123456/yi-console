@@ -4,6 +4,7 @@
 // and live toggle between Confirm-Diff review mode (default) and Direct-Write + 1-click Undo mode.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { getAgentMru, queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../../agentCatalog';
 import { useBack } from '../../back';
 import { mapHost, unmapHost } from '../../bots';
 import { extractNoteImageRefs, serializeContextMessage, type ContextRefInput } from '../../contextRefs';
@@ -18,7 +19,7 @@ import {
   type PendingWrite,
 } from '../../notes';
 import { permModes } from '../../perm';
-import { defaultSidePerm, deriveSideTitle, sideChatTools } from '../../sideChat';
+import { defaultSidePerm, deriveSideTitle } from '../../sideChat';
 import {
   agentCapsOf,
   errorToast,
@@ -43,12 +44,13 @@ import {
   resolveAgentDisplay,
   resolveSessionBadge,
   sessionAgentId,
+  splitAgentId,
+  type AgentId,
   type ModelConfigOption,
   type ModelOption,
   type QuestionAnswer,
   type SessionInfo,
   type ToolAccountsSummary,
-  type ToolKind,
 } from '../../types';
 import { lsGet, lsSet } from '../../util';
 import { extractDroppedEntries, hasExternalFiles, resolveDroppedLocalPaths, supportsLocalDropPaths } from '../../dropFiles';
@@ -56,6 +58,7 @@ import { computeCaretInsertion } from '../../composerFocus';
 import { useComposerFocusGuard, useImeInsertQueue } from '../useComposerFocusGuard';
 import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../../agentAuthMenu';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from '../AgentAuthMenu';
+import { AgentPicker } from '../AgentPicker';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from '../ChatView';
 import { BgTasks } from '../BgTasks';
 import { Composer, refOf, startReeditToComposer } from '../Composer';
@@ -73,6 +76,7 @@ import type { NoteSelectionContext } from './NoteEditor';
 
 const t = getT('notes');
 const txNs = getT('newSession');
+const tap = getT('agentPicker');
 const txSv = getT('sessionView');
 
 export type NoteCopilotPolicy = 'confirm' | 'direct';
@@ -173,17 +177,42 @@ export function NoteAiSidePane({
   }, [connectedHosts, sessionsByHost, detail.meta.project]);
 
   const [pickedHostId, setPickedHostId] = useState<string>('');
-  const [pickedTool, setPickedTool] = useState<ToolKind | ''>('');
+  const [pickedTool, setPickedTool] = useState<AgentId | ''>('');
   const [pickedCwd, setPickedCwd] = useState<string>('');
   const [activeRef, setActiveRef] = useState<{ hostId: string; sessionId: string } | null>(null);
 
   const hostId = pickedHostId && connectedHosts.some((h) => h.config.id === pickedHostId)
     ? pickedHostId
     : defaultTarget.hostId;
-  const availableTools = useMemo(() => (hostId ? sideChatTools(hostId) : []), [hostId, hosts]);
-  const tool: ToolKind | '' = pickedTool && availableTools.includes(pickedTool)
-    ? pickedTool
-    : (availableTools.includes(lsGet<ToolKind>('last-tool', 'claude')) ? lsGet<ToolKind>('last-tool', 'claude') : availableTools[0] ?? '');
+  const targetHostHello = useMemo(
+    () => (hostId ? hosts.find((h) => h.config.id === hostId)?.status.hello : undefined),
+    [hostId, hosts],
+  );
+  const availableAgents = useMemo(
+    () =>
+      hostId
+        ? queryAgentCatalog(resolveHostAgentCatalog(targetHostHello), {
+            requireAvailable: true,
+            requireEnabled: true,
+            requireStructured: true,
+            requireMcp: true,
+            category: 'ai',
+          }).flat
+        : [],
+    [hostId, targetHostHello],
+  );
+  const tool: AgentId | '' = useMemo(() => {
+    if (!availableAgents.length) return '';
+    const availableIds = new Set(availableAgents.map((a) => a.id));
+    if (pickedTool && availableIds.has(pickedTool)) return pickedTool;
+    const mruHit = getAgentMru().find((id) => availableIds.has(id));
+    if (mruHit) return mruHit;
+    const last = lsGet<string>('last-tool', '');
+    const lastAcp = lsGet<string>('last-acp-agent-id', '');
+    const legacyId = last === 'acp' && lastAcp ? `acp:${lastAcp}` : last;
+    if (legacyId && availableIds.has(legacyId)) return legacyId;
+    return availableAgents[0]?.id ?? '';
+  }, [availableAgents, pickedTool]);
   const cwd = pickedCwd || defaultTarget.cwd;
 
   // Pre-session & live session AI tool configuration: approval mode, model/effort, Cursor config, and account
@@ -312,7 +341,7 @@ export function NoteAiSidePane({
   const effectiveAgentsList = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.agents : undefined));
   const effectiveAcpAgents = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.acpAgents : undefined));
   const effectiveToolsList = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.tools : undefined));
-  const effectiveTool: ToolKind | '' = activeInfo ? ((sessionAgentId(activeInfo) ?? activeInfo.tool) as ToolKind) : tool;
+  const effectiveTool: AgentId | '' = activeInfo ? (sessionAgentId(activeInfo) ?? activeInfo.tool) : tool;
   const authCtxRef = useRef({
     mounted: true,
     hostId: effectiveHostId,
@@ -402,7 +431,13 @@ export function NoteAiSidePane({
     }
     if (activeInfo || !hostId || !tool || !connected) return;
     let alive = true;
-    rpc<ModelOption[]>(hostId, 'agents.models', { agent: tool, tool, accountId: modelAccount })
+    const { tool: legacyTool, acpAgentId } = splitAgentId(tool);
+    rpc<ModelOption[]>(hostId, 'agents.models', {
+      agent: tool,
+      tool: legacyTool,
+      ...(acpAgentId ? { acpAgentId } : {}),
+      accountId: modelAccount,
+    })
       .then((m) => alive && setModels(m))
       .catch(() => alive && setModels([]));
     return () => {
@@ -416,11 +451,13 @@ export function NoteAiSidePane({
   const cursorModel = !activeInfo && effectiveCaps.modelConfig && connected ? model : '';
   useEffect(() => {
     setCfgOptions(null);
-    if (!hostId || !cursorModel) return;
+    if (!hostId || !cursorModel || !tool) return;
     let alive = true;
+    const { tool: legacyTool, acpAgentId } = splitAgentId(tool);
     rpc<ModelConfigOption[]>(hostId, 'agents.modelConfig', {
       agent: tool,
-      tool,
+      tool: legacyTool,
+      ...(acpAgentId ? { acpAgentId } : {}),
       model: cursorModel,
       cwd: cwdRef.current.trim(),
       accountId: accountId || undefined,
@@ -563,13 +600,15 @@ export function NoteAiSidePane({
       const targetAgents = hostAgents(targetHost);
       const mcpSpec = agentCapsOf(targetHost, tool).mcp ? getNotesClientMcpSpec() : null;
       const fullPrompt = formatPromptWithSelection(clean);
+      const { tool: legacyTool, acpAgentId } = splitAgentId(tool);
       const created = await rpc<SessionInfo>(targetHost, 'session.create', {
         agent: tool,
-        tool,
+        tool: legacyTool,
+        ...(acpAgentId ? { acpAgentId } : {}),
         mode: 'structured',
         cwd,
         sideChat: true,
-        accountId: accountId || undefined,
+        accountId: !acpAgentId && accountId ? accountId : undefined,
         permissionMode: permModes(tool, 'structured', targetAgents).some((m) => m[0] === perm)
           ? perm
           : defaultSidePerm(tool, targetAgents),
@@ -580,6 +619,7 @@ export function NoteAiSidePane({
         appendSystemPrompt: buildCopilotSystemPrompt(detail, policy),
         title: deriveSideTitle(`Notes · ${originTitle}`),
       });
+      recordAgentUse(tool);
       const desktopHost = targetSrc ? unmapHost(targetSrc, targetHost) ?? targetHost : targetHost;
       await notesCall(
         'notes.sessionPolicy.set',
@@ -678,7 +718,7 @@ export function NoteAiSidePane({
     : tool
       ? (() => {
           const d = resolveAgentDisplay(tool, effectiveAgentsList, effectiveAcpAgents);
-          return { tool, label: d.label, color: d.color };
+          return { tool: splitAgentId(tool).tool, label: d.label, color: d.color };
         })()
       : null;
   const activeToolLabel = activeBadge?.label || (activeInfo ? activeInfo.tool : tool || t('aiSideNoTool'));
@@ -735,31 +775,28 @@ export function NoteAiSidePane({
 
       {/* Compact Tool / Account / Project Directory / Policy Chips */}
       <div className="nai-subbar">
-        <button
-          type="button"
-          className="nai-chip"
-          disabled={!!activeInfo || availableTools.length === 0}
-          onClick={(e) => {
-            openMenu(
-              e,
-              availableTools.map((tk) => {
-                const disp = resolveAgentDisplay(tk, effectiveAgentsList, effectiveAcpAgents);
-                return {
-                  label: disp.label,
-                  tool: tk,
-                  toolLabel: disp.label,
-                  toolColor: disp.color,
-                  active: tk === tool,
-                  run: () => setPickedTool(tk),
-                };
-              }),
-            );
-          }}
-        >
-          {activeBadge ? <ToolBadge tool={activeBadge.tool} size={12} label={activeBadge.label} color={activeBadge.color} /> : null}
-          <span className="truncate">{activeToolLabel}</span>
-          {!activeInfo && availableTools.length > 1 && <Icon name="down" size={10} />}
-        </button>
+        <AgentPicker
+          items={availableAgents}
+          value={tool}
+          disabled={!!activeInfo || availableAgents.length === 0}
+          footerNote={tap('mcpOnlyFooterHint')}
+          onSelect={(tk) => setPickedTool(tk)}
+          renderTrigger={({ open, toggle, ref }) => (
+            <button
+              ref={ref}
+              type="button"
+              className={`nai-chip${open ? ' active' : ''}`}
+              disabled={!!activeInfo || availableAgents.length === 0}
+              aria-expanded={open}
+              aria-haspopup="dialog"
+              onClick={toggle}
+            >
+              {activeBadge ? <ToolBadge tool={activeBadge.tool} size={12} label={activeBadge.label} color={activeBadge.color} /> : null}
+              <span className="truncate">{activeToolLabel}</span>
+              {!activeInfo && availableAgents.length > 1 && <Icon name="down" size={10} />}
+            </button>
+          )}
+        />
 
         {canPickAccount && effectiveTool && (
           <button
@@ -772,10 +809,11 @@ export function NoteAiSidePane({
               const snapHost = effectiveHostId;
               const snapAgent = effectiveTool;
               const snapSessionId = activeInfo?.id ?? null;
+              const legacyTool = activeInfo ? activeInfo.tool : splitAgentId(snapAgent).tool;
               void openAgentAuthMenu({
                 hostId: snapHost,
                 agentId: snapAgent,
-                legacyTool: (activeInfo?.tool ?? effectiveTool) as ToolKind,
+                legacyTool,
                 caps: effectiveCaps,
                 anchor: { clientX: r.left, clientY: r.bottom + 4 },
                 session: activeInfo,
@@ -799,7 +837,7 @@ export function NoteAiSidePane({
                 agents: effectiveAgentsList,
                 tools: effectiveToolsList,
                 agentId: effectiveTool,
-                legacyTool: (activeInfo?.tool ?? effectiveTool) as ToolKind,
+                legacyTool: activeInfo ? activeInfo.tool : splitAgentId(effectiveTool).tool,
                 sessionAccountLabel: activeInfo?.accountLabel,
                 selectedAccountLabel: activeInfo
                   ? accountSummary?.accounts.find((a) => a.id === activeInfo.accountId)?.label

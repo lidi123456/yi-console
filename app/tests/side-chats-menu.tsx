@@ -1,9 +1,10 @@
 // Browser E2E fixture mounting real SideChatsMenu against reactive store state and stubbed session.delete RPC.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
 import { handleBack } from '../src/back';
 import { Icon, ToolBadge } from '../src/components/Icon';
+import { Overlays } from '../src/components/Overlay';
 import { SideChatsMenu } from '../src/components/SideChatTab';
 import { getT, setLangPref, useLang } from '../src/i18n';
 import { getActiveReviewId, setActiveReviewId } from '../src/reviewState';
@@ -187,6 +188,7 @@ function Fixture() {
   const parent = sessions.find((s) => s.id === 'main-1');
   const sideChats = sessions.filter((s) => s.parentId === 'main-1' && (s.sideChat || !!s.review));
   const [anchor, setAnchor] = useState<{ right: number; bottom: number } | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (sideChats.length === 0) setAnchor(null);
@@ -211,6 +213,7 @@ function Fixture() {
             {sideChats.length > 0 && (
               <>
                 <button
+                  ref={triggerRef}
                   type="button"
                   className={`head-side-btn ${anchor ? 'open' : ''}`}
                   aria-expanded={!!anchor}
@@ -234,6 +237,7 @@ function Fixture() {
                     sideChats={sideChats}
                     connected
                     anchor={anchor}
+                    triggerEl={triggerRef.current}
                     onClose={() => setAnchor(null)}
                     onOpenSideChat={(sc) => openedTabs.push(sc.id)}
                     onCreateSideChat={(tool) => createdTools.push(tool)}
@@ -244,6 +248,7 @@ function Fixture() {
           </div>
         </header>
       </main>
+      <Overlays />
     </div>
   );
 }
