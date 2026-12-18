@@ -11,6 +11,7 @@ import {
   partitionExistingWorktrees,
   type WorktreeChoice,
 } from '../worktreePickerModel';
+import { measureWorktreePopoverLayout, type WorktreePopoverSide } from '../worktreePopoverPos';
 import type { BranchEntry, WorktreeEntry } from './GitOpsDialogs';
 import { Icon } from './Icon';
 
@@ -21,6 +22,26 @@ type PickerTab = 'new' | 'existing';
 type SelectableItem =
   | { kind: 'branch'; key: string; name: string }
   | { kind: 'existing'; key: string; entry: WorktreeEntry; label: string };
+
+function readViewport(): { width: number; height: number } | null {
+  if (typeof window === 'undefined') return null;
+  return { width: window.innerWidth, height: window.innerHeight };
+}
+
+function isSamePopoverStyle(a: CSSProperties | null, b: CSSProperties): boolean {
+  if (!a) return false;
+  const aEmpty = Object.keys(a).length === 0;
+  const bEmpty = Object.keys(b).length === 0;
+  if (aEmpty || bEmpty) return aEmpty && bEmpty;
+  return (
+    a.left === b.left &&
+    a.top === b.top &&
+    a.bottom === b.bottom &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.maxHeight === b.maxHeight
+  );
+}
 
 /**
  * Proposal A Worktree selector popover for NewSession and Overview QuickStart:
@@ -71,13 +92,20 @@ export function WorktreePopover({
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const navMode = useRef<'key' | 'mouse'>('key');
+  const lockedSideRef = useRef<WorktreePopoverSide | null>(null);
+  const prevAnchorRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const [tab, setTab] = useState<PickerTab>(() => (choice.kind === 'existing' ? 'existing' : 'new'));
   const [q, setQ] = useState('');
   const [tempOpen, setTempOpen] = useState(false);
   const [mergedOpen, setMergedOpen] = useState(false);
   const [sel, setSel] = useState(-1);
-  const [pos, setPos] = useState<CSSProperties | null>(null);
+  // Pure Render 1 layout initialization (never mutates refs during render).
+  const [pos, setPos] = useState<CSSProperties | null>(
+    () => measureWorktreePopoverLayout(anchor, readViewport(), null).style,
+  );
   const committedCustom = choice.kind === 'new' ? (choice.branch ?? '') : '';
   const [customBranch, setCustomBranch] = useState(committedCustom);
 
@@ -90,9 +118,9 @@ export function WorktreePopover({
   }, [tab, onOpenTab]);
 
   useEffect(() => {
-    if (!isMobile()) {
-      requestAnimationFrame(() => searchRef.current?.focus());
-    }
+    if (isMobile()) return;
+    const raf = requestAnimationFrame(() => searchRef.current?.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(raf);
   }, []);
 
   useEffect(() => {
@@ -100,55 +128,49 @@ export function WorktreePopover({
       if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      onClose();
+      onCloseRef.current();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  }, []);
 
   useLayoutEffect(() => {
+    if (prevAnchorRef.current !== anchor) {
+      prevAnchorRef.current = anchor;
+      lockedSideRef.current = null;
+    }
     const place = () => {
-      if (window.innerWidth <= 760) {
-        setPos((old) => (old && Object.keys(old).length === 0 ? old : {}));
-        return;
-      }
-      const ar = anchor.getBoundingClientRect();
-      const width = Math.min(348, window.innerWidth - 16);
-      const left = Math.max(8, Math.min(ar.left, window.innerWidth - width - 8));
-      const availAbove = ar.top - 12;
-      const availBelow = window.innerHeight - ar.bottom - 12;
-      const placeAbove = availAbove >= 320 || availAbove >= availBelow;
-      const next: CSSProperties = placeAbove
-        ? {
-            left,
-            bottom: Math.max(8, window.innerHeight - ar.top + 6),
-            width,
-            maxHeight: Math.max(220, Math.min(400, availAbove)),
-          }
-        : {
-            left,
-            top: ar.bottom + 6,
-            width,
-            maxHeight: Math.max(220, Math.min(400, availBelow)),
-          };
-      setPos((old) =>
-        old &&
-        old.left === next.left &&
-        old.top === next.top &&
-        old.bottom === next.bottom &&
-        old.width === next.width &&
-        old.maxHeight === next.maxHeight
-          ? old
-          : next,
-      );
+      const measured = measureWorktreePopoverLayout(anchor, readViewport(), lockedSideRef.current);
+      if (!measured.style) return;
+      lockedSideRef.current = measured.side;
+      const next = measured.style;
+      setPos((old) => (isSamePopoverStyle(old, next) ? old : next));
     };
     place();
+
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(place) : null;
-    ro?.observe(anchor);
+    if (ro) {
+      const targets = new Set<Element>([anchor]);
+      if (anchor.parentElement) targets.add(anchor.parentElement);
+      for (const sel of ['.ns-chips', '.ns-center', '.page.ns-page', '.main', '.app-body']) {
+        const ancestor = anchor.closest(sel);
+        if (ancestor) targets.add(ancestor);
+      }
+      for (const el of targets) ro.observe(el);
+    }
+
+    const onScroll = (e: Event) => {
+      const t = e.target;
+      if (t === document || t === window || (t instanceof Node && t.contains(anchor))) {
+        place();
+      }
+    };
     window.addEventListener('resize', place);
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true });
     return () => {
       ro?.disconnect();
       window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [anchor]);
 
@@ -199,11 +221,31 @@ export function WorktreePopover({
   useEffect(() => {
     navMode.current = 'key';
     setSel(term && selectable.length > 0 ? 0 : -1);
-  }, [term, tab, selectable.length]);
+    // Reset only on search query or tab switch; async item updates reconcile below without clearing mouse hover.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [term, tab]);
+
+  useEffect(() => {
+    setSel((cur) => {
+      if (selectable.length === 0) return -1;
+      if (cur >= selectable.length) return selectable.length - 1;
+      if (term && cur < 0) return 0;
+      return cur;
+    });
+  }, [selectable.length, term]);
 
   useEffect(() => {
     if (sel < 0 || navMode.current !== 'key') return;
-    listRef.current?.querySelector(`[data-wt-idx="${sel}"]`)?.scrollIntoView({ block: 'nearest' });
+    const list = listRef.current;
+    const item = list?.querySelector<HTMLElement>(`[data-wt-idx="${sel}"]`);
+    if (!list || !item) return;
+    const lr = list.getBoundingClientRect();
+    const ir = item.getBoundingClientRect();
+    if (ir.top < lr.top) {
+      list.scrollTop -= lr.top - ir.top;
+    } else if (ir.bottom > lr.bottom) {
+      list.scrollTop += ir.bottom - lr.bottom;
+    }
   }, [sel]);
 
   const indexOfKey = (key: string) => selectable.findIndex((item) => item.key === key);
@@ -244,6 +286,13 @@ export function WorktreePopover({
 
   const dirtyCustom = customBranch.trim() !== committedCustom;
   const formatBranchLabel = (name: string) => (name === 'HEAD' && detachedHead && detachedSha ? `HEAD@${detachedSha}` : name);
+  const hasLoadedBranches = branches.length > 0;
+  const showInlineBranchesLoading = branchesLoading && !hasLoadedBranches;
+  const showHeaderBranchesSpinner = branchesLoading && hasLoadedBranches;
+  const needsInitialDetails = existingWorktrees.some(
+    (w) => !w.isMain && !w.bare && !w.prunable && w.dirtyCount === undefined,
+  );
+  const showInlineDetailsLoading = detailsLoading && needsInitialDetails && wtGroups.totalCount > 0;
   void lang;
 
   const renderBranchRow = (b: BranchEntry) => {
@@ -355,7 +404,7 @@ export function WorktreePopover({
         className="wp-bw-pop wt-pick-pop"
         role="dialog"
         aria-label={tx('wtPickerAriaLabel')}
-        style={pos ? pos : { visibility: 'hidden' }}
+        style={pos ?? { visibility: 'hidden' }}
         onMouseDown={(e) => e.stopPropagation()}
       >
         {/* Zone 1: Pinned Main Directory shortcut */}
@@ -447,7 +496,7 @@ export function WorktreePopover({
               aria-label={tx('wtClearSearch')}
               onClick={() => {
                 setQ('');
-                searchRef.current?.focus();
+                searchRef.current?.focus({ preventScroll: true });
               }}
             >
               <Icon name="x" size={12} />
@@ -461,10 +510,13 @@ export function WorktreePopover({
             <>
               <div className="wt-pick-sec">
                 <span>{tx('wtSelectBaseBranch')}</span>
-                <span>{branchGroups.totalCount}</span>
+                <span className="wt-pick-sec-meta">
+                  {showHeaderBranchesSpinner && <span className="spinner mini" aria-hidden="true" />}
+                  <span>{branchGroups.totalCount}</span>
+                </span>
               </div>
               {branchGroups.primary.map(renderBranchRow)}
-              {branchesLoading && (
+              {showInlineBranchesLoading && (
                 <div className="wt-pick-loading-inline">
                   <span className="spinner mini" />
                   <span>{tx('wtLoadingBranches')}</span>
@@ -489,7 +541,7 @@ export function WorktreePopover({
                   {showTemp && branchGroups.tempOccupied.map(renderBranchRow)}
                 </>
               )}
-              {!branchesLoading && branchGroups.primary.length === 0 && branchGroups.tempOccupied.length === 0 && (
+              {!showInlineBranchesLoading && branchGroups.primary.length === 0 && branchGroups.tempOccupied.length === 0 && (
                 <div className="wp-bw-empty">{tx('wtNoMatchingBranches')}</div>
               )}
             </>
@@ -520,7 +572,7 @@ export function WorktreePopover({
                   {existingWorktrees.length === 0 ? tx('wtNoExisting') : tx('wtNoMatchingWorktrees')}
                 </div>
               )}
-              {detailsLoading && wtGroups.totalCount > 0 && (
+              {showInlineDetailsLoading && (
                 <div className="wt-pick-loading-inline">
                   <span className="spinner mini" />
                   <span>{tx('wtLoadingDetails')}</span>

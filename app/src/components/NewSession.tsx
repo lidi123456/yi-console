@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { canUseNativeBrowser, isLocalBrowserHost } from '../browserEngine';
 import { getT, useLang } from '../i18n';
@@ -49,6 +49,7 @@ import { WorktreePopover } from './WorktreePopover';
 
 const tx = getT('newSession');
 const tc = getT('composer');
+const EMPTY_SESSIONS: SessionInfo[] = [];
 
 export function DirPicker({
   hostId,
@@ -753,13 +754,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const sendEffort = effort && (models === null || effortList.includes(effort)) ? effort : '';
 
   // Directory menu: directories used recently from this page, then those of this host's sessions (newest first)
+  const curHostSessions = hostSessions[hostId] ?? EMPTY_SESSIONS;
   const dirs = useMemo(() => {
-    const fromSessions = (hostSessions[hostId] ?? [])
+    const fromSessions = curHostSessions
       .filter((s) => isHostSession(s) && s.tool !== 'browser')
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map(sessionProjectDir);
     return [...new Set([...recentDirs(hostId), ...fromSessions])].slice(0, DIR_MENU_MAX);
-  }, [hostId, hostSessions]);
+  }, [hostId, curHostSessions]);
 
   const wtEnabled = connected && aiTool && toolReady && !ns.resumeId && effectiveMode === 'structured';
   const wt = useWorktreeChoice({
@@ -767,24 +769,35 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     connected,
     cwd,
     enabled: wtEnabled,
-    hostSessions: hostSessions[hostId] ?? [],
+    hostSessions: curHostSessions,
     defaultToMain: !!ns.handoff,
   });
+  const closeWt = useCallback(() => setWtOpen(false), []);
   useEffect(() => {
     setWtOpen(false);
   }, [hostId, cwd, wtEnabled, wt.canUseWorktree, busy]);
 
-  const wtChipSnapshotRef = useRef<{ visible: boolean; active: boolean; label: string }>({
+  const wtChipSnapshotRef = useRef<{ key: string; visible: boolean; active: boolean; label: string }>({
+    key: '',
     visible: false,
     active: false,
     label: '',
   });
   if (!busy) {
-    wtChipSnapshotRef.current = {
-      visible: wtEnabled && wt.canUseWorktree,
-      active: wt.choice.kind !== 'main',
-      label: wt.chipLabel,
-    };
+    const nextVisible = wtEnabled && wt.canUseWorktree;
+    const curKey = `${hostId}::${cwd}::${lang}`;
+    const prev = wtChipSnapshotRef.current;
+    if (wtOpen && nextVisible && prev.visible && prev.key === curKey) {
+      // Freeze trigger chip label and active styling while the popover is open within the same
+      // (hostId, cwd, lang) context so background Tier-1/Tier-2 updates cannot wrap `.ns-chips`.
+    } else {
+      wtChipSnapshotRef.current = {
+        key: curKey,
+        visible: nextVisible,
+        active: wt.choice.kind !== 'main',
+        label: wt.chipLabel,
+      };
+    }
   }
   const wtChipView = wtChipSnapshotRef.current;
 
@@ -1374,6 +1387,10 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                 title={tx('worktreeChipTip')}
                 aria-expanded={!busy && wtOpen}
                 aria-haspopup="dialog"
+                onPointerDown={(e) => {
+                  if (busy || wtOpen || (e.pointerType === 'mouse' && e.button !== 0)) return;
+                  wt.ensureExpandedData(wt.choice.kind === 'existing' ? 'existing' : 'new');
+                }}
                 onClick={() => setWtOpen((v) => !v)}
               >
                 <Icon name="git-branch" size={14} />
@@ -1395,10 +1412,10 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   branchesLoading={wt.branchesLoading}
                   existingWorktrees={wt.existingWorktrees}
                   detailsLoading={wt.detailsLoading}
-                  hostSessions={hostSessions[hostId] ?? []}
+                  hostSessions={curHostSessions}
                   onOpenTab={wt.ensureExpandedData}
                   onSelect={wt.selectChoice}
-                  onClose={() => setWtOpen(false)}
+                  onClose={closeWt}
                 />
               )}
             </>

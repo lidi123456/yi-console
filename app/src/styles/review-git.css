@@ -768,6 +768,34 @@
 .wt-pick-pop .wp-bw-item:focus-within .wp-bw-stat {
   display: inline-flex;
 }
+.wt-pick-sec-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.wt-pick-pop .wp-bw-list {
+  display: flex;
+  flex-direction: column;
+}
+.wt-pick-pop .wp-bw-list > * {
+  flex-shrink: 0;
+}
+.wt-pick-pop .wp-bw-list > .wp-bw-empty {
+  flex: 1 0 auto;
+  min-height: 0;
+  padding: 8px 12px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .wt-pick-pop .wp-bw-list {
+    scrollbar-gutter: stable;
+  }
+}
+@media (max-width: 760px) {
+  .wp-bw-pop.wt-pick-pop {
+    height: min(460px, 75vh) !important;
+    height: min(460px, 75dvh) !important;
+  }
+}
 
 /* Changes view: minimalist scope strip & slim single-row bottom Git action dock */
 .wp-scope-strip {
