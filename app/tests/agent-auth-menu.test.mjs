@@ -286,7 +286,7 @@ test('buildAccountsMenuItems produces standard items + separator + manage action
 });
 
 test('unified auth menu modules contain zero concrete agent ID branches', () => {
-  const concretePattern = /['"](?:claude|codex|cursor|kiro|qoder|codebuddy|antigravity|opencode|pi)['"]/i;
+  const concretePattern = /['"](?:claude|codex|cursor|kiro|qoder|codebuddy|antigravity|opencode|pi|devin)['"]/i;
   for (const rel of ['agentAuthMenu.ts', 'components/AgentAuthMenu.ts']) {
     const src = fs.readFileSync(path.join(APP_SRC, rel), 'utf8');
     assert.equal(concretePattern.test(src), false, `${rel} must remain 100% capability-driven with zero concrete agent IDs`);

@@ -5,6 +5,11 @@ import { useBack } from '../back';
 import { readClipboard, writeClipboard } from '../clipboard';
 import { getT, trErr, useLang } from '../i18n';
 import { isImeComposing } from '../keyboard';
+import {
+  computeLoginDialogEmailState,
+  isPlaceholderAccountLabel,
+  shouldProbeLoginEmail,
+} from '../loginDialogState';
 import { isUnknownMethod, rpcErrorDetail, type ErrorDetail } from '../rpcError';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
@@ -362,6 +367,7 @@ export function LoginDialog({
   relogin,
   summary,
   isolation,
+  supportsQuota = false,
   onRetry,
   onClose,
   onSaved,
@@ -377,13 +383,23 @@ export function LoginDialog({
   relogin?: AccountProfileView;
   summary?: ToolAccountsSummary;
   isolation?: string;
+  /** Whether this agent supports `agents.quota` probing (used to backfill missing emails) */
+  supportsQuota?: boolean;
   onRetry: () => void;
   onClose: () => void;
   onSaved: () => void;
   /** Reload the account list (after the quota probe filled in the email) */
-  onReload: () => void;
+  onReload: () => void | Promise<unknown>;
 }) {
   useLang();
+  const mountedRef = useRef(true);
+  const probeReqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [name, setName] = useState<string | null>(null);
@@ -391,17 +407,35 @@ export function LoginDialog({
   const running = !job || job.running;
   const now = useNow(running && !!job?.expiresAt);
   const acc = job?.ok && job.accountId ? summary?.accounts.find((a) => a.id === job.accountId) : undefined;
-  // Qoder / Kiro logins carry no email; the quota probe reads it and renames the placeholder label
-  const placeholderLabel = !!acc && !acc.identity.email && /oauth|pending/i.test(acc.label);
-  const [probed, setProbed] = useState(false);
+  const accId = acc?.id;
+  const [probedAccId, setProbedAccId] = useState<string | null>(null);
+  const [probingEmail, setProbingEmail] = useState(false);
+  const pendingProbe = shouldProbeLoginEmail({
+    accId,
+    supportsQuota,
+    placeholderLabel: isPlaceholderAccountLabel(acc),
+    probedAccId,
+  });
+  const { waitingEmail, shownName, bannerText, showReadingSpinner } = computeLoginDialogEmailState({
+    acc,
+    name,
+    probingEmail,
+    pendingProbe,
+  });
   useEffect(() => {
-    if (!acc || probed || !placeholderLabel) return;
-    setProbed(true);
-    void rpc(hostId, 'agents.quota', { agent: tool, tool, accountId: acc.id, refresh: true })
+    if (!pendingProbe) return;
+    const reqId = ++probeReqRef.current;
+    setProbedAccId(accId ?? null);
+    setProbingEmail(true);
+    void rpc(hostId, 'agents.quota', { agent: tool, tool, accountId: accId, refresh: true })
       .catch(() => {})
-      .finally(onReload);
-  }, [acc, probed, placeholderLabel, hostId, tool, onReload]);
-  const shownName = name ?? (acc && !placeholderLabel ? acc.label : '');
+      .then(() => Promise.resolve(onReload()).catch(() => {}))
+      .finally(() => {
+        if (mountedRef.current && probeReqRef.current === reqId) {
+          setProbingEmail(false);
+        }
+      });
+  }, [accId, pendingProbe, hostId, tool, onReload]);
 
   const send = async () => {
     if (!job || !input.trim()) return;
@@ -467,20 +501,23 @@ export function LoginDialog({
             <b>
               <Icon name="check" size={14} /> {tx('loggedIn')}
             </b>
-            {acc && (acc.identity.email || acc.identity.plan) ? (
-              <span>{[acc.identity.email, acc.identity.plan].filter(Boolean).join(' · ')}</span>
+            {showReadingSpinner ? (
+              <span className="acc-wait">
+                <span className="acc-spin" />
+                {tx('readingEmail')}
+              </span>
             ) : (
-              placeholderLabel && (
-                <span className="acc-wait">
-                  <span className="acc-spin" />
-                  {tx('readingEmail')}
-                </span>
-              )
+              bannerText && <span>{bannerText}</span>
             )}
           </div>
           <label className="acc-field">
             <span>{tx('nameLabel')}</span>
-            <input value={shownName} placeholder={tx('namePlaceholderWait')} onChange={(e) => setName(e.target.value)} autoFocus />
+            <input
+              value={shownName}
+              placeholder={waitingEmail ? tx('namePlaceholderWait') : tx('fieldNamePlaceholder')}
+              onChange={(e) => setName(e.target.value)}
+              autoFocus
+            />
           </label>
           {acc && !acc.active && (
             <label className="acc-switch">

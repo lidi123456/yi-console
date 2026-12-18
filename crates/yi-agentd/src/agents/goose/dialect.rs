@@ -132,7 +132,7 @@ impl AcpDialect for GooseDialect {
     /// - `approve`: ask before every tool call (Yi Console `default`)
     /// - `smart_approve`: ask only for sensitive actions (Yi Console `auto`)
     /// - `auto`: automatically approve all tool calls (Yi Console `bypass`)
-    fn map_native_mode(&self, perm: &str) -> &'static str {
+    fn map_native_mode<'a>(&self, perm: &'a str) -> &'a str {
         match perm {
             "auto" => "smart_approve",
             "bypass" => "auto",

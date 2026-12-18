@@ -14,6 +14,7 @@ pub mod codex;
 pub mod common;
 pub mod cursor;
 pub mod custom_acp;
+pub mod devin;
 pub mod github_copilot;
 pub mod goose;
 pub mod kimi;
@@ -1087,6 +1088,7 @@ impl AgentRegistry {
             Arc::new(trae::TraeAgent::new()),
             Arc::new(goose::GooseAgent::new()),
             Arc::new(amp::AmpAgent::new()),
+            Arc::new(devin::DevinAgent::new()),
         ];
         let mut builtins_by_id = HashMap::with_capacity(builtins_ordered.len());
         for agent in &builtins_ordered {
@@ -2048,6 +2050,7 @@ pub(crate) mod arch_guards {
         "trae",
         "goose",
         "amp",
+        "devin",
     ];
 
     /// Split code text into lowercase alphanumeric word tokens (handling both `snake_case` and

@@ -156,7 +156,7 @@ impl AcpDialect for TraeDialect {
     }
 
     /// TRAE CLI ACP permission modes: `default`, `plan`, `auto`, `bypass_permissions`.
-    fn map_native_mode(&self, perm: &str) -> &'static str {
+    fn map_native_mode<'a>(&self, perm: &'a str) -> &'a str {
         match perm {
             "plan" => "plan",
             "auto" => "auto",

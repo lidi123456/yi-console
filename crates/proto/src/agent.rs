@@ -899,6 +899,7 @@ mod tests {
             "antigravity",
             "opencode",
             "pi",
+            "devin",
         ] {
             assert!(
                 !words.iter().any(|w| w == forbidden),

@@ -507,6 +507,13 @@ pub(crate) trait AcpProbeDialect {
         None
     }
 
+    /// Optionally classify an `available_commands_update` entry as a skill from the full raw
+    /// command object (including `_meta`) and probe working directory. Defaults to delegating
+    /// to [`Self::classify_skill_command`] with the raw untruncated description.
+    fn classify_command_skill(&self, cmd: &Value, _cwd: &Path) -> Option<&'static str> {
+        self.classify_skill_command(cmd["description"].as_str().unwrap_or(""))
+    }
+
     /// Inspect any JSON-RPC notification received during probing (e.g. custom command announcements).
     fn on_notification(&mut self, _method: &str, _params: &Value, _out: &mut Probe) {}
 
@@ -638,8 +645,9 @@ impl<D: AcpProbeDialect> AcpProbe<D> {
             if method == "session/update" {
                 let u = &v["params"]["update"];
                 if u["sessionUpdate"].as_str() == Some("available_commands_update") {
-                    let parsed = crate::adapters::acp::parse_available_commands(u, |raw| {
-                        self.dialect.classify_skill_command(raw)
+                    let parsed = crate::adapters::acp::parse_available_commands(u, |cmd| {
+                        self.dialect
+                            .classify_command_skill(cmd, Path::new(&self.cwd))
                     });
                     if !parsed.is_empty() {
                         self.out.commands = parsed;

@@ -210,7 +210,7 @@ pub trait AcpDialect: Send {
     }
 
     /// Map unified Yi Console permission mode into native ACP mode id when `st.native_modes == true`.
-    fn map_native_mode(&self, perm: &str) -> &'static str {
+    fn map_native_mode<'a>(&self, perm: &'a str) -> &'a str {
         match perm {
             "acceptEdits" => "accept-edits",
             "auto" => "auto",
@@ -660,6 +660,13 @@ pub trait AcpDialect: Send {
     /// Optionally classify an `available_commands_update` entry as a skill from its raw description.
     fn classify_skill_command(&self, _raw_desc: &str) -> Option<&'static str> {
         None
+    }
+
+    /// Optionally classify an `available_commands_update` entry as a skill from the full raw
+    /// command object (including `_meta`) and active working directory. Defaults to delegating
+    /// to [`Self::classify_skill_command`] with the raw untruncated description.
+    fn classify_command_skill(&self, cmd: &Value, _cwd: &Path) -> Option<&'static str> {
+        self.classify_skill_command(cmd["description"].as_str().unwrap_or(""))
     }
 
     /// Whether updates for `tool_call_id` are currently hidden by dialect filtering.

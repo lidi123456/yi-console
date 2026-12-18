@@ -308,7 +308,7 @@ export function AccountManagerModal({
     },
     [hostId, tool, isProviderToolOf],
   );
-  const reloadTool = useCallback(() => void loadAccounts(tool), [loadAccounts, tool]);
+  const reloadTool = useCallback(() => loadAccounts(tool), [loadAccounts, tool]);
 
   useEffect(() => {
     void loadAccounts();
@@ -953,6 +953,7 @@ export function AccountManagerModal({
             relogin={layer.relogin}
             summary={summary}
             isolation={isolation}
+            supportsQuota={supportsQuotaOf(tool)}
             onRetry={() => void startLogin(layer.mode, layer.relogin)}
             onClose={() => {
               setLayer(null);

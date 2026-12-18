@@ -7728,6 +7728,123 @@ mod model_config_tests {
     }
 
     #[test]
+    fn pending_prompt_error_uses_dialect_format_auth_error() {
+        struct CustomAuthDialect;
+        impl crate::adapters::acp::AcpDialect for CustomAuthDialect {
+            #[cfg(test)]
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            #[cfg(test)]
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn format_auth_error(
+                &self,
+                _st: &crate::adapters::acp::State,
+                _spec: &StartSpec,
+                msg: &str,
+            ) -> String {
+                format!("{msg}\nHINT: sign in first")
+            }
+        }
+
+        // Single prompt error branch
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st = crate::adapters::acp::State::default();
+        st.session_id = Some("s1".into());
+        st.prompting = true;
+        let pid = st.req(Pending::Prompt, "session/prompt", json!({"sessionId": "s1"}))["id"]
+            .as_u64()
+            .unwrap();
+        let mut d = CustomAuthDialect;
+        let _ = crate::adapters::acp::handle_with_dialect(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc": "2.0", "id": pid, "error": {"code": -32000, "message": "Please log in"}}),
+            &em,
+            &mut d,
+        )
+        .unwrap();
+        let errs: Vec<String> = hub
+            .store
+            .events_since("s", 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::Error { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errs, vec!["Please log in\nHINT: sign in first"]);
+
+        // Concurrent earlier prompt error branch (`more_prompts == true`)
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let mut st2 = crate::adapters::acp::State::default();
+        st2.session_id = Some("s2".into());
+        st2.prompting = true;
+        let p1 = st2.req(Pending::Prompt, "session/prompt", json!({"sessionId": "s2"}))["id"]
+            .as_u64()
+            .unwrap();
+        let _p2 = st2.req(Pending::Prompt, "session/prompt", json!({"sessionId": "s2"}))["id"]
+            .as_u64()
+            .unwrap();
+        let _ = crate::adapters::acp::handle_with_dialect(
+            &mut st2,
+            &spec,
+            &json!({"jsonrpc": "2.0", "id": p1, "error": {"code": -32000, "message": "Auth expired"}}),
+            &em2,
+            &mut d,
+        )
+        .unwrap();
+        let errs2: Vec<String> = hub2
+            .store
+            .events_since("s", 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::Error { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errs2, vec!["Auth expired\nHINT: sign in first"]);
+    }
+
+    #[test]
+    fn map_native_mode_supports_passthrough_unknown_modes() {
+        struct PassthroughModeDialect;
+        impl crate::adapters::acp::AcpDialect for PassthroughModeDialect {
+            #[cfg(test)]
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            #[cfg(test)]
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn map_native_mode<'a>(&self, perm: &'a str) -> &'a str {
+                match perm {
+                    "auto" => "smart",
+                    other => other,
+                }
+            }
+        }
+
+        let d = PassthroughModeDialect;
+        let mut st = crate::adapters::acp::State::default();
+        st.session_id = Some("s1".into());
+        st.native_modes = true;
+        st.perm = "custom_mode".into();
+        let req = crate::adapters::acp::apply_mode_with_dialect(&mut st, &d, false).unwrap();
+        assert_eq!(req["method"], "session/set_mode");
+        assert_eq!(req["params"]["modeId"], "custom_mode");
+        assert_eq!(st.native_mode.as_deref(), Some("custom_mode"));
+        // Calling again with identical native_mode is a no-op
+        assert!(crate::adapters::acp::apply_mode_with_dialect(&mut st, &d, false).is_none());
+    }
+
+    #[test]
     fn acp_core_loop_and_dispatch_contain_zero_concrete_tool_branches() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapters/acp");
         let forbidden = [

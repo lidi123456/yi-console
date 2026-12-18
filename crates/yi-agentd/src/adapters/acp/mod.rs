@@ -32,7 +32,10 @@ pub use qoder::QoderDialect;
 
 use super::{AdapterCmd, JsonProc, Prompt, StartSpec};
 use crate::hub::Emitter;
+#[cfg(not(test))]
 use dispatch::handle_with_dialect;
+#[cfg(test)]
+pub(crate) use dispatch::handle_with_dialect;
 use elicitation::{elicit_response, PendingElicit};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -694,7 +697,7 @@ pub(super) fn prompt_with_dialect_and_dir(
 }
 
 /// Of the permission modes, only read-only planning (or `native_modes`) needs the agent's cooperation via ACP mode.
-pub(super) fn apply_mode_with_dialect(
+pub(crate) fn apply_mode_with_dialect(
     st: &mut State,
     dialect: &dyn AcpDialect,
     was_plan: bool,
@@ -705,7 +708,8 @@ pub(super) fn apply_mode_with_dialect(
         if st.native_mode.as_deref() == Some(target) {
             return None;
         }
-        st.native_mode = Some(target.to_string());
+        let target = target.to_string();
+        st.native_mode = Some(target.clone());
         return Some(st.req(
             Pending::Other,
             "session/set_mode",
@@ -1127,7 +1131,7 @@ pub(super) fn raw_output_text(v: &Value, dialect: &dyn AcpDialect) -> String {
 }
 
 /// Standard ACP `usage` in a `session/prompt` result.
-pub(super) fn prompt_usage(u: &Value) -> Option<Usage> {
+pub(crate) fn prompt_usage(u: &Value) -> Option<Usage> {
     let n = |k: &str| u[k].as_u64().unwrap_or(0);
     let usage = Usage {
         input_tokens: n("inputTokens"),

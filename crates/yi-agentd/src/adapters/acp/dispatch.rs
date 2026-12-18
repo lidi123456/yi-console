@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use yi_proto::*;
 
 /// Dispatches one parsed JSON-RPC frame from the ACP child process into response, request, or notification handlers.
-pub(super) fn handle_with_dialect(
+pub(crate) fn handle_with_dialect(
     st: &mut State,
     spec: &StartSpec,
     v: &Value,
@@ -137,7 +137,7 @@ fn handle_error(
             }
             if more_prompts {
                 // An earlier prompt errored while a newer concurrent prompt is still in flight.
-                em.event(EventBody::error(msg));
+                em.event(EventBody::error(dialect.format_auth_error(st, spec, &msg)));
                 dialect.on_concurrent_prompt_error(st);
                 return Ok(out);
             }
@@ -150,7 +150,7 @@ fn handle_error(
             dialect.on_end_subagents();
             flush_with_dialect(st, em, dialect);
             dialect.on_prompt_error(st, em, &mut out);
-            em.event(EventBody::error(msg));
+            em.event(EventBody::error(dialect.format_auth_error(st, spec, &msg)));
             em.event(EventBody::TurnEnd {
                 stop_reason: Some("error".into()),
                 model: None,
@@ -620,11 +620,12 @@ fn handle_notification(
 }
 
 /// Parse an ACP `available_commands_update` payload into `SlashCommand` entries.
-/// Runs `classify_skill` on the raw untruncated description BEFORE truncating to 200 chars so
-/// suffix tags (e.g. `(project skill)`) are never clipped prior to classification.
+/// Runs `classify_skill` on each raw command object BEFORE truncating `description` to 200 chars
+/// so metadata fields and suffix tags (e.g. `(project skill)`) are never clipped prior to
+/// classification.
 pub(crate) fn parse_available_commands<F>(u: &Value, classify_skill: F) -> Vec<SlashCommand>
 where
-    F: Fn(&str) -> Option<&'static str>,
+    F: Fn(&Value) -> Option<&'static str>,
 {
     u["availableCommands"]
         .as_array()
@@ -643,7 +644,7 @@ where
                 })
             });
             if kind.is_none() {
-                if let Some(sc) = classify_skill(raw_desc) {
+                if let Some(sc) = classify_skill(c) {
                     kind = Some("skill".to_string());
                     scope = Some(sc.to_string());
                 }
@@ -672,7 +673,8 @@ pub(super) fn update_with(
     match u["sessionUpdate"].as_str().unwrap_or("") {
         "config_option_update" => dialect.on_config_option_update(st, em, u),
         "available_commands_update" => {
-            let mut list = parse_available_commands(u, |raw| dialect.classify_skill_command(raw));
+            let mut list =
+                parse_available_commands(u, |cmd| dialect.classify_command_skill(cmd, cwd));
             if let Some(a) = agent {
                 crate::skills::classify_commands(a, &mut list, cwd, config_dir);
             }

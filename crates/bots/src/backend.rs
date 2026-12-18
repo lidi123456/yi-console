@@ -112,6 +112,7 @@ mod tests {
             "antigravity",
             "opencode",
             "pi",
+            "devin",
         ];
         for (idx, line) in prod.lines().enumerate() {
             let code = line.split("//").next().unwrap_or("").trim();

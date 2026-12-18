@@ -146,7 +146,7 @@ impl AcpDialect for KimiDialect {
     /// - `yolo`: Ask When Needed (routine edits/commands auto-run; risky actions still ask)
     /// - `plan`: read-only planning
     /// - `auto`: Never Ask (unattended bypass)
-    fn map_native_mode(&self, perm: &str) -> &'static str {
+    fn map_native_mode<'a>(&self, perm: &'a str) -> &'a str {
         match perm {
             "acceptEdits" => "yolo",
             "plan" => "plan",
