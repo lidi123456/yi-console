@@ -604,7 +604,10 @@ impl Engine {
             methods::TASKS_ANSWER => {
                 let tid = req_str(&a, "id")?;
                 let answer = req_str(&a, "answer")?;
-                self.apply_task_answer(tid, answer).await?;
+                // Pass `settle_decisions = false` so `reopen_inner` does not prematurely supersede pending
+                // `task_decision` rows before the explicit `"reply"` claim below (and preserves `Pending`
+                // if `apply_task_answer` returns an error).
+                self.apply_task_answer(tid, answer, false).await?;
                 // Also mark any pending `task_decision` interactions for this task as resolved
                 for inter in self.store.pending_interactions_for_task(tid, Some("task_decision"))? {
                     if let Ok(Some(claimed)) = self.store.claim_interaction(
@@ -1355,6 +1358,15 @@ impl Engine {
                             *t = fresh;
                         }
                         let _ = self.store.resolve_attention(None, Some(&t.id), now);
+                        self.settle_task_interactions(
+                            &t.id,
+                            super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
+                            "superseded",
+                            "owner (app)",
+                            "Task retried",
+                            Some("Task retried"),
+                        )
+                        .await;
                     }
                     return Ok(());
                 }
@@ -1369,8 +1381,9 @@ impl Engine {
                     })?;
                     t.session_id = None;
                     let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
-                    self.settle_task_ready_interactions(
+                    self.settle_task_interactions(
                         &t.id,
+                        super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
                         "superseded",
                         "owner (app)",
                         "Task retried",
@@ -1391,8 +1404,9 @@ impl Engine {
             Ok(Some(()))
         })?;
         let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
-        self.settle_task_ready_interactions(
+        self.settle_task_interactions(
             &t.id,
+            super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
             "superseded",
             "owner (app)",
             "Task retried",
@@ -2039,11 +2053,12 @@ impl Engine {
                 }
             }
         }
-        // Settle pending `task_ready` cards BEFORE clearing `session_id`/`worktree` on the task row
-        // so `emit_interaction_card_with_fallback` still recognizes `sid` as owned by this task and
-        // delivers the settled receipt (with branch metadata) to both the Bot and released session.
-        self.settle_task_ready_interactions(
+        // Settle pending task cards (`task_ready`, `task_decision`) BEFORE clearing `session_id`/`worktree`
+        // on the task row so `emit_interaction_card_with_fallback` still recognizes `sid` as owned by
+        // this task and delivers the settled receipt (with branch metadata) to both the Bot and released session.
+        self.settle_task_interactions(
             &task.id,
+            super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
             "superseded",
             "owner (app)",
             "Released back to standalone session",

@@ -53,8 +53,9 @@ import {
 } from './sidebarOrder';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { forgetHost, forgetSessions, markSeen, pruneHostSessions, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
-import { dropHostBots, findBot, notifyBotsTransportReconnected, refreshBots } from './bots';
-import { isChatBackedAttention, isDocumentForeground } from './botAttention';
+import { dropHostBots, findBot, findTask, notifyBotsTransportReconnected, refreshBots } from './bots';
+import { isDocumentForeground } from './botAttention';
+import { createBotNotifyDeduper, isChatBackedBotEvent, isViewingInteractionTarget } from './botNotify';
 import {
   dropRemoteDesktopHost,
   isOwnDesktopClient,
@@ -1372,6 +1373,7 @@ function evictHost(hostId: string) {
   clearHostImageCaches(hostId);
   snippetCache.delete(hostId);
   dropHostBots(hostId);
+  botNotifyDeduper.clearHost(hostId);
   upgradeHostSeq.delete(hostId);
   setState((s) => {
     const sessions = { ...s.sessions };
@@ -2357,7 +2359,7 @@ function listenNotifyClick(n: typeof import('@tauri-apps/plugin-notification')) 
   return actionListener;
 }
 
-export async function systemNotify(title: string, body: string, target?: NotifyTarget) {
+export async function systemNotify(title: string, body: string, target?: NotifyTarget, tag?: string) {
   try {
     if (isTauri) {
       const n = await import('@tauri-apps/plugin-notification');
@@ -2367,11 +2369,12 @@ export async function systemNotify(title: string, body: string, target?: NotifyT
       }
       if (!notifyAllowed) return;
       await listenNotifyClick(n);
+      // Never pass `tag` to `@tauri-apps/plugin-notification`: its Options schema rejects string `tag`.
       n.sendNotification({ title, body, extra: target });
     } else if ('Notification' in window) {
       if (Notification.permission === 'default') await Notification.requestPermission();
       if (Notification.permission !== 'granted') return;
-      const note = new Notification(title, { body });
+      const note = new Notification(title, tag ? { body, tag } : { body });
       if (target)
         note.onclick = () => {
           note.close();
@@ -2794,6 +2797,7 @@ export function startEventLoop() {
           loadClientSettings();
           void refreshNotesBootstrap();
           notifyBotsTransportReconnected();
+          botNotifyDeduper.clearAll();
         }
         break;
       case 'host.status': {
@@ -2832,6 +2836,7 @@ export function startEventLoop() {
             if (dirty) bump(key);
           }
           dropHostBots(hostId);
+          botNotifyDeduper.clearHost(hostId);
           dropRemoteDesktopHost(hostId);
           onNotesRemoteHostDisconnected(hostId);
           markHostSessionsDisconnected(hostId);
@@ -2908,25 +2913,51 @@ export function setToolJob(hostId: string, tool: string, job: ToolJob, line?: st
   });
 }
 
+const botNotifyDeduper = createBotNotifyDeduper();
+
 /** A Bot needs confirmation (unified Interaction): toast with quick link if its session isn't open */
 function interactionNeeded(ev: any, hostId: string) {
-  const v = state.view;
-  const s = findBot(ev.botId, hostId)?.session;
-  if (s && v.kind === 'session' && v.hostId === hostId && v.sessionId === s.sessionId) return;
+  if (!botNotifyDeduper.shouldNotify(hostId, ev)) return;
+  const botSessionId =
+    findBot(ev.botId, hostId)?.session?.sessionId ??
+    (typeof ev.sessionId === 'string' && ev.sessionId ? ev.sessionId : null);
+  const taskSessionId =
+    typeof ev.taskId === 'string' && ev.taskId
+      ? findTask(ev.taskId, hostId)?.sessionId ?? null
+      : null;
+  const away = !isDocumentForeground();
+  const viewingTarget = isViewingInteractionTarget({
+    view: state.view,
+    hostId,
+    botSessionId,
+    taskSessionId,
+    foreground: !away,
+    obstructed: state.sidebarOpen || !!state.palette,
+  });
   const title = ev.title || ev.botName || t('botNeedsYou');
   const body = ev.summary || '';
   const prefs = state.client?.notify ?? DEFAULT_NOTIFY;
-  const away = document.hidden || !document.hasFocus();
+  const target: NotifyTarget | undefined = botSessionId
+    ? { hostId, sessionId: botSessionId }
+    : undefined;
+  const tag = typeof ev.id === 'string' && ev.id ? `inter:${hostId}:${ev.id}` : undefined;
   if (!hasAndroidBg() && prefs.enabled && (prefs.when === 'always' || away)) {
     const showPreview = prefs.showPreview ?? true;
-    systemNotify(showPreview ? title : t('botNeedsYou'), showPreview ? body : t('newBotMessageHidden'));
+    systemNotify(
+      showPreview ? title : t('botNeedsYou'),
+      showPreview ? body : t('newBotMessageHidden'),
+      target,
+      tag,
+    );
   }
+  if (viewingTarget) return;
   toast(body ? `${title} · ${body}` : title, 'info', {
     label: t('view'),
     run: () => {
-      if (s) {
-        requestChatScrollToBottom(skey(hostId, s.sessionId));
-        navigate({ kind: 'session', hostId, sessionId: s.sessionId });
+      const sid = findBot(ev.botId, hostId)?.session?.sessionId ?? botSessionId;
+      if (sid) {
+        requestChatScrollToBottom(skey(hostId, sid));
+        navigate({ kind: 'session', hostId, sessionId: sid });
       } else {
         navigate({ kind: 'bot', botId: ev.botId, src: hostId });
       }
@@ -2945,41 +2976,60 @@ function taskUpgraded(ev: any, hostId: string) {
 
 /** A Bot notification or call for attention from any host's daemon */
 function botToast(ev: any, hostId: string) {
+  if (!botNotifyDeduper.shouldNotify(hostId, ev)) return;
   const botId: string | undefined = ev.botId;
-  const isChatAttention =
-    ev.type === 'bots.attention' &&
-    isChatBackedAttention({ taskId: ev.taskId, source: ev.source });
+  const isChatAttention = isChatBackedBotEvent(ev);
+  const taskId = typeof ev.taskId === 'string' && ev.taskId ? ev.taskId : null;
   const chatSessionId = isChatAttention
     ? findBot(botId ?? '', hostId)?.session?.sessionId ??
       (typeof ev.sessionId === 'string' && ev.sessionId ? ev.sessionId : null)
     : null;
+  const taskSessionId = taskId
+    ? findTask(taskId, hostId)?.sessionId ??
+      (typeof ev.sessionId === 'string' && ev.sessionId ? ev.sessionId : null)
+    : null;
+  const targetSessionId = chatSessionId ?? taskSessionId;
   const away = !isDocumentForeground();
-  const v = state.view;
-  const viewingChat =
-    isChatAttention &&
-    !!chatSessionId &&
-    !away &&
-    !state.sidebarOpen &&
-    !state.palette &&
-    v.kind === 'session' &&
-    v.hostId === hostId &&
-    v.sessionId === chatSessionId;
-  const title: string = ev.type === 'bots.notify' ? ev.title : t('botNeedsYou');
+  const viewingTarget = isViewingInteractionTarget({
+    view: state.view,
+    hostId,
+    botSessionId: chatSessionId,
+    taskSessionId,
+    foreground: !away,
+    obstructed: state.sidebarOpen || !!state.palette,
+  });
+  const title: string =
+    ev.type === 'bots.notify'
+      ? ev.title || t('botNeedsYou')
+      : (typeof ev.botName === 'string' && ev.botName) || t('botNeedsYou');
   const body: string = (ev.type === 'bots.notify' ? ev.body : ev.text) ?? '';
   const prefs = state.client?.notify ?? DEFAULT_NOTIFY;
-  const target: NotifyTarget | undefined = chatSessionId ? { hostId, sessionId: chatSessionId } : undefined;
+  const target: NotifyTarget | undefined = targetSessionId
+    ? { hostId, sessionId: targetSessionId }
+    : undefined;
+  const tag =
+    typeof ev.attentionId === 'string' && ev.attentionId
+      ? `attn:${hostId}:${ev.attentionId}`
+      : undefined;
   if (!hasAndroidBg() && prefs.enabled && (prefs.when === 'always' || away)) {
     const showPreview = prefs.showPreview ?? true;
-    systemNotify(showPreview ? title : t('botNeedsYou'), showPreview ? body : t('newBotMessageHidden'), target);
+    systemNotify(
+      showPreview ? title : t('botNeedsYou'),
+      showPreview ? body : t('newBotMessageHidden'),
+      target,
+      tag,
+    );
   }
-  if (viewingChat) return;
+  if (viewingTarget) return;
   const go = botId
     ? {
         label: t('view'),
         run: () => {
           const sid = isChatAttention
             ? findBot(botId, hostId)?.session?.sessionId ?? chatSessionId
-            : null;
+            : taskId
+              ? findTask(taskId, hostId)?.sessionId ?? taskSessionId
+              : null;
           if (sid) {
             requestChatScrollToBottom(skey(hostId, sid));
             navigate({ kind: 'session', hostId, sessionId: sid });

@@ -314,10 +314,10 @@ function settledStatusInfo(ev: BotInteractionEvent): { icon: 'check' | 'x' | 'cl
   if (ev.state !== 'resolved') {
     return { icon: 'shield', label: t('interAlreadyHandled'), tone: 'muted' };
   }
+  if (ev.decision === 'superseded') {
+    return { icon: 'shield', label: t('interAlreadyHandled'), tone: 'muted' };
+  }
   if (ev.interactionKind === 'task_ready') {
-    if (ev.decision === 'superseded') {
-      return { icon: 'shield', label: t('interAlreadyHandled'), tone: 'muted' };
-    }
     return { icon: 'check', label: t('interStatusAccepted'), tone: 'ok' };
   }
   if (ev.decision === 'allow_always') {
@@ -542,7 +542,7 @@ export function BotInteractionCard({
         </div>
         <div className="bot-inter-settled-meta muted small">
           <span>{resolvedByLabel(cur)}</span>
-          {isTaskReady && cur.decision === 'superseded' && cur.result && (
+          {cur.decision === 'superseded' && cur.result && (
             <span className="truncate">{cur.result}</span>
           )}
           {chosenOpt && <span className="pill">{chosenOpt}</span>}

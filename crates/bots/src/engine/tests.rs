@@ -110,6 +110,7 @@ struct MockBackend {
     mcp_agents: Mutex<Option<Vec<String>>>,
     legacy_set_system_prompt: Mutex<bool>,
     fail_set_bot: Mutex<bool>,
+    fail_session_send: Mutex<Option<String>>,
     next_sid: Mutex<u32>,
 }
 
@@ -127,6 +128,7 @@ impl MockBackend {
             mcp_agents: Mutex::new(None),
             legacy_set_system_prompt: Mutex::new(false),
             fail_set_bot: Mutex::new(false),
+            fail_session_send: Mutex::new(None),
             next_sid: Mutex::new(1),
         })
     }
@@ -223,7 +225,14 @@ impl DaemonBackend for MockBackend {
                     Ok(json!({ "status": "idle" }))
                 }
             }
-            "session.send" | "session.interrupt" | "session.kill" | "session.delete" | "fs.mkdir" => {
+            "session.send" => {
+                if let Some(msg) = self.fail_session_send.lock().unwrap().clone() {
+                    Err(anyhow::anyhow!(msg))
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
+            }
+            "session.interrupt" | "session.kill" | "session.delete" | "fs.mkdir" => {
                 Ok(json!({ "ok": true }))
             }
             "session.list" => Ok(Value::Array(self.mock_sessions.lock().unwrap().clone())),
@@ -1399,6 +1408,68 @@ async fn outbox_poison_pill_fails_after_max_attempts_and_app_deduplicates() {
         .filter(|e| e["type"] == "bots.notify")
         .count();
     assert_eq!(after_notifs, before_notifs + 1);
+
+    // 1b. APP_INSTANCE rejects `confirm` and interaction payloads before persistence (`state = "skipped"`, `attempts = 0`)
+    let skipped_confirm = engine
+        .enqueue_outbox(crate::store::OutboxRow {
+            id: String::new(),
+            idempotency_key: "app-confirm-skip-1".into(),
+            connector_id: crate::builtin::APP_INSTANCE.into(),
+            bot_id: Some(bot.id.clone()),
+            action: "confirm".into(),
+            payload: crate::ycp::protocol::OutboxPayload {
+                text: "Approve action?".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(skipped_confirm.state, "skipped");
+    assert_eq!(skipped_confirm.attempts, 0);
+    assert!(
+        engine.store.outbox_by_key("app-confirm-skip-1").is_err(),
+        "skipped APP_INSTANCE confirm must not be persisted to ycp_outbox"
+    );
+
+    let skipped_inter = engine
+        .enqueue_outbox(crate::store::OutboxRow {
+            id: String::new(),
+            idempotency_key: "app-inter-skip-1".into(),
+            connector_id: crate::builtin::APP_INSTANCE.into(),
+            bot_id: Some(bot.id.clone()),
+            action: "notify".into(),
+            payload: crate::ycp::protocol::OutboxPayload {
+                text: "Embedded interaction".into(),
+                interaction: Some(crate::ycp::protocol::InteractionPayload {
+                    interaction_id: "int_skip".into(),
+                    kind: "confirm".into(),
+                    title: "Confirm".into(),
+                    summary: "Summary".into(),
+                    details: None,
+                    allow_edit: false,
+                    allow_always: false,
+                    expires_at: None,
+                    options: vec![],
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(skipped_inter.state, "skipped");
+    assert_eq!(skipped_inter.attempts, 0);
+    assert!(
+        engine.store.outbox_by_key("app-inter-skip-1").is_err(),
+        "skipped APP_INSTANCE interaction payload must not be persisted to ycp_outbox"
+    );
+    let after_skips = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.notify")
+        .count();
+    assert_eq!(after_skips, after_notifs, "skipped APP_INSTANCE rows must emit zero bots.notify");
 
     // 2. Expired leased outbox item at max_attempts transitions to failed instead of retrying forever (ri-15)
     let row = crate::store::OutboxRow {
@@ -3824,6 +3895,70 @@ async fn resolve_attention_ids_clears_only_requested_items_and_is_idempotent() {
     let (engine, backend) = make_engine();
     let (cfg, bot_sid) = create_bot(&engine, "DigestBot", json!({})).await;
     let (other_cfg, _other_sid) = create_bot(&engine, "OtherBot", json!({})).await;
+    let (ext_only_cfg, ext_only_sid) = create_bot(
+        &engine,
+        "FeishuOnlyBot",
+        json!({ "notify": ["ext_feishu"] }),
+    )
+    .await;
+
+    // Real task owned by DigestBot vs task owned by OtherBot (tests strict Bot ownership on `sessionId`).
+    let own_task_sid = "sess_digest_own_task".to_string();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tk_own".into(),
+                bot_id: cfg.id.clone(),
+                title: "Own task".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/own".into(),
+                session_id: Some(own_task_sid.clone()),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tk_foreign".into(),
+                bot_id: other_cfg.id.clone(),
+                title: "Foreign task".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/foreign".into(),
+                session_id: Some("sess_foreign_secret".into()),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    let ext_task_sid = "sess_ext_only_task".to_string();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tk_ext_only".into(),
+                bot_id: ext_only_cfg.id.clone(),
+                title: "Ext-only task".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/ext".into(),
+                session_id: Some(ext_task_sid.clone()),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
 
     backend.events.lock().unwrap().clear();
     engine.attention(&cfg.id, None, "Daily GitHub digest #1", "normal");
@@ -3832,7 +3967,16 @@ async fn resolve_attention_ids_clears_only_requested_items_and_is_idempotent() {
     engine.attention(&cfg.id, Some("tk_keep"), "Task ready for review", "normal");
     engine.attention(&other_cfg.id, None, "Other bot digest", "normal");
 
-    // Verify `source` tagging and `bots.attention` event payload (`sessionId` only for chat-backed notify).
+    // Default `c.notify = ["app"]` emits 4 synchronous `bots.notify` events (with `attentionId`,
+    // `source`, `taskId`, `sessionId`) and ZERO duplicate `bots.attention` events.
+    let emitted_notify: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.notify" && e["botId"] == cfg.id)
+        .cloned()
+        .collect();
     let emitted_attn: Vec<Value> = backend
         .events
         .lock()
@@ -3841,13 +3985,77 @@ async fn resolve_attention_ids_clears_only_requested_items_and_is_idempotent() {
         .filter(|e| e["type"] == "bots.attention" && e["botId"] == cfg.id)
         .cloned()
         .collect();
-    assert_eq!(emitted_attn.len(), 4);
-    assert_eq!(emitted_attn[0]["source"], "notify");
-    assert_eq!(emitted_attn[0]["sessionId"], bot_sid);
-    assert_eq!(emitted_attn[2]["source"], "system");
-    assert!(emitted_attn[2]["sessionId"].is_null());
-    assert_eq!(emitted_attn[3]["source"], "task");
-    assert!(emitted_attn[3]["sessionId"].is_null());
+    assert_eq!(emitted_attn.len(), 0, "default notify=[\"app\"] must not double-emit bots.attention");
+    assert_eq!(emitted_notify.len(), 4);
+    assert!(emitted_notify[0]["attentionId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(emitted_notify[0]["source"], "notify");
+    assert_eq!(emitted_notify[0]["sessionId"], bot_sid);
+    assert_eq!(emitted_notify[0]["body"], "Daily GitHub digest #1");
+    assert_eq!(emitted_notify[2]["source"], "system");
+    assert!(emitted_notify[2]["sessionId"].is_null());
+    assert_eq!(emitted_notify[3]["source"], "task");
+    assert_eq!(emitted_notify[3]["taskId"], "tk_keep");
+    assert!(emitted_notify[3]["sessionId"].is_null());
+
+    // Own task populates `sessionId`; cross-Bot task ID leaves `sessionId` null.
+    backend.events.lock().unwrap().clear();
+    engine.attention(&cfg.id, Some("tk_own"), "Own task failed", "high");
+    engine.attention(&cfg.id, Some("tk_foreign"), "Cross-bot probe", "normal");
+    let task_notifs: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.notify" && e["botId"] == cfg.id)
+        .cloned()
+        .collect();
+    assert_eq!(task_notifs.len(), 2);
+    assert_eq!(task_notifs[0]["sessionId"], own_task_sid);
+    assert!(task_notifs[1]["sessionId"].is_null(), "cross-Bot task sessionId must never leak");
+    engine
+        .store
+        .resolve_attention(None, Some("tk_own"), now_ms())
+        .unwrap();
+    engine
+        .store
+        .resolve_attention(None, Some("tk_foreign"), now_ms())
+        .unwrap();
+
+    // Bot configured WITHOUT `"app"` (`notify: ["ext_feishu"]`) falls back to 1 `bots.attention`
+    // carrying full metadata (`attentionId`, `botName`, `source`, `taskId`, `sessionId`) and 0 `bots.notify`.
+    backend.events.lock().unwrap().clear();
+    engine.attention(&ext_only_cfg.id, None, "Feishu-only notify_human", "normal");
+    engine.attention(&ext_only_cfg.id, Some("tk_ext_only"), "Feishu-only task failed", "high");
+    engine.system_attention(&ext_only_cfg.id, "Feishu-only outbox error", "low");
+    let ext_notify: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.notify" && e["botId"] == ext_only_cfg.id)
+        .cloned()
+        .collect();
+    let ext_attn: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.attention" && e["botId"] == ext_only_cfg.id)
+        .cloned()
+        .collect();
+    assert_eq!(ext_notify.len(), 0);
+    assert_eq!(ext_attn.len(), 3);
+    assert!(ext_attn[0]["attentionId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(ext_attn[0]["botName"], "FeishuOnlyBot");
+    assert_eq!(ext_attn[0]["source"], "notify");
+    assert_eq!(ext_attn[0]["sessionId"], ext_only_sid);
+    assert!(ext_attn[1]["attentionId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(ext_attn[1]["source"], "task");
+    assert_eq!(ext_attn[1]["taskId"], "tk_ext_only");
+    assert_eq!(ext_attn[1]["sessionId"], ext_task_sid);
+    assert!(ext_attn[2]["attentionId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(ext_attn[2]["source"], "system");
+    assert!(ext_attn[2]["sessionId"].is_null());
 
     let initial = engine.store.attention(Some(&cfg.id)).unwrap();
     assert_eq!(initial.len(), 4);
@@ -4079,8 +4287,104 @@ async fn bot_avatar_persists_on_create_and_updates_without_restarting_session() 
 #[tokio::test]
 async fn task_ready_report_emits_inline_chat_card_without_duplicate_attention_and_settles_on_resolve() {
     let (engine, backend) = make_engine();
-    let (bot, bot_sid) = create_bot(&engine, "ReviewBot", json!({})).await;
+    let (bot, bot_sid) = create_bot(
+        &engine,
+        "ReviewBot",
+        json!({
+            "sops": [{
+                "id": "sop_release",
+                "name": "Release review",
+                "enabled": true,
+                "when": "release tasks",
+                "how": "run checks",
+                "delivery": "all tests green"
+            }]
+        }),
+    )
+    .await;
 
+    // Part (a): Non-SOP task reporting `ready` is completely silent for the owner and wakes parent Bot.
+    let silent_sid = "sess_task_ready_silent".to_string();
+    let silent_tid = "task_ready_silent".to_string();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: silent_tid.clone(),
+                bot_id: bot.id.clone(),
+                title: "Silent ready task".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/demo-silent".into(),
+                workspace: "/tmp/demo".into(),
+                session_id: Some(silent_sid.clone()),
+                spec: json!({ "mode": "worktree" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+
+    backend.events.lock().unwrap().clear();
+    backend.session_events.lock().unwrap().clear();
+    let sends_before_silent = backend.calls("session.send").len();
+    let rep_silent = engine
+        .mcp_call(
+            &silent_sid,
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({
+                "action": "report",
+                "args": {
+                    "state": "ready",
+                    "summary": "All unit tests passed."
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let rep_silent_parsed: Value =
+        serde_json::from_str(rep_silent["content"][0]["text"].as_str().unwrap_or("")).unwrap();
+    assert_eq!(rep_silent_parsed["state"].as_str(), Some("ready"));
+    assert_eq!(engine.store.task(&silent_tid).unwrap().state, TaskState::Ready);
+    assert!(
+        engine
+            .store
+            .pending_interactions_for_task(&silent_tid, None)
+            .unwrap()
+            .is_empty(),
+        "non-SOP ready report must not create a task_ready interaction"
+    );
+    assert!(engine.store.attention(Some(&bot.id)).unwrap().is_empty());
+    assert!(
+        backend.session_events.lock().unwrap().is_empty(),
+        "non-SOP ready report must emit zero inline BotInteraction cards"
+    );
+    assert!(
+        !backend.events.lock().unwrap().iter().any(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("bots.interaction" | "bots.notify" | "bots.attention")
+            )
+        }),
+        "non-SOP ready report must emit zero owner popups"
+    );
+    assert!(
+        backend.calls("session.send").len() > sends_before_silent
+            || !engine
+                .bots
+                .lock()
+                .unwrap()
+                .get(&bot.id)
+                .map(|rt| rt.inbox.is_empty())
+                .unwrap_or(true),
+        "non-SOP ready report must wake parent Bot"
+    );
+
+    // Part (b): Explicit `accept_ready(notify: true)` on an SOP reviewing task emits a single
+    // never-expiring `task_ready` card (zero duplicate `bots.notify` / `attention`) and settles on resolve.
     let task_sid = "sess_task_ready_1".to_string();
     let task_id = "task_ready_1".to_string();
     engine
@@ -4100,7 +4404,7 @@ async fn task_ready_report_emits_inline_chat_card_without_duplicate_attention_an
                     "repo": "/tmp/demo"
                 })),
                 session_id: Some(task_sid.clone()),
-                spec: json!({ "mode": "worktree" }),
+                spec: json!({ "mode": "worktree", "sop": "sop_release" }),
                 created_at: now_ms(),
                 ..Default::default()
             },
@@ -4109,7 +4413,6 @@ async fn task_ready_report_emits_inline_chat_card_without_duplicate_attention_an
         )
         .unwrap();
 
-    // Task reports ready: emits inline `task_ready` BotInteraction (no expires_at, no duplicate attention)
     let rep = engine
         .mcp_call(
             &task_sid,
@@ -4128,7 +4431,29 @@ async fn task_ready_report_emits_inline_chat_card_without_duplicate_attention_an
         .unwrap();
     let rep_txt = rep["content"][0]["text"].as_str().unwrap_or("");
     let rep_parsed: Value = serde_json::from_str(rep_txt).expect("valid task report JSON");
-    assert_eq!(rep_parsed["state"].as_str(), Some("ready"), "unexpected response: {rep_txt}");
+    assert_eq!(rep_parsed["state"].as_str(), Some("reviewing"), "unexpected response: {rep_txt}");
+
+    backend.events.lock().unwrap().clear();
+    backend.session_events.lock().unwrap().clear();
+    let accept = engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "accept_ready",
+                "args": {
+                    "task_id": task_id,
+                    "notify": true
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let accept_parsed: Value =
+        serde_json::from_str(accept["content"][0]["text"].as_str().unwrap_or("")).unwrap();
+    assert_eq!(accept_parsed["ready"], true);
+    assert_eq!(accept_parsed["notified"], true);
 
     let pending = engine
         .store
@@ -4143,8 +4468,24 @@ async fn task_ready_report_emits_inline_chat_card_without_duplicate_attention_an
     assert_eq!(inter.payload["hasWorktree"].as_bool(), Some(true));
     assert!(
         engine.store.attention(Some(&bot.id)).unwrap().is_empty(),
-        "ready report must not duplicate a legacy attention row"
+        "explicit accept_ready must not duplicate a legacy attention row"
     );
+    {
+        let evs = backend.events.lock().unwrap();
+        assert_eq!(
+            evs.iter().filter(|e| e["type"] == "bots.interaction").count(),
+            1
+        );
+        assert_eq!(
+            evs.iter().filter(|e| e["type"] == "bots.notify").count(),
+            0,
+            "APP_INSTANCE must not duplicate bots.interaction as bots.notify"
+        );
+        assert_eq!(
+            evs.iter().filter(|e| e["type"] == "bots.attention").count(),
+            0
+        );
+    }
 
     // Tick must NOT expire task_ready
     engine.tick().await;
@@ -4225,7 +4566,63 @@ async fn task_ready_interactions_settle_across_mark_done_reopen_stop_and_notify_
     let (engine, backend) = make_engine();
     let (bot, bot_sid) = create_bot(&engine, "LifecycleBot", json!({})).await;
 
-    // 1. tasks.markDone settles pending task_ready interaction + clears any legacy attention
+    // 1a. promote_reviewing_to_ready with notify=false transitions silently with ZERO interactions/events/outbox
+    let tid_silent = "task_ready_silent_promote".to_string();
+    let tsid_silent = "sess_ready_silent_promote".to_string();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: tid_silent.clone(),
+                bot_id: bot.id.clone(),
+                title: "Quietly refactor parser".into(),
+                state: TaskState::Reviewing,
+                host: "local".into(),
+                cwd: "/tmp/demo".into(),
+                session_id: Some(tsid_silent.clone()),
+                spec: json!({ "mode": "repo" }),
+                last_report: Some(json!({ "state": "ready", "summary": "Parser refactored" })),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    backend.events.lock().unwrap().clear();
+    backend.session_events.lock().unwrap().clear();
+    engine
+        .promote_reviewing_to_ready(&tid_silent, false, Some("Quietly ready"))
+        .await
+        .unwrap();
+    assert_eq!(engine.store.task(&tid_silent).unwrap().state, TaskState::Ready);
+    assert!(
+        engine
+            .store
+            .pending_interactions_for_task(&tid_silent, None)
+            .unwrap()
+            .is_empty(),
+        "notify=false must not create any pending task_ready interaction"
+    );
+    assert!(
+        backend.session_events.lock().unwrap().is_empty(),
+        "notify=false must emit zero inline BotInteraction cards"
+    );
+    assert!(
+        !backend.events.lock().unwrap().iter().any(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("bots.interaction" | "bots.notify" | "bots.attention")
+            )
+        }),
+        "notify=false must not emit any owner popup event"
+    );
+    assert!(
+        engine.store.outbox_list(None, Some(&bot.id), 20).unwrap().is_empty(),
+        "notify=false must enqueue zero outbox rows"
+    );
+
+    // 1b. promote_reviewing_to_ready with notify=true creates a pending task_ready card settled by tasks.markDone
     let tid1 = "task_ready_markdone".to_string();
     let tsid1 = "sess_ready_markdone".to_string();
     engine
@@ -4248,28 +4645,38 @@ async fn task_ready_interactions_settle_across_mark_done_reopen_stop_and_notify_
             None,
         )
         .unwrap();
-    // promote_reviewing_to_ready with notify=false emits inline chat card without bots.interaction popup
     backend.events.lock().unwrap().clear();
     engine
-        .promote_reviewing_to_ready(&tid1, false, Some("Quietly ready"))
+        .promote_reviewing_to_ready(&tid1, true, Some("Ready for inspection"))
         .await
         .unwrap();
-    assert!(
-        !backend
+    assert_eq!(
+        backend
             .events
             .lock()
             .unwrap()
             .iter()
-            .any(|e| e["type"].as_str() == Some("bots.interaction")),
-        "notify=false must not emit external bots.interaction alert"
+            .filter(|e| e["type"] == "bots.interaction")
+            .count(),
+        1
+    );
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "bots.notify")
+            .count(),
+        0
     );
     let inter1 = engine
         .store
         .pending_interactions_for_task(&tid1, Some("task_ready"))
         .unwrap()
         .pop()
-        .expect("task_ready interaction created");
-    assert_eq!(inter1.summary, "Quietly ready");
+        .expect("task_ready interaction created when notify=true");
+    assert_eq!(inter1.summary, "Ready for inspection");
 
     engine
         .command(yi_proto::methods::TASKS_MARK_DONE, json!({ "id": tid1 }))
@@ -4728,4 +5135,1568 @@ async fn task_ready_review_hardening_guards() {
         .await
         .unwrap();
     assert_eq!(count_entries(), before, "idempotent markDone must not duplicate journal entries");
+}
+
+async fn start_ephemeral_ycp_ws(engine: &Arc<Engine>) -> crate::ycp::GatewayStatus {
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let gw = engine.ycp.start_ws(engine.clone(), port).await;
+    assert!(gw.running, "YCP gateway failed to start: {:?}", gw.error);
+    gw
+}
+
+#[tokio::test]
+async fn task_ready_report_is_silent_for_owner_and_wakes_parent_bot() {
+    let (engine, backend) = make_engine();
+    let gw = start_ephemeral_ycp_ws(&engine).await;
+    let (bot, _bot_sid) = create_bot(
+        &engine,
+        "SilentReadyBot",
+        json!({
+            "notify": ["app", "ext_feishu"],
+            "owners": [{ "connectorId": "ext_feishu", "ids": ["ou_owner_1"] }]
+        }),
+    )
+    .await;
+
+    let created = engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_feishu",
+                "name": "Feishu Notify",
+                "mode": "standalone",
+                "bindings": [{
+                    "botId": bot.id,
+                    "enabled": true,
+                    "scopes": ["inbox:write", "outbox:write", "interactions:resolve"],
+                    "meta": { "chatId": "oc_ready" }
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(&gw.url).await.unwrap();
+    ws.send(Message::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "1.0",
+                "token": token,
+                "clientInfo": { "name": "feishu-ready-test", "version": "1.0.0" },
+                "capabilities": ["inbox", "outbox", "outbox.interactive", "outbox.update"]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let init_resp: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(init_resp["result"]["connectorId"], "ext_feishu");
+
+    let tid = "tsk_silent_1a".to_string();
+    let tsid = "sess_silent_1a".to_string();
+    let task_row = crate::store::TaskRow {
+        id: tid.clone(),
+        bot_id: bot.id.clone(),
+        title: "Build dashboard widget".into(),
+        state: TaskState::Working,
+        host: "local".into(),
+        cwd: "/tmp/wt-1a".into(),
+        workspace: "/tmp/repo".into(),
+        session_id: Some(tsid.clone()),
+        spec: json!({ "mode": "worktree" }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.spawn(&task_row, &[], None).unwrap();
+
+    // Seed stale `task_ready`, `task_decision`, and task `attention` to verify silent ready cleans all of them.
+    let stale_ready = engine
+        .create_task_ready_interaction(&bot, &task_row, "Old ready", None, false)
+        .await
+        .unwrap();
+    let stale_dec = engine
+        .create_interaction_with_notify(
+            &bot,
+            crate::store::InteractionRow {
+                kind: "task_decision".into(),
+                task_id: Some(tid.clone()),
+                title: "Old decision".into(),
+                summary: "Pick A or B".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    engine.store.add_attention(&crate::store::Attention {
+        id: "at_stale_1a".into(),
+        bot_id: bot.id.clone(),
+        task_id: Some(tid.clone()),
+        source: "task".into(),
+        text: "Stale task alert".into(),
+        urgency: "normal".into(),
+        at: now_ms(),
+    }).unwrap();
+
+    let outbox_before = engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap().len();
+    let sends_before = backend.calls("session.send").len();
+    backend.events.lock().unwrap().clear();
+    backend.session_events.lock().unwrap().clear();
+
+    let rep = engine
+        .mcp_call(
+            &tsid,
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({
+                "action": "report",
+                "args": {
+                    "state": "ready",
+                    "summary": "Widget built and verified."
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let rep_parsed: Value =
+        serde_json::from_str(rep["content"][0]["text"].as_str().unwrap_or("")).unwrap();
+    assert_eq!(rep_parsed["recorded"], true);
+    assert_eq!(rep_parsed["state"], "ready");
+
+    // Allow any spawned tasks to flush.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    assert_eq!(engine.store.task(&tid).unwrap().state, TaskState::Ready);
+    assert!(engine.store.pending_interactions_for_task(&tid, None).unwrap().is_empty());
+    assert_eq!(engine.store.interaction(&stale_ready.id).unwrap().state, InteractionState::Resolved);
+    assert_eq!(engine.store.interaction(&stale_dec.id).unwrap().state, InteractionState::Resolved);
+    assert_eq!(engine.store.interaction(&stale_dec.id).unwrap().decision.as_deref(), Some("superseded"));
+    assert!(engine.store.attention(Some(&bot.id)).unwrap().is_empty());
+
+    // Zero new pending BotInteraction cards emitted (only settled receipts for stale cards).
+    {
+        let sess_evs = backend.session_events.lock().unwrap();
+        assert!(
+            !sess_evs.iter().any(|(_, b)| matches!(
+                b,
+                yi_proto::EventBody::BotInteraction { state, .. } if state == "pending"
+            )),
+            "silent ready must not emit any pending BotInteraction card"
+        );
+    }
+
+    // Zero owner alert events emitted.
+    {
+        let evs = backend.events.lock().unwrap();
+        assert_eq!(evs.iter().filter(|e| e["type"] == "bots.interaction").count(), 0);
+        assert_eq!(evs.iter().filter(|e| e["type"] == "bots.notify").count(), 0);
+        assert_eq!(evs.iter().filter(|e| e["type"] == "bots.attention").count(), 0);
+    }
+
+    // Zero external outbox messages added.
+    let outbox_after = engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap().len();
+    assert_eq!(outbox_after, outbox_before, "silent ready must enqueue zero external outbox rows");
+
+    // Parent Bot was woken with `<report ... state="ready">`.
+    let sent_after = backend.calls("session.send");
+    assert!(
+        sent_after.len() > sends_before
+            && sent_after[sends_before..]
+                .iter()
+                .any(|p| p["text"].as_str().unwrap_or("").contains("state=\"ready\"")),
+        "silent ready must wake parent Bot with <report state=\"ready\">"
+    );
+
+    // Owner can still mark the task done manually via tasks.markDone.
+    engine
+        .command(yi_proto::methods::TASKS_MARK_DONE, json!({ "id": tid }))
+        .await
+        .unwrap();
+    assert_eq!(engine.store.task(&tid).unwrap().state, TaskState::Done);
+
+    let _ = ws.close(None).await;
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn sop_accept_ready_defaults_silent_and_explicit_notify_true_dedups_app() {
+    let (engine, backend) = make_engine();
+    let (bot, bot_sid) = create_bot(
+        &engine,
+        "SopBot",
+        json!({
+            "notify": ["app", "ext_feishu"],
+            "sops": [{
+                "id": "sop_qa",
+                "name": "QA Gate",
+                "enabled": true,
+                "when": "qa",
+                "how": "verify",
+                "delivery": "passing suite"
+            }]
+        }),
+    )
+    .await;
+    engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_feishu",
+                "name": "Feishu QA",
+                "mode": "standalone",
+                "bindings": [{
+                    "botId": bot.id,
+                    "enabled": true,
+                    "scopes": ["outbox:write", "interactions:resolve"],
+                    "meta": { "chatId": "oc_qa" }
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Helper to spawn a Working SOP task and report ready into Reviewing.
+    let spawn_reviewing = |tid: &str, tsid: &str, title: &str, review_count: u32| {
+        engine
+            .store
+            .spawn(
+                &crate::store::TaskRow {
+                    id: tid.into(),
+                    bot_id: bot.id.clone(),
+                    title: title.into(),
+                    state: TaskState::Working,
+                    host: "local".into(),
+                    cwd: "/tmp/sop".into(),
+                    session_id: Some(tsid.into()),
+                    spec: json!({ "mode": "repo", "sop": "sop_qa", "reviewCount": review_count }),
+                    created_at: now_ms(),
+                    ..Default::default()
+                },
+                &[],
+                None,
+            )
+            .unwrap();
+    };
+
+    // Case A: SOP task reports ready -> Reviewing; parent Bot calls `accept_ready(task_id)` omitting `notify`.
+    spawn_reviewing("tsk_sop_a", "sess_sop_a", "SOP Silent Default", 0);
+    let r_a = engine
+        .mcp_call(
+            "sess_sop_a",
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "report", "args": { "state": "ready", "summary": "Case A done" } }),
+        )
+        .await
+        .unwrap();
+    let r_a_json: Value = serde_json::from_str(r_a["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(r_a_json["state"], "reviewing");
+
+    let feishu_before_a = engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap().len();
+    backend.events.lock().unwrap().clear();
+    backend.session_events.lock().unwrap().clear();
+    let acc_a = engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "accept_ready", "args": { "task_id": "tsk_sop_a" } }),
+        )
+        .await
+        .unwrap();
+    let acc_a_json: Value = serde_json::from_str(acc_a["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(acc_a_json["ready"], true);
+    assert_eq!(acc_a_json["notified"], false);
+    assert_eq!(engine.store.task("tsk_sop_a").unwrap().state, TaskState::Ready);
+    assert!(engine.store.pending_interactions_for_task("tsk_sop_a", None).unwrap().is_empty());
+    assert!(backend.session_events.lock().unwrap().is_empty());
+    {
+        let evs = backend.events.lock().unwrap();
+        assert_eq!(evs.iter().filter(|e| e["type"] == "bots.interaction").count(), 0);
+        assert_eq!(evs.iter().filter(|e| e["type"] == "bots.notify").count(), 0);
+        assert_eq!(evs.iter().filter(|e| e["type"] == "bots.attention").count(), 0);
+    }
+    assert_eq!(
+        engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap().len(),
+        feishu_before_a
+    );
+
+    // Case B: Second SOP task calls `accept_ready(task_id, notify: true)` -> 1 bots.interaction (with taskId/sessionId),
+    // 0 bots.notify, 0 bots.attention, and 1 ext_feishu confirm outbox row.
+    spawn_reviewing("tsk_sop_b", "sess_sop_b", "SOP Explicit Notify", 0);
+    engine
+        .mcp_call(
+            "sess_sop_b",
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "report", "args": { "state": "ready", "summary": "Case B done" } }),
+        )
+        .await
+        .unwrap();
+
+    let feishu_before_b = engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap().len();
+    backend.events.lock().unwrap().clear();
+    let acc_b = engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "accept_ready", "args": { "task_id": "tsk_sop_b", "notify": true } }),
+        )
+        .await
+        .unwrap();
+    let acc_b_json: Value = serde_json::from_str(acc_b["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(acc_b_json["ready"], true);
+    assert_eq!(acc_b_json["notified"], true);
+    assert_eq!(engine.store.task("tsk_sop_b").unwrap().state, TaskState::Ready);
+    let pending_b = engine.store.pending_interactions_for_task("tsk_sop_b", Some("task_ready")).unwrap();
+    assert_eq!(pending_b.len(), 1);
+    {
+        let evs = backend.events.lock().unwrap();
+        let inter_evs: Vec<&Value> = evs.iter().filter(|e| e["type"] == "bots.interaction").collect();
+        assert_eq!(inter_evs.len(), 1);
+        assert_eq!(inter_evs[0]["taskId"], "tsk_sop_b");
+        assert_eq!(inter_evs[0]["sessionId"], bot_sid);
+        assert_eq!(evs.iter().filter(|e| e["type"] == "bots.notify").count(), 0);
+        assert_eq!(evs.iter().filter(|e| e["type"] == "bots.attention").count(), 0);
+    }
+    let feishu_rows_b = engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap();
+    assert_eq!(feishu_rows_b.len(), feishu_before_b + 1);
+    assert_eq!(feishu_rows_b[0].action, "confirm");
+
+    // Case C1: `MAX_SOP_REVIEWS` circuit breaker promotes silently (`promotedToReady: true, notified: false`)
+    spawn_reviewing("tsk_sop_max", "sess_sop_max", "SOP Max Cycles", 1);
+    engine
+        .mcp_call(
+            "sess_sop_max",
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "report", "args": { "state": "ready", "summary": "Round 2" } }),
+        )
+        .await
+        .unwrap();
+    // Bump reviewCount to MAX_SOP_REVIEWS (2) while in Reviewing, then send_task triggers circuit breaker.
+    engine
+        .store
+        .update_task("tsk_sop_max", |fresh| {
+            fresh.spec["reviewCount"] = json!(2);
+            Ok(Some(()))
+        })
+        .unwrap();
+    let feishu_before_c1 = engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap().len();
+    backend.events.lock().unwrap().clear();
+    let max_res = engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "send_task", "args": { "task_id": "tsk_sop_max", "text": "Try another pass" } }),
+        )
+        .await
+        .unwrap();
+    let max_json: Value = serde_json::from_str(max_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(max_json["promotedToReady"], true);
+    assert_eq!(max_json["notified"], false);
+    assert!(
+        max_json["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("promoted to ready silently"),
+        "expected silent note, got: {max_json}"
+    );
+    assert_eq!(engine.store.task("tsk_sop_max").unwrap().state, TaskState::Ready);
+    assert!(engine.store.pending_interactions_for_task("tsk_sop_max", None).unwrap().is_empty());
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(
+                e["type"].as_str(),
+                Some("bots.interaction" | "bots.notify" | "bots.attention")
+            ))
+            .count(),
+        0
+    );
+    assert_eq!(
+        engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap().len(),
+        feishu_before_c1
+    );
+
+    // Case C2: `bot_updated` turn-end auto-promotion of `ended_reviewing` is also silent.
+    spawn_reviewing("tsk_sop_end", "sess_sop_end", "SOP Turn End Auto", 0);
+    engine
+        .mcp_call(
+            "sess_sop_end",
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "report", "args": { "state": "ready", "summary": "Turn end review" } }),
+        )
+        .await
+        .unwrap();
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.status = Some("running".into());
+        rt.sending = false;
+        rt.turn_reviewing = vec!["tsk_sop_end".into()];
+    }
+    let feishu_before_c2 = engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap().len();
+    backend.events.lock().unwrap().clear();
+    engine.observe(
+        "session.updated",
+        &json!({
+            "id": bot_sid,
+            "status": "idle",
+            "bot": { "botId": bot.id, "role": "bot" }
+        }),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(engine.store.task("tsk_sop_end").unwrap().state, TaskState::Ready);
+    assert!(engine.store.pending_interactions_for_task("tsk_sop_end", None).unwrap().is_empty());
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(
+                e["type"].as_str(),
+                Some("bots.interaction" | "bots.notify" | "bots.attention")
+            ))
+            .count(),
+        0
+    );
+    assert_eq!(
+        engine.store.outbox_list(Some("ext_feishu"), Some(&bot.id), 50).unwrap().len(),
+        feishu_before_c2
+    );
+}
+
+#[tokio::test]
+async fn interaction_app_channel_dedup_preserves_notify_human_and_external_connectors() {
+    let (engine, backend) = make_engine();
+    let gw = start_ephemeral_ycp_ws(&engine).await;
+    let (mock_mcp_url, mock_mcp_task) = spawn_mock_mcp_http_server().await;
+
+    // Sub-case A: Bot configured with BOTH `"app"` and `"ext_feishu"`.
+    let (bot, bot_sid) = create_bot(
+        &engine,
+        "DedupBot",
+        json!({
+            "notify": ["app", "ext_feishu"],
+            "owners": [{ "connectorId": "ext_feishu", "ids": ["ou_owner_a"] }],
+            "workspaces": [{ "name": "demo", "host": "local", "cwd": "/tmp/demo" }],
+            "policy": {
+                "replyOwner": "confirm",
+                "replyExternal": "confirm",
+                "sendExternal": "confirm",
+                "spawnReadonlyTask": "confirm",
+                "spawnMutateTask": "confirm",
+                "toolRead": "auto",
+                "toolWrite": "confirm",
+                "toolDestructive": "confirm"
+            }
+        }),
+    )
+    .await;
+    let (other_bot, _other_sid) = create_bot(&engine, "OtherBotDedup", json!({})).await;
+    let (ext_only_bot, ext_only_sid) = create_bot(
+        &engine,
+        "ExtOnlyBot",
+        json!({
+            "notify": ["ext_feishu"],
+            "owners": [{ "connectorId": "ext_feishu", "ids": ["ou_owner_b"] }]
+        }),
+    )
+    .await;
+
+    let created = engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_feishu",
+                "name": "Feishu Dedup",
+                "mode": "standalone",
+                "bindings": [
+                    {
+                        "botId": bot.id,
+                        "enabled": true,
+                        "scopes": ["inbox:write", "outbox:write", "mcp:expose", "interactions:resolve"],
+                        "meta": { "chatId": "oc_a" }
+                    },
+                    {
+                        "botId": ext_only_bot.id,
+                        "enabled": true,
+                        "scopes": ["inbox:write", "outbox:write", "interactions:resolve"],
+                        "meta": { "chatId": "oc_b" }
+                    }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(&gw.url).await.unwrap();
+    ws.send(Message::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "1.0",
+                "token": token,
+                "clientInfo": { "name": "feishu-dedup", "version": "1.0.0" },
+                "capabilities": ["inbox", "outbox", "outbox.interactive", "outbox.update", "mcp"],
+                "mcpServers": [{
+                    "name": "feishu",
+                    "description": "Feishu MCP",
+                    "transport": "http",
+                    "url": mock_mcp_url,
+                    "mount": "bot_and_tasks",
+                    "riskDefault": "write"
+                }]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+
+    // Seed an external event + tasks for policy confirm & cross-Bot checks.
+    let ev_row = EventRow {
+        id: "ev_dedup_1".into(),
+        bot_id: bot.id.clone(),
+        connector_id: "ext_feishu".into(),
+        event_key: "ek_dedup_1".into(),
+        event_type: "message".into(),
+        thread: "th_dedup_1".into(),
+        channel_type: "dm".into(),
+        channel_name: String::new(),
+        sender: "ou_stranger".into(),
+        sender_name: "Stranger".into(),
+        sender_role: "user".into(),
+        addressed: true,
+        text: "Please handle this".into(),
+        disposition: EventDisposition::Queued,
+        at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev_row, None, now_ms()).unwrap();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tsk_repo_upg".into(),
+                bot_id: bot.id.clone(),
+                title: "Repo upgrade check".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/demo".into(),
+                workspace: "/tmp/demo".into(),
+                session_id: Some("sess_repo_upg".into()),
+                spec: json!({ "mode": "repo" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tsk_foreign_dedup".into(),
+                bot_id: other_bot.id.clone(),
+                title: "Foreign task".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/other".into(),
+                session_id: Some("sess_foreign_dedup".into()),
+                spec: json!({ "mode": "scratch" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+
+    let count_ev = |kind: &str| {
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == kind)
+            .count()
+    };
+    let count_feishu = |bot_id: &str, action: &str| {
+        engine
+            .store
+            .outbox_list(Some("ext_feishu"), Some(bot_id), 100)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.action == action)
+            .count()
+    };
+
+    // A1: ask_confirm -> 1 bots.interaction, 0 bots.notify, 0 bots.attention, 1 Feishu confirm
+    let f_before = count_feishu(&bot.id, "confirm");
+    backend.events.lock().unwrap().clear();
+    engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "ask_confirm", "args": { "title": "Ship release?", "summary": "Confirm deploy" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count_ev("bots.interaction"), 1);
+    assert_eq!(count_ev("bots.notify"), 0);
+    assert_eq!(count_ev("bots.attention"), 0);
+    assert_eq!(count_feishu(&bot.id, "confirm"), f_before + 1);
+
+    // A2: Policy confirms under non-owner engine turn: reply, spawn_task, mcp_call, upgrade_worktree, plus owner-turn update_config
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.status = Some("running".into());
+        rt.turn_trust = TurnTrust::External;
+        rt.turn_events = vec!["ev_dedup_1".into()];
+    }
+    for (server, tool, args) in [
+        (
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "reply", "args": { "event_id": "ev_dedup_1", "text": "Draft reply" } }),
+        ),
+        (
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "spawn_task", "args": { "title": "Need approval task", "mode": "scratch" } }),
+        ),
+        (
+            EXT_MCP_SERVER,
+            "mcp_call",
+            json!({ "server": "feishu", "tool": "feishu_delete_chat", "arguments": { "chatId": "oc_a" } }),
+        ),
+        (
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "send_task", "args": { "task_id": "tsk_repo_upg", "mode": "worktree", "text": "Edit files" } }),
+        ),
+    ] {
+        let fb = count_feishu(&bot.id, "confirm");
+        backend.events.lock().unwrap().clear();
+        let r = engine.mcp_call(&bot_sid, server, tool, args).await.unwrap();
+        assert_eq!(r["isError"], false, "unexpected tool error: {r}");
+        assert_eq!(count_ev("bots.interaction"), 1, "expected 1 bots.interaction for {tool}");
+        assert_eq!(count_ev("bots.notify"), 0, "expected 0 bots.notify for {tool}");
+        assert_eq!(count_ev("bots.attention"), 0, "expected 0 bots.attention for {tool}");
+        assert_eq!(count_feishu(&bot.id, "confirm"), fb + 1, "expected 1 Feishu confirm for {tool}");
+    }
+    // Owner-turn sensitive `update_config`
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.turn_trust = TurnTrust::Owner;
+        rt.status = Some("idle".into());
+    }
+    let fb_cfg = count_feishu(&bot.id, "confirm");
+    backend.events.lock().unwrap().clear();
+    let cfg_res = engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "update_config",
+                "args": {
+                    "reason": "Auto route everything",
+                    "changes": {
+                        "rules": [{
+                            "id": "r_auto_dedup",
+                            "name": "Auto all",
+                            "enabled": true,
+                            "match": {},
+                            "action": "route",
+                            "route": { "policy": "auto" }
+                        }]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let cfg_parsed: Value = serde_json::from_str(cfg_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cfg_parsed["pendingConfirmation"], true);
+    assert_eq!(count_ev("bots.interaction"), 1);
+    assert_eq!(count_ev("bots.notify"), 0);
+    assert_eq!(count_ev("bots.attention"), 0);
+    assert_eq!(count_feishu(&bot.id, "confirm"), fb_cfg + 1);
+
+    // A3: task_report("blocked") -> 1 bots.interaction, 0 bots.notify, 0 bots.attention, 0 Attention rows, 1 Feishu confirm (0 Feishu notify!)
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tsk_blocked_dedup".into(),
+                bot_id: bot.id.clone(),
+                title: "Blocked worker".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/blk".into(),
+                session_id: Some("sess_blocked_dedup".into()),
+                spec: json!({ "mode": "worktree" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    let fc_blk = count_feishu(&bot.id, "confirm");
+    let fn_blk = count_feishu(&bot.id, "notify");
+    backend.events.lock().unwrap().clear();
+    engine
+        .mcp_call(
+            "sess_blocked_dedup",
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({
+                "action": "report",
+                "args": {
+                    "state": "blocked",
+                    "summary": "Need storage choice",
+                    "question": "SQLite or Postgres?",
+                    "options": ["SQLite", "Postgres"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_ev("bots.interaction"), 1);
+    assert_eq!(count_ev("bots.notify"), 0);
+    assert_eq!(count_ev("bots.attention"), 0);
+    assert!(
+        engine
+            .store
+            .attention(Some(&bot.id))
+            .unwrap()
+            .iter()
+            .all(|a| a.task_id.as_deref() != Some("tsk_blocked_dedup")),
+        "blocked must not insert a redundant task Attention row"
+    );
+    assert_eq!(count_feishu(&bot.id, "confirm"), fc_blk + 1);
+    assert_eq!(count_feishu(&bot.id, "notify"), fn_blk, "blocked must not duplicate a Feishu plain notify");
+
+    // A4: notify_human -> 0 bots.interaction, 1 bots.notify (source="notify", sessionId=bot_sid, no duplicated bot name),
+    // 0 bots.attention, 1 Feishu notify (keeping "{bot_name}\n{text}" and empty meta)
+    let fn_nh = count_feishu(&bot.id, "notify");
+    backend.events.lock().unwrap().clear();
+    engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "notify_human", "args": { "text": "Deploy complete" } }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_ev("bots.interaction"), 0);
+    assert_eq!(count_ev("bots.attention"), 0);
+    let nh_evs: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.notify")
+        .cloned()
+        .collect();
+    assert_eq!(nh_evs.len(), 1);
+    assert_eq!(nh_evs[0]["title"], "DedupBot");
+    assert_eq!(nh_evs[0]["body"], "Deploy complete");
+    assert_eq!(nh_evs[0]["source"], "notify");
+    assert_eq!(nh_evs[0]["sessionId"], bot_sid);
+    assert!(nh_evs[0]["attentionId"].as_str().is_some_and(|s| !s.is_empty()));
+    let feishu_notifs: Vec<_> = engine
+        .store
+        .outbox_list(Some("ext_feishu"), Some(&bot.id), 100)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "notify")
+        .collect();
+    assert_eq!(feishu_notifs.len(), fn_nh + 1);
+    assert_eq!(feishu_notifs[0].payload.text, "DedupBot\nDeploy complete");
+    assert_eq!(feishu_notifs[0].payload.meta, json!({}));
+
+    // A5: task_report("failed") -> 0 bots.interaction, 1 bots.notify (source="task", taskId, sessionId=task_sid), 0 bots.attention, 1 Feishu notify
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tsk_fail_dedup".into(),
+                bot_id: bot.id.clone(),
+                title: "Fail worker".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/fail".into(),
+                session_id: Some("sess_fail_dedup".into()),
+                spec: json!({ "mode": "scratch" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    let fn_fail = count_feishu(&bot.id, "notify");
+    backend.events.lock().unwrap().clear();
+    engine
+        .mcp_call(
+            "sess_fail_dedup",
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "report", "args": { "state": "failed", "summary": "Build crashed" } }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_ev("bots.interaction"), 0);
+    assert_eq!(count_ev("bots.attention"), 0);
+    let fail_evs: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.notify")
+        .cloned()
+        .collect();
+    assert_eq!(fail_evs.len(), 1);
+    assert_eq!(fail_evs[0]["source"], "task");
+    assert_eq!(fail_evs[0]["taskId"], "tsk_fail_dedup");
+    assert_eq!(fail_evs[0]["sessionId"], "sess_fail_dedup");
+    assert!(fail_evs[0]["attentionId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(count_feishu(&bot.id, "notify"), fn_fail + 1);
+
+    // A6: notify_human(task_id = foreign task) -> sessionId must be null (no cross-Bot leak)
+    backend.events.lock().unwrap().clear();
+    engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "notify_human", "args": { "text": "Foreign ref", "task_id": "tsk_foreign_dedup" } }),
+        )
+        .await
+        .unwrap();
+    let foreign_evs: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.notify")
+        .cloned()
+        .collect();
+    assert_eq!(foreign_evs.len(), 1);
+    assert!(foreign_evs[0]["sessionId"].is_null());
+    // Wait for A6's spawned external Feishu notify outbox row to settle before snapshotting A7.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while count_feishu(&bot.id, "notify") < fn_fail + 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(count_feishu(&bot.id, "notify"), fn_fail + 2);
+
+    // A7: task_report("dropped") -> 0 bots.interaction, 0 bots.notify, 0 bots.attention, 0 Feishu
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tsk_drop_dedup".into(),
+                bot_id: bot.id.clone(),
+                title: "Drop worker".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/drop".into(),
+                session_id: Some("sess_drop_dedup".into()),
+                spec: json!({ "mode": "scratch" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    let fn_drop = count_feishu(&bot.id, "notify");
+    let fc_drop = count_feishu(&bot.id, "confirm");
+    backend.events.lock().unwrap().clear();
+    engine
+        .mcp_call(
+            "sess_drop_dedup",
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "report", "args": { "state": "dropped", "summary": "Duplicate request" } }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_ev("bots.interaction"), 0);
+    assert_eq!(count_ev("bots.notify"), 0);
+    assert_eq!(count_ev("bots.attention"), 0);
+    assert_eq!(count_feishu(&bot.id, "notify"), fn_drop);
+    assert_eq!(count_feishu(&bot.id, "confirm"), fc_drop);
+
+    // A8: task_updated entering pending permission -> persists task Attention + 1 Feishu notify, 0 bots.notify, 0 bots.attention
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tsk_perm_dedup".into(),
+                bot_id: bot.id.clone(),
+                title: "Perm worker".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/perm".into(),
+                session_id: Some("sess_perm_dedup".into()),
+                spec: json!({ "mode": "worktree" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    let fn_perm = count_feishu(&bot.id, "notify");
+    backend.events.lock().unwrap().clear();
+    engine.observe(
+        "session.updated",
+        &json!({
+            "id": "sess_perm_dedup",
+            "status": "waiting-permission",
+            "pending": { "title": "Run cargo test", "question": false },
+            "bot": { "botId": bot.id, "role": "task", "taskId": "tsk_perm_dedup" }
+        }),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_ev("bots.notify"), 0);
+    assert_eq!(count_ev("bots.attention"), 0);
+    assert!(
+        engine
+            .store
+            .attention(Some(&bot.id))
+            .unwrap()
+            .iter()
+            .any(|a| a.task_id.as_deref() == Some("tsk_perm_dedup") && a.source == "task"),
+        "permission request must persist task Attention row for Bot badge"
+    );
+    assert_eq!(count_feishu(&bot.id, "notify"), fn_perm + 1);
+
+    // A9: Direct enqueue_outbox(APP_INSTANCE, action="confirm") -> state="skipped", attempts=0, 0 bots.notify, not persisted
+    backend.events.lock().unwrap().clear();
+    let direct_skip = engine
+        .enqueue_outbox(crate::store::OutboxRow {
+            id: String::new(),
+            idempotency_key: "direct-app-confirm-skip".into(),
+            connector_id: crate::builtin::APP_INSTANCE.into(),
+            bot_id: Some(bot.id.clone()),
+            action: "confirm".into(),
+            payload: crate::ycp::protocol::OutboxPayload {
+                text: "Skip me".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(direct_skip.state, "skipped");
+    assert_eq!(direct_skip.attempts, 0);
+    assert_eq!(count_ev("bots.notify"), 0);
+    assert!(engine.store.outbox_by_key("direct-app-confirm-skip").is_err());
+
+    // Sub-case B: Bot configured WITHOUT `"app"` (`notify: ["ext_feishu"]`)
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tsk_ext_fail".into(),
+                bot_id: ext_only_bot.id.clone(),
+                title: "Ext fail worker".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/extfail".into(),
+                session_id: Some("sess_ext_fail".into()),
+                spec: json!({ "mode": "scratch" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: "tsk_ext_perm".into(),
+                bot_id: ext_only_bot.id.clone(),
+                title: "Ext perm worker".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/extperm".into(),
+                session_id: Some("sess_ext_perm".into()),
+                spec: json!({ "mode": "worktree" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+
+    // B1: notify_human -> 1 fallback bots.attention (attentionId, botName, source="notify", sessionId=ext_only_sid), 0 bots.notify, 1 Feishu notify
+    let fb1 = count_feishu(&ext_only_bot.id, "notify");
+    backend.events.lock().unwrap().clear();
+    engine
+        .mcp_call(
+            &ext_only_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "notify_human", "args": { "text": "No-app notify" } }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_ev("bots.notify"), 0);
+    let b1_evs: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.attention")
+        .cloned()
+        .collect();
+    assert_eq!(b1_evs.len(), 1);
+    assert!(b1_evs[0]["attentionId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(b1_evs[0]["botName"], "ExtOnlyBot");
+    assert_eq!(b1_evs[0]["source"], "notify");
+    assert_eq!(b1_evs[0]["sessionId"], ext_only_sid);
+    assert_eq!(count_feishu(&ext_only_bot.id, "notify"), fb1 + 1);
+
+    // B2: task_report("failed") -> 1 fallback bots.attention (source="task", taskId, sessionId="sess_ext_fail"), 0 bots.notify, 1 Feishu notify
+    let fb2 = count_feishu(&ext_only_bot.id, "notify");
+    backend.events.lock().unwrap().clear();
+    engine
+        .mcp_call(
+            "sess_ext_fail",
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({ "action": "report", "args": { "state": "failed", "summary": "Ext crash" } }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_ev("bots.notify"), 0);
+    let b2_evs: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.attention")
+        .cloned()
+        .collect();
+    assert_eq!(b2_evs.len(), 1);
+    assert!(b2_evs[0]["attentionId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(b2_evs[0]["source"], "task");
+    assert_eq!(b2_evs[0]["taskId"], "tsk_ext_fail");
+    assert_eq!(b2_evs[0]["sessionId"], "sess_ext_fail");
+    assert_eq!(count_feishu(&ext_only_bot.id, "notify"), fb2 + 1);
+
+    // B3: system_attention -> 1 fallback bots.attention (source="system", sessionId=null), 0 bots.notify, 1 Feishu notify
+    let fb3 = count_feishu(&ext_only_bot.id, "notify");
+    backend.events.lock().unwrap().clear();
+    engine.system_attention(&ext_only_bot.id, "Ext outbox error", "high");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_ev("bots.notify"), 0);
+    let b3_evs: Vec<Value> = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.attention")
+        .cloned()
+        .collect();
+    assert_eq!(b3_evs.len(), 1);
+    assert!(b3_evs[0]["attentionId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(b3_evs[0]["source"], "system");
+    assert!(b3_evs[0]["sessionId"].is_null());
+    assert_eq!(count_feishu(&ext_only_bot.id, "notify"), fb3 + 1);
+
+    // B4: task_updated (permission) -> 0 bots.attention, 0 bots.notify, persists Attention + 1 Feishu notify
+    let fb4 = count_feishu(&ext_only_bot.id, "notify");
+    backend.events.lock().unwrap().clear();
+    engine.observe(
+        "session.updated",
+        &json!({
+            "id": "sess_ext_perm",
+            "status": "waiting-permission",
+            "pending": { "title": "Edit file", "question": false },
+            "bot": { "botId": ext_only_bot.id, "role": "task", "taskId": "tsk_ext_perm" }
+        }),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(count_ev("bots.attention"), 0);
+    assert_eq!(count_ev("bots.notify"), 0);
+    assert!(
+        engine
+            .store
+            .attention(Some(&ext_only_bot.id))
+            .unwrap()
+            .iter()
+            .any(|a| a.task_id.as_deref() == Some("tsk_ext_perm"))
+    );
+    assert_eq!(count_feishu(&ext_only_bot.id, "notify"), fb4 + 1);
+
+    let _ = ws.close(None).await;
+    mock_mcp_task.abort();
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn blocked_task_decision_interactions_settle_across_all_lifecycle_transitions() {
+    let (engine, backend) = make_engine();
+    let gw = start_ephemeral_ycp_ws(&engine).await;
+    let (bot, bot_sid) = create_bot(
+        &engine,
+        "DecisionLifecycleBot",
+        json!({
+            "notify": ["app", "ext_feishu"],
+            "owners": [{ "connectorId": "ext_feishu", "ids": ["ou_owner_dec"] }],
+            "workspaces": [{ "name": "demo", "host": "local", "cwd": "/tmp/demo" }]
+        }),
+    )
+    .await;
+
+    let created = engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_feishu",
+                "name": "Feishu Decision",
+                "mode": "standalone",
+                "bindings": [{
+                    "botId": bot.id,
+                    "enabled": true,
+                    "scopes": ["outbox:write", "interactions:resolve"],
+                    "meta": { "chatId": "oc_dec" }
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(&gw.url).await.unwrap();
+    ws.send(Message::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "1.0",
+                "token": token,
+                "clientInfo": { "name": "feishu-dec-test", "version": "1.0.0" },
+                "capabilities": ["outbox", "outbox.interactive", "outbox.update"]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+
+    // Helper: spawn a task and put it in `blocked` state with a pending `task_decision` interaction.
+    let spawn_blocked = |tid: &str, tsid: Option<&str>, mode: &str, workspace: &str| {
+        let tid_s = tid.to_string();
+        let tsid_s = tsid.map(str::to_string);
+        let mode_s = mode.to_string();
+        let ws_s = workspace.to_string();
+        let engine = engine.clone();
+        let bot = bot.clone();
+        async move {
+            engine
+                .store
+                .spawn(
+                    &crate::store::TaskRow {
+                        id: tid_s.clone(),
+                        bot_id: bot.id.clone(),
+                        title: format!("Task {tid_s}"),
+                        state: TaskState::NeedsYou,
+                        host: "local".into(),
+                        cwd: if ws_s.is_empty() { "/tmp/demo".into() } else { ws_s.clone() },
+                        workspace: ws_s,
+                        session_id: tsid_s,
+                        spec: json!({ "mode": mode_s }),
+                        last_report: Some(json!({ "state": "blocked", "question": "Pick option?" })),
+                        created_at: now_ms(),
+                        ..Default::default()
+                    },
+                    &[],
+                    None,
+                )
+                .unwrap();
+            engine
+                .create_interaction(
+                    &bot,
+                    crate::store::InteractionRow {
+                        kind: "task_decision".into(),
+                        task_id: Some(tid_s.clone()),
+                        title: format!("Task needs decision: Task {tid_s}"),
+                        summary: "Pick option?".into(),
+                        options: vec![
+                            crate::ycp::protocol::InteractionOption {
+                                id: "opt_1".into(),
+                                label: "Option A".into(),
+                                style: "primary".into(),
+                            },
+                            crate::ycp::protocol::InteractionOption {
+                                id: "opt_2".into(),
+                                label: "Option B".into(),
+                                style: "default".into(),
+                            },
+                        ],
+                        allow_edit: true,
+                        payload: json!({ "taskId": tid_s, "mode": mode_s }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. stop_task -> superseded by actor
+    let d1 = spawn_blocked("td_stop", Some("sess_td_stop"), "worktree", "/tmp/demo").await;
+    engine.stop_task("td_stop", None).await.unwrap();
+    let d1_after = engine.store.interaction(&d1.id).unwrap();
+    assert_eq!(d1_after.state, InteractionState::Resolved);
+    assert_eq!(d1_after.decision.as_deref(), Some("superseded"));
+    assert_eq!(d1_after.resolved_by.as_deref(), Some("owner (app)"));
+
+    // 2. tasks.markDone -> task_decision is `superseded` (NOT `allow_once`)
+    let d2 = spawn_blocked("td_done", Some("sess_td_done"), "worktree", "/tmp/demo").await;
+    engine
+        .command(yi_proto::methods::TASKS_MARK_DONE, json!({ "id": "td_done" }))
+        .await
+        .unwrap();
+    let d2_after = engine.store.interaction(&d2.id).unwrap();
+    assert_eq!(d2_after.state, InteractionState::Resolved);
+    assert_eq!(d2_after.decision.as_deref(), Some("superseded"));
+
+    // 3. bot_close_task("done") & bot_close_task("failed") -> both settle task_decision as superseded
+    let d3a = spawn_blocked("td_close_done", Some("sess_td_close_done"), "repo", "/tmp/demo").await;
+    engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "close_task", "args": { "task_id": "td_close_done", "result": "done", "summary": "Closed done" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(engine.store.interaction(&d3a.id).unwrap().decision.as_deref(), Some("superseded"));
+
+    let d3b = spawn_blocked("td_close_fail", Some("sess_td_close_fail"), "repo", "/tmp/demo").await;
+    engine
+        .mcp_call(
+            &bot_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({ "action": "close_task", "args": { "task_id": "td_close_fail", "result": "failed", "summary": "Closed fail" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(engine.store.interaction(&d3b.id).unwrap().decision.as_deref(), Some("superseded"));
+
+    // 4. Non-answer send_to_task / reopen (settle_decisions = true) -> superseded by system ("Task reopened")
+    let d4 = spawn_blocked("td_reopen", Some("sess_td_reopen"), "worktree", "/tmp/demo").await;
+    let mut t4 = engine.store.task("td_reopen").unwrap();
+    engine.send_to_task(&mut t4, "Proceed without waiting".into()).await.unwrap();
+    let d4_after = engine.store.interaction(&d4.id).unwrap();
+    assert_eq!(d4_after.state, InteractionState::Resolved);
+    assert_eq!(d4_after.decision.as_deref(), Some("superseded"));
+    assert_eq!(d4_after.resolved_by.as_deref(), Some("system"));
+    assert_eq!(d4_after.result.as_deref(), Some("Task reopened"));
+
+    // 5a. tasks.retry when session is missing ("Session not found") -> requeues and settles task_decision
+    let d5a = spawn_blocked("td_retry_notfound", Some("sess_td_missing"), "scratch", "").await;
+    *backend.fail_session_send.lock().unwrap() = Some("Session not found: sess_td_missing".into());
+    // Allow start_queued/try_start's session.send to fail gracefully or succeed after clearing
+    let retry_res = engine
+        .command(yi_proto::methods::TASKS_RETRY, json!({ "id": "td_retry_notfound" }))
+        .await;
+    *backend.fail_session_send.lock().unwrap() = None;
+    let _ = retry_res;
+    let d5a_after = engine.store.interaction(&d5a.id).unwrap();
+    assert_eq!(d5a_after.state, InteractionState::Resolved);
+    assert_eq!(d5a_after.decision.as_deref(), Some("superseded"));
+
+    // 5b. tasks.retry with no session_id -> requeues and settles task_decision
+    let d5b = spawn_blocked("td_retry_nosess", None, "scratch", "").await;
+    engine
+        .command(yi_proto::methods::TASKS_RETRY, json!({ "id": "td_retry_nosess" }))
+        .await
+        .unwrap();
+    let d5b_after = engine.store.interaction(&d5b.id).unwrap();
+    assert_eq!(d5b_after.state, InteractionState::Resolved);
+    assert_eq!(d5b_after.decision.as_deref(), Some("superseded"));
+
+    // 6. upgrade_task_to_worktree -> settles task_decision as superseded
+    let d6 = spawn_blocked("td_upgrade", Some("sess_td_upgrade"), "repo", "/tmp/demo").await;
+    let mut t6 = engine.store.task("td_upgrade").unwrap();
+    engine.upgrade_task_to_worktree(&bot, &mut t6, "Apply fix").await.unwrap();
+    let d6_after = engine.store.interaction(&d6.id).unwrap();
+    assert_eq!(d6_after.state, InteractionState::Resolved);
+    assert_eq!(d6_after.decision.as_deref(), Some("superseded"));
+    assert_eq!(d6_after.result.as_deref(), Some("Upgraded to worktree"));
+
+    // 7. bots.releaseSession -> settles task_decision before clearing session_id
+    let d7 = spawn_blocked("td_release", Some("sess_td_release"), "worktree", "/tmp/demo").await;
+    engine
+        .command(yi_proto::methods::BOTS_RELEASE_SESSION, json!({ "sessionId": "sess_td_release" }))
+        .await
+        .unwrap();
+    let d7_after = engine.store.interaction(&d7.id).unwrap();
+    assert_eq!(d7_after.state, InteractionState::Resolved);
+    assert_eq!(d7_after.decision.as_deref(), Some("superseded"));
+    assert_eq!(d7_after.result.as_deref(), Some("Released back to standalone session"));
+
+    // 8. on_session_event("session.removed") -> settles task_decision and clears attention
+    let d8 = spawn_blocked("td_removed", Some("sess_td_removed"), "worktree", "/tmp/demo").await;
+    engine.store.add_attention(&crate::store::Attention {
+        id: "at_td_removed".into(),
+        bot_id: bot.id.clone(),
+        task_id: Some("td_removed".into()),
+        source: "task".into(),
+        text: "Pending alert".into(),
+        urgency: "normal".into(),
+        at: now_ms(),
+    }).unwrap();
+    engine.observe("session.removed", &json!({ "sessionId": "sess_td_removed" }));
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let d8_after = engine.store.interaction(&d8.id).unwrap();
+    assert_eq!(d8_after.state, InteractionState::Resolved);
+    assert_eq!(d8_after.decision.as_deref(), Some("superseded"));
+    assert_eq!(d8_after.result.as_deref(), Some("Task session removed"));
+    assert!(
+        engine
+            .store
+            .attention(Some(&bot.id))
+            .unwrap()
+            .iter()
+            .all(|a| a.task_id.as_deref() != Some("td_removed"))
+    );
+
+    // 9. Consecutive task_report("blocked") supersedes old task_decision and leaves only 1 pending
+    let d9_old = spawn_blocked("td_consec", Some("sess_td_consec"), "worktree", "/tmp/demo").await;
+    engine
+        .mcp_call(
+            "sess_td_consec",
+            crate::tools::TASK_SERVER,
+            "task_call",
+            json!({
+                "action": "report",
+                "args": {
+                    "state": "blocked",
+                    "summary": "Newer blocker",
+                    "question": "Use v2?",
+                    "options": ["Yes", "No"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(engine.store.interaction(&d9_old.id).unwrap().state, InteractionState::Resolved);
+    assert_eq!(engine.store.interaction(&d9_old.id).unwrap().decision.as_deref(), Some("superseded"));
+    let pending_9 = engine.store.pending_interactions_for_task("td_consec", Some("task_decision")).unwrap();
+    assert_eq!(pending_9.len(), 1);
+    assert_ne!(pending_9[0].id, d9_old.id);
+
+    // 10. task_report("ready"), task_report("failed"), task_report("dropped") all settle pending task_decision
+    for (tid, sid, rep_state) in [
+        ("td_rep_ready", "sess_td_rep_ready", "ready"),
+        ("td_rep_fail", "sess_td_rep_fail", "failed"),
+        ("td_rep_drop", "sess_td_rep_drop", "dropped"),
+    ] {
+        let d = spawn_blocked(tid, Some(sid), "scratch", "").await;
+        engine
+            .mcp_call(
+                sid,
+                crate::tools::TASK_SERVER,
+                "task_call",
+                json!({ "action": "report", "args": { "state": rep_state, "summary": format!("Now {rep_state}") } }),
+            )
+            .await
+            .unwrap();
+        let after = engine.store.interaction(&d.id).unwrap();
+        assert_eq!(after.state, InteractionState::Resolved, "report({rep_state}) must settle task_decision");
+        assert_eq!(after.decision.as_deref(), Some("superseded"));
+    }
+
+    // 11. methods::TASKS_ANSWER on a `worktree` task preserves `decision="reply"`, `edited_text=Some("Use channel")`,
+    // `resolved_by="owner (app)"`, syncs Feishu card with `statusLine="Answered in App"` (NEVER "Task reopened"),
+    // emits resolved card to both Bot & Task sessions, AND still settles any stale `task_ready` as `superseded`.
+    let d11 = spawn_blocked("td_answer_wt", Some("sess_td_answer_wt"), "worktree", "/tmp/demo").await;
+    // Persist a stale sibling `task_ready` card for the same task.
+    let stale_ready_11 = crate::store::InteractionRow {
+        id: "int_stale_ready_11".into(),
+        bot_id: bot.id.clone(),
+        task_id: Some("td_answer_wt".into()),
+        kind: "task_ready".into(),
+        state: InteractionState::Pending,
+        title: "Old ready".into(),
+        summary: "Stale ready".into(),
+        payload: json!({ "taskId": "td_answer_wt" }),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.save_interaction(&stale_ready_11).unwrap();
+    // Simulate Feishu having ACKed d11 with an externalMessageId so `sync_interaction_cards` enqueues `update`.
+    let ob_d11_id = d11
+        .external_refs
+        .iter()
+        .find(|r| r.connector_id == "ext_feishu")
+        .expect("ext_feishu external_ref on d11")
+        .outbox_id
+        .clone();
+    engine
+        .store
+        .record_interaction_external_ref(&ob_d11_id, "om_feishu_d11")
+        .unwrap();
+
+    backend.session_events.lock().unwrap().clear();
+    engine
+        .command(
+            yi_proto::methods::TASKS_ANSWER,
+            json!({ "id": "td_answer_wt", "answer": "Use channel" }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(engine.store.task("td_answer_wt").unwrap().state, TaskState::Working);
+    assert!(engine.store.pending_interactions_for_task("td_answer_wt", None).unwrap().is_empty());
+    let d11_after = engine.store.interaction(&d11.id).unwrap();
+    assert_eq!(d11_after.state, InteractionState::Resolved);
+    assert_eq!(d11_after.decision.as_deref(), Some("reply"));
+    assert_eq!(d11_after.edited_text.as_deref(), Some("Use channel"));
+    assert_eq!(d11_after.resolved_by.as_deref(), Some("owner (app)"));
+    let stale_11_after = engine.store.interaction(&stale_ready_11.id).unwrap();
+    assert_eq!(stale_11_after.state, InteractionState::Resolved);
+    assert_eq!(stale_11_after.decision.as_deref(), Some("superseded"));
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        for target_sid in [&bot_sid, &"sess_td_answer_wt".to_string()] {
+            assert!(
+                emitted.iter().any(|(s, b)| {
+                    s == target_sid
+                        && matches!(
+                            b,
+                            yi_proto::EventBody::BotInteraction {
+                                interaction_id,
+                                state,
+                                decision,
+                                edited_text,
+                                ..
+                            } if interaction_id == &d11.id
+                                && state == "resolved"
+                                && decision.as_deref() == Some("reply")
+                                && edited_text.as_deref() == Some("Use channel")
+                        )
+                }),
+                "TASKS_ANSWER must emit resolved reply receipt with edited_text to {target_sid}"
+            );
+        }
+    }
+    let feishu_updates_11: Vec<_> = engine
+        .store
+        .outbox_list(Some("ext_feishu"), Some(&bot.id), 200)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "update" && r.payload.meta["interactionId"] == d11.id)
+        .collect();
+    assert_eq!(feishu_updates_11.len(), 1, "expected 1 Feishu update card for d11");
+    assert_eq!(feishu_updates_11[0].payload.meta["statusLine"], "Answered in App");
+
+    // 12. methods::TASKS_ANSWER failure (session.send error) preserves TaskState::NeedsYou & InteractionState::Pending untouched
+    let d12 = spawn_blocked("td_answer_err", Some("sess_td_answer_err"), "worktree", "/tmp/demo").await;
+    backend.session_events.lock().unwrap().clear();
+    *backend.fail_session_send.lock().unwrap() = Some("simulated send failure".into());
+    let ans_err = engine
+        .command(
+            yi_proto::methods::TASKS_ANSWER,
+            json!({ "id": "td_answer_err", "answer": "Try this" }),
+        )
+        .await;
+    *backend.fail_session_send.lock().unwrap() = None;
+    assert!(ans_err.is_err(), "expected TASKS_ANSWER to propagate send failure");
+    assert_eq!(engine.store.task("td_answer_err").unwrap().state, TaskState::NeedsYou);
+    let d12_after = engine.store.interaction(&d12.id).unwrap();
+    assert_eq!(d12_after.state, InteractionState::Pending);
+    assert_eq!(d12_after.decision, None);
+    assert_eq!(d12_after.edited_text, None);
+    assert_eq!(d12_after.resolved_by, None);
+    assert!(
+        backend.session_events.lock().unwrap().is_empty(),
+        "failed TASKS_ANSWER must emit zero settled receipts"
+    );
+
+    // 13. interactions.resolve("task_decision") on a `worktree` task keeps primary decision="option" /
+    // resolved_by="owner (feishu)" intact while superseding stale sibling pending cards.
+    let d13 = spawn_blocked("td_resolve_wt", Some("sess_td_resolve_wt"), "worktree", "/tmp/demo").await;
+    let sibling_13 = crate::store::InteractionRow {
+        id: "int_sibling_dec_13".into(),
+        bot_id: bot.id.clone(),
+        task_id: Some("td_resolve_wt".into()),
+        kind: "task_decision".into(),
+        state: InteractionState::Pending,
+        title: "Stale sibling decision".into(),
+        summary: "Old question".into(),
+        payload: json!({ "taskId": "td_resolve_wt" }),
+        created_at: now_ms() - 1000,
+        ..Default::default()
+    };
+    engine.store.save_interaction(&sibling_13).unwrap();
+    let res13 = engine
+        .resolve_interaction(&d13.id, "option", Some("opt_1"), None, None, "owner (feishu)")
+        .await
+        .unwrap();
+    assert_eq!(res13.state, InteractionState::Resolved);
+    let d13_after = engine.store.interaction(&d13.id).unwrap();
+    assert_eq!(d13_after.decision.as_deref(), Some("option"));
+    assert_eq!(d13_after.resolved_by.as_deref(), Some("owner (feishu)"));
+    assert_eq!(engine.store.task("td_resolve_wt").unwrap().state, TaskState::Working);
+    let sib13_after = engine.store.interaction(&sibling_13.id).unwrap();
+    assert_eq!(sib13_after.state, InteractionState::Resolved);
+    assert_eq!(sib13_after.decision.as_deref(), Some("superseded"));
+    assert!(engine.store.pending_interactions_for_task("td_resolve_wt", None).unwrap().is_empty());
+
+    let _ = ws.close(None).await;
+    engine.shutdown();
 }

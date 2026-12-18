@@ -67,16 +67,27 @@ impl Engine {
             })?
             .is_some();
         self.store.resolve_attention(None, Some(tid), now_ms())?;
+        let status_line = format!("Marked done by {resolved_by}");
         if settle_ready {
-            Box::pin(self.settle_task_ready_interactions(
+            Box::pin(self.settle_task_interactions(
                 tid,
+                &["task_ready"],
                 "allow_once",
                 resolved_by,
-                &format!("Marked done by {resolved_by}"),
+                &status_line,
                 Some(journal_note),
             ))
             .await;
         }
+        Box::pin(self.settle_task_interactions(
+            tid,
+            &["task_decision"],
+            "superseded",
+            resolved_by,
+            &status_line,
+            Some(journal_note),
+        ))
+        .await;
         if transitioned {
             self.journal_task_completion(&t.bot_id, tid, "done", &t.title, journal_note);
             self.release_task_desktop(&t).await;
@@ -86,7 +97,12 @@ impl Engine {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(super) async fn reopen(&self, t: &mut TaskRow) -> Result<()> {
+        self.reopen_inner(t, true).await
+    }
+
+    pub(super) async fn reopen_inner(&self, t: &mut TaskRow, settle_decisions: bool) -> Result<()> {
         if !t.state.can_reopen() || t.session_id.is_none() {
             return Ok(());
         }
@@ -104,8 +120,14 @@ impl Engine {
         if let Some(fresh) = updated {
             *t = fresh;
             self.store.resolve_attention(None, Some(&t.id), now_ms())?;
-            self.settle_task_ready_interactions(
+            let kinds: &[&str] = if settle_decisions {
+                super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS
+            } else {
+                &["task_ready"]
+            };
+            self.settle_task_interactions(
                 &t.id,
+                kinds,
                 "superseded",
                 "system",
                 "Task reopened",
@@ -141,10 +163,23 @@ impl Engine {
             .as_ref()
             .and_then(|r| r["details"].as_str())
             .map(str::to_string);
-        if let Ok(bot) = self.store.bot(&t.bot_id) {
-            let _ = self
-                .create_task_ready_interaction(&bot.config, &t, &summary_j, details.as_deref(), notify)
-                .await;
+        if notify {
+            if let Ok(bot) = self.store.bot(&t.bot_id) {
+                let _ = self
+                    .create_task_ready_interaction(&bot.config, &t, &summary_j, details.as_deref(), true)
+                    .await;
+            }
+        } else {
+            self.settle_task_interactions(
+                &t.id,
+                super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
+                "superseded",
+                "system",
+                "Promoted to ready silently",
+                Some("Promoted to ready silently"),
+            )
+            .await;
+            let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
         }
         self.journal_task_completion(&t.bot_id, &t.id, "ready", &t.title, &summary_j);
         self.release_task_desktop(&t).await;
@@ -516,6 +551,15 @@ impl Engine {
     }
 
     pub(super) async fn send_to_task(&self, t: &mut TaskRow, text: String) -> Result<()> {
+        self.send_to_task_inner(t, text, true).await
+    }
+
+    pub(super) async fn send_to_task_inner(
+        &self,
+        t: &mut TaskRow,
+        text: String,
+        settle_decisions: bool,
+    ) -> Result<()> {
         let Some(sid) = t.session_id.clone() else {
             bail!("Task has no session");
         };
@@ -544,7 +588,7 @@ impl Engine {
             });
             t.spec["pendingBrief"] = json!(false);
         }
-        self.reopen(t).await?;
+        self.reopen_inner(t, settle_decisions).await?;
         Ok(())
     }
 
@@ -705,8 +749,9 @@ impl Engine {
         }
 
         self.store.resolve_attention(None, Some(&t.id), now_ms())?;
-        self.settle_task_ready_interactions(
+        self.settle_task_interactions(
             &t.id,
+            super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
             "superseded",
             "system",
             "Upgraded to worktree",
@@ -749,8 +794,15 @@ impl Engine {
         })?;
         self.store.resolve_attention(None, Some(id), now_ms())?;
         let actor = if bot_filter.is_some() { "bot" } else { "owner (app)" };
-        self.settle_task_ready_interactions(id, "superseded", actor, "Task stopped", Some("Task stopped"))
-            .await;
+        self.settle_task_interactions(
+            id,
+            super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
+            "superseded",
+            actor,
+            "Task stopped",
+            Some("Task stopped"),
+        )
+        .await;
         self.journal_task_completion(&t.bot_id, &t.id, "stopped", &t.title, "Stopped");
         self.release_task_desktop(&t).await;
         self.start_queued(&t.bot_id).await;

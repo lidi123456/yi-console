@@ -15,6 +15,10 @@ impl Engine {
     /// Persist an outbox delivery idempotently, then dispatch immediately if the target connector is online
     /// (or handle synchronously for the built-in `"app"` channel).
     pub(super) async fn enqueue_outbox(&self, mut o: OutboxRow) -> OutboxRow {
+        if o.connector_id == APP_INSTANCE {
+            return self.enqueue_app_outbox(o);
+        }
+
         let now = now_ms();
         if o.id.is_empty() {
             o.id = short_id("ob");
@@ -24,40 +28,63 @@ impl Engine {
         o.updated_at = now;
         o.next_at = now;
 
-        // Built-in App notification channel: deduplicate via idempotency_key before emitting UI event.
-        if o.connector_id == APP_INSTANCE {
-            o.state = "sent".into();
-            o.attempts = 1;
-            if !self.store.outbox_add(&o).unwrap_or(false) {
-                return self.store.outbox_by_key(&o.idempotency_key).unwrap_or(o);
-            }
-            let bot_name = o
-                .bot_id
-                .as_deref()
-                .and_then(|id| self.store.bot(id).ok())
-                .map(|b| b.config.name)
-                .unwrap_or_else(|| "Yi Bot".into());
-            let title = o
-                .payload
-                .interaction
-                .as_ref()
-                .map(|i| i.title.clone())
-                .unwrap_or(bot_name);
-            self.backend.emit_bot_event(json!({
-                "type": "bots.notify",
-                "botId": o.bot_id,
-                "title": title,
-                "body": truncate(&o.payload.text, 300),
-            }));
-            return o;
-        }
-
         if !self.store.outbox_add(&o).unwrap_or(false) {
             return self.store.outbox_by_key(&o.idempotency_key).unwrap_or(o);
         }
         self.changed();
         self.flush_connector_outbox(&o.connector_id).await;
         self.store.outbox_get(&o.id).unwrap_or(o)
+    }
+
+    /// Synchronously handle built-in `"app"` channel outbox deliveries.
+    /// Interaction confirmations (`action == "confirm"` or `payload.interaction.is_some()`) are
+    /// rejected before persistence with `state = "skipped"` and `attempts = 0` so they are never
+    /// persisted as falsely `"sent"` and never duplicate `bots.interaction`.
+    pub(super) fn enqueue_app_outbox(&self, mut o: OutboxRow) -> OutboxRow {
+        let now = now_ms();
+        if o.id.is_empty() {
+            o.id = short_id("ob");
+        }
+        o.created_at = now;
+        o.updated_at = now;
+        o.next_at = now;
+
+        // Defense-in-depth: interaction cards are delivered to the App via `bots.interaction`,
+        // never duplicated through built-in `"app"` outbox `bots.notify`.
+        if o.action == "confirm" || o.payload.interaction.is_some() {
+            o.state = "skipped".into();
+            o.attempts = 0;
+            return o;
+        }
+
+        o.state = "sent".into();
+        o.attempts = 1;
+        if !self.store.outbox_add(&o).unwrap_or(false) {
+            return self.store.outbox_by_key(&o.idempotency_key).unwrap_or(o);
+        }
+        let bot_name = o
+            .bot_id
+            .as_deref()
+            .and_then(|id| self.store.bot(id).ok())
+            .map(|b| b.config.name)
+            .unwrap_or_else(|| "Yi Bot".into());
+        let mut ev = json!({
+            "type": "bots.notify",
+            "botId": o.bot_id,
+            "title": bot_name,
+            "body": truncate(&o.payload.text, 300),
+        });
+        if let Some(meta) = o.payload.meta.as_object() {
+            for key in ["attentionId", "taskId", "source", "sessionId"] {
+                if let Some(val) = meta.get(key) {
+                    if !val.is_null() {
+                        ev[key] = val.clone();
+                    }
+                }
+            }
+        }
+        self.backend.emit_bot_event(ev);
+        o
     }
 
     /// Build a wire `OutboxEnvelope` for a leased row, applying graceful plain-text fallback when

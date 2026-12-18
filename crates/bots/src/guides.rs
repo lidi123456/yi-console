@@ -183,7 +183,7 @@ fn bot_onboarding_guide(c: &BotConfig) -> String {
 const BOT_REVIEW_GUIDE: &str = "\
 # SOP Pre-Review & Upgrade Playbook
 
-- On `<report state=\"reviewing\">`: fetch `sop_get(id)` to check `delivery`. If gaps exist, `send_task` with concrete feedback; if ready for owner inspection, call `accept_ready`; if no review needed, relay outcome and `close_task(result=\"done\")`.
+- On `<report state=\"reviewing\">`: fetch `sop_get(id)` to check `delivery`. If gaps exist, `send_task` with concrete feedback; if satisfied, call `accept_ready` (silent by default; pass `notify=true` only when explicit owner acceptance is required); if no further review is needed, relay outcome and `close_task(result=\"done\")`.
 - On `<interaction kind=\"task_decision\">` resolved for a `repo` task: if owner approved code changes, upgrade in place with `send_task(task_id, mode=\"worktree\", text=\"...\")`; otherwise continue read-only or `close_task`.";
 
 const TASK_WORK_GUIDE: &str = "\

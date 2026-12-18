@@ -168,8 +168,16 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
         bot_action(
             "tasks",
             "accept_ready",
-            "Approve a `reviewing` task after checking its SOP delivery criteria: promotes it to `ready` for owner review.",
-            json!({"task_id": {"type": "string"}, "notify": {"type": "boolean"}, "summary": {"type": "string"}}),
+            "Approve a `reviewing` task after checking its SOP delivery criteria: promotes it to `ready` silently by default. Pass `notify: true` only when explicit owner acceptance is required.",
+            json!({
+                "task_id": {"type": "string"},
+                "notify": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true, create a pending task_ready acceptance card and alert the owner (default: false, silent)."
+                },
+                "summary": {"type": "string"}
+            }),
             &["task_id"],
         ),
         bot_action("tasks", "task_status", "Inspect full state and last report of a task.", json!({"task_id": {"type": "string"}}), &["task_id"]),

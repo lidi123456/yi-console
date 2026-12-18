@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   chatPendingSummary,
   fallbackReadyTasks,
+  isLegacyReadyAttention,
   needsYouCount,
   pendingInteractions,
   prioritizeBoardPending,
@@ -126,7 +127,7 @@ describe('botPending helpers', () => {
       interactions: [interApproval, interReady, interSettled],
       tasks: [readyNew, readyLegacy, failedTask],
       attention: [
-        { id: 'at_dup_legacy', taskId: 'tsk_ready_legacy', source: 'task', text: 'dup ready', urgency: 'normal', at: 900 },
+        { id: 'at_dup_legacy', taskId: 'tsk_ready_legacy', source: 'task', text: 'Add Devin AI Agent (ready): Legacy ready', urgency: 'normal', at: 900 },
         { id: 'at_failed', taskId: 'tsk_failed', source: 'task', text: 'Task failed', urgency: 'high', at: 1100 },
         { id: 'at_sys', taskId: null, source: 'system', text: 'Outbox failed', urgency: 'high', at: 1200 },
       ],
@@ -144,9 +145,10 @@ describe('botPending helpers', () => {
     assert.equal(summary.total + questionTasks(bot).length + visibleAttention(bot).length, needsYouCount(bot));
   });
 
-  test('prioritizeBoardPending puts time-sensitive approvals ahead of older task_ready cards, reports overflow, and surfaces legacy ready fallback', () => {
+  test('prioritizeBoardPending puts time-sensitive approvals ahead of older task_ready cards, excludes silent ready tasks, and surfaces legacy ready fallback', () => {
     const oldReady1 = makeTask({ id: 'tsk_r1', title: 'Old ready 1' });
     const oldReady2 = makeTask({ id: 'tsk_r2', title: 'Old ready 2' });
+    const silentReady = makeTask({ id: 'tsk_silent', title: 'Silent ready' });
     const legacyReady = makeTask({ id: 'tsk_legacy', title: 'Legacy ready' });
 
     const interOldReady1 = makeInteraction({ id: 'int_r1', kind: 'task_ready', taskId: 'tsk_r1', createdAt: 100 });
@@ -154,25 +156,26 @@ describe('botPending helpers', () => {
     const interUrgentApproval = makeInteraction({ id: 'int_app_new', kind: 'tool', createdAt: 900 });
     const interUrgentReply = makeInteraction({ id: 'int_reply_newer', kind: 'reply', createdAt: 950 });
 
-    // Even with 2 older task_ready interactions, both newer time-sensitive approvals take the top 2 slots
+    // Even with 2 older task_ready interactions + 1 silent ready task (no legacy attention),
+    // silentReady is NOT counted and both newer time-sensitive approvals take the top 2 slots.
     const bot = {
       interactions: [interOldReady1, interOldReady2, interUrgentApproval, interUrgentReply],
-      tasks: [oldReady1, oldReady2, legacyReady],
+      tasks: [oldReady1, oldReady2, silentReady],
       attention: [],
     };
     const slice = prioritizeBoardPending(bot, 2);
-    assert.equal(slice.total, 5);
-    assert.equal(slice.overflow, 3);
+    assert.equal(slice.total, 4);
+    assert.equal(slice.overflow, 2);
     assert.deepEqual(
       slice.shown.map((x) => (x.kind === 'interaction' ? x.item.id : `fb:${x.task.id}`)),
       ['int_app_new', 'int_reply_newer'],
     );
 
-    // With 1 approval + 1 legacy ready task (old daemon, zero interactions for legacy task), both show cleanly
+    // With 1 approval + 1 legacy ready task (old daemon with legacy `(ready)` attention row), both show cleanly
     const legacyBot = {
       interactions: [interUrgentApproval],
       tasks: [legacyReady],
-      attention: [{ id: 'at_legacy', taskId: 'tsk_legacy', source: 'task', text: 'dup', urgency: 'normal', at: 100 }],
+      attention: [{ id: 'at_legacy', taskId: 'tsk_legacy', source: 'task', text: 'Legacy ready (ready): Done', urgency: 'normal', at: 100 }],
     };
     const legacySlice = prioritizeBoardPending(legacyBot, 2);
     assert.equal(legacySlice.total, 2);
@@ -180,6 +183,116 @@ describe('botPending helpers', () => {
     assert.deepEqual(
       legacySlice.shown.map((x) => (x.kind === 'interaction' ? x.item.id : `fb:${x.task.id}`)),
       ['int_app_new', 'fb:tsk_legacy'],
+    );
+  });
+
+  test('silent ready task stays at zero pending count and preserves explicit notify_human(task_id) alerts', () => {
+    const silentTask = makeTask({ id: 'tsk_silent_only', title: 'Compile release' });
+    const silentBot = {
+      interactions: [],
+      tasks: [silentTask],
+      attention: [],
+    };
+    assert.deepEqual(fallbackReadyTasks(silentBot), []);
+    assert.deepEqual(visibleAttention(silentBot), []);
+    assert.equal(needsYouCount(silentBot), 0);
+    assert.equal(chatPendingSummary(silentBot).total, 0);
+    assert.equal(prioritizeBoardPending(silentBot).total, 0);
+
+    // Parent Bot explicitly calls notify_human(task_id) after inspecting a silent ready task:
+    // must remain visible in visibleAttention and NOT be coerced into fallbackReadyTasks.
+    const explicitAlertBot = {
+      interactions: [],
+      tasks: [silentTask],
+      attention: [
+        {
+          id: 'at_explicit',
+          taskId: silentTask.id,
+          source: 'task',
+          text: 'Please check the generated changelog before publishing',
+          urgency: 'high',
+          at: 2000,
+        },
+      ],
+    };
+    assert.deepEqual(fallbackReadyTasks(explicitAlertBot), []);
+    assert.deepEqual(
+      visibleAttention(explicitAlertBot).map((a) => a.id),
+      ['at_explicit'],
+    );
+    assert.equal(needsYouCount(explicitAlertBot), 1);
+    const explicitSummary = chatPendingSummary(explicitAlertBot);
+    assert.equal(explicitSummary.total, 0);
+    assert.equal(
+      explicitSummary.total + questionTasks(explicitAlertBot).length + visibleAttention(explicitAlertBot).length,
+      needsYouCount(explicitAlertBot),
+    );
+  });
+
+  test('isLegacyReadyAttention matches all 3 legacy formats with trimmed titles and rejects blank inputs', () => {
+    const paddedTask = makeTask({ id: 'tsk_pad', title: '  Ship CLI  ' });
+    assert.equal(
+      isLegacyReadyAttention(
+        { id: 'a1', taskId: 'tsk_pad', source: 'task', text: '  Ship CLI (ready): done  ', urgency: 'normal', at: 1 },
+        paddedTask,
+      ),
+      true,
+    );
+    assert.equal(
+      isLegacyReadyAttention(
+        { id: 'a2', taskId: 'tsk_pad', source: 'task', text: 'Ship CLI (ready for review): checks green', urgency: 'normal', at: 1 },
+        paddedTask,
+      ),
+      true,
+    );
+    assert.equal(
+      isLegacyReadyAttention(
+        { id: 'a3', taskId: 'tsk_pad', source: 'task', text: 'Ship CLI: ready for your review', urgency: 'normal', at: 1 },
+        paddedTask,
+      ),
+      true,
+    );
+    // Non-legacy alert on the same task must not match
+    assert.equal(
+      isLegacyReadyAttention(
+        { id: 'a4', taskId: 'tsk_pad', source: 'task', text: 'Ship CLI failed during signing', urgency: 'high', at: 1 },
+        paddedTask,
+      ),
+      false,
+    );
+    // Blank title or text or mismatched taskId returns false
+    assert.equal(
+      isLegacyReadyAttention(
+        { id: 'a5', taskId: 'tsk_pad', source: 'task', text: ' (ready): done', urgency: 'normal', at: 1 },
+        { id: 'tsk_pad', title: '   ' },
+      ),
+      false,
+    );
+    assert.equal(
+      isLegacyReadyAttention(
+        { id: 'a6', taskId: 'tsk_other', source: 'task', text: 'Ship CLI (ready): done', urgency: 'normal', at: 1 },
+        paddedTask,
+      ),
+      false,
+    );
+
+    // End-to-end parity check with padded title on legacy daemon
+    const legacyPaddedBot = {
+      interactions: [],
+      tasks: [paddedTask],
+      attention: [
+        { id: 'a_leg', taskId: 'tsk_pad', source: 'task', text: 'Ship CLI (ready for review): Ready', urgency: 'normal', at: 100 },
+      ],
+    };
+    assert.deepEqual(
+      fallbackReadyTasks(legacyPaddedBot).map((t) => t.id),
+      ['tsk_pad'],
+    );
+    assert.deepEqual(visibleAttention(legacyPaddedBot), []);
+    assert.equal(needsYouCount(legacyPaddedBot), 1);
+    assert.equal(
+      chatPendingSummary(legacyPaddedBot).total + questionTasks(legacyPaddedBot).length + visibleAttention(legacyPaddedBot).length,
+      needsYouCount(legacyPaddedBot),
     );
   });
 

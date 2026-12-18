@@ -39,15 +39,41 @@ export function answeredWaitingTasks(b: Pick<BotEntry, 'tasks'>): TaskRow[] {
   return b.tasks.filter((x) => x.state === 'needsYou' && !x.manual && !!x.lastReport?.answered);
 }
 
-/** Ready-for-review tasks not yet covered by a pending `task_ready` Interaction (older daemons or pre-upgrade tasks). */
-export function fallbackReadyTasks(b: Pick<BotEntry, 'interactions' | 'tasks'>): TaskRow[] {
+/** Match legacy pre-`task_ready` daemon attention rows emitted when a task became ready for review. */
+export function isLegacyReadyAttention(a: Attention, task: Pick<TaskRow, 'id' | 'title'>): boolean {
+  if (a.taskId !== task.id) return false;
+  const title = task.title.trim();
+  const text = a.text.trim();
+  if (!title || !text) return false;
+  return (
+    text.startsWith(`${title} (ready):`) ||
+    text.startsWith(`${title} (ready for review):`) ||
+    text === `${title}: ready for your review`
+  );
+}
+
+/**
+ * Legacy ready-for-review tasks from pre-`task_ready` daemons that have an explicit legacy `(ready)`
+ * attention row and no pending `task_ready` Interaction. Silent `ready` tasks on new daemons (no
+ * pending `task_ready` Interaction and no legacy `(ready)` attention row) are intentionally excluded.
+ */
+export function fallbackReadyTasks(
+  b: Pick<BotEntry, 'interactions' | 'tasks'> & Partial<Pick<BotEntry, 'attention'>>,
+): TaskRow[] {
+  const attention = b.attention ?? [];
+  if (attention.length === 0) return [];
   const covered = new Set(
     pendingInteractions(b)
       .filter((i) => i.kind === 'task_ready' && i.taskId)
       .map((i) => i.taskId!),
   );
   return b.tasks
-    .filter((x) => x.state === 'ready' && !covered.has(x.id))
+    .filter(
+      (x) =>
+        x.state === 'ready' &&
+        !covered.has(x.id) &&
+        attention.some((a) => isLegacyReadyAttention(a, x)),
+    )
     .sort(
       (x, y) =>
         (x.lastReport?.at ?? x.startedAt ?? x.createdAt) -
@@ -55,17 +81,23 @@ export function fallbackReadyTasks(b: Pick<BotEntry, 'interactions' | 'tasks'>):
     );
 }
 
-/** Attention items excluding those already represented by an interactive card or a ready-for-review task. */
+/** Attention items excluding those already represented by an interactive card or legacy ready fallback. */
 export function visibleAttention(b: BotPendingInput): Attention[] {
-  const covered = new Set([
+  const coveredTaskIds = new Set([
     ...questionTasks(b).map((x) => x.id),
     ...answeredWaitingTasks(b).map((x) => x.id),
-    ...b.tasks.filter((x) => x.state === 'ready').map((x) => x.id),
     ...pendingInteractions(b)
       .filter((i) => i.taskId)
       .map((i) => i.taskId!),
   ]);
-  return (b.attention ?? []).filter((a) => !a.taskId || !covered.has(a.taskId));
+  const readyFallbacks = new Map(fallbackReadyTasks(b).map((t) => [t.id, t]));
+  return (b.attention ?? []).filter((a) => {
+    if (!a.taskId) return true;
+    if (coveredTaskIds.has(a.taskId)) return false;
+    const fbTask = readyFallbacks.get(a.taskId);
+    if (fbTask && isLegacyReadyAttention(a, fbTask)) return false;
+    return true;
+  });
 }
 
 export interface ChatPendingSummary {
@@ -77,7 +109,9 @@ export interface ChatPendingSummary {
 }
 
 /** Breakdown of pending items handled inline in Bot chat (approvals + ready-for-review tasks). */
-export function chatPendingSummary(b: Pick<BotEntry, 'interactions' | 'tasks'>): ChatPendingSummary {
+export function chatPendingSummary(
+  b: Pick<BotEntry, 'interactions' | 'tasks'> & Partial<Pick<BotEntry, 'attention'>>,
+): ChatPendingSummary {
   const interactions = pendingInteractions(b);
   const readyFallback = fallbackReadyTasks(b);
   const readyInteractions = interactions.filter((i) => i.kind === 'task_ready').length;
@@ -119,7 +153,7 @@ export interface BoardPendingSlice {
  * 3) Legacy `fallbackReadyTasks` (older daemons / pre-upgrade ready tasks without a `task_ready` Interaction).
  */
 export function prioritizeBoardPending(
-  b: Pick<BotEntry, 'interactions' | 'tasks'>,
+  b: Pick<BotEntry, 'interactions' | 'tasks'> & Partial<Pick<BotEntry, 'attention'>>,
   limit = 2,
 ): BoardPendingSlice {
   const allInter = pendingInteractions(b);

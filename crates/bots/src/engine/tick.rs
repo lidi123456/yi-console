@@ -32,6 +32,15 @@ impl Engine {
                     continue;
                 };
                 self.release_task_desktop(&fresh).await;
+                self.settle_task_interactions(
+                    &fresh.id,
+                    super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
+                    "superseded",
+                    "system",
+                    "Task timed out",
+                    Some("Task timed out"),
+                )
+                .await;
                 self.attention(&fresh.bot_id, Some(&fresh.id), &format!("{}: timed out", fresh.title), "normal");
                 self.push(
                     &fresh.bot_id,

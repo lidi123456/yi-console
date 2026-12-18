@@ -910,11 +910,16 @@ impl Engine {
         if t.state == TaskState::Reviewing {
             let prev_count = t.spec["reviewCount"].as_u64().unwrap_or(0) as u32;
             if prev_count >= MAX_SOP_REVIEWS {
-                self.promote_reviewing_to_ready(&t.id, true, Some("Auto-promoted after max SOP review cycles"))
-                    .await?;
+                self.promote_reviewing_to_ready(
+                    &t.id,
+                    false,
+                    Some("Auto-promoted after max SOP review cycles"),
+                )
+                .await?;
                 return Ok(json!({
                     "promotedToReady": true,
-                    "note": "Max SOP review rounds reached; promoted to ready for owner review."
+                    "notified": false,
+                    "note": "Max SOP review rounds reached; promoted to ready silently. Call `notify_human` or `ask_confirm` if owner attention is needed."
                 }));
             }
             let _ = self.store.update_task(&t.id, |fresh| {
@@ -962,7 +967,7 @@ impl Engine {
         if t.state != TaskState::Reviewing {
             bail!("Task {tid} is not in reviewing state (current: {})", t.state);
         }
-        let notify = a["notify"].as_bool().unwrap_or(true);
+        let notify = a["notify"].as_bool().unwrap_or(false);
         let summary = opt_str(a, "summary");
         self.bots
             .lock()
@@ -972,7 +977,7 @@ impl Engine {
             .turn_reviewing
             .retain(|id| id != tid);
         self.promote_reviewing_to_ready(tid, notify, summary).await?;
-        Ok(json!({ "ready": true, "taskId": tid }))
+        Ok(json!({ "ready": true, "taskId": tid, "notified": notify }))
     }
 
     async fn bot_close_task(&self, c: &BotConfig, a: &Value) -> Result<Value> {
@@ -1037,13 +1042,36 @@ impl Engine {
             Ok(Some(()))
         })?;
         self.store.resolve_attention(None, Some(tid), now_ms())?;
-        let (decision, status_line) = if next_state == TaskState::Done {
-            ("allow_once", "Closed as done by Bot")
-        } else {
-            ("superseded", "Closed as failed by Bot")
-        };
-        self.settle_task_ready_interactions(tid, decision, "bot", status_line, Some(summary))
+        if next_state == TaskState::Done {
+            self.settle_task_interactions(
+                tid,
+                &["task_ready"],
+                "allow_once",
+                "bot",
+                "Closed as done by Bot",
+                Some(summary),
+            )
             .await;
+            self.settle_task_interactions(
+                tid,
+                &["task_decision"],
+                "superseded",
+                "bot",
+                "Closed as done by Bot",
+                Some(summary),
+            )
+            .await;
+        } else {
+            self.settle_task_interactions(
+                tid,
+                super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
+                "superseded",
+                "bot",
+                "Closed as failed by Bot",
+                Some(summary),
+            )
+            .await;
+        }
         self.journal_task_completion(&c.id, tid, result, &t.title, summary);
         self.release_task_desktop(&t).await;
         self.start_queued(&c.id).await;
@@ -2341,8 +2369,9 @@ impl Engine {
                     body.push_str(&format!("\nLearned: {}", truncate(l, 300)));
                 }
                 if need_review {
-                    self.settle_task_ready_interactions(
+                    self.settle_task_interactions(
                         &t.id,
+                        super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
                         "superseded",
                         "system",
                         "Returned to SOP review",
@@ -2372,9 +2401,16 @@ impl Engine {
                         },
                     );
                 } else {
-                    let _ = self
-                        .create_task_ready_interaction(c, t, summary, details, true)
-                        .await;
+                    self.settle_task_interactions(
+                        &t.id,
+                        super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
+                        "superseded",
+                        "system",
+                        "Superseded by newer report",
+                        Some("Superseded by newer report"),
+                    )
+                    .await;
+                    let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
                     self.push_trusted(
                         &c.id,
                         format!("<report task=\"{}\" title=\"{}\" state=\"ready\">\n{body}\n</report>", t.id, attr(&t.title)),
@@ -2403,12 +2439,13 @@ impl Engine {
                     bail!("Task {} is already ended or under manual takeover.", t.id);
                 }
                 let q = question.unwrap_or(summary);
-                self.settle_task_ready_interactions(
+                self.settle_task_interactions(
                     &t.id,
+                    super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
                     "superseded",
                     "system",
-                    "Task blocked and needs decision",
-                    Some("Task blocked and needs decision"),
+                    "Superseded by newer decision",
+                    Some("Superseded by newer decision"),
                 )
                 .await;
                 let inter_opts: Vec<InteractionOption> = options
@@ -2420,7 +2457,7 @@ impl Engine {
                         style: if i == 0 { "primary".into() } else { "default".into() },
                     })
                     .collect();
-                let _ = self
+                let inter_res = self
                     .create_interaction(
                         c,
                         InteractionRow {
@@ -2437,7 +2474,17 @@ impl Engine {
                         },
                     )
                     .await;
-                self.attention(&c.id, Some(&t.id), &format!("{} needs decision: {}", t.title, truncate(q, 220)), "high");
+                if inter_res.is_ok() {
+                    // Clear any stale task attention; `task_decision` Interaction is the single source of truth.
+                    let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
+                } else {
+                    self.attention(
+                        &c.id,
+                        Some(&t.id),
+                        &format!("{} needs decision: {}", t.title, truncate(q, 220)),
+                        "high",
+                    );
+                }
                 self.push_trusted(
                     &c.id,
                     format!(
@@ -2474,8 +2521,15 @@ impl Engine {
                 } else {
                     ("Task dropped", format!("Task dropped: {}", truncate(summary, 200)))
                 };
-                self.settle_task_ready_interactions(&t.id, "superseded", "system", status_line, Some(&settle_res))
-                    .await;
+                self.settle_task_interactions(
+                    &t.id,
+                    super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
+                    "superseded",
+                    "system",
+                    status_line,
+                    Some(&settle_res),
+                )
+                .await;
                 if state_str == "failed" {
                     self.attention(&c.id, Some(&t.id), &format!("{} failed: {}", t.title, truncate(summary, 240)), "high");
                 } else {

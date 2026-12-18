@@ -20,6 +20,8 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use yi_proto::{error_codes, AppError};
 
+pub(super) const TASK_LIFECYCLE_INTERACTION_KINDS: &[&str] = &["task_ready", "task_decision"];
+
 impl Engine {
     // ---------- Routines ----------
 
@@ -182,17 +184,20 @@ impl Engine {
         let mut to_send: Vec<OutboxRow> = vec![];
         if send_external {
             for target in &c.notify {
+                if target == APP_INSTANCE {
+                    // In-App interactive alerts are delivered exclusively via `bots.interaction`;
+                    // never enqueue a duplicate built-in `"app"` outbox `bots.notify` row.
+                    continue;
+                }
                 let ob_id = short_id("ob");
                 let binding_id = self.store.binding(target, &c.id).ok().flatten().map(|b| b.id);
-                if target != APP_INSTANCE {
-                    inter.external_refs.push(ExternalCardRef {
-                        connector_id: target.clone(),
-                        outbox_id: ob_id.clone(),
-                        channel_id: None,
-                        thread_id: None,
-                        external_message_id: None,
-                    });
-                }
+                inter.external_refs.push(ExternalCardRef {
+                    connector_id: target.clone(),
+                    outbox_id: ob_id.clone(),
+                    channel_id: None,
+                    thread_id: None,
+                    external_message_id: None,
+                });
                 let payload_inter = InteractionPayload {
                     interaction_id: inter.id.clone(),
                     kind: inter.kind.clone(),
@@ -247,12 +252,19 @@ impl Engine {
         self.store.save_interaction(&inter)?;
         self.emit_interaction_card(&inter);
         if notify_external || inter.kind == "claim_owner" {
+            let session_id = self
+                .store
+                .bot(&c.id)
+                .ok()
+                .and_then(|b| b.session.map(|s| s.session_id));
             self.backend.emit_bot_event(json!({
                 "type": "bots.interaction",
                 "botId": c.id,
                 "botName": c.name,
                 "id": inter.id,
                 "kind": inter.kind,
+                "taskId": inter.task_id,
+                "sessionId": session_id,
                 "title": inter.title,
                 "summary": truncate(&inter.summary, 240),
             }));
@@ -275,8 +287,9 @@ impl Engine {
         details: Option<&str>,
         notify_external: bool,
     ) -> Result<InteractionRow> {
-        self.settle_task_ready_interactions(
+        self.settle_task_interactions(
             &t.id,
+            TASK_LIFECYCLE_INTERACTION_KINDS,
             "superseded",
             "system",
             "Superseded by newer report",
@@ -326,21 +339,28 @@ impl Engine {
         .await
     }
 
-    /// Settle any pending `task_ready` interactions for `task_id` in place (updating both external
-    /// interactive cards and the inline chat timeline card).
-    pub(super) async fn settle_task_ready_interactions(
+    /// Settle any pending interactions matching `kinds` for `task_id` in place (updating both
+    /// external interactive cards and inline chat timeline cards).
+    pub(super) async fn settle_task_interactions(
         &self,
         task_id: &str,
+        kinds: &[&str],
         decision: &str,
         resolved_by: &str,
         status_line: &str,
         result: Option<&str>,
     ) {
-        let Ok(pending) = self.store.pending_interactions_for_task(task_id, Some("task_ready")) else {
+        if kinds.is_empty() {
+            return;
+        }
+        let Ok(pending) = self.store.pending_interactions_for_task(task_id, None) else {
             return;
         };
         let now = now_ms();
         for inter in pending {
+            if !kinds.iter().any(|k| *k == inter.kind.as_str()) {
+                continue;
+            }
             if let Ok(Some(mut claimed)) = self.store.claim_interaction(
                 &inter.id,
                 InteractionState::Resolved,
@@ -360,6 +380,27 @@ impl Engine {
                 self.emit_interaction_card(&latest);
             }
         }
+    }
+
+    /// Convenience wrapper for settling only pending `task_ready` interactions for `task_id`.
+    #[allow(dead_code)]
+    pub(super) async fn settle_task_ready_interactions(
+        &self,
+        task_id: &str,
+        decision: &str,
+        resolved_by: &str,
+        status_line: &str,
+        result: Option<&str>,
+    ) {
+        self.settle_task_interactions(
+            task_id,
+            &["task_ready"],
+            decision,
+            resolved_by,
+            status_line,
+            result,
+        )
+        .await;
     }
 
     /// Create a Yi-Console-only `claim_owner` card when an external DM arrives for a connector
@@ -844,7 +885,9 @@ impl Engine {
                     Some(c) if !answer.contains(c) => format!("{answer} ({c})"),
                     _ => answer,
                 };
-                self.apply_task_answer(tid, &full_answer).await?;
+                // The primary `task_decision` card was already claimed as `Resolved` by `resolve_interaction`,
+                // so passing `settle_decisions = true` safely supersedes only any stale/duplicate pending rows.
+                self.apply_task_answer(tid, &full_answer, true).await?;
                 Ok(format!("answered task {tid}: {full_answer}"))
             }
             "task_ready" => {
@@ -1126,7 +1169,12 @@ impl Engine {
         }
     }
 
-    pub(super) async fn apply_task_answer(&self, task_id: &str, answer: &str) -> Result<()> {
+    pub(super) async fn apply_task_answer(
+        &self,
+        task_id: &str,
+        answer: &str,
+        settle_decisions: bool,
+    ) -> Result<()> {
         let mut t = self.store.task(task_id)?;
         if t.state != TaskState::NeedsYou {
             return Err(AppError::coded(
@@ -1145,7 +1193,8 @@ impl Engine {
             .into());
         }
         if t.spec["pendingBrief"].as_bool().unwrap_or(false) {
-            self.send_to_task(&mut t, String::new()).await?;
+            self.send_to_task_inner(&mut t, String::new(), settle_decisions)
+                .await?;
             return Ok(());
         }
         let summary_attr = attr(&truncate(answer, 120));
@@ -1175,9 +1224,10 @@ impl Engine {
                 TurnTrust::Review,
             );
         } else {
-            self.send_to_task(
+            self.send_to_task_inner(
                 &mut t,
                 format!("<owner event=\"task-answered\" summary=\"{summary_attr}\">Owner answered your question: {answer}</owner>"),
+                settle_decisions,
             )
             .await?;
             self.push_trusted(

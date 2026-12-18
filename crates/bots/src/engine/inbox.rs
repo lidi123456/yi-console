@@ -712,7 +712,22 @@ impl Engine {
                         Ok(Some(()))
                     });
                     if matches!(updated, Ok(Some(()))) {
+                        let _ = self.store.resolve_attention(None, Some(&t.id), now_ms());
                         self.changed();
+                        let me = self.arc();
+                        let tid = t.id.clone();
+                        tokio::spawn(async move {
+                            me.settle_task_interactions(
+                                &tid,
+                                super::interactions::TASK_LIFECYCLE_INTERACTION_KINDS,
+                                "superseded",
+                                "system",
+                                "Task session removed",
+                                Some("Task session removed"),
+                            )
+                            .await;
+                            me.changed();
+                        });
                     }
                 }
             }
@@ -834,7 +849,7 @@ impl Engine {
         let session = self.store.bot(bot_id).ok().and_then(|b| b.session);
         tokio::spawn(async move {
             for tid in ended_reviewing {
-                let _ = me.promote_reviewing_to_ready(&tid, true, None).await;
+                let _ = me.promote_reviewing_to_ready(&tid, false, None).await;
             }
             if compact {
                 let failed = match session {
@@ -889,7 +904,7 @@ impl Engine {
                 } else {
                     format!("Task \"{}\" is waiting for permission: {title}", fresh.title)
                 };
-                self.attention(&fresh.bot_id, Some(&fresh.id), &text, "normal");
+                self.task_attention_external_only(&fresh.bot_id, &fresh.id, &text, "normal");
             } else {
                 let _ = self.store.resolve_attention(None, Some(&fresh.id), now_ms());
             }
@@ -1408,16 +1423,36 @@ impl Engine {
 
     pub(super) fn attention(&self, bot_id: &str, task_id: Option<&str>, text: &str, urgency: &str) {
         let source = if task_id.is_some() { "task" } else { "notify" };
-        self.attention_with_source(bot_id, task_id, source, text, urgency);
+        self.attention_with_options(bot_id, task_id, source, text, urgency, true);
+    }
+
+    /// Record a task-bound attention row for Bot badges and external notify connectors without
+    /// emitting an in-App toast when `hub/emit.rs` already sent `EV_NOTIFY(kind="permission")`.
+    pub(super) fn task_attention_external_only(
+        &self,
+        bot_id: &str,
+        task_id: &str,
+        text: &str,
+        urgency: &str,
+    ) {
+        self.attention_with_options(bot_id, Some(task_id), "task", text, urgency, false);
     }
 
     /// Record a background engine system alert that does not appear in the Bot's chat stream
     /// (so viewing Bot chat will not silently dismiss it before the user sees it in BotView/BotBoard).
     pub(super) fn system_attention(&self, bot_id: &str, text: &str, urgency: &str) {
-        self.attention_with_source(bot_id, None, "system", text, urgency);
+        self.attention_with_options(bot_id, None, "system", text, urgency, true);
     }
 
-    fn attention_with_source(&self, bot_id: &str, task_id: Option<&str>, source: &str, text: &str, urgency: &str) {
+    fn attention_with_options(
+        &self,
+        bot_id: &str,
+        task_id: Option<&str>,
+        source: &str,
+        text: &str,
+        urgency: &str,
+        notify_app: bool,
+    ) {
         let a = Attention {
             id: short_id("at"),
             bot_id: bot_id.into(),
@@ -1428,29 +1463,106 @@ impl Engine {
             at: now_ms(),
         };
         let _ = self.store.add_attention(&a);
-        self.notify_owner(bot_id, &a.id, &a.text);
-        let session_id = if task_id.is_none() && source == "notify" {
-            self.store
-                .bot(bot_id)
-                .ok()
-                .and_then(|b| b.session.map(|s| s.session_id))
-        } else {
-            None
+
+        let bot = self.store.bot(bot_id).ok();
+        // Resolve `sessionId` strictly by alert source with Bot ownership verification:
+        // - `notify` (chat-backed): Bot's own session ID.
+        // - `task`: task's session ID ONLY when `t.bot_id == bot_id` (prevents cross-Bot leakage).
+        // - `system`: always `None` so viewing chat never suppresses or misroutes system alerts.
+        let session_id = match source {
+            "notify" if task_id.is_none() => bot
+                .as_ref()
+                .and_then(|b| b.session.as_ref().map(|s| s.session_id.clone())),
+            "task" => task_id
+                .and_then(|tid| self.store.task(tid).ok())
+                .filter(|t| t.bot_id == bot_id)
+                .and_then(|t| t.session_id),
+            _ => None,
         };
-        self.backend.emit_bot_event(json!({
-            "type": "bots.attention",
-            "botId": bot_id,
+
+        let app_meta = json!({
+            "attentionId": a.id,
             "taskId": task_id,
             "source": a.source,
             "sessionId": session_id,
-            "text": a.text,
-        }));
+        });
+        let notified_app = self.notify_owner_with_meta(
+            bot.as_ref(),
+            bot_id,
+            &a.id,
+            &a.text,
+            notify_app,
+            app_meta,
+        );
+
+        // Emit exactly ONE in-App alert per attention:
+        // - When `c.notify` includes `"app"`, `notify_owner_with_meta` already emitted `bots.notify`
+        //   synchronously via `enqueue_app_outbox` (`notified_app == true`).
+        // - When `c.notify` omits `"app"` (e.g., `["ext_feishu"]` or `[]`), fall back to a single
+        //   `bots.attention` event carrying full metadata (`attentionId`, `source`, `taskId`,
+        //   `sessionId`) so App/Desktop/Android alerts never silently drop.
+        if notify_app && !notified_app {
+            let bot_name = bot.as_ref().map(|b| b.config.name.clone());
+            self.backend.emit_bot_event(json!({
+                "type": "bots.attention",
+                "attentionId": a.id,
+                "botId": bot_id,
+                "botName": bot_name,
+                "taskId": task_id,
+                "source": a.source,
+                "sessionId": session_id,
+                "text": a.text,
+            }));
+        }
         self.changed();
     }
 
-    pub(super) fn notify_owner(&self, bot_id: &str, key: &str, text: &str) {
-        let Ok(b) = self.store.bot(bot_id) else { return };
+    /// Dispatch an owner alert to configured notify channels:
+    /// - Built-in `"app"` channel runs synchronously via `enqueue_app_outbox` (body without duplicate
+    ///   bot name prefix, carrying structured `app_meta`) when `notify_app == true`.
+    /// - External YCP connectors run asynchronously via `enqueue_outbox` keeping the original
+    ///   `"{bot_name}\n{text}"` body format and empty `meta: {}` (never leaking internal `sessionId`).
+    /// Returns `true` if the built-in `"app"` channel emitted a `bots.notify` event.
+    fn notify_owner_with_meta(
+        &self,
+        bot: Option<&crate::store::BotRow>,
+        bot_id: &str,
+        key: &str,
+        text: &str,
+        notify_app: bool,
+        app_meta: Value,
+    ) -> bool {
+        let Some(b) = bot else {
+            return false;
+        };
+        let mut notified_app = false;
         for target in &b.config.notify {
+            if target == crate::builtin::APP_INSTANCE {
+                if !notify_app || notified_app {
+                    continue;
+                }
+                let o = OutboxRow {
+                    id: short_id("ob"),
+                    idempotency_key: format!("notify:{key}:{target}"),
+                    connector_id: target.clone(),
+                    bot_id: Some(bot_id.into()),
+                    binding_id: None,
+                    action: "notify".into(),
+                    target: OutboxTarget::default(),
+                    payload: OutboxPayload {
+                        text: text.to_string(),
+                        format: "plain".into(),
+                        interaction: None,
+                        attachments: vec![],
+                        meta: app_meta.clone(),
+                    },
+                    ..Default::default()
+                };
+                self.enqueue_app_outbox(o);
+                notified_app = true;
+                continue;
+            }
+
             let binding_id = self
                 .store
                 .binding(target, bot_id)
@@ -1479,6 +1591,7 @@ impl Engine {
                 me.enqueue_outbox(o).await;
             });
         }
+        notified_app
     }
 
     // ---------- Token accounting ----------
