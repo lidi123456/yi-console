@@ -4585,6 +4585,10 @@ impl super::dialect::AcpDialect for AntigravityDialect {
         self.state.compact.is_none()
     }
 
+    fn is_holding_replay(&self) -> bool {
+        self.state.replay.is_some()
+    }
+
     fn drain_outbound(&mut self, st: &mut State) -> Vec<Value> {
         next_effort(&mut self.state, st).into_iter().collect()
     }

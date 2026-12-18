@@ -129,6 +129,11 @@ impl LiveBuffer {
         self.total_bytes = self.segments.iter().map(|s| s.text.len()).sum();
     }
 
+    pub(super) fn remove_exact(&mut self, id: &str) {
+        self.segments.retain(|s| s.id != id);
+        self.total_bytes = self.segments.iter().map(|s| s.text.len()).sum();
+    }
+
     pub(super) fn clear(&mut self) {
         self.segments.clear();
         self.total_bytes = 0;
@@ -141,6 +146,18 @@ impl LiveBuffer {
     pub(super) fn snapshot(&self) -> Vec<LiveStreamSegment> {
         self.segments.clone()
     }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SealedSegment {
+    /// Cumulative exact sealed prefix when `!truncated`, or the latest continuous tail anchor
+    /// capped to `LIVE_STREAM_MAX_BYTES` when `truncated == true` (never contains a mid-gap).
+    pub(super) text: String,
+    /// True once any sealed slice was truncated or the cumulative sealed length exceeded `LIVE_STREAM_MAX_BYTES`.
+    pub(super) truncated: bool,
+    /// Number of persisted mid-turn seals emitted for this segment id (used for unique `:sealN` suffixes).
+    /// Remains 0 if only whitespace-only bytes were recorded for prefix continuity without emitting an event.
+    pub(super) seal_count: u32,
 }
 
 /// Per-image size limit
@@ -361,6 +378,10 @@ struct TurnRt {
     live_text: LiveBuffer,
     /// In-progress streaming thinking deltas (sliding window up to 512 KiB), cleared once finalized or superseded
     live_thinking: LiveBuffer,
+    /// Sealed pre-steer assistant text prefixes awaiting final segment reconciliation
+    sealed_text: HashMap<String, SealedSegment>,
+    /// Sealed pre-steer thinking prefixes awaiting final segment reconciliation
+    sealed_thinking: HashMap<String, SealedSegment>,
     /// Files edited in the current turn (`info.turn.files_changed` is its size)
     turn_files: HashSet<String>,
     /// Active turn's pre-turn hidden git checkpoint awaiting TurnEnd finalization
@@ -401,6 +422,8 @@ impl TurnRt {
             last_text: String::new(),
             live_text: LiveBuffer::default(),
             live_thinking: LiveBuffer::default(),
+            sealed_text: HashMap::new(),
+            sealed_thinking: HashMap::new(),
             turn_files: HashSet::new(),
             active_checkpoint: None,
             side_context_pending: false,
@@ -426,6 +449,8 @@ impl TurnRt {
             last_text,
             live_text,
             live_thinking,
+            sealed_text,
+            sealed_thinking,
             turn_files,
             active_checkpoint,
             side_context_pending,
@@ -451,6 +476,8 @@ impl TurnRt {
         last_text.clear();
         live_text.clear();
         live_thinking.clear();
+        sealed_text.clear();
+        sealed_thinking.clear();
         *interrupted = false;
         *native_plan = None;
         *pending_failover = None;
@@ -545,6 +572,8 @@ pub(crate) struct SessionRt {
     transitioning: AtomicBool,
     /// Latest committed persisted event seq (mirrors `info.last_seq` for lock-free causal tagging of live segments)
     last_seq: AtomicI64,
+    /// Monotonic timestamp (ms) of the latest committed persisted event (updated under `persist_lock`)
+    last_event_ts: AtomicI64,
     /// Set synchronously on session deletion so delayed broadcasts or DB writes cannot resurrect it
     deleted: AtomicBool,
 }
@@ -568,6 +597,14 @@ pub(crate) fn error_detail_of(e: &anyhow::Error) -> Option<ErrorDetail> {
 }
 
 impl SessionRt {
+    pub(super) fn note_persisted_event(&self, seq: i64, ts: i64) {
+        self.last_seq.store(seq, Ordering::Release);
+        let prev = self.last_event_ts.load(Ordering::Acquire);
+        if ts > prev {
+            self.last_event_ts.store(ts, Ordering::Release);
+        }
+    }
+
     fn busy_transition_error(&self) -> Option<AppError> {
         if self.deleted.load(Ordering::Acquire) {
             Some(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted"))
@@ -602,6 +639,7 @@ impl SessionRt {
             clearing: _,
             transitioning: _,
             last_seq: _,
+            last_event_ts,
             deleted: _,
         } = self;
         queue.lock().unwrap().clear();
@@ -609,6 +647,7 @@ impl SessionRt {
         proc.lock().unwrap().reset(kind);
         watch_active.store(false, Ordering::Relaxed);
         if matches!(kind, ResetKind::Clear) {
+            last_event_ts.store(0, Ordering::Release);
             subagents.lock().unwrap().clear();
             branch_naming_hint_sent.store(false, Ordering::Release);
             if title_auto.load(Ordering::Acquire) {
@@ -2799,6 +2838,16 @@ impl Hub {
             rt.watch_active.store(false, std::sync::atomic::Ordering::Relaxed);
             (tx, rx, gen)
         };
+        // Retire any in-flight live buffers or sealed pre-steer prefixes from the previous generation
+        // under `persist_lock -> turn` before the new adapter process spawns (prevents cross-gen id collisions).
+        {
+            let _persist = rt.persist_lock.lock().unwrap();
+            let mut turn_rt = rt.turn.lock().unwrap();
+            turn_rt.live_text.clear();
+            turn_rt.live_thinking.clear();
+            turn_rt.sealed_text.clear();
+            turn_rt.sealed_thinking.clear();
+        }
         // The new tool process starts its own desktop, browser, memory, session and client MCP proxies
         self.desktop.release_proxy(&sid);
         self.browsers.release_proxy(&sid);
@@ -6047,6 +6096,7 @@ fn new_rt(info: SessionInfo) -> SessionRt {
         clearing: AtomicBool::new(false),
         transitioning: AtomicBool::new(false),
         last_seq: AtomicI64::new(last_seq),
+        last_event_ts: AtomicI64::new(0),
         deleted: AtomicBool::new(false),
     }
 }

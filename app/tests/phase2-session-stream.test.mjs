@@ -1376,4 +1376,131 @@ describe('sessionStream', () => {
     );
     assert.equal(d.contiguousSeq, 5);
   });
+
+  test('steer causal guards: first subscribe localMeta null safety, superseded map per-afterSeq, and out-of-order replay guards', () => {
+    // 1) First subscribe (preserveFresherLocal === false -> localMeta === null) with non-empty opts.live never throws.
+    const cold = createSessionStream();
+    assert.doesNotThrow(() => {
+      applySnapshotToStream(
+        cold,
+        [userEv(1, 'hello', 1000)],
+        {
+          sinceSeq: 0,
+          reset: true,
+          authoritative: true,
+          clearHistoryBeforeApply: true,
+          live: {
+            text: [{ id: 'seg-1', text: 'streaming body', seq: 3, afterSeq: 1, startedAt: 1100 }],
+            thinking: [{ id: 'th-1', text: 'reasoning', seq: 2, afterSeq: 1, startedAt: 1050 }],
+          },
+          infoStatus: 'running',
+          infoLastSeq: 1,
+        },
+      );
+    });
+    assert.equal(cold.live.get('seg-1'), 'streaming body');
+    assert.equal(cold.liveThinking.get('th-1'), 'reasoning');
+
+    // 2) Stale snapshot segment superseded by :seal1 (seq=181) must NOT kill post-steer same-id pendingLiveDeltas (afterSeq=182).
+    const reconn = createSessionStream();
+    reconn.loaded = true;
+    reconn.subscribed = false;
+    applyEventsToStream(reconn, [
+      { kind: 'assistant_delta', seq: 0, ts: 2200, id: 'seg-1', delta: 'post-steer delta', deltaSeq: 1, afterSeq: 182 },
+    ]);
+    applySnapshotToStream(
+      reconn,
+      [
+        textEv(181, 'seg-1:seal1', 'pre-steer sealed', 1900),
+        userEv(182, 'steer now', 2000),
+      ],
+      {
+        sinceSeq: 180,
+        reset: false,
+        authoritative: true,
+        live: {
+          text: [{ id: 'seg-1', text: 'stale pre-steer live', seq: 9, afterSeq: 180, startedAt: 1850 }],
+        },
+        infoStatus: 'running',
+        infoLastSeq: 182,
+      },
+    );
+    assert.equal(reconn.live.get('seg-1'), 'post-steer delta');
+    assert.equal(reconn.liveMeta.get('seg-1')?.afterSeq, 182);
+
+    // 3) Same protection for already-subscribed `existingLive` carrying a newer incarnation (afterSeq=182, seq=2) vs stale snapshot (afterSeq=180, seq=10).
+    const liveSub = createSessionStream();
+    liveSub.loaded = true;
+    liveSub.subscribed = true;
+    applyEventsToStream(liveSub, [
+      userEv(182, 'steer now', 2000),
+      { kind: 'assistant_delta', seq: 0, ts: 2100, id: 'seg-1', delta: 'new ', deltaSeq: 1, afterSeq: 182 },
+      { kind: 'assistant_delta', seq: 0, ts: 2150, id: 'seg-1', delta: 'reply', deltaSeq: 2, afterSeq: 182 },
+    ]);
+    // Case 3a: snapshot has superseded pre-steer segment + :seal1
+    applySnapshotToStream(
+      liveSub,
+      [textEv(181, 'seg-1:seal1', 'old sealed', 1900)],
+      {
+        sinceSeq: 180,
+        reset: false,
+        authoritative: true,
+        live: {
+          text: [{ id: 'seg-1', text: 'old live', seq: 10, afterSeq: 180, startedAt: 1850 }],
+        },
+        infoStatus: 'running',
+        infoLastSeq: 182,
+      },
+    );
+    assert.equal(liveSub.live.get('seg-1'), 'new reply');
+    assert.equal(liveSub.liveMeta.get('seg-1')?.afterSeq, 182);
+
+    // Case 3b: snapshot carries non-superseded older incarnation (afterSeq=180, seq=10) while local holds newer incarnation (afterSeq=182, seq=2).
+    const inc = createSessionStream();
+    inc.loaded = true;
+    inc.subscribed = true;
+    applyEventsToStream(inc, [
+      userEv(182, 'steer', 2000),
+      { kind: 'assistant_delta', seq: 0, ts: 2100, id: 'seg-1', delta: 'newer ', deltaSeq: 1, afterSeq: 182 },
+      { kind: 'assistant_delta', seq: 0, ts: 2120, id: 'seg-1', delta: 'incarnation', deltaSeq: 2, afterSeq: 182 },
+    ]);
+    applySnapshotToStream(
+      inc,
+      [],
+      {
+        sinceSeq: 180,
+        reset: false,
+        authoritative: true,
+        live: {
+          text: [{ id: 'seg-1', text: 'older incarnation with higher seq', seq: 10, afterSeq: 180, startedAt: 1850 }],
+        },
+        infoStatus: 'running',
+        infoLastSeq: 182,
+      },
+    );
+    assert.equal(inc.live.get('seg-1'), 'newer incarnation');
+    assert.equal(inc.liveMeta.get('seg-1')?.afterSeq, 182);
+    assert.equal(inc.liveMeta.get('seg-1')?.seq, 2);
+
+    // 4) Out-of-order replay of earlier events must NOT wipe live segments or pendingLiveDeltas with afterSeq >= e.seq.
+    const ooo = createSessionStream();
+    ooo.loaded = true;
+    ooo.subscribed = false;
+    applyEventsToStream(ooo, [
+      userEv(20, 'new turn', 2000),
+      { kind: 'assistant_delta', seq: 0, ts: 2100, id: 'seg-x', delta: 'fresh text', deltaSeq: 1, afterSeq: 20 },
+      { kind: 'thinking_delta', seq: 0, ts: 2110, id: 'th-x', delta: 'fresh thought', deltaSeq: 1, afterSeq: 20 },
+    ]);
+    applyEventsToStream(ooo, [
+      textEv(15, 'seg-x:seal1', 'old sealed text', 1500),
+      { kind: 'thinking', seq: 16, ts: 1600, id: 'th-x:seal1', text: 'old sealed thought' },
+      { kind: 'tool_call', seq: 17, ts: 1700, id: 'tc-1', name: 'Bash', title: 'ls', input: {} },
+      { kind: 'turn_end', seq: 18, ts: 1800 },
+      { kind: 'interrupted', seq: 19, ts: 1900 },
+      { kind: 'status', seq: 19, ts: 1950, status: 'exited' },
+    ]);
+    assert.equal(ooo.live.get('seg-x'), 'fresh text');
+    assert.equal(ooo.liveThinking.get('th-x'), 'fresh thought');
+    assert.equal(ooo.pendingLiveDeltas.length, 2);
+  });
 });

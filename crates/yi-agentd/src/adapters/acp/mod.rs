@@ -393,16 +393,7 @@ pub async fn run_with_dialect(
             }
             cmd = rx.recv() => match cmd {
                 Some(AdapterCmd::Send(next)) => {
-                    if !has_open_interactions(&st, dialect.as_ref()) {
-                        em.status(SessionStatus::Running, None);
-                    }
-                    for m in dialect.on_before_send(&mut st) {
-                        let _ = p.send(&m).await;
-                    }
-                    if let Some(m) = enqueue_or_steer_with_dialect(&mut st, &spec, &em, next, dialect.as_mut()) {
-                        let _ = p.send(&m).await;
-                    }
-                    if let Some(m) = take_queued_prompt(&mut st, &em, dialect.as_mut()) {
+                    for m in handle_send_cmd_with_dialect(&mut st, &spec, &em, next, dialect.as_mut()) {
                         let _ = p.send(&m).await;
                     }
                 }
@@ -551,6 +542,29 @@ pub(super) fn take_queued_prompt(
 
 pub(super) fn has_open_interactions(st: &State, dialect: &dyn AcpDialect) -> bool {
     !st.perms.is_empty() || !st.elicits.is_empty() || dialect.has_open_interactions()
+}
+
+pub(super) fn handle_send_cmd_with_dialect(
+    st: &mut State,
+    spec: &StartSpec,
+    em: &Emitter,
+    next: Prompt,
+    dialect: &mut dyn AcpDialect,
+) -> Vec<Value> {
+    if !st.loading && !dialect.is_holding_replay() {
+        flush_with_dialect(st, em, dialect);
+    }
+    if !has_open_interactions(st, dialect) {
+        em.status(SessionStatus::Running, None);
+    }
+    let mut out = dialect.on_before_send(st);
+    if let Some(m) = enqueue_or_steer_with_dialect(st, spec, em, next, dialect) {
+        out.push(m);
+    }
+    if let Some(m) = take_queued_prompt(st, em, dialect) {
+        out.push(m);
+    }
+    out
 }
 
 pub(super) fn enqueue_or_steer_with_dialect(

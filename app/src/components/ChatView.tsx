@@ -35,6 +35,7 @@ import {
 } from '../chatScrollState';
 import {
   earliestLiveStartLocal,
+  liveIdMatches,
   resolveChatSyncState,
   resolveWaitingSince,
   serverTsToLocal,
@@ -42,6 +43,7 @@ import {
   type ChatSyncState,
   type LiveSegmentMeta,
 } from '../sessionStream';
+import { mergeAnchoredLiveItems, partitionLiveSegments } from '../chatLivePlacement';
 import { errorToast, getHostClockOffset, navigate, skey, toast, useStore } from '../store';
 import { BotInteractionCard, BotMemoryReceiptRow, ConnectorOfferCard, interactionRowToEvent } from './BotChatCards';
 import { TaskQuestionCard, fallbackReadyTasks, pendingInteractions, questionTasks } from './BotsSection';
@@ -78,13 +80,14 @@ const t = getT('chatView');
 const tBots = getT('bots');
 
 type Item =
-  | { k: 'desktop'; key: string; ev: GatewayEvent }
+  | { k: 'desktop'; key: string; seq?: number; ev: GatewayEvent }
   | { k: 'user'; key: string; seq: number; text: string; ts: number; images: ImageRef[]; origin?: string }
-  | { k: 'text'; key: string; seq?: number; ts: number; text: string; id?: string; ask?: AsyncAsk }
-  | { k: 'thinking'; key: string; ts: number; text: string }
+  | { k: 'text'; key: string; seq?: number; ts?: number; text: string; id?: string; ask?: AsyncAsk; streaming?: boolean; truncated?: boolean }
+  | { k: 'thinking'; key: string; seq?: number; ts?: number; text: string; streaming?: boolean; truncated?: boolean }
   | {
       k: 'tool';
       key: string;
+      seq?: number;
       /** The tool call id */
       id: string;
       ts: number;
@@ -99,6 +102,7 @@ type Item =
   | {
       k: 'perm';
       key: string;
+      seq?: number;
       requestId: string;
       title: string;
       titleDetail?: ErrorDetail | null;
@@ -109,19 +113,19 @@ type Item =
       questions?: Question[];
       answers?: QuestionAnswer[];
     }
-  | { k: 'plan'; key: string; plan: PlanState }
-  | { k: 'note'; key: string; text: string; tone: 'err' | 'muted' }
-  | { k: 'bgdone'; key: string; status: 'done' | 'failed' | 'stopped' | 'other'; label: string; what: string; subagent?: boolean; taskId?: string }
-  | { k: 'compact'; key: string; ev: HubEvent & { kind: 'compact' } }
+  | { k: 'plan'; key: string; seq?: number; plan: PlanState }
+  | { k: 'note'; key: string; seq?: number; text: string; tone: 'err' | 'muted' }
+  | { k: 'bgdone'; key: string; seq?: number; status: 'done' | 'failed' | 'stopped' | 'other'; label: string; what: string; subagent?: boolean; taskId?: string }
+  | { k: 'compact'; key: string; seq?: number; ev: HubEvent & { kind: 'compact' } }
   /** One usage-limit episode: the hit plus the latest decision about the automatic continue */
-  | { k: 'limit'; key: string; hit?: LimitEvent; last: LimitEvent }
+  | { k: 'limit'; key: string; seq?: number; hit?: LimitEvent; last: LimitEvent }
   | { k: 'handoff'; key: string; ev: HubEvent & { kind: 'handoff' } }
   | { k: 'account_switched'; key: string; ev: HubEvent & { kind: 'account_switched' } }
   | { k: 'memory'; key: string; ev: HubEvent & { kind: 'memory' } }
-  | { k: 'console_action'; key: string; ev: ConsoleActionEvent }
+  | { k: 'console_action'; key: string; seq?: number; ev: ConsoleActionEvent }
   | { k: 'connector_offer'; key: string; ev: HubEvent & { kind: 'connector_offer' } }
   | { k: 'bot_memory_receipt'; key: string; ev: HubEvent & { kind: 'bot_memory_receipt' } }
-  | { k: 'bot_interaction'; key: string; ev: BotInteractionEvent }
+  | { k: 'bot_interaction'; key: string; seq?: number; ev: BotInteractionEvent }
   | {
       k: 'turn';
       key: string;
@@ -209,14 +213,14 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
     // Keep only the latest task list, positioned at its last update; if the list is cleared, keep the previous one
     if (planner.feed(e) && planner.plan) {
       if (planIdx >= 0) items.splice(planIdx, 1);
-      items.push({ k: 'plan', key: `p${e.seq}`, plan: planner.plan });
+      items.push({ k: 'plan', key: `p${e.seq}`, seq: e.seq, plan: planner.plan });
       planIdx = items.length - 1;
     }
     switch (e.kind) {
       case 'computer_use':
       case 'browser_use': {
         if (e.status === 'control') {
-          items.push({ k: 'note', key: `desktop-${e.actionId}`, tone: 'muted', text: desktopControlText(e) });
+          items.push({ k: 'note', key: `desktop-${e.actionId}`, seq: e.seq, tone: 'muted', text: desktopControlText(e) });
           break;
         }
         // A desktop action is the AI tool's own MCP call seen from the gateway: fold it into that tool row
@@ -243,20 +247,21 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
         turnTexts.push(e.text);
         break;
       case 'async_question': {
-        // Attach to the reply it came with: the answered card replaces that reply in the timeline
+        // Attach to the reply it came with: the answered card replaces that reply in the timeline.
+        // Parameter order matters: `e.id` is the base itemId, while `x.id` may carry a `:sealN` suffix.
         let it: (Item & { k: 'text' }) | undefined;
         for (let i = items.length - 1; i >= 0 && !it; i--) {
           const x = items[i];
-          if (x.k === 'text' && x.id === e.id) it = x;
+          if (x.k === 'text' && !!e.id && !!x.id && liveIdMatches(e.id, x.id)) it = x;
         }
         const ask: AsyncAsk = { id: e.id, questions: e.questions };
         if (it) it.ask = ask;
-        else items.push({ k: 'text', key, ts: e.ts, text: e.questions.map((q) => q.question).join('\n\n'), id: e.id, ask });
+        else items.push({ k: 'text', key, seq: e.seq, ts: e.ts, text: e.questions.map((q) => q.question).join('\n\n'), id: e.id, ask });
         openAsk = ask;
         break;
       }
       case 'thinking':
-        items.push({ k: 'thinking', key, ts: e.ts, text: e.text });
+        items.push({ k: 'thinking', key, seq: e.seq, ts: e.ts, text: e.text });
         break;
       case 'tool_call': {
         const old = tools.get(e.id);
@@ -269,6 +274,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
           const it: Item & { k: 'tool' } = {
             k: 'tool',
             key,
+            seq: e.seq,
             id: e.id,
             ts: e.ts,
             name: e.name,
@@ -292,6 +298,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
         const it: Item & { k: 'perm' } = {
           k: 'perm',
           key,
+          seq: e.seq,
           requestId: e.requestId,
           title: e.title,
           titleDetail: e.titleDetail,
@@ -313,7 +320,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
         break;
       }
       case 'error':
-        items.push({ k: 'note', key, text: trErr(e.message, e.detail), tone: 'err' });
+        items.push({ k: 'note', key, seq: e.seq, text: trErr(e.message, e.detail), tone: 'err' });
         break;
       case 'system': {
         const d = e.detail;
@@ -345,7 +352,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
           const rawWhat = typeof d.params?.what === 'string' ? d.params.what : e.text;
           const what = rawWhat.replace(/\s+/g, ' ').trim();
           const taskId = typeof d.params?.taskId === 'string' && d.params.taskId.trim() ? d.params.taskId.trim() : undefined;
-          items.push({ k: 'bgdone', key, status: s, label, what, subagent: sub, taskId });
+          items.push({ k: 'bgdone', key, seq: e.seq, status: s, label, what, subagent: sub, taskId });
         } else {
           // Fallback for events without structured detail (English format)
           const bg = /^Background task\s+(completed|failed|stopped|\S+?):\s*([\s\S]*)$/.exec(e.text.trim());
@@ -368,9 +375,9 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
                     ? t(sub ? 'subagentTaskStopped' : 'backgroundTaskStopped')
                     : t('backgroundTask', { v: bg[1].trim() });
             const what = (sub ? bg[2].replace(/^subagent /, '') : bg[2]).replace(/\s+/g, ' ').trim();
-            items.push({ k: 'bgdone', key, status: s, label, what });
+            items.push({ k: 'bgdone', key, seq: e.seq, status: s, label, what });
           } else if (e.text.trim() || d) {
-            items.push({ k: 'note', key, text: trErr(e.text, d), tone: 'muted' });
+            items.push({ k: 'note', key, seq: e.seq, text: trErr(e.text, d), tone: 'muted' });
           }
         }
         break;
@@ -383,7 +390,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
           if (x.k === 'limit') last = x;
           else if (x.k === 'user') break;
         }
-        if (e.phase === 'hit' || !last) items.push({ k: 'limit', key, hit: e.phase === 'hit' ? e : undefined, last: e });
+        if (e.phase === 'hit' || !last) items.push({ k: 'limit', key, seq: e.seq, hit: e.phase === 'hit' ? e : undefined, last: e });
         else last.last = e;
         break;
       }
@@ -412,7 +419,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
             createdAt: existing.ev.createdAt ?? e.createdAt,
           };
         } else {
-          const item: Item & { k: 'bot_interaction' } = { k: 'bot_interaction', key, ev: e };
+          const item: Item & { k: 'bot_interaction' } = { k: 'bot_interaction', key, seq: e.seq, ev: e };
           botInteractions.set(e.interactionId, item);
           items.push(item);
         }
@@ -423,7 +430,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
         if (existing) {
           existing.ev = e;
         } else {
-          const item: Item & { k: 'console_action' } = { k: 'console_action', key, ev: e };
+          const item: Item & { k: 'console_action' } = { k: 'console_action', key, seq: e.seq, ev: e };
           consoleActions.set(e.confirmId, item);
           items.push(item);
         }
@@ -431,13 +438,14 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
       }
       case 'interrupted':
         compact.close();
-        items.push({ k: 'note', key, text: t('turnCutOffByRestart'), tone: 'muted' });
+        items.push({ k: 'note', key, seq: e.seq, text: t('turnCutOffByRestart'), tone: 'muted' });
         break;
       case 'rewound':
         compact.close();
         items.push({
           k: 'note',
           key,
+          seq: e.seq,
           text: e.filesRestored ? t('rewoundTurnWithFiles', { turn: e.turn }) : t('rewoundTurnChatOnly', { turn: e.turn }),
           tone: 'muted',
         });
@@ -461,7 +469,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
           exitNote = null;
         }
         if (e.status === 'exited') {
-          items.push({ k: 'note', key, text: t('sessionProcessEndedSendingA'), tone: 'muted' });
+          items.push({ k: 'note', key, seq: e.seq, text: t('sessionProcessEndedSendingA'), tone: 'muted' });
         }
         break;
       case 'usage': {
@@ -991,9 +999,6 @@ function formatToolInput(it: Item & { k: 'tool' }, kind: string, shown: string):
   }
   return JSON.stringify(rawInput, null, 2);
 }
-
-/** Zero-width characters: models occasionally emit a long run of them; invisible, so they don't count as "a reply has arrived" */
-const INVISIBLE = /[\u200b-\u200d\u2060\ufeff]/g;
 
 const ktok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n));
 
@@ -2085,7 +2090,7 @@ function ModernThinking({ text, live, truncated }: { text: string; live?: boolea
       </button>
       {has && (open || live) && (
         <div className="mt-box mono mt-think-box" ref={box}>
-          {live && truncated && <div className="muted small">… {t('streamTruncatedNotice')}</div>}
+          {truncated && <div className="muted small">… {t('streamTruncatedNotice')}</div>}
           <pre>{text}</pre>
         </div>
       )}
@@ -2170,7 +2175,11 @@ function ActGroup({
       {open && (
         <div className="ag-body">
           {items.map((x) =>
-            x.k === 'tool' ? <ModernTool key={x.key} it={x} active={running} cwd={cwd} /> : <ModernThinking key={x.key} text={x.text} />,
+            x.k === 'tool' ? (
+              <ModernTool key={x.key} it={x} active={running} cwd={cwd} />
+            ) : (
+              <ModernThinking key={x.key} text={x.text} truncated={x.truncated} />
+            ),
           )}
           {liveThought != null && <ModernThinking text={liveThought} live truncated={liveThoughtTruncated} />}
         </div>
@@ -2201,7 +2210,7 @@ function groupRuns(items: Item[]): MBlock[] {
   let run: RunItem[] = [];
   const flush = (next?: Item) => {
     if (!run.length) return;
-    const end = next && 'ts' in next ? next.ts : null;
+    const end = next && 'ts' in next && typeof next.ts === 'number' ? next.ts : null;
     out.push({ k: 'group', key: `g${run[0].key}`, items: run, end });
     run = [];
   };
@@ -2453,11 +2462,11 @@ function BotProcessFold({
           {block.items.map((x) => {
             if (x.k === 'user' && x.origin === ENGINE_ORIGIN) return <EngineNote key={x.key} text={x.text} compact />;
             if (x.k === 'tool') return <ModernTool key={x.key} it={x} active={block.running} cwd={cwd} />;
-            if (x.k === 'thinking') return <ModernThinking key={x.key} text={x.text} />;
+            if (x.k === 'thinking') return <ModernThinking key={x.key} text={x.text} truncated={x.truncated} />;
             if (x.k === 'text')
               return (
                 <div key={x.key} className="bot-proc-mid-text">
-                  <Markdown text={x.text} />
+                  <Markdown text={x.text} streaming={x.streaming} />
                 </div>
               );
             if (x.k === 'bgdone') return <BgTaskNote key={x.key} it={x} />;
@@ -2925,11 +2934,6 @@ export const ChatView = memo(function ChatView({
   const itemsLenRef = useRef(items.length);
   itemsLenRef.current = items.length;
   const prevEventsStateRef = useRef<{ key: string | null; len: number }>({ key: scrollKey, len: events.length });
-  const liveText = [...live.values()].join('').replace(INVISIBLE, '');
-  const liveThought = [...(liveThinking?.values() ?? [])].join('');
-  const clockOffsetMs = getHostClockOffset(hostId);
-  const liveTextTruncated = [...(liveMeta?.values() ?? [])].some((m) => m.truncated);
-  const liveThoughtTruncated = [...(liveThinkingMeta?.values() ?? [])].some((m) => m.truncated);
 
   // Cmd/Ctrl+F toggles in-chat search bar when chat pane is visible and owns current focus
   useEffect(() => {
@@ -2978,7 +2982,6 @@ export const ChatView = memo(function ChatView({
     };
   }, [inSubagentView, info?.id]);
 
-  const liveThoughtStartLocal = earliestLiveStartLocal(liveThinkingMeta, clockOffsetMs);
   const busy = info && (info.status === 'running' || info.status === 'starting');
   const isBotChat = info?.bot?.role === 'bot';
   const sessionBot = useBots((s) =>
@@ -2987,6 +2990,36 @@ export const ChatView = memo(function ChatView({
       : null,
   );
   const shown = useMemo(() => items.slice(Math.max(0, items.length - limit)), [items, limit]);
+  const maxUserSeq = useMemo(() => {
+    for (let i = shown.length - 1; i >= 0; i--) {
+      const it = shown[i];
+      if (it.k === 'user') return it.seq;
+    }
+    return 0;
+  }, [shown]);
+  const clockOffsetMs = getHostClockOffset(hostId);
+  // Partition mutable `live`/`liveThinking` maps in render (never `useMemo`) so in-place Map mutations stay live.
+  const livePart = partitionLiveSegments({
+    maxUserSeq,
+    live,
+    liveMeta,
+    liveThinking,
+    liveThinkingMeta,
+    clockOffsetMs,
+  });
+  const tailLiveText = livePart.tailText;
+  const tailLiveThought = livePart.tailThought;
+  const tailLiveTextTruncated = livePart.tailTextTruncated;
+  const tailLiveThoughtTruncated = livePart.tailThoughtTruncated;
+  const clippedOlder = items.length > shown.length || !!hasMore;
+  const effectiveShown = mergeAnchoredLiveItems(shown, livePart.anchored, {
+    clippedOlder,
+    toItem: (seg): Item =>
+      seg.kind === 'text'
+        ? { k: 'text', key: seg.key, seq: seg.afterSeq, ts: seg.ts, text: seg.text, id: seg.id, streaming: true, truncated: seg.truncated }
+        : { k: 'thinking', key: seg.key, seq: seg.afterSeq, ts: seg.ts, text: seg.text, streaming: true, truncated: seg.truncated },
+  });
+  const liveThoughtStartLocal = earliestLiveStartLocal(livePart.tailThinkingMeta, clockOffsetMs);
   const shownInteractionIds = useMemo(() => {
     const set = new Set<string>();
     for (const it of shown) {
@@ -3027,13 +3060,13 @@ export const ChatView = memo(function ChatView({
     if (!isBotChat || !sessionBot) return [];
     return questionTasks(sessionBot);
   }, [isBotChat, sessionBot]);
-  const botHasLiveText = isBotChat && !!liveText.trim();
-  const botHasLiveThought = isBotChat && !!liveThought.trim();
+  const botHasLiveText = isBotChat && !!tailLiveText.trim();
+  const botHasLiveThought = isBotChat && !!tailLiveThought.trim();
   const blocks: MBlock[] = useMemo(() => {
     // Task-type tool calls are shown by the task list instead; failed ones are shown as usual
-    const list = shown.filter((x) => !(x.k === 'tool' && isPlanTool(x.name, x.input) && !x.result?.isError));
+    const list = effectiveShown.filter((x) => !(x.k === 'tool' && isPlanTool(x.name, x.input) && !x.result?.isError));
     return isBotChat ? groupBotTurns(list, botHasLiveText, botHasLiveThought, !!busy) : groupRuns(list);
-  }, [shown, isBotChat, botHasLiveText, botHasLiveThought, busy]);
+  }, [effectiveShown, isBotChat, botHasLiveText, botHasLiveThought, busy]);
   // Only tools in the last turn (which has no turn end yet) can still be running
   const lastLimitKey = useMemo(() => {
     for (let i = items.length - 1; i >= 0; i--) {
@@ -3043,8 +3076,8 @@ export const ChatView = memo(function ChatView({
     }
     return null;
   }, [items]);
-  const lastTurnEnd = useMemo(() => shown.map((x) => x.k).lastIndexOf('turn'), [shown]);
-  const liveKeys = useMemo(() => new Set(shown.slice(lastTurnEnd + 1).map((x) => x.key)), [shown, lastTurnEnd]);
+  const lastTurnEnd = useMemo(() => effectiveShown.map((x) => x.k).lastIndexOf('turn'), [effectiveShown]);
+  const liveKeys = useMemo(() => new Set(effectiveShown.slice(lastTurnEnd + 1).map((x) => x.key)), [effectiveShown, lastTurnEnd]);
   const compactingTail = info?.status === 'running' && isCompactingAtTail(blocks, activeCompactKey);
   // When new content last arrived (in local clock ms, anchored to daemon activity on mount/switch-back via `clockOffsetMs`)
   const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0;
@@ -3060,8 +3093,8 @@ export const ChatView = memo(function ChatView({
     scrollKey,
     eventsLen: events.length,
     lastEventSeq,
-    liveTextLen: liveText.length,
-    liveThoughtLen: liveThought.length,
+    liveTextLen: tailLiveText.length,
+    liveThoughtLen: tailLiveThought.length,
     busy: !!busy,
     clockOffsetMs,
   });
@@ -3083,19 +3116,19 @@ export const ChatView = memo(function ChatView({
       scrollKey,
       eventsLen: events.length,
       lastEventSeq,
-      liveTextLen: liveText.length,
-      liveThoughtLen: liveThought.length,
+      liveTextLen: tailLiveText.length,
+      liveThoughtLen: tailLiveThought.length,
       busy: !!busy,
       clockOffsetMs,
     };
-  } else if (pw.liveTextLen !== liveText.length || pw.liveThoughtLen !== liveThought.length) {
+  } else if (pw.liveTextLen !== tailLiveText.length || pw.liveThoughtLen !== tailLiveThought.length) {
     lastChange.current = Date.now();
     prevWaitRef.current = {
       scrollKey,
       eventsLen: events.length,
       lastEventSeq,
-      liveTextLen: liveText.length,
-      liveThoughtLen: liveThought.length,
+      liveTextLen: tailLiveText.length,
+      liveThoughtLen: tailLiveThought.length,
       busy: !!busy,
       clockOffsetMs,
     };
@@ -3271,8 +3304,8 @@ export const ChatView = memo(function ChatView({
     blocks.length > 0 ||
     fallbackPendingInteractions.length > 0 ||
     fallbackQuestionTasks.length > 0 ||
-    !!liveText.trim() ||
-    !!liveThought;
+    !!tailLiveText.trim() ||
+    !!tailLiveThought.trim();
   const rawSyncState = resolveChatSyncState({
     hostStatus: effectiveHostStatus,
     loaded,
@@ -3532,7 +3565,7 @@ export const ChatView = memo(function ChatView({
     tailIdx--;
   }
   const tailBlock = tailIdx >= 0 ? blocks[tailIdx] : undefined;
-  const tailGroup = tailBlock?.k === 'group' && !!busy && !liveText.trim() && liveKeys.has(tailBlock.items[0].key) ? tailBlock : null;
+  const tailGroup = tailBlock?.k === 'group' && !!busy && !tailLiveText.trim() && liveKeys.has(tailBlock.items[0].key) ? tailBlock : null;
   const tailBotProc = tailBlock?.k === 'bot_process' && tailBlock.running ? tailBlock : null;
   const lastTurnKey = useMemo(() => {
     for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].k === 'turn') return blocks[i].key;
@@ -3575,7 +3608,7 @@ export const ChatView = memo(function ChatView({
     blocks.length === 0 &&
     !busy &&
     rawSyncState.phase === 'none' &&
-    !liveText.trim() &&
+    !tailLiveText.trim() &&
     isBotChat &&
     !!info?.createdAt &&
     onboardingElapsed < ONBOARDING_WAIT_MS;
@@ -3651,7 +3684,7 @@ export const ChatView = memo(function ChatView({
         open={chatSearchOpen}
         onClose={() => setChatSearchOpen(false)}
         containerRef={ref}
-        contentRev={`${events.length}:${lastEventSeq}:${shown.length}:${liveText.length}`}
+        contentRev={`${events.length}:${lastEventSeq}:${shown.length}:${livePart.allLiveTextLen}:${livePart.anchored.length}`}
       />
       {!inSubagentView && <SelectionQuoteBar containerRef={ref} sessionId={info?.id} source="chat" />}
       {syncFloat && (
@@ -3706,8 +3739,8 @@ export const ChatView = memo(function ChatView({
                 <BotProcessFold
                   key={it.key}
                   block={it}
-                  liveThought={it === tailBotProc && liveThought ? liveThought : undefined}
-                  liveThoughtTruncated={it === tailBotProc ? liveThoughtTruncated : undefined}
+                  liveThought={it === tailBotProc && tailLiveThought.trim() ? tailLiveThought : undefined}
+                  liveThoughtTruncated={it === tailBotProc ? tailLiveThoughtTruncated : undefined}
                   clockOffsetMs={clockOffsetMs}
                   cwd={info?.cwd}
                   hostId={hostId}
@@ -3721,8 +3754,8 @@ export const ChatView = memo(function ChatView({
                   items={it.items}
                   running={it === tailGroup}
                   end={it.end}
-                  liveThought={it === tailGroup && liveThought ? liveThought : undefined}
-                  liveThoughtTruncated={it === tailGroup ? liveThoughtTruncated : undefined}
+                  liveThought={it === tailGroup && tailLiveThought.trim() ? tailLiveThought : undefined}
+                  liveThoughtTruncated={it === tailGroup ? tailLiveThoughtTruncated : undefined}
                   clockOffsetMs={clockOffsetMs}
                   cwd={info?.cwd}
                 />
@@ -3866,6 +3899,9 @@ export const ChatView = memo(function ChatView({
               );
             }
             case 'text':
+              if (it.streaming) {
+                return <LiveMarkdown key={it.key} text={it.text} truncated={it.truncated} />;
+              }
               if (it.ask) {
                 // Async question: waiting ones are pinned above the input box; answered or skipped ones show here as a card
                 const skipped = skippedAsks?.includes(it.ask.id);
@@ -3953,19 +3989,19 @@ export const ChatView = memo(function ChatView({
               return <BotInteractionCard key={it.key} ev={it.ev} hostId={hostId} sessionId={info?.id} />;
           }
         })}
-        {!isBotChat && liveThought && !liveText && !tailGroup && (
+        {!isBotChat && tailLiveThought.trim() && !tailLiveText.trim() && !tailGroup && (
           <ActGroup
             key="live-think"
             items={[]}
             running
             end={null}
-            liveThought={liveThought}
-            liveThoughtTruncated={liveThoughtTruncated}
+            liveThought={tailLiveThought}
+            liveThoughtTruncated={tailLiveThoughtTruncated}
             liveStartLocal={liveThoughtStartLocal}
             clockOffsetMs={clockOffsetMs}
           />
         )}
-        {isBotChat && liveThought && !liveText && !tailBotProc && (
+        {isBotChat && tailLiveThought.trim() && !tailLiveText.trim() && !tailBotProc && (
           <BotProcessFold
             key="live-bot-think"
             block={{
@@ -3978,16 +4014,16 @@ export const ChatView = memo(function ChatView({
               hasFinalReply: false,
               running: true,
             }}
-            liveThought={liveThought}
-            liveThoughtTruncated={liveThoughtTruncated}
+            liveThought={tailLiveThought}
+            liveThoughtTruncated={tailLiveThoughtTruncated}
             startTsIsLocal
             cwd={info?.cwd}
             hostId={hostId}
             sessionId={info?.id}
           />
         )}
-        {liveText.trim() && <LiveMarkdown text={liveText} truncated={liveTextTruncated} />}
-        {busy && !compactingTail && !liveText.trim() && !liveThought && !tailBotProc && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
+        {tailLiveText.trim() && <LiveMarkdown text={tailLiveText} truncated={tailLiveTextTruncated} />}
+        {busy && !compactingTail && !tailLiveText.trim() && !tailLiveThought.trim() && !tailBotProc && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
           <ModernWaiting key={`${scrollKey ?? ''}:${lastEventSeq}`} since={lastChange.current} starting={info?.status === 'starting'} />
         )}
         {fallbackPendingInteractions.map((ev) => (
@@ -4007,7 +4043,7 @@ export const ChatView = memo(function ChatView({
           fallbackQuestionTasks.length === 0 &&
           !busy &&
           rawSyncState.phase === 'none' &&
-          !liveText.trim() && (
+          !tailLiveText.trim() && (
           onboardingWaiting ? (
             <div className="empty bot-greeting-wait">
               <span className="spinner mini" />

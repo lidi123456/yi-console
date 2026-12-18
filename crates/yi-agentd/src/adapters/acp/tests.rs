@@ -1314,7 +1314,7 @@ mod model_config_tests {
     #[allow(unused_imports)]
     use super::super::qoder::*;
     #[allow(unused_imports)]
-    use crate::agents::codebuddy::dialect::CodebuddyState;
+    use crate::agents::codebuddy::dialect::{CodebuddyDialect, CodebuddyState};
     #[allow(unused_imports)]
     use super::super::*;
     #[allow(unused_imports)]
@@ -7892,6 +7892,194 @@ mod model_config_tests {
         let err2 = super::handle_with_dialect(&mut core, &spec, &err_frame2, &em, &mut dialect)
             .expect_err("blank data should fall back to message");
         assert_eq!(err2, "Internal error");
+    }
+
+    #[test]
+    fn acp_send_flushes_splits_segment_and_handles_interleaved_tail_before_send() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Codebuddy);
+        let spec = StartSpec {
+            tool: ToolKind::Codebuddy,
+            agent: Some(yi_proto::AgentId::builtin("codebuddy")),
+            ..agy_test_spec()
+        };
+        let mut dialect = CodebuddyDialect::new();
+        let mut st = crate::adapters::acp::State::default();
+        dialect.init_state(&mut st, &spec);
+        st.session_id = Some("cb-1".into());
+        st.prompting = true;
+        let _ = st.req(Pending::Prompt, "session/prompt", json!({"sessionId": "cb-1"}));
+
+        let msg_chunk = |t: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "cb-1",
+                    "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": t } }
+                }
+            })
+        };
+
+        // 1) Pre-steer streaming chunk arrives.
+        let _ = crate::adapters::acp::handle_with_dialect(&mut st, &spec, &msg_chunk("Part A"), &em, &mut dialect).unwrap();
+        assert!(st.seg.is_some());
+
+        // 2) User steers via Hub (seals "Part A" and persists UserMessage).
+        hub.send_with_delivery(
+            "s",
+            "steer",
+            vec![],
+            true,
+            yi_proto::SendDelivery::Steer,
+            None,
+            vec![],
+            false,
+        )
+        .unwrap();
+
+        // 3) Before AdapterCmd::Send is consumed, an interleaved chunk " + tail" arrives from stdout.
+        let _ = crate::adapters::acp::handle_with_dialect(&mut st, &spec, &msg_chunk(" + tail"), &em, &mut dialect).unwrap();
+
+        // 4) AdapterCmd::Send runs: flushes "Part A + tail" (Hub emits only " + tail"), splits `st.seg = None`.
+        let out = crate::adapters::acp::handle_send_cmd_with_dialect(
+            &mut st,
+            &spec,
+            &em,
+            Prompt { text: "steer".into(), images: vec![] },
+            &mut dialect,
+        );
+        assert!(st.seg.is_none(), "AdapterCmd::Send must split open segment");
+        assert!(!out.is_empty(), "steer prompt should be dispatched");
+
+        // 5) CLI continues with post-steer reply "Part B" and finishes prompt.
+        let _ = crate::adapters::acp::handle_with_dialect(&mut st, &spec, &msg_chunk("Part B"), &em, &mut dialect).unwrap();
+        crate::adapters::acp::flush_with_dialect(&mut st, &em, &mut dialect);
+
+        let timeline: Vec<String> = hub
+            .store
+            .events_since("s", 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::AssistantText { text, .. } => Some(format!("A:{text}")),
+                EventBody::UserMessage { text, .. } => Some(format!("U:{text}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            timeline,
+            vec!["A:Part A", "U:steer", "A: + tail", "A:Part B"]
+        );
+    }
+
+    #[test]
+    fn antigravity_send_skips_flush_while_holding_replay_guard() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let spec = agy_test_spec();
+        let mut dialect = AntigravityDialect::new();
+        let mut st = crate::adapters::acp::State::default();
+        dialect.init_state(&mut st, &spec);
+        st.session_id = Some("agy-1".into());
+        st.prompting = true;
+        let _ = st.req(Pending::Prompt, "session/prompt", json!({"sessionId": "agy-1"}));
+
+        let history = vec![AgyHistoryItem::Assistant("Historical reply".into())];
+        dialect.state.replay = AgyReplayGuard::new("continue", std::collections::VecDeque::new(), history);
+        assert!(dialect.is_holding_replay());
+        // Seed a buffered replay segment that MUST NOT be flushed while replay guard is active.
+        st.seg = Some((Seg::Agent, "agy-seg-1".into(), "Historical ".into()));
+
+        let _ = crate::adapters::acp::handle_send_cmd_with_dialect(
+            &mut st,
+            &spec,
+            &em,
+            Prompt { text: "steer during replay".into(), images: vec![] },
+            &mut dialect,
+        );
+
+        assert!(dialect.state.replay.is_some(), "AgyReplayGuard must remain intact");
+        assert!(st.seg.is_some(), "buffered replay chunk must not be prematurely flushed");
+        let texts: Vec<String> = hub
+            .store
+            .events_since("s", 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::AssistantText { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.is_empty(), "historical replay chunk must not leak as persisted AssistantText");
+    }
+
+    #[test]
+    fn qoder_wake_send_seals_and_flushes_pre_user_reply_without_inversion() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Qoder);
+        let dir = tempfile::tempdir().unwrap();
+        let spec = StartSpec {
+            tool: ToolKind::Qoder,
+            agent: Some(yi_proto::AgentId::builtin("qoder")),
+            ..agy_test_spec()
+        };
+        let mut dialect = QoderDialect::new();
+        let mut st = crate::adapters::acp::State::default();
+        st.session_id = Some("qd-1".into());
+        dialect.state.config_dir = Some(dir.path().to_path_buf());
+
+        // Turn 1 finished while background work continued; Qoder streams a wake message while `prompting == false`.
+        em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+        let wake_chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "qd-1",
+                "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Wake update ready." } }
+            }
+        });
+        let _ = crate::adapters::acp::handle_with_dialect(&mut st, &spec, &wake_chunk, &em, &mut dialect).unwrap();
+        assert!(dialect.state.wake.is_some());
+        assert!(st.seg.is_some());
+
+        // User sends a follow-up message while Qoder is still in wake state.
+        hub.send_with_delivery(
+            "s",
+            "Proceed with step 2",
+            vec![],
+            true,
+            yi_proto::SendDelivery::Steer,
+            None,
+            vec![],
+            false,
+        )
+        .unwrap();
+        let out = crate::adapters::acp::handle_send_cmd_with_dialect(
+            &mut st,
+            &spec,
+            &em,
+            Prompt { text: "Proceed with step 2".into(), images: vec![] },
+            &mut dialect,
+        );
+        assert!(dialect.state.wake.is_none(), "on_prepare_prompt should transition out of wake");
+        assert!(out.iter().any(|m| m["method"] == "session/prompt"), "new prompt must be sent");
+
+        let timeline: Vec<String> = hub
+            .store
+            .events_since("s", 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::AssistantText { text, .. } => Some(format!("A:{text}")),
+                EventBody::UserMessage { text, .. } => Some(format!("U:{text}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            timeline,
+            vec!["A:Wake update ready.", "U:Proceed with step 2"]
+        );
     }
 
     #[test]

@@ -142,6 +142,11 @@ pub trait AcpDialect: Send {
         Poll::Pending
     }
 
+    /// True while the dialect is buffering un-emitted chunks for historical replay suppression.
+    fn is_holding_replay(&self) -> bool {
+        false
+    }
+
     /// Hook invoked right before handling `AdapterCmd::Send`.
     fn on_before_send(&mut self, _st: &mut State) -> Vec<Value> {
         vec![]

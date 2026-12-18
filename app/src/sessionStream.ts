@@ -235,12 +235,39 @@ function clearAllLive(d: SessionStreamState): void {
   clearLiveThinking(d);
 }
 
+function clearLiveMapBefore(
+  textMap: Map<string, string>,
+  metaMap: Map<string, LiveSegmentMeta>,
+  seq: number,
+): void {
+  if (seq <= 0) {
+    textMap.clear();
+    metaMap.clear();
+    return;
+  }
+  for (const id of [...textMap.keys()]) {
+    const segMeta = metaMap.get(id);
+    if (segMeta && segMeta.afterSeq >= seq) continue;
+    textMap.delete(id);
+    metaMap.delete(id);
+  }
+}
+
+function clearLiveThinkingBefore(d: SessionStreamState, seq: number): void {
+  clearLiveMapBefore(d.liveThinking, d.liveThinkingMeta, seq);
+}
+
+function clearAllLiveBefore(d: SessionStreamState, seq: number): void {
+  clearLiveMapBefore(d.live, d.liveMeta, seq);
+  clearLiveMapBefore(d.liveThinking, d.liveThinkingMeta, seq);
+}
+
 function liveStateFingerprint(d: SessionStreamState): string {
   const fmt = (map: Map<string, string>, meta: Map<string, LiveSegmentMeta>) => {
     let out = '';
     for (const [id, text] of map) {
       const m = meta.get(id);
-      out += `${id}:${text.length}:${m?.seq ?? 0}:${m?.truncated ? 1 : 0}:${m?.startedAt ?? 0}|`;
+      out += `${id}:${text.length}:${m?.seq ?? 0}:${m?.afterSeq ?? 0}:${m?.truncated ? 1 : 0}:${m?.startedAt ?? 0}|`;
     }
     return out;
   };
@@ -846,20 +873,24 @@ export function applyEventsToStream(
       const m = isThink ? d.liveThinking : d.live;
       const meta = isThink ? d.liveThinkingMeta : d.liveMeta;
       for (const id of [...m.keys()]) {
-        if (liveIdMatches(id, e.id)) {
-          m.delete(id);
-          meta.delete(id);
-        }
+        if (!liveIdMatches(id, e.id)) continue;
+        const segMeta = meta.get(id);
+        if (e.seq > 0 && segMeta && segMeta.afterSeq >= e.seq) continue;
+        m.delete(id);
+        meta.delete(id);
       }
       if (recordPending) {
         const targetKind = isThink ? 'thinking_delta' : 'assistant_delta';
-        prunePendingDeltas(d, (pd) => pd.kind === targetKind && liveIdMatches(pd.id, e.id));
+        prunePendingDeltas(
+          d,
+          (pd) => pd.kind === targetKind && liveIdMatches(pd.id, e.id) && (e.seq <= 0 || pd.afterSeq < e.seq),
+        );
       }
     }
     if (e.kind === 'assistant_text' || e.kind === 'tool_call') {
-      clearLiveThinking(d);
+      clearLiveThinkingBefore(d, e.seq);
       if (recordPending) {
-        prunePendingDeltas(d, (pd) => pd.kind === 'thinking_delta');
+        prunePendingDeltas(d, (pd) => pd.kind === 'thinking_delta' && (e.seq <= 0 || pd.afterSeq < e.seq));
       }
     }
     if (
@@ -867,9 +898,13 @@ export function applyEventsToStream(
       e.kind === 'interrupted' ||
       (e.kind === 'status' && (e.status === 'exited' || e.status === 'error'))
     ) {
-      clearAllLive(d);
-      d.livePlaceholderSeq = null;
-      if (recordPending) d.pendingLiveDeltas = [];
+      clearAllLiveBefore(d, e.seq);
+      if (e.seq <= 0 || d.livePlaceholderSeq === null || d.livePlaceholderSeq < e.seq) {
+        d.livePlaceholderSeq = null;
+      }
+      if (recordPending) {
+        prunePendingDeltas(d, (pd) => e.seq <= 0 || pd.afterSeq < e.seq);
+      }
     }
     if (e.kind === 'user_message' && e.seq > 0 && e.seq > d.clearSeq) {
       addedUsers.push({
@@ -1065,39 +1100,47 @@ export function applySnapshotToStream(
       (settledStatus && afterSeq <= snapshotSeqBound);
 
     clearAllLive(d);
-    const supersededTextIds = new Set<string>();
-    const supersededThinkIds = new Set<string>();
+    const supersededTextAfter = new Map<string, number>();
+    const supersededThinkAfter = new Map<string, number>();
 
     const applySnapshotSegments = (
       kind: 'text' | 'thinking',
       segs: LiveStreamSegment[] | undefined,
       targetMap: Map<string, string>,
       targetMeta: Map<string, LiveSegmentMeta>,
-      superseded: Set<string>,
+      superseded: Map<string, number>,
       localMap: Map<string, string> | null,
       localMeta: Map<string, LiveSegmentMeta> | null,
     ) => {
       for (const seg of segs ?? []) {
         const segAfter = seg.afterSeq ?? 0;
         if (isStale(kind, seg.id, segAfter)) {
-          superseded.add(seg.id);
+          const prev = superseded.get(seg.id);
+          if (prev === undefined || segAfter > prev) {
+            superseded.set(seg.id, segAfter);
+          }
           continue;
         }
         const exText = localMap?.get(seg.id);
         const exMeta = localMeta?.get(seg.id);
+        const localIsNewerIncarnation = exMeta != null && exMeta.afterSeq > segAfter;
+        const localIsAheadSameIncarnation = exMeta != null && exMeta.afterSeq === segAfter && exMeta.seq > seg.seq;
         if (
           exText !== undefined &&
           exMeta &&
           exMeta.contiguous &&
-          exMeta.seq > seg.seq &&
-          exMeta.afterSeq >= segAfter
+          (localIsNewerIncarnation || localIsAheadSameIncarnation)
         ) {
           targetMap.set(seg.id, exText);
           targetMeta.set(seg.id, {
             ...exMeta,
-            startedAt: exMeta.startedAtServer ? exMeta.startedAt : seg.startedAt,
-            startedAtServer: true,
-            truncated: exMeta.truncated || !!seg.truncated,
+            startedAt: localIsNewerIncarnation
+              ? exMeta.startedAt
+              : exMeta.startedAtServer
+                ? exMeta.startedAt
+                : seg.startedAt,
+            startedAtServer: localIsNewerIncarnation ? exMeta.startedAtServer : true,
+            truncated: localIsNewerIncarnation ? exMeta.truncated : exMeta.truncated || !!seg.truncated,
           });
         } else {
           targetMap.set(seg.id, seg.text);
@@ -1113,9 +1156,11 @@ export function applySnapshotToStream(
       }
       if (localMap && localMeta) {
         for (const [id, text] of localMap) {
-          if (targetMap.has(id) || superseded.has(id)) continue;
+          if (targetMap.has(id)) continue;
           const exMeta = localMeta.get(id);
           if (!exMeta || !exMeta.contiguous) continue;
+          const supAfter = superseded.get(id);
+          if (supAfter !== undefined && exMeta.afterSeq <= supAfter) continue;
           if (isStale(kind, id, exMeta.afterSeq)) continue;
           targetMap.set(id, text);
           targetMeta.set(id, exMeta);
@@ -1128,7 +1173,7 @@ export function applySnapshotToStream(
       opts.live.text,
       d.live,
       d.liveMeta,
-      supersededTextIds,
+      supersededTextAfter,
       existingLive,
       existingLiveMeta,
     );
@@ -1137,15 +1182,16 @@ export function applySnapshotToStream(
       opts.live.thinking,
       d.liveThinking,
       d.liveThinkingMeta,
-      supersededThinkIds,
+      supersededThinkAfter,
       existingLiveThinking,
       existingLiveThinkingMeta,
     );
 
     for (const pd of pendingDeltas) {
       const kind = pd.kind === 'assistant_delta' ? 'text' : 'thinking';
-      const superseded = kind === 'text' ? supersededTextIds : supersededThinkIds;
-      if (superseded.has(pd.id)) continue;
+      const superseded = kind === 'text' ? supersededTextAfter : supersededThinkAfter;
+      const supAfter = superseded.get(pd.id);
+      if (supAfter !== undefined && pd.afterSeq <= supAfter) continue;
       if (isStale(kind, pd.id, pd.afterSeq)) continue;
       applyLiveDelta(d, pd, false);
     }

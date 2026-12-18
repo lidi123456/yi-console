@@ -2,6 +2,209 @@ use super::models::{is_effort_alias, legacy_params};
 use super::terminal::norm_cwd;
 use super::*;
 
+/// Outcome of reconciling a finalized `AssistantText` or `Thinking` event against previously
+/// sealed pre-steer segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReconcileOutcome {
+    /// Segment id had no sealed record; persist the original text unchanged.
+    Unsealed(String),
+    /// Segment id matched a sealed record and has non-empty trailing content to persist.
+    Remainder(String),
+    /// Segment id was fully covered by previously sealed event(s); skip duplicate persistence.
+    Deduplicated,
+}
+
+fn tail_utf8_start(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return 0;
+    }
+    let mut cut = s.len() - max_bytes;
+    while cut < s.len() && !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    cut
+}
+
+pub(super) fn append_sealed_bytes(
+    sealed_map: &mut HashMap<String, SealedSegment>,
+    seg: &LiveStreamSegment,
+    max_bytes: usize,
+    bump_seal_count: bool,
+) {
+    if seg.text.is_empty() {
+        return;
+    }
+    let seg_tail = &seg.text[tail_utf8_start(&seg.text, max_bytes)..];
+    if seg_tail.is_empty() {
+        return;
+    }
+    let entry = sealed_map.entry(seg.id.clone()).or_insert_with(|| SealedSegment {
+        text: String::new(),
+        truncated: false,
+        seal_count: 0,
+    });
+    if bump_seal_count {
+        entry.seal_count += 1;
+    }
+    if entry.text.is_empty() && !entry.truncated {
+        entry.text.push_str(seg_tail);
+        entry.truncated = seg.truncated || seg_tail.len() < seg.text.len();
+        return;
+    }
+    if seg.truncated || seg_tail.len() < seg.text.len() {
+        // New slice itself was head-drained (or exceeded `max_bytes`), so concatenating with prior text
+        // would create a mid-gap. Keep only the latest continuous tail anchor bounded to `max_bytes`.
+        entry.text.clear();
+        entry.text.push_str(seg_tail);
+        entry.truncated = true;
+        return;
+    }
+    // `!seg.truncated`: `seg.text` is strictly contiguous after `entry.text` with zero gap.
+    if !entry.truncated && entry.text.len().saturating_add(seg.text.len()) <= max_bytes {
+        entry.text.push_str(&seg.text);
+        return;
+    }
+    // Contiguous overflow (or extending an already truncated tail): slide the front window in place
+    // so peak length stays <= `max_bytes` while preserving a full continuous tail anchor.
+    let keep_from_entry = max_bytes.saturating_sub(seg_tail.len());
+    let cut = tail_utf8_start(&entry.text, keep_from_entry);
+    if cut > 0 {
+        entry.text.drain(..cut);
+    }
+    entry.text.push_str(seg_tail);
+    entry.truncated = true;
+}
+
+/// Record any remaining whitespace-only live segments into `sealed_*` without emitting
+/// empty persisted events or bumping `seal_count`, preserving 100% byte continuity with
+/// adapter-side text buffers across consecutive mid-turn steers, then clear `live_*`.
+fn record_remaining_live_whitespace_and_clear(turn_rt: &mut TurnRt) {
+    for seg in &turn_rt.live_thinking.segments {
+        append_sealed_bytes(&mut turn_rt.sealed_thinking, seg, LIVE_STREAM_MAX_BYTES, false);
+    }
+    for seg in &turn_rt.live_text.segments {
+        append_sealed_bytes(&mut turn_rt.sealed_text, seg, LIVE_STREAM_MAX_BYTES, false);
+    }
+    turn_rt.live_thinking.clear();
+    turn_rt.live_text.clear();
+}
+
+fn find_sealed_key(sealed_map: &HashMap<String, SealedSegment>, final_id: &str) -> Option<String> {
+    if sealed_map.contains_key(final_id) {
+        return Some(final_id.to_string());
+    }
+    // Prefer non-empty live ids before falling back to an empty-id key (e.g. missing gateway message.id).
+    if let Some(k) = sealed_map
+        .keys()
+        .find(|k| !k.is_empty() && live_id_matches(k, final_id))
+    {
+        return Some(k.clone());
+    }
+    if sealed_map.contains_key("") && live_id_matches("", final_id) {
+        return Some(String::new());
+    }
+    None
+}
+
+fn strip_whitespace_insensitive_prefix<'a>(full: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut full_chars = full.char_indices().filter(|(_, c)| !c.is_whitespace());
+    let mut matched_any = false;
+    let mut last_end = 0usize;
+    for pc in prefix.chars().filter(|c| !c.is_whitespace()) {
+        let (idx, fc) = full_chars.next()?;
+        if fc != pc {
+            return None;
+        }
+        last_end = idx + fc.len_utf8();
+        matched_any = true;
+    }
+    matched_any.then_some(&full[last_end..])
+}
+
+pub(super) fn reconcile_sealed_segment(
+    sealed_map: &mut HashMap<String, SealedSegment>,
+    final_id: &str,
+    text: String,
+    whitespace_flexible: bool,
+) -> ReconcileOutcome {
+    let Some(key) = find_sealed_key(sealed_map, final_id) else {
+        return ReconcileOutcome::Unsealed(text);
+    };
+    let Some(sealed) = sealed_map.remove(&key) else {
+        return ReconcileOutcome::Unsealed(text);
+    };
+
+    // Rule 1: Always attempt exact prefix strip first (even when `truncated` was set by sibling-segment eviction).
+    if let Some(rest) = text.strip_prefix(&sealed.text) {
+        return if rest.trim().is_empty() {
+            ReconcileOutcome::Deduplicated
+        } else {
+            ReconcileOutcome::Remainder(rest.to_string())
+        };
+    }
+
+    // Rule 2: Exact trimmed equality when untruncated.
+    if !sealed.truncated && text.trim() == sealed.text.trim() {
+        return ReconcileOutcome::Deduplicated;
+    }
+
+    // Rule 3: Multi-block suffixed exact continuation (`key != final_id` and non-empty key, e.g. `<msg_id>:1`, `<msg_id>:2`).
+    // Never re-insert an empty key `""` so missing-id gateways can never pollute subsequent messages.
+    if !sealed.truncated && !key.is_empty() && key != final_id {
+        if let Some(remaining_sealed) = sealed.text.strip_prefix(&text) {
+            if !remaining_sealed.trim().is_empty() {
+                sealed_map.insert(
+                    key,
+                    SealedSegment {
+                        text: remaining_sealed.to_string(),
+                        truncated: false,
+                        seal_count: sealed.seal_count,
+                    },
+                );
+            }
+            return ReconcileOutcome::Deduplicated;
+        }
+    }
+
+    // Rule 4: Thinking-only whitespace-insensitive prefix & superset dedup (NEVER enabled for AssistantText).
+    if whitespace_flexible {
+        if let Some(rest) = strip_whitespace_insensitive_prefix(&text, &sealed.text) {
+            let trimmed = rest.trim_start_matches(['\r', '\n']);
+            return if trimmed.trim().is_empty() {
+                ReconcileOutcome::Deduplicated
+            } else {
+                ReconcileOutcome::Remainder(trimmed.to_string())
+            };
+        }
+        // Superset dedup: reasoning streams that emit both summary deltas and raw text deltas
+        // under the same itemId while the finalized Thinking event retains only the summary.
+        if strip_whitespace_insensitive_prefix(&sealed.text, &text).is_some() {
+            return ReconcileOutcome::Deduplicated;
+        }
+        let sealed_norm: String = sealed.text.chars().filter(|c| !c.is_whitespace()).collect();
+        let final_norm: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if !final_norm.is_empty() && sealed_norm.ends_with(&final_norm) {
+            return ReconcileOutcome::Deduplicated;
+        }
+    }
+
+    // Rule 5: Truncated bounded continuous tail-anchor match via `rfind` (never `find`).
+    if sealed.truncated {
+        if let Some(pos) = text.rfind(&sealed.text) {
+            let rest = &text[pos + sealed.text.len()..];
+            return if rest.trim().is_empty() {
+                ReconcileOutcome::Deduplicated
+            } else {
+                ReconcileOutcome::Remainder(rest.to_string())
+            };
+        }
+    }
+
+    // Rule 6: Safe fallback — keep unknown content (including adapter-trimmed leading whitespace);
+    // `key` (including `""`) has already been removed.
+    ReconcileOutcome::Remainder(text)
+}
+
 /// Activity-only `session.updated` broadcasts go out at most this often per session
 const ACTIVITY_PUSH_MS: i64 = 5000;
 
@@ -898,6 +1101,103 @@ impl Hub {
         )
     }
 
+    /// Atomically seal any in-flight live thinking/text segments to SQLite before persisting a new
+    /// mid-turn `UserMessage`, keeping event seqs and timestamps causally ordered.
+    /// Caller MUST hold `rt.persist_lock`. Returns `false` if any seal write fails so the caller
+    /// aborts `UserMessage` emission instead of persisting out-of-order events.
+    fn seal_live_segments_before_user_locked(&self, sid: &str, rt: &SessionRt, now: i64) -> bool {
+        let mut non_empty: Vec<(bool, LiveStreamSegment)> = {
+            let mut turn_guard = rt.turn.lock().unwrap();
+            if turn_guard.live_thinking.is_empty() && turn_guard.live_text.is_empty() {
+                return true;
+            }
+            let mut list = Vec::new();
+            for seg in &turn_guard.live_thinking.segments {
+                if !seg.text.trim().is_empty() {
+                    list.push((false, seg.clone()));
+                }
+            }
+            for seg in &turn_guard.live_text.segments {
+                if !seg.text.trim().is_empty() {
+                    list.push((true, seg.clone()));
+                }
+            }
+            if list.is_empty() {
+                record_remaining_live_whitespace_and_clear(&mut turn_guard);
+                return true;
+            }
+            list
+        };
+
+        non_empty.sort_by_key(|(is_text, seg)| (seg.after_seq, seg.started_at, *is_text));
+
+        for (is_text, seg) in non_empty {
+            let sealed_id = {
+                let turn_rt = rt.turn.lock().unwrap();
+                let sealed_map = if is_text {
+                    &turn_rt.sealed_text
+                } else {
+                    &turn_rt.sealed_thinking
+                };
+                let next_count = sealed_map.get(&seg.id).map_or(1, |s| s.seal_count + 1);
+                format!("{}:seal{}", seg.id, next_count)
+            };
+            let floor = rt.last_event_ts.load(Ordering::Acquire);
+            let sealed_ts = seg.started_at.max(floor).min(now);
+            let body = if is_text {
+                EventBody::AssistantText {
+                    id: sealed_id,
+                    text: seg.text.clone(),
+                }
+            } else {
+                EventBody::Thinking {
+                    id: sealed_id,
+                    text: seg.text.clone(),
+                }
+            };
+            let (prev_info, ev) = {
+                let mut info = rt.info.lock().unwrap();
+                let prev_info = info.clone();
+                info.last_seq += 1;
+                info.updated_at = info.updated_at.max(sealed_ts);
+                let ev = Event {
+                    seq: info.last_seq,
+                    ts: sealed_ts,
+                    body,
+                };
+                (prev_info, ev)
+            };
+            if let Err(e) = self.store.append_event(sid, &ev) {
+                crate::warn!("failed to persist sealed live segment for session {sid}: {e}");
+                *rt.info.lock().unwrap() = prev_info;
+                return false;
+            }
+            rt.note_persisted_event(ev.seq, ev.ts);
+            {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                if is_text {
+                    turn_rt.last_text = seg.text.clone();
+                    append_sealed_bytes(&mut turn_rt.sealed_text, &seg, LIVE_STREAM_MAX_BYTES, true);
+                    turn_rt.live_text.remove_exact(&seg.id);
+                } else {
+                    append_sealed_bytes(&mut turn_rt.sealed_thinking, &seg, LIVE_STREAM_MAX_BYTES, true);
+                    turn_rt.live_thinking.remove_exact(&seg.id);
+                }
+            }
+            self.publish(
+                Some(sid.to_string()),
+                methods::EV_SESSION_EVENT,
+                json!({ "sessionId": sid, "event": ev }),
+            );
+        }
+
+        {
+            let mut turn_guard = rt.turn.lock().unwrap();
+            record_remaining_live_whitespace_and_clear(&mut turn_guard);
+        }
+        true
+    }
+
     pub(super) fn emit_inner(&self, sid: &str, gen: u64, body: EventBody, update_activity_time: bool, wake: bool) -> i64 {
         self.emit_inner_impl(sid, gen, body, update_activity_time, wake, false, false).seq
     }
@@ -916,36 +1216,48 @@ impl Hub {
         let Some(rt) = self.alive(sid, gen) else {
             return EmitUserCommit::default();
         };
-        if let EventBody::TurnEnd { model, .. } = &mut body {
-            if model.is_none() {
-                *model = rt.info.lock().unwrap().model.clone().filter(|m| !m.is_empty());
-            }
-        }
-        let ts = now_ms();
-        match &mut body {
-            EventBody::AssistantDelta { id, delta, delta_seq, after_seq } if !delta.is_empty() => {
-                let cur_seq = rt.last_seq.load(Ordering::Acquire);
-                let (seq, seg_after_seq) =
-                    rt.turn.lock().unwrap().live_text.push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
-                *delta_seq = Some(seq);
-                *after_seq = Some(seg_after_seq);
-            }
-            EventBody::ThinkingDelta { id, delta, delta_seq, after_seq } if !delta.is_empty() => {
-                let cur_seq = rt.last_seq.load(Ordering::Acquire);
-                let (seq, seg_after_seq) =
-                    rt.turn.lock().unwrap().live_thinking.push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
-                *delta_seq = Some(seq);
-                *after_seq = Some(seg_after_seq);
-            }
-            _ => {}
-        }
         if body.is_ephemeral() {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if self.alive(sid, gen).is_none() {
+                return EmitUserCommit::default();
+            }
+            let ts = now_ms();
+            match &mut body {
+                EventBody::AssistantDelta { id, delta, delta_seq, after_seq } if !delta.is_empty() => {
+                    let cur_seq = rt.last_seq.load(Ordering::Acquire);
+                    let (seq, seg_after_seq) = rt
+                        .turn
+                        .lock()
+                        .unwrap()
+                        .live_text
+                        .push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
+                    *delta_seq = Some(seq);
+                    *after_seq = Some(seg_after_seq);
+                }
+                EventBody::ThinkingDelta { id, delta, delta_seq, after_seq } if !delta.is_empty() => {
+                    let cur_seq = rt.last_seq.load(Ordering::Acquire);
+                    let (seq, seg_after_seq) = rt
+                        .turn
+                        .lock()
+                        .unwrap()
+                        .live_thinking
+                        .push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
+                    *delta_seq = Some(seq);
+                    *after_seq = Some(seg_after_seq);
+                }
+                _ => {}
+            }
             self.publish(
                 Some(sid.to_string()),
                 methods::EV_SESSION_EVENT,
                 json!({ "sessionId": sid, "event": Event { seq: 0, ts, body } }),
             );
             return EmitUserCommit::default();
+        }
+        if let EventBody::TurnEnd { model, .. } = &mut body {
+            if model.is_none() {
+                *model = rt.info.lock().unwrap().model.clone().filter(|m| !m.is_empty());
+            }
         }
 
         let kind_turn_end = matches!(body, EventBody::TurnEnd { .. });
@@ -987,6 +1299,51 @@ impl Hub {
                 crate::gitops::delete_refs(&ckpt.cwd, &[ckpt.base_ref, ckpt.end_ref]);
             }
             return EmitUserCommit::default();
+        }
+        let ts = now_ms();
+        if start_turn && matches!(&body, EventBody::UserMessage { .. }) {
+            if !self.seal_live_segments_before_user_locked(sid, &rt, ts) {
+                drop(_persist);
+                drop(_delivery);
+                return EmitUserCommit::default();
+            }
+        }
+        match &mut body {
+            EventBody::AssistantText { id, text } => {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                let raw = std::mem::take(text);
+                match reconcile_sealed_segment(&mut turn_rt.sealed_text, id, raw, false) {
+                    ReconcileOutcome::Unsealed(out) | ReconcileOutcome::Remainder(out) => {
+                        *text = out;
+                    }
+                    ReconcileOutcome::Deduplicated => {
+                        // Only remove the matching live text segment; never clear `live_thinking`
+                        // because pre-steer thinking was already sealed and current live thinking is post-steer.
+                        turn_rt.live_text.remove_matching(id);
+                        drop(turn_rt);
+                        drop(_persist);
+                        drop(_delivery);
+                        return EmitUserCommit::default();
+                    }
+                }
+            }
+            EventBody::Thinking { id, text } => {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                let raw = std::mem::take(text);
+                match reconcile_sealed_segment(&mut turn_rt.sealed_thinking, id, raw, true) {
+                    ReconcileOutcome::Unsealed(out) | ReconcileOutcome::Remainder(out) => {
+                        *text = out;
+                    }
+                    ReconcileOutcome::Deduplicated => {
+                        turn_rt.live_thinking.remove_matching(id);
+                        drop(turn_rt);
+                        drop(_persist);
+                        drop(_delivery);
+                        return EmitUserCommit::default();
+                    }
+                }
+            }
+            _ => {}
         }
         let (prev_info, prev_turn, started_new_turn, prev_user_taken_over, user_taken_over_changed, ev, info, changed) = {
             let mut info = rt.info.lock().unwrap();
@@ -1242,7 +1599,7 @@ impl Hub {
             }
             info.last_seq += 1;
             if update_activity_time {
-                info.updated_at = ts;
+                info.updated_at = info.updated_at.max(ts);
             }
             if let Some(ref ckpt) = prepared_ckpt {
                 let turn_end_seq = info.last_seq;
@@ -1296,7 +1653,7 @@ impl Hub {
             }
             return EmitUserCommit::default();
         }
-        rt.last_seq.store(ev.seq, Ordering::Release);
+        rt.note_persisted_event(ev.seq, ev.ts);
         {
             let needs_turn_update = prepared_ckpt.is_some()
                 || matches!(
@@ -1332,6 +1689,8 @@ impl Hub {
                     EventBody::TurnEnd { .. } => {
                         turn_rt.live_text.clear();
                         turn_rt.live_thinking.clear();
+                        turn_rt.sealed_text.clear();
+                        turn_rt.sealed_thinking.clear();
                         turn_rt.last_text.clear();
                     }
                     EventBody::Cleared {}
@@ -1343,6 +1702,8 @@ impl Hub {
                     } => {
                         turn_rt.live_text.clear();
                         turn_rt.live_thinking.clear();
+                        turn_rt.sealed_text.clear();
+                        turn_rt.sealed_thinking.clear();
                     }
                     _ => {}
                 }

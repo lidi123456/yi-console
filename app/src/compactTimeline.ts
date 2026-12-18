@@ -5,6 +5,7 @@ export type CompactEvent = Extract<HubEvent, { kind: 'compact' }>;
 export type CompactItem = {
   k: 'compact';
   key: string;
+  seq?: number;
   ev: CompactEvent;
 };
 
@@ -30,7 +31,7 @@ export function createCompactTracker(allowPostTurnCompact = false): CompactTrack
     onCompact(key, ev) {
       if (ev.phase === 'start') {
         if (active) return null;
-        const item: CompactItem = { k: 'compact', key, ev };
+        const item: CompactItem = { k: 'compact', key, seq: ev.seq, ev };
         active = item;
         return item;
       }
@@ -40,7 +41,7 @@ export function createCompactTracker(allowPostTurnCompact = false): CompactTrack
         active = null;
         return null;
       }
-      return { k: 'compact', key, ev };
+      return { k: 'compact', key, seq: ev.seq, ev };
     },
     onTurnEnd(stopReason) {
       // Kiro starts compaction right after its /compact turn returns end_turn while idle;

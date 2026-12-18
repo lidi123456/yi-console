@@ -17,7 +17,7 @@ export type GatewayToolLike = {
 
 export type GatewayItemLike =
   | GatewayToolLike
-  | { k: 'desktop'; key: string; ev: GatewayEvent }
+  | { k: 'desktop'; key: string; seq?: number; ev: GatewayEvent }
   | { k: string };
 
 export type PendingGateway = {
@@ -209,7 +209,11 @@ export function recordOrphanGateway(
 
   if (!ev.images?.length && ev.status === 'running') return;
   const old = items.findIndex((item) => item.k === 'desktop' && (item as { ev: GatewayEvent }).ev.actionId === ev.actionId);
-  const next: GatewayItemLike = { k: 'desktop', key: `desktop-${ev.actionId}`, ev };
+  const prevSeq =
+    old >= 0
+      ? (items[old] as { seq?: number; ev: GatewayEvent }).seq ?? (items[old] as { ev: GatewayEvent }).ev.seq
+      : undefined;
+  const next: GatewayItemLike = { k: 'desktop', key: `desktop-${ev.actionId}`, seq: prevSeq ?? ev.seq, ev };
   if (old >= 0) items[old] = next;
   else items.push(next);
 }

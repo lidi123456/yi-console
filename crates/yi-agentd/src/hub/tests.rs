@@ -9657,6 +9657,1212 @@ async fn bot_task_set_bot_and_internal_continuations_preserve_takeover_semantics
 }
 
 #[test]
+fn reconcile_unsealed_assistant_text_and_thinking_persist_normally() {
+    use super::emit::{reconcile_sealed_segment, ReconcileOutcome};
+
+    let mut sealed_map: HashMap<String, SealedSegment> = HashMap::new();
+    assert_eq!(
+        reconcile_sealed_segment(&mut sealed_map, "seg-1", "Normal reply".into(), false),
+        ReconcileOutcome::Unsealed("Normal reply".into())
+    );
+    sealed_map.insert(
+        "other-seg".into(),
+        SealedSegment { text: "Prior".into(), truncated: false, seal_count: 1 },
+    );
+    assert_eq!(
+        reconcile_sealed_segment(&mut sealed_map, "seg-2", "Unrelated thought".into(), true),
+        ReconcileOutcome::Unsealed("Unrelated thought".into())
+    );
+    assert!(sealed_map.contains_key("other-seg"));
+
+    // End-to-end: non-steer Thinking + AssistantText persist normally and clear live_thinking;
+    // post-steer fresh segment persists via Unsealed; Deduplicated AssistantText skips persistence
+    // WITHOUT clearing post-steer live_thinking.
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Claude);
+
+    em.event(EventBody::ThinkingDelta {
+        id: "t1".into(),
+        delta: "First thought".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    em.event(EventBody::Thinking { id: "t1".into(), text: "First thought".into() });
+    em.event(EventBody::AssistantDelta {
+        id: "a1".into(),
+        delta: "Normal answer".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    em.event(EventBody::ThinkingDelta {
+        id: "t-stray".into(),
+        delta: "stray".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    em.event(EventBody::AssistantText { id: "a1".into(), text: "Normal answer".into() });
+    {
+        let rt = hub.get("s").unwrap();
+        let turn_rt = rt.turn.lock().unwrap();
+        assert!(turn_rt.live_thinking.is_empty(), "normal AssistantText must clear live_thinking");
+        assert!(turn_rt.live_text.is_empty());
+    }
+
+    // Steer while streaming a2, then start post-steer live_thinking before duplicate a2 arrives.
+    em.event(EventBody::AssistantDelta {
+        id: "a2".into(),
+        delta: "Pre-steer body".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    let commit = hub.emit_user_message("s", "steer now".into(), vec![], None, false);
+    assert!(commit.seq > 0);
+    em.event(EventBody::ThinkingDelta {
+        id: "t-post".into(),
+        delta: "Post-steer reasoning".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    // Exact duplicate finalization of a2 -> Deduplicated; must NOT wipe post-steer live_thinking.
+    em.event(EventBody::AssistantText { id: "a2".into(), text: "Pre-steer body".into() });
+    {
+        let rt = hub.get("s").unwrap();
+        let turn_rt = rt.turn.lock().unwrap();
+        assert_eq!(turn_rt.live_thinking.segments.len(), 1);
+        assert_eq!(turn_rt.live_thinking.segments[0].text, "Post-steer reasoning");
+    }
+    // Fresh post-steer segment a3 persists via Unsealed.
+    em.event(EventBody::AssistantText { id: "a3".into(), text: "Post-steer answer".into() });
+
+    let texts: Vec<(String, String)> = hub
+        .backlog("s", 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::AssistantText { id, text } => Some((id, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            ("a1".into(), "Normal answer".into()),
+            ("a2:seal1".into(), "Pre-steer body".into()),
+            ("a3".into(), "Post-steer answer".into()),
+        ]
+    );
+}
+
+#[test]
+fn mid_turn_steer_whitespace_only_preserves_byte_continuity_and_zero_loss_on_trim() {
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Claude);
+
+    // Subcase A: leading whitespace + 2 consecutive steers on same segment id "m1".
+    em.event(EventBody::AssistantDelta {
+        id: "m1".into(),
+        delta: "\n\n".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "steer A1".into(), vec![], None, false);
+    {
+        let rt = hub.get("s").unwrap();
+        let turn_rt = rt.turn.lock().unwrap();
+        let sealed = turn_rt.sealed_text.get("m1").expect("leading whitespace must be recorded");
+        assert_eq!(sealed.text, "\n\n");
+        assert_eq!(sealed.seal_count, 0);
+        assert!(turn_rt.live_text.is_empty());
+    }
+    em.event(EventBody::AssistantDelta {
+        id: "m1".into(),
+        delta: "Alpha".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "steer A2".into(), vec![], None, false);
+    {
+        let rt = hub.get("s").unwrap();
+        let turn_rt = rt.turn.lock().unwrap();
+        let sealed = turn_rt.sealed_text.get("m1").unwrap();
+        assert_eq!(sealed.text, "\n\nAlpha");
+        assert_eq!(sealed.seal_count, 1);
+    }
+    em.event(EventBody::AssistantText {
+        id: "m1".into(),
+        text: "\n\nAlpha Beta".into(),
+    });
+
+    let evs_a: Vec<(String, String)> = hub
+        .backlog("s", 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::AssistantText { id, text } => Some((id, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        evs_a,
+        vec![("m1:seal1".into(), "Alpha".into()), ("m1".into(), " Beta".into())]
+    );
+
+    // Subcase B: mid-stream whitespace + 3 consecutive steers on "m-mid".
+    em.event(EventBody::TurnEnd { stop_reason: None, model: None });
+    let before_b = hub.info("s").unwrap().last_seq;
+    em.event(EventBody::AssistantDelta {
+        id: "m-mid".into(),
+        delta: "Part A".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "steer B1".into(), vec![], None, false);
+    em.event(EventBody::AssistantDelta {
+        id: "m-mid".into(),
+        delta: "\n\n".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "steer B2".into(), vec![], None, false);
+    {
+        let rt = hub.get("s").unwrap();
+        let turn_rt = rt.turn.lock().unwrap();
+        let sealed = turn_rt.sealed_text.get("m-mid").unwrap();
+        assert_eq!(sealed.text, "Part A\n\n");
+        assert_eq!(sealed.seal_count, 1, "whitespace-only steer must not bump seal_count");
+    }
+    em.event(EventBody::AssistantDelta {
+        id: "m-mid".into(),
+        delta: "Part B".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "steer B3".into(), vec![], None, false);
+    em.event(EventBody::AssistantText {
+        id: "m-mid".into(),
+        text: "Part A\n\nPart B\n\nPart C".into(),
+    });
+    let evs_b: Vec<(String, String)> = hub
+        .backlog("s", before_b)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::AssistantText { id, text } => Some((id, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        evs_b,
+        vec![
+            ("m-mid:seal1".into(), "Part A".into()),
+            ("m-mid:seal2".into(), "Part B".into()),
+            ("m-mid".into(), "\n\nPart C".into()),
+        ]
+    );
+
+    // Subcase C1: adapter self-trims leading whitespace -> Rule 6 preserves full "Alpha" with zero loss.
+    em.event(EventBody::TurnEnd { stop_reason: None, model: None });
+    let before_c1 = hub.info("s").unwrap().last_seq;
+    em.event(EventBody::AssistantDelta {
+        id: "m2".into(),
+        delta: "\n\n".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "steer C1".into(), vec![], None, false);
+    em.event(EventBody::AssistantText {
+        id: "m2".into(),
+        text: "Alpha".into(),
+    });
+    let evs_c1: Vec<(String, String)> = hub
+        .backlog("s", before_c1)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::AssistantText { id, text } => Some((id, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(evs_c1, vec![("m2".into(), "Alpha".into())]);
+
+    // Subcase C2: Steer 1 ("\n\n") -> "Alpha" -> Steer 2 -> adapter self-trimmed final "Alpha" deduplicates via Rule 2.
+    em.event(EventBody::TurnEnd { stop_reason: None, model: None });
+    let before_c2 = hub.info("s").unwrap().last_seq;
+    em.event(EventBody::AssistantDelta {
+        id: "m3".into(),
+        delta: "\n\n".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "steer C2a".into(), vec![], None, false);
+    em.event(EventBody::AssistantDelta {
+        id: "m3".into(),
+        delta: "Alpha".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "steer C2b".into(), vec![], None, false);
+    em.event(EventBody::AssistantText {
+        id: "m3".into(),
+        text: "Alpha".into(),
+    });
+    let evs_c2: Vec<(String, String)> = hub
+        .backlog("s", before_c2)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::AssistantText { id, text } => Some((id, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(evs_c2, vec![("m3:seal1".into(), "Alpha".into())]);
+}
+
+#[test]
+fn persist_lock_serializes_concurrent_deltas_and_mid_turn_steer_without_loss() {
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Claude);
+    let mut bus = hub.bus.subscribe();
+
+    let total_chunks = 60usize;
+    let hub_steer = hub.clone();
+    let em_delta = em.clone();
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let b1 = barrier.clone();
+    let b2 = barrier.clone();
+
+    let delta_handle = std::thread::spawn(move || {
+        for i in 0..total_chunks {
+            if i == 15 {
+                b1.wait();
+            }
+            em_delta.event(EventBody::AssistantDelta {
+                id: "seg-1".into(),
+                delta: format!("[{i:02}]"),
+                delta_seq: None,
+                after_seq: None,
+            });
+            if i >= 15 && i < 25 {
+                std::thread::yield_now();
+            }
+        }
+    });
+
+    let steer_handle = std::thread::spawn(move || {
+        b2.wait();
+        hub_steer.emit_user_message("s", "mid-turn steer".into(), vec![], None, false)
+    });
+
+    delta_handle.join().unwrap();
+    let commit = steer_handle.join().unwrap();
+    let user_seq = commit.seq;
+    assert!(user_seq >= 2, "seal event must precede UserMessage");
+
+    let expected_full: String = (0..total_chunks).map(|i| format!("[{i:02}]")).collect();
+    em.event(EventBody::AssistantText {
+        id: "seg-1".into(),
+        text: expected_full.clone(),
+    });
+
+    // Inspect broadcast ordering: all pre-seal deltas appear before :seal1, then UserMessage,
+    // then the first post-steer delta MUST have delta_seq == 1 and after_seq == user_seq.
+    let mut saw_seal = false;
+    let mut saw_user = false;
+    let mut first_post_delta: Option<(u64, i64)> = None;
+    let mut pre_delta_buf = String::new();
+    let mut post_delta_buf = String::new();
+    while let Ok(msg) = bus.try_recv() {
+        if msg.method != methods::EV_SESSION_EVENT {
+            continue;
+        }
+        let ev: Event = serde_json::from_value(msg.params["event"].clone()).unwrap();
+        match ev.body {
+            EventBody::AssistantDelta { id, delta, delta_seq, after_seq } if id == "seg-1" => {
+                if !saw_seal {
+                    pre_delta_buf.push_str(&delta);
+                } else {
+                    assert!(saw_user, "no delta may interleave between :seal1 and UserMessage");
+                    if first_post_delta.is_none() {
+                        first_post_delta = Some((delta_seq.unwrap(), after_seq.unwrap()));
+                    }
+                    post_delta_buf.push_str(&delta);
+                }
+            }
+            EventBody::AssistantText { id, .. } if id == "seg-1:seal1" => {
+                assert!(!saw_user, ":seal1 must broadcast before UserMessage");
+                saw_seal = true;
+            }
+            EventBody::UserMessage { text, .. } if text == "mid-turn steer" => {
+                assert!(saw_seal, "UserMessage must broadcast after :seal1");
+                assert_eq!(ev.seq, user_seq);
+                saw_user = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_seal && saw_user);
+    if !post_delta_buf.is_empty() {
+        assert_eq!(first_post_delta, Some((1, user_seq)));
+    }
+    assert_eq!(format!("{pre_delta_buf}{post_delta_buf}"), expected_full);
+
+    // SQLite persisted AssistantText parts concatenate to the exact full text with zero loss or dup.
+    let evs = hub.backlog("s", 0).unwrap();
+    let seal_ev = evs
+        .iter()
+        .find(|e| matches!(&e.body, EventBody::AssistantText { id, .. } if id == "seg-1:seal1"))
+        .unwrap();
+    let user_ev = evs
+        .iter()
+        .find(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "mid-turn steer"))
+        .unwrap();
+    assert!(seal_ev.seq < user_ev.seq);
+    let persisted_joined: String = evs
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::AssistantText { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(persisted_joined, expected_full);
+}
+
+#[test]
+fn mid_turn_steer_clears_whitespace_only_live_segment_so_post_steer_delta_gets_user_after_seq() {
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Claude);
+
+    let tool_seq = hub.emit_returning_seq("s", 0, tool_call("t1", "Bash", "ls", &[]));
+    assert!(tool_seq > 0);
+
+    let mut bus = hub.bus.subscribe();
+    em.event(EventBody::AssistantDelta {
+        id: "s1".into(),
+        delta: "\n\n  ".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    let commit = hub.emit_user_message("s", "steer".into(), vec![], None, false);
+    assert_eq!(commit.seq, tool_seq + 1, "whitespace-only segment must not emit persisted AssistantText");
+
+    em.event(EventBody::AssistantDelta {
+        id: "s1".into(),
+        delta: "Post-steer reply".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+
+    let mut post_meta = None;
+    while let Ok(msg) = bus.try_recv() {
+        if msg.method != methods::EV_SESSION_EVENT {
+            continue;
+        }
+        let ev: Event = serde_json::from_value(msg.params["event"].clone()).unwrap();
+        if let EventBody::AssistantDelta { id, delta, delta_seq, after_seq } = ev.body {
+            if id == "s1" && delta == "Post-steer reply" {
+                post_meta = Some((delta_seq, after_seq));
+            }
+        }
+    }
+    assert_eq!(post_meta, Some((Some(1), Some(commit.seq))));
+}
+
+#[test]
+fn relaunch_and_launch_if_stopped_clear_sealed_segments_preventing_cross_gen_id_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
+    test_hold_launches(&hub);
+    let _rx = live(&hub, "s-gen", SessionMode::Structured, SessionStatus::Running, 100);
+    {
+        let rt = hub.get("s-gen").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.cwd = dir.path().to_string_lossy().to_string();
+        hub.store.save_session(&info).unwrap();
+    }
+
+    // Gen 1 produces "<sid>-1" and seals it on steer.
+    let gen1 = hub.get("s-gen").unwrap().proc.lock().unwrap().generation;
+    hub.emit(
+        "s-gen",
+        gen1,
+        EventBody::AssistantDelta {
+            id: "s-gen-1".into(),
+            delta: "Done.".into(),
+            delta_seq: None,
+            after_seq: None,
+        },
+    );
+    hub.emit_user_message("s-gen", "steer gen 1".into(), vec![], None, false);
+    assert!(hub.get("s-gen").unwrap().turn.lock().unwrap().sealed_text.contains_key("s-gen-1"));
+
+    // Relaunch to gen 2: launch_inner must clear live_* and sealed_*.
+    let rt_gen = hub.get("s-gen").unwrap();
+    hub.relaunch(&rt_gen).unwrap();
+    let gen2 = hub.get("s-gen").unwrap().proc.lock().unwrap().generation;
+    assert!(gen2 > gen1);
+    {
+        let rt = hub.get("s-gen").unwrap();
+        let turn_rt = rt.turn.lock().unwrap();
+        assert!(turn_rt.live_text.is_empty());
+        assert!(turn_rt.live_thinking.is_empty());
+        assert!(turn_rt.sealed_text.is_empty());
+        assert!(turn_rt.sealed_thinking.is_empty());
+    }
+
+    // Gen 2 reuses segment id "s-gen-1" with identical text "Done." -> must persist via Unsealed!
+    hub.emit(
+        "s-gen",
+        gen2,
+        EventBody::AssistantText { id: "s-gen-1".into(), text: "Done.".into() },
+    );
+    let texts: Vec<(String, String)> = hub
+        .backlog("s-gen", 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::AssistantText { id, text } => Some((id, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec![("s-gen-1:seal1".into(), "Done.".into()), ("s-gen-1".into(), "Done.".into())]
+    );
+
+    // Verify ResetKind::ModeSwitch clears sealed_* WITHOUT resetting last_event_ts,
+    // whereas ResetKind::Clear clears sealed_* AND resets last_event_ts to 0.
+    let rt = hub.get("s-gen").unwrap();
+    rt.turn.lock().unwrap().sealed_text.insert(
+        "s-gen-2".into(),
+        SealedSegment { text: "abc".into(), truncated: false, seal_count: 1 },
+    );
+    rt.last_event_ts.store(123_456, Ordering::Release);
+    rt.reset_runtime_state(ResetKind::ModeSwitch);
+    assert!(rt.turn.lock().unwrap().sealed_text.is_empty());
+    assert_eq!(rt.last_event_ts.load(Ordering::Acquire), 123_456);
+
+    rt.turn.lock().unwrap().sealed_thinking.insert(
+        "t-1".into(),
+        SealedSegment { text: "think".into(), truncated: false, seal_count: 1 },
+    );
+    rt.reset_runtime_state(ResetKind::Clear);
+    assert!(rt.turn.lock().unwrap().sealed_thinking.is_empty());
+    assert_eq!(rt.last_event_ts.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn consecutive_truncated_512k_steers_keep_bounded_continuous_tail_anchor_and_use_rfind() {
+    use super::emit::{append_sealed_bytes, reconcile_sealed_segment, ReconcileOutcome};
+
+    let mut sealed_map = HashMap::new();
+    let repeated = "REPEATED_PHRASE_BLOCK_0123456789\n";
+    let mut part1 = String::with_capacity(600 * 1024);
+    while part1.len() < 600 * 1024 {
+        part1.push_str(repeated);
+    }
+    let tail1_start = part1.len() - LIVE_STREAM_MAX_BYTES;
+    let tail1 = part1[tail1_start..].to_string();
+    append_sealed_bytes(
+        &mut sealed_map,
+        &LiveStreamSegment {
+            id: "s1".into(),
+            text: tail1,
+            seq: 1,
+            after_seq: 1,
+            started_at: 1000,
+            truncated: true,
+        },
+        LIVE_STREAM_MAX_BYTES,
+        true,
+    );
+
+    let mut part2 = String::with_capacity(600 * 1024);
+    while part2.len() < 600 * 1024 {
+        part2.push_str(repeated);
+    }
+    part2.push_str("UNIQUE_END_OF_SECOND_SEAL");
+    let mut tail2_cut = part2.len() - LIVE_STREAM_MAX_BYTES;
+    while !part2.is_char_boundary(tail2_cut) {
+        tail2_cut += 1;
+    }
+    let tail2 = part2[tail2_cut..].to_string();
+    append_sealed_bytes(
+        &mut sealed_map,
+        &LiveStreamSegment {
+            id: "s1".into(),
+            text: tail2.clone(),
+            seq: 2,
+            after_seq: 3,
+            started_at: 2000,
+            truncated: true,
+        },
+        LIVE_STREAM_MAX_BYTES,
+        true,
+    );
+
+    let entry = sealed_map.get("s1").unwrap();
+    assert!(entry.truncated);
+    assert!(entry.text.len() <= LIVE_STREAM_MAX_BYTES);
+    assert_eq!(entry.text, tail2, "second truncated slice replaces prior anchor with zero mid-gap");
+
+    let full = format!("{part1}{part2}final tail");
+    let out = reconcile_sealed_segment(&mut sealed_map, "s1", full, false);
+    assert_eq!(out, ReconcileOutcome::Remainder("final tail".into()));
+
+    // Untruncated contiguous overflow (500K + 20K) slides window in place to 512 KiB continuous tail.
+    let mut map2 = HashMap::new();
+    let chunk_a = "A".repeat(500 * 1024);
+    let chunk_b = "B".repeat(20 * 1024);
+    append_sealed_bytes(
+        &mut map2,
+        &LiveStreamSegment {
+            id: "s2".into(),
+            text: chunk_a.clone(),
+            seq: 1,
+            after_seq: 1,
+            started_at: 1000,
+            truncated: false,
+        },
+        LIVE_STREAM_MAX_BYTES,
+        true,
+    );
+    append_sealed_bytes(
+        &mut map2,
+        &LiveStreamSegment {
+            id: "s2".into(),
+            text: chunk_b.clone(),
+            seq: 2,
+            after_seq: 2,
+            started_at: 2000,
+            truncated: false,
+        },
+        LIVE_STREAM_MAX_BYTES,
+        true,
+    );
+    let e2 = map2.get("s2").unwrap();
+    assert!(e2.truncated);
+    assert_eq!(e2.text.len(), LIVE_STREAM_MAX_BYTES);
+    assert!(e2.text.ends_with(&chunk_b));
+    let full2 = format!("{chunk_a}{chunk_b}after overflow");
+    assert_eq!(
+        reconcile_sealed_segment(&mut map2, "s2", full2, false),
+        ReconcileOutcome::Remainder("after overflow".into())
+    );
+
+    // Explicit rfind vs find discriminator: the truncated anchor appears twice in `full_repeated`
+    // and never starts at byte 0 (so Rule 1 strip_prefix cannot match). Regressing Rule 5 from
+    // `rfind` back to `find` would return `"MIDDLE\n{anchor}final tail"` and fail immediately.
+    let anchor = "REPEATED_TRUNCATED_ANCHOR_MARKER";
+    let mut rfind_map = HashMap::new();
+    rfind_map.insert(
+        "s-rfind".into(),
+        SealedSegment {
+            text: anchor.into(),
+            truncated: true,
+            seal_count: 2,
+        },
+    );
+    let full_repeated = format!("INTRO\n{anchor}MIDDLE\n{anchor}final tail");
+    assert_ne!(
+        full_repeated.find(anchor),
+        full_repeated.rfind(anchor),
+        "test fixture must distinguish find from rfind"
+    );
+    assert_eq!(
+        reconcile_sealed_segment(&mut rfind_map, "s-rfind", full_repeated, false),
+        ReconcileOutcome::Remainder("final tail".into())
+    );
+}
+
+#[test]
+fn append_sealed_bytes_ignores_empty_truncated_segments_and_preserves_utf8_boundaries() {
+    use super::emit::{append_sealed_bytes, reconcile_sealed_segment, ReconcileOutcome};
+
+    // 1) Empty truncated slice (e.g. a segment head-drained to empty on multi-segment eviction)
+    // must NOT clear an already sealed prefix or insert an empty dirty entry.
+    let mut map = HashMap::new();
+    append_sealed_bytes(
+        &mut map,
+        &LiveStreamSegment {
+            id: "s1".into(),
+            text: "Previous part".into(),
+            seq: 1,
+            after_seq: 1,
+            started_at: 1000,
+            truncated: false,
+        },
+        LIVE_STREAM_MAX_BYTES,
+        true,
+    );
+    append_sealed_bytes(
+        &mut map,
+        &LiveStreamSegment {
+            id: "s1".into(),
+            text: String::new(),
+            seq: 2,
+            after_seq: 2,
+            started_at: 2000,
+            truncated: true,
+        },
+        LIVE_STREAM_MAX_BYTES,
+        false,
+    );
+    let kept = map.get("s1").expect("existing sealed prefix must remain intact");
+    assert_eq!(kept.text, "Previous part");
+    assert!(!kept.truncated);
+    assert_eq!(kept.seal_count, 1);
+    assert_eq!(
+        reconcile_sealed_segment(&mut map, "s1", "Previous part + trailing".into(), false),
+        ReconcileOutcome::Remainder(" + trailing".into())
+    );
+
+    append_sealed_bytes(
+        &mut map,
+        &LiveStreamSegment {
+            id: "s-empty-trunc".into(),
+            text: String::new(),
+            seq: 1,
+            after_seq: 1,
+            started_at: 1000,
+            truncated: true,
+        },
+        LIVE_STREAM_MAX_BYTES,
+        false,
+    );
+    assert!(!map.contains_key("s-empty-trunc"), "empty truncated slice must not create a dirty entry");
+
+    // When `max_bytes` is smaller than the trailing 4-byte scalar, `seg_tail` is empty -> safe no-op.
+    append_sealed_bytes(
+        &mut map,
+        &LiveStreamSegment {
+            id: "s-tiny-cap".into(),
+            text: "\u{1F680}".into(),
+            seq: 1,
+            after_seq: 1,
+            started_at: 1000,
+            truncated: false,
+        },
+        2,
+        false,
+    );
+    assert!(!map.contains_key("s-tiny-cap"));
+
+    // 2) Single-segment `tail_utf8_start` cut landing strictly inside 2-, 3-, and 4-byte UTF-8 scalars.
+    // Layout: "aa" (2) + "\u{00E9}" (2) + "\u{2014}" (3) + "\u{1F680}" (4) + "end" (3) = 14 bytes.
+    let multi = "aa\u{00E9}\u{2014}\u{1F680}end";
+    assert_eq!(multi.len(), 14);
+    for (max_bytes, expected_tail) in [
+        (11usize, "\u{2014}\u{1F680}end"), // raw cut=3 inside 2-byte U+00E9 [2..4] -> advances to 4
+        (9usize, "\u{1F680}end"),          // raw cut=5 inside 3-byte U+2014 [4..7] -> advances to 7
+        (5usize, "end"),                   // raw cut=9 inside 4-byte U+1F680 [7..11] -> advances to 11
+    ] {
+        let mut um = HashMap::new();
+        append_sealed_bytes(
+            &mut um,
+            &LiveStreamSegment {
+                id: "u1".into(),
+                text: multi.into(),
+                seq: 1,
+                after_seq: 1,
+                started_at: 1000,
+                truncated: false,
+            },
+            max_bytes,
+            true,
+        );
+        let e = um.get("u1").unwrap();
+        assert!(e.truncated);
+        assert!(e.text.len() <= max_bytes);
+        assert_eq!(e.text, expected_tail);
+        assert_eq!(
+            reconcile_sealed_segment(&mut um, "u1", format!("{multi} + rest"), false),
+            ReconcileOutcome::Remainder(" + rest".into())
+        );
+    }
+
+    // 3) Consecutive two-segment contiguous overflow triggering `entry.text.drain(..cut)`
+    // inside 3-byte (U+2014) and 4-byte (U+1F680) UTF-8 scalar boundaries.
+    // part_a: "x" (1) + "\u{2014}" (3) + "\u{1F680}" (4) + "\u{00E9}" (2) + "mid" (3) = 13 bytes.
+    // part_b: "tail" (4) + "\u{1F680}" (4) = 8 bytes.
+    let part_a = "x\u{2014}\u{1F680}\u{00E9}mid";
+    let part_b = "tail\u{1F680}";
+    assert_eq!((part_a.len(), part_b.len()), (13, 8));
+    for (max_bytes, expected_tail) in [
+        // keep_from_entry = 15 - 8 = 7 -> raw cut=6 inside 4-byte U+1F680 [4..8] -> drains ..8
+        (15usize, "\u{00E9}midtail\u{1F680}"),
+        // keep_from_entry = 19 - 8 = 11 -> raw cut=2 inside 3-byte U+2014 [1..4] -> drains ..4
+        (19usize, "\u{1F680}\u{00E9}midtail\u{1F680}"),
+    ] {
+        let mut um2 = HashMap::new();
+        append_sealed_bytes(
+            &mut um2,
+            &LiveStreamSegment {
+                id: "u2".into(),
+                text: part_a.into(),
+                seq: 1,
+                after_seq: 1,
+                started_at: 1000,
+                truncated: false,
+            },
+            max_bytes,
+            true,
+        );
+        append_sealed_bytes(
+            &mut um2,
+            &LiveStreamSegment {
+                id: "u2".into(),
+                text: part_b.into(),
+                seq: 2,
+                after_seq: 2,
+                started_at: 2000,
+                truncated: false,
+            },
+            max_bytes,
+            true,
+        );
+        let e = um2.get("u2").unwrap();
+        assert!(e.truncated);
+        assert!(e.text.len() <= max_bytes);
+        assert_eq!(e.text, expected_tail);
+        assert_eq!(
+            reconcile_sealed_segment(&mut um2, "u2", format!("{part_a}{part_b} + after"), false),
+            ReconcileOutcome::Remainder(" + after".into())
+        );
+    }
+}
+
+#[test]
+fn reconcile_thinking_superset_whitespace_isolation_empty_id_and_multiblock() {
+    use super::emit::{reconcile_sealed_segment, ReconcileOutcome};
+
+    // 1) Thinking superset dedup (summary + raw detail streamed under same itemId; finalized retains only summary).
+    let mut tmap = HashMap::new();
+    tmap.insert(
+        "r1".into(),
+        SealedSegment {
+            text: "Summary A\nRaw detail B".into(),
+            truncated: false,
+            seal_count: 1,
+        },
+    );
+    assert_eq!(
+        reconcile_sealed_segment(&mut tmap, "r1", "Summary A".into(), true),
+        ReconcileOutcome::Deduplicated
+    );
+
+    // Reverse order (raw detail followed by summary at tail).
+    tmap.insert(
+        "r2".into(),
+        SealedSegment {
+            text: "Raw detail B\nSummary A".into(),
+            truncated: false,
+            seal_count: 1,
+        },
+    );
+    assert_eq!(
+        reconcile_sealed_segment(&mut tmap, "r2", "Summary A".into(), true),
+        ReconcileOutcome::Deduplicated
+    );
+
+    // 2) AssistantText NEVER enables whitespace_flexible so Markdown indentation is never corrupted.
+    let mut amap = HashMap::new();
+    amap.insert(
+        "md1".into(),
+        SealedSegment { text: "code block".into(), truncated: false, seal_count: 1 },
+    );
+    assert_eq!(
+        reconcile_sealed_segment(&mut amap, "md1", "  code   block\n    indented()".into(), false),
+        ReconcileOutcome::Remainder("  code   block\n    indented()".into())
+    );
+
+    // 3) Empty-id "" eviction: never re-inserted to pollute subsequent ":2" messages.
+    let mut emap = HashMap::new();
+    emap.insert(
+        "".into(),
+        SealedSegment { text: "First blockSecond block".into(), truncated: false, seal_count: 1 },
+    );
+    let r1 = reconcile_sealed_segment(&mut emap, ":1", "First block".into(), false);
+    assert!(!emap.contains_key(""), "empty key must be evicted unconditionally");
+    assert_eq!(r1, ReconcileOutcome::Remainder("First block".into()));
+    let r2 = reconcile_sealed_segment(&mut emap, ":2", "Second block".into(), false);
+    assert_eq!(r2, ReconcileOutcome::Unsealed("Second block".into()));
+
+    // 4) Multi-block suffixed exact continuation ("msg_1:1" followed by "msg_1:2").
+    let mut mmap = HashMap::new();
+    mmap.insert(
+        "msg_1".into(),
+        SealedSegment { text: "Block 1Block 2 part".into(), truncated: false, seal_count: 1 },
+    );
+    assert_eq!(
+        reconcile_sealed_segment(&mut mmap, "msg_1:1", "Block 1".into(), false),
+        ReconcileOutcome::Deduplicated
+    );
+    assert_eq!(mmap.get("msg_1").unwrap().text, "Block 2 part");
+    assert_eq!(
+        reconcile_sealed_segment(&mut mmap, "msg_1:2", "Block 2 part + rest".into(), false),
+        ReconcileOutcome::Remainder(" + rest".into())
+    );
+    assert!(!mmap.contains_key("msg_1"));
+}
+
+#[test]
+fn sealed_timestamp_stays_monotonic_and_never_regresses_info_updated_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ts_mono.db");
+    let store = Store::open(&db_path).unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(store, DaemonSettings::default(), accounts);
+    let sid = "ffffffff-0000-0000-0000-000000000091";
+    let _rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Running, 100);
+    {
+        let rt = hub.get(sid).unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.cwd = dir.path().to_string_lossy().to_string();
+        hub.store.save_session(&info).unwrap();
+    }
+
+    // Emit initial event to establish last_event_ts.
+    hub.emit(sid, 0, tool_call("t1", "Bash", "echo hi", &[]));
+    let rt = hub.get(sid).unwrap();
+    let prev_ts = rt.last_event_ts.load(Ordering::Acquire);
+    assert!(prev_ts > 0);
+
+    // Non-event metadata update (rename) must NOT pollute last_event_ts.
+    hub.rename(sid, "Custom Title").unwrap();
+    assert_eq!(rt.last_event_ts.load(Ordering::Acquire), prev_ts);
+
+    // Core backdating semantics: when `last_event_ts < started_at < now`, the sealed event MUST
+    // inherit `seg.started_at` (strictly earlier than `user_ev.ts`) so tool group durations stay accurate.
+    let now = now_ms();
+    let floor_ts = now - 60_000;
+    let started_at = now - 30_000;
+    rt.last_event_ts.store(floor_ts, Ordering::Release);
+    {
+        let mut turn_rt = rt.turn.lock().unwrap();
+        turn_rt.live_text.push("s-backdate", "Pre-steer backdated output", started_at, 1, LIVE_STREAM_MAX_BYTES);
+    }
+    let backdate_commit = hub.emit_user_message(sid, "steer backdate".into(), vec![], None, false);
+    assert!(backdate_commit.seq > 0);
+    {
+        let evs = hub.backlog(sid, 0).unwrap();
+        let seal_bd = evs
+            .iter()
+            .find(|e| matches!(&e.body, EventBody::AssistantText { id, .. } if id == "s-backdate:seal1"))
+            .unwrap();
+        let user_bd = evs
+            .iter()
+            .find(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "steer backdate"))
+            .unwrap();
+        assert_eq!(
+            seal_bd.ts, started_at,
+            "sealed_ts must backdate exactly to seg.started_at when last_event_ts < started_at < now"
+        );
+        assert!(seal_bd.ts < user_bd.ts, "backdated sealed_ts must be strictly earlier than user_ev.ts");
+    }
+
+    // Clamp & non-regression check: an artificially earlier `started_at` clamps to `last_event_ts`,
+    // and an already higher `info.updated_at` must never regress.
+    let floor_after_bd = rt.last_event_ts.load(Ordering::Acquire);
+    let high_updated_at = now_ms() + 60_000;
+    rt.info.lock().unwrap().updated_at = high_updated_at;
+    {
+        let mut turn_rt = rt.turn.lock().unwrap();
+        turn_rt.live_text.push("s1", "Pre-steer output", floor_after_bd - 5_000, backdate_commit.seq, LIVE_STREAM_MAX_BYTES);
+    }
+
+    let commit = hub.emit_user_message(sid, "steer".into(), vec![], None, false);
+    assert!(commit.seq > 0);
+
+    let evs = hub.backlog(sid, 0).unwrap();
+    let seal_ev = evs
+        .iter()
+        .find(|e| matches!(&e.body, EventBody::AssistantText { id, .. } if id == "s1:seal1"))
+        .unwrap();
+    let user_ev = evs
+        .iter()
+        .find(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "steer"))
+        .unwrap();
+    assert!(seal_ev.ts >= floor_after_bd, "sealed_ts must be >= last_event_ts");
+    assert!(seal_ev.ts <= user_ev.ts, "sealed_ts must be <= user_ts");
+    assert!(
+        hub.info(sid).unwrap().updated_at >= high_updated_at,
+        "info.updated_at must never regress"
+    );
+}
+
+#[test]
+fn seal_append_failure_aborts_user_message_without_out_of_order_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("seal_fail.db");
+    let store = Store::open(&db_path).unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(store, DaemonSettings::default(), accounts);
+    let sid = "ffffffff-0000-0000-0000-000000000092";
+    let _rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Running, 100);
+    {
+        let rt = hub.get(sid).unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.cwd = dir.path().to_string_lossy().to_string();
+        hub.store.save_session(&info).unwrap();
+    }
+
+    hub.emit(
+        sid,
+        0,
+        EventBody::AssistantDelta {
+            id: "seg-fail".into(),
+            delta: "In-flight reply".into(),
+            delta_seq: None,
+            after_seq: None,
+        },
+    );
+    let seq_before = hub.info(sid).unwrap().last_seq;
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "CREATE TRIGGER fail_seal_insert BEFORE INSERT ON events \
+         BEGIN SELECT RAISE(ABORT, 'injected seal write failure'); END;",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    let commit = hub.emit_user_message(sid, "must abort".into(), vec![], None, false);
+    assert_eq!(commit.seq, 0, "seal write failure must abort UserMessage commit");
+    assert_eq!(hub.info(sid).unwrap().last_seq, seq_before);
+    assert!(hub.backlog(sid, 0).unwrap().is_empty());
+    let rt = hub.get(sid).unwrap();
+    let turn_rt = rt.turn.lock().unwrap();
+    assert_eq!(turn_rt.live_text.segments.len(), 1);
+    assert_eq!(turn_rt.live_text.segments[0].text, "In-flight reply");
+    assert!(turn_rt.sealed_text.is_empty());
+}
+
+#[test]
+fn mid_turn_steer_seals_live_text_and_thinking_before_user_message_and_deduplicates_flush() {
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Claude);
+
+    em.event(EventBody::ThinkingDelta {
+        id: "th-1".into(),
+        delta: "Checking environment".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    em.event(EventBody::AssistantDelta {
+        id: "tx-1".into(),
+        delta: "Environment ready, please confirm.".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+
+    let commit = hub.emit_user_message("s", "1: confirmed".into(), vec![], None, false);
+    assert!(commit.seq > 0);
+
+    // Late finalizations matching the sealed content must deduplicate cleanly.
+    em.event(EventBody::Thinking { id: "th-1".into(), text: "Checking environment".into() });
+    em.event(EventBody::AssistantText {
+        id: "tx-1".into(),
+        text: "Environment ready, please confirm.".into(),
+    });
+
+    let evs = hub.backlog("s", 0).unwrap();
+    assert_eq!(evs.len(), 3);
+    assert!(matches!(&evs[0].body, EventBody::Thinking { id, text } if id == "th-1:seal1" && text == "Checking environment"));
+    assert!(matches!(&evs[1].body, EventBody::AssistantText { id, text } if id == "tx-1:seal1" && text == "Environment ready, please confirm."));
+    assert!(matches!(&evs[2].body, EventBody::UserMessage { text, .. } if text == "1: confirmed"));
+    assert!(evs[0].seq < evs[1].seq && evs[1].seq < evs[2].seq);
+}
+
+#[test]
+fn mid_turn_steer_splits_streaming_text_without_duplication_or_loss() {
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Claude);
+
+    em.event(EventBody::AssistantDelta {
+        id: "seg-1".into(),
+        delta: "First half. ".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "steer hint".into(), vec![], None, false);
+    em.event(EventBody::AssistantDelta {
+        id: "seg-1".into(),
+        delta: "Second half.".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    em.event(EventBody::AssistantText {
+        id: "seg-1".into(),
+        text: "First half. Second half.".into(),
+    });
+
+    let evs = hub.backlog("s", 0).unwrap();
+    assert_eq!(evs.len(), 3);
+    assert!(matches!(&evs[0].body, EventBody::AssistantText { id, text } if id == "seg-1:seal1" && text == "First half. "));
+    assert!(matches!(&evs[1].body, EventBody::UserMessage { text, .. } if text == "steer hint"));
+    assert!(matches!(&evs[2].body, EventBody::AssistantText { id, text } if id == "seg-1" && text == "Second half."));
+}
+
+#[test]
+fn mid_turn_steer_multiple_consecutive_steers_on_same_segment() {
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Claude);
+
+    em.event(EventBody::AssistantDelta {
+        id: "seg-m".into(),
+        delta: "Part 1.".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "Steer 1".into(), vec![], None, false);
+    em.event(EventBody::AssistantDelta {
+        id: "seg-m".into(),
+        delta: " Part 2.".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    hub.emit_user_message("s", "Steer 2".into(), vec![], None, false);
+    em.event(EventBody::AssistantDelta {
+        id: "seg-m".into(),
+        delta: " Part 3.".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    em.event(EventBody::AssistantText {
+        id: "seg-m".into(),
+        text: "Part 1. Part 2. Part 3.".into(),
+    });
+
+    let summary: Vec<String> = hub
+        .backlog("s", 0)
+        .unwrap()
+        .into_iter()
+        .map(|e| match e.body {
+            EventBody::AssistantText { id, text } => format!("A:{id}={text}"),
+            EventBody::UserMessage { text, .. } => format!("U:{text}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            "A:seg-m:seal1=Part 1.",
+            "U:Steer 1",
+            "A:seg-m:seal2= Part 2.",
+            "U:Steer 2",
+            "A:seg-m= Part 3.",
+        ]
+    );
+}
+
+#[test]
+fn queued_message_after_turn_end_unaffected_by_seal() {
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Claude);
+
+    em.event(EventBody::AssistantDelta {
+        id: "s1".into(),
+        delta: "Completed reply".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    em.event(EventBody::AssistantText { id: "s1".into(), text: "Completed reply".into() });
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    hub.emit_user_message("s", "Next queued message".into(), vec![], None, false);
+    let evs = hub.backlog("s", 0).unwrap();
+    assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { id, .. } if id.contains(":seal"))));
+    assert!(matches!(evs.last().unwrap().body, EventBody::UserMessage { ref text, .. } if text == "Next queued message"));
+}
+
+#[test]
+fn history_replay_user_message_with_start_turn_false_never_seals_live_buffer() {
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Claude);
+
+    em.event(EventBody::AssistantDelta {
+        id: "live-1".into(),
+        delta: "In-progress".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    // `em.event` emits with `start_turn == false` (used by history replay / session/load).
+    em.event(EventBody::UserMessage {
+        text: "Replayed historical prompt".into(),
+        images: vec![],
+        origin: None,
+    });
+
+    let evs = hub.backlog("s", 0).unwrap();
+    assert_eq!(evs.len(), 1);
+    assert!(matches!(&evs[0].body, EventBody::UserMessage { text, .. } if text == "Replayed historical prompt"));
+    let rt = hub.get("s").unwrap();
+    let turn_rt = rt.turn.lock().unwrap();
+    assert_eq!(turn_rt.live_text.segments.len(), 1);
+    assert!(turn_rt.sealed_text.is_empty());
+}
+
+#[test]
+fn mid_turn_steer_rewind_preserves_sealed_pre_steer_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx = live(&hub, "s-steer-rw", SessionMode::Structured, SessionStatus::Idle, 100);
+    {
+        let rt = hub.get("s-steer-rw").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.cwd = dir.path().to_string_lossy().to_string();
+    }
+
+    let u1 = hub.emit_user_message("s-steer-rw", "Turn 1 prompt".into(), vec![], None, false);
+    assert!(u1.seq > 0);
+    hub.emit(
+        "s-steer-rw",
+        0,
+        EventBody::AssistantDelta {
+            id: "a1".into(),
+            delta: "Pre-steer findings".into(),
+            delta_seq: None,
+            after_seq: None,
+        },
+    );
+    let u2 = hub.emit_user_message("s-steer-rw", "Steer correction".into(), vec![], None, false);
+    hub.emit(
+        "s-steer-rw",
+        0,
+        EventBody::AssistantText { id: "a1".into(), text: "Pre-steer findings + post-steer".into() },
+    );
+    hub.emit("s-steer-rw", 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    // Rewind to the steered UserMessage (`u2.seq`): pre-steer sealed reply MUST remain preserved,
+    // and rewind clears `sealed_*` and resets `last_event_ts` (updated immediately by Rewound event).
+    let res = hub.rewind("s-steer-rw", u2.seq, false).unwrap();
+    assert_eq!(res["restoredPrompt"]["text"], "Steer correction");
+    let remaining = hub.backlog("s-steer-rw", 0).unwrap();
+    assert!(remaining.iter().any(|e| matches!(&e.body, EventBody::AssistantText { id, text } if id == "a1:seal1" && text == "Pre-steer findings")));
+    assert!(!remaining.iter().any(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "Steer correction")));
+    let rt = hub.get("s-steer-rw").unwrap();
+    let turn_rt = rt.turn.lock().unwrap();
+    assert!(turn_rt.sealed_text.is_empty());
+    assert!(turn_rt.sealed_thinking.is_empty());
+}
+
+#[test]
 fn hub_contains_zero_concrete_ai_agent_branches() {
     let hub_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hub");
     let forbidden = [

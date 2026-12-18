@@ -393,6 +393,8 @@ impl Hub {
                 turn_rt.pending_handoff = digest;
                 turn_rt.live_text.clear();
                 turn_rt.live_thinking.clear();
+                turn_rt.sealed_text.clear();
+                turn_rt.sealed_thinking.clear();
                 turn_rt.last_text.clear();
                 turn_rt.pending.clear();
                 turn_rt.pending_briefs.clear();
@@ -406,6 +408,7 @@ impl Hub {
                 turn_rt.resume_token = turn_rt.resume_token.wrapping_add(1);
                 turn_rt.next_checkpoint_turn = updated.checkpoints.last().map(|c| c.turn).unwrap_or(0);
             }
+            rt.last_event_ts.store(0, Ordering::Release);
             self.console_mcp.clear_pending_confirms(id);
             self.store.truncate_events_from(id, target_user_seq)?;
             self.store.save_session(&updated)?;
