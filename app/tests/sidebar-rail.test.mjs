@@ -1,5 +1,8 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   buildHostMonograms,
   buildInboxBuckets,
@@ -367,5 +370,35 @@ describe('sidebarRail pure helpers', () => {
     assert.equal(pickHostDefaultSession(list, 'deleted-id')?.id, 'newer', 'missing remembered session falls back to newest host session');
     assert.equal(pickHostDefaultSession(list, null)?.id, 'newer', 'without remembered id picks newest host session (ignoring side chats and bots)');
     assert.equal(pickHostDefaultSession([], 'older'), null, 'empty host returns null');
+  });
+
+  test('rail drawer-collapse toggle is removed while Notes auto-rail and legacy storage cleanup remain intact', () => {
+    const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const sidebarSrc = fs.readFileSync(path.join(appDir, 'src/components/Sidebar.tsx'), 'utf8');
+    const sidebarCss = fs.readFileSync(path.join(appDir, 'src/styles/sidebar.css'), 'utf8');
+    const enSidebar = JSON.parse(fs.readFileSync(path.join(appDir, 'src/locales/en/sidebar.json'), 'utf8'));
+    const zhSidebar = JSON.parse(fs.readFileSync(path.join(appDir, 'src/locales/zh/sidebar.json'), 'utf8'));
+
+    assert.equal(sidebarSrc.includes("lsGet('side-drawer-collapsed'"), false, 'Sidebar.tsx must not read legacy side-drawer-collapsed');
+    assert.equal(sidebarSrc.includes("lsSet('side-drawer-collapsed'"), false, 'Sidebar.tsx must not write legacy side-drawer-collapsed');
+    assert.equal(sidebarSrc.includes('drawerCollapsed'), false, 'Sidebar.tsx must not keep drawerCollapsed state');
+    assert.equal(sidebarSrc.includes('toggleDrawerCollapse'), false, 'Sidebar.tsx must not keep toggleDrawerCollapse handler');
+    assert.equal(sidebarSrc.includes('ensureDrawerOpen'), false, 'Sidebar.tsx must not keep ensureDrawerOpen helper');
+    assert.equal(sidebarSrc.includes('expandSidebarDrawer'), false, 'Sidebar.tsx must not reference expandSidebarDrawer');
+    assert.equal(sidebarSrc.includes('collapseSidebarDrawer'), false, 'Sidebar.tsx must not reference collapseSidebarDrawer');
+    assert.equal(sidebarSrc.includes('nav-rail-btn hide-mobile'), false, 'Sidebar.tsx must not render removed hide-mobile rail button');
+
+    assert.equal(sidebarSrc.includes("localStorage.removeItem('side-drawer-collapsed')"), true, 'Sidebar.tsx must purge legacy side-drawer-collapsed on mount');
+    assert.equal(sidebarSrc.includes('inNotesScope'), true, 'Sidebar.tsx must preserve Notes auto-rail scope check');
+    assert.equal(sidebarSrc.includes('is-rail-only'), true, 'Sidebar.tsx must preserve is-rail-only class for Notes');
+
+    assert.equal(sidebarCss.includes('.nav-rail-btn.hide-mobile'), false, 'sidebar.css must remove dead .nav-rail-btn.hide-mobile selector');
+    assert.equal(sidebarCss.includes('.sidebar.is-rail-only'), true, 'sidebar.css must preserve .sidebar.is-rail-only rules for Notes');
+    assert.equal(sidebarCss.includes('.nav-rail-foot'), true, 'sidebar.css must preserve .nav-rail-foot layout rules');
+
+    assert.equal('expandSidebarDrawer' in enSidebar, false, 'en/sidebar.json must remove expandSidebarDrawer');
+    assert.equal('collapseSidebarDrawer' in enSidebar, false, 'en/sidebar.json must remove collapseSidebarDrawer');
+    assert.equal('expandSidebarDrawer' in zhSidebar, false, 'zh/sidebar.json must remove expandSidebarDrawer');
+    assert.equal('collapseSidebarDrawer' in zhSidebar, false, 'zh/sidebar.json must remove collapseSidebarDrawer');
   });
 });

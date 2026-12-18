@@ -2452,7 +2452,6 @@ export function Sidebar() {
   useBack(open, () => setState({ sidebarOpen: false }));
 
   const [scope, setScope] = useState<RailScope>(() => resolveScopeFromView(view, hosts, sessions));
-  const [drawerCollapsed, setDrawerCollapsed] = useState<boolean>(() => lsGet('side-drawer-collapsed', false));
   const [filter, setFilter] = useState('');
   const [statusTab, setStatusTab] = useState<HostStatusFilter>('all');
   const triageState = useHomeTriage();
@@ -2467,6 +2466,17 @@ export function Sidebar() {
   const lastSessionByHostRef = useRef<Record<string, string>>(lsGet<Record<string, string>>('rail-last-host-session', {}));
   const lastBotViewRef = useRef<View | null>(null);
   const hadHostsRef = useRef(hosts.length > 0);
+
+  // Purge legacy localStorage key from the removed rail drawer-collapse toggle
+  useEffect(() => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('side-drawer-collapsed');
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   // Remember the last active session per host (and last active Bot view) so rail switches restore context
   useEffect(() => {
@@ -2615,20 +2625,7 @@ export function Sidebar() {
 
   // Notes provides its own secondary sidebar, so collapse .side-drawer to the 52px App Rail while in Notes
   const inNotesScope = view.kind === 'notes' && scope.kind === 'notes';
-  const isRailOnly = !inSettings && (inNotesScope || drawerCollapsed);
-  const toggleDrawerCollapse = () => {
-    if (inNotesScope) return;
-    const next = !drawerCollapsed;
-    setDrawerCollapsed(next);
-    lsSet('side-drawer-collapsed', next);
-  };
-
-  const ensureDrawerOpen = () => {
-    if (drawerCollapsed) {
-      setDrawerCollapsed(false);
-      lsSet('side-drawer-collapsed', false);
-    }
-  };
+  const isRailOnly = !inSettings && inNotesScope;
 
   const searchMessages = () => navigate({ kind: 'search', q: filter.trim() || undefined });
 
@@ -2688,12 +2685,10 @@ export function Sidebar() {
     const isMobileDrawerOpen = open && typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches;
     if (isMobileDrawerOpen && !inSettings && scope.kind !== 'home') {
       setScope({ kind: 'home' });
-      ensureDrawerOpen();
       return;
     }
     exitHomeInboxTriage();
     setScope({ kind: 'home' });
-    ensureDrawerOpen();
     navigate({ kind: 'home' });
   };
 
@@ -2712,13 +2707,11 @@ export function Sidebar() {
     if (isMobileDrawerOpen && !inSettings && (scope.kind !== 'host' || scope.hostId !== hostId)) {
       setScope({ kind: 'host', hostId });
       setStatusTab('all');
-      ensureDrawerOpen();
       return;
     }
     exitHomeInboxTriage();
     setScope({ kind: 'host', hostId });
     setStatusTab('all');
-    ensureDrawerOpen();
 
     // Keep the current session untouched if we are already viewing a non-bot session on this host
     const curSess = view.kind === 'session' ? sessions[view.hostId]?.find((x) => x.id === view.sessionId) : undefined;
@@ -2740,12 +2733,10 @@ export function Sidebar() {
     const isMobileDrawerOpen = open && typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches;
     if (isMobileDrawerOpen && !inSettings && scope.kind !== 'bots') {
       setScope({ kind: 'bots' });
-      ensureDrawerOpen();
       return;
     }
     exitHomeInboxTriage();
     setScope({ kind: 'bots' });
-    ensureDrawerOpen();
 
     const curSess = view.kind === 'session' ? sessions[view.hostId]?.find((x) => x.id === view.sessionId) : undefined;
     const alreadyInBotView =
@@ -2812,7 +2803,6 @@ export function Sidebar() {
     if (inSettings) {
       leaveSettings();
     } else {
-      ensureDrawerOpen();
       openSettings({
         section: 'appearance',
         hostId: scope.kind === 'host' ? scope.hostId : undefined,
@@ -2979,22 +2969,6 @@ export function Sidebar() {
           </div>
 
           <div className="nav-rail-foot">
-            {!inNotesScope && (
-              <button
-                type="button"
-                className="nav-rail-btn hide-mobile"
-                aria-label={isRailOnly ? tx('expandSidebarDrawer') : tx('collapseSidebarDrawer')}
-                onClick={toggleDrawerCollapse}
-                onMouseEnter={(e) =>
-                  showTip(e.currentTarget, isRailOnly ? tx('expandSidebarDrawer') : tx('collapseSidebarDrawer'))
-                }
-                onMouseLeave={hideTip}
-                onBlur={hideTip}
-              >
-                <Icon name="sidebar" size={16} />
-              </button>
-            )}
-
             <button
               type="button"
               className={`nav-rail-btn nav-rail-settings ${inSettings ? 'active' : ''}`}

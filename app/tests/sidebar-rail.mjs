@@ -168,12 +168,20 @@ try {
     await page.waitForSelector('.rail-tooltip');
     await shot(page, 'rail-3-host-scope-dark');
 
-    // Collapse secondary drawer to 52px rail-only focus mode
-    await page.locator('.nav-rail-foot .nav-rail-btn').first().click();
-    await page.waitForTimeout(120);
-    const collapsedBox = await page.locator('aside.sidebar').boundingBox();
-    assert.equal(Math.round(collapsedBox.width), 52, 'rail-only focus mode collapses sidebar to 52px');
-    await page.locator('.nav-rail-foot .nav-rail-btn').first().click();
+    // Rail footer only renders the Settings gear (no drawer-collapse button) and migrates legacy side-drawer-collapsed state cleanly
+    assert.equal(await page.locator('.nav-rail-foot .nav-rail-btn').count(), 1, 'rail footer must render only the Settings gear button');
+    assert.equal(await page.locator('.nav-rail-foot .nav-rail-btn.nav-rail-settings').count(), 1, 'sole rail footer button must be Settings gear');
+    assert.equal(await page.locator('.nav-rail-btn.hide-mobile').count(), 0, 'removed drawer-collapse toggle must not exist in DOM');
+
+    await page.evaluate(() => localStorage.setItem('side-drawer-collapsed', 'true'));
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForSelector('.nav-rail');
+    await page.waitForFunction(() => localStorage.getItem('side-drawer-collapsed') === null);
+    assert.equal(await page.locator('.sidebar.is-rail-only').count(), 0, 'legacy side-drawer-collapsed must not collapse sidebar after upgrade');
+    const migratedBox = await page.locator('aside.sidebar').boundingBox();
+    assert.ok(migratedBox && migratedBox.width > 200, `sidebar must stay expanded after legacy key migration, got ${migratedBox?.width}`);
+    assert.equal(await page.locator('.nav-rail-foot .nav-rail-btn').count(), 1, 'rail footer remains Settings-only after reload');
+    assert.equal(await page.locator('.nav-rail-foot .nav-rail-btn.nav-rail-settings').count(), 1, 'sole rail footer button remains Settings gear after reload');
 
     // ri-0: Leaving Settings directly via a Host rail click keeps the clicked host scope (does not bounce back)
     await page.locator('.nav-rail-btn.is-home').click();
@@ -186,12 +194,32 @@ try {
     assert.equal(await page.locator('.nav-rail-btn.is-host.active', { hasText: 'PG' }).count(), 1, 'ri-0: PG host stays active after leaving Settings');
     assert.equal(await page.locator('.side-status-seg').count(), 1, 'ri-0: PG host drawer stays visible after leaving Settings');
 
-    // Notes owns the secondary sidebar slot: entering Notes ALWAYS collapses .sidebar to 52px rail-only (no Inbox drawer next to Notes!), and clicking a Host expands drawer with single active indicator
+    // Notes owns the secondary sidebar slot: entering Notes ALWAYS collapses .sidebar to 52px rail-only (no Inbox drawer next to Notes!),
+    // Settings round-trips expand then restore 52px rail-only, and clicking a Host expands drawer with single active indicator
     await page.locator('.nav-rail-btn[aria-label="笔记"]').click();
     await page.waitForTimeout(150);
     const notesRailBox = await page.locator('aside.sidebar').boundingBox();
     assert.equal(Math.round(notesRailBox.width), 52, 'Notes view must automatically collapse app sidebar to 52px rail-only (no duplicate Inbox drawer)');
+    assert.equal(await page.locator('.sidebar.is-rail-only').count(), 1, 'Notes view applies .sidebar.is-rail-only');
     assert.equal(await page.locator('.nav-rail-btn.active').count(), 1, 'Notes rail button is the sole active button');
+    assert.equal(await page.locator('.nav-rail-foot .nav-rail-btn').count(), 1, 'Notes rail footer keeps only Settings gear');
+
+    // Notes -> Settings expands SettingsSidebarPane; leaving Settings returns to Notes 52px auto-rail
+    await page.locator('.nav-rail-settings').click();
+    await page.waitForSelector('.ss-sidebar');
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.sidebar.is-rail-only').count(), 0, 'entering Settings from Notes expands secondary drawer');
+    const settingsFromNotesBox = await page.locator('aside.sidebar').boundingBox();
+    assert.ok(settingsFromNotesBox && settingsFromNotesBox.width > 200, `Settings opened from Notes must expand sidebar, got ${settingsFromNotesBox?.width}`);
+    assert.equal(await page.locator('.nav-rail-settings.active').count(), 1, 'Settings gear is active while in Settings');
+    await page.locator('.nav-rail-settings.active').click();
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.ss-sidebar').count(), 0, 'clicking active Settings gear leaves Settings back to Notes');
+    assert.equal(await page.locator('.sidebar.is-rail-only').count(), 1, 'returning to Notes from Settings restores .sidebar.is-rail-only');
+    const notesReturnBox = await page.locator('aside.sidebar').boundingBox();
+    assert.equal(Math.round(notesReturnBox.width), 52, 'returning to Notes from Settings restores 52px rail-only width');
+    assert.equal(await page.locator('.nav-rail-btn.active').count(), 1, 'Notes rail button stays the sole active button after Settings round-trip');
+
     await page.locator('.nav-rail-btn.is-host', { hasText: 'PG' }).click();
     await page.waitForTimeout(150);
     const expandedBox = await page.locator('aside.sidebar').boundingBox();
@@ -464,7 +492,9 @@ try {
     await mob.goto(`${BASE}?theme=dark`, { waitUntil: 'networkidle' });
     await mob.locator('.mobile-bar .icon-btn').click();
     await mob.waitForSelector('.sidebar.open');
-    assert.equal(await mob.locator('.nav-rail-btn.hide-mobile').isVisible(), false, 'desktop collapse toggle must stay hidden on mobile');
+    assert.equal(await mob.locator('.nav-rail-btn.hide-mobile').count(), 0, 'removed drawer-collapse toggle must not exist in mobile DOM');
+    assert.equal(await mob.locator('.nav-rail-foot .nav-rail-btn').count(), 1, 'mobile rail footer must only render Settings gear');
+    assert.equal(await mob.locator('.nav-rail-foot .nav-rail-btn.nav-rail-settings').count(), 1, 'sole mobile rail footer button must be Settings gear');
     assert.equal(await mob.locator('.side-pane-main .kbd-btn.hide-mobile').isVisible(), false, 'desktop kbd shortcut chip must stay hidden on mobile');
     await mob.locator('.nav-rail-btn.is-host', { hasText: 'PG' }).click();
     await mob.waitForTimeout(120);

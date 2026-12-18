@@ -18,7 +18,6 @@ import '../src/styles.css';
 const q = new URLSearchParams(location.search);
 setTheme(q.get('theme') === 'light' ? 'light' : 'dark');
 setLangPref(q.get('lang') === 'en' ? 'en' : 'zh');
-localStorage.removeItem('side-drawer-collapsed');
 localStorage.removeItem('rail-last-host-session');
 localStorage.removeItem('side-prefs');
 localStorage.removeItem('sidebar-order-flat-local');

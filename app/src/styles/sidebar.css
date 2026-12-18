@@ -1609,7 +1609,6 @@ body.resizing .side-resizer::after {
   .nav-rail-btn.active::before {
     left: -4.5px;
   }
-  .nav-rail-btn.hide-mobile,
   .kbd-btn.hide-mobile {
     display: none;
   }

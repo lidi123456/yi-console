@@ -124,8 +124,6 @@
   "statusRunning": "运行中",
   "statusPending": "待处理",
   "noMatchingSessions": "没有匹配的会话。",
-  "expandSidebarDrawer": "展开二级导航栏",
-  "collapseSidebarDrawer": "收起为专注窄轨",
   "railNotesTodos": "{{n}} 项未完成待办",
   "railTipRunning": "{{n}} 运行中",
   "railTipWaiting": "{{n}} 待处理",

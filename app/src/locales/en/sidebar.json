@@ -125,8 +125,6 @@
   "statusRunning": "Running",
   "statusPending": "Pending",
   "noMatchingSessions": "No matching sessions.",
-  "expandSidebarDrawer": "Expand navigation drawer",
-  "collapseSidebarDrawer": "Collapse to rail",
   "railNotesTodos": "{{n}} open to-do(s)",
   "railTipRunning": "{{n}} running",
   "railTipWaiting": "{{n}} waiting",
