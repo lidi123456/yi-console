@@ -1071,9 +1071,13 @@ pub(crate) fn meta_error(r: &Value) -> Option<String> {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return Some(raw.to_string());
     };
-    let msg = v["data"]["details"]
-        .as_str()
-        .or(v["message"].as_str())
+    fn non_empty(val: &Value) -> Option<&str> {
+        val.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let msg = non_empty(&v["data"]["details"])
+        .or_else(|| non_empty(&v["data"]["message"]))
+        .or_else(|| non_empty(&v["data"]))
+        .or_else(|| non_empty(&v["message"]))
         .unwrap_or(raw);
     Some(msg.to_string())
 }

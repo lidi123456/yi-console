@@ -285,6 +285,7 @@ fn handle_stream_line(v: &Value, st: &mut AmpState, last_cost: &mut f64, em: &Em
                 entry.cache_write_tokens =
                     entry.cache_write_tokens.max(cur_usage.cache_write_tokens);
             }
+            let mut has_tool_use = false;
             if let Some(blocks) = msg["content"].as_array() {
                 for (idx, b) in blocks.iter().enumerate() {
                     let bid = format!("{msg_id}-{idx}");
@@ -310,6 +311,7 @@ fn handle_stream_line(v: &Value, st: &mut AmpState, last_cost: &mut f64, em: &Em
                             }
                         }
                         "tool_use" => {
+                            has_tool_use = true;
                             let cid = b["id"]
                                 .as_str()
                                 .filter(|s| !s.is_empty())
@@ -331,6 +333,26 @@ fn handle_stream_line(v: &Value, st: &mut AmpState, last_cost: &mut f64, em: &Em
                         _ => {}
                     }
                 }
+            }
+            // In `--execute --stream-json --stream-json-input` persistent multi-turn mode,
+            // Amp only emits `{"type":"result"}` after stdin closes (EOF). Live turns complete
+            // on the top-level `assistant` frame with a terminal `stop_reason` (e.g. `end_turn`).
+            let is_top_level = v.get("parent_tool_use_id").is_none_or(Value::is_null);
+            let stop_reason = msg["stop_reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_terminal_stop = stop_reason.is_some_and(|sr| {
+                !sr.eq_ignore_ascii_case("tool_use") && !sr.eq_ignore_ascii_case("pause_turn")
+            });
+            if st.in_turn && is_top_level && !has_tool_use && is_terminal_stop {
+                st.in_turn = false;
+                st.interrupting = false;
+                st.emitted_usage_this_turn = false;
+                em.event(EventBody::TurnEnd {
+                    stop_reason: stop_reason.map(str::to_string),
+                    model: st.reported_model.clone().or_else(|| st.model.clone()),
+                });
             }
         }
         "user" => {
@@ -382,9 +404,10 @@ fn handle_stream_line(v: &Value, st: &mut AmpState, last_cost: &mut f64, em: &Em
             } else {
                 0.0
             };
-            // Fallback to `result.usage` only if assistant messages did not already emit tokens;
-            // still emit `delta_cost` if cost increased.
-            if !st.emitted_usage_this_turn {
+            let was_in_turn = st.in_turn;
+            // Fallback to `result.usage` only if still in-turn and assistant messages did not
+            // already emit tokens; still emit `delta_cost` if cost increased.
+            if was_in_turn && !st.emitted_usage_this_turn {
                 if let Some(usage) = extract_usage(&v["usage"], delta_cost) {
                     st.emitted_usage_this_turn = true;
                     em.event(EventBody::Usage { usage });
@@ -418,12 +441,14 @@ fn handle_stream_line(v: &Value, st: &mut AmpState, last_cost: &mut f64, em: &Em
             st.in_turn = false;
             st.interrupting = false;
             st.emitted_usage_this_turn = false;
-            // Do NOT call `em.status(SessionStatus::Idle, None)` after `TurnEnd`: Hub::after_turn
-            // synchronously pops queued messages and sets Running if another turn is queued.
-            em.event(EventBody::TurnEnd {
-                stop_reason,
-                model: st.reported_model.clone().or_else(|| st.model.clone()),
-            });
+            if was_in_turn {
+                // Do NOT call `em.status(SessionStatus::Idle, None)` after `TurnEnd`: Hub::after_turn
+                // synchronously pops queued messages and sets Running if another turn is queued.
+                em.event(EventBody::TurnEnd {
+                    stop_reason,
+                    model: st.reported_model.clone().or_else(|| st.model.clone()),
+                });
+            }
         }
         _ => {}
     }
@@ -498,6 +523,25 @@ impl LaunchKey {
     }
 }
 
+/// Detect Amp dropping out of `--stream-json` mode into its interactive browser device-login
+/// flow or exiting with an invalid/missing `AMP_API_KEY` error on stdout/stderr.
+fn is_amp_login_prompt(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("no api key found")
+        || low.contains("starting login flow")
+        || low.contains("waiting for confirmation in the browser")
+        || low.contains("invalid or missing api key")
+        || low.contains("run 'amp login'")
+        || low.contains("run `amp login`")
+}
+
+/// Inspect the final process exit message and captured stderr tail so stderr-only
+/// authentication errors (e.g. invalid `AMP_API_KEY`) still emit `account.ampNotLoggedIn`.
+fn is_amp_auth_exit(finish_msg: Option<&str>, stderr_tail: &[String]) -> bool {
+    finish_msg.is_some_and(is_amp_login_prompt)
+        || stderr_tail.iter().any(|l| is_amp_login_prompt(l))
+}
+
 pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<AdapterCmd>) {
     let mut carry_queue: Vec<Prompt> = Vec::new();
     let mut thread_id: Option<String> = spec
@@ -552,6 +596,7 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
         let mut restart_loop = false;
         let mut interrupted_turn = false;
         let mut pipe_broken = false;
+        let mut fatal_auth: Option<(ErrorDetail, String)> = None;
 
         if !announced_ready {
             // Drain any already-enqueued commands (e.g. Hub::deliver_tracked already set Running
@@ -622,6 +667,14 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
                             continue;
                         }
                         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                            if is_amp_login_prompt(trimmed) {
+                                fatal_auth = Some((
+                                    ErrorDetail::new("account.ampNotLoggedIn"),
+                                    "Amp is not signed in. Run amp login or configure AMP_API_KEY first."
+                                        .to_string(),
+                                ));
+                                break;
+                            }
                             continue;
                         };
                         handle_stream_line(&v, &mut st, &mut last_cost, &em);
@@ -736,9 +789,20 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
             thread_id = st.thread_id.clone();
         }
         carry_queue = st.queue;
+        let stderr_tail = p.stderr_tail_snapshot();
         // Always wait for the old process tree to exit BEFORE emitting TurnEnd on Interrupt,
         // preventing concurrent git checkpoints or `threads continue` collisions.
-        let finish_msg = p.finish(killed || restart_loop).await;
+        let finish_msg = p.finish(killed || restart_loop || fatal_auth.is_some()).await;
+        if fatal_auth.is_none()
+            && !killed
+            && !restart_loop
+            && is_amp_auth_exit(finish_msg.as_deref(), &stderr_tail)
+        {
+            fatal_auth = Some((
+                ErrorDetail::new("account.ampNotLoggedIn"),
+                "Amp is not signed in. Run amp login or configure AMP_API_KEY first.".to_string(),
+            ));
+        }
 
         if interrupted_turn {
             em.event(EventBody::TurnEnd {
@@ -758,6 +822,9 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
                 stop_reason: Some("error".into()),
                 model: st.reported_model.clone().or_else(|| st.model.clone()),
             });
+        }
+        if let Some((detail, msg)) = fatal_auth {
+            return em.exited_coded(detail, msg);
         }
         return em.exited(finish_msg);
     }
@@ -901,5 +968,122 @@ mod tests {
         spec.model = Some("anthropic/claude-opus-4-6".into());
         let changed_model = LaunchKey::from_spec(&spec, true);
         assert!(active_key.differs(&changed_model, true));
+    }
+
+    #[test]
+    fn detects_amp_interactive_login_prompt_lines() {
+        assert!(is_amp_login_prompt("No API key found. Starting login flow..."));
+        assert!(is_amp_login_prompt("Waiting for confirmation in the browser..."));
+        assert!(is_amp_login_prompt("Error: Invalid or missing API key. Run 'amp login' to authenticate."));
+        assert!(!is_amp_login_prompt("{\"type\":\"system\",\"subtype\":\"init\"}"));
+        assert!(!is_amp_login_prompt("Warning: plugin cache refreshed"));
+
+        // Stderr-only invalid AMP_API_KEY exits must also be classified as auth failures.
+        assert!(is_amp_auth_exit(
+            Some("Process exited (exit status: 1)\nError: Invalid or missing API key. Run 'amp login' to authenticate."),
+            &[],
+        ));
+        assert!(is_amp_auth_exit(
+            None,
+            &["Error: Invalid or missing API key. Run 'amp login' to authenticate.".to_string()],
+        ));
+        assert!(!is_amp_auth_exit(
+            Some("Process exited (exit status: 1)\nnetwork timeout"),
+            &["network timeout".to_string()],
+        ));
+    }
+
+    #[test]
+    fn assistant_terminal_stop_reason_ends_turn_without_duplicate_on_trailing_result() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = AmpState {
+            in_turn: true,
+            ..Default::default()
+        };
+        let mut last_cost = 0.0;
+
+        // 1. Tool-use assistant frame keeps the turn active.
+        handle_stream_line(
+            &json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "session_id": "T-amp-1",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "tool_use",
+                    "content": [{"type": "tool_use", "id": "call-1", "name": "bash", "input": {"cmd": "echo hi"}}],
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }
+            }),
+            &mut st,
+            &mut last_cost,
+            &em,
+        );
+        assert!(st.in_turn, "tool_use must not end the turn");
+
+        // 2. Subagent assistant frame with end_turn must not end the top-level turn.
+        handle_stream_line(
+            &json!({
+                "type": "assistant",
+                "parent_tool_use_id": "call-1",
+                "session_id": "T-amp-1",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "subagent done"}]
+                }
+            }),
+            &mut st,
+            &mut last_cost,
+            &em,
+        );
+        assert!(st.in_turn, "subagent end_turn must not end the top-level turn");
+
+        // 3. Top-level assistant frame with end_turn completes the turn immediately.
+        handle_stream_line(
+            &json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "session_id": "T-amp-1",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "OK"}],
+                    "usage": {"input_tokens": 12, "output_tokens": 3}
+                }
+            }),
+            &mut st,
+            &mut last_cost,
+            &em,
+        );
+        assert!(!st.in_turn, "top-level end_turn must finish the turn");
+
+        // 4. Trailing EOF `result` frame must neither double-emit TurnEnd nor double-count tokens.
+        handle_stream_line(
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "session_id": "T-amp-1",
+                "usage": {"input_tokens": 22, "output_tokens": 8}
+            }),
+            &mut st,
+            &mut last_cost,
+            &em,
+        );
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        let turn_ends = evs
+            .iter()
+            .filter(|e| matches!(e.body, EventBody::TurnEnd { .. }))
+            .count();
+        let total_in: u64 = evs
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Usage { usage } => Some(usage.input_tokens),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(turn_ends, 1, "trailing result must not emit a second TurnEnd");
+        assert_eq!(total_in, 22, "trailing result must not double-count usage tokens");
     }
 }

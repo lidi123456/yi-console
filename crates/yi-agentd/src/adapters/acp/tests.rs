@@ -7845,6 +7845,56 @@ mod model_config_tests {
     }
 
     #[test]
+    fn handle_error_unwraps_string_and_details_error_data_for_dialects() {
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let mut core = crate::adapters::acp::State::default();
+        let mut dialect = crate::agents::goose::dialect::GooseDialect::new();
+        let mut spec = cursor_spec("");
+        spec.agent = Some(AgentId::builtin(crate::agents::goose::ID));
+        spec.tool = ToolKind::Acp;
+        spec.program = "goose".into();
+        spec.display_name = "Goose".into();
+        let req = core.req(
+            Pending::Session,
+            "session/new",
+            json!({"cwd": "/tmp", "mcpServers": []}),
+        );
+        let err_frame = json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "error": {
+                "code": -32603,
+                "message": "Internal error",
+                "data": "Failed to resolve provider and model: Configuration value not found: GOOSE_PROVIDER"
+            }
+        });
+        let err = super::handle_with_dialect(&mut core, &spec, &err_frame, &em, &mut dialect)
+            .expect_err("unconfigured provider must fail session/new");
+        assert!(err.contains("GOOSE_PROVIDER"), "got: {err}");
+        assert!(err.contains("goose configure"), "got: {err}");
+        assert!(!err.starts_with("Internal error"), "got: {err}");
+
+        // Blank string data falls back cleanly to top-level `message`.
+        let req2 = core.req(
+            Pending::Session,
+            "session/new",
+            json!({"cwd": "/tmp", "mcpServers": []}),
+        );
+        let err_frame2 = json!({
+            "jsonrpc": "2.0",
+            "id": req2["id"],
+            "error": {
+                "code": -32603,
+                "message": "Internal error",
+                "data": "   "
+            }
+        });
+        let err2 = super::handle_with_dialect(&mut core, &spec, &err_frame2, &em, &mut dialect)
+            .expect_err("blank data should fall back to message");
+        assert_eq!(err2, "Internal error");
+    }
+
+    #[test]
     fn acp_core_loop_and_dispatch_contain_zero_concrete_tool_branches() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapters/acp");
         let forbidden = [

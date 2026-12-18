@@ -6,7 +6,7 @@ use crate::agents::common::non_empty_str;
 use crate::provider_auth::{
     detected_env_vars_from_catalog, format_provider_names_label, mask_key,
     provider_display_name_in_catalog, validate_cli_token, ActiveOAuthToken, LoginOutputAction,
-    ProviderLoginLaunch, MAX_IMPORT_BYTES,
+    LoginPtyReply, ProviderLoginLaunch, MAX_IMPORT_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,8 +15,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use yi_proto::{
-    error_codes, AccountLoginUpdate, AgentId, AppError, DaemonSettings, ProviderAuthMethod,
-    ProviderAuthSummary, ProviderAuthUiHints, ProviderCatalogEntry, ProviderCredentialView,
+    error_codes, AccountLoginUpdate, AgentId, AppError, DaemonSettings, ProviderAuthField,
+    ProviderAuthMethod, ProviderAuthSummary, ProviderAuthUiHints, ProviderCatalogEntry,
+    ProviderCredentialView,
 };
 
 static GOOSE_AUTH_LOCK: Mutex<()> = Mutex::new(());
@@ -82,12 +83,24 @@ pub(crate) fn has_file_secrets_at(path: &Path) -> bool {
     !read_yaml_file(path).is_empty()
 }
 
-/// True when `secrets.yaml` holds file secrets and neither the launch `env` nor the host
-/// environment explicitly set `GOOSE_DISABLE_KEYRING` (e.g. `GOOSE_DISABLE_KEYRING=false`).
+/// True when `secrets.yaml` holds file secrets (or on headless Linux without a D-Bus keyring)
+/// and neither the launch `env` nor the host environment explicitly set `GOOSE_DISABLE_KEYRING`.
 pub(crate) fn should_disable_keyring(env: &BTreeMap<String, String>) -> bool {
-    has_file_secrets()
-        && !env.contains_key("GOOSE_DISABLE_KEYRING")
-        && crate::tools::host_env_var("GOOSE_DISABLE_KEYRING").is_none()
+    if env.contains_key("GOOSE_DISABLE_KEYRING")
+        || crate::tools::host_env_var("GOOSE_DISABLE_KEYRING").is_some()
+    {
+        return false;
+    }
+    if has_file_secrets() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            return true;
+        }
+    }
+    false
 }
 
 fn ensure_restricted_dir(dir: &Path) -> Result<()> {
@@ -100,13 +113,35 @@ fn ensure_restricted_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Curated catalog of Goose 1.63 built-in providers and their secret / env variable mappings.
+fn databricks_host_field() -> ProviderAuthField {
+    ProviderAuthField {
+        key: "host".into(),
+        label: "Workspace Host URL".into(),
+        placeholder: Some("https://adb-xxxx.azuredatabricks.net".into()),
+        default_value: None,
+        required: true,
+    }
+}
+
+/// Curated catalog of Goose 1.63 built-in providers (OAuth subscriptions first, then API keys).
 pub(crate) fn goose_catalog() -> Vec<ProviderCatalogEntry> {
     let key_method = || ProviderAuthMethod {
         id: "key".into(),
         kind: "apiKey".into(),
         label: "API Key".into(),
         fields: vec![],
+    };
+    let device_method = |id: &str, label: &str, fields: Vec<ProviderAuthField>| ProviderAuthMethod {
+        id: id.into(),
+        kind: "device".into(),
+        label: label.into(),
+        fields,
+    };
+    let oauth_method = |id: &str, label: &str, fields: Vec<ProviderAuthField>| ProviderAuthMethod {
+        id: id.into(),
+        kind: "oauth".into(),
+        label: label.into(),
+        fields,
     };
     let entry = |id: &str, name: &str, methods: Vec<ProviderAuthMethod>, env_vars: &[&str]| {
         ProviderCatalogEntry {
@@ -117,18 +152,69 @@ pub(crate) fn goose_catalog() -> Vec<ProviderCatalogEntry> {
         }
     };
     vec![
-        entry("anthropic", "Anthropic", vec![key_method()], &["ANTHROPIC_API_KEY"]),
-        entry("openai", "OpenAI", vec![key_method()], &["OPENAI_API_KEY"]),
-        // ChatGPT Codex uses an interactive TUI (`goose configure`) and stores OAuth tokens
-        // in `<config_dir>/chatgpt_codex/tokens.json` or `CHATGPT_CODEX_TOKEN`. Leaving methods
-        // empty renders the terminal setup box directly with `goose configure`.
-        entry("chatgpt_codex", "ChatGPT Codex", vec![], &["CHATGPT_CODEX_TOKEN"]),
+        entry(
+            "chatgpt_codex",
+            "ChatGPT Codex",
+            vec![oauth_method(
+                "oauth",
+                "Sign in with ChatGPT (Plus / Pro)",
+                vec![],
+            )],
+            &["CHATGPT_CODEX_TOKEN"],
+        ),
         entry(
             "github_copilot",
             "GitHub Copilot",
-            vec![key_method()],
+            vec![
+                device_method("device", "GitHub Copilot Device Login", vec![]),
+                key_method(),
+            ],
             &["GITHUB_COPILOT_TOKEN", "COPILOT_GITHUB_TOKEN"],
         ),
+        entry(
+            "kimi_code",
+            "Kimi Code",
+            vec![
+                device_method("device", "Kimi Code Device Login", vec![]),
+                key_method(),
+            ],
+            &["KIMI_CODE_TOKEN"],
+        ),
+        entry(
+            "xai_oauth",
+            "xAI (SuperGrok)",
+            vec![oauth_method(
+                "oauth",
+                "Sign in with xAI (SuperGrok)",
+                vec![],
+            )],
+            &["XAI_OAUTH_TOKEN"],
+        ),
+        entry(
+            "gemini_oauth",
+            "Google Gemini (OAuth)",
+            vec![oauth_method(
+                "oauth",
+                "Sign in with Google (Gemini OAuth)",
+                vec![],
+            )],
+            &["GEMINI_OAUTH_TOKEN"],
+        ),
+        entry(
+            "databricks",
+            "Databricks",
+            vec![
+                oauth_method(
+                    "oauth",
+                    "Databricks OAuth Sign-in",
+                    vec![databricks_host_field()],
+                ),
+                key_method(),
+            ],
+            &["DATABRICKS_TOKEN"],
+        ),
+        entry("anthropic", "Anthropic", vec![key_method()], &["ANTHROPIC_API_KEY"]),
+        entry("openai", "OpenAI", vec![key_method()], &["OPENAI_API_KEY"]),
         entry(
             "google",
             "Google Gemini",
@@ -142,12 +228,6 @@ pub(crate) fn goose_catalog() -> Vec<ProviderCatalogEntry> {
             &["OPENROUTER_API_KEY"],
         ),
         entry("xai", "xAI (Grok)", vec![key_method()], &["XAI_API_KEY"]),
-        entry(
-            "kimi_code",
-            "Kimi Code",
-            vec![key_method()],
-            &["KIMI_CODE_TOKEN"],
-        ),
         entry("groq", "Groq", vec![key_method()], &["GROQ_API_KEY"]),
         entry("litellm", "LiteLLM", vec![key_method()], &["LITELLM_API_KEY"]),
         entry(
@@ -188,9 +268,10 @@ fn default_model_for_provider(provider_id: &str) -> Option<&'static str> {
     match provider_id {
         "anthropic" => Some("claude-sonnet-4-20250514"),
         "openai" => Some("gpt-4o"),
-        "google" => Some("gemini-2.5-pro"),
+        "chatgpt_codex" => Some("gpt-5.4"),
+        "google" | "gemini_oauth" => Some("gemini-2.5-pro"),
         "openrouter" => Some("anthropic/claude-sonnet-4"),
-        "xai" => Some("grok-3"),
+        "xai" | "xai_oauth" => Some("grok-3"),
         "kimi_code" => Some("kimi-for-coding"),
         "groq" => Some("llama-3.3-70b-versatile"),
         "github_copilot" => Some("gpt-4o"),
@@ -644,6 +725,13 @@ pub(crate) fn read_secret_value(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn config_active_provider(cfg: &BTreeMap<String, String>) -> Option<&str> {
+    cfg.get("active_provider")
+        .or_else(|| cfg.get("GOOSE_PROVIDER"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
 pub(crate) fn active_provider_name() -> Option<String> {
     if let Some(p) = crate::tools::host_env_var("GOOSE_PROVIDER")
         .map(|s| s.trim().to_string())
@@ -652,9 +740,7 @@ pub(crate) fn active_provider_name() -> Option<String> {
         return Some(p);
     }
     let cfg = read_yaml_file(&goose_config_path());
-    cfg.get("GOOSE_PROVIDER")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    config_active_provider(&cfg).map(str::to_string)
 }
 
 pub(crate) fn read_openrouter_key() -> Option<String> {
@@ -724,6 +810,42 @@ pub(crate) fn read_chatgpt_oauth() -> Option<ActiveOAuthToken> {
     read_chatgpt_oauth_in(&goose_config_dir(), &goose_secrets_path())
 }
 
+fn file_mtime_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Return the newest mtime (ms) of any non-empty token cache file under `<config_dir>/databricks/oauth`.
+fn databricks_oauth_cache_mtime(config_dir: &Path) -> Option<i64> {
+    let oauth_path = config_dir.join("databricks").join("oauth");
+    if oauth_path.is_file() {
+        return std::fs::metadata(&oauth_path)
+            .ok()
+            .filter(|m| m.len() > 0)
+            .map(|_| file_mtime_ms(&oauth_path));
+    }
+    let Ok(rd) = std::fs::read_dir(&oauth_path) else {
+        return None;
+    };
+    let mut newest: Option<i64> = None;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Ok(meta) = std::fs::metadata(&p) {
+                if meta.len() > 0 {
+                    let mt = file_mtime_ms(&p);
+                    newest = Some(newest.map_or(mt, |cur| cur.max(mt)));
+                }
+            }
+        }
+    }
+    newest
+}
+
 fn read_all_credentials(
     config_dir: &Path,
     secrets_path: &Path,
@@ -731,18 +853,19 @@ fn read_all_credentials(
 ) -> Result<Vec<ProviderCredentialView>> {
     let vault = read_vault(vault_path)?;
     let secrets = read_yaml_file(secrets_path);
-    let secrets_mtime = std::fs::metadata(secrets_path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let secrets_mtime = file_mtime_ms(secrets_path);
 
     let mut out = Vec::new();
-    let mut covered_providers = std::collections::HashSet::new();
+    // Track Vault-managed API key providers separately from OAuth tokens so an existing Vault
+    // API key for a dual-mode provider (`kimi_code`, `github_copilot`, `databricks`) never hides
+    // a file-backed or `secrets.yaml` OAuth credential for the same provider.
+    let mut vault_key_providers = std::collections::HashSet::new();
+    let mut vault_secret_values = std::collections::HashSet::new();
+    let mut file_oauth_providers = std::collections::HashSet::new();
 
     for e in &vault.entries {
-        covered_providers.insert(e.provider_id.clone());
+        vault_key_providers.insert(e.provider_id.clone());
+        vault_secret_values.insert((e.provider_id.clone(), e.api_key.trim().to_string()));
         let provider_name = provider_display_name(&e.provider_id);
         out.push(ProviderCredentialView {
             id: e.id.clone(),
@@ -757,42 +880,59 @@ fn read_all_credentials(
         });
     }
 
-    // Surface Goose 1.63 file-backed ChatGPT Codex OAuth tokens (`chatgpt_codex/tokens.json`).
-    let codex_tokens = config_dir.join("chatgpt_codex").join("tokens.json");
-    if !covered_providers.contains("chatgpt_codex") && codex_tokens.is_file() {
-        if let Ok(raw) = std::fs::read_to_string(&codex_tokens) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(tok) = parse_chatgpt_token_json(&v) {
-                    let email = decode_jwt_chatgpt_claims(&tok.access).1.or_else(|| {
-                        non_empty_str(&v["id_token"])
-                            .and_then(|jwt| decode_jwt_chatgpt_claims(jwt).1)
-                    });
-                    let mtime = std::fs::metadata(&codex_tokens)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    covered_providers.insert("chatgpt_codex".to_string());
-                    out.push(ProviderCredentialView {
-                        id: "oauth:chatgpt_codex".into(),
-                        provider_id: "chatgpt_codex".into(),
-                        provider_name: provider_display_name("chatgpt_codex"),
-                        label: email.unwrap_or_else(|| "ChatGPT Codex (OAuth)".into()),
-                        auth_type: "oauth".into(),
-                        method_id: None,
-                        active: true,
-                        key_preview: None,
-                        updated_at: mtime,
-                    });
-                }
-            }
+    // Surface Goose 1.63 file-backed OAuth tokens across all subscription providers.
+    const OAUTH_TOKEN_FILES: &[(&str, &str, &str)] = &[
+        ("chatgpt_codex", "chatgpt_codex", "tokens.json"),
+        ("gemini_oauth", "gemini_oauth", "tokens.json"),
+        ("xai_oauth", "xai_oauth", "tokens.json"),
+        ("kimi_code", "kimicode", "token.json"),
+    ];
+    for &(pid, sub_dir, file_name) in OAUTH_TOKEN_FILES {
+        let tokens_file = config_dir.join(sub_dir).join(file_name);
+        if !tokens_file.is_file() {
+            continue;
         }
+        let Ok(raw) = std::fs::read_to_string(&tokens_file) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let has_token = parse_chatgpt_token_json(&v).is_some()
+            || non_empty_str(&v["refresh_token"]).is_some()
+            || non_empty_str(&v["token"]).is_some();
+        if !has_token {
+            continue;
+        }
+        let email = parse_chatgpt_token_json(&v)
+            .and_then(|tok| decode_jwt_chatgpt_claims(&tok.access).1)
+            .or_else(|| {
+                non_empty_str(&v["id_token"])
+                    .or_else(|| non_empty_str(&v["idToken"]))
+                    .and_then(|jwt| decode_jwt_chatgpt_claims(jwt).1)
+            })
+            .or_else(|| non_empty_str(&v["email"]).map(str::to_string));
+        let mtime = file_mtime_ms(&tokens_file);
+        let display = provider_display_name(pid);
+        file_oauth_providers.insert(pid.to_string());
+        out.push(ProviderCredentialView {
+            id: format!("oauth:{pid}"),
+            provider_id: pid.into(),
+            provider_name: display.clone(),
+            label: email.unwrap_or_else(|| format!("{display} (OAuth)")),
+            auth_type: "oauth".into(),
+            method_id: None,
+            active: true,
+            key_preview: None,
+            updated_at: mtime,
+        });
     }
 
-    // Surface any pre-existing `secrets.yaml` keys that weren't created through Yi Console's vault.
+    // Surface pre-existing `secrets.yaml` entries: plain API keys are deduplicated against Vault
+    // entries for the same provider, while OAuth tokens (e.g. `github_copilot` `gho_`/`ghu_`) are
+    // surfaced unless the exact same token value is already tracked in the Vault.
     for entry in goose_catalog() {
-        if covered_providers.contains(&entry.id) {
+        if file_oauth_providers.contains(&entry.id) {
             continue;
         }
         let found = entry
@@ -801,21 +941,72 @@ fn read_all_credentials(
             .find_map(|k| secrets.get(k).map(|v| (k.as_str(), v.as_str())))
             .filter(|(_, v)| !v.trim().is_empty());
         if let Some((_, val)) = found {
-            let auth_type = if entry.id == "chatgpt_codex" {
-                "oauth"
-            } else {
-                "key"
-            };
+            let trimmed_val = val.trim();
+            let is_oauth_secret = matches!(
+                entry.id.as_str(),
+                "chatgpt_codex" | "gemini_oauth" | "xai_oauth"
+            ) || (entry.id == "github_copilot"
+                && (trimmed_val.starts_with("gho_") || trimmed_val.starts_with("ghu_")));
+            if is_oauth_secret {
+                if vault_secret_values.contains(&(entry.id.clone(), trimmed_val.to_string())) {
+                    continue;
+                }
+            } else if vault_key_providers.contains(&entry.id) {
+                continue;
+            }
+            let auth_type = if is_oauth_secret { "oauth" } else { "key" };
             out.push(ProviderCredentialView {
                 id: format!("secrets:{}", entry.id),
                 provider_id: entry.id.clone(),
                 provider_name: entry.name.clone(),
-                label: format!("{} (secrets.yaml)", entry.name),
+                label: if is_oauth_secret {
+                    format!("{} (OAuth)", entry.name)
+                } else {
+                    format!("{} (secrets.yaml)", entry.name)
+                },
                 auth_type: auth_type.into(),
                 method_id: None,
                 active: true,
-                key_preview: (auth_type == "key").then(|| mask_key(val)),
+                key_preview: (auth_type == "key").then(|| mask_key(trimmed_val)),
                 updated_at: secrets_mtime,
+            });
+        }
+    }
+
+    // Surface Databricks OAuth only when a real OAuth cache exists on disk OR Goose finished
+    // configuring `active_provider: databricks` (Goose 1.63) / `GOOSE_PROVIDER: databricks`
+    // with `DATABRICKS_HOST` and no PAT token. Bare `DATABRICKS_HOST` alone is written before
+    // OAuth completes and must not report connected if the user cancelled browser authorization.
+    {
+        let cfg_path = config_dir.join("config.yaml");
+        let cfg = read_yaml_file(&cfg_path);
+        let host = cfg
+            .get("DATABRICKS_HOST")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let is_active_databricks = config_active_provider(&cfg) == Some("databricks");
+        let has_databricks_pat = secrets
+            .get("DATABRICKS_TOKEN")
+            .map(|s| s.trim())
+            .is_some_and(|s| !s.is_empty());
+        let oauth_cache_mtime = databricks_oauth_cache_mtime(config_dir);
+        if oauth_cache_mtime.is_some()
+            || (host.is_some() && is_active_databricks && !has_databricks_pat)
+        {
+            let mtime = oauth_cache_mtime.unwrap_or_else(|| file_mtime_ms(&cfg_path));
+            let display = provider_display_name("databricks");
+            out.push(ProviderCredentialView {
+                id: "oauth:databricks".into(),
+                provider_id: "databricks".into(),
+                provider_name: display.clone(),
+                label: host
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{display} (OAuth)")),
+                auth_type: "oauth".into(),
+                method_id: None,
+                active: true,
+                key_preview: None,
+                updated_at: mtime,
             });
         }
     }
@@ -873,10 +1064,7 @@ pub(crate) fn list(logins: Vec<AccountLoginUpdate>) -> Result<ProviderAuthSummar
 
 fn ensure_default_provider_in_config(config_path: &Path, provider_id: &str) {
     let cfg = read_yaml_file(config_path);
-    if cfg
-        .get("GOOSE_PROVIDER")
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+    if config_active_provider(&cfg).is_some() {
         return;
     }
     let mut updates: Vec<(&str, Option<&str>)> = vec![("GOOSE_PROVIDER", Some(provider_id))];
@@ -1074,7 +1262,12 @@ fn remove_credential_at(
         return Ok(());
     }
     if credential_id.starts_with("oauth:") {
-        if credential_id != format!("oauth:{pid}") || pid != "chatgpt_codex" {
+        let valid_oauth = credential_id == format!("oauth:{pid}")
+            && matches!(
+                pid.as_str(),
+                "chatgpt_codex" | "gemini_oauth" | "xai_oauth" | "kimi_code" | "databricks"
+            );
+        if !valid_oauth {
             bail!(AppError::coded(
                 error_codes::NOT_FOUND,
                 "account.notFound",
@@ -1082,11 +1275,46 @@ fn remove_credential_at(
             )
             .param("id", credential_id));
         }
-        let tokens_file = config_dir.join("chatgpt_codex").join("tokens.json");
-        if tokens_file.is_file() {
-            let _ = std::fs::remove_file(&tokens_file);
+        let rel_file = match pid.as_str() {
+            "chatgpt_codex" => Some(("chatgpt_codex", "tokens.json")),
+            "gemini_oauth" => Some(("gemini_oauth", "tokens.json")),
+            "xai_oauth" => Some(("xai_oauth", "tokens.json")),
+            "kimi_code" => Some(("kimicode", "token.json")),
+            _ => None,
+        };
+        if let Some((sub, fname)) = rel_file {
+            let tokens_file = config_dir.join(sub).join(fname);
+            if tokens_file.is_file() {
+                let _ = std::fs::remove_file(&tokens_file);
+            }
         }
-        write_active_secret_for_provider(secrets_path, &pid, None)?;
+        if pid == "databricks" {
+            let oauth_cache = config_dir.join("databricks").join("oauth");
+            if oauth_cache.is_dir() {
+                let _ = std::fs::remove_dir_all(&oauth_cache);
+            } else if oauth_cache.is_file() {
+                let _ = std::fs::remove_file(&oauth_cache);
+            }
+            let cfg_path = config_dir.join("config.yaml");
+            if cfg_path.is_file() {
+                let cfg = read_yaml_file(&cfg_path);
+                let mut updates: Vec<(&str, Option<&str>)> = vec![("DATABRICKS_HOST", None)];
+                if cfg.get("active_provider").map(|s| s.trim()) == Some("databricks") {
+                    updates.push(("active_provider", None));
+                }
+                if cfg.get("GOOSE_PROVIDER").map(|s| s.trim()) == Some("databricks") {
+                    updates.push(("GOOSE_PROVIDER", None));
+                }
+                let _ = update_flat_yaml_file(&cfg_path, &updates, false, false);
+            }
+        }
+        // Only clear `secrets.yaml` for `pid` when no active Vault API key shares this provider.
+        let has_active_vault_key = read_vault(vault_path)
+            .map(|v| v.entries.iter().any(|e| e.provider_id == pid && e.active))
+            .unwrap_or(false);
+        if !has_active_vault_key {
+            write_active_secret_for_provider(secrets_path, &pid, None)?;
+        }
         return Ok(());
     }
     let mut vault = read_vault(vault_path)?;
@@ -1295,21 +1523,443 @@ pub(crate) fn import_credentials(_settings: &DaemonSettings, bundle: &str) -> Re
     )
 }
 
-pub(crate) fn prepare_login(
-    _provider_id: &str,
-    _method: &str,
-    _answers: &BTreeMap<String, String>,
-) -> Result<ProviderLoginLaunch> {
-    // `goose configure` is an arrow-key TUI incompatible with paste-only device login dialogs.
-    bail!(AppError::coded(
-        error_codes::INVALID_PARAMS,
-        "account.loginUnsupported",
-        "Run `goose configure` in a terminal to complete interactive OAuth login for Goose.",
-    ))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GooseMenuStage {
+    Start,
+    PickProvider {
+        row_idx: usize,
+        selected_idx: Option<usize>,
+    },
+    WaitSearchInput,
+    WaitSearchResultsMenu,
+    PickSearchResult {
+        row_idx: usize,
+        selected_idx: Option<usize>,
+    },
+    Auth,
+    SelectModel,
+    PostModel,
+    Done,
 }
 
-pub(crate) fn inspect_login_line(_clean: &str, _low: &str, _has_code: bool) -> LoginOutputAction {
-    LoginOutputAction::default()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GooseActivePrompt {
+    UsageData,
+    SetupMethod,
+    ConfigureMenu,
+    UpdateValue,
+    DatabricksHost,
+    SetDatabricksToken,
+    SaveKeyring,
+    AdvancedSettings,
+    FilteringModels,
+}
+
+/// Stateful responder driving Goose 1.63's interactive `cliclack` `goose configure` wizard:
+/// - sends raw single-key `y`/`n` confirms without trailing `\r` (preventing `\r` from leaking
+///   into the next screen and hijacking fresh installs into OpenRouter Login),
+/// - computes exact down-arrow steps from the highlighted provider row to `Search all providers...`
+///   and immediately confirms when the target provider is already active on screen 1,
+/// - deduplicates `cliclack` per-keystroke prompt redraws via `active_prompt` / stage transitions,
+/// - handles Databricks re-login (`Enter new value for DATABRICKS_HOST` + existing `DATABRICKS_TOKEN`),
+/// - handles both paginated (>20 models: `Filtering models` + `Start a new search...`) and direct
+///   (<=20 / single model) post-login model pickers plus optional thinking-effort selection.
+struct GooseConfigureResponder {
+    provider_id: String,
+    search_query: String,
+    select_needle: String,
+    databricks_host: Option<String>,
+    stage: GooseMenuStage,
+    active_prompt: Option<GooseActivePrompt>,
+    databricks_token_ctx: bool,
+}
+
+impl GooseConfigureResponder {
+    fn new(
+        provider_id: &str,
+        search_query: &str,
+        select_needle: &str,
+        databricks_host: Option<String>,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.to_string(),
+            search_query: search_query.to_string(),
+            select_needle: select_needle.to_string(),
+            databricks_host,
+            stage: GooseMenuStage::Start,
+            active_prompt: None,
+            databricks_token_ctx: false,
+        }
+    }
+
+    fn parse_menu_option(clean: &str) -> Option<(bool, String)> {
+        let opt = clean.trim_start_matches(['│', ' ']);
+        if let Some(rest) = opt.strip_prefix('●') {
+            Some((true, rest.trim().to_ascii_lowercase()))
+        } else if let Some(rest) = opt.strip_prefix('○') {
+            Some((false, rest.trim().to_ascii_lowercase()))
+        } else {
+            None
+        }
+    }
+
+    fn matches_provider_label(item_low: &str, needle: &str) -> bool {
+        let Some(rest) = item_low.strip_prefix(needle) else {
+            return false;
+        };
+        // Require exact end-of-name or description parenthetical so "github copilot" never matches
+        // "github copilot cli (acp)" and "databricks" never matches "databricks ai gateway".
+        rest.is_empty() || rest.starts_with(" (")
+    }
+
+    /// Extract the trailing `◆` or `◇` prompt header even if a spinner/redraw prefix remained on
+    /// the same line (defense-in-depth alongside PTY `\r`/`\x1b[2K` overwrite collapsing).
+    fn prompt_header_slice(clean: &str) -> Option<&str> {
+        if clean.starts_with(['◆', '◇']) {
+            return Some(clean);
+        }
+        clean.rfind(['◆', '◇']).map(|idx| &clean[idx..])
+    }
+
+    fn on_line(&mut self, clean: &str, low: &str) -> Option<LoginPtyReply> {
+        match self.stage {
+            GooseMenuStage::Start => {
+                let header = Self::prompt_header_slice(clean)?;
+                if header.starts_with('◇') {
+                    self.active_prompt = None;
+                    return None;
+                }
+                let hlow = header.to_ascii_lowercase();
+                if hlow.contains("anonymous usage data") {
+                    if self.active_prompt != Some(GooseActivePrompt::UsageData) {
+                        self.active_prompt = Some(GooseActivePrompt::UsageData);
+                        return Some(LoginPtyReply::Raw("n".into()));
+                    }
+                    return None;
+                }
+                if hlow.contains("how would you like to set up your provider") {
+                    if self.active_prompt != Some(GooseActivePrompt::SetupMethod) {
+                        self.active_prompt = Some(GooseActivePrompt::SetupMethod);
+                        return Some(LoginPtyReply::Raw("\x1b[B\x1b[B\r".into()));
+                    }
+                    return None;
+                }
+                if hlow.contains("what would you like to configure") {
+                    if self.active_prompt != Some(GooseActivePrompt::ConfigureMenu) {
+                        self.active_prompt = Some(GooseActivePrompt::ConfigureMenu);
+                        return Some(LoginPtyReply::Raw("\r".into()));
+                    }
+                    return None;
+                }
+                if hlow.contains("which model provider should we use") {
+                    self.active_prompt = None;
+                    self.stage = GooseMenuStage::PickProvider {
+                        row_idx: 0,
+                        selected_idx: None,
+                    };
+                }
+                None
+            }
+            GooseMenuStage::PickProvider {
+                mut row_idx,
+                mut selected_idx,
+            } => {
+                let (is_selected, item_low) = Self::parse_menu_option(clean)?;
+                if is_selected {
+                    if Self::matches_provider_label(&item_low, &self.select_needle) {
+                        self.stage = GooseMenuStage::Auth;
+                        self.active_prompt = None;
+                        return Some(LoginPtyReply::Raw("\r".into()));
+                    }
+                    if item_low.contains("search all providers") {
+                        self.stage = GooseMenuStage::WaitSearchInput;
+                        return Some(LoginPtyReply::Raw("\r".into()));
+                    }
+                    selected_idx = Some(row_idx);
+                    row_idx += 1;
+                } else {
+                    if item_low.contains("search all providers") {
+                        let downs = row_idx.saturating_sub(selected_idx.unwrap_or(0));
+                        self.stage = GooseMenuStage::WaitSearchInput;
+                        return Some(LoginPtyReply::Raw(format!("{}\r", "\x1b[B".repeat(downs))));
+                    }
+                    row_idx += 1;
+                }
+                self.stage = GooseMenuStage::PickProvider {
+                    row_idx,
+                    selected_idx,
+                };
+                None
+            }
+            GooseMenuStage::WaitSearchInput => {
+                let header = Self::prompt_header_slice(clean)?;
+                if header.starts_with('◆')
+                    && header.to_ascii_lowercase().contains("search model providers")
+                {
+                    self.stage = GooseMenuStage::WaitSearchResultsMenu;
+                    return Some(LoginPtyReply::Line(self.search_query.clone()));
+                }
+                None
+            }
+            GooseMenuStage::WaitSearchResultsMenu => {
+                let header = Self::prompt_header_slice(clean)?;
+                if header.starts_with('◆')
+                    && header
+                        .to_ascii_lowercase()
+                        .contains("which model provider should we use")
+                {
+                    self.stage = GooseMenuStage::PickSearchResult {
+                        row_idx: 0,
+                        selected_idx: None,
+                    };
+                }
+                None
+            }
+            GooseMenuStage::PickSearchResult {
+                mut row_idx,
+                mut selected_idx,
+            } => {
+                let (is_selected, item_low) = Self::parse_menu_option(clean)?;
+                if is_selected {
+                    if Self::matches_provider_label(&item_low, &self.select_needle) {
+                        self.stage = GooseMenuStage::Auth;
+                        self.active_prompt = None;
+                        return Some(LoginPtyReply::Raw("\r".into()));
+                    }
+                    selected_idx = Some(row_idx);
+                    row_idx += 1;
+                } else {
+                    if Self::matches_provider_label(&item_low, &self.select_needle) {
+                        let downs = row_idx.saturating_sub(selected_idx.unwrap_or(0));
+                        self.stage = GooseMenuStage::Auth;
+                        self.active_prompt = None;
+                        return Some(LoginPtyReply::Raw(format!("{}\r", "\x1b[B".repeat(downs))));
+                    }
+                    row_idx += 1;
+                }
+                self.stage = GooseMenuStage::PickSearchResult {
+                    row_idx,
+                    selected_idx,
+                };
+                None
+            }
+            GooseMenuStage::Auth => {
+                if low.contains("databricks_token") {
+                    self.databricks_token_ctx = true;
+                } else if low.contains("databricks_host") {
+                    self.databricks_token_ctx = false;
+                }
+                let header = Self::prompt_header_slice(clean)?;
+                if header.starts_with('◇') {
+                    self.active_prompt = None;
+                    return None;
+                }
+                let hlow = header.to_ascii_lowercase();
+                if hlow.contains("would you like to update this value") {
+                    if self.active_prompt != Some(GooseActivePrompt::UpdateValue) {
+                        self.active_prompt = Some(GooseActivePrompt::UpdateValue);
+                        if self.provider_id == "databricks" && self.databricks_token_ctx {
+                            // If a keyring-stored DATABRICKS_TOKEN survived preflight checks,
+                            // answering `n` would make Goose skip OAuth and reuse the PAT while
+                            // exiting 0. Abort with Ctrl-C so the user sees a real error instead
+                            // of a false OAuth success.
+                            self.stage = GooseMenuStage::Done;
+                            return Some(LoginPtyReply::Raw("\x03".into()));
+                        }
+                        return Some(LoginPtyReply::Raw("y".into()));
+                    }
+                    return None;
+                }
+                if hlow.contains("requires databricks_host")
+                    || hlow.contains("new value for databricks_host")
+                    || hlow.contains("enter value for databricks_host")
+                {
+                    if self.active_prompt != Some(GooseActivePrompt::DatabricksHost) {
+                        if let Some(host) = self.databricks_host.clone() {
+                            self.active_prompt = Some(GooseActivePrompt::DatabricksHost);
+                            return Some(LoginPtyReply::Line(host));
+                        }
+                    }
+                    return None;
+                }
+                if hlow.contains("set databricks_token") {
+                    if self.active_prompt != Some(GooseActivePrompt::SetDatabricksToken) {
+                        self.active_prompt = Some(GooseActivePrompt::SetDatabricksToken);
+                        return Some(LoginPtyReply::Raw("n".into()));
+                    }
+                    return None;
+                }
+                if hlow.contains("save this value to your keyring") {
+                    if self.active_prompt != Some(GooseActivePrompt::SaveKeyring) {
+                        self.active_prompt = Some(GooseActivePrompt::SaveKeyring);
+                        return Some(LoginPtyReply::Raw("y".into()));
+                    }
+                    return None;
+                }
+                if hlow.contains("would you like to configure advanced settings") {
+                    if self.active_prompt != Some(GooseActivePrompt::AdvancedSettings) {
+                        self.active_prompt = Some(GooseActivePrompt::AdvancedSettings);
+                        return Some(LoginPtyReply::Raw("n".into()));
+                    }
+                    return None;
+                }
+                if hlow.contains("filtering models") {
+                    if self.active_prompt != Some(GooseActivePrompt::FilteringModels) {
+                        self.active_prompt = Some(GooseActivePrompt::FilteringModels);
+                        return Some(LoginPtyReply::Raw("\r".into()));
+                    }
+                    return None;
+                }
+                if hlow.contains("select a model")
+                    || hlow.contains("select model")
+                    || hlow.contains("enter a model from that provider")
+                {
+                    self.active_prompt = None;
+                    self.stage = GooseMenuStage::SelectModel;
+                }
+                None
+            }
+            GooseMenuStage::SelectModel => {
+                if let Some((true, item_low)) = Self::parse_menu_option(clean) {
+                    self.stage = GooseMenuStage::PostModel;
+                    if item_low.contains("start a new search")
+                        || item_low.contains("search all models")
+                    {
+                        return Some(LoginPtyReply::Raw("\x1b[B\r".into()));
+                    }
+                    return Some(LoginPtyReply::Raw("\r".into()));
+                }
+                None
+            }
+            GooseMenuStage::PostModel => {
+                let header = Self::prompt_header_slice(clean)?;
+                if header.starts_with('◆')
+                    && header
+                        .to_ascii_lowercase()
+                        .contains("select thinking effort")
+                {
+                    self.stage = GooseMenuStage::Done;
+                    return Some(LoginPtyReply::Raw("\r".into()));
+                }
+                None
+            }
+            GooseMenuStage::Done => None,
+        }
+    }
+}
+
+fn prepare_login_with_sources(
+    provider_id: &str,
+    method: &str,
+    answers: &BTreeMap<String, String>,
+    secrets_path: &Path,
+    host_databricks_token: Option<&str>,
+) -> Result<ProviderLoginLaunch> {
+    let (search_query, select_needle, databricks_host): (&str, &str, Option<String>) =
+        match (provider_id, method) {
+            ("chatgpt_codex", "oauth") => ("ChatGPT Codex", "chatgpt codex", None),
+            ("github_copilot", "device") => ("GitHub Copilot", "github copilot", None),
+            ("kimi_code", "device") => ("Kimi Code", "kimi code", None),
+            ("xai_oauth", "oauth") => ("SuperGrok", "xai (supergrok subscription)", None),
+            ("gemini_oauth", "oauth") => ("Gemini (OAuth)", "gemini", None),
+            ("databricks", "oauth") => {
+                let host = answers
+                    .get("host")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "account.invalidProviderParam",
+                            "Databricks workspace host URL is required",
+                        )
+                        .param("field", "host")
+                    })?;
+                if !host.starts_with("https://") && !host.starts_with("http://") {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.invalidProviderParam",
+                        "Databricks workspace host must start with https://",
+                    )
+                    .param("field", "host"));
+                }
+                let has_file_pat = read_yaml_file(secrets_path)
+                    .get("DATABRICKS_TOKEN")
+                    .map(|s| s.trim())
+                    .is_some_and(|s| !s.is_empty());
+                let has_env_pat = host_databricks_token
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if has_file_pat || has_env_pat {
+                    bail!(AppError::coded(
+                        error_codes::CONFLICT,
+                        "account.databricksTokenConflict",
+                        "Remove or unset DATABRICKS_TOKEN before starting Databricks OAuth sign-in, otherwise Goose will reuse the existing PAT instead of launching OAuth.",
+                    ));
+                }
+                ("Databricks", "databricks", Some(host.to_string()))
+            }
+            _ => bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "account.loginUnsupported",
+                "Run `goose configure` in a terminal to complete interactive login for this Goose provider.",
+            )),
+        };
+
+    let mut responder =
+        GooseConfigureResponder::new(provider_id, search_query, select_needle, databricks_host);
+    let mut env_set = Vec::new();
+    if should_disable_keyring(&BTreeMap::new()) {
+        env_set.push(("GOOSE_DISABLE_KEYRING".into(), "true".into()));
+    }
+
+    Ok(ProviderLoginLaunch {
+        args: vec!["configure".into()],
+        env_set,
+        auto_answers: Vec::new(),
+        pty_responder: Some(Box::new(move |clean, low| responder.on_line(clean, low))),
+        capture_browser_url: true,
+    })
+}
+
+pub(crate) fn prepare_login(
+    provider_id: &str,
+    method: &str,
+    answers: &BTreeMap<String, String>,
+) -> Result<ProviderLoginLaunch> {
+    let host_pat = crate::tools::host_env_var("DATABRICKS_TOKEN");
+    prepare_login_with_sources(
+        provider_id,
+        method,
+        answers,
+        &goose_secrets_path(),
+        host_pat.as_deref(),
+    )
+}
+
+pub(crate) fn inspect_login_line(clean: &str, low: &str, _has_code: bool) -> LoginOutputAction {
+    let input_error = if low.contains("databricks_token is already configured") {
+        Some(
+            "Remove or unset DATABRICKS_TOKEN before starting Databricks OAuth sign-in, otherwise Goose will reuse the existing PAT instead of launching OAuth."
+                .to_string(),
+        )
+    } else if clean.starts_with('■') {
+        let msg = clean.trim_start_matches('■').trim();
+        let msg_low = msg.to_ascii_lowercase();
+        if msg.is_empty() || msg_low.starts_with("would you like to update this value") {
+            None
+        } else {
+            Some(msg.to_string())
+        }
+    } else {
+        None
+    };
+    LoginOutputAction {
+        input_error,
+        // Never treat `goose configure` TUI menu prompts as manual stdin inputs; browser PKCE flows
+        // expose the remote-callback paste box through `ingest_captured_browser_url` instead.
+        needs_manual_input: Some(false),
+    }
 }
 
 #[cfg(test)]
@@ -1493,6 +2143,442 @@ mod tests {
         assert!(!txt.contains("  line2"));
         assert!(txt.contains("MULTI: \"flat\"\n\nSINGLE: \"new\"\n\nDUP: \"deduped\"\nKEEP: \"ok\""));
         assert_eq!(txt.matches("DUP:").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goose_catalog_and_prepare_login_support_all_subscription_oauth_providers() {
+        let dir = std::env::temp_dir().join(format!("yi-goose-prep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_sec = dir.join("secrets.yaml");
+        let cat = goose_catalog();
+        for (pid, expected_kind, method_id) in [
+            ("chatgpt_codex", "oauth", "oauth"),
+            ("github_copilot", "device", "device"),
+            ("kimi_code", "device", "device"),
+            ("xai_oauth", "oauth", "oauth"),
+            ("gemini_oauth", "oauth", "oauth"),
+            ("databricks", "oauth", "oauth"),
+        ] {
+            let e = cat
+                .iter()
+                .find(|c| c.id == pid)
+                .unwrap_or_else(|| panic!("missing catalog entry {pid}"));
+            assert!(
+                e.methods
+                    .iter()
+                    .any(|m| m.id == method_id && m.kind == expected_kind),
+                "expected {expected_kind}/{method_id} on {pid}"
+            );
+            let mut ans = BTreeMap::new();
+            if pid == "databricks" {
+                // Missing required host must fail cleanly.
+                assert!(prepare_login_with_sources(pid, method_id, &ans, &empty_sec, None).is_err());
+                ans.insert("host".into(), "https://adb-123.azuredatabricks.net".into());
+                // Existing DATABRICKS_TOKEN in host env or secrets.yaml must block OAuth start
+                // so Goose cannot silently skip OAuth and reuse the PAT.
+                let env_err = prepare_login_with_sources(
+                    pid,
+                    method_id,
+                    &ans,
+                    &empty_sec,
+                    Some("dapi-host-pat"),
+                )
+                .err()
+                .expect("host DATABRICKS_TOKEN must fail fast");
+                assert_eq!(
+                    env_err
+                        .downcast_ref::<AppError>()
+                        .and_then(|e| e.detail.as_ref())
+                        .map(|d| d.key.as_str()),
+                    Some("account.databricksTokenConflict")
+                );
+                let pat_sec = dir.join("pat-secrets.yaml");
+                std::fs::write(&pat_sec, "DATABRICKS_TOKEN: \"dapi-file-pat\"\n").unwrap();
+                let file_err = prepare_login_with_sources(pid, method_id, &ans, &pat_sec, None)
+                    .err()
+                    .expect("secrets.yaml DATABRICKS_TOKEN must fail fast");
+                assert_eq!(
+                    file_err
+                        .downcast_ref::<AppError>()
+                        .and_then(|e| e.detail.as_ref())
+                        .map(|d| d.key.as_str()),
+                    Some("account.databricksTokenConflict")
+                );
+            }
+            let launch =
+                prepare_login_with_sources(pid, method_id, &ans, &empty_sec, None).unwrap();
+            assert_eq!(launch.args, vec!["configure"]);
+            assert!(launch.capture_browser_url);
+            assert!(launch.pty_responder.is_some());
+            assert!(launch.auto_answers.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn feed_responder(
+        resp: &mut (dyn FnMut(&str, &str) -> Option<LoginPtyReply> + Send),
+        lines: &[&str],
+    ) -> Vec<LoginPtyReply> {
+        let mut out = Vec::new();
+        for l in lines {
+            let clean = l.trim();
+            let low = clean.to_ascii_lowercase();
+            if let Some(reply) = resp(clean, &low) {
+                out.push(reply);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn goose_responder_drives_fresh_install_existing_provider_and_active_target() {
+        let dir = std::env::temp_dir().join(format!("yi-goose-resp1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_sec = dir.join("secrets.yaml");
+
+        // 1. Fresh install: sends raw "n" (NO trailing '\r') on telemetry so OpenRouter Login is
+        //    not accidentally accepted, selects Manual Configuration, steps dynamically from row 7
+        //    (Anthropic) down 2 rows to Search all providers, searches, and confirms.
+        let mut launch = prepare_login_with_sources(
+            "chatgpt_codex",
+            "oauth",
+            &BTreeMap::new(),
+            &empty_sec,
+            None,
+        )
+        .unwrap();
+        let mut resp = launch.pty_responder.take().unwrap();
+        let replies = feed_responder(
+            resp.as_mut(),
+            &[
+                "◆  Would you like to help improve goose by sharing anonymous usage data?",
+                "│  ● Yes / ○ No",
+                "◇  Would you like to help improve goose by sharing anonymous usage data?",
+                "◆  How would you like to set up your provider?",
+                "│  ● OpenRouter Login (Recommended)",
+                "◆  How would you like to set up your provider?", // redraw must be ignored
+                "◇  How would you like to set up your provider?",
+                "◆  Which model provider should we use?",
+                "│  ○ AI/ML API",
+                "│  ○ AIHubMix",
+                "│  ○ AIgateway",
+                "│  ○ Alibaba (Qwen)",
+                "│  ○ Amazon Bedrock",
+                "│  ○ Amazon SageMaker TGI",
+                "│  ○ Amp",
+                "│  ● Anthropic (Claude models)",
+                "│  ○ Azure OpenAI",
+                "│  ○ Search all providers...",
+                "◆  Search model providers",
+                "◆  Search model providers", // keystroke echo redraws
+                "◇  Search model providers",
+                "◆  Which model provider should we use?",
+                "│  ● ChatGPT Codex (Use your ChatGPT Plus/Pro subscription)",
+                "│  ○ Amp",
+            ],
+        );
+        assert_eq!(
+            replies,
+            vec![
+                LoginPtyReply::Raw("n".into()),
+                LoginPtyReply::Raw("\x1b[B\x1b[B\r".into()),
+                LoginPtyReply::Raw("\x1b[B\x1b[B\r".into()),
+                LoginPtyReply::Line("ChatGPT Codex".into()),
+                LoginPtyReply::Raw("\r".into()),
+            ]
+        );
+
+        // 2. When the target provider is already active on screen 1, select immediately and
+        //    suppress the subsequent `Search all providers...` row completely.
+        let mut launch2 = prepare_login_with_sources(
+            "chatgpt_codex",
+            "oauth",
+            &BTreeMap::new(),
+            &empty_sec,
+            None,
+        )
+        .unwrap();
+        let mut resp2 = launch2.pty_responder.take().unwrap();
+        let replies2 = feed_responder(
+            resp2.as_mut(),
+            &[
+                "◆  What would you like to configure?",
+                "│  ● Configure Providers",
+                "◇  What would you like to configure?",
+                "◆  Which model provider should we use?",
+                "│  ● ChatGPT Codex (Use your ChatGPT Plus/Pro subscription)",
+                "│  ○ Anthropic",
+                "│  ○ Search all providers...",
+            ],
+        );
+        assert_eq!(
+            replies2,
+            vec![
+                LoginPtyReply::Raw("\r".into()),
+                LoginPtyReply::Raw("\r".into()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goose_responder_handles_databricks_relogin_spinner_prefix_and_model_picker_shapes() {
+        let dir = std::env::temp_dir().join(format!("yi-goose-resp2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_sec = dir.join("secrets.yaml");
+
+        // 1. Databricks OAuth re-login (existing HOST, no PAT), followed by >20 models
+        //    (`Filtering models` + spinner-prefixed `Start a new search...`) + thinking effort.
+        let mut ans = BTreeMap::new();
+        ans.insert("host".into(), "https://new.azuredatabricks.net".into());
+        let mut launch =
+            prepare_login_with_sources("databricks", "oauth", &ans, &empty_sec, None).unwrap();
+        let mut resp = launch.pty_responder.take().unwrap();
+        let replies = feed_responder(
+            resp.as_mut(),
+            &[
+                "◆  What would you like to configure?",
+                "◇  What would you like to configure?",
+                "◆  Which model provider should we use?",
+                "│  ● Databricks (Models on Databricks AI Gateway)",
+                "│  ○ Search all providers...",
+                "●  DATABRICKS_HOST is already configured",
+                "◆  Would you like to update this value?",
+                "◇  Would you like to update this value?",
+                "◆  Enter new value for DATABRICKS_HOST",
+                "◆  Enter new value for DATABRICKS_HOST", // character redraw must not resend
+                "◇  Enter new value for DATABRICKS_HOST",
+                "◆  Would you like to set DATABRICKS_TOKEN?",
+                "◇  Would you like to set DATABRICKS_TOKEN?",
+                "◆  Would you like to configure advanced settings?",
+                "◇  Would you like to configure advanced settings?",
+                "◆  Filtering models, press Enter to search",
+                "◇  Filtering models, press Enter to search",
+                "◒  Attempting to fetch supported models... ◆  Enter a model from that provider:",
+                "│  ● Start a new search...",
+                "│  ○ databricks-claude-sonnet-4",
+                "◒  Checking configuration... ◆  Select thinking effort:",
+            ],
+        );
+        assert_eq!(
+            replies,
+            vec![
+                LoginPtyReply::Raw("\r".into()),
+                LoginPtyReply::Raw("\r".into()),
+                LoginPtyReply::Raw("y".into()),
+                LoginPtyReply::Line("https://new.azuredatabricks.net".into()),
+                LoginPtyReply::Raw("n".into()),
+                LoginPtyReply::Raw("n".into()),
+                LoginPtyReply::Raw("\r".into()),
+                LoginPtyReply::Raw("\x1b[B\r".into()),
+                LoginPtyReply::Raw("\r".into()),
+            ]
+        );
+
+        // 2. Single-model / <=20-model provider with inline spinner prefix before `◆ Select a model:`
+        //    highlights a real model directly -> must match `◆ Select a model:` and confirm row 0
+        //    with `\r` instead of hanging or stepping onto `Enter a model not listed...`.
+        let mut launch_small =
+            prepare_login_with_sources("kimi_code", "device", &BTreeMap::new(), &empty_sec, None)
+                .unwrap();
+        let mut resp_small = launch_small.pty_responder.take().unwrap();
+        let replies_small = feed_responder(
+            resp_small.as_mut(),
+            &[
+                "◆  Which model provider should we use?",
+                "│  ● Kimi Code (Kimi Code AI models)",
+                "◒  Attempting to fetch supported models... ◇  Model fetch complete │ ◐  Attempting to fetch supported models... ◆  Select a model:",
+                "│  ● kimi-for-coding",
+                "│  ○ Enter a model not listed...",
+            ],
+        );
+        assert_eq!(
+            replies_small,
+            vec![
+                LoginPtyReply::Raw("\r".into()),
+                LoginPtyReply::Raw("\r".into()),
+            ]
+        );
+
+        // 3. Defense-in-depth: if an OS-keyring DATABRICKS_TOKEN surfaces during configure,
+        //    responder aborts with Ctrl-C instead of replying `n` (which would skip OAuth),
+        //    and inspect_login_line records a clear conflict message not overwritten by `■`.
+        let mut launch_kr =
+            prepare_login_with_sources("databricks", "oauth", &ans, &empty_sec, None).unwrap();
+        let mut resp_kr = launch_kr.pty_responder.take().unwrap();
+        let replies_kr = feed_responder(
+            resp_kr.as_mut(),
+            &[
+                "◆  Which model provider should we use?",
+                "│  ● Databricks (Models on Databricks AI Gateway)",
+                "●  DATABRICKS_TOKEN is already configured",
+                "◆  Would you like to update this value?",
+            ],
+        );
+        assert_eq!(
+            replies_kr,
+            vec![
+                LoginPtyReply::Raw("\r".into()),
+                LoginPtyReply::Raw("\x03".into()),
+            ]
+        );
+        let act = inspect_login_line(
+            "●  DATABRICKS_TOKEN is already configured",
+            "●  databricks_token is already configured",
+            false,
+        );
+        assert!(act
+            .input_error
+            .as_deref()
+            .is_some_and(|m| m.contains("DATABRICKS_TOKEN")));
+        let act_cancel = inspect_login_line(
+            "■  Would you like to update this value?",
+            "■  would you like to update this value?",
+            false,
+        );
+        assert!(act_cancel.input_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_api_keys_do_not_hide_oauth_and_cancelled_databricks_is_not_connected() {
+        let dir = std::env::temp_dir().join(format!("yi-goose-oauth-coexist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("kimicode")).unwrap();
+        std::fs::write(
+            dir.join("kimicode").join("token.json"),
+            r#"{"access_token":"kimi-oauth-tok"}"#,
+        )
+        .unwrap();
+        let cfg = dir.join("config.yaml");
+        let sec = dir.join("secrets.yaml");
+        let vault = dir.join("credentials.json");
+
+        // Save Vault API keys for kimi_code and databricks, plus cancelled Databricks host only.
+        save_key_at(&cfg, &sec, &vault, "kimi_code", "sk-kimi-vault-key", Some("Work Key"), true)
+            .unwrap();
+        save_key_at(&cfg, &sec, &vault, "databricks", "dapi-vault-pat", Some("DB PAT"), true)
+            .unwrap();
+        // Bare DATABRICKS_HOST written before OAuth cancellation (GOOSE_PROVIDER is still kimi_code,
+        // no databricks/oauth cache) must NOT report oauth:databricks as connected.
+        update_flat_yaml_file(
+            &cfg,
+            &[("DATABRICKS_HOST", Some("https://cancelled.azuredatabricks.net"))],
+            false,
+            false,
+        )
+        .unwrap();
+
+        let creds = read_all_credentials(&dir, &sec, &vault).unwrap();
+        assert!(
+            creds.iter().any(|c| c.provider_id == "kimi_code" && c.auth_type == "key"),
+            "vault key for kimi_code must be listed"
+        );
+        assert!(
+            creds.iter().any(|c| c.id == "oauth:kimi_code" && c.auth_type == "oauth"),
+            "vault key must not hide file-backed OAuth credential for kimi_code"
+        );
+        assert!(
+            !creds.iter().any(|c| c.id == "oauth:databricks"),
+            "bare DATABRICKS_HOST from cancelled OAuth must not surface as connected"
+        );
+
+        // Removing oauth:kimi_code must preserve the active Vault API key in secrets.yaml.
+        remove_credential_at(&dir, &sec, &vault, "kimi_code", "oauth:kimi_code").unwrap();
+        assert_eq!(
+            read_yaml_file(&sec).get("KIMI_CODE_TOKEN").map(String::as_str),
+            Some("sk-kimi-vault-key")
+        );
+
+        // Once a real Databricks OAuth cache file exists, oauth:databricks surfaces alongside the Vault PAT.
+        std::fs::create_dir_all(dir.join("databricks").join("oauth")).unwrap();
+        std::fs::write(
+            dir.join("databricks").join("oauth").join("token.json"),
+            r#"{"access_token":"db-oauth-tok"}"#,
+        )
+        .unwrap();
+        let creds_after = read_all_credentials(&dir, &sec, &vault).unwrap();
+        assert!(creds_after.iter().any(|c| c.id == "oauth:databricks" && c.auth_type == "oauth"));
+        assert!(creds_after
+            .iter()
+            .any(|c| c.provider_id == "databricks" && c.auth_type == "key"));
+
+        // Copilot OAuth token in secrets.yaml also surfaces alongside a distinct Vault PAT.
+        save_key_at(
+            &cfg,
+            &sec,
+            &vault,
+            "github_copilot",
+            "ghp_vault_pat_token_1234",
+            Some("Copilot PAT"),
+            true,
+        )
+        .unwrap();
+        update_flat_yaml_file(
+            &sec,
+            &[("GITHUB_COPILOT_TOKEN", Some("gho_oauth_device_token_5678"))],
+            true,
+            true,
+        )
+        .unwrap();
+        let creds_cop = read_all_credentials(&dir, &sec, &vault).unwrap();
+        assert!(creds_cop
+            .iter()
+            .any(|c| c.id == "secrets:github_copilot" && c.auth_type == "oauth"));
+        assert!(creds_cop
+            .iter()
+            .any(|c| c.provider_id == "github_copilot" && c.auth_type == "key"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn surfaces_and_removes_all_goose_file_backed_oauth_tokens_and_databricks_host() {
+        let dir = std::env::temp_dir().join(format!("yi-goose-oauth-all-{}", uuid::Uuid::new_v4()));
+        for (sub, fname, content) in [
+            ("gemini_oauth", "tokens.json", r#"{"access_token":"gem-tok","email":"dev@example.com"}"#),
+            ("xai_oauth", "tokens.json", r#"{"access_token":"xai-tok"}"#),
+            ("kimicode", "token.json", r#"{"access_token":"kimi-tok"}"#),
+        ] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            std::fs::write(dir.join(sub).join(fname), content).unwrap();
+        }
+        // Goose 1.63 writes `active_provider: databricks` (migrating away from `GOOSE_PROVIDER`).
+        std::fs::write(
+            dir.join("config.yaml"),
+            "active_provider: databricks\nDATABRICKS_HOST: https://adb-123.azuredatabricks.net\n",
+        )
+        .unwrap();
+        let sec = dir.join("secrets.yaml");
+        let vault = dir.join("credentials.json");
+
+        let parsed_cfg = read_yaml_file(&dir.join("config.yaml"));
+        assert_eq!(config_active_provider(&parsed_cfg), Some("databricks"));
+
+        let creds = read_all_credentials(&dir, &sec, &vault).unwrap();
+        assert!(creds.iter().any(|c| c.id == "oauth:gemini_oauth" && c.label == "dev@example.com"));
+        assert!(creds.iter().any(|c| c.id == "oauth:xai_oauth" && c.auth_type == "oauth"));
+        assert!(creds.iter().any(|c| c.id == "oauth:kimi_code" && c.auth_type == "oauth"));
+        assert!(creds
+            .iter()
+            .any(|c| c.id == "oauth:databricks" && c.label == "https://adb-123.azuredatabricks.net"));
+
+        for (pid, cid) in [
+            ("gemini_oauth", "oauth:gemini_oauth"),
+            ("xai_oauth", "oauth:xai_oauth"),
+            ("kimi_code", "oauth:kimi_code"),
+            ("databricks", "oauth:databricks"),
+        ] {
+            remove_credential_at(&dir, &sec, &vault, pid, cid).unwrap();
+        }
+        assert!(read_all_credentials(&dir, &sec, &vault).unwrap().is_empty());
+        let after_cfg = read_yaml_file(&dir.join("config.yaml"));
+        assert!(
+            after_cfg.get("active_provider").is_none(),
+            "removing oauth:databricks must clear active_provider: databricks"
+        );
+        assert!(after_cfg.get("DATABRICKS_HOST").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -84,10 +84,14 @@ fn handle_error(
     err: &Value,
     dialect: &mut dyn AcpDialect,
 ) -> Result<Vec<Value>, String> {
+    fn non_empty(v: &Value) -> Option<&str> {
+        v.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
     let mut out = vec![];
-    let msg = err["data"]["message"]
-        .as_str()
-        .or(err["message"].as_str())
+    let msg = non_empty(&err["data"]["details"])
+        .or_else(|| non_empty(&err["data"]["message"]))
+        .or_else(|| non_empty(&err["data"]))
+        .or_else(|| non_empty(&err["message"]))
         .unwrap_or("ACP error")
         .to_string();
     if matches!(kind, Pending::Load) {

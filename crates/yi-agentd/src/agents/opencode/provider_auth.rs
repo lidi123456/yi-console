@@ -517,7 +517,7 @@ pub(crate) fn prepare_login(
     }
     Ok(ProviderLoginLaunch {
         args,
-        auto_answers: Vec::new(),
+        ..Default::default()
     })
 }
 

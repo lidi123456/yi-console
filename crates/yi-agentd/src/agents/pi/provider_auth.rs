@@ -654,6 +654,7 @@ pub(crate) fn prepare_login(
             "--no-browser".into(),
         ],
         auto_answers,
+        ..Default::default()
     })
 }
 

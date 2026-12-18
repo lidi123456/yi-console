@@ -120,6 +120,7 @@ pub(crate) fn rpc_error_message(v: &Value) -> Option<String> {
     let e = v.get("error")?;
     non_empty(&e["data"]["details"])
         .or_else(|| non_empty(&e["data"]["message"]))
+        .or_else(|| non_empty(&e["data"]))
         .or_else(|| non_empty(&e["message"]))
         .map(str::to_string)
         .or_else(|| Some(e.to_string()))
@@ -1785,5 +1786,36 @@ mod tests {
             p4.on_message(&json!({"jsonrpc": "2.0", "id": 4, "result": {}})),
             Step::Done
         ));
+    }
+
+    #[test]
+    fn rpc_error_message_unwraps_string_and_structured_error_data() {
+        assert_eq!(
+            rpc_error_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "error": {
+                    "code": -32603,
+                    "message": "Internal error",
+                    "data": "Failed to resolve provider and model: Configuration value not found: PROVIDER_KEY"
+                }
+            }))
+            .as_deref(),
+            Some("Failed to resolve provider and model: Configuration value not found: PROVIDER_KEY")
+        );
+        assert_eq!(
+            rpc_error_message(&json!({
+                "error": {"code": -32603, "message": "Internal error", "data": "   "}
+            }))
+            .as_deref(),
+            Some("Internal error")
+        );
+        assert_eq!(
+            rpc_error_message(&json!({
+                "error": {"code": -32603, "message": "Internal error", "data": {"details": "Detailed cause"}}
+            }))
+            .as_deref(),
+            Some("Detailed cause")
+        );
     }
 }

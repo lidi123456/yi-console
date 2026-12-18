@@ -276,6 +276,7 @@
   "providerOauthDesc": "Open authorization link in your browser; paste the authorization code or redirect URL if prompted",
   "providerFieldEnterpriseUrl": "GitHub Enterprise domain (optional, blank for github.com)",
   "providerFieldInstanceUrl": "GitLab instance URL (optional, default https://gitlab.com)",
+  "providerFieldWorkspaceHost": "Workspace host URL (required)",
   "providerKeySection": "Connect {{provider}} with API Key",
   "providerLabelOptional": "Display label (optional)",
   "providerLabelPlaceholder": "e.g. {{provider}} Work",

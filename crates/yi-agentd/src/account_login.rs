@@ -10,6 +10,7 @@
 use crate::accounts::{AccountManager, LoginTransport};
 use crate::agents::{AgentRegistry, AiAgent};
 use crate::keyring::KeyringEntry;
+use crate::provider_auth::{LoginPtyReply, LoginPtyResponder};
 use anyhow::{bail, Result};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use regex::Regex;
@@ -41,7 +42,7 @@ pub type AccountsChangedFn = Arc<dyn Fn(&AgentId, Option<String>, bool) + Send +
 
 struct RunningHandles {
     cancel_fn: Option<Box<dyn FnOnce() + Send>>,
-    stdin_tx: Option<mpsc::Sender<String>>,
+    stdin_tx: Option<mpsc::Sender<LoginPtyReply>>,
     pty_master: Option<Box<dyn MasterPty + Send>>,
 }
 
@@ -61,10 +62,15 @@ struct LoginJob {
     spawned: Arc<Mutex<Vec<u32>>>,
     /// One-shot automatic PTY prompt answers `(lowercase substring needle, answer line)`.
     auto_answers: Mutex<Vec<(String, String)>>,
+    /// Optional stateful PTY line responder (takes precedence over `auto_answers` when set).
+    pty_responder: Mutex<Option<LoginPtyResponder>>,
     /// Non-empty automatic PTY replies already sent, so their echo is skipped during URL extraction.
     auto_sent_echoes: Mutex<Vec<String>>,
     /// Non-empty sensitive user inputs submitted via `send_input` (e.g. OAuth `code#state`), withheld from output logs.
     submitted_inputs: Mutex<Vec<String>>,
+    /// Authorized local loopback OAuth callback `(port, path)` extracted from a captured browser auth URL.
+    /// When set, `send_input` validates and relays a pasted `http://localhost:<port><path>?...` callback locally.
+    loopback_callback: Mutex<Option<(u16, String)>>,
     state: Mutex<AccountLoginUpdate>,
     handles: Mutex<RunningHandles>,
 }
@@ -206,8 +212,10 @@ impl LoginManager {
             keyring_backup: Mutex::new(None),
             spawned: Arc::new(Mutex::new(Vec::new())),
             auto_answers: Mutex::new(Vec::new()),
+            pty_responder: Mutex::new(None),
             auto_sent_echoes: Mutex::new(Vec::new()),
             submitted_inputs: Mutex::new(Vec::new()),
+            loopback_callback: Mutex::new(None),
             state: Mutex::new(init_state.clone()),
             handles: Mutex::new(RunningHandles {
                 cancel_fn: None,
@@ -350,8 +358,10 @@ impl LoginManager {
             keyring_backup: Mutex::new(None),
             spawned: Arc::new(Mutex::new(Vec::new())),
             auto_answers: Mutex::new(launch.auto_answers),
+            pty_responder: Mutex::new(launch.pty_responder),
             auto_sent_echoes: Mutex::new(Vec::new()),
             submitted_inputs: Mutex::new(Vec::new()),
+            loopback_callback: Mutex::new(None),
             state: Mutex::new(init_state.clone()),
             handles: Mutex::new(RunningHandles {
                 cancel_fn: None,
@@ -383,22 +393,41 @@ impl LoginManager {
 
         let mgr = self.clone();
         let args = launch.args;
+        let env_set = launch.env_set;
+        let capture_browser_url = launch.capture_browser_url;
         std::thread::spawn(move || {
-            mgr.run_provider_job(job, program, args, emit, on_changed);
+            mgr.run_provider_job(
+                job,
+                program,
+                args,
+                env_set,
+                capture_browser_url,
+                emit,
+                on_changed,
+            );
         });
 
         Ok(init_state)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_provider_job(
         &self,
         job: Arc<LoginJob>,
         program: PathBuf,
         args: Vec<String>,
+        mut env_set: Vec<(String, String)>,
+        capture_browser_url: bool,
         emit: LoginEmitFn,
         on_changed: AccountsChangedFn,
     ) {
-        let res = self.run_pty(&job, &program, &args, &[], &[], &emit);
+        let _browser_guard = if capture_browser_url {
+            start_browser_url_capture(&job, &mut env_set, &emit)
+        } else {
+            None
+        };
+        let res = self.run_pty(&job, &program, &args, &env_set, &[], &emit);
+        drop(_browser_guard);
         match res {
             Ok(()) => {
                 let updated = {
@@ -456,6 +485,72 @@ impl LoginManager {
                 )
                 .param("jobId", job_id)
             })?;
+        // Record submitted sensitive text before any handling so secrets are never logged.
+        let trimmed = input.trim();
+        if !trimmed.is_empty() {
+            job.submitted_inputs
+                .lock()
+                .unwrap()
+                .push(trimmed.to_string());
+        }
+
+        // If this login job captured a localhost OAuth callback target from a browser auth URL,
+        // validate and relay the pasted loopback redirect URL directly to the local listener instead
+        // of writing it into PTY stdin.
+        let relay_target = job.loopback_callback.lock().unwrap().clone();
+        if let Some((expected_port, expected_path)) = relay_target {
+            if !job.state.lock().unwrap().running {
+                bail!(AppError::disconnected(
+                    "account.loginInputClosed",
+                    "Login process has already ended",
+                ));
+            }
+            let Some(relay_url) =
+                parse_loopback_relay_target(trimmed, expected_port, &expected_path)
+            else {
+                let updated = {
+                    let mut st = job.state.lock().unwrap();
+                    st.needs_input = true;
+                    st.input_error = Some(format!(
+                        "Expected a localhost callback URL (http://localhost:{expected_port}{expected_path}?...)"
+                    ));
+                    st.clone()
+                };
+                emit(updated.clone());
+                return Ok(updated);
+            };
+            let (prev_prompt, updated) = {
+                let mut st = job.state.lock().unwrap();
+                let prev = st.prompt.clone();
+                st.needs_input = false;
+                st.prompt = None;
+                st.input_error = None;
+                (prev, st.clone())
+            };
+            emit(updated.clone());
+            let j_relay = job.clone();
+            let e_relay = emit.clone();
+            std::thread::spawn(move || {
+                if let Err(err_msg) = relay_loopback_callback(&relay_url) {
+                    let maybe_upd = {
+                        let mut st = j_relay.state.lock().unwrap();
+                        if st.running {
+                            st.needs_input = true;
+                            st.prompt = prev_prompt;
+                            st.input_error = Some(err_msg);
+                            Some(st.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(u) = maybe_upd {
+                        e_relay(u);
+                    }
+                }
+            });
+            return Ok(updated);
+        }
+
         let tx = job
             .handles
             .lock()
@@ -469,15 +564,6 @@ impl LoginManager {
                     "This login job does not accept text input or is already closed",
                 )
             })?;
-        // Record submitted sensitive text before writing to PTY so echoed codes (e.g. `code#state`)
-        // are never stored in `output` or broadcast over `EV_ACCOUNT_LOGIN`.
-        let trimmed = input.trim();
-        if !trimmed.is_empty() {
-            job.submitted_inputs
-                .lock()
-                .unwrap()
-                .push(trimmed.to_string());
-        }
         // Clear `needs_input` and emit BEFORE writing to PTY so a fast local validation error +
         // re-prompt from `read_stream_chunks` can never be overwritten by this submission update.
         let (prev_needs_input, prev_prompt, prev_input_error, updated) = {
@@ -489,7 +575,7 @@ impl LoginManager {
             (prev.0, prev.1, prev.2, st.clone())
         };
         emit(updated.clone());
-        if tx.send(input.to_string()).is_err() {
+        if tx.send(LoginPtyReply::Line(input.to_string())).is_err() {
             let restored = {
                 let mut st = job.state.lock().unwrap();
                 if st.running {
@@ -813,16 +899,23 @@ impl LoginManager {
         #[cfg(unix)]
         let pid = child.id();
 
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<LoginPtyReply>();
         let stdin = child.stdin.take();
         if let Some(mut sin) = stdin {
             std::thread::spawn(move || {
-                while let Ok(line) = rx.recv() {
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if sin.write_all(trimmed.as_bytes()).is_err()
-                        || sin.write_all(b"\n").is_err()
-                        || sin.flush().is_err()
-                    {
+                while let Ok(reply) = rx.recv() {
+                    let ok = match reply {
+                        LoginPtyReply::Line(line) => {
+                            let trimmed = line.trim_end_matches(['\r', '\n']);
+                            sin.write_all(trimmed.as_bytes()).is_ok()
+                                && sin.write_all(b"\n").is_ok()
+                                && sin.flush().is_ok()
+                        }
+                        LoginPtyReply::Raw(raw) => {
+                            sin.write_all(raw.as_bytes()).is_ok() && sin.flush().is_ok()
+                        }
+                    };
+                    if !ok {
                         break;
                     }
                 }
@@ -965,15 +1058,22 @@ impl LoginManager {
         let reader = pair.master.try_clone_reader()?;
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(pair.master.take_writer()?));
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<LoginPtyReply>();
         let w_in = writer.clone();
         std::thread::spawn(move || {
-            while let Ok(line) = rx.recv() {
+            while let Ok(reply) = rx.recv() {
                 let mut w = w_in.lock().unwrap();
-                if w.write_all(line.as_bytes()).is_err()
-                    || w.write_all(b"\r").is_err()
-                    || w.flush().is_err()
-                {
+                let ok = match reply {
+                    LoginPtyReply::Line(line) => {
+                        w.write_all(line.as_bytes()).is_ok()
+                            && w.write_all(b"\r").is_ok()
+                            && w.flush().is_ok()
+                    }
+                    LoginPtyReply::Raw(raw) => {
+                        w.write_all(raw.as_bytes()).is_ok() && w.flush().is_ok()
+                    }
+                };
+                if !ok {
                     break;
                 }
             }
@@ -1121,20 +1221,29 @@ fn ingest_line(job: &LoginJob, raw_line: &str, emit: &LoginEmitFn) {
     }
     let low = clean.to_ascii_lowercase();
 
-    // Check one-shot automatic PTY prompt answers outside of job.state lock to avoid lock-ordering hazards.
-    let auto_reply = {
+    // Check stateful PTY responder first, then one-shot automatic PTY prompt answers,
+    // outside of job.state lock to avoid lock-ordering hazards.
+    let auto_reply: Option<LoginPtyReply> = {
+        let mut resp = job.pty_responder.lock().unwrap();
+        resp.as_mut().and_then(|f| f(&clean, &low))
+    }
+    .or_else(|| {
         let mut q = job.auto_answers.lock().unwrap();
         q.iter()
             .position(|(needle, _)| low.contains(needle.as_str()))
-            .map(|idx| q.remove(idx).1)
-    };
+            .map(|idx| LoginPtyReply::Line(q.remove(idx).1))
+    });
     let did_auto_reply = auto_reply.is_some();
     if let Some(reply) = auto_reply {
-        if !reply.trim().is_empty() {
+        let reply_text = match &reply {
+            LoginPtyReply::Line(s) | LoginPtyReply::Raw(s) => s.as_str(),
+        };
+        let trimmed_reply = reply_text.trim();
+        if trimmed_reply.len() >= 4 && !reply_text.contains('\x1b') {
             job.auto_sent_echoes
                 .lock()
                 .unwrap()
-                .push(reply.trim().to_string());
+                .push(trimmed_reply.to_string());
         }
         if let Some(tx) = job.handles.lock().unwrap().stdin_tx.clone() {
             let _ = tx.send(reply);
@@ -1270,12 +1379,26 @@ fn redact_submitted_secrets(line: &str, submitted: &[String]) -> String {
     out
 }
 
+/// Strip ANSI/VT escape sequences while honoring terminal in-line overwrite controls (`\x1b[2K`
+/// erase-entire-line, `\r`, and CSI `[1]G` move-to-column-1) so spinner redraws preceding a real
+/// prompt (e.g. `◒ Fetching...\r\x1b[2K◆ Select a model:`) collapse to the final visible text
+/// instead of concatenating kilobytes of spinner frames into prompt matching or output logs.
 fn strip_ansi(s: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r").unwrap()
+    let after_erase = s.rsplit_once("\x1b[2K").map(|(_, tail)| tail).unwrap_or(s);
+    static OVERWRITE_RE: OnceLock<Regex> = OnceLock::new();
+    let overwrite_re = OVERWRITE_RE.get_or_init(|| Regex::new(r"\r|\x1b\[1?G").unwrap());
+    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    let ansi_re = ANSI_RE.get_or_init(|| {
+        Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap()
     });
-    re.replace_all(s, "").into_owned()
+    let mut last_non_empty = String::new();
+    for seg in overwrite_re.split(after_erase) {
+        let cleaned = ansi_re.replace_all(seg, "");
+        if !cleaned.trim().is_empty() {
+            last_non_empty = cleaned.into_owned();
+        }
+    }
+    last_non_empty
 }
 
 fn extract_url(line: &str) -> Option<String> {
@@ -1401,6 +1524,312 @@ fn extract_device_code(line: &str) -> Option<String> {
     None
 }
 
+fn percent_decode_url_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    out.push(val);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse an HTTP loopback URL (`http://127.0.0.1:<port><path>...` or `http://localhost:<port><path>...`)
+/// returning `(port, path_without_query, path_and_query_without_fragment)`.
+fn split_loopback_http_url(raw: &str) -> Option<(u16, String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.len() > 8192
+    {
+        return None;
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let rest = no_frag
+        .strip_prefix("http://")
+        .or_else(|| {
+            (no_frag.len() >= 7 && no_frag[..7].eq_ignore_ascii_case("http://"))
+                .then(|| &no_frag[7..])
+        })?;
+    let (authority, tail) = match rest.find(['/', '?']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port_str) = authority.rsplit_once(':')?;
+    if !host.eq_ignore_ascii_case("127.0.0.1") && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
+    let path_and_query = if tail.starts_with('/') {
+        tail.to_string()
+    } else {
+        format!("/{tail}")
+    };
+    let path_only = path_and_query
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
+    Some((port, path_only, path_and_query))
+}
+
+/// Extract an authorized `(port, callback_path)` from an OAuth authorization URL's `redirect_uri`
+/// or `callback_url` query parameter when it targets `http://localhost:<port>` / `http://127.0.0.1:<port>`.
+fn extract_loopback_callback(auth_url: &str) -> Option<(u16, String)> {
+    let (_, query) = auth_url.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("redirect_uri") || k.eq_ignore_ascii_case("callback_url") {
+            let decoded = percent_decode_url_component(v);
+            if let Some((port, path_only, _)) = split_loopback_http_url(&decoded) {
+                return Some((port, path_only));
+            }
+        }
+    }
+    None
+}
+
+/// Validate a user-pasted localhost OAuth redirect URL against the exact `(port, path)` extracted
+/// from the running login job's authorization URL, returning a safe `http://127.0.0.1:<port><path?query>`
+/// target for local loopback relay.
+fn parse_loopback_relay_target(
+    pasted: &str,
+    expected_port: u16,
+    expected_path: &str,
+) -> Option<String> {
+    let (port, path_only, path_and_query) = split_loopback_http_url(pasted)?;
+    if port != expected_port || path_only != expected_path {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{port}{path_and_query}"))
+}
+
+/// Relay a validated loopback OAuth callback directly to `127.0.0.1` without honoring
+/// `HTTP_PROXY` / `ALL_PROXY` environment variables (preventing loopback breakage and leaking
+/// plaintext OAuth `code`/`state` to an external proxy). Rejects HTTP >= 400 responses so the UI
+/// re-opens the paste box if the listener rejected a stale or malformed callback.
+fn relay_loopback_callback(relay_url: &str) -> std::result::Result<(), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(std::time::Duration::from_secs(5)))
+        .max_redirects(0)
+        .build()
+        .new_agent();
+    match agent.get(relay_url).call() {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if code >= 400 {
+                Err(format!(
+                    "The local OAuth callback listener rejected the URL (HTTP {code}); retry or restart sign-in."
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(ureq::Error::StatusCode(code)) if code < 400 => Ok(()),
+        Err(ureq::Error::StatusCode(code)) => Err(format!(
+            "The local OAuth callback listener rejected the URL (HTTP {code}); retry or restart sign-in."
+        )),
+        Err(_) => Err(
+            "Could not reach the local OAuth callback listener; retry or restart sign-in."
+                .to_string(),
+        ),
+    }
+}
+
+#[cfg(any(unix, test))]
+fn extract_captured_browser_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        return Some(trimmed.to_string());
+    }
+    extract_url(trimmed)
+}
+
+/// Consume only complete newline-terminated lines from `bytes[seen_bytes..]`, advancing
+/// `seen_bytes` strictly past the last `b'\n'` so a partially written long URL is never
+/// ingested truncated or permanently skipped on the next poll.
+#[cfg(any(unix, test))]
+fn drain_complete_url_lines(bytes: &[u8], seen_bytes: &mut usize) -> Vec<String> {
+    if *seen_bytes >= bytes.len() {
+        return Vec::new();
+    }
+    let slice = &bytes[*seen_bytes..];
+    let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    let complete = &slice[..=last_nl];
+    *seen_bytes += last_nl + 1;
+    String::from_utf8_lossy(complete)
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect()
+}
+
+#[cfg(any(unix, test))]
+fn ingest_captured_browser_url(job: &LoginJob, raw_url: &str, emit: &LoginEmitFn) {
+    let Some(clean_owned) = extract_captured_browser_url(raw_url) else {
+        return;
+    };
+    let clean = clean_owned.as_str();
+    if is_local_url(clean) {
+        return;
+    }
+    let loopback = extract_loopback_callback(clean);
+    if let Some((port, ref path)) = loopback {
+        *job.loopback_callback.lock().unwrap() = Some((port, path.clone()));
+    }
+    let updated = {
+        let mut st = job.state.lock().unwrap();
+        if !st.running {
+            return;
+        }
+        let changed_url = st.url.as_deref() != Some(clean);
+        if changed_url {
+            st.url = Some(clean.to_string());
+        }
+        let mut changed_input = false;
+        if loopback.is_some() && st.code.is_none() && !st.needs_input {
+            st.needs_input = true;
+            st.prompt = Some(
+                "Complete sign-in in your browser; if connecting to a remote host, paste the redirected localhost URL below."
+                    .to_string(),
+            );
+            changed_input = true;
+        }
+        if !changed_url && !changed_input {
+            return;
+        }
+        st.clone()
+    };
+    emit(updated);
+}
+
+#[cfg(unix)]
+struct BrowserUrlCaptureGuard {
+    dir: PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for BrowserUrlCaptureGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn start_browser_url_capture(
+    job: &Arc<LoginJob>,
+    env_set: &mut Vec<(String, String)>,
+    emit: &LoginEmitFn,
+) -> Option<BrowserUrlCaptureGuard> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let tmp_root = crate::paths::ensure_base().ok()?.join("tmp");
+    let mut root_builder = std::fs::DirBuilder::new();
+    root_builder.recursive(true).mode(0o700);
+    root_builder.create(&tmp_root).ok()?;
+    let _ = std::fs::set_permissions(&tmp_root, std::fs::Permissions::from_mode(0o700));
+
+    let dir = tmp_root.join(format!("login-browser-{}", job.staging_id));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut dir_builder = std::fs::DirBuilder::new();
+    dir_builder.mode(0o700);
+    dir_builder.create(&dir).ok()?;
+
+    let url_file = dir.join("urls.txt");
+    let escaped_path = url_file.to_string_lossy().replace('\'', "'\\''");
+    // Emit each argument on its own line so option flags (e.g. `open -g https://...`) never
+    // mask or break extraction of the target OAuth URL.
+    let script =
+        format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{escaped_path}'\n");
+    for name in ["xdg-open", "sensible-browser", "x-www-browser", "open"] {
+        let p = dir.join(name);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&p)
+        {
+            let _ = f.write_all(script.as_bytes());
+        }
+    }
+    let cur_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = if cur_path.is_empty() {
+        dir.display().to_string()
+    } else {
+        format!("{}:{cur_path}", dir.display())
+    };
+    env_set.push(("PATH".into(), new_path));
+    env_set.push(("BROWSER".into(), dir.join("xdg-open").display().to_string()));
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let job_bg = job.clone();
+    let emit_bg = emit.clone();
+    let handle = std::thread::spawn(move || {
+        let mut seen_bytes = 0usize;
+        while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok(bytes) = std::fs::read(&url_file) {
+                for line in drain_complete_url_lines(&bytes, &mut seen_bytes) {
+                    ingest_captured_browser_url(&job_bg, &line, &emit_bg);
+                }
+            }
+            if !job_bg.state.lock().unwrap().running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    });
+    Some(BrowserUrlCaptureGuard {
+        dir,
+        stop,
+        handle: Some(handle),
+    })
+}
+
+#[cfg(not(unix))]
+struct BrowserUrlCaptureGuard;
+
+#[cfg(not(unix))]
+fn start_browser_url_capture(
+    _job: &Arc<LoginJob>,
+    _env_set: &mut Vec<(String, String)>,
+    _emit: &LoginEmitFn,
+) -> Option<BrowserUrlCaptureGuard> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1488,7 +1917,7 @@ mod tests {
         pid: &str,
         mode: &str,
         auto_answers: Vec<(String, String)>,
-        stdin_tx: Option<mpsc::Sender<String>>,
+        stdin_tx: Option<mpsc::Sender<LoginPtyReply>>,
     ) -> LoginJob {
         let agent_ref = reg.builtin(&agent).unwrap().clone();
         let init = AccountLoginUpdate {
@@ -1521,8 +1950,10 @@ mod tests {
             keyring_backup: Mutex::new(None),
             spawned: Arc::new(Mutex::new(Vec::new())),
             auto_answers: Mutex::new(auto_answers),
+            pty_responder: Mutex::new(None),
             auto_sent_echoes: Mutex::new(Vec::new()),
             submitted_inputs: Mutex::new(Vec::new()),
+            loopback_callback: Mutex::new(None),
             state: Mutex::new(init),
             handles: Mutex::new(RunningHandles {
                 cancel_fn: None,
@@ -1725,7 +2156,7 @@ mod tests {
         let mut ent_https = BTreeMap::new();
         ent_https.insert("enterpriseUrl".into(), "https://company.ghe.com/".into());
         let pi_launch = pi_pa.prepare_login("github-copilot", "no-browser", &ent_https).unwrap();
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<LoginPtyReply>();
         let pi_copilot = make_provider_job(
             &reg,
             pi.clone(),
@@ -1739,7 +2170,10 @@ mod tests {
             "GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com):",
             &emit,
         );
-        assert_eq!(rx.try_recv().ok().as_deref(), Some("company.ghe.com"));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(LoginPtyReply::Line("company.ghe.com".into()))
+        );
         ingest_line(
             &pi_copilot,
             "GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com):",
@@ -2003,7 +2437,7 @@ mod tests {
 
         // 7. send_input clears needs_input and emits strictly BEFORE writing to PTY channel.
         let mgr = LoginManager::new(Arc::new(AccountManager::new(reg.clone())), reg.clone());
-        let (in_tx, in_rx) = mpsc::channel::<String>();
+        let (in_tx, in_rx) = mpsc::channel::<LoginPtyReply>();
         let order_job = Arc::new(make_provider_job(
             &reg,
             oc,
@@ -2038,8 +2472,197 @@ mod tests {
             "send_input must emit needs_input=false before sending bytes to PTY"
         );
         assert_eq!(
-            rx_ref.lock().unwrap().try_recv().ok().as_deref(),
-            Some("my-secret-token-12345")
+            rx_ref.lock().unwrap().try_recv().ok(),
+            Some(LoginPtyReply::Line("my-secret-token-12345".into()))
         );
+    }
+
+    #[test]
+    fn browser_url_capture_and_loopback_relay_validate_targets_strictly() {
+        let auth_url = "https://auth.example.com/oauth/authorize?response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&state=xyz";
+        assert_eq!(
+            extract_loopback_callback(auth_url),
+            Some((1455, "/auth/callback".to_string()))
+        );
+        let alt_url = "https://accounts.example.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A39375%2Fcallback&scope=openid";
+        assert_eq!(
+            extract_loopback_callback(alt_url),
+            Some((39375, "/callback".to_string()))
+        );
+        // Device-code URLs without a localhost redirect_uri do not register a loopback relay.
+        assert_eq!(
+            extract_loopback_callback("https://auth.example.com/device?user_code=ABCD-1234"),
+            None
+        );
+
+        // Exact port + path match succeeds and strips fragment while targeting 127.0.0.1.
+        assert_eq!(
+            parse_loopback_relay_target(
+                "http://localhost:1455/auth/callback?code=abc&state=xyz#frag",
+                1455,
+                "/auth/callback"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:1455/auth/callback?code=abc&state=xyz")
+        );
+        // Reject wrong port, wrong path, non-loopback host, and control chars (zero SSRF).
+        assert!(parse_loopback_relay_target("http://localhost:9999/auth/callback?code=a", 1455, "/auth/callback").is_none());
+        assert!(parse_loopback_relay_target("http://localhost:1455/other?code=a", 1455, "/auth/callback").is_none());
+        assert!(parse_loopback_relay_target("http://169.254.169.254:1455/auth/callback", 1455, "/auth/callback").is_none());
+        assert!(parse_loopback_relay_target("http://localhost:1455/auth/callback?code=a\r\nEvil: 1", 1455, "/auth/callback").is_none());
+
+        // Captured browser URL with loopback callback enables optional paste fallback without touching device flows.
+        let reg = test_registry();
+        let emit: LoginEmitFn = Arc::new(|_| {});
+        let job = make_provider_job(&reg, AgentId::builtin("goose"), "chatgpt_codex", "oauth", vec![], None);
+        ingest_captured_browser_url(&job, auth_url, &emit);
+        {
+            let st = job.state.lock().unwrap();
+            assert_eq!(st.url.as_deref(), Some(auth_url));
+            assert!(st.needs_input, "loopback browser OAuth must allow remote callback paste");
+        }
+        assert_eq!(
+            *job.loopback_callback.lock().unwrap(),
+            Some((1455, "/auth/callback".to_string()))
+        );
+
+        // Option flags before a captured URL (e.g. `open -g https://...`) must still extract the URL.
+        let flagged_job = make_provider_job(&reg, AgentId::builtin("goose"), "chatgpt_codex", "oauth", vec![], None);
+        ingest_captured_browser_url(&flagged_job, &format!("-g {auth_url}"), &emit);
+        assert_eq!(flagged_job.state.lock().unwrap().url.as_deref(), Some(auth_url));
+
+        // Partial write without trailing '\n' must not be consumed or skipped; completing it yields the full line.
+        let mut seen = 0usize;
+        let partial = b"https://auth.example.com/oauth/authorize?state=part";
+        assert!(drain_complete_url_lines(partial, &mut seen).is_empty());
+        assert_eq!(seen, 0);
+        let completed = format!("{auth_url}\n-g\nhttps://still-writing");
+        let lines = drain_complete_url_lines(completed.as_bytes(), &mut seen);
+        assert_eq!(lines, vec![auth_url.to_string(), "-g".to_string()]);
+        assert_eq!(seen, auth_url.len() + 1 + 3);
+        let final_buf = format!("{completed}/done\n");
+        let tail = drain_complete_url_lines(final_buf.as_bytes(), &mut seen);
+        assert_eq!(tail, vec!["https://still-writing/done".to_string()]);
+
+        let dev_job = make_provider_job(&reg, AgentId::builtin("goose"), "kimi_code", "device", vec![], None);
+        ingest_captured_browser_url(&dev_job, "https://auth.example.com/device?user_code=BSED-T2VK", &emit);
+        assert!(!dev_job.state.lock().unwrap().needs_input);
+        assert!(dev_job.loopback_callback.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn loopback_relay_accepts_2xx_3xx_and_rejects_4xx_without_proxy() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let serve_once = |status_line: &'static str| -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf);
+                    let resp = format!("{status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            });
+            port
+        };
+
+        let p200 = serve_once("HTTP/1.1 200 OK");
+        assert!(relay_loopback_callback(&format!("http://127.0.0.1:{p200}/callback?code=ok")).is_ok());
+
+        let p302 = serve_once("HTTP/1.1 302 Found\r\nLocation: https://example.com/done");
+        assert!(relay_loopback_callback(&format!("http://127.0.0.1:{p302}/callback?code=ok")).is_ok());
+
+        let p400 = serve_once("HTTP/1.1 400 Bad Request");
+        let err = relay_loopback_callback(&format!("http://127.0.0.1:{p400}/callback?state=stale"))
+            .expect_err("HTTP 400 from local OAuth listener must be treated as relay failure");
+        assert!(err.contains("400"), "unexpected error message: {err}");
+    }
+
+    #[test]
+    fn pty_responder_sends_raw_reply_without_falling_back_to_auto_answers() {
+        let reg = test_registry();
+        let emit: LoginEmitFn = Arc::new(|_| {});
+        let (tx, rx) = mpsc::channel::<LoginPtyReply>();
+        let job = make_provider_job(
+            &reg,
+            AgentId::builtin("goose"),
+            "chatgpt_codex",
+            "oauth",
+            vec![("usage data".into(), "fallback".into())],
+            Some(tx),
+        );
+        *job.pty_responder.lock().unwrap() = Some(Box::new(|clean, low| {
+            (clean.starts_with('◆') && low.contains("usage data"))
+                .then(|| LoginPtyReply::Raw("n".into()))
+        }));
+        ingest_line(&job, "◆  Would you like to share anonymous usage data?", &emit);
+        assert_eq!(rx.try_recv().ok(), Some(LoginPtyReply::Raw("n".into())));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn strip_ansi_honors_inline_spinner_overwrites_and_preserves_normal_lines() {
+        // Real spinner + CSI 2K overwrite followed by a prompt on the same line before `\n`.
+        let spinner_prompt = "\x1b[?25h\x1b[35m◒\x1b[0m  Attempting to fetch supported models...   \r\x1b[2K\x1b[32m◇\x1b[0m  \x1b[32mModel fetch complete\x1b[0m   \x1b[35m◐\x1b[0m  Attempting to fetch supported models...   \r\x1b[2K\x1b[?25l\x1b[36m◆\x1b[0m  Select a model:\r";
+        assert_eq!(strip_ansi(spinner_prompt).trim(), "◆  Select a model:");
+
+        // Pure `\r` and CSI `1G` overwrites without CSI `2K` keep only the last visible frame.
+        assert_eq!(
+            strip_ansi("◒  Fetching...\r◐  Fetching...\r◆  Select a model:\r").trim(),
+            "◆  Select a model:"
+        );
+        assert_eq!(
+            strip_ansi("◒  Fetching...\x1b[1G◆  Select thinking effort:").trim(),
+            "◆  Select thinking effort:"
+        );
+
+        // Erased spinner line collapses to empty so kilobytes of spinner text are never logged.
+        assert_eq!(strip_ansi("◒  Fetching...\r\x1b[2K\r").trim(), "");
+
+        // Normal CRLF lines and CSI K (erase-to-EOL) remain intact.
+        assert_eq!(strip_ansi("\x1b[32mHello\x1b[K\x1b[0m\r"), "Hello");
+
+        // End-to-end check: raw spinner-prefixed prompt flows cleanly into a PTY responder
+        // without polluting `st.output` with spinner frames.
+        let reg = test_registry();
+        let emit: LoginEmitFn = Arc::new(|_| {});
+        let (tx, rx) = mpsc::channel::<LoginPtyReply>();
+        let job = make_provider_job(
+            &reg,
+            AgentId::builtin("goose"),
+            "kimi_code",
+            "device",
+            vec![],
+            Some(tx),
+        );
+        let mut launch = reg
+            .builtin(&AgentId::builtin("goose"))
+            .unwrap()
+            .provider_auth()
+            .unwrap()
+            .prepare_login("kimi_code", "device", &BTreeMap::new())
+            .unwrap();
+        *job.pty_responder.lock().unwrap() = launch.pty_responder.take();
+        for line in [
+            "◆  Which model provider should we use?\r",
+            "│  ● Kimi Code (Kimi Code AI models)\r",
+            spinner_prompt,
+            "│  ● kimi-for-coding \r",
+        ] {
+            ingest_line(&job, line, &emit);
+        }
+        assert_eq!(rx.try_recv().ok(), Some(LoginPtyReply::Raw("\r".into())));
+        assert_eq!(rx.try_recv().ok(), Some(LoginPtyReply::Raw("\r".into())));
+        assert!(rx.try_recv().is_err());
+        let st = job.state.lock().unwrap();
+        assert!(
+            st.output.iter().all(|l| !l.contains("Attempting to fetch")),
+            "erased spinner frames must not leak into output log: {:?}",
+            st.output
+        );
+        assert!(st.output.iter().any(|l| l == "◆  Select a model:"));
     }
 }

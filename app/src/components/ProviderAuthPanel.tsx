@@ -490,6 +490,7 @@ function AddProviderDialog({
   const fieldLabel = (f: ProviderAuthField) => {
     if (f.key === 'enterpriseUrl') return tx('providerFieldEnterpriseUrl');
     if (f.key === 'instanceUrl') return tx('providerFieldInstanceUrl');
+    if (f.key === 'host') return tx('providerFieldWorkspaceHost');
     return f.label;
   };
   const collectAnswers = (m: ProviderAuthMethod): Record<string, string> | undefined => {
@@ -594,11 +595,16 @@ function AddProviderDialog({
                 />
               </label>
             ))}
-            {oauthMethods.map((m, idx) => (
+            {oauthMethods.map((m, idx) => {
+              const missingRequired = (m.fields ?? []).some(
+                (f) => f.required && !(fieldValues[f.key] ?? f.defaultValue ?? '').trim(),
+              );
+              return (
               <button
                 key={m.id}
                 type="button"
                 className={`acc-opt ${idx === 0 ? 'rec' : ''}`}
+                disabled={missingRequired}
                 onClick={() => onStartDevice(effectiveId, effectiveName, m.id, collectAnswers(m))}
               >
                 <span className="acc-opt-ic">
@@ -616,7 +622,8 @@ function AddProviderDialog({
                   </span>
                 </span>
               </button>
-            ))}
+              );
+            })}
           </div>
         )}
 

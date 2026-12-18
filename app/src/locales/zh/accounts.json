@@ -273,6 +273,7 @@
   "providerOauthDesc": "在浏览器打开授权链接；远端服务器或页面给出授权码时，可粘贴回此处完成登录",
   "providerFieldEnterpriseUrl": "GitHub Enterprise 域名（可选，留空默认 github.com）",
   "providerFieldInstanceUrl": "GitLab 实例地址（可选，默认 https://gitlab.com）",
+  "providerFieldWorkspaceHost": "工作区地址（必填）",
   "providerKeySection": "使用 API Key 接入 {{provider}}",
   "providerLabelOptional": "备注名称（可选）",
   "providerLabelPlaceholder": "例如 {{provider}} 个人 / 工作",

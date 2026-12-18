@@ -122,6 +122,7 @@
     "providerInvalidBundle": "OpenCode 凭据 JSON 格式无效（请提供 opencode auth export 导出的数组）",
     "piInvalidAuthBundle": "Pi auth.json 格式无效（需要以供应商 ID 为键、值为 api_key 或 oauth 对象的 JSON 对象）",
     "gooseInvalidAuthBundle": "Goose 凭据包格式无效（需要以供应商 ID 为键、值为 API Key 的 JSON 对象）",
+    "databricksTokenConflict": "请先移除或取消设置 DATABRICKS_TOKEN 再发起 Databricks OAuth 登录，否则 Goose 会直接复用已有 PAT 而跳过授权。",
     "ampNotLoggedIn": "Amp 尚未登录，请先运行 amp login 或配置 AMP_API_KEY",
     "copilotNotLoggedIn": "GitHub Copilot 尚未登录，请先运行 copilot login 或配置 COPILOT_GITHUB_TOKEN",
     "devinAuthFailed": "Devin 鉴权失败：{{cause}}",

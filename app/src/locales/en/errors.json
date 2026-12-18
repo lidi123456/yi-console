@@ -122,6 +122,7 @@
     "providerInvalidBundle": "Invalid OpenCode credentials JSON (expected a JSON array exported by opencode auth export)",
     "piInvalidAuthBundle": "Invalid Pi auth.json format (expected a JSON object mapping provider IDs to api_key or oauth entries)",
     "gooseInvalidAuthBundle": "Invalid Goose credential bundle (expected a JSON object mapping provider IDs to API keys)",
+    "databricksTokenConflict": "Remove or unset DATABRICKS_TOKEN before starting Databricks OAuth sign-in, otherwise Goose will reuse the existing PAT instead of launching OAuth.",
     "ampNotLoggedIn": "Amp is not signed in. Run amp login or configure AMP_API_KEY first.",
     "copilotNotLoggedIn": "GitHub Copilot is not signed in. Run copilot login or configure COPILOT_GITHUB_TOKEN first.",
     "devinAuthFailed": "Devin authentication failed: {{cause}}",

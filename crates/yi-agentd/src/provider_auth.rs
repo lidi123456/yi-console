@@ -25,12 +25,33 @@ pub struct ActiveOAuthToken {
     pub account_id: Option<String>,
 }
 
+/// PTY / stdin response written to a running interactive login CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginPtyReply {
+    /// Write the string followed by a line terminator (`\r` on PTY, `\n` on pipe).
+    Line(String),
+    /// Write exact raw bytes/keystrokes without appending a carriage return or newline
+    /// (needed for single-key TUI confirmation prompts that accept `y`/`n` immediately).
+    Raw(String),
+}
+
+/// Stateful PTY output responder: given `(clean_line, lowercase_line)`, returns an optional reply.
+pub type LoginPtyResponder = Box<dyn FnMut(&str, &str) -> Option<LoginPtyReply> + Send>;
+
 /// CLI launch specification returned by `AgentProviderAuth::prepare_login`.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct ProviderLoginLaunch {
     pub args: Vec<String>,
+    /// Extra environment variables applied to the provider login PTY process.
+    pub env_set: Vec<(String, String)>,
     /// One-shot automatic PTY prompt answers: `(lowercase_needle, answer_line)`.
     pub auto_answers: Vec<(String, String)>,
+    /// Optional stateful PTY line responder (takes precedence over `auto_answers` when set).
+    pub pty_responder: Option<LoginPtyResponder>,
+    /// Intercept browser-open invocations (on Unix via a private `BROWSER`/`xdg-open` shim) so CLIs
+    /// that open a browser without printing the OAuth URL still surface the link in the UI and allow
+    /// pasting a redirected localhost callback URL from a remote machine.
+    pub capture_browser_url: bool,
 }
 
 /// Optional UI/input directives extracted from a provider login CLI output line.
