@@ -54,7 +54,7 @@ describe('frontend AI Agent OCP guards', () => {
       );
       assert.doesNotMatch(
         content,
-        /[=!]==?\s*['"](claude|codex|cursor|kiro|qoder|codebuddy|antigravity|opencode|pi|github-copilot|copilot|kimi|trae|goose|amp|devin)['"]/,
+        /[=!]==?\s*['"](claude|codex|cursor|kiro|qoder|codebuddy|antigravity|opencode|pi|github-copilot|copilot|kimi|trae|goose|amp|devin|grok)['"]/,
         `${rel} must not branch on concrete built-in agent names; drive behavior from AgentCapabilities / AgentInfo`,
       );
     }

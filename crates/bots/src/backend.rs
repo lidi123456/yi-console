@@ -113,6 +113,7 @@ mod tests {
             "opencode",
             "pi",
             "devin",
+            "grok",
         ];
         for (idx, line) in prod.lines().enumerate() {
             let code = line.split("//").next().unwrap_or("").trim();

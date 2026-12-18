@@ -17,6 +17,7 @@ pub mod custom_acp;
 pub mod devin;
 pub mod github_copilot;
 pub mod goose;
+pub mod grok;
 pub mod kimi;
 pub mod kiro;
 pub mod opencode;
@@ -1089,6 +1090,7 @@ impl AgentRegistry {
             Arc::new(goose::GooseAgent::new()),
             Arc::new(amp::AmpAgent::new()),
             Arc::new(devin::DevinAgent::new()),
+            Arc::new(grok::GrokAgent::new()),
         ];
         let mut builtins_by_id = HashMap::with_capacity(builtins_ordered.len());
         for agent in &builtins_ordered {
@@ -2051,6 +2053,7 @@ pub(crate) mod arch_guards {
         "goose",
         "amp",
         "devin",
+        "grok",
     ];
 
     /// Split code text into lowercase alphanumeric word tokens (handling both `snake_case` and

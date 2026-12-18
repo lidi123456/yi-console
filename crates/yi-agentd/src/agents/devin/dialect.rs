@@ -533,7 +533,7 @@ impl AcpDialect for DevinDialect {
         }
     }
 
-    fn unmap_native_mode<'a>(&self, mode_id: &'a str, cur_perm: &str) -> &'a str {
+    fn unmap_native_mode<'a>(&'a self, mode_id: &'a str, cur_perm: &str) -> &'a str {
         match mode_id {
             "accept-edits" => {
                 if cur_perm == "default" {

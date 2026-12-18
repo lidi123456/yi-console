@@ -900,6 +900,7 @@ mod tests {
             "opencode",
             "pi",
             "devin",
+            "grok",
         ] {
             assert!(
                 !words.iter().any(|w| w == forbidden),

@@ -7,7 +7,8 @@ use super::dialect::AcpDialect;
 use super::elicitation::{elicit_title, parse_elicitation, PendingElicit};
 use super::{
     apply_mode_with_dialect, chunk_with_dialect, clean_diff_texts, content_text,
-    fallback_to_new_session, flush_with_dialect, gateway_tool, is_auth_error, is_missing_session,
+    fallback_to_new_session_with_dialect, flush_with_dialect, gateway_tool, is_auth_error,
+    is_missing_session,
     meta_error, meta_tool_name, raw_output_text, Pending, Seg, State,
 };
 use crate::adapters::StartSpec;
@@ -106,10 +107,13 @@ fn handle_error(
         Pending::Resume if !is_auth_error(&msg) => dialect.on_resume_error(st, spec, em, &msg),
         Pending::Load
             if is_missing_session(&msg)
+                || dialect.is_missing_session_error(&msg)
                 || (spec.account_handoff.is_some() && !is_auth_error(&msg)) =>
         {
             let mcp = dialect.filter_mcp_servers(st, spec, em);
-            out.push(fallback_to_new_session(st, spec, em, mcp, false));
+            out.push(fallback_to_new_session_with_dialect(
+                st, spec, em, mcp, false, dialect,
+            ));
             Ok(out)
         }
         Pending::Session | Pending::Load | Pending::Resume
@@ -467,7 +471,9 @@ fn handle_request(
             .as_str()
             .filter(|k| !k.is_empty())
             .or((!known.kind.is_empty()).then_some(known.kind.as_str()));
-        let req_name = meta_tool_name(tc)
+        let req_name = dialect
+            .resolve_tool_name(tc)
+            .or_else(|| meta_tool_name(tc))
             .or(tc["name"].as_str())
             .filter(|n| !n.is_empty() && !matches!(*n, "tool" | "other"))
             .unwrap_or(known.name.as_str());
@@ -740,19 +746,24 @@ pub(super) fn update_with(
             }
             let known = st.tools.contains_key(&id);
             let mut t = st.tools.get(&id).cloned().unwrap_or_default();
-            let before = (t.title.clone(), t.diffs.len(), t.input.clone());
+            let before = (t.name.clone(), t.title.clone(), t.diffs.len(), t.input.clone());
             if let Some(title) = u["title"].as_str() {
                 t.title = title.to_string();
             }
             if let Some(kind) = u["kind"].as_str().filter(|k| !k.is_empty()) {
                 t.kind = kind.to_string();
             }
-            if t.name.is_empty() {
-                t.name = meta_tool_name(u)
+            if t.name.is_empty() || matches!(t.name.as_str(), "tool" | "other") {
+                if let Some(resolved) = dialect
+                    .resolve_tool_name(u)
+                    .or_else(|| meta_tool_name(u))
                     .or(u["name"].as_str())
-                    .or(u["kind"].as_str())
-                    .unwrap_or("tool")
-                    .to_string();
+                    .filter(|n| !n.is_empty())
+                {
+                    t.name = resolved.to_string();
+                } else if t.name.is_empty() {
+                    t.name = u["kind"].as_str().unwrap_or("tool").to_string();
+                }
             }
             if !u["rawInput"].is_null() {
                 t.input = u["rawInput"].clone();
@@ -790,7 +801,7 @@ pub(super) fn update_with(
                     _ => {}
                 }
             }
-            let after = (t.title.clone(), t.diffs.len(), t.input.clone());
+            let after = (t.name.clone(), t.title.clone(), t.diffs.len(), t.input.clone());
             if (u["sessionUpdate"] == "tool_call" && !known) || (!t.done && before != after) {
                 em.event(EventBody::ToolCall {
                     id: id.clone(),

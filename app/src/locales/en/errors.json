@@ -127,6 +127,8 @@
     "copilotNotLoggedIn": "GitHub Copilot is not signed in. Run copilot login or configure COPILOT_GITHUB_TOKEN first.",
     "devinAuthFailed": "Devin authentication failed: {{cause}}",
     "devinNotLoggedIn": "Devin is not signed in. Sign in via Account Manager, run devin auth login --force-manual-token-flow --process-model in-process, or configure WINDSURF_API_KEY.",
+    "grokAuthFailed": "Grok authentication failed: {{cause}}",
+    "grokNotLoggedIn": "Grok is not signed in. Sign in via Account Manager, run grok login --device-auth, or configure XAI_API_KEY.",
     "kimiNotLoggedIn": "Kimi Code is not signed in. Run kimi login or configure KIMI_API_KEY first.",
     "traeInvalidHost": "TRAECLI_HOST must be a valid http:// or https:// URL (for example https://api.example.com)",
     "traeNotLoggedIn": "TRAE is not signed in. Run traecli login or configure TRAECLI_PERSONAL_ACCESS_TOKEN first.",

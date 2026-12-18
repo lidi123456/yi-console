@@ -127,6 +127,8 @@
     "copilotNotLoggedIn": "GitHub Copilot 尚未登录，请先运行 copilot login 或配置 COPILOT_GITHUB_TOKEN",
     "devinAuthFailed": "Devin 鉴权失败：{{cause}}",
     "devinNotLoggedIn": "Devin 尚未登录，请在账号管理中登录、运行 devin auth login --force-manual-token-flow --process-model in-process 或配置 WINDSURF_API_KEY",
+    "grokAuthFailed": "Grok 鉴权失败：{{cause}}",
+    "grokNotLoggedIn": "Grok 尚未登录，请在账号管理中登录、运行 grok login --device-auth 或配置 XAI_API_KEY",
     "kimiNotLoggedIn": "Kimi Code 尚未登录，请先运行 kimi login 或配置 KIMI_API_KEY",
     "traeInvalidHost": "TRAECLI_HOST 必须是有效的 http:// 或 https:// 地址（例如 https://api.example.com）",
     "traeNotLoggedIn": "TRAE 尚未登录，请先运行 traecli login 或配置 TRAECLI_PERSONAL_ACCESS_TOKEN",

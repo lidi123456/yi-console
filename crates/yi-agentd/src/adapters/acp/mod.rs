@@ -923,14 +923,14 @@ pub(super) fn gateway_tool(name: &str, kind: Option<&str>, title: &str, input: &
         .or_else(|| check_server("yi_notes", &|t| matches!(t, "notes_guide" | "notes_call")))
 }
 
-pub(super) fn fallback_to_new_session(
+fn prepare_fallback_new_session(
     st: &mut State,
     spec: &StartSpec,
     em: &Emitter,
-    mcp_servers: Vec<Value>,
     reason_unsupported: bool,
-) -> Value {
+) {
     st.loading = false;
+    st.record_replay = false;
     st.resumed = false;
     // Re-arm system prompt, personal memory L0 snapshot, and conversation digest for the fresh ACP session
     st.system_notice = crate::adapters::acp_system_reminder(spec);
@@ -970,7 +970,29 @@ pub(super) fn fallback_to_new_session(
             msg,
         ));
     }
+}
+
+pub(super) fn fallback_to_new_session(
+    st: &mut State,
+    spec: &StartSpec,
+    em: &Emitter,
+    mcp_servers: Vec<Value>,
+    reason_unsupported: bool,
+) -> Value {
+    prepare_fallback_new_session(st, spec, em, reason_unsupported);
     new_session(st, spec, mcp_servers)
+}
+
+pub(crate) fn fallback_to_new_session_with_dialect<D: AcpDialect + ?Sized>(
+    st: &mut State,
+    spec: &StartSpec,
+    em: &Emitter,
+    mcp_servers: Vec<Value>,
+    reason_unsupported: bool,
+    dialect: &mut D,
+) -> Value {
+    prepare_fallback_new_session(st, spec, em, reason_unsupported);
+    dialect.build_new_session_request(st, spec, mcp_servers)
 }
 
 pub(crate) fn resume_session(st: &mut State, spec: &StartSpec, mcp_servers: Vec<Value>, sid: &str) -> Value {
@@ -1121,6 +1143,11 @@ pub(super) fn raw_output_text(v: &Value, dialect: &dyn AcpDialect) -> String {
         return dialect.format_raw_output_text(t);
     }
     let mut parts = vec![];
+    for k in ["stdout", "stderr"] {
+        if let Some(s) = v[k].as_str().filter(|s| !s.is_empty()) {
+            parts.push(s.to_string());
+        }
+    }
     for item in v["items"].as_array().into_iter().flatten() {
         let j = if item["Json"].is_null() {
             item
@@ -1139,6 +1166,11 @@ pub(super) fn raw_output_text(v: &Value, dialect: &dyn AcpDialect) -> String {
             if let Some(s) = j["exit_status"].as_str() {
                 parts.push(s.to_string());
             }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(s) = v["exit_status"].as_str().filter(|s| !s.is_empty()) {
+            parts.push(s.to_string());
         }
     }
     if parts.is_empty() {

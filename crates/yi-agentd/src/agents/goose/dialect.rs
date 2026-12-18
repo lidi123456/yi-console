@@ -140,7 +140,7 @@ impl AcpDialect for GooseDialect {
         }
     }
 
-    fn unmap_native_mode<'a>(&self, mode_id: &'a str, _cur_perm: &str) -> &'a str {
+    fn unmap_native_mode<'a>(&'a self, mode_id: &'a str, _cur_perm: &str) -> &'a str {
         match mode_id {
             "approve" => "default",
             "smart_approve" => "auto",

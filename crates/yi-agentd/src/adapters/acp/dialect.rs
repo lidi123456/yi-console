@@ -226,7 +226,7 @@ pub trait AcpDialect: Send {
 
     /// Map a server-reported native ACP `currentModeId` back to a canonical Yi Console
     /// permission mode when `st.native_modes == true`.
-    fn unmap_native_mode<'a>(&self, mode_id: &'a str, cur_perm: &str) -> &'a str {
+    fn unmap_native_mode<'a>(&'a self, mode_id: &'a str, cur_perm: &str) -> &'a str {
         match mode_id {
             "accept-edits" => "acceptEdits",
             "auto" => "auto",
@@ -256,8 +256,31 @@ pub trait AcpDialect: Send {
         let mcp = self.filter_mcp_servers(st, spec, em);
         match &spec.resume {
             Some(sid) => load_session(st, spec, mcp, sid),
-            None => new_session(st, spec, mcp),
+            None => self.build_new_session_request(st, spec, mcp),
         }
+    }
+
+    /// Build the `session/new` JSON-RPC request used for fresh sessions and fallback recovery
+    /// after a missing `session/load` or `session/resume`.
+    fn build_new_session_request(
+        &mut self,
+        st: &mut State,
+        spec: &StartSpec,
+        mcp_servers: Vec<Value>,
+    ) -> Value {
+        new_session(st, spec, mcp_servers)
+    }
+
+    /// Whether an ACP `session/load` error message indicates the target session does not exist
+    /// and should fall back to opening a fresh session.
+    fn is_missing_session_error(&self, _msg: &str) -> bool {
+        false
+    }
+
+    /// Extract a dialect-specific tool name from a `tool_call`, `tool_call_update`, or
+    /// `session/request_permission` payload before falling back to generic `_meta.*toolName` / `name` / `kind`.
+    fn resolve_tool_name<'a>(&self, _u: &'a Value) -> Option<&'a str> {
+        None
     }
 
     /// First phase of `AdapterCmd::Interrupt` (before shared queue clear and shared TurnEnd).

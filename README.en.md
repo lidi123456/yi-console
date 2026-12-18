@@ -13,9 +13,9 @@ AI coding tools like Claude Code and Codex live in the terminal. Several session
 Yi Console brings them together:
 
 ### Multi-tool sessions & chat
-- **Many tools, one interface**: Claude Code, Codex, Cursor, Kiro, Qoder, CodeBuddy, Antigravity, OpenCode, Pi, GitHub Copilot, Kimi Code, TRAE, Goose, Amp, Devin, plus plain terminals, standalone file workspaces, and standalone Web Browser sessions.
+- **Many tools, one interface**: Claude Code, Codex, Cursor, Kiro, Qoder, CodeBuddy, Antigravity, OpenCode, Pi, GitHub Copilot, Kimi Code, TRAE, Goose, Amp, Devin, Grok, plus plain terminals, standalone file workspaces, and standalone Web Browser sessions.
 - **Sessions that don't die**: a background service on each machine hosts every session. Close the window, put the computer to sleep, or send the phone app to the background, and the tools keep working; come back and pick up where you left off. Android also includes a dual-process background service for persistent connections and native notifications.
-- **Seamless chat & terminal workflow**: switch any session between the chat view (messages, tool calls, file changes, approval buttons) and the tool's own terminal UI without losing context. Steer active turns mid-flight (Claude Code, Codex, Antigravity, Qoder, CodeBuddy, Kiro, Pi), queue messages durably across daemon restarts, invoke `/<skill>` commands uniformly across tools, render Mermaid diagrams and KaTeX math, and jump around with the prompt outline and history bar.
+- **Seamless chat & terminal workflow**: switch any session between the chat view (messages, tool calls, file changes, approval buttons) and the tool's own terminal UI without losing context. Steer active turns mid-flight (Claude Code, Codex, Antigravity, Qoder, CodeBuddy, Kiro, Pi, Grok), queue messages durably across daemon restarts, invoke `/<skill>` commands uniformly across tools, render Mermaid diagrams and KaTeX math, and jump around with the prompt outline and history bar.
 - **Continue earlier work**: batch-import external CLI history grouped by project (without spawning processes), `@`-reference other sessions, or hand a session over to another AI tool via `yi_console`.
 
 ### Workspace, Git worktrees & AI code review
@@ -62,6 +62,7 @@ Runs on Windows, macOS and Linux desktops, and on Android phones (with a dual-pr
    | OpenCode | Install `opencode` and run `opencode auth login` (or use built-in free models) |
    | Pi | Install `pi` (`@earendil-works/pi-coding-agent`) and run `pi auth login <provider>` or set a provider API key |
    | Devin CLI | Install `devin`, run `devin auth login` or configure `WINDSURF_API_KEY` |
+   | Grok Build | Install `grok` (`@xai-official/grok`), run `grok login --device-auth` or configure `XAI_API_KEY` |
 
    You can also skip the AI tools and use it just as a terminal, file workspace, or browser.
 
@@ -87,7 +88,7 @@ See [Remote access and relay](docs/remote.en.md) for step-by-step instructions.
 ```
   Desktop / mobile app                     Browser (yi-web, for development)
         │
-        ├── local ───────────────── yi-agentd ── Claude Code / Codex / Cursor / Kiro / Qoder / CodeBuddy / Antigravity / OpenCode / Pi / Devin / … / terminal / files / browser
+        ├── local ───────────────── yi-agentd ── Claude Code / Codex / Cursor / Kiro / Qoder / CodeBuddy / Antigravity / OpenCode / Pi / Devin / Grok / … / terminal / files / browser
         ├── SSH ─────────────────── yi-agentd ── …
         └── relay (end-to-end) ──── yi-agentd ── …
 ```
@@ -113,4 +114,4 @@ Issues and pull requests are welcome. See the [development guide](docs/developme
 
 [MIT License](LICENSE)
 
-Claude Code, Codex, Cursor, Kiro, Qoder, CodeBuddy, Antigravity, OpenCode, Pi and Devin are trademarks of their respective owners; Yi Console is not affiliated with these companies. Tool icons in the UI come from [@lobehub/icons](https://github.com/lobehub/lobe-icons) (MIT) and the respective open-source project marks (MIT).
+Claude Code, Codex, Cursor, Kiro, Qoder, CodeBuddy, Antigravity, OpenCode, Pi, Devin and Grok are trademarks of their respective owners; Yi Console is not affiliated with these companies. Tool icons in the UI come from [@lobehub/icons](https://github.com/lobehub/lobe-icons) (MIT) and the respective open-source project marks (MIT).
