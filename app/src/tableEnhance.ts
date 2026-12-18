@@ -250,7 +250,7 @@ function tagNowrapCode(table: HTMLTableElement) {
   }
 }
 
-interface TableMetrics {
+export interface TableMetrics {
   headW: number[];
   maxLineW: number[];
   minTokenW: number[];
@@ -259,6 +259,15 @@ interface TableMetrics {
 
 const MAX_MEASURE_CACHE = 64;
 const measureCache = new Map<string, TableMetrics>();
+const pendingScrollLeft = new WeakMap<HTMLElement, number>();
+const pendingFitRoots = new Map<HTMLElement, boolean>();
+let fitMicrotaskScheduled = false;
+
+/** Remember a `.md-table-scroll` horizontal scroll offset to restore right after its replacement `<table>` is fitted */
+export function preserveTableScrollLeft(scroll: HTMLElement, scrollLeft: number) {
+  if (scrollLeft > 0) pendingScrollLeft.set(scroll, scrollLeft);
+  else pendingScrollLeft.delete(scroll);
+}
 
 function tableMeasureKey(table: HTMLTableElement): string {
   const cs = getComputedStyle(table);
@@ -272,33 +281,31 @@ function tableMeasureKey(table: HTMLTableElement): string {
   return sig;
 }
 
-function getTableMetrics(table: HTMLTableElement, hostRoot: HTMLElement): TableMetrics {
-  const key = tableMeasureKey(table);
-  const hit = measureCache.get(key);
-  if (hit) {
-    // Refresh LRU order
-    measureCache.delete(key);
-    measureCache.set(key, hit);
-    return hit;
-  }
-  const metrics = measureTableColumns(table, hostRoot);
+function cacheTableMetrics(key: string, metrics: TableMetrics) {
   if (measureCache.size >= MAX_MEASURE_CACHE) {
     const oldest = measureCache.keys().next().value;
     if (oldest !== undefined) measureCache.delete(oldest);
   }
   measureCache.set(key, metrics);
-  return metrics;
 }
 
-function applyColWidths(table: HTMLTableElement, widths: number[]) {
+function getCachedTableMetrics(key: string): TableMetrics | undefined {
+  const hit = measureCache.get(key);
+  if (!hit) return undefined;
+  measureCache.delete(key);
+  measureCache.set(key, hit);
+  return hit;
+}
+
+function applyColWidths(table: HTMLTableElement, widths: number[]): boolean {
   const sig = widths.join(',');
-  if (table.dataset.yiWidths === sig) return;
+  if (table.dataset.yiWidths === sig) return false;
   table.dataset.yiWidths = sig;
   table.querySelector('colgroup[data-yi-fit]')?.remove();
   if (!widths.length) {
     table.style.tableLayout = '';
     table.style.width = '';
-    return;
+    return true;
   }
   const colgroup = document.createElement('colgroup');
   colgroup.dataset.yiFit = '1';
@@ -310,94 +317,15 @@ function applyColWidths(table: HTMLTableElement, widths: number[]) {
   table.prepend(colgroup);
   table.style.tableLayout = 'fixed';
   table.style.width = `${widths.reduce((a, b) => a + b, 0)}px`;
+  return true;
 }
 
-/** Measure per-column natural unwrapped width (`maxLineW`), header width (`headW`), unbreakable min width (`minTokenW`), and max single-cell char length (`maxCellChars`) */
-function measureTableColumns(
-  table: HTMLTableElement,
-  hostRoot: HTMLElement,
-): { headW: number[]; maxLineW: number[]; minTokenW: number[]; maxCellChars: number[] } {
-  const rows = Array.from(table.rows);
-  const cols = Math.max(1, ...rows.map((r) => r.cells.length));
-  const headW = new Array<number>(cols).fill(48);
-  const maxLineW = new Array<number>(cols).fill(48);
-  const minTokenW = new Array<number>(cols).fill(48);
-  const maxCellChars = new Array<number>(cols).fill(0);
-
-  for (const r of rows) {
-    for (let j = 0; j < cols; j++) {
-      maxCellChars[j] = Math.max(maxCellChars[j], (r.cells[j]?.textContent ?? '').trim().length);
-    }
-  }
-
-  const probeBox = document.createElement('div');
-  probeBox.className = 'md-table-probe';
-  probeBox.setAttribute('aria-hidden', 'true');
-  const probe = cloneCleanTable(table);
-  probe.classList.add('yi-probe-nowrap');
-  probeBox.append(probe);
-  hostRoot.append(probeBox);
-
-  try {
-    const pRows = Array.from(probe.rows);
-    const hasHead = !!probe.tHead && probe.tHead.rows.length > 0;
-    for (let i = 0; i < pRows.length; i++) {
-      const cells = pRows[i].cells;
-      for (let j = 0; j < cells.length; j++) {
-        const w = Math.ceil(cells[j].getBoundingClientRect().width);
-        if (i === 0 && hasHead) headW[j] = Math.max(headW[j], w);
-        else maxLineW[j] = Math.max(maxLineW[j], w);
-      }
-    }
-    if (!hasHead && pRows[0]) {
-      for (let j = 0; j < pRows[0].cells.length; j++) {
-        headW[j] = maxLineW[j];
-      }
-    }
-
-    probe.classList.remove('yi-probe-nowrap');
-    probe.classList.add('yi-probe-min');
-    // In table-layout: auto without colspan, every cell in column j shares the exact column width, so reading the widest row suffices
-    const fullRow = pRows.find((r) => r.cells.length === cols);
-    if (fullRow) {
-      for (let j = 0; j < cols; j++) {
-        minTokenW[j] = Math.max(minTokenW[j], Math.ceil(fullRow.cells[j].getBoundingClientRect().width));
-      }
-    } else {
-      for (const r of pRows) {
-        for (let j = 0; j < r.cells.length; j++) {
-          minTokenW[j] = Math.max(minTokenW[j], Math.ceil(r.cells[j].getBoundingClientRect().width));
-        }
-      }
-    }
-  } finally {
-    probeBox.remove();
-  }
-
-  for (let j = 0; j < cols; j++) {
-    maxLineW[j] = Math.max(maxLineW[j], headW[j]);
-  }
-  return { headW, maxLineW, minTokenW, maxCellChars };
-}
-
-/** Allocate adaptive column widths so words/short-code never break mid-token and dense tables scroll smoothly instead of crushing columns */
-export function fitTable(table: HTMLTableElement, availW: number, hostRoot: HTMLElement) {
-  if (!table.rows.length || availW <= 40) return;
-  tagNowrapCode(table);
-
-  // Skip fixed colgroup distribution when cells span columns/rows; CSS word-break + scroll wrapper still protects readability
-  if (table.querySelector('[colspan], [rowspan]')) {
-    applyColWidths(table, []);
-    return;
-  }
-
-  const { headW, maxLineW, minTokenW, maxCellChars } = getTableMetrics(table, hostRoot);
+/** Compute adaptive per-column widths from measured table metrics and available container width */
+export function computeColWidths(metrics: TableMetrics, availW: number): number[] {
+  const { headW, maxLineW, minTokenW, maxCellChars } = metrics;
   const cols = maxLineW.length;
   const sumMaxLine = maxLineW.reduce((a, b) => a + b, 0);
-  if (sumMaxLine <= availW) {
-    applyColWidths(table, []);
-    return;
-  }
+  if (sumMaxLine <= availW) return [];
 
   const minFloor = maxLineW.map((maxW, j) => {
     const raw = Math.max(Math.min(headW[j], 135), minTokenW[j], Math.min(maxW, 84));
@@ -428,7 +356,7 @@ export function fitTable(table: HTMLTableElement, availW: number, hostRoot: HTML
       widths = minRead.map((w, j) => Math.round(w + tRatio * (ideal[j] - w)));
     }
     // Keep rounding sum within availW so a 1-2px overflow doesn't spawn an unintended horizontal scrollbar
-    let drift = widths.reduce((a, b) => a + b, 0) - availW;
+    const drift = widths.reduce((a, b) => a + b, 0) - availW;
     if (drift > 0) {
       let widest = 0;
       for (let j = 1; j < cols; j++) {
@@ -438,7 +366,135 @@ export function fitTable(table: HTMLTableElement, availW: number, hostRoot: HTML
     }
   }
 
-  applyColWidths(table, widths);
+  return widths;
+}
+
+interface ProbeJob {
+  key: string;
+  table: HTMLTableElement;
+  hostRoot: HTMLElement;
+  cols: number;
+  headW: number[];
+  maxLineW: number[];
+  minTokenW: number[];
+  maxCellChars: number[];
+  probeBox: HTMLDivElement;
+  probe: HTMLTableElement;
+}
+
+/** Measure multiple uncached tables across one or more roots in at most 2 layout passes total (nowrap + min-token) */
+function measureTableColumnsBatch(
+  requests: readonly { key: string; table: HTMLTableElement; hostRoot: HTMLElement }[],
+): Map<string, TableMetrics> {
+  const results = new Map<string, TableMetrics>();
+  if (!requests.length) return results;
+
+  const jobs: ProbeJob[] = [];
+  for (const req of requests) {
+    const rows = Array.from(req.table.rows);
+    const cols = Math.max(1, ...rows.map((r) => r.cells.length));
+    const headW = new Array<number>(cols).fill(48);
+    const maxLineW = new Array<number>(cols).fill(48);
+    const minTokenW = new Array<number>(cols).fill(48);
+    const maxCellChars = new Array<number>(cols).fill(0);
+    for (const r of rows) {
+      for (let j = 0; j < cols; j++) {
+        maxCellChars[j] = Math.max(maxCellChars[j], (r.cells[j]?.textContent ?? '').trim().length);
+      }
+    }
+    const probeBox = document.createElement('div');
+    probeBox.className = 'md-table-probe';
+    probeBox.setAttribute('aria-hidden', 'true');
+    const probe = cloneCleanTable(req.table);
+    probe.classList.add('yi-probe-nowrap');
+    probeBox.append(probe);
+    req.hostRoot.append(probeBox);
+    jobs.push({ key: req.key, table: req.table, hostRoot: req.hostRoot, cols, headW, maxLineW, minTokenW, maxCellChars, probeBox, probe });
+  }
+
+  try {
+    // Pass 1 (single layout for all probes): natural unwrapped widths
+    for (const job of jobs) {
+      const pRows = Array.from(job.probe.rows);
+      const hasHead = !!job.probe.tHead && job.probe.tHead.rows.length > 0;
+      for (let i = 0; i < pRows.length; i++) {
+        const cells = pRows[i].cells;
+        for (let j = 0; j < cells.length; j++) {
+          const w = Math.ceil(cells[j].getBoundingClientRect().width);
+          if (i === 0 && hasHead) job.headW[j] = Math.max(job.headW[j], w);
+          else job.maxLineW[j] = Math.max(job.maxLineW[j], w);
+        }
+      }
+      if (!hasHead && pRows[0]) {
+        for (let j = 0; j < pRows[0].cells.length; j++) {
+          job.headW[j] = job.maxLineW[j];
+        }
+      }
+    }
+
+    // Switch all probes to min-token mode in one write batch
+    for (const job of jobs) {
+      job.probe.classList.remove('yi-probe-nowrap');
+      job.probe.classList.add('yi-probe-min');
+    }
+
+    // Pass 2 (single layout for all probes): unbreakable minimum column widths
+    for (const job of jobs) {
+      const pRows = Array.from(job.probe.rows);
+      // In table-layout: auto without colspan, every cell in column j shares the exact column width, so reading the widest row suffices
+      const fullRow = pRows.find((r) => r.cells.length === job.cols);
+      if (fullRow) {
+        for (let j = 0; j < job.cols; j++) {
+          job.minTokenW[j] = Math.max(job.minTokenW[j], Math.ceil(fullRow.cells[j].getBoundingClientRect().width));
+        }
+      } else {
+        for (const r of pRows) {
+          for (let j = 0; j < r.cells.length; j++) {
+            job.minTokenW[j] = Math.max(job.minTokenW[j], Math.ceil(r.cells[j].getBoundingClientRect().width));
+          }
+        }
+      }
+    }
+  } finally {
+    for (const job of jobs) job.probeBox.remove();
+  }
+
+  for (const job of jobs) {
+    for (let j = 0; j < job.cols; j++) {
+      job.maxLineW[j] = Math.max(job.maxLineW[j], job.headW[j]);
+    }
+    const metrics: TableMetrics = {
+      headW: job.headW,
+      maxLineW: job.maxLineW,
+      minTokenW: job.minTokenW,
+      maxCellChars: job.maxCellChars,
+    };
+    cacheTableMetrics(job.key, metrics);
+    results.set(job.key, metrics);
+  }
+  return results;
+}
+
+function getTableMetrics(table: HTMLTableElement, hostRoot: HTMLElement): TableMetrics {
+  const key = tableMeasureKey(table);
+  const hit = getCachedTableMetrics(key);
+  if (hit) return hit;
+  return measureTableColumnsBatch([{ key, table, hostRoot }]).get(key)!;
+}
+
+/** Allocate adaptive column widths so words/short-code never break mid-token and dense tables scroll smoothly instead of crushing columns */
+export function fitTable(table: HTMLTableElement, availW: number, hostRoot: HTMLElement) {
+  if (!table.rows.length || availW <= 40) return;
+  tagNowrapCode(table);
+
+  // Skip fixed colgroup distribution when cells span columns/rows; CSS word-break + scroll wrapper still protects readability
+  if (table.querySelector('[colspan], [rowspan]')) {
+    applyColWidths(table, []);
+    return;
+  }
+
+  const metrics = getTableMetrics(table, hostRoot);
+  applyColWidths(table, computeColWidths(metrics, availW));
 }
 
 /** Wrap tables in `.md-table-wrap > .md-table-scroll` with floating Expand + Copy actions and fit column widths */
@@ -471,27 +527,177 @@ export function enhanceTables(root: HTMLElement, copiedUntil?: Map<string, numbe
       const expandBtn = wrap.querySelector<HTMLButtonElement>('.table-expand-btn');
       if (expandBtn) {
         const label = t('expandTable');
-        expandBtn.title = label;
-        expandBtn.setAttribute('aria-label', label);
+        if (expandBtn.title !== label) {
+          expandBtn.title = label;
+          expandBtn.setAttribute('aria-label', label);
+        }
       }
       const copyBtn = wrap.querySelector<HTMLButtonElement>('.table-copy-btn');
       if (copyBtn) {
-        copyBtn.dataset.copyKey = key;
-        setCopyBtnState(copyBtn, (copiedUntil?.get(key) ?? 0) > now);
+        const copied = (copiedUntil?.get(key) ?? 0) > now;
+        const expectedTitle = copied ? t('copied') : t('copyTable');
+        if (
+          copyBtn.dataset.copyKey !== key ||
+          copyBtn.classList.contains('copied') !== copied ||
+          copyBtn.title !== expectedTitle
+        ) {
+          copyBtn.dataset.copyKey = key;
+          setCopyBtnState(copyBtn, copied);
+        }
       }
     }
   }
   if (fit) fitTables(root);
 }
 
+interface FitEntry {
+  root: HTMLElement;
+  wrap: HTMLElement;
+  scroll: HTMLElement;
+  table: HTMLTableElement;
+  container: HTMLElement;
+  spanSkipped: boolean;
+  availW: number;
+  key: string;
+  metrics?: TableMetrics;
+}
+
+/** Batch-fit tables across one or more roots in separated read/write phases to avoid layout thrashing and paint flicker */
+function fitTablesBatch(targets: readonly { root: HTMLElement; onlyUnfitted: boolean }[]): Set<HTMLElement> {
+  const entries: FitEntry[] = [];
+  for (const { root, onlyUnfitted } of targets) {
+    if (!root.isConnected) continue;
+    for (const wrap of Array.from(root.querySelectorAll<HTMLElement>('.md-table-wrap'))) {
+      const scroll = wrap.querySelector<HTMLElement>(':scope > .md-table-scroll');
+      const table = scroll?.querySelector<HTMLTableElement>(':scope > table');
+      if (!scroll || !table || !table.rows.length) continue;
+      if (onlyUnfitted && table.dataset.yiWidths !== undefined) continue;
+      entries.push({
+        root,
+        wrap,
+        scroll,
+        table,
+        container: wrap.parentElement ?? root,
+        spanSkipped: false,
+        availW: 0,
+        key: '',
+      });
+    }
+  }
+  const changedRoots = new Set<HTMLElement>();
+  if (!entries.length) return changedRoots;
+
+  // Phase 1 (write): tag short inline code tokens and clear spans before any layout reads
+  for (const entry of entries) {
+    tagNowrapCode(entry.table);
+    if (entry.table.querySelector('[colspan], [rowspan]')) {
+      entry.spanSkipped = true;
+      if (applyColWidths(entry.table, [])) changedRoots.add(entry.root);
+    }
+  }
+
+  // Phase 2 (read): measure container widths and cache keys in one clean read pass
+  const uncachedByKey = new Map<string, { key: string; table: HTMLTableElement; hostRoot: HTMLElement }>();
+  for (const entry of entries) {
+    if (entry.spanSkipped) continue;
+    const availW = Math.floor(innerContentWidth(entry.container) - 2);
+    if (availW <= 40) continue;
+    entry.availW = availW;
+    const key = tableMeasureKey(entry.table);
+    entry.key = key;
+    const hit = getCachedTableMetrics(key);
+    if (hit) {
+      entry.metrics = hit;
+    } else if (!uncachedByKey.has(key)) {
+      uncachedByKey.set(key, { key, table: entry.table, hostRoot: entry.root });
+    }
+  }
+
+  // Phase 3 (batched probe): at most 2 layout passes total for all uncached tables
+  if (uncachedByKey.size > 0) {
+    const measured = measureTableColumnsBatch(Array.from(uncachedByKey.values()));
+    for (const entry of entries) {
+      if (!entry.metrics && entry.key) {
+        entry.metrics = measured.get(entry.key);
+      }
+    }
+  }
+
+  // Phase 4 (write): apply adaptive colgroup widths and restore preserved scrollLeft offsets
+  for (const entry of entries) {
+    if (!entry.spanSkipped && entry.metrics && entry.availW > 40) {
+      if (applyColWidths(entry.table, computeColWidths(entry.metrics, entry.availW))) {
+        changedRoots.add(entry.root);
+      }
+    }
+    const savedLeft = pendingScrollLeft.get(entry.scroll);
+    if (savedLeft !== undefined) {
+      pendingScrollLeft.delete(entry.scroll);
+      entry.scroll.scrollLeft = savedLeft;
+    }
+  }
+
+  // Phase 5 (read then write): sync left/right horizontal scroll fade hints
+  const scrollStates = entries.map((entry) => {
+    const maxScroll = entry.scroll.scrollWidth - entry.scroll.clientWidth;
+    const left = maxScroll > 2 && entry.scroll.scrollLeft > 2;
+    const right = maxScroll > 2 && entry.scroll.scrollLeft < maxScroll - 2;
+    return { wrap: entry.wrap, left, right };
+  });
+  for (const st of scrollStates) {
+    st.wrap.classList.toggle('has-scroll-left', st.left);
+    st.wrap.classList.toggle('has-scroll-right', st.right);
+  }
+
+  return changedRoots;
+}
+
+/** Schedule batched pre-paint table fitting (runs in a single microtask before paint, or earlier via `flushPendingTableFits`) */
+export function scheduleFitTables(root: HTMLElement, opts?: { onlyUnfitted?: boolean }) {
+  const nextOnly = opts?.onlyUnfitted === true;
+  const prevOnly = pendingFitRoots.get(root);
+  pendingFitRoots.set(root, prevOnly === undefined ? nextOnly : prevOnly && nextOnly);
+  if (fitMicrotaskScheduled) return;
+  fitMicrotaskScheduled = true;
+  queueMicrotask(() => {
+    fitMicrotaskScheduled = false;
+    const changedRoots = drainPendingTableFits();
+    // Notify ancestor scroll containers (e.g. ChatView) before paint when fitting ran outside ChatView's commit
+    for (const r of changedRoots) {
+      if (r.isConnected) r.dispatchEvent(new Event('yi-tables-fitted', { bubbles: true }));
+    }
+  });
+}
+
+/** Remove an unmounting root from the pending pre-paint fit batch */
+export function cancelFitTables(root: HTMLElement) {
+  pendingFitRoots.delete(root);
+}
+
+function drainPendingTableFits(scope?: HTMLElement): Set<HTMLElement> {
+  if (pendingFitRoots.size === 0) return new Set();
+  const batch: { root: HTMLElement; onlyUnfitted: boolean }[] = [];
+  for (const [root, onlyUnfitted] of Array.from(pendingFitRoots.entries())) {
+    if (!root.isConnected) {
+      pendingFitRoots.delete(root);
+      continue;
+    }
+    if (!scope || scope.contains(root)) {
+      pendingFitRoots.delete(root);
+      batch.push({ root, onlyUnfitted });
+    }
+  }
+  if (batch.length === 0) return new Set();
+  return fitTablesBatch(batch);
+}
+
+/** Synchronously drain pending pre-paint table fits (scoped to `scope` when provided so sibling containers keep their own pre-paint `yi-tables-fitted` notifications) */
+export function flushPendingTableFits(scope?: HTMLElement): boolean {
+  return drainPendingTableFits(scope).size > 0;
+}
+
 /** Recompute adaptive widths and scroll hints for every enhanced table in `root` */
 export function fitTables(root: HTMLElement) {
-  for (const wrap of Array.from(root.querySelectorAll<HTMLElement>('.md-table-wrap'))) {
-    const table = wrap.querySelector<HTMLTableElement>('.md-table-scroll > table');
-    if (!table) continue;
-    const container = wrap.parentElement ?? root;
-    const availW = Math.floor(innerContentWidth(container) - 2);
-    fitTable(table, availW, root);
-    syncTableScrollState(wrap);
-  }
+  pendingFitRoots.delete(root);
+  fitTablesBatch([{ root, onlyUnfitted: false }]);
 }

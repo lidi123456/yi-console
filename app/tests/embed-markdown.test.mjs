@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   classifyMediaExt,
   detectExternalHosts,
@@ -11,7 +14,7 @@ import {
   resolveRelativeInsideRoot,
   svgHasScripts,
 } from '../src/embedMarkdown.ts';
-import { reconcileMarkdownWithPortals } from '../src/embedDomReconcile.ts';
+import { reconcileMarkdownBlocks, reconcileMarkdownWithPortals } from '../src/embedDomReconcile.ts';
 import { activateSandbox, deactivateSandbox, setSandboxVisible } from '../src/embedRuntime.ts';
 import {
   isCacheableDiskFile,
@@ -142,6 +145,9 @@ function createMockDom() {
     get firstChild() {
       return this.childNodes[0] ?? null;
     }
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] ?? null;
+    }
     get nextSibling() {
       if (!this.parentNode) return null;
       const idx = this.parentNode.childNodes.indexOf(this);
@@ -220,9 +226,32 @@ function createMockDom() {
       this.tagName = tag.toUpperCase();
       this._attrs = new Map(Object.entries(attrs));
       this.dataset = {};
+      this.scrollLeft = 0;
       for (const [k, v] of Object.entries(attrs)) {
         if (k.startsWith('data-')) this.dataset[k.slice(5)] = v;
       }
+      this.classList = {
+        contains: (name) => (this._attrs.get('class') ?? '').split(/\s+/).includes(name),
+      };
+    }
+    get className() {
+      return this._attrs.get('class') ?? '';
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent ?? '').join('');
+    }
+    matches(sel) {
+      const m = /^\[data-embed="([^"]+)"\]$/.exec(sel);
+      return !!(m && this.getAttribute('data-embed') === m[1]);
+    }
+    querySelector(sel) {
+      if (sel === 'code') {
+        for (const c of this.childNodes) {
+          if (c.nodeType === 1 && c.tagName === 'CODE') return c;
+        }
+        return null;
+      }
+      return this.querySelectorAll(sel)[0] ?? null;
     }
     get attributes() {
       return Array.from(this._attrs.entries(), ([name, value]) => ({ name, value }));
@@ -404,6 +433,140 @@ describe('embedDomReconcile: zero-detach streaming portal preservation', () => {
     assert.equal(target0.getAttribute('class'), 'md-embed-portal', 'portal host class must not be clobbered');
     assert.equal(target0.contains(iframe0), true, 'portal children must remain intact');
   });
+
+  test('reconcileMarkdownBlocks preserves unchanged prefix blocks and active table/code wrappers with scrollLeft', () => {
+    const { doc, root } = createMockDom();
+    const p0 = doc.createElement('p');
+    p0.append(doc.createTextNode('Intro'));
+    const wrap = doc.createElement('div', { class: 'md-table-wrap' });
+    const scroll = doc.createElement('div', { class: 'md-table-scroll' });
+    scroll.scrollLeft = 145;
+    const t0 = doc.createElement('table');
+    scroll.append(t0);
+    wrap.append(scroll);
+    root.append(p0, wrap);
+
+    // 1. Streaming new rows into the active table keeps p0, wrap, and scroll attached and reports scrollLeft
+    const savedScrolls = [];
+    const f1 = doc.createDocumentFragment();
+    const nextP0 = doc.createElement('p');
+    nextP0.append(doc.createTextNode('Intro'));
+    const t1 = doc.createElement('table');
+    t1.append(doc.createElement('tbody'));
+    f1.append(nextP0, t1);
+    const r1 = reconcileMarkdownBlocks(
+      root,
+      f1,
+      ['E:<p>Intro</p>', 'E:<table>row1</table>'],
+      ['E:<p>Intro</p>', 'E:<table>row1+row2</table>'],
+      true,
+      null,
+      (el, left) => savedScrolls.push({ el, left }),
+    );
+    assert.equal(r1.mutated, true);
+    assert.equal(r1.preservedPrefix, 1);
+    assert.equal(p0.detachCount, 0);
+    assert.equal(wrap.detachCount, 0);
+    assert.equal(scroll.detachCount, 0);
+    assert.equal(scroll.firstChild, t1);
+    assert.deepEqual(savedScrolls, [{ el: scroll, left: 145 }]);
+
+    // 2. Streaming prose AFTER the table keeps both p0 and wrap completely untouched
+    const f2 = doc.createDocumentFragment();
+    f2.append(doc.createElement('p'), doc.createElement('table'), doc.createElement('p'));
+    const r2 = reconcileMarkdownBlocks(
+      root,
+      f2,
+      ['E:<p>Intro</p>', 'E:<table>row1+row2</table>'],
+      ['E:<p>Intro</p>', 'E:<table>row1+row2</table>', 'E:<p>Summary</p>'],
+      true,
+      null,
+    );
+    assert.equal(r2.mutated, true);
+    assert.equal(r2.preservedPrefix, 2);
+    assert.equal(p0.detachCount, 0);
+    assert.equal(wrap.detachCount, 0);
+    assert.equal(root.childNodes.length, 3);
+
+    // 3. Streaming lines into an active .md-code-wrap preserves wrapper and restores pre.scrollLeft
+    const codeWrap = doc.createElement('div', { class: 'md-code-wrap has-lang' });
+    const head = doc.createElement('div', { class: 'md-code-head' });
+    head.append(doc.createTextNode('ts'));
+    const pre0 = doc.createElement('pre');
+    pre0.scrollLeft = 88;
+    const code0 = doc.createElement('code', { class: 'language-ts' });
+    pre0.append(code0);
+    codeWrap.append(head, pre0);
+    root.childNodes[2].replaceWith(codeWrap);
+
+    const f3 = doc.createDocumentFragment();
+    const pre1 = doc.createElement('pre');
+    pre1.append(doc.createElement('code', { class: 'language-ts' }));
+    f3.append(doc.createElement('p'), doc.createElement('table'), pre1);
+    const r3 = reconcileMarkdownBlocks(
+      root,
+      f3,
+      ['E:<p>Intro</p>', 'E:<table>row1+row2</table>', 'E:<pre>a</pre>'],
+      ['E:<p>Intro</p>', 'E:<table>row1+row2</table>', 'E:<pre>a+b</pre>'],
+      true,
+      null,
+    );
+    assert.equal(r3.mutated, true);
+    assert.equal(r3.preservedPrefix, 2);
+    assert.equal(codeWrap.detachCount, 0);
+    assert.equal(pre1.scrollLeft, 88);
+    assert.equal(codeWrap.lastChild, pre1);
+
+    // 4. Identical fingerprints short-circuit with zero DOM mutations
+    const f4 = doc.createDocumentFragment();
+    f4.append(doc.createElement('p'), doc.createElement('table'), doc.createElement('pre'));
+    const r4 = reconcileMarkdownBlocks(
+      root,
+      f4,
+      ['E:<p>Intro</p>', 'E:<table>row1+row2</table>', 'E:<pre>a+b</pre>'],
+      ['E:<p>Intro</p>', 'E:<table>row1+row2</table>', 'E:<pre>a+b</pre>'],
+      true,
+      null,
+    );
+    assert.equal(r4.mutated, false);
+    assert.equal(r4.preservedPrefix, 3);
+  });
+
+  test('reconcileMarkdownBlocks delegates to portal reconciliation when a live portal sits in the changing tail', () => {
+    const { doc, root } = createMockDom();
+    const target0 = doc.createElement('div', { class: 'md-embed-portal' });
+    const iframe0 = doc.createElement('iframe');
+    target0.append(iframe0);
+    const targets = new Map([['html-code:0', target0]]);
+
+    const li = doc.createElement('li');
+    li.append(doc.createTextNode('Before'), target0);
+    const ul = doc.createElement('ul');
+    ul.append(li);
+    root.append(ul);
+
+    const fNext = doc.createDocumentFragment();
+    const ulNext = doc.createElement('ul');
+    const liNext = doc.createElement('li');
+    liNext.append(
+      doc.createTextNode('Before'),
+      doc.createElement('div', { 'data-embed': 'm1', 'data-slot': 'html-code:0' }),
+      doc.createTextNode('After'),
+    );
+    ulNext.append(liNext);
+    fNext.append(ulNext);
+
+    reconcileMarkdownBlocks(
+      root,
+      fNext,
+      ['E:<ul>old</ul>'],
+      ['E:<ul>new</ul>'],
+      true,
+      { placeholderSelector: '[data-embed="m1"]', getSlotKey: (p) => p.dataset.slot, targetsBySlot: targets },
+    );
+    assert.equal(iframe0.detachCount, 0, 'connected portal inside changing tail block must never detach');
+    assert.equal(root.contains(iframe0), true);
+  });
 });
 
 describe('embedRuntime: bounded sandbox pool eviction priority', () => {
@@ -434,5 +597,30 @@ describe('embedRuntime: bounded sandbox pool eviction priority', () => {
     } finally {
       for (const id of ids) deactivateSandbox(id);
     }
+  });
+});
+
+describe('ChatView & tableEnhance: scoped pre-paint fitting and fold-safe scroll pinning', () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const srcDir = path.resolve(__dirname, '../src');
+
+  test('ChatView scopes flushPendingTableFits calls and avoids blanket .chat-inner ResizeObserver', () => {
+    const chatSrc = fs.readFileSync(path.join(srcDir, 'components/ChatView.tsx'), 'utf8');
+    // Every call site in ChatView must pass a container scope so sibling ChatView instances keep yi-tables-fitted
+    assert.doesNotMatch(chatSrc, /\bflushPendingTableFits\(\s*\)/);
+    const scopedCalls = chatSrc.match(/\bflushPendingTableFits\([^)]+\)/g) ?? [];
+    assert.ok(scopedCalls.length >= 2, 'ChatView and LiveMarkdown should both pass an explicit scope to flushPendingTableFits');
+    // Must not observe .chat-inner broadly (which yanks scroll to bottom when expanding folds/previews)
+    assert.doesNotMatch(chatSrc, /\bcontentRo\.observe\(/);
+    assert.match(chatSrc, /\.ag-body,\s*\.bot-proc-body,\s*\.mt-detail/);
+    assert.match(chatSrc, /addEventListener\('yi-tables-fitted'/);
+    assert.match(chatSrc, /addEventListener\('yi-content-resize'/);
+  });
+
+  test('tableEnhance drains only roots inside optional scope so sibling containers still emit yi-tables-fitted', () => {
+    const tblSrc = fs.readFileSync(path.join(srcDir, 'tableEnhance.ts'), 'utf8');
+    assert.match(tblSrc, /export function flushPendingTableFits\(scope\?: HTMLElement\)/);
+    assert.match(tblSrc, /if \(!scope \|\| scope\.contains\(root\)\)/);
+    assert.match(tblSrc, /queueMicrotask\(\(\) => \{\s*fitMicrotaskScheduled = false;/);
   });
 });

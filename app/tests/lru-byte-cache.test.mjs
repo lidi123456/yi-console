@@ -29,6 +29,27 @@ describe('lruByteCache', () => {
     assert.equal(cache.stats().entries, 1);
   });
 
+  test('getSync returns undefined while in-flight and returns resolved values synchronously without flashing', async () => {
+    const cache = createPromiseByteLru({
+      maxEntries: 4,
+      maxBytes: 1024,
+      sizeOf: (v) => v.length,
+    });
+
+    let resolvePending;
+    const deferred = new Promise((resolve) => {
+      resolvePending = resolve;
+    });
+    const p = cache.getOrLoad('img1', () => deferred);
+    assert.equal(cache.getSync('img1'), undefined, 'in-flight entry must not report a sync value yet');
+    resolvePending('data:image/png;base64,AAA');
+    assert.equal(await p, 'data:image/png;base64,AAA');
+    assert.equal(cache.getSync('img1'), 'data:image/png;base64,AAA');
+
+    cache.delete('img1');
+    assert.equal(cache.getSync('img1'), undefined);
+  });
+
   test('enforces byte budget, drops oversized single items, and evicts rejected promises', async () => {
     const cache = createPromiseByteLru({
       maxEntries: 10,

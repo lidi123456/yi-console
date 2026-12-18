@@ -341,4 +341,25 @@ describe('CSS layer structure and cascade guardrails', () => {
       assert.ok(Number.isFinite(z) && z > 25 && z < 39, `${sel} z-index (${decls['z-index']}) must sit above mobile drawers (25) and below mobile sidebar scrim (39)`);
     }
   });
+
+  test('streaming cursor ::after does not hijack .md-table-wrap right-scroll fade or pulse on tables', () => {
+    const raw = fs.readFileSync(path.join(stylesDir, 'mobile.css'), 'utf8');
+    const rules = parseRules(stripComments(raw), [], 'mobile.css');
+    const bySel = new Map();
+    for (const r of rules) {
+      if (r.ctx.length !== 0) continue;
+      for (const sel of splitTopSelectors(r.hdr)) {
+        bySel.set(sel, { ...(bySel.get(sel) ?? {}), ...r.decls });
+      }
+    }
+    const baseTable = bySel.get('.streaming .md > .md-table-wrap:last-child::after');
+    assert.ok(baseTable, 'mobile.css must suppress streaming cursor ::after on .md-table-wrap');
+    assert.equal(baseTable.content, 'none');
+    assert.equal(baseTable.animation, 'none');
+
+    const scrollRightTable = bySel.get('.streaming .md > .md-table-wrap.has-scroll-right:last-child::after');
+    assert.ok(scrollRightTable, 'mobile.css must preserve clean non-pulsing right-scroll fade on streaming tables');
+    assert.equal(scrollRightTable.content, "''");
+    assert.equal(scrollRightTable.animation, 'none');
+  });
 });

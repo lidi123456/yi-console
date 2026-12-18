@@ -20,6 +20,7 @@ import { rpcErrorDetail, rpcErrorKey, rpcErrorMessage, type ErrorDetail } from '
 import { rpc } from '../transport';
 import { agentCaps, sessionToolLabel as formatSessionToolLabel, TOOL_LABEL, type BotInteractionEvent, type ConsoleActionEvent, type FileDiff, type HostStatus, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
 import { isMobile } from '../util';
+import { flushPendingTableFits } from '../tableEnhance';
 import { isToolFailed, parseOutput } from '../toolOutput';
 import { writeClipboard } from '../clipboard';
 import {
@@ -700,16 +701,42 @@ function selectingIn(el: HTMLElement | null, pointerDown: boolean) {
 function LiveMarkdown({ text, truncated }: { text: string; truncated?: boolean }) {
   useLang();
   const ref = useRef<HTMLDivElement>(null);
-  const latest = useRef(text);
+  const latestRef = useRef(text);
   const down = useRef(false);
-  const [shown, setShown] = useState(text);
-  latest.current = text;
-  useEffect(() => {
-    if (!selectingIn(ref.current, down.current)) setShown(text);
-  }, [text]);
+  const shownRef = useRef(text);
+  const frozenRef = useRef<string | null>(null);
+  const [wakeTick, setWakeTick] = useState(0);
+  const prevWakeRef = useRef(0);
+  latestRef.current = text;
+
+  const isSelecting = selectingIn(ref.current, down.current);
+  if (isSelecting && frozenRef.current === null) {
+    frozenRef.current = shownRef.current;
+  } else if (!isSelecting && frozenRef.current !== null) {
+    frozenRef.current = null;
+  }
+  const shown = frozenRef.current ?? text;
+  useLayoutEffect(() => {
+    shownRef.current = shown;
+    if (wakeTick !== prevWakeRef.current) {
+      prevWakeRef.current = wakeTick;
+      if (ref.current) {
+        flushPendingTableFits(ref.current);
+        ref.current.dispatchEvent(new Event('yi-content-resize', { bubbles: true }));
+      }
+    }
+  });
+
   useEffect(() => {
     const sync = () => {
-      if (!selectingIn(ref.current, down.current)) setShown(latest.current);
+      const sel = selectingIn(ref.current, down.current);
+      if (sel) {
+        if (frozenRef.current === null) frozenRef.current = shownRef.current;
+      } else if (frozenRef.current !== null) {
+        const wasFrozen = frozenRef.current;
+        frozenRef.current = null;
+        if (wasFrozen !== latestRef.current) setWakeTick((n) => n + 1);
+      }
     };
     const up = () => {
       down.current = false;
@@ -728,7 +755,10 @@ function LiveMarkdown({ text, truncated }: { text: string; truncated?: boolean }
     <div
       ref={ref}
       className={`tl tl-text msg-assistant streaming ${shown !== text ? 'paused' : ''}`}
-      onPointerDown={() => (down.current = true)}
+      onPointerDown={() => {
+        down.current = true;
+        if (frozenRef.current === null) frozenRef.current = shownRef.current;
+      }}
     >
       <span className="tl-dot" />
       {truncated && <div className="muted small">… {t('streamTruncatedNotice')}</div>}
@@ -2191,7 +2221,7 @@ function groupRuns(items: Item[]): MBlock[] {
  * cards into one collapsed-by-default single-line disclosure per turn, leaving only human messages
  * and each turn's final assistant reply visible cleanly in the conversation.
  */
-function groupBotTurns(items: Item[], liveText: string, liveThought: string, busy: boolean): MBlock[] {
+function groupBotTurns(items: Item[], hasLiveText: boolean, hasLiveThought: boolean, busy: boolean): MBlock[] {
   // Split timeline into logical turns
   const turns: Item[][] = [];
   let cur: Item[] = [];
@@ -2216,13 +2246,13 @@ function groupBotTurns(items: Item[], liveText: string, liveThought: string, bus
 
     // Decide which `text` item (if any) is the visible final reply of this turn
     let finalTextIdx = -1;
-    if (!(isRunningTurn && liveText.trim())) {
+    if (!(isRunningTurn && hasLiveText)) {
       for (let i = turn.length - 1; i >= 0; i--) {
         if (turn[i].k === 'text') {
           // If the turn is still running and thinking/tools happened after this text, treat it as intermediate narration
           const hasWorkAfter =
             isRunningTurn &&
-            (!!liveThought.trim() ||
+            (hasLiveThought ||
               turn.slice(i + 1).some((x) => x.k === 'tool' || x.k === 'thinking'));
           if (!hasWorkAfter) finalTextIdx = i;
           break;
@@ -2319,10 +2349,10 @@ function groupBotTurns(items: Item[], liveText: string, liveThought: string, bus
       procItems[0].origin === ENGINE_ORIGIN &&
       summarizeEngineText(procItems[0].text).onboardingOnly;
 
-    const hasFinalReply = finalTextIdx >= 0 || (isRunningTurn && !!liveText.trim());
+    const hasFinalReply = finalTextIdx >= 0 || (isRunningTurn && hasLiveText);
     const needsFold =
       (!onboardingOnly && (procItems.length > 0 || enginePrefixes.length > 0)) ||
-      (isRunningTurn && !!liveThought.trim());
+      (isRunningTurn && hasLiveThought);
 
     if (needsFold) {
       out.push({
@@ -2333,7 +2363,7 @@ function groupBotTurns(items: Item[], liveText: string, liveThought: string, bus
         startTs,
         endTs,
         hasFinalReply,
-        running: isRunningTurn && !liveText.trim(),
+        running: isRunningTurn && !hasLiveText,
       });
     }
 
@@ -2996,11 +3026,13 @@ export const ChatView = memo(function ChatView({
     if (!isBotChat || !sessionBot) return [];
     return questionTasks(sessionBot);
   }, [isBotChat, sessionBot]);
+  const botHasLiveText = isBotChat && !!liveText.trim();
+  const botHasLiveThought = isBotChat && !!liveThought.trim();
   const blocks: MBlock[] = useMemo(() => {
     // Task-type tool calls are shown by the task list instead; failed ones are shown as usual
     const list = shown.filter((x) => !(x.k === 'tool' && isPlanTool(x.name, x.input) && !x.result?.isError));
-    return isBotChat ? groupBotTurns(list, liveText, liveThought, !!busy) : groupRuns(list);
-  }, [shown, isBotChat, liveText, liveThought, busy]);
+    return isBotChat ? groupBotTurns(list, botHasLiveText, botHasLiveThought, !!busy) : groupRuns(list);
+  }, [shown, isBotChat, botHasLiveText, botHasLiveThought, busy]);
   // Only tools in the last turn (which has no turn end yet) can still be running
   const lastLimitKey = useMemo(() => {
     for (let i = items.length - 1; i >= 0; i--) {
@@ -3260,6 +3292,8 @@ export const ChatView = memo(function ChatView({
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    // Drain batched pre-paint table fits scoped to this ChatView before measuring or pinning scrollTop
+    flushPendingTableFits(el);
     const pendingRestore = pendingRestoreRef.current;
     if (pendingRestore != null) {
       if (items.length === 0) {
@@ -3300,21 +3334,62 @@ export const ChatView = memo(function ChatView({
     }
   });
 
-  // When the chat area gets shorter (mobile IME opens, input box grows), stay pinned to the bottom if we were there
+  // Stay pinned to the bottom when the chat viewport shrinks (IME/composer) or passive async content grows
+  // (Mermaid diagrams, pre-paint microtask table fits, lazy KaTeX, LiveMarkdown unfreeze, or inline images).
+  // Avoid observing `.chat-inner` broadly so user-triggered expansions (ActGroup, BotProcessFold, tool details,
+  // HTML/SVG preview cards) keep the newly opened content in view instead of yanking back to the bottom.
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
+    const isInsideFold = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest('.ag-body, .bot-proc-body, .mt-detail');
+    const pinIfStuck = () => {
+      if (
+        stick.current &&
+        keepFrom.current == null &&
+        pendingRestoreRef.current == null &&
+        !restoringScrollRef.current &&
+        !selectingIn(el, false)
+      ) {
+        el.scrollTop = el.scrollHeight;
+        return true;
+      }
+      return false;
+    };
     const onBoxResize = () => {
-      if (stick.current && keepFrom.current == null && !selectingIn(el, false)) el.scrollTop = el.scrollHeight;
-      else if (!stick.current && pendingRestoreRef.current == null && !restoringScrollRef.current) {
+      if (!pinIfStuck() && !stick.current && pendingRestoreRef.current == null && !restoringScrollRef.current) {
         saveScrollSnapshotRef.current();
       }
       schedulePromptScroll();
     };
-    const ro = new ResizeObserver(onBoxResize);
-    ro.observe(el);
-    el.addEventListener('yi-diagram-resize', onBoxResize);
-    return () => { ro.disconnect(); el.removeEventListener('yi-diagram-resize', onBoxResize); };
+    const onAsyncContentGrow = (e: Event) => {
+      if (isInsideFold(e.target)) return;
+      if (pinIfStuck()) schedulePromptScroll();
+    };
+    const onImgLoad = (e: Event) => {
+      const target = e.target;
+      if (
+        !(target instanceof HTMLImageElement) ||
+        isInsideFold(target) ||
+        !target.closest('.md-rimg, .msg-imgs, .computer-use-images')
+      ) {
+        return;
+      }
+      if (pinIfStuck()) schedulePromptScroll();
+    };
+    const boxRo = new ResizeObserver(onBoxResize);
+    boxRo.observe(el);
+    el.addEventListener('yi-diagram-resize', onAsyncContentGrow);
+    el.addEventListener('yi-tables-fitted', onAsyncContentGrow);
+    el.addEventListener('yi-content-resize', onAsyncContentGrow);
+    el.addEventListener('load', onImgLoad, true);
+    return () => {
+      boxRo.disconnect();
+      el.removeEventListener('yi-diagram-resize', onAsyncContentGrow);
+      el.removeEventListener('yi-tables-fitted', onAsyncContentGrow);
+      el.removeEventListener('yi-content-resize', onAsyncContentGrow);
+      el.removeEventListener('load', onImgLoad, true);
+    };
   }, []);
 
   // A message we just sent: go back to the bottom wherever we are

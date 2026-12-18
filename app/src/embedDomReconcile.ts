@@ -213,3 +213,190 @@ export function reconcileMarkdownWithPortals(
 
   reconcileContainer(root, frag, livePlaceholderMap, root.ownerDocument);
 }
+
+export interface PortalReconcileOpts {
+  placeholderSelector: string;
+  getSlotKey: (placeholder: HTMLElement) => string | undefined;
+  targetsBySlot: ReadonlyMap<string, HTMLElement>;
+}
+
+export interface BlockReconcileResult {
+  mutated: boolean;
+  preservedPrefix: number;
+}
+
+function directChildByClass(parent: Element, cls: string): HTMLElement | null {
+  for (let c = parent.firstChild; c; c = c.nextSibling) {
+    if (c.nodeType === 1 && (c as Element).classList.contains(cls)) return c as HTMLElement;
+  }
+  return null;
+}
+
+function directChildByTag(parent: Element, tagUpper: string): HTMLElement | null {
+  for (let c = parent.firstChild; c; c = c.nextSibling) {
+    if (c.nodeType === 1 && (c as Element).tagName.toUpperCase() === tagUpper) return c as HTMLElement;
+  }
+  return null;
+}
+
+function codeLangFromPre(pre: Element): string {
+  const code = directChildByTag(pre, 'CODE') ?? pre.querySelector?.('code') ?? null;
+  const cls = code?.className ?? '';
+  const m = /\blanguage-([a-z0-9_+#.-]+)\b/i.exec(cls);
+  return m ? m[1].toLowerCase() : '';
+}
+
+function hasConnectedPortalFrom(
+  root: HTMLElement,
+  startIdx: number,
+  targetsBySlot: ReadonlyMap<string, HTMLElement>,
+): boolean {
+  if (targetsBySlot.size === 0) return false;
+  for (let i = startIdx; i < root.childNodes.length; i++) {
+    const child = root.childNodes[i];
+    if (child.nodeType !== 1) continue;
+    const el = child as Element;
+    for (const target of targetsBySlot.values()) {
+      if (el === target || el.contains(target)) return true;
+    }
+  }
+  return false;
+}
+
+function materializePlaceholdersInNodes(
+  nodes: readonly ChildNode[],
+  root: HTMLElement,
+  portalOpts: PortalReconcileOpts | null,
+): ChildNode[] {
+  if (!portalOpts || portalOpts.targetsBySlot.size === 0) return [...nodes];
+  return nodes.map((node) => {
+    if (node.nodeType !== 1) return node;
+    const el = node as HTMLElement;
+    if (el.matches?.(portalOpts.placeholderSelector)) {
+      const slot = portalOpts.getSlotKey(el);
+      const target = slot ? portalOpts.targetsBySlot.get(slot) : undefined;
+      if (target && !root.contains(target)) return target;
+      return node;
+    }
+    for (const ph of Array.from(el.querySelectorAll<HTMLElement>(portalOpts.placeholderSelector))) {
+      const slot = portalOpts.getSlotKey(ph);
+      const target = slot ? portalOpts.targetsBySlot.get(slot) : undefined;
+      if (target && !root.contains(target)) ph.replaceWith(target);
+    }
+    return node;
+  });
+}
+
+/**
+ * Incrementally reconcile top-level Markdown blocks in `root` against `frag`:
+ * - Unchanged leading blocks (`prevFingerprints[i] === nextFingerprints[i]`) stay untouched in place,
+ *   preserving fitted tables, decoded images, KaTeX trees, hover states, and horizontal scroll offsets.
+ * - When the actively streaming tail block is a `<table>` or `<pre>` already wrapped in `.md-table-wrap`
+ *   or `.md-code-wrap`, updates only the inner `<table>` / `<pre>` so wrapper chrome and `scrollLeft` survive.
+ * - Whenever any connected portal target resides at or after the divergence point (or on full invalidation),
+ *   delegates to `reconcileMarkdownWithPortals` so live iframes/media are never detached.
+ */
+export function reconcileMarkdownBlocks(
+  root: HTMLElement,
+  frag: DocumentFragment,
+  prevFingerprints: readonly string[],
+  nextFingerprints: readonly string[],
+  canReusePrefix: boolean,
+  portalOpts: PortalReconcileOpts | null,
+  onBeforeTableReplace?: (scroll: HTMLElement, scrollLeft: number) => void,
+): BlockReconcileResult {
+  const canReuse = canReusePrefix && root.childNodes.length === prevFingerprints.length;
+  let prefix = 0;
+  if (canReuse) {
+    const limit = Math.min(prevFingerprints.length, nextFingerprints.length);
+    while (prefix < limit && prevFingerprints[prefix] === nextFingerprints[prefix]) {
+      prefix++;
+    }
+    if (prefix === prevFingerprints.length && prefix === nextFingerprints.length) {
+      return { mutated: false, preservedPrefix: prefix };
+    }
+  }
+
+  if (portalOpts && (!canReuse || hasConnectedPortalFrom(root, prefix, portalOpts.targetsBySlot))) {
+    reconcileMarkdownWithPortals(
+      root,
+      frag,
+      portalOpts.placeholderSelector,
+      portalOpts.getSlotKey,
+      portalOpts.targetsBySlot,
+    );
+    return { mutated: true, preservedPrefix: 0 };
+  }
+
+  if (!canReuse) {
+    root.replaceChildren(frag);
+    return { mutated: true, preservedPrefix: 0 };
+  }
+
+  const nextNodes = Array.from(frag.childNodes);
+  const tailNodes = materializePlaceholdersInNodes(nextNodes.slice(prefix), root, portalOpts);
+  const liveTail = root.childNodes[prefix];
+  const nextTail = tailNodes[0];
+
+  // Preserve `.md-table-wrap` + `.md-table-scroll` (hover actions & horizontal scrollLeft) while rows stream in
+  if (
+    liveTail &&
+    nextTail &&
+    liveTail.nodeType === 1 &&
+    nextTail.nodeType === 1 &&
+    (liveTail as Element).classList.contains('md-table-wrap') &&
+    (nextTail as Element).tagName.toUpperCase() === 'TABLE'
+  ) {
+    const scroll = directChildByClass(liveTail as Element, 'md-table-scroll');
+    const prevTable = scroll ? directChildByTag(scroll, 'TABLE') : null;
+    if (scroll && prevTable) {
+      const savedLeft = scroll.scrollLeft;
+      if (savedLeft > 0) onBeforeTableReplace?.(scroll, savedLeft);
+      prevTable.replaceWith(nextTail);
+      while (liveTail.nextSibling) liveTail.nextSibling.remove();
+      if (tailNodes.length > 1) {
+        const rest = root.ownerDocument.createDocumentFragment();
+        for (let i = 1; i < tailNodes.length; i++) rest.append(tailNodes[i]);
+        root.append(rest);
+      }
+      return { mutated: true, preservedPrefix: prefix };
+    }
+  }
+
+  // Preserve `.md-code-wrap` (language header, hover copy button, horizontal scrollLeft) while code streams in
+  if (
+    liveTail &&
+    nextTail &&
+    liveTail.nodeType === 1 &&
+    nextTail.nodeType === 1 &&
+    (liveTail as Element).classList.contains('md-code-wrap') &&
+    (nextTail as Element).tagName.toUpperCase() === 'PRE'
+  ) {
+    const prevPre = directChildByTag(liveTail as Element, 'PRE');
+    const head = directChildByClass(liveTail as Element, 'md-code-head');
+    const prevLang = (head?.textContent ?? '').trim().toLowerCase();
+    const nextLang = codeLangFromPre(nextTail as Element);
+    if (prevPre && prevLang === nextLang) {
+      const savedLeft = prevPre.scrollLeft;
+      prevPre.replaceWith(nextTail);
+      if (savedLeft > 0) (nextTail as HTMLElement).scrollLeft = savedLeft;
+      while (liveTail.nextSibling) liveTail.nextSibling.remove();
+      if (tailNodes.length > 1) {
+        const rest = root.ownerDocument.createDocumentFragment();
+        for (let i = 1; i < tailNodes.length; i++) rest.append(tailNodes[i]);
+        root.append(rest);
+      }
+      return { mutated: true, preservedPrefix: prefix };
+    }
+  }
+
+  while (root.childNodes.length > prefix && root.lastChild) {
+    root.lastChild.remove();
+  }
+  if (tailNodes.length > 0) {
+    const seg = root.ownerDocument.createDocumentFragment();
+    for (const node of tailNodes) seg.append(node);
+    root.append(seg);
+  }
+  return { mutated: true, preservedPrefix: prefix };
+}

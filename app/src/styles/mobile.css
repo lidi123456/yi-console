@@ -1192,6 +1192,17 @@
   color: var(--accent);
   animation: pulse 1s infinite;
 }
+.streaming .md > .md-table-wrap:last-child::after {
+  content: none;
+  animation: none;
+}
+.streaming .md > .md-table-wrap.has-scroll-right:last-child::after {
+  content: '';
+  animation: none;
+}
+.streaming .md > .md-embed-portal:last-child::after {
+  content: none;
+}
 
 /* Sticky anchor inside `.md-code-wrap`: stays in the top-right while scrolling a tall block without protruding past its bottom */
 .copy-float-anchor {

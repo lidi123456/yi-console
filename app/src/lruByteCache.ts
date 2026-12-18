@@ -12,6 +12,8 @@ export interface PromiseByteLruOptions<V> {
 
 export interface PromiseByteLru<V> {
   get(key: string): Promise<V> | undefined;
+  /** Synchronously return the already-resolved cached value (or `undefined` if missing or still in flight). */
+  getSync(key: string): V | undefined;
   getOrLoad(key: string, loader: () => Promise<V>): Promise<V>;
   delete(key: string): boolean;
   deletePrefix(prefix: string): number;
@@ -22,6 +24,8 @@ export interface PromiseByteLru<V> {
 interface Entry<V> {
   promise: Promise<V>;
   bytes: number;
+  hasValue?: boolean;
+  value?: V;
 }
 
 export function createPromiseByteLru<V>(opts: PromiseByteLruOptions<V>): PromiseByteLru<V> {
@@ -60,6 +64,13 @@ export function createPromiseByteLru<V>(opts: PromiseByteLruOptions<V>): Promise
       return cur.promise;
     },
 
+    getSync(key: string): V | undefined {
+      const cur = map.get(key);
+      if (!cur || !cur.hasValue) return undefined;
+      touch(key, cur);
+      return cur.value;
+    },
+
     getOrLoad(key: string, loader: () => Promise<V>): Promise<V> {
       const existing = map.get(key);
       if (existing) {
@@ -83,6 +94,8 @@ export function createPromiseByteLru<V>(opts: PromiseByteLruOptions<V>): Promise
             map.delete(key);
             return;
           }
+          cur.hasValue = true;
+          cur.value = val;
           cur.bytes = actual;
           totalBytes += actual;
           touch(key, cur);

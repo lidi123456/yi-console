@@ -70,7 +70,7 @@ export function hydrateMath(
   root: HTMLElement,
   marker: string,
   maths: readonly MathItem[],
-  opts?: { streaming?: boolean; copiedUntil?: Map<string, number>; withCopy?: boolean },
+  opts?: { streaming?: boolean; copiedUntil?: Map<string, number>; withCopy?: boolean; startBlockIdx?: number },
 ): boolean {
   const nodes = root.querySelectorAll<HTMLElement>(`[data-math="${marker}"]`);
   if (!nodes.length) return true;
@@ -79,7 +79,7 @@ export function hydrateMath(
   const now = Date.now();
   const streaming = !!opts?.streaming;
   const withCopy = opts?.withCopy !== false;
-  let blockIdx = 0;
+  let blockIdx = opts?.startBlockIdx ?? 0;
 
   for (const el of Array.from(nodes)) {
     const item = maths[Number(el.dataset.index)];

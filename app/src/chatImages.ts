@@ -24,6 +24,8 @@ export interface ImgCtx {
 
 /** Public URLs the user clicked to load */
 const webAllowed = new Set<string>();
+/** Public URLs already verified loaded at least once (rendered directly without flashing "Loading image..." on redraws) */
+const webLoaded = new Set<string>();
 
 const isAbs = (p: string) => /^([a-zA-Z]:)?[\\/]/.test(p) || p.startsWith('~');
 
@@ -44,11 +46,11 @@ function errText(e: unknown) {
   return trErr(e).replace(/^Error:\s*/, '');
 }
 
-function showImg(el: HTMLElement, src: string, alt: string, onError?: () => void) {
+function showImg(el: HTMLElement, src: string, alt: string, onError?: () => void, syncDecode = false) {
   const img = document.createElement('img');
   img.alt = alt;
   img.title = el.dataset.title || alt;
-  img.decoding = 'async';
+  img.decoding = syncDecode ? 'sync' : 'async';
   // Web images (loaded on click) don't tell the site which page showed them
   img.referrerPolicy = 'no-referrer';
   if (onError) img.onerror = onError;
@@ -107,6 +109,11 @@ function showPlaceholder(el: HTMLElement, label: string, hint: string, onClick: 
 
 function fillFile(el: HTMLElement, ctx: ImgCtx, path: string, alt: string) {
   const key = `${ctx.hostId}\n${path}`;
+  const cached = markdownImageCache.getSync(key);
+  if (cached !== undefined) {
+    showImg(el, cached, alt, undefined, true);
+    return;
+  }
   const load = () => {
     showLoading(el);
     loadFile(ctx.hostId, path)
@@ -154,12 +161,22 @@ export function hydrateWebImage(el: HTMLElement, url: string, alt: string) {
 }
 
 function fillWeb(el: HTMLElement, url: string, alt: string) {
+  if (webLoaded.has(url)) {
+    showImg(el, url, alt, () => {
+      webLoaded.delete(url);
+      if (el.isConnected) showError(el, t('imageFailedToLoad'), url);
+    });
+    return;
+  }
   const load = () => {
     webAllowed.add(url);
     showLoading(el);
     const probe = new Image();
     probe.referrerPolicy = 'no-referrer';
-    probe.onload = () => el.isConnected && showImg(el, url, alt);
+    probe.onload = () => {
+      webLoaded.add(url);
+      if (el.isConnected) showImg(el, url, alt);
+    };
     probe.onerror = () => el.isConnected && showError(el, t('imageFailedToLoad'), url);
     probe.src = url;
   };
