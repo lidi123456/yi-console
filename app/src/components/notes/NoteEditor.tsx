@@ -218,6 +218,16 @@ function scrollActiveFindEl(container: HTMLElement | null) {
     } else {
       el.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }
+    const codePre = el.closest<HTMLElement>('pre');
+    if (codePre && codePre.scrollWidth > codePre.clientWidth) {
+      const pr = codePre.getBoundingClientRect();
+      const er = el.getBoundingClientRect();
+      const pad = 28;
+      if (er.left < pr.left + pad || er.right > pr.right - pad) {
+        const targetLeft = codePre.scrollLeft + (er.left - pr.left) - Math.max(pad, (pr.width - er.width) * 0.35);
+        codePre.scrollTo({ left: Math.max(0, targetLeft), behavior: 'smooth' });
+      }
+    }
   });
 }
 

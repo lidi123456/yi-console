@@ -1795,6 +1795,7 @@ textarea.ne-title-input::placeholder {
   position: relative;
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 .note-notice-bar {
@@ -2496,10 +2497,14 @@ textarea.ne-title-input::placeholder {
 .nw-editor-root {
   position: relative;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .nw-editor-host {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .nw-prosemirror {
@@ -2508,6 +2513,8 @@ textarea.ne-title-input::placeholder {
   line-height: 1.75;
   color: var(--text);
   min-height: 320px;
+  min-width: 0;
+  max-width: 100%;
   padding: 2px 0 84px;
   outline: none;
   word-break: break-word;
@@ -2588,6 +2595,7 @@ textarea.ne-title-input::placeholder {
   color: var(--text);
 }
 
+.ProseMirror.nw-prosemirror pre,
 .nw-prosemirror pre {
   margin: 10px 0;
   padding: 12px 14px;
@@ -2595,9 +2603,17 @@ textarea.ne-title-input::placeholder {
   background: var(--surface);
   border: 1px solid var(--hairline);
   overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
   font-family: var(--mono);
   font-size: var(--fs-editor, 12.5px);
   line-height: 1.55;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  word-wrap: normal;
+  tab-size: 2;
+  -webkit-overflow-scrolling: touch;
 }
 
 .nw-prosemirror pre code {
@@ -2605,12 +2621,17 @@ textarea.ne-title-input::placeholder {
   border: 0;
   padding: 0;
   font-size: inherit;
+  white-space: inherit;
+  word-break: inherit;
+  overflow-wrap: inherit;
 }
 
 /* Custom WYSIWYG Code Block with hover Language Picker & 1-Click Copy toolbar */
 .nw-code-wrap {
   position: relative;
   margin: 10px 0;
+  max-width: 100%;
+  min-width: 0;
   border-radius: 9px;
   background: var(--surface);
   border: 1px solid var(--hairline);
@@ -2688,16 +2709,45 @@ textarea.ne-title-input::placeholder {
   border-color: var(--note-diff-add-line);
 }
 
+.ProseMirror.nw-prosemirror .nw-code-pre,
 .nw-prosemirror .nw-code-pre {
   margin: 0;
   border: 0;
   border-radius: 0;
   background: transparent;
-  padding: 32px 14px 12px;
+  padding: 32px 0 12px;
   overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
   font-family: var(--mono);
   font-size: var(--fs-editor, 12.5px);
   line-height: 1.58;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  word-wrap: normal;
+  tab-size: 2;
+  -webkit-overflow-scrolling: touch;
+}
+
+.ProseMirror.nw-prosemirror .nw-code-pre .nw-code-content,
+.ProseMirror.nw-prosemirror .nw-code-pre [data-node-view-content] {
+  display: block;
+  min-width: 100%;
+  width: max-content;
+  box-sizing: border-box;
+  padding: 0 14px;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  word-wrap: normal;
+}
+
+.ProseMirror.nw-prosemirror .nw-code-pre [data-node-view-content-react] {
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  word-wrap: normal;
 }
 
 .nw-zoomable-img,
@@ -2984,8 +3034,13 @@ textarea.ne-title-input::placeholder {
   font-family: var(--mono);
   font-size: 12px;
   color: var(--text-2);
-  white-space: pre-wrap;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  overflow-x: auto;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .nw-card-acts {
@@ -3337,6 +3392,78 @@ textarea.ne-title-input::placeholder {
   font-family: var(--font-chat);
   font-size: var(--fs-chat, 14.5px);
   line-height: 1.75;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.note-read-view pre {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  word-wrap: normal;
+  tab-size: 2;
+  -webkit-overflow-scrolling: touch;
+}
+
+.note-read-view pre:has(> code) {
+  padding: 12px 0;
+}
+
+.note-read-view pre > code {
+  display: block;
+  min-width: 100%;
+  width: max-content;
+  box-sizing: border-box;
+  padding: 0 14px;
+  font-size: inherit;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  word-wrap: normal;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .nw-prosemirror .nw-code-pre::-webkit-scrollbar,
+  .note-read-view pre::-webkit-scrollbar {
+    height: 10px;
+  }
+
+  .nw-prosemirror .nw-code-pre::-webkit-scrollbar-track,
+  .note-read-view pre::-webkit-scrollbar-track {
+    background: transparent;
+    margin: 0 8px;
+  }
+
+  .nw-prosemirror .nw-code-pre::-webkit-scrollbar-thumb,
+  .note-read-view pre::-webkit-scrollbar-thumb {
+    background: var(--sb-thumb);
+    background-clip: padding-box;
+    border-style: solid;
+    border-color: transparent;
+    border-width: 2px 2px 3px 2px;
+    border-radius: 99px;
+    min-width: 28px;
+  }
+
+  .nw-prosemirror .nw-code-pre[data-scrolling]::-webkit-scrollbar-thumb,
+  .nw-prosemirror .nw-code-pre[data-scroll-hover]::-webkit-scrollbar-thumb,
+  .note-read-view pre[data-scrolling]::-webkit-scrollbar-thumb,
+  .note-read-view pre[data-scroll-hover]::-webkit-scrollbar-thumb {
+    background: var(--sb-thumb-hover);
+  }
+
+  .nw-prosemirror .nw-code-pre::-webkit-scrollbar-thumb:hover,
+  .note-read-view pre::-webkit-scrollbar-thumb:hover {
+    background: var(--sb-thumb-hover);
+  }
+
+  .nw-prosemirror .nw-code-pre::-webkit-scrollbar-thumb:active,
+  .note-read-view pre::-webkit-scrollbar-thumb:active {
+    background: var(--sb-thumb-active);
+  }
 }
 
 .note-read-view ul:has(> li > input[type='checkbox']) {
@@ -6196,7 +6323,8 @@ mark.nw-hl,
   .nw-mermaid-card {
     padding-top: 40px;
   }
-  .nw-code-wrap pre {
+  .ProseMirror.nw-prosemirror .nw-code-pre,
+  .nw-prosemirror .nw-code-pre {
     padding-top: 34px;
   }
   .note-inspector,
