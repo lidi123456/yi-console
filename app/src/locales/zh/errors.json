@@ -128,7 +128,8 @@
     "devinAuthFailed": "Devin 鉴权失败：{{cause}}",
     "devinNotLoggedIn": "Devin 尚未登录，请在账号管理中登录、运行 devin auth login --force-manual-token-flow --process-model in-process 或配置 WINDSURF_API_KEY",
     "kimiNotLoggedIn": "Kimi Code 尚未登录，请先运行 kimi login 或配置 KIMI_API_KEY",
-    "traeNotLoggedIn": "TRAE CLI 尚未登录，请先运行 traecli login 或配置 TRAECLI_PERSONAL_ACCESS_TOKEN",
+    "traeInvalidHost": "TRAECLI_HOST 必须是有效的 http:// 或 https:// 地址（例如 https://api.example.com）",
+    "traeNotLoggedIn": "TRAE 尚未登录，请先运行 traecli login 或配置 TRAECLI_PERSONAL_ACCESS_TOKEN",
     "providerImportEmpty": "凭据包为空",
     "providerExportInvalid": "opencode auth export 返回内容格式异常"
   },
@@ -934,7 +935,7 @@
     "remainingValue": "剩余 {{value}}",
     "traeAddon": "增购额度",
     "traeAgentPlan": "Agent 套餐",
-    "traeModelsFailed": "TRAE CLI 读取模型列表失败：{{cause}}",
+    "traeModelsFailed": "TRAE 读取模型列表失败：{{cause}}",
     "traeNoActiveSubscription": "当前账号没有生效的 TRAE 个人订阅",
     "traePersonalPlan": "个人套餐",
     "unlimited": "不限量"

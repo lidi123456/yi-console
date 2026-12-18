@@ -1,4 +1,4 @@
-//! TRAE CLI ACP protocol dialect (`traecli acp serve`).
+//! TRAE ACP protocol dialect (`traecli acp serve`).
 
 use crate::adapters::acp::{
     config_model_option, diff_session_usage, AcpDialect, Pending, State,
@@ -109,33 +109,77 @@ impl AcpDialect for TraeDialect {
     }
 
     fn launch_env(&self, spec: &StartSpec, env: &mut BTreeMap<String, String>) {
-        // TRAE CLI exits immediately if `TRAE_HOME` points to a directory that does not exist yet.
-        let home = env
-            .get("TRAE_HOME")
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| spec.data_dir.clone());
-        if let Some(dir) = home {
-            let _ = std::fs::create_dir_all(&dir);
+        // TRAE exits immediately if `TRAE_HOME` or `TRAECLI_HOME` points to a missing directory.
+        let mut created = false;
+        for var in ["TRAE_HOME", "TRAECLI_HOME"] {
+            if let Some(dir) = env
+                .get(var)
+                .filter(|s| !s.trim().is_empty())
+                .map(|d| crate::paths::expand(d))
+            {
+                let _ = std::fs::create_dir_all(dir);
+                created = true;
+            }
+        }
+        if !created {
+            if let Some(dir) = spec.data_dir.as_ref() {
+                let _ = std::fs::create_dir_all(dir);
+            }
         }
     }
 
     fn display_name<'a>(&self, _spec: &'a StartSpec) -> &'a str {
-        "TRAE CLI"
+        "TRAE"
     }
 
     fn login_command(&self) -> &'static str {
         "traecli login"
     }
 
+    fn format_auth_error(&self, _st: &State, spec: &StartSpec, msg: &str) -> String {
+        let clean = super::accounts::scrub_trae_secrets(msg, &spec.env);
+        let low = clean.to_ascii_lowercase();
+        if crate::adapters::acp::is_auth_error(&clean)
+            || low.contains("not logged in")
+            || low.contains("not signed in")
+            || low.contains("pat login failed")
+        {
+            format!(
+                "{clean}\nRun `{}` on this machine to sign in first",
+                self.login_command()
+            )
+        } else {
+            clean
+        }
+    }
+
+    fn format_exit_message(
+        &self,
+        _st: &State,
+        _killed: bool,
+        _fatal_present: bool,
+        _pre_exit_stderr: &[String],
+        env: &BTreeMap<String, String>,
+        _display_name: &str,
+        msg: Option<String>,
+    ) -> Option<String> {
+        msg.map(|m| super::accounts::scrub_trae_secrets(&m, env))
+    }
+
     fn init_state(&mut self, st: &mut State, spec: &StartSpec) {
         st.native_modes = true;
-        self.trae_home = spec.data_dir.clone().or_else(|| {
-            spec.env
-                .get("TRAE_HOME")
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-        });
+        self.trae_home = spec
+            .env
+            .get("TRAECLI_HOME")
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| crate::paths::expand(d))
+            .or_else(|| spec.data_dir.clone())
+            .or_else(|| {
+                spec.env
+                    .get("TRAE_HOME")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|d| crate::paths::expand(d))
+            });
         self.effort.init(spec);
     }
 
@@ -155,7 +199,7 @@ impl AcpDialect for TraeDialect {
         spec.auth_method.is_some()
     }
 
-    /// TRAE CLI ACP permission modes: `default`, `plan`, `auto`, `bypass_permissions`.
+    /// TRAE ACP permission modes: `default`, `plan`, `auto`, `bypass_permissions`.
     fn map_native_mode<'a>(&self, perm: &'a str) -> &'a str {
         match perm {
             "plan" => "plan",
@@ -252,5 +296,126 @@ impl AcpDialect for TraeDialect {
 
     fn on_prompt_error(&mut self, st: &mut State, em: &Emitter, _out: &mut Vec<Value>) {
         self.sync_usage(st, em);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yi_proto::{AgentId, SessionMode, ToolKind};
+
+    fn trae_spec() -> StartSpec {
+        StartSpec {
+            agent: Some(AgentId::builtin(super::super::ID)),
+            tool: ToolKind::Acp,
+            mode: SessionMode::Structured,
+            cwd: "/tmp".into(),
+            resume: None,
+            replay: false,
+            replay_skip: 0,
+            model: None,
+            effort: None,
+            model_config_options: vec![],
+            permission_mode: "default".into(),
+            command: None,
+            program: "traecli".into(),
+            extra_args: vec![],
+            mcp_servers: vec![],
+            mcp_fingerprint: String::new(),
+            allow_mcp: vec![],
+            system_prompt: None,
+            system_notice: false,
+            memory_prompt: None,
+            memory_notice: false,
+            cols: 80,
+            rows: 24,
+            tmux: None,
+            session_id: None,
+            env: BTreeMap::new(),
+            env_unset: vec![],
+            account_id: None,
+            data_dir: None,
+            auth_method: None,
+            account_handoff: None,
+            fork_session: false,
+            fork_fallback_handoff: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
+            acp_login_hint: None,
+            acp_pass_mcp: true,
+            acp_bypass_args: vec![],
+            acp_bypass_env: BTreeMap::new(),
+            display_name: "TRAE".into(),
+            sample_process_tree: false,
+        }
+    }
+
+    #[test]
+    fn trae_dialect_display_name_env_dirs_and_traecli_home_priority() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("t-home");
+        let cli_dir = tmp.path().join("t-cli");
+        let mut spec = trae_spec();
+        spec.env
+            .insert("TRAE_HOME".into(), home_dir.display().to_string());
+        spec.env
+            .insert("TRAECLI_HOME".into(), cli_dir.display().to_string());
+        spec.data_dir = Some(tmp.path().join("fallback"));
+
+        let mut d = TraeDialect::new();
+        assert_eq!(d.display_name(&spec), "TRAE");
+
+        let mut launch_env = spec.env.clone();
+        d.launch_env(&spec, &mut launch_env);
+        assert!(home_dir.is_dir());
+        assert!(cli_dir.is_dir());
+
+        let mut st = State::default();
+        d.init_state(&mut st, &spec);
+        assert_eq!(d.trae_home.as_deref(), Some(cli_dir.as_path()));
+    }
+
+    #[test]
+    fn trae_dialect_scrubs_secrets_in_auth_and_exit_errors_keeping_paths_readable() {
+        let mut spec = trae_spec();
+        spec.env.insert("TRAE_HOME".into(), "/var/profiles/p1".into());
+        spec.env.insert("TRAECLI_HOME".into(), "/var/profiles/p1".into());
+        spec.env
+            .insert("TRAECLI_HOST".into(), "https://corp.trae.example".into());
+        spec.env.insert(
+            "TRAECLI_PERSONAL_ACCESS_TOKEN".into(),
+            "pat_super_secret_999".into(),
+        );
+        spec.env
+            .insert("CUSTOM_API_KEY".into(), "custom_key_7777".into());
+
+        let d = TraeDialect::new();
+        let st = State::default();
+
+        let auth_msg = d.format_auth_error(
+            &st,
+            &spec,
+            "PAT login failed at https://corp.trae.example in /var/profiles/p1 with pat_super_secret_999",
+        );
+        assert!(auth_msg.contains("https://corp.trae.example"));
+        assert!(auth_msg.contains("/var/profiles/p1"));
+        assert!(!auth_msg.contains("pat_super_secret_999"));
+        assert!(auth_msg.contains("[REDACTED]"));
+        assert!(auth_msg.contains("Run `traecli login`"));
+
+        let exit_msg = d
+            .format_exit_message(
+                &st,
+                false,
+                false,
+                &[],
+                &spec.env,
+                "TRAE",
+                Some("stderr leaked custom_key_7777 for https://corp.trae.example".into()),
+            )
+            .unwrap();
+        assert!(exit_msg.contains("https://corp.trae.example"));
+        assert!(!exit_msg.contains("custom_key_7777"));
+        assert!(exit_msg.contains("[REDACTED]"));
     }
 }

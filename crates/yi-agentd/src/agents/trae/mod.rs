@@ -1,4 +1,4 @@
-//! TRAE CLI (`traecli`) AI Agent implementation.
+//! TRAE (`traecli`) AI Agent implementation.
 
 pub(crate) mod accounts;
 pub(crate) mod dialect;
@@ -133,7 +133,7 @@ impl AgentHistory for TraeAgent {
 
     fn read_offline(&self, external_id: &str, data_dir: Option<&Path>) -> Result<Vec<EventBody>> {
         let p = history::find_trae_file(external_id, data_dir)
-            .ok_or_else(|| crate::history::session_not_found("TRAE CLI", external_id))?;
+            .ok_or_else(|| crate::history::session_not_found("TRAE", external_id))?;
         history::read_trae_limited(&p, None).map(|(evs, _)| evs)
     }
 
@@ -143,7 +143,7 @@ impl AgentHistory for TraeAgent {
         max_events: Option<usize>,
     ) -> Result<(Vec<EventBody>, bool, Option<u64>)> {
         let p = history::find_trae_file(external_id, None)
-            .ok_or_else(|| crate::history::session_not_found("TRAE CLI", external_id))?;
+            .ok_or_else(|| crate::history::session_not_found("TRAE", external_id))?;
         let sz = std::fs::metadata(&p).ok().map(|m| m.len());
         let (evs, trunc) = history::read_trae_limited(&p, max_events)?;
         Ok((evs, trunc, sz))
@@ -169,6 +169,12 @@ impl AgentHistory for TraeAgent {
         info: &SessionInfo,
         keep_user_turns: usize,
     ) -> Option<String> {
+        if let Some(aid) = info.account_id.as_deref().filter(|s| !s.is_empty()) {
+            let home = hub.accounts.profile_home(&self.id, aid);
+            if home.is_dir() {
+                accounts::normalize_profile_layout(&home);
+            }
+        }
         crate::agents::common::jsonl_rewind::clone_truncated_native_history(
             self,
             crate::agents::common::jsonl_rewind::JsonlRewindFormat::RolloutEvents,
@@ -307,6 +313,21 @@ impl AgentAccountDriver for TraeAgent {
         accounts::exportable_profile_files(auth_kind)
     }
 
+    fn discover_exportable_profile_files(
+        &self,
+        profile_home: &Path,
+        auth_kind: AccountAuthKind,
+    ) -> Vec<String> {
+        accounts::discover_exportable_profile_files(profile_home, auth_kind)
+    }
+
+    fn verify_before_save(
+        &self,
+        req: &mut crate::accounts::SaveAccountRequest,
+    ) -> Result<Option<Value>> {
+        accounts::verify_before_save(req)
+    }
+
     fn default_login_mode(&self) -> &'static str {
         "personal"
     }
@@ -384,7 +405,7 @@ impl AiAgent for TraeAgent {
     }
 
     fn display_name(&self) -> &str {
-        "TRAE CLI"
+        "TRAE"
     }
 
     fn legacy_tool_kind(&self) -> Option<ToolKind> {
@@ -480,14 +501,22 @@ impl AiAgent for TraeAgent {
     }
 
     fn prepare_launch(&self, ctx: &mut LaunchContext<'_>) -> Result<()> {
-        if let Some(dir) = ctx
-            .env
-            .get("TRAE_HOME")
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| ctx.resolved_account.and_then(|r| r.data_dir.clone()))
-        {
-            let _ = std::fs::create_dir_all(dir);
+        let mut created = false;
+        for var in ["TRAE_HOME", "TRAECLI_HOME"] {
+            if let Some(dir) = ctx
+                .env
+                .get(var)
+                .filter(|s| !s.trim().is_empty())
+                .map(|d| crate::paths::expand(d))
+            {
+                let _ = std::fs::create_dir_all(dir);
+                created = true;
+            }
+        }
+        if !created {
+            if let Some(dir) = ctx.resolved_account.and_then(|r| r.data_dir.clone()) {
+                let _ = std::fs::create_dir_all(dir);
+            }
         }
         Ok(())
     }
@@ -527,5 +556,176 @@ impl AiAgent for TraeAgent {
     }
     fn stats(&self) -> Option<&dyn AgentStatsSource> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::SaveAccountRequest;
+    use serde_json::json;
+
+    #[test]
+    fn trae_display_name_and_id_and_verify_before_save_trait() {
+        let agent = TraeAgent::new();
+        assert_eq!(agent.id().as_str(), "trae");
+        assert_eq!(agent.display_name(), "TRAE");
+
+        let mut req = SaveAccountRequest::for_agent(AgentId::builtin(ID));
+        req.auth_kind = Some(AccountAuthKind::ApiKey);
+        req.api_config = Some(ApiKeyConfig {
+            api_key: "pat_123".into(),
+            base_url: "no-scheme.example".into(),
+            ..Default::default()
+        });
+        assert!(AgentAccountDriver::verify_before_save(&agent, &mut req).is_err());
+    }
+
+    #[test]
+    fn trae_export_import_bundle_handles_legacy_cli_auth_and_excludes_pat_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = AccountManager::with_dirs(
+            Arc::new(crate::agents::AgentRegistry::new(false)),
+            tmp.path().join("base"),
+            tmp.path().join("home"),
+        );
+        let agent_id = AgentId::builtin(ID);
+        let driver = TraeAgent::new();
+
+        // 1. Both `auth.json` and `cli/auth.json` -> exports only `auth.json`.
+        let both_dir = tmp.path().join("both");
+        std::fs::create_dir_all(both_dir.join("cli")).unwrap();
+        std::fs::write(both_dir.join("auth.json"), r#"{"trae":{"user_id":"u1"}}"#).unwrap();
+        std::fs::write(
+            both_dir.join("cli").join("auth.json"),
+            r#"{"trae":{"user_id":"u_old"}}"#,
+        )
+        .unwrap();
+        std::fs::write(both_dir.join("traecli.toml"), "cli_auth_credentials_store = \"file\"\n").unwrap();
+        let both_files =
+            AgentAccountDriver::discover_exportable_profile_files(&driver, &both_dir, AccountAuthKind::Oauth);
+        assert_eq!(both_files, vec!["auth.json".to_string(), "traecli.toml".to_string()]);
+
+        // 2. Legacy profile with ONLY `cli/auth.json` -> export_bundle -> import_bundle normalizes to `auth.json`.
+        let host_cli = mgr.home_dir().join(".trae").join("cli");
+        std::fs::create_dir_all(&host_cli).unwrap();
+        std::fs::write(
+            host_cli.join("auth.json"),
+            r#"{"trae":{"user_email":"export@example.com","user_id":"u_exp","login_method":"trae_personal_browser"}}"#,
+        )
+        .unwrap();
+        let captured = mgr.capture_with_source(&agent_id, Some("Legacy Export"), Some("oauth")).unwrap();
+        let src_home = mgr.profile_home(&agent_id, &captured.id);
+        // Simulate pre-upgrade layout containing only `cli/auth.json`.
+        std::fs::create_dir_all(src_home.join("cli")).unwrap();
+        std::fs::rename(src_home.join("auth.json"), src_home.join("cli").join("auth.json")).unwrap();
+
+        let bundle = mgr.export_bundle(&agent_id, &captured.id).unwrap();
+        let exported_files = bundle["snapshot"]["profileFiles"].as_object().unwrap();
+        assert!(exported_files.contains_key("cli/auth.json"));
+        assert!(!exported_files.contains_key("auth.json"));
+
+        let imported = mgr.import_bundle(bundle).unwrap();
+        let imp_home = mgr.profile_home(&agent_id, &imported.id);
+        assert!(imp_home.join("auth.json").is_file());
+        assert!(!imp_home.join("cli").join("auth.json").exists());
+        let imp_toml = std::fs::read_to_string(imp_home.join("traecli.toml")).unwrap();
+        assert!(imp_toml.contains(r#"cli_auth_credentials_store = "file""#));
+
+        // 3. ApiKey account exports `traecli.toml` and NEVER exports `.yi-pat-fingerprint`.
+        let mut pat_req = SaveAccountRequest::for_agent(agent_id.clone());
+        pat_req.auth_kind = Some(AccountAuthKind::ApiKey);
+        pat_req.label = Some("Corp PAT".into());
+        pat_req.api_config = Some(ApiKeyConfig {
+            api_key: "pat_export_secret".into(),
+            base_url: "https://pat.example".into(),
+            ..Default::default()
+        });
+        let saved_pat = mgr.save(pat_req).unwrap();
+        let pat_home = mgr.profile_home(&agent_id, &saved_pat.id);
+        assert!(pat_home.join(".yi-pat-fingerprint").is_file());
+        let pat_bundle = mgr.export_bundle(&agent_id, &saved_pat.id).unwrap();
+        let pat_files = pat_bundle["snapshot"]["profileFiles"].as_object().unwrap();
+        assert!(pat_files.contains_key("traecli.toml"));
+        assert!(!pat_files.contains_key(".yi-pat-fingerprint"));
+    }
+
+    #[test]
+    fn trae_clone_truncate_native_history_normalizes_legacy_cli_sessions_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(crate::accounts::test_manager(
+            tmp.path().join("base"),
+            tmp.path().join("home"),
+        ));
+        let hub = Hub::with_accounts(
+            crate::store::Store::open_memory().unwrap(),
+            DaemonSettings::default(),
+            accounts.clone(),
+        );
+        let agent = TraeAgent::new();
+        let acc_id = "legacy-acc-1";
+        let profile_home = accounts.profile_home(agent.id(), acc_id);
+        let legacy_file = profile_home
+            .join("cli")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("18")
+            .join("rollout-old-ext-1.jsonl");
+        std::fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+        let rollout = [
+            r#"{"timestamp":"2026-12-18T10:00:00Z","type":"session_meta","payload":{"id":"old-ext-1","cwd":"/repo"}}"#,
+            r#"{"timestamp":"2026-12-18T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"turn 1"}}"#,
+            r#"{"timestamp":"2026-12-18T10:00:02Z","type":"event_msg","payload":{"type":"agent_message","message":"reply 1"}}"#,
+            r#"{"timestamp":"2026-12-18T10:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"turn 2"}}"#,
+            r#"{"timestamp":"2026-12-18T10:00:04Z","type":"event_msg","payload":{"type":"agent_message","message":"reply 2"}}"#,
+        ]
+        .join("\n");
+        std::fs::write(&legacy_file, format!("{rollout}\n")).unwrap();
+
+        let info: SessionInfo = serde_json::from_value(json!({
+            "id": "s-rewind",
+            "agent": "trae",
+            "tool": "acp",
+            "mode": "structured",
+            "cwd": "/repo",
+            "title": "Rewind Test",
+            "status": "idle",
+            "externalId": "old-ext-1",
+            "accountId": acc_id,
+            "createdAt": 1,
+            "updatedAt": 1,
+            "lastSeq": 0,
+            "pendingPermissions": 0,
+            "usage": {
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "costUsd": 0.0,
+                "credits": 0.0
+            }
+        }))
+        .unwrap();
+
+        let cloned_id = agent
+            .clone_truncate_native_history(&hub, &info, 1)
+            .expect("should produce cloned rollout");
+
+        // Legacy rollout was migrated out of `cli/sessions/` into `sessions/`,
+        // and the new truncated rollout was written directly under `sessions/`.
+        assert!(!legacy_file.exists());
+        let migrated = profile_home
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("18")
+            .join("rollout-old-ext-1.jsonl");
+        assert!(migrated.is_file());
+        let cloned = history::find_trae_file_in(&profile_home, &cloned_id).unwrap();
+        assert!(cloned.starts_with(profile_home.join("sessions")));
+        let cloned_raw = std::fs::read_to_string(&cloned).unwrap();
+        assert!(cloned_raw.contains("turn 1"));
+        assert!(!cloned_raw.contains("turn 2"));
     }
 }

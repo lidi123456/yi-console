@@ -1,4 +1,5 @@
-//! TRAE CLI rollout JSONL usage parser (`$TRAE_HOME/sessions/**/rollout-*.jsonl`).
+//! TRAE rollout JSONL usage parser (`$TRAECLI_HOME/sessions/**/rollout-*.jsonl`, with legacy
+//! `$TRAE_HOME/sessions/` fallback).
 
 use crate::stats::{cwd_key, u, ParsedFile, Rec};
 use crate::util::parse_iso;
@@ -6,7 +7,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use yi_proto::Usage;
 
-/// Parse a TRAE CLI rollout JSONL file (`session_meta`, `turn_context`, `event_msg`/`token_count`).
+/// Parse a TRAE rollout JSONL file (`session_meta`, `turn_context`, `event_msg`/`token_count`).
 ///
 /// Like upstream rollout logs, `token_count` events report cumulative `total_token_usage`; consecutive
 /// records are differenced to produce per-request token deltas.

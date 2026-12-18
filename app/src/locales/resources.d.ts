@@ -2315,7 +2315,8 @@ export default interface Resources {
       "targetNotFound": "Target account not found: {{id}}",
       "testConnectionUnsupported": "Connection testing is not supported for {{tool}}",
       "toolUnsupported": "This tool does not support account management",
-      "traeNotLoggedIn": "TRAE CLI is not signed in. Run traecli login or configure TRAECLI_PERSONAL_ACCESS_TOKEN first."
+      "traeInvalidHost": "TRAECLI_HOST must be a valid http:// or https:// URL (for example https://api.example.com)",
+      "traeNotLoggedIn": "TRAE is not signed in. Run traecli login or configure TRAECLI_PERSONAL_ACCESS_TOKEN first."
     },
     "acp": {
       "agentDisabled": "Custom ACP agent is disabled: {{name}}",
@@ -3130,7 +3131,7 @@ export default interface Resources {
       "toolUnsupported": "This tool does not have a single-provider account quota",
       "traeAddon": "Add-on Quota",
       "traeAgentPlan": "Agent Plan",
-      "traeModelsFailed": "TRAE CLI failed to load model list: {{cause}}",
+      "traeModelsFailed": "TRAE failed to load model list: {{cause}}",
       "traeNoActiveSubscription": "No active TRAE personal subscription",
       "traePersonalPlan": "Personal Plan",
       "unavailable": "Unavailable",

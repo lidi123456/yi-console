@@ -1,4 +1,4 @@
-//! TRAE CLI model and quota probes via official `traecli app-server` JSON-RPC
+//! TRAE model and quota probes via official `traecli app-server` JSON-RPC
 //! (with ACP `traecli acp serve` fallback for models).
 
 use crate::agents::common::acp_effort::EffortAcpProbe;
@@ -9,24 +9,74 @@ use crate::probe::{
 };
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use yi_proto::*;
 
 const CLIENT_NAME: &str = "yi-console";
 
 fn ensure_trae_home_exists(penv: &ProbeEnv) {
-    if let Some(dir) = penv
-        .env
-        .get("TRAE_HOME")
-        .filter(|s| !s.trim().is_empty())
-        .map(|d| crate::paths::expand(d))
-    {
-        let _ = std::fs::create_dir_all(dir);
-    } else if let Some(dir) = crate::tools::host_env_var("TRAE_HOME")
-        .filter(|s| !s.trim().is_empty())
-        .map(|d| crate::paths::expand(&d))
-    {
-        let _ = std::fs::create_dir_all(dir);
+    for var in ["TRAE_HOME", "TRAECLI_HOME"] {
+        if let Some(dir) = penv
+            .env
+            .get(var)
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| crate::paths::expand(d))
+        {
+            let _ = std::fs::create_dir_all(dir);
+        } else if !penv.env_unset.iter().any(|u| u == var) {
+            if let Some(dir) = crate::tools::host_env_var(var)
+                .filter(|s| !s.trim().is_empty())
+                .map(|d| crate::paths::expand(&d))
+            {
+                let _ = std::fs::create_dir_all(dir);
+            }
+        }
+    }
+}
+
+fn scrub_json_value(v: &mut Value, env: &BTreeMap<String, String>) {
+    match v {
+        Value::String(s) => {
+            let clean = super::accounts::scrub_trae_secrets(s, env);
+            if clean != *s {
+                *s = clean;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_json_value(item, env);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_json_value(val, env);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn scrub_probe_err(err: anyhow::Error, env: &BTreeMap<String, String>) -> anyhow::Error {
+    if env.is_empty() {
+        return err;
+    }
+    if let Some(app) = err.downcast_ref::<AppError>() {
+        let mut clean = app.clone();
+        clean.message = super::accounts::scrub_trae_secrets(&clean.message, env);
+        if let Some(ref mut detail) = clean.detail {
+            for val in detail.params.values_mut() {
+                scrub_json_value(val, env);
+            }
+        }
+        return clean.into();
+    }
+    let msg = err.to_string();
+    let clean = super::accounts::scrub_trae_secrets(&msg, env);
+    if clean != msg {
+        anyhow::anyhow!(clean)
+    } else {
+        err
     }
 }
 
@@ -213,10 +263,12 @@ pub(crate) async fn probe(
         if !want_quota {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem >= Duration::from_secs(5) {
-                return acp_model_fallback(&program, penv, rem).await;
+                return acp_model_fallback(&program, penv, rem)
+                    .await
+                    .map_err(|e| scrub_probe_err(e, &penv.env));
             }
         }
-        return Err(err);
+        return Err(scrub_probe_err(err, &penv.env));
     }
 
     if let Some(err) = init_error {
@@ -230,33 +282,35 @@ pub(crate) async fn probe(
                 }
             }
         }
+        let clean = super::accounts::scrub_trae_secrets(&err, &penv.env);
         bail!(AppError::i18n(
             "quota.usageReadFailed",
-            format!("TRAE CLI initialize failed: {err}"),
+            format!("TRAE initialize failed: {clean}"),
         )
-        .param("cause", err));
+        .param("cause", clean));
     }
 
     if want_quota {
         if account.is_null() && requires_auth {
             bail!(AppError::unauthorized(
                 "account.traeNotLoggedIn",
-                "TRAE CLI is not signed in. Run `traecli login` first.",
+                "TRAE is not signed in. Run `traecli login` first.",
             ));
         }
         if let Some(err) = limits_error.or(account_error) {
-            if looks_like_auth_err(&err) {
+            let clean = super::accounts::scrub_trae_secrets(&err, &penv.env);
+            if looks_like_auth_err(&clean) {
                 bail!(AppError::unauthorized(
                     "account.traeNotLoggedIn",
-                    format!("TRAE CLI authentication error: {err}"),
+                    format!("TRAE authentication error: {clean}"),
                 ));
             }
             if limits_resp.is_null() {
                 bail!(AppError::i18n(
                     "quota.usageReadFailed",
-                    format!("Failed to read TRAE CLI quota: {err}"),
+                    format!("Failed to read TRAE quota: {clean}"),
                 )
-                .param("cause", err));
+                .param("cause", clean));
             }
         }
         out.quota = Some(trae_quota(&account, &limits_resp));
@@ -270,11 +324,12 @@ pub(crate) async fn probe(
             }
         }
         if let Some(e) = models_error {
+            let clean = super::accounts::scrub_trae_secrets(&e, &penv.env);
             bail!(AppError::i18n(
                 "quota.traeModelsFailed",
-                format!("TRAE CLI failed to load model list: {e}"),
+                format!("TRAE failed to load model list: {clean}"),
             )
-            .param("cause", e));
+            .param("cause", clean));
         }
     }
     Ok(out)
@@ -518,5 +573,67 @@ mod tests {
         assert_eq!(ws[0]["labelKey"], "quota.traeAgentPlan");
         assert_eq!(ws[2]["usedPercent"], 27.5);
         assert_eq!(ws[2]["resetsAt"], 1794000000000i64);
+    }
+
+    #[test]
+    fn scrub_probe_err_redacts_app_error_params_and_plain_errors_keeping_paths() {
+        let mut env = BTreeMap::new();
+        env.insert("TRAE_HOME".into(), "/profiles/p1".into());
+        env.insert("TRAECLI_HOME".into(), "/profiles/p1".into());
+        env.insert("TRAECLI_HOST".into(), "https://corp.trae.example".into());
+        env.insert(
+            "TRAECLI_PERSONAL_ACCESS_TOKEN".into(),
+            "trae_pat_secret_abc".into(),
+        );
+        env.insert("TRAECLI_BYTECLOUD_JWT".into(), "jwt_secret_xyz".into());
+
+        // AppError with nested JSON object in detail.params.
+        let app_err: anyhow::Error = AppError::i18n(
+            "quota.traeModelsFailed",
+            "TRAE failed at https://corp.trae.example using trae_pat_secret_abc",
+        )
+        .param(
+            "cause",
+            json!({
+                "raw": "token=trae_pat_secret_abc jwt=jwt_secret_xyz home=/profiles/p1",
+                "nested": ["jwt_secret_xyz", "https://corp.trae.example"]
+            }),
+        )
+        .into();
+
+        let scrubbed = scrub_probe_err(app_err, &env);
+        let app = scrubbed.downcast_ref::<AppError>().expect("AppError preserved");
+        assert!(app.message.contains("https://corp.trae.example"));
+        assert!(!app.message.contains("trae_pat_secret_abc"));
+        let cause = &app.detail.as_ref().unwrap().params["cause"];
+        let raw = cause["raw"].as_str().unwrap();
+        assert!(raw.contains("/profiles/p1"));
+        assert!(!raw.contains("trae_pat_secret_abc"));
+        assert!(!raw.contains("jwt_secret_xyz"));
+        assert_eq!(cause["nested"][0], "[REDACTED]");
+        assert_eq!(cause["nested"][1], "https://corp.trae.example");
+
+        // Plain anyhow error.
+        let plain = anyhow::anyhow!(
+            "connect https://corp.trae.example failed with trae_pat_secret_abc"
+        );
+        let scrubbed_plain = scrub_probe_err(plain, &env).to_string();
+        assert!(scrubbed_plain.contains("https://corp.trae.example"));
+        assert!(!scrubbed_plain.contains("trae_pat_secret_abc"));
+        assert!(scrubbed_plain.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn ensure_trae_home_exists_creates_both_trae_home_and_traecli_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h1 = tmp.path().join("a-home");
+        let h2 = tmp.path().join("b-cli-home");
+        let mut penv = ProbeEnv::default();
+        penv.env.insert("TRAE_HOME".into(), h1.display().to_string());
+        penv.env
+            .insert("TRAECLI_HOME".into(), h2.display().to_string());
+        ensure_trae_home_exists(&penv);
+        assert!(h1.is_dir());
+        assert!(h2.is_dir());
     }
 }

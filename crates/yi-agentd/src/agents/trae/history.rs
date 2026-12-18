@@ -1,4 +1,4 @@
-//! TRAE CLI local rollout history scanning, offline reading, and terminal session discovery.
+//! TRAE local rollout history scanning, offline reading, and terminal session discovery.
 
 use crate::history::{
     lookup_cached_path, mtime_ms, newest_matching_file, read_tail_lines_window, remember_path,
@@ -22,19 +22,35 @@ pub(crate) fn trae_home_default() -> PathBuf {
         .unwrap_or_else(|| crate::paths::home().join(".trae"))
 }
 
-pub(crate) fn trae_root() -> PathBuf {
-    trae_home_default().join("sessions")
+pub(crate) fn traecli_home_default() -> PathBuf {
+    crate::tools::host_env_var("TRAECLI_HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(|d| crate::paths::expand(&d))
+        .unwrap_or_else(|| trae_home_default().join("cli"))
 }
 
-/// All TRAE CLI sessions directories (host default plus every managed account profile).
+pub(crate) fn trae_root() -> PathBuf {
+    traecli_home_default().join("sessions")
+}
+
+/// All TRAE sessions directories (host default plus legacy `~/.trae/sessions` and every managed account profile).
 pub(crate) fn trae_roots() -> Vec<PathBuf> {
-    let mut roots = vec![trae_root()];
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    push_unique(trae_root());
+    push_unique(trae_home_default().join("sessions"));
     let acct_dir = crate::paths::base_dir().join("accounts").join(super::ID);
     if let Ok(rd) = std::fs::read_dir(acct_dir) {
         for e in rd.flatten() {
-            let p = e.path().join("home").join("sessions");
-            if p.is_dir() && !roots.contains(&p) {
-                roots.push(p);
+            let home = e.path().join("home");
+            for p in [home.join("sessions"), home.join("cli").join("sessions")] {
+                if p.is_dir() {
+                    push_unique(p);
+                }
             }
         }
     }
@@ -59,16 +75,21 @@ pub(crate) fn stem_matches_id(path: &Path, id: &str) -> bool {
 }
 
 pub(crate) fn find_trae_file_in(trae_home: &Path, id: &str) -> Option<PathBuf> {
-    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+    if !crate::agents::common::is_safe_session_id(id) {
         return None;
     }
-    let sessions_dir = if trae_home.file_name().and_then(|s| s.to_str()) == Some("sessions") {
-        trae_home.to_path_buf()
+    let search_dirs = if trae_home.file_name().and_then(|s| s.to_str()) == Some("sessions") {
+        vec![trae_home.to_path_buf()]
     } else {
-        trae_home.join("sessions")
+        vec![
+            trae_home.join("sessions"),
+            trae_home.join("cli").join("sessions"),
+        ]
     };
     let mut candidates = vec![];
-    walk_jsonl(&sessions_dir, &mut candidates, 0);
+    for dir in search_dirs {
+        walk_jsonl(&dir, &mut candidates, 0);
+    }
     newest_matching_file(candidates.into_iter().filter(|p| stem_matches_id(p, id)))
 }
 
@@ -465,4 +486,39 @@ pub(crate) fn read_trae_limited(
         }
     }
     Ok((res, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_trae_file_in_supports_cli_sessions_sessions_leaf_and_unsafe_id_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("trae-home");
+        let cli_rollout = home
+            .join("cli")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("18")
+            .join("rollout-sess-1.jsonl");
+        std::fs::create_dir_all(cli_rollout.parent().unwrap()).unwrap();
+        std::fs::write(&cli_rollout, "{}\n").unwrap();
+
+        assert_eq!(find_trae_file_in(&home, "sess-1"), Some(cli_rollout.clone()));
+
+        // Passing a directory already named `sessions` must scan it directly
+        // without appending `sessions/` or `cli/sessions/`.
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let direct = sessions_dir.join("rollout-direct-1.jsonl");
+        std::fs::write(&direct, "{}\n").unwrap();
+        assert_eq!(find_trae_file_in(&sessions_dir, "direct-1"), Some(direct));
+
+        // Unsafe session IDs are rejected.
+        for bad in ["", "../escape", "a/b", "a\\b", "has space"] {
+            assert_eq!(find_trae_file_in(&home, bad), None, "bad={bad:?}");
+        }
+    }
 }
