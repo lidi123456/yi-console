@@ -684,54 +684,68 @@ impl Engine {
             }
             methods::TASKS_CLEANUP => {
                 let tid = req_str(&a, "id")?;
-                let mut t = self.store.task(tid)?;
-                if !t.state.is_terminal() {
-                    return Err(AppError::coded(
-                        error_codes::CONFLICT,
-                        "bots.taskStillActive",
-                        "Only completed, failed, or stopped tasks can be cleaned up",
-                    )
-                    .into());
+                let bot_id = self.store.task(tid)?.bot_id;
+                let _cleaning_guard = self.try_acquire_cleaning_bot(&bot_id)?;
+                let outcome = self
+                    .cleanup_single_ended_task(tid, None, None, false)
+                    .await?;
+                if let Some(err) = outcome.error {
+                    if outcome.mutated {
+                        self.changed();
+                    }
+                    return Err(anyhow!(err));
                 }
-                let is_adopted = t.spec["adopted"].as_bool() == Some(true);
-                let bot_wt = super::helpers::has_bot_created_worktree(&t);
-                let bot_sess = super::helpers::has_bot_created_session(&t);
-                if is_adopted && !bot_wt && !bot_sess {
-                    if let Some(sid) = t.session_id.as_deref() {
-                        let _ = self.rpc("session.setBot", json!({ "sessionId": sid, "bot": Value::Null })).await;
-                    }
-                    if let Some(priors) = t.spec["priorSessions"].as_array() {
-                        for p in priors {
-                            if let Some(psid) = p["sessionId"].as_str() {
-                                let _ = self
-                                    .rpc("session.setBot", json!({ "sessionId": psid, "bot": Value::Null }))
-                                    .await;
-                            }
-                        }
-                    }
-                    let now = now_ms();
-                    let _ = self.store.update_task(&t.id, |fresh| {
-                        fresh.session_id = None;
-                        fresh.worktree = None;
-                        fresh.cleaned_at = Some(now);
-                        Ok(Some(()))
-                    });
+                if outcome.mutated {
                     self.changed();
-                    return Ok(json!({ "ok": true, "worktreeRemoved": false }));
                 }
-                let wt_removed = if bot_wt { self.drop_worktree(&mut t).await } else { false };
-                self.clean_task(&mut t).await;
-                self.changed();
-                Ok(json!({ "ok": true, "worktreeRemoved": wt_removed }))
+                Ok(json!({
+                    "ok": true,
+                    "worktreeRemoved": matches!(
+                        outcome.worktree.status,
+                        super::tasks::WorktreeCleanupStatus::Removed
+                            | super::tasks::WorktreeCleanupStatus::AlreadyGone
+                    ),
+                    "worktreeKeptReason": outcome.worktree.reason,
+                    "sessionsDeleted": outcome.sessions_deleted,
+                    "sessionsUnbound": outcome.sessions_unbound,
+                }))
+            }
+            methods::TASKS_CLEANUP_ENDED => {
+                let bot_id = req_str(&a, "botId")?;
+                let task_ids = super::tasks::parse_task_ids_param(&a, "taskIds")?;
+                let include_failed = super::helpers::opt_bool(&a, "includeFailed", true)?;
+                let recheck_kept_worktrees =
+                    super::helpers::opt_bool(&a, "recheckKeptWorktrees", false)?;
+                let dry_run = super::helpers::opt_bool(&a, "dryRun", false)?;
+                self.cleanup_ended_tasks_batch(
+                    bot_id,
+                    task_ids,
+                    include_failed,
+                    recheck_kept_worktrees,
+                    dry_run,
+                )
+                .await
             }
             methods::TASKS_REMOVE_WORKTREE => {
                 let tid = req_str(&a, "id")?;
                 let mut t = self.store.task(tid)?;
-                if t.spec["adopted"].as_bool() == Some(true) && !super::helpers::has_bot_created_worktree(&t) {
+                let _cleaning_guard = self.try_acquire_cleaning_bot(&t.bot_id)?;
+                if t.spec["adopted"].as_bool() == Some(true)
+                    && !super::helpers::has_bot_created_worktree(&t)
+                {
                     bail!("Adopted sessions own their own worktree; release the session instead of deleting its worktree.");
                 }
-                let removed = self.drop_worktree(&mut t).await;
-                self.changed();
+                let res = self
+                    .drop_worktree_safe(&mut t, false, false, false, None)
+                    .await;
+                let removed = matches!(
+                    res.status,
+                    super::tasks::WorktreeCleanupStatus::Removed
+                        | super::tasks::WorktreeCleanupStatus::AlreadyGone
+                );
+                if removed || res.metadata_updated {
+                    self.changed();
+                }
                 Ok(json!({ "removed": removed }))
             }
 

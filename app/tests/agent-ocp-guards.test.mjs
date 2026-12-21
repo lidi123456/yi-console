@@ -39,6 +39,7 @@ describe('frontend AI Agent OCP guards', () => {
       'historyModel.ts',
       'historyCache.ts',
       'statsCore.ts',
+      'botCleanup.ts',
     ];
     for (const rel of files) {
       const content = fs.readFileSync(path.join(APP_SRC, rel), 'utf8');

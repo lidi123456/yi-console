@@ -190,6 +190,34 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
             json!({"task_id": {"type": "string"}, "result": {"type": "string", "enum": ["done", "failed"]}, "summary": {"type": "string"}}),
             &["task_id", "result", "summary"],
         ),
+        bot_action(
+            "tasks",
+            "cleanup_tasks",
+            "Clean up sessions and clean merged worktrees for ended tasks (done, failed, or stopped) belonging to this Bot. Owner turns only. Never deletes active/ready tasks, the Bot's own session, adopted user sessions, or dirty/unmerged worktrees; task records remain in history.",
+            json!({
+                "task_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of ended task IDs to clean up (max 500; explicit [] is a no-op; omit to auto-scan actionable ended tasks; passing IDs with kept dirty/unmerged worktrees rechecks them)"
+                },
+                "include_failed": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "When `task_ids` is omitted, also include `failed` tasks alongside `done` and `stopped` (default: true)"
+                },
+                "recheck_kept_worktrees": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When `task_ids` is omitted, also recheck ended tasks whose sessions were already cleaned and only have a previously kept dirty/unmerged worktree (default: false)"
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Preview what would be cleaned without modifying sessions or worktrees (default: false)"
+                }
+            }),
+            &[],
+        ),
         // events & comms
         bot_action("events", "ignore", "Mark events as ignored with a short reason.", json!({"event_ids": ids(), "reason": {"type": "string"}}), &["event_ids", "reason"]),
         bot_action(

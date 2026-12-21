@@ -1878,6 +1878,61 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn ended_tasks_for_bot(&self, bot_id: &str, include_failed: bool) -> Result<Vec<TaskRow>> {
+        let c = self.db.lock().unwrap();
+        let states = if include_failed {
+            "('done','failed','stopped')"
+        } else {
+            "('done','stopped')"
+        };
+        let sql = format!(
+            "SELECT {} FROM tasks \
+             WHERE bot_id = ?1 \
+               AND state IN {states} \
+               AND (session_id IS NOT NULL OR worktree IS NOT NULL OR cleaned_at IS NULL) \
+             ORDER BY COALESCE(ended_at, created_at) ASC",
+            Self::TASK_COLS
+        );
+        let mut st = c.prepare(&sql)?;
+        let rows = st
+            .query_map([bot_id], Self::parse_task)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn non_terminal_session_ids(&self) -> Result<std::collections::HashSet<String>> {
+        self.non_terminal_session_ids_excluding(None)
+    }
+
+    pub fn non_terminal_session_ids_excluding(
+        &self,
+        exclude_task_id: Option<&str>,
+    ) -> Result<std::collections::HashSet<String>> {
+        let c = self.db.lock().unwrap();
+        let mut out = std::collections::HashSet::new();
+        if let Some(tid) = exclude_task_id {
+            let mut st = c.prepare(
+                "SELECT session_id FROM tasks \
+                 WHERE state NOT IN ('done','failed','stopped') \
+                   AND session_id IS NOT NULL \
+                   AND id != ?1",
+            )?;
+            for row in st.query_map([tid], |r| r.get::<_, String>(0))? {
+                out.insert(row?);
+            }
+        } else {
+            let mut st = c.prepare(
+                "SELECT session_id FROM tasks \
+                 WHERE state NOT IN ('done','failed','stopped') \
+                   AND session_id IS NOT NULL",
+            )?;
+            for row in st.query_map([], |r| r.get::<_, String>(0))? {
+                out.insert(row?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn tasks_since(&self, bot_id: &str, since_ms: i64) -> Result<u32> {
         let c = self.db.lock().unwrap();
         let n: u32 = c.query_row("SELECT COUNT(*) FROM tasks WHERE bot_id = ?1 AND created_at >= ?2", params![bot_id, since_ms], |r| r.get(0))?;

@@ -277,6 +277,13 @@ pub fn has_bot_created_worktree(t: &TaskRow) -> bool {
     let Some(wt) = t.worktree.as_ref() else {
         return false;
     };
+    if !wt["path"]
+        .as_str()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
     if t.spec["adopted"].as_bool() != Some(true) {
         return true;
     }
@@ -289,14 +296,37 @@ pub fn has_bot_created_worktree(t: &TaskRow) -> bool {
         .is_some_and(|arr| !arr.is_empty())
 }
 
+/// True when `wt` is already marked as kept because of uncommitted changes or unmerged commits.
+pub fn is_known_kept_worktree(wt: &Value) -> bool {
+    wt["dirty"].as_bool() == Some(true) || wt["unmerged"].as_bool() == Some(true)
+}
+
+/// True when `t` still has uncleaned `priorSessions` entries.
+/// For legacy rows created before `cleaned` flags existed, `cleaned_at.is_some() && session_id.is_none()`
+/// treats old entries as already cleaned.
+pub fn has_uncleaned_prior_sessions(t: &TaskRow) -> bool {
+    if t.cleaned_at.is_some() && t.session_id.is_none() {
+        return false;
+    }
+    t.spec["priorSessions"].as_array().is_some_and(|arr| {
+        arr.iter().any(|p| {
+            p["sessionId"]
+                .as_str()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                && p["cleaned"].as_bool() != Some(true)
+        })
+    })
+}
+
 /// True when the task owns at least one Bot-created session (separate from the user's original
 /// adopted session) that still needs cleanup even after its worktree has already been removed.
 pub fn has_bot_created_session(t: &TaskRow) -> bool {
+    if t.cleaned_at.is_some() && t.session_id.is_none() {
+        return false;
+    }
     if t.spec["adopted"].as_bool() != Some(true) {
-        return t.session_id.is_some()
-            || t.spec["priorSessions"]
-                .as_array()
-                .is_some_and(|arr| !arr.is_empty());
+        return t.session_id.is_some() || has_uncleaned_prior_sessions(t);
     }
     let adopted_sid = adopted_user_session_id(t);
     if t.session_id
@@ -305,13 +335,68 @@ pub fn has_bot_created_session(t: &TaskRow) -> bool {
     {
         return true;
     }
-    t.spec["priorSessions"]
-        .as_array()
-        .is_some_and(|arr| {
-            arr.iter()
-                .filter_map(|p| p["sessionId"].as_str())
-                .any(|psid| adopted_sid != Some(psid))
+    t.spec["priorSessions"].as_array().is_some_and(|arr| {
+        arr.iter().any(|p| {
+            p["cleaned"].as_bool() != Some(true)
+                && p["sessionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|psid| !psid.is_empty() && adopted_sid != Some(psid))
         })
+    })
+}
+
+/// Strict boolean parser: missing/null -> `default`; bool -> `Ok(b)`; any other type -> `INVALID_PARAMS`.
+pub fn opt_bool(a: &Value, key: &str, default: bool) -> Result<bool> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(
+            yi_proto::AppError::invalid_params(format!("Parameter `{key}` must be a boolean"))
+                .into(),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskCleanupClass {
+    /// Has live/prior sessions to delete or unbind, or a removable/unchecked Bot worktree,
+    /// or a pure-adopted task whose record still references session/worktree.
+    Actionable,
+    /// Sessions already cleaned; only a known dirty or unmerged Bot-created worktree remains.
+    KeptWorktreeOnly,
+    /// Fully clean (no sessions, no worktree).
+    Clean,
+}
+
+pub fn classify_ended_task_cleanup(t: &TaskRow) -> TaskCleanupClass {
+    if !t.state.is_terminal() {
+        return TaskCleanupClass::Clean;
+    }
+    let is_adopted = t.spec["adopted"].as_bool() == Some(true);
+    let bot_wt = has_bot_created_worktree(t);
+    let bot_sess = has_bot_created_session(t);
+    let has_sessions = t.session_id.is_some() || has_uncleaned_prior_sessions(t);
+
+    if is_adopted && !bot_wt && !bot_sess {
+        return if has_sessions || t.worktree.is_some() {
+            TaskCleanupClass::Actionable
+        } else {
+            TaskCleanupClass::Clean
+        };
+    }
+
+    if has_sessions {
+        return TaskCleanupClass::Actionable;
+    }
+    if bot_wt {
+        return match t.worktree.as_ref() {
+            Some(wt) if is_known_kept_worktree(wt) => TaskCleanupClass::KeptWorktreeOnly,
+            Some(_) => TaskCleanupClass::Actionable,
+            None => TaskCleanupClass::Clean,
+        };
+    }
+    TaskCleanupClass::Clean
 }
 
 /// Sanitize a display label placed in an authoritative `[YiConsole: ...]` header outside fences.

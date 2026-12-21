@@ -1,6 +1,8 @@
 use super::helpers::{
-    brief, is_desktop_unavailable, is_not_git_repo, now_ms, phase1_handoff_text, task_uses_browser, task_uses_computer,
-    truncate,
+    adopted_user_session_id, brief, classify_ended_task_cleanup, has_bot_created_session,
+    has_bot_created_worktree, has_uncleaned_prior_sessions, is_desktop_unavailable,
+    is_not_git_repo, is_session_not_found, now_ms, phase1_handoff_text, task_uses_browser,
+    task_uses_computer, truncate, TaskCleanupClass,
 };
 use super::{Engine, ENGINE_ORIGIN};
 use crate::config::BotConfig;
@@ -8,7 +10,201 @@ use crate::prompt;
 use crate::store::{EventRow, TaskRow, TaskState};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use yi_proto::{error_codes, AppError};
+
+pub(super) const MAX_CLEANUP_BATCH: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorktreeCleanupStatus {
+    None,
+    Removed,
+    AlreadyGone,
+    KeptDirty,
+    KeptUnmerged,
+    KeptAdopted,
+    AbortedNotTerminal,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct WorktreeCleanupResult {
+    pub status: WorktreeCleanupStatus,
+    pub path: Option<String>,
+    pub branch: Option<String>,
+    pub reason: Option<&'static str>,
+    pub error: Option<String>,
+    pub metadata_updated: bool,
+}
+
+impl WorktreeCleanupResult {
+    fn none() -> Self {
+        Self {
+            status: WorktreeCleanupStatus::None,
+            path: None,
+            branch: None,
+            reason: None,
+            error: None,
+            metadata_updated: false,
+        }
+    }
+
+    fn kept_adopted() -> Self {
+        Self {
+            status: WorktreeCleanupStatus::KeptAdopted,
+            path: None,
+            branch: None,
+            reason: None,
+            error: None,
+            metadata_updated: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RepoBranchLookup {
+    Loaded {
+        default_branch: String,
+        branches: HashMap<String, bool>,
+    },
+    NoDefaultBranch,
+    Failed(String),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RepoBranchCache {
+    repos: HashMap<String, RepoBranchLookup>,
+}
+
+enum WorktreeFlagPatch {
+    Dirty,
+    Unmerged,
+    Error(String),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SessionCleanupOutcome {
+    pub sessions_deleted: u32,
+    pub sessions_unbound: u32,
+    pub mutated: bool,
+    pub aborted_not_terminal: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub(super) struct SingleTaskCleanupOutcome {
+    pub task_id: String,
+    pub title: String,
+    pub cleaned: bool,
+    pub already_clean: bool,
+    pub sessions_deleted: u32,
+    pub sessions_unbound: u32,
+    pub worktree: WorktreeCleanupResult,
+    pub mutated: bool,
+    pub error: Option<String>,
+}
+
+fn app_err_key(e: &anyhow::Error) -> Option<&str> {
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<AppError>().and_then(AppError::key))
+}
+
+fn is_worktree_gone_error(e: &anyhow::Error) -> bool {
+    if matches!(
+        app_err_key(e),
+        Some("git.worktreeNotFound" | "git.notRepo" | "git.worktreeRootNotFound")
+    ) {
+        return true;
+    }
+    is_not_git_repo(e)
+}
+
+pub(super) fn parse_task_ids_param(a: &Value, key: &str) -> Result<Option<Vec<String>>> {
+    let Some(val) = a.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(AppError::invalid_params(format!(
+            "Parameter `{key}` must be an array of task IDs"
+        ))
+        .into());
+    };
+    if arr.len() > MAX_CLEANUP_BATCH {
+        return Err(AppError::invalid_params(format!(
+            "Parameter `{key}` accepts at most {MAX_CLEANUP_BATCH} task IDs"
+        ))
+        .into());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(AppError::invalid_params(format!(
+                "Every element of `{key}` must be a non-empty string"
+            ))
+            .into());
+        };
+        if seen.insert(s.to_string()) {
+            out.push(s.to_string());
+        }
+    }
+    Ok(Some(out))
+}
+
+fn collect_pending_task_sessions(t: &TaskRow) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(sid) = t
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if seen.insert(sid.to_string()) {
+            out.push(sid.to_string());
+        }
+    }
+    let legacy_priors_cleaned = t.cleaned_at.is_some() && t.session_id.is_none();
+    if !legacy_priors_cleaned {
+        if let Some(priors) = t.spec["priorSessions"].as_array() {
+            for p in priors {
+                if p["cleaned"].as_bool() == Some(true) {
+                    continue;
+                }
+                if let Some(psid) = p["sessionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if seen.insert(psid.to_string()) {
+                        out.push(psid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn mark_prior_sessions_cleaned(spec: &mut Value) {
+    if let Some(priors) = spec.get_mut("priorSessions").and_then(Value::as_array_mut) {
+        for p in priors {
+            if let Some(obj) = p.as_object_mut() {
+                let has_sid = obj
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if has_sid {
+                    obj.insert("cleaned".into(), json!(true));
+                }
+            }
+        }
+    }
+}
 
 fn worktree_add_payload(t: &TaskRow) -> Value {
     let mut payload = json!({
@@ -810,78 +1006,1102 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) async fn drop_worktree(&self, t: &mut TaskRow) -> bool {
-        let Some(path) = t.worktree.as_ref().and_then(|w| w["path"].as_str()).map(str::to_string) else {
-            return true;
-        };
-        let dirty = self
-            .rpc("git.changes", json!({ "cwd": path }))
+    async fn lookup_repo_branches(
+        &self,
+        repo_key: &str,
+        branch_cache: Option<&mut RepoBranchCache>,
+    ) -> RepoBranchLookup {
+        if let Some(cache) = branch_cache.as_deref() {
+            if let Some(hit) = cache.repos.get(repo_key) {
+                return hit.clone();
+            }
+        }
+        let lookup = match self
+            .rpc(
+                "git.branches",
+                json!({ "cwd": repo_key, "includeRemote": false }),
+            )
             .await
-            .ok()
-            .and_then(|v| v["files"].as_array().map(|a| !a.is_empty()))
-            .unwrap_or(false);
-        if dirty {
-            let _ = self.store.update_task(&t.id, |fresh| {
-                if let Some(w) = fresh.worktree.as_mut().and_then(Value::as_object_mut) {
-                    w.insert("dirty".into(), json!(true));
-                }
-                Ok(Some(()))
-            });
+        {
+            Err(e) => RepoBranchLookup::Failed(format!("{e:#}")),
+            Ok(bv) => match bv.get("branches").and_then(Value::as_array) {
+                None => RepoBranchLookup::Failed(
+                    "git.branches response missing branches array".into(),
+                ),
+                Some(arr) => match bv["defaultBranch"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => RepoBranchLookup::NoDefaultBranch,
+                    Some(def) => {
+                        let mut branches = HashMap::with_capacity(arr.len());
+                        for item in arr {
+                            if let Some(name) = item["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                branches.insert(
+                                    name.to_string(),
+                                    item["merged"].as_bool() == Some(true),
+                                );
+                            }
+                        }
+                        RepoBranchLookup::Loaded {
+                            default_branch: def.to_string(),
+                            branches,
+                        }
+                    }
+                },
+            },
+        };
+        if let Some(cache) = branch_cache {
+            cache.repos.insert(repo_key.to_string(), lookup.clone());
+        }
+        lookup
+    }
+
+    pub(super) fn is_task_in_flight(&self, task_id: &str) -> bool {
+        if self.starting_tasks.lock().unwrap().contains_key(task_id) {
+            return true;
+        }
+        self.task_busy
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn preflight_terminal_worktree(&self, t: &TaskRow, expected_path: &str) -> bool {
+        if self.is_task_in_flight(&t.id) {
             return false;
         }
-        if let Some(sid) = &t.session_id {
-            let _ = self.rpc("session.kill", json!({ "sessionId": sid })).await;
+        let Ok(latest) = self.store.task(&t.id) else {
+            return false;
+        };
+        latest.state.is_terminal()
+            && latest
+                .worktree
+                .as_ref()
+                .and_then(|w| w["path"].as_str())
+                .map(str::trim)
+                == Some(expected_path)
+            && latest.session_id == t.session_id
+    }
+
+    fn cas_mark_worktree_flag(
+        &self,
+        t: &mut TaskRow,
+        expected_path: &str,
+        require_terminal: bool,
+        patch: WorktreeFlagPatch,
+    ) -> bool {
+        let Ok(Some(updated_wt)) = self.store.update_task(&t.id, |fresh| {
+            if require_terminal && !fresh.state.is_terminal() {
+                return Ok(None);
+            }
+            let Some(w) = fresh.worktree.as_mut().and_then(Value::as_object_mut) else {
+                return Ok(None);
+            };
+            if w.get("path").and_then(Value::as_str).map(str::trim) != Some(expected_path) {
+                return Ok(None);
+            }
+            let before = w.clone();
+            match &patch {
+                WorktreeFlagPatch::Dirty => {
+                    w.insert("dirty".into(), json!(true));
+                    w.remove("unmerged");
+                    w.remove("error");
+                }
+                WorktreeFlagPatch::Unmerged => {
+                    w.insert("unmerged".into(), json!(true));
+                    w.remove("dirty");
+                    w.remove("error");
+                }
+                WorktreeFlagPatch::Error(msg) => {
+                    w.insert("error".into(), json!(truncate(msg, 200)));
+                }
+            }
+            if *w == before {
+                return Ok(None);
+            }
+            Ok(Some(fresh.worktree.clone()))
+        }) else {
+            return false;
+        };
+        t.worktree = updated_wt;
+        true
+    }
+
+    fn cas_clear_worktree(&self, t: &mut TaskRow, expected_path: &str, require_terminal: bool) -> bool {
+        let Ok(Some(())) = self.store.update_task(&t.id, |fresh| {
+            if require_terminal && !fresh.state.is_terminal() {
+                return Ok(None);
+            }
+            if fresh
+                .worktree
+                .as_ref()
+                .and_then(|w| w["path"].as_str())
+                .map(str::trim)
+                != Some(expected_path)
+            {
+                return Ok(None);
+            }
+            fresh.worktree = None;
+            Ok(Some(()))
+        }) else {
+            return false;
+        };
+        t.worktree = None;
+        true
+    }
+
+    pub(super) async fn drop_worktree_safe(
+        &self,
+        t: &mut TaskRow,
+        keep_unmerged: bool,
+        require_terminal: bool,
+        dry_run: bool,
+        branch_cache: Option<&mut RepoBranchCache>,
+    ) -> WorktreeCleanupResult {
+        // 1. Extract worktree path
+        let Some(path) = t
+            .worktree
+            .as_ref()
+            .and_then(|w| w["path"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return WorktreeCleanupResult::none();
+        };
+        let stored_branch = t
+            .worktree
+            .as_ref()
+            .and_then(|w| w["branch"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // 2. Check uncommitted changes and directory existence (100% fail-closed)
+        let changes_val = match self
+            .rpc("git.changes", json!({ "cwd": path, "diff": false }))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let err = format!("{e:#}");
+                let metadata_updated = if !dry_run {
+                    self.cas_mark_worktree_flag(
+                        t,
+                        &path,
+                        require_terminal,
+                        WorktreeFlagPatch::Error(err.clone()),
+                    )
+                } else {
+                    false
+                };
+                return WorktreeCleanupResult {
+                    status: WorktreeCleanupStatus::Error,
+                    path: Some(path),
+                    branch: stored_branch,
+                    reason: Some("error"),
+                    error: Some(err),
+                    metadata_updated,
+                };
+            }
+        };
+
+        // Case A: directory missing or no longer a git repository (`repo: null`)
+        if changes_val.get("repo").is_some_and(Value::is_null) {
+            if dry_run {
+                return WorktreeCleanupResult {
+                    status: WorktreeCleanupStatus::AlreadyGone,
+                    path: Some(path),
+                    branch: stored_branch,
+                    reason: None,
+                    error: None,
+                    metadata_updated: false,
+                };
+            }
+            if require_terminal && !self.preflight_terminal_worktree(t, &path) {
+                return WorktreeCleanupResult {
+                    status: WorktreeCleanupStatus::AbortedNotTerminal,
+                    path: Some(path),
+                    branch: stored_branch,
+                    reason: None,
+                    error: None,
+                    metadata_updated: false,
+                };
+            }
+            let repo_cwd = t
+                .worktree
+                .as_ref()
+                .and_then(|w| w["repo"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let ws = t.workspace.trim();
+                    (!ws.is_empty()).then_some(ws)
+                })
+                .map(str::to_string);
+            if let Some(repo) = repo_cwd {
+                if let Err(e) = self
+                    .rpc("git.worktreeRemove", json!({ "cwd": repo, "path": path }))
+                    .await
+                {
+                    if !is_worktree_gone_error(&e) {
+                        let err = format!("{e:#}");
+                        let metadata_updated = self.cas_mark_worktree_flag(
+                            t,
+                            &path,
+                            require_terminal,
+                            WorktreeFlagPatch::Error(err.clone()),
+                        );
+                        return WorktreeCleanupResult {
+                            status: WorktreeCleanupStatus::Error,
+                            path: Some(path),
+                            branch: stored_branch,
+                            reason: Some("error"),
+                            error: Some(err),
+                            metadata_updated,
+                        };
+                    }
+                }
+            }
+            let cleared = self.cas_clear_worktree(t, &path, require_terminal);
+            if !cleared && require_terminal {
+                return WorktreeCleanupResult {
+                    status: WorktreeCleanupStatus::AbortedNotTerminal,
+                    path: Some(path),
+                    branch: stored_branch,
+                    reason: None,
+                    error: None,
+                    metadata_updated: false,
+                };
+            }
+            return WorktreeCleanupResult {
+                status: WorktreeCleanupStatus::AlreadyGone,
+                path: Some(path),
+                branch: stored_branch,
+                reason: None,
+                error: None,
+                metadata_updated: cleared,
+            };
         }
+
+        // Case D: malformed `git.changes` response (missing `files` array) -> fail-closed
+        let Some(files) = changes_val.get("files").and_then(Value::as_array) else {
+            let err = "git.changes response missing files array".to_string();
+            let metadata_updated = if !dry_run {
+                self.cas_mark_worktree_flag(
+                    t,
+                    &path,
+                    require_terminal,
+                    WorktreeFlagPatch::Error(err.clone()),
+                )
+            } else {
+                false
+            };
+            return WorktreeCleanupResult {
+                status: WorktreeCleanupStatus::Error,
+                path: Some(path),
+                branch: stored_branch,
+                reason: Some("error"),
+                error: Some(err),
+                metadata_updated,
+            };
+        };
+
+        let live_branch = changes_val["branch"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| stored_branch.clone());
+
+        // Case C: dirty worktree (modified or untracked files)
+        if !files.is_empty() {
+            let metadata_updated = if !dry_run {
+                self.cas_mark_worktree_flag(
+                    t,
+                    &path,
+                    require_terminal,
+                    WorktreeFlagPatch::Dirty,
+                )
+            } else {
+                false
+            };
+            return WorktreeCleanupResult {
+                status: WorktreeCleanupStatus::KeptDirty,
+                path: Some(path),
+                branch: live_branch,
+                reason: Some("dirty"),
+                error: None,
+                metadata_updated,
+            };
+        }
+
+        // 3. 100% Fail-Closed unmerged commit check
+        if keep_unmerged {
+            let Some(branch) = live_branch
+                .as_deref()
+                .filter(|b| !b.is_empty() && *b != "HEAD")
+            else {
+                let metadata_updated = if !dry_run {
+                    self.cas_mark_worktree_flag(
+                        t,
+                        &path,
+                        require_terminal,
+                        WorktreeFlagPatch::Unmerged,
+                    )
+                } else {
+                    false
+                };
+                return WorktreeCleanupResult {
+                    status: WorktreeCleanupStatus::KeptUnmerged,
+                    path: Some(path),
+                    branch: live_branch,
+                    reason: Some("unmerged"),
+                    error: None,
+                    metadata_updated,
+                };
+            };
+
+            let repo_key = t
+                .worktree
+                .as_ref()
+                .and_then(|w| w["repo"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let ws = t.workspace.trim();
+                    (!ws.is_empty()).then_some(ws)
+                })
+                .unwrap_or(path.as_str())
+                .to_string();
+
+            match self.lookup_repo_branches(&repo_key, branch_cache).await {
+                RepoBranchLookup::Failed(err) => {
+                    let metadata_updated = if !dry_run {
+                        self.cas_mark_worktree_flag(
+                            t,
+                            &path,
+                            require_terminal,
+                            WorktreeFlagPatch::Error(err.clone()),
+                        )
+                    } else {
+                        false
+                    };
+                    return WorktreeCleanupResult {
+                        status: WorktreeCleanupStatus::Error,
+                        path: Some(path),
+                        branch: live_branch,
+                        reason: Some("error"),
+                        error: Some(err),
+                        metadata_updated,
+                    };
+                }
+                RepoBranchLookup::NoDefaultBranch => {
+                    let metadata_updated = if !dry_run {
+                        self.cas_mark_worktree_flag(
+                            t,
+                            &path,
+                            require_terminal,
+                            WorktreeFlagPatch::Unmerged,
+                        )
+                    } else {
+                        false
+                    };
+                    return WorktreeCleanupResult {
+                        status: WorktreeCleanupStatus::KeptUnmerged,
+                        path: Some(path),
+                        branch: live_branch,
+                        reason: Some("unmerged"),
+                        error: None,
+                        metadata_updated,
+                    };
+                }
+                RepoBranchLookup::Loaded {
+                    default_branch,
+                    branches,
+                } => {
+                    let is_merged = branch != default_branch
+                        && branches.get(branch).copied() == Some(true);
+                    if !is_merged {
+                        let metadata_updated = if !dry_run {
+                            self.cas_mark_worktree_flag(
+                                t,
+                                &path,
+                                require_terminal,
+                                WorktreeFlagPatch::Unmerged,
+                            )
+                        } else {
+                            false
+                        };
+                        return WorktreeCleanupResult {
+                            status: WorktreeCleanupStatus::KeptUnmerged,
+                            path: Some(path),
+                            branch: live_branch,
+                            reason: Some("unmerged"),
+                            error: None,
+                            metadata_updated,
+                        };
+                    }
+                }
+            }
+        }
+
+        // 4. Preflight TOCTOU re-check + safe removal
+        if dry_run {
+            return WorktreeCleanupResult {
+                status: WorktreeCleanupStatus::Removed,
+                path: Some(path),
+                branch: live_branch,
+                reason: None,
+                error: None,
+                metadata_updated: false,
+            };
+        }
+
+        if require_terminal && !self.preflight_terminal_worktree(t, &path) {
+            return WorktreeCleanupResult {
+                status: WorktreeCleanupStatus::AbortedNotTerminal,
+                path: Some(path),
+                branch: live_branch,
+                reason: None,
+                error: None,
+                metadata_updated: false,
+            };
+        }
+
+        if let Some(sid) = t.session_id.as_deref() {
+            let adopted_sid = adopted_user_session_id(t).map(str::to_string);
+            let bot_main_sid = self
+                .store
+                .bot(&t.bot_id)
+                .ok()
+                .and_then(|b| b.session.map(|s| s.session_id));
+            let protected_sids = self
+                .store
+                .non_terminal_session_ids_excluding(if require_terminal {
+                    None
+                } else {
+                    Some(&t.id)
+                })
+                .unwrap_or_default();
+            if adopted_sid.as_deref() != Some(sid)
+                && bot_main_sid.as_deref() != Some(sid)
+                && !protected_sids.contains(sid)
+            {
+                let _ = self.rpc("session.kill", json!({ "sessionId": sid })).await;
+            }
+        }
+
         match self.rpc("git.worktreeRemove", json!({ "path": path })).await {
             Ok(_) => {
-                t.worktree = None;
-                let _ = self.store.update_task(&t.id, |fresh| {
-                    fresh.worktree = None;
-                    Ok(Some(()))
-                });
-                true
+                let cleared = self.cas_clear_worktree(t, &path, require_terminal);
+                WorktreeCleanupResult {
+                    status: WorktreeCleanupStatus::Removed,
+                    path: Some(path),
+                    branch: live_branch,
+                    reason: None,
+                    error: None,
+                    metadata_updated: cleared,
+                }
             }
             Err(e) => {
                 let err = format!("{e:#}");
-                let _ = self.store.update_task(&t.id, |fresh| {
-                    if let Some(w) = fresh.worktree.as_mut().and_then(Value::as_object_mut) {
-                        w.insert("error".into(), json!(truncate(&err, 200)));
-                    }
-                    Ok(Some(()))
-                });
-                false
+                let metadata_updated = self.cas_mark_worktree_flag(
+                    t,
+                    &path,
+                    require_terminal,
+                    WorktreeFlagPatch::Error(err.clone()),
+                );
+                WorktreeCleanupResult {
+                    status: WorktreeCleanupStatus::Error,
+                    path: Some(path),
+                    branch: live_branch,
+                    reason: Some("error"),
+                    error: Some(err),
+                    metadata_updated,
+                }
             }
         }
     }
 
-    pub(super) async fn clean_task(&self, t: &mut TaskRow) {
-        let adopted_sid = super::helpers::adopted_user_session_id(t).map(str::to_string);
-        if let Some(sid) = &t.session_id {
-            if adopted_sid.as_deref() == Some(sid.as_str()) {
-                // Never delete the user's original adopted session; unbind only.
-                let _ = self.rpc("session.setBot", json!({ "sessionId": sid, "bot": Value::Null })).await;
-            } else {
-                let _ = self.rpc("session.delete", json!({ "sessionId": sid })).await;
+    pub(super) async fn clean_task_sessions_cas(
+        &self,
+        t: &mut TaskRow,
+        dry_run: bool,
+    ) -> Result<SessionCleanupOutcome> {
+        let mut out = SessionCleanupOutcome::default();
+        let expected_sid = t.session_id.clone();
+        let pending_sids = collect_pending_task_sessions(t);
+        if pending_sids.is_empty() {
+            if !dry_run && t.cleaned_at.is_none() {
+                let now = now_ms();
+                if self
+                    .store
+                    .update_task(&t.id, |fresh| {
+                        if !fresh.state.is_terminal() || fresh.session_id.is_some() {
+                            return Ok(None);
+                        }
+                        fresh.cleaned_at = Some(now);
+                        if !has_bot_created_worktree(fresh) && fresh.worktree.is_some() {
+                            fresh.worktree = None;
+                        }
+                        Ok(Some(fresh.clone()))
+                    })?
+                    .is_some()
+                {
+                    t.cleaned_at = Some(now);
+                    if !has_bot_created_worktree(t) && t.worktree.is_some() {
+                        t.worktree = None;
+                    }
+                    out.mutated = true;
+                }
             }
+            return Ok(out);
         }
-        if let Some(priors) = t.spec["priorSessions"].as_array() {
-            for p in priors {
-                if let Some(psid) = p["sessionId"].as_str() {
-                    if adopted_sid.as_deref() == Some(psid) {
-                        let _ = self.rpc("session.setBot", json!({ "sessionId": psid, "bot": Value::Null })).await;
-                    } else {
-                        let _ = self.rpc("session.delete", json!({ "sessionId": psid })).await;
+
+        let adopted_sid = adopted_user_session_id(t).map(str::to_string);
+        let bot_main_sid = self
+            .store
+            .bot(&t.bot_id)
+            .ok()
+            .and_then(|b| b.session.map(|s| s.session_id));
+        let protected_sids = self.store.non_terminal_session_ids()?;
+
+        if dry_run {
+            for sid in &pending_sids {
+                if bot_main_sid.as_deref() == Some(sid.as_str())
+                    || protected_sids.contains(sid.as_str())
+                {
+                    continue;
+                }
+                if adopted_sid.as_deref() == Some(sid.as_str()) {
+                    out.sessions_unbound += 1;
+                } else {
+                    out.sessions_deleted += 1;
+                }
+            }
+            return Ok(out);
+        }
+
+        // Preflight TOCTOU check before deleting or unbinding sessions
+        if self.is_task_in_flight(&t.id) {
+            out.aborted_not_terminal = true;
+            return Ok(out);
+        }
+        let latest = self.store.task(&t.id)?;
+        if !latest.state.is_terminal() || latest.session_id != expected_sid {
+            out.aborted_not_terminal = true;
+            return Ok(out);
+        }
+
+        let mut first_err: Option<String> = None;
+        for sid in &pending_sids {
+            if bot_main_sid.as_deref() == Some(sid.as_str())
+                || protected_sids.contains(sid.as_str())
+            {
+                continue;
+            }
+            if adopted_sid.as_deref() == Some(sid.as_str()) {
+                match self
+                    .rpc("session.setBot", json!({ "sessionId": sid, "bot": Value::Null }))
+                    .await
+                {
+                    Ok(_) => out.sessions_unbound += 1,
+                    Err(e) if is_session_not_found(&e) => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+            } else {
+                match self
+                    .rpc("session.delete", json!({ "sessionId": sid }))
+                    .await
+                {
+                    Ok(_) => out.sessions_deleted += 1,
+                    Err(e) if is_session_not_found(&e) => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("{e:#}"));
+                        }
                     }
                 }
             }
         }
+
+        if let Some(err) = first_err {
+            out.error = Some(err);
+            out.mutated = out.sessions_deleted > 0 || out.sessions_unbound > 0;
+            return Ok(out);
+        }
+
         let now = now_ms();
-        t.session_id = None;
-        t.cleaned_at = Some(now);
-        let _ = self.store.update_task(&t.id, |fresh| {
+        let updated = self.store.update_task(&t.id, |fresh| {
+            if !fresh.state.is_terminal() || fresh.session_id != expected_sid {
+                return Ok(None);
+            }
             fresh.session_id = None;
             fresh.cleaned_at = Some(now);
-            Ok(Some(()))
+            mark_prior_sessions_cleaned(&mut fresh.spec);
+            if !has_bot_created_worktree(fresh) && fresh.worktree.is_some() {
+                fresh.worktree = None;
+            }
+            Ok(Some(fresh.clone()))
+        })?;
+        match updated {
+            Some(fresh) => {
+                *t = fresh;
+                self.task_busy.lock().unwrap().remove(&t.id);
+                out.mutated = true;
+            }
+            None => {
+                out.aborted_not_terminal = true;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Single source of truth for cleaning up one ended task (shared by `tasks.cleanup`,
+    /// `tasks.cleanupEnded`, and `yi_bot.cleanup_tasks`). Never calls `self.changed()`.
+    pub(super) async fn cleanup_single_ended_task(
+        &self,
+        tid: &str,
+        expected_bot_id: Option<&str>,
+        branch_cache: Option<&mut RepoBranchCache>,
+        dry_run: bool,
+    ) -> Result<SingleTaskCleanupOutcome> {
+        let mut t = self.store.task(tid)?;
+        if expected_bot_id.is_some_and(|bid| t.bot_id != bid) {
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "bots.taskNotFound",
+                format!("Task not found: {tid}"),
+            )
+            .param("id", tid)
+            .into());
+        }
+        if !t.state.is_terminal() {
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "bots.taskStillActive",
+                "Only completed, failed, or stopped tasks can be cleaned up",
+            )
+            .into());
+        }
+        if !dry_run && self.is_task_in_flight(&t.id) {
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "bots.taskStillActive",
+                "Only completed, failed, or stopped tasks can be cleaned up",
+            )
+            .into());
+        }
+
+        let class = classify_ended_task_cleanup(&t);
+        if class == TaskCleanupClass::Clean {
+            let mut mutated = false;
+            if !dry_run && t.cleaned_at.is_none() {
+                let now = now_ms();
+                if self
+                    .store
+                    .update_task(&t.id, |fresh| {
+                        if !fresh.state.is_terminal()
+                            || fresh.session_id.is_some()
+                            || fresh.worktree.is_some()
+                            || fresh.cleaned_at.is_some()
+                        {
+                            return Ok(None);
+                        }
+                        fresh.cleaned_at = Some(now);
+                        Ok(Some(()))
+                    })?
+                    .is_some()
+                {
+                    mutated = true;
+                }
+            }
+            return Ok(SingleTaskCleanupOutcome {
+                task_id: t.id,
+                title: t.title,
+                cleaned: false,
+                already_clean: true,
+                sessions_deleted: 0,
+                sessions_unbound: 0,
+                worktree: WorktreeCleanupResult::none(),
+                mutated,
+                error: None,
+            });
+        }
+
+        let is_adopted = t.spec["adopted"].as_bool() == Some(true);
+        let bot_wt = has_bot_created_worktree(&t);
+        let bot_sess = has_bot_created_session(&t);
+
+        // Branch A: pure adopted task (unbind user session(s) and clear references only; never delete)
+        if is_adopted && !bot_wt && !bot_sess {
+            let had_wt = t.worktree.is_some();
+            let expected_sid = t.session_id.clone();
+            let pending_sids = collect_pending_task_sessions(&t);
+            let bot_main_sid = self
+                .store
+                .bot(&t.bot_id)
+                .ok()
+                .and_then(|b| b.session.map(|s| s.session_id));
+            let protected_sids = self.store.non_terminal_session_ids()?;
+            let unbindable: Vec<String> = pending_sids
+                .into_iter()
+                .filter(|sid| {
+                    bot_main_sid.as_deref() != Some(sid.as_str())
+                        && !protected_sids.contains(sid.as_str())
+                })
+                .collect();
+
+            let wt_outcome = if had_wt {
+                WorktreeCleanupResult::kept_adopted()
+            } else {
+                WorktreeCleanupResult::none()
+            };
+
+            if dry_run {
+                return Ok(SingleTaskCleanupOutcome {
+                    task_id: t.id,
+                    title: t.title,
+                    cleaned: true,
+                    already_clean: false,
+                    sessions_deleted: 0,
+                    sessions_unbound: unbindable.len() as u32,
+                    worktree: wt_outcome,
+                    mutated: false,
+                    error: None,
+                });
+            }
+
+            if self.is_task_in_flight(&t.id) {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "bots.taskStillActive",
+                    "Only completed, failed, or stopped tasks can be cleaned up",
+                )
+                .into());
+            }
+            let latest = self.store.task(&t.id)?;
+            if !latest.state.is_terminal() || latest.session_id != expected_sid {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "bots.taskStillActive",
+                    "Only completed, failed, or stopped tasks can be cleaned up",
+                )
+                .into());
+            }
+
+            let mut sessions_unbound = 0u32;
+            let mut first_err: Option<String> = None;
+            for sid in &unbindable {
+                match self
+                    .rpc("session.setBot", json!({ "sessionId": sid, "bot": Value::Null }))
+                    .await
+                {
+                    Ok(_) => sessions_unbound += 1,
+                    Err(e) if is_session_not_found(&e) => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Ok(SingleTaskCleanupOutcome {
+                    task_id: t.id,
+                    title: t.title,
+                    cleaned: false,
+                    already_clean: false,
+                    sessions_deleted: 0,
+                    sessions_unbound,
+                    worktree: wt_outcome,
+                    mutated: sessions_unbound > 0,
+                    error: Some(err),
+                });
+            }
+
+            let now = now_ms();
+            let updated = self.store.update_task(&t.id, |fresh| {
+                if !fresh.state.is_terminal() || fresh.session_id != expected_sid {
+                    return Ok(None);
+                }
+                fresh.session_id = None;
+                fresh.worktree = None;
+                fresh.cleaned_at = Some(now);
+                mark_prior_sessions_cleaned(&mut fresh.spec);
+                Ok(Some(fresh.clone()))
+            })?;
+            if updated.is_none() {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "bots.taskStillActive",
+                    "Only completed, failed, or stopped tasks can be cleaned up",
+                )
+                .into());
+            }
+            self.task_busy.lock().unwrap().remove(&t.id);
+            return Ok(SingleTaskCleanupOutcome {
+                task_id: t.id,
+                title: t.title,
+                cleaned: true,
+                already_clean: false,
+                sessions_deleted: 0,
+                sessions_unbound,
+                worktree: wt_outcome,
+                mutated: true,
+                error: None,
+            });
+        }
+
+        // Branch B: regular Bot task or adopted task upgraded with a Bot worktree/session
+        let had_sessions = t.session_id.is_some() || has_uncleaned_prior_sessions(&t);
+
+        // Step B1: safe Bot worktree removal / fail-closed retention
+        let wt_res = if bot_wt {
+            self.drop_worktree_safe(&mut t, true, true, dry_run, branch_cache)
+                .await
+        } else {
+            WorktreeCleanupResult::none()
+        };
+        if wt_res.status == WorktreeCleanupStatus::AbortedNotTerminal {
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "bots.taskStillActive",
+                "Only completed, failed, or stopped tasks can be cleaned up",
+            )
+            .into());
+        }
+
+        // Step B2: session cleanup with atomic CAS
+        let sess_res = if had_sessions {
+            let r = self.clean_task_sessions_cas(&mut t, dry_run).await?;
+            if r.aborted_not_terminal {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "bots.taskStillActive",
+                    "Only completed, failed, or stopped tasks can be cleaned up",
+                )
+                .into());
+            }
+            r
+        } else {
+            let mut r = SessionCleanupOutcome::default();
+            if !dry_run && t.worktree.is_none() && t.cleaned_at.is_none() {
+                let now = now_ms();
+                if self
+                    .store
+                    .update_task(&t.id, |fresh| {
+                        if !fresh.state.is_terminal()
+                            || fresh.session_id.is_some()
+                            || fresh.worktree.is_some()
+                        {
+                            return Ok(None);
+                        }
+                        fresh.cleaned_at = Some(now);
+                        Ok(Some(()))
+                    })?
+                    .is_some()
+                {
+                    t.cleaned_at = Some(now);
+                    r.mutated = true;
+                }
+            }
+            r
+        };
+
+        // Step B3: classify outcome while preserving any Step B1 mutations/stats on Step B2 failure
+        let wt_mutated = wt_res.metadata_updated
+            || matches!(
+                wt_res.status,
+                WorktreeCleanupStatus::Removed | WorktreeCleanupStatus::AlreadyGone
+            );
+        let mutated = wt_mutated || sess_res.mutated;
+        let did_clean = sess_res.sessions_deleted > 0
+            || sess_res.sessions_unbound > 0
+            || matches!(
+                wt_res.status,
+                WorktreeCleanupStatus::Removed | WorktreeCleanupStatus::AlreadyGone
+            )
+            || (had_sessions && sess_res.error.is_none());
+
+        let cleaned = sess_res.error.is_none() && did_clean;
+
+        Ok(SingleTaskCleanupOutcome {
+            task_id: t.id,
+            title: t.title,
+            cleaned,
+            already_clean: false,
+            sessions_deleted: sess_res.sessions_deleted,
+            sessions_unbound: sess_res.sessions_unbound,
+            worktree: wt_res,
+            mutated,
+            error: sess_res.error,
+        })
+    }
+
+    /// Batch cleanup engine shared by `tasks.cleanupEnded` RPC and `yi_bot.cleanup_tasks` MCP.
+    pub(super) async fn cleanup_ended_tasks_batch(
+        &self,
+        bot_id: &str,
+        explicit_task_ids: Option<Vec<String>>,
+        include_failed: bool,
+        recheck_kept_worktrees: bool,
+        dry_run: bool,
+    ) -> Result<Value> {
+        let _bot = self.store.bot(bot_id)?;
+        let _cleaning_guard = if dry_run {
+            None
+        } else {
+            Some(self.try_acquire_cleaning_bot(bot_id)?)
+        };
+
+        let (target_ids, remaining) = match explicit_task_ids {
+            Some(ids) => (ids, 0usize),
+            None => {
+                let rows = self.store.ended_tasks_for_bot(bot_id, include_failed)?;
+                let mut actionable = Vec::new();
+                let mut kept_only = Vec::new();
+                for row in rows {
+                    match classify_ended_task_cleanup(&row) {
+                        TaskCleanupClass::Actionable => actionable.push(row.id),
+                        TaskCleanupClass::KeptWorktreeOnly => kept_only.push(row.id),
+                        TaskCleanupClass::Clean => {}
+                    }
+                }
+                let mut queue = actionable;
+                if recheck_kept_worktrees {
+                    queue.extend(kept_only);
+                }
+                let rem = queue.len().saturating_sub(MAX_CLEANUP_BATCH);
+                queue.truncate(MAX_CLEANUP_BATCH);
+                (queue, rem)
+            }
+        };
+
+        let matched = target_ids.len();
+        let mut cleaned = 0usize;
+        let mut sessions_deleted = 0u32;
+        let mut sessions_unbound = 0u32;
+        let mut worktrees_removed = 0usize;
+        let mut kept_worktrees: Vec<Value> = Vec::new();
+        let mut skipped: Vec<Value> = Vec::new();
+        let mut failed: Vec<Value> = Vec::new();
+        let mut any_state_mutated = false;
+        let mut branch_cache = RepoBranchCache::default();
+
+        for tid in target_ids {
+            match self
+                .cleanup_single_ended_task(&tid, Some(bot_id), Some(&mut branch_cache), dry_run)
+                .await
+            {
+                Ok(outcome) => {
+                    sessions_deleted += outcome.sessions_deleted;
+                    sessions_unbound += outcome.sessions_unbound;
+                    if outcome.worktree.status == WorktreeCleanupStatus::Removed {
+                        worktrees_removed += 1;
+                    }
+                    if matches!(
+                        outcome.worktree.status,
+                        WorktreeCleanupStatus::KeptDirty
+                            | WorktreeCleanupStatus::KeptUnmerged
+                            | WorktreeCleanupStatus::Error
+                    ) {
+                        kept_worktrees.push(json!({
+                            "taskId": outcome.task_id,
+                            "title": outcome.title,
+                            "path": outcome.worktree.path.as_deref().unwrap_or(""),
+                            "branch": outcome.worktree.branch.as_deref().unwrap_or(""),
+                            "reason": outcome.worktree.reason.unwrap_or("error"),
+                        }));
+                    }
+                    any_state_mutated |= outcome.mutated;
+
+                    if let Some(err) = outcome.error {
+                        failed.push(json!({ "taskId": outcome.task_id, "error": err }));
+                    } else if outcome.already_clean {
+                        skipped.push(json!({ "taskId": outcome.task_id, "reason": "alreadyClean" }));
+                    } else if outcome.cleaned {
+                        cleaned += 1;
+                    } else if outcome.worktree.status == WorktreeCleanupStatus::KeptDirty {
+                        skipped.push(json!({ "taskId": outcome.task_id, "reason": "worktreeDirty" }));
+                    } else if outcome.worktree.status == WorktreeCleanupStatus::KeptUnmerged {
+                        skipped.push(json!({ "taskId": outcome.task_id, "reason": "worktreeUnmerged" }));
+                    } else if outcome.worktree.status == WorktreeCleanupStatus::Error {
+                        failed.push(json!({
+                            "taskId": outcome.task_id,
+                            "error": outcome.worktree.error.unwrap_or_else(|| "Worktree cleanup failed".into()),
+                        }));
+                    } else {
+                        skipped.push(json!({ "taskId": outcome.task_id, "reason": "alreadyClean" }));
+                    }
+                }
+                Err(e) => match app_err_key(&e) {
+                    Some("bots.taskNotFound") => {
+                        skipped.push(json!({ "taskId": tid, "reason": "notFound" }));
+                    }
+                    Some("bots.taskStillActive") => {
+                        let state = self
+                            .store
+                            .task(&tid)
+                            .ok()
+                            .filter(|row| row.bot_id == bot_id)
+                            .map(|row| row.state.as_str().to_string());
+                        if let Some(st) = state {
+                            skipped.push(json!({
+                                "taskId": tid,
+                                "reason": "notEnded",
+                                "state": st,
+                            }));
+                        } else {
+                            skipped.push(json!({
+                                "taskId": tid,
+                                "reason": "notEnded",
+                            }));
+                        }
+                    }
+                    _ => {
+                        failed.push(json!({ "taskId": tid, "error": format!("{e:#}") }));
+                    }
+                },
+            }
+        }
+
+        if !dry_run && any_state_mutated {
+            self.changed();
+        }
+
+        let mut resp = json!({
+            "ok": true,
+            "botId": bot_id,
+            "dryRun": dry_run,
+            "matched": matched,
+            "cleaned": cleaned,
+            "sessionsDeleted": sessions_deleted,
+            "sessionsUnbound": sessions_unbound,
+            "worktreesRemoved": worktrees_removed,
+            "worktreesKept": kept_worktrees.len(),
+            "keptWorktrees": kept_worktrees,
+            "skipped": skipped,
+            "failed": failed,
+            "hasMore": remaining > 0,
+            "remaining": remaining,
         });
+        if dry_run {
+            resp["note"] = json!("Dry-run preview only; no sessions or worktrees were modified.");
+        }
+        Ok(resp)
     }
 }

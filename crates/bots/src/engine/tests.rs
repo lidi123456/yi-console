@@ -111,6 +111,10 @@ struct MockBackend {
     legacy_set_system_prompt: Mutex<bool>,
     fail_set_bot: Mutex<bool>,
     fail_session_send: Mutex<Option<String>>,
+    git_changes_handler: Mutex<Option<Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>>>,
+    git_branches_handler: Mutex<Option<Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>>>,
+    git_worktree_remove_handler: Mutex<Option<Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>>>,
+    session_delete_handler: Mutex<Option<Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>>>,
     next_sid: Mutex<u32>,
 }
 
@@ -129,6 +133,10 @@ impl MockBackend {
             legacy_set_system_prompt: Mutex::new(false),
             fail_set_bot: Mutex::new(false),
             fail_session_send: Mutex::new(None),
+            git_changes_handler: Mutex::new(None),
+            git_branches_handler: Mutex::new(None),
+            git_worktree_remove_handler: Mutex::new(None),
+            session_delete_handler: Mutex::new(None),
             next_sid: Mutex::new(1),
         })
     }
@@ -232,13 +240,52 @@ impl DaemonBackend for MockBackend {
                     Ok(json!({ "ok": true }))
                 }
             }
-            "session.interrupt" | "session.kill" | "session.delete" | "fs.mkdir" => {
+            "session.interrupt" | "session.kill" | "fs.mkdir" => {
                 Ok(json!({ "ok": true }))
+            }
+            "session.delete" => {
+                let handler = self.session_delete_handler.lock().unwrap().clone();
+                if let Some(h) = handler {
+                    h(&params)
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
             }
             "session.list" => Ok(Value::Array(self.mock_sessions.lock().unwrap().clone())),
             "git.worktreeAdd" => Ok(json!({ "path": "/tmp/wt", "branch": "bot/test" })),
-            "git.changes" => Ok(json!({ "files": [] })),
-            "git.worktreeRemove" => Ok(json!({ "ok": true })),
+            "git.changes" => {
+                let handler = self.git_changes_handler.lock().unwrap().clone();
+                if let Some(h) = handler {
+                    h(&params)
+                } else {
+                    Ok(json!({ "repo": "/tmp/repo", "branch": "bot/test", "files": [] }))
+                }
+            }
+            "git.branches" => {
+                let handler = self.git_branches_handler.lock().unwrap().clone();
+                if let Some(h) = handler {
+                    h(&params)
+                } else {
+                    Ok(json!({
+                        "repo": params["cwd"],
+                        "current": "main",
+                        "defaultBranch": "main",
+                        "branches": [
+                            { "name": "main", "current": true, "upstream": null, "ahead": 0, "behind": 0, "merged": false },
+                            { "name": "bot/test", "current": false, "upstream": null, "ahead": 0, "behind": 0, "merged": true }
+                        ],
+                        "remoteBranches": []
+                    }))
+                }
+            }
+            "git.worktreeRemove" => {
+                let handler = self.git_worktree_remove_handler.lock().unwrap().clone();
+                if let Some(h) = handler {
+                    h(&params)
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
+            }
             _ => Ok(json!({ "ok": true })),
         };
         Box::pin(async move { out })
@@ -6698,5 +6745,1222 @@ async fn blocked_task_decision_interactions_settle_across_all_lifecycle_transiti
     assert!(engine.store.pending_interactions_for_task("td_resolve_wt", None).unwrap().is_empty());
 
     let _ = ws.close(None).await;
+    engine.shutdown();
+}
+
+fn make_test_task(
+    id: &str,
+    bot_id: &str,
+    state: TaskState,
+    session_id: Option<&str>,
+    worktree: Option<Value>,
+    spec: Value,
+    cleaned_at: Option<i64>,
+) -> crate::store::TaskRow {
+    let now = now_ms();
+    let ended_at = if state.is_terminal() { Some(now - 60_000) } else { None };
+    crate::store::TaskRow {
+        id: id.into(),
+        bot_id: bot_id.into(),
+        host: "local".into(),
+        session_id: session_id.map(str::to_string),
+        state,
+        title: format!("Task {id}"),
+        event_ids: vec![],
+        threads: vec![],
+        cwd: "/tmp/repo".into(),
+        workspace: "/tmp/repo".into(),
+        worktree,
+        spec,
+        last_report: None,
+        hold: false,
+        manual: false,
+        created_at: now - 120_000,
+        started_at: Some(now - 100_000),
+        ended_at,
+        cleaned_at,
+    }
+}
+
+fn assert_cleanup_invariants(resp: &Value) {
+    let matched = resp["matched"].as_u64().unwrap();
+    let cleaned = resp["cleaned"].as_u64().unwrap();
+    let skipped = resp["skipped"].as_array().unwrap().len() as u64;
+    let failed = resp["failed"].as_array().unwrap().len() as u64;
+    assert_eq!(
+        matched,
+        cleaned + skipped + failed,
+        "cleanup partition invariant violated: {resp}"
+    );
+    let wt_kept = resp["worktreesKept"].as_u64().unwrap();
+    let kept_arr = resp["keptWorktrees"].as_array().unwrap().len() as u64;
+    assert_eq!(wt_kept, kept_arr, "worktreesKept mismatch: {resp}");
+}
+
+#[tokio::test]
+async fn batch_cleanup_single_source_and_fail_closed_worktree_matrix() {
+    let (engine, backend) = make_engine();
+    let (bot, _bot_sid) = create_bot(&engine, "Cleanup Bot", json!({})).await;
+
+    // 1. Clean merged worktree -> Removed via single tasks.cleanup
+    let t_clean = make_test_task(
+        "t_clean",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_clean"),
+        Some(json!({ "path": "/tmp/wt/clean", "branch": "yi/clean", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_clean, &[], None).unwrap();
+
+    // 2. Dirty worktree -> KeptDirty
+    let t_dirty = make_test_task(
+        "t_dirty",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_dirty"),
+        Some(json!({ "path": "/tmp/wt/dirty", "branch": "yi/dirty", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_dirty, &[], None).unwrap();
+
+    // 3. Unmerged worktree -> KeptUnmerged
+    let t_unmerged = make_test_task(
+        "t_unmerged",
+        &bot.id,
+        TaskState::Stopped,
+        Some("sess_unmerged"),
+        Some(json!({ "path": "/tmp/wt/unmerged", "branch": "yi/unmerged", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_unmerged, &[], None).unwrap();
+
+    // 4. Detached HEAD -> KeptUnmerged (fail-closed)
+    let t_detached = make_test_task(
+        "t_detached",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_detached"),
+        Some(json!({ "path": "/tmp/wt/detached", "branch": "HEAD", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_detached, &[], None).unwrap();
+
+    // 5. Missing defaultBranch -> KeptUnmerged (fail-closed)
+    let t_nodef = make_test_task(
+        "t_nodef",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_nodef"),
+        Some(json!({ "path": "/tmp/wt/nodef", "branch": "yi/nodef", "repo": "/tmp/repo-nodef" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_nodef, &[], None).unwrap();
+
+    // 6. Malformed git.branches (missing `branches` field) -> Error (100% fail-closed)
+    let t_malformed_br = make_test_task(
+        "t_malformed_br",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_mal_br"),
+        Some(json!({ "path": "/tmp/wt/mal-br", "branch": "yi/mal", "repo": "/tmp/repo-malformed" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_malformed_br, &[], None).unwrap();
+
+    // 7. git.branches error -> Error (fail-closed)
+    let t_br_err = make_test_task(
+        "t_br_err",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_br_err"),
+        Some(json!({ "path": "/tmp/wt/br-err", "branch": "yi/err", "repo": "/tmp/repo-br-err" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_br_err, &[], None).unwrap();
+
+    // 8. git.changes error -> Error (fail-closed)
+    let t_chg_err = make_test_task(
+        "t_chg_err",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_chg_err"),
+        Some(json!({ "path": "/tmp/wt/chg-err", "branch": "yi/chg-err", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_chg_err, &[], None).unwrap();
+
+    // 9. git.changes malformed (missing files) -> Error (fail-closed)
+    let t_chg_mal = make_test_task(
+        "t_chg_mal",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_chg_mal"),
+        Some(json!({ "path": "/tmp/wt/chg-mal", "branch": "yi/chg-mal", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_chg_mal, &[], None).unwrap();
+
+    // 10. AlreadyGone worktrees (`repo: null`) with worktreeNotFound / notRepo / worktreeRootNotFound
+    for (tid, wt_path) in [
+        ("t_gone_ok", "/tmp/wt/gone-ok"),
+        ("t_gone_nf", "/tmp/wt/gone-nf"),
+        ("t_gone_nr", "/tmp/wt/gone-nr"),
+        ("t_gone_rn", "/tmp/wt/gone-rn"),
+    ] {
+        let row = make_test_task(
+            tid,
+            &bot.id,
+            TaskState::Done,
+            None,
+            Some(json!({ "path": wt_path, "branch": "yi/gone", "repo": "/tmp/repo" })),
+            json!({ "mode": "worktree" }),
+            None,
+        );
+        engine.store.spawn(&row, &[], None).unwrap();
+    }
+
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|p: &Value| {
+        let cwd = p["cwd"].as_str().unwrap_or("");
+        assert_eq!(p["diff"], json!(false), "drop_worktree_safe must pass diff: false");
+        match cwd {
+            "/tmp/wt/clean" => Ok(json!({ "repo": "/tmp/repo", "branch": "yi/clean", "files": [] })),
+            "/tmp/wt/dirty" => Ok(json!({ "repo": "/tmp/repo", "branch": "yi/dirty", "files": [{ "path": "a.rs" }] })),
+            "/tmp/wt/unmerged" => Ok(json!({ "repo": "/tmp/repo", "branch": "yi/unmerged", "files": [] })),
+            "/tmp/wt/detached" => Ok(json!({ "repo": "/tmp/repo", "branch": "HEAD", "files": [] })),
+            "/tmp/wt/nodef" => Ok(json!({ "repo": "/tmp/repo-nodef", "branch": "yi/nodef", "files": [] })),
+            "/tmp/wt/mal-br" => Ok(json!({ "repo": "/tmp/repo-malformed", "branch": "yi/mal", "files": [] })),
+            "/tmp/wt/br-err" => Ok(json!({ "repo": "/tmp/repo-br-err", "branch": "yi/err", "files": [] })),
+            "/tmp/wt/chg-err" => Err(anyhow::anyhow!("git status failed")),
+            "/tmp/wt/chg-mal" => Ok(json!({ "repo": "/tmp/repo", "branch": "yi/chg-mal" })),
+            s if s.starts_with("/tmp/wt/gone-") => Ok(json!({ "repo": null, "files": [] })),
+            _ => Ok(json!({ "repo": "/tmp/repo", "branch": "yi/clean", "files": [] })),
+        }
+    }));
+
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|p: &Value| {
+        let cwd = p["cwd"].as_str().unwrap_or("");
+        assert_eq!(p["includeRemote"], json!(false));
+        match cwd {
+            "/tmp/repo" => Ok(json!({
+                "repo": "/tmp/repo",
+                "current": "main",
+                "defaultBranch": "main",
+                "branches": [
+                    { "name": "main", "current": true, "merged": false },
+                    { "name": "yi/clean", "current": false, "merged": true },
+                    { "name": "yi/unmerged", "current": false, "merged": false }
+                ]
+            })),
+            "/tmp/repo-nodef" => Ok(json!({
+                "repo": "/tmp/repo-nodef",
+                "current": "yi/nodef",
+                "defaultBranch": null,
+                "branches": [{ "name": "yi/nodef", "current": true, "merged": true }]
+            })),
+            "/tmp/repo-malformed" => Ok(json!({ "repo": "/tmp/repo-malformed", "defaultBranch": "main" })),
+            "/tmp/repo-br-err" => Err(anyhow::anyhow!("git for-each-ref failed")),
+            _ => Err(anyhow::anyhow!("unexpected repo {cwd}")),
+        }
+    }));
+
+    *backend.git_worktree_remove_handler.lock().unwrap() = Some(Arc::new(|p: &Value| {
+        let path = p["path"].as_str().unwrap_or("");
+        match path {
+            "/tmp/wt/gone-nf" => Err(yi_proto::AppError::coded(
+                yi_proto::error_codes::NOT_FOUND,
+                "git.worktreeNotFound",
+                format!("Worktree not found: {path}"),
+            )
+            .param("path", path)
+            .into()),
+            "/tmp/wt/gone-nr" => Err(yi_proto::AppError::coded(
+                yi_proto::error_codes::NOT_FOUND,
+                "git.notRepo",
+                "Not a Git repository",
+            )
+            .into()),
+            "/tmp/wt/gone-rn" => Err(yi_proto::AppError::coded(
+                yi_proto::error_codes::NOT_FOUND,
+                "git.worktreeRootNotFound",
+                "Worktree root directory does not exist",
+            )
+            .into()),
+            _ => Ok(json!({ "ok": true })),
+        }
+    }));
+
+    // Single tasks.cleanup on t_clean
+    let r_clean = engine
+        .command(yi_proto::methods::TASKS_CLEANUP, json!({ "id": "t_clean" }))
+        .await
+        .unwrap();
+    assert_eq!(r_clean["ok"], json!(true));
+    assert_eq!(r_clean["worktreeRemoved"], json!(true));
+    assert!(r_clean["worktreeKeptReason"].is_null());
+    assert_eq!(r_clean["sessionsDeleted"], json!(1));
+    let row_clean = engine.store.task("t_clean").unwrap();
+    assert!(row_clean.session_id.is_none());
+    assert!(row_clean.worktree.is_none());
+    assert!(row_clean.cleaned_at.is_some());
+
+    // Single tasks.cleanup on t_dirty
+    let r_dirty = engine
+        .command(yi_proto::methods::TASKS_CLEANUP, json!({ "id": "t_dirty" }))
+        .await
+        .unwrap();
+    assert_eq!(r_dirty["worktreeRemoved"], json!(false));
+    assert_eq!(r_dirty["worktreeKeptReason"], json!("dirty"));
+    assert_eq!(r_dirty["sessionsDeleted"], json!(1));
+    let row_dirty = engine.store.task("t_dirty").unwrap();
+    assert!(row_dirty.session_id.is_none());
+    assert_eq!(row_dirty.worktree.as_ref().unwrap()["dirty"], json!(true));
+
+    // Batch cleanup over remaining matrix tasks
+    backend.calls.lock().unwrap().clear();
+    let batch = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "includeFailed": true }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&batch);
+    // Remaining Class A tasks: t_unmerged, t_detached, t_nodef, t_malformed_br, t_br_err, t_chg_err, t_chg_mal,
+    // plus 4 t_gone_* tasks = 11 actionable tasks (t_dirty is now Class B and excluded from default scan)
+    assert_eq!(batch["matched"], json!(11));
+    assert_eq!(batch["cleaned"], json!(11));
+    assert_eq!(batch["sessionsDeleted"], json!(7));
+    assert_eq!(batch["worktreesRemoved"], json!(0)); // AlreadyGone is NOT counted as worktreesRemoved
+    assert_eq!(batch["worktreesKept"], json!(7));
+
+    // Malformed / error / unmerged / detached worktrees MUST NEVER trigger session.kill or git.worktreeRemove
+    let removed_paths: Vec<String> = backend
+        .calls("git.worktreeRemove")
+        .into_iter()
+        .filter_map(|p| p["path"].as_str().map(str::to_string))
+        .collect();
+    for forbidden in [
+        "/tmp/wt/unmerged",
+        "/tmp/wt/detached",
+        "/tmp/wt/nodef",
+        "/tmp/wt/mal-br",
+        "/tmp/wt/br-err",
+        "/tmp/wt/chg-err",
+        "/tmp/wt/chg-mal",
+    ] {
+        assert!(
+            !removed_paths.iter().any(|p| p == forbidden),
+            "fail-closed worktree {forbidden} was unexpectedly removed!"
+        );
+    }
+    assert_eq!(backend.calls("session.kill").len(), 0);
+
+    // AlreadyGone metadata cleared on all 4 tasks
+    for tid in ["t_gone_ok", "t_gone_nf", "t_gone_nr", "t_gone_rn"] {
+        let row = engine.store.task(tid).unwrap();
+        assert!(row.worktree.is_none(), "{tid} stale worktree should be cleared");
+        assert!(row.cleaned_at.is_some(), "{tid} should get cleaned_at");
+    }
+    assert_eq!(
+        engine.store.task("t_unmerged").unwrap().worktree.as_ref().unwrap()["unmerged"],
+        json!(true)
+    );
+    assert_eq!(
+        engine.store.task("t_detached").unwrap().worktree.as_ref().unwrap()["unmerged"],
+        json!(true)
+    );
+    assert_eq!(
+        engine.store.task("t_nodef").unwrap().worktree.as_ref().unwrap()["unmerged"],
+        json!(true)
+    );
+    assert!(
+        engine.store.task("t_malformed_br").unwrap().worktree.as_ref().unwrap()["error"].is_string()
+    );
+
+    // TASKS_REMOVE_WORKTREE removes an unmerged worktree (keep_unmerged=false) AND returns removed=true on AlreadyGone
+    let rm_unmerged = engine
+        .command(yi_proto::methods::TASKS_REMOVE_WORKTREE, json!({ "id": "t_unmerged" }))
+        .await
+        .unwrap();
+    assert_eq!(rm_unmerged["removed"], json!(true));
+    assert!(engine.store.task("t_unmerged").unwrap().worktree.is_none());
+
+    let t_rm_gone = make_test_task(
+        "t_rm_gone",
+        &bot.id,
+        TaskState::Done,
+        None,
+        Some(json!({ "path": "/tmp/wt/gone-nf", "branch": "yi/gone", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_rm_gone, &[], None).unwrap();
+    let rm_gone = engine
+        .command(yi_proto::methods::TASKS_REMOVE_WORKTREE, json!({ "id": "t_rm_gone" }))
+        .await
+        .unwrap();
+    assert_eq!(rm_gone["removed"], json!(true));
+    assert!(engine.store.task("t_rm_gone").unwrap().worktree.is_none());
+
+    // Single TASKS_CLEANUP partial failure: Step B1 removes worktree, Step B2 session.delete fails -> emits bots.changed before Err
+    let t_partial = make_test_task(
+        "t_partial",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_partial_fail"),
+        Some(json!({ "path": "/tmp/wt/clean", "branch": "yi/clean", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_partial, &[], None).unwrap();
+    *backend.session_delete_handler.lock().unwrap() = Some(Arc::new(|p: &Value| {
+        if p["sessionId"] == "sess_partial_fail" {
+            Err(anyhow::anyhow!("simulated session delete failure"))
+        } else {
+            Ok(json!({ "ok": true }))
+        }
+    }));
+    backend.events.lock().unwrap().clear();
+    let partial_res = engine
+        .command(yi_proto::methods::TASKS_CLEANUP, json!({ "id": "t_partial" }))
+        .await;
+    assert!(partial_res.is_err());
+    let changed_ev = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.changed")
+        .count();
+    assert_eq!(changed_ev, 1, "partial failure after worktree mutation must emit bots.changed");
+    let row_partial = engine.store.task("t_partial").unwrap();
+    assert!(row_partial.worktree.is_none(), "removed worktree should stay cleared");
+    assert_eq!(row_partial.session_id.as_deref(), Some("sess_partial_fail"), "failed session stays Class A for retry");
+    assert!(row_partial.cleaned_at.is_none());
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn tidy_tasks_no_storm_and_skips_cleaning_bots() {
+    let (engine, backend) = make_engine();
+    let (bot, _bot_sid) = create_bot(&engine, "Tidy Bot", json!({})).await;
+
+    let t = make_test_task(
+        "t_tidy_unmerged",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_tidy"),
+        Some(json!({ "path": "/tmp/wt/tidy-u", "branch": "yi/tidy-u", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t, &[], None).unwrap();
+
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({ "repo": "/tmp/repo", "branch": "yi/tidy-u", "files": [] }))
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({
+            "repo": "/tmp/repo",
+            "current": "main",
+            "defaultBranch": "main",
+            "branches": [{ "name": "yi/tidy-u", "current": false, "merged": false }]
+        }))
+    }));
+
+    // While cleaning_bots holds this Bot's lock, tidy_tasks must skip it completely
+    {
+        let _guard = engine.try_acquire_cleaning_bot(&bot.id).unwrap();
+        backend.calls.lock().unwrap().clear();
+        backend.events.lock().unwrap().clear();
+        engine.tidy_tasks().await;
+        assert_eq!(backend.calls("git.changes").len(), 0);
+        assert_eq!(backend.events.lock().unwrap().len(), 0);
+    }
+
+    // Tick 1: inspects worktree, marks unmerged=true, broadcasts 1 bots.changed
+    backend.calls.lock().unwrap().clear();
+    backend.events.lock().unwrap().clear();
+    engine.tidy_tasks().await;
+    assert_eq!(backend.calls("git.changes").len(), 1);
+    assert_eq!(backend.calls("git.branches").len(), 1);
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "bots.changed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        engine.store.task("t_tidy_unmerged").unwrap().worktree.as_ref().unwrap()["unmerged"],
+        json!(true)
+    );
+
+    // Tick 2: `fresh` is now false (w["unmerged"] == true) -> 0 git RPCs, 0 bots.changed!
+    backend.calls.lock().unwrap().clear();
+    backend.events.lock().unwrap().clear();
+    engine.tidy_tasks().await;
+    assert_eq!(backend.calls("git.changes").len(), 0);
+    assert_eq!(backend.calls("git.branches").len(), 0);
+    assert_eq!(backend.events.lock().unwrap().len(), 0);
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn batch_cleanup_abc_no_starvation_pagination_and_recheck() {
+    let (engine, backend) = make_engine();
+    let (bot, _bot_sid) = create_bot(&engine, "Batch Bot", json!({})).await;
+
+    // 520 head Class B tasks (sessions already cleaned, known dirty/unmerged worktrees)
+    for i in 0..520 {
+        let mut row = make_test_task(
+            &format!("t_b_{i:03}"),
+            &bot.id,
+            TaskState::Done,
+            None,
+            Some(json!({
+                "path": format!("/tmp/wt/b-{i:03}"),
+                "branch": format!("yi/b-{i:03}"),
+                "repo": "/tmp/repo",
+                "dirty": i % 2 == 0,
+                "unmerged": i % 2 == 1
+            })),
+            json!({ "mode": "worktree" }),
+            Some(now_ms() - 5000),
+        );
+        row.ended_at = Some(1_000 + i as i64);
+        engine.store.spawn(&row, &[], None).unwrap();
+    }
+    // 5 tail Class A tasks
+    for i in 0..5 {
+        let mut row = make_test_task(
+            &format!("t_a_{i}"),
+            &bot.id,
+            TaskState::Done,
+            Some(&format!("sess_a_{i}")),
+            None,
+            json!({ "mode": "scratch" }),
+            None,
+        );
+        row.ended_at = Some(10_000 + i as i64);
+        engine.store.spawn(&row, &[], None).unwrap();
+    }
+
+    // Default scan (`recheckKeptWorktrees: false`) skips all 520 Class B with 0 git RPCs and cleans all 5 Class A!
+    backend.calls.lock().unwrap().clear();
+    let res1 = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "includeFailed": false }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&res1);
+    assert_eq!(res1["matched"], json!(5));
+    assert_eq!(res1["cleaned"], json!(5));
+    assert_eq!(res1["sessionsDeleted"], json!(5));
+    assert_eq!(res1["hasMore"], json!(false));
+    assert_eq!(res1["remaining"], json!(0));
+    assert_eq!(backend.calls("git.changes").len(), 0);
+
+    // Explicit `taskIds` on a Class B task forces recheck: still dirty -> skipped(worktreeDirty) + keptWorktrees, cleaned==0
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|p: &Value| {
+        if p["cwd"] == "/tmp/wt/b-000" {
+            Ok(json!({ "repo": "/tmp/repo", "branch": "yi/b-000", "files": [{ "path": "x.txt" }] }))
+        } else {
+            Ok(json!({ "repo": "/tmp/repo", "branch": "yi/b-001", "files": [] }))
+        }
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({
+            "repo": "/tmp/repo",
+            "current": "main",
+            "defaultBranch": "main",
+            "branches": [{ "name": "yi/b-001", "current": false, "merged": true }]
+        }))
+    }));
+    let res_recheck = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "taskIds": ["t_b_000", "t_b_001"] }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&res_recheck);
+    assert_eq!(res_recheck["matched"], json!(2));
+    assert_eq!(res_recheck["cleaned"], json!(1)); // t_b_001 is now merged & removed!
+    assert_eq!(res_recheck["worktreesRemoved"], json!(1));
+    assert_eq!(res_recheck["worktreesKept"], json!(1));
+    assert_eq!(res_recheck["skipped"][0]["taskId"], json!("t_b_000"));
+    assert_eq!(res_recheck["skipped"][0]["reason"], json!("worktreeDirty"));
+    assert!(engine.store.task("t_b_001").unwrap().worktree.is_none());
+
+    // Pagination over 520 Class A tasks on a second Bot
+    let (bot2, _) = create_bot(&engine, "Batch Bot 2", json!({})).await;
+    for i in 0..520 {
+        let row = make_test_task(
+            &format!("t_p_{i:03}"),
+            &bot2.id,
+            TaskState::Done,
+            Some(&format!("sess_p_{i:03}")),
+            None,
+            json!({ "mode": "scratch" }),
+            None,
+        );
+        engine.store.spawn(&row, &[], None).unwrap();
+    }
+    let page1 = engine
+        .command(yi_proto::methods::TASKS_CLEANUP_ENDED, json!({ "botId": bot2.id }))
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&page1);
+    assert_eq!(page1["matched"], json!(500));
+    assert_eq!(page1["cleaned"], json!(500));
+    assert_eq!(page1["hasMore"], json!(true));
+    assert_eq!(page1["remaining"], json!(20));
+
+    let page2 = engine
+        .command(yi_proto::methods::TASKS_CLEANUP_ENDED, json!({ "botId": bot2.id }))
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&page2);
+    assert_eq!(page2["matched"], json!(20));
+    assert_eq!(page2["cleaned"], json!(20));
+    assert_eq!(page2["hasMore"], json!(false));
+    assert_eq!(page2["remaining"], json!(0));
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn batch_cleanup_85_tasks_single_broadcast_and_single_git_branches() {
+    let (engine, backend) = make_engine();
+    let (bot, _) = create_bot(&engine, "Scale Bot", json!({})).await;
+
+    let mut branch_entries = vec![json!({ "name": "main", "current": true, "merged": false })];
+    for i in 0..85 {
+        let br = format!("yi/scale-{i}");
+        branch_entries.push(json!({ "name": br, "current": false, "merged": true }));
+        let row = make_test_task(
+            &format!("t_sc_{i:02}"),
+            &bot.id,
+            TaskState::Done,
+            Some(&format!("sess_sc_{i:02}")),
+            Some(json!({ "path": format!("/tmp/wt/sc-{i:02}"), "branch": format!("yi/scale-{i}"), "repo": "/tmp/repo" })),
+            json!({ "mode": "worktree" }),
+            None,
+        );
+        engine.store.spawn(&row, &[], None).unwrap();
+    }
+    let branches_resp = json!({
+        "repo": "/tmp/repo",
+        "current": "main",
+        "defaultBranch": "main",
+        "branches": branch_entries,
+    });
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|p: &Value| {
+        let cwd = p["cwd"].as_str().unwrap_or("");
+        let idx = cwd.rsplit('-').next().unwrap_or("0").parse::<usize>().unwrap_or(0);
+        Ok(json!({ "repo": "/tmp/repo", "branch": format!("yi/scale-{idx}"), "files": [] }))
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(move |_| Ok(branches_resp.clone())));
+
+    backend.calls.lock().unwrap().clear();
+    backend.events.lock().unwrap().clear();
+    let res = engine
+        .command(yi_proto::methods::TASKS_CLEANUP_ENDED, json!({ "botId": bot.id }))
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&res);
+    assert_eq!(res["matched"], json!(85));
+    assert_eq!(res["cleaned"], json!(85));
+    assert_eq!(res["sessionsDeleted"], json!(85));
+    assert_eq!(res["worktreesRemoved"], json!(85));
+    assert_eq!(backend.calls("git.branches").len(), 1, "expected single cached git.branches RPC");
+    let changed_count = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.changed")
+        .count();
+    assert_eq!(changed_count, 1, "expected exactly 1 bots.changed broadcast for 85 tasks");
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn batch_cleanup_concurrent_toctou_cas_and_inflight_mutex() {
+    let (engine, backend) = make_engine();
+    let (bot, _) = create_bot(&engine, "Race Bot", json!({})).await;
+
+    let t_race = make_test_task(
+        "t_race",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_old"),
+        Some(json!({ "path": "/tmp/wt/race", "branch": "yi/race", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_race, &[], None).unwrap();
+
+    // Simulate concurrent `tasks.retry` flipping t_race back to Working with a new session mid-git-check
+    let eng_for_hook = engine.clone();
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(move |_| {
+        let _ = eng_for_hook.store.update_task("t_race", |fresh| {
+            fresh.state = TaskState::Working;
+            fresh.session_id = Some("sess_new_retried".into());
+            fresh.ended_at = None;
+            fresh.cleaned_at = None;
+            Ok(Some(()))
+        });
+        Ok(json!({ "repo": "/tmp/repo", "branch": "yi/race", "files": [] }))
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({
+            "repo": "/tmp/repo",
+            "current": "main",
+            "defaultBranch": "main",
+            "branches": [{ "name": "yi/race", "current": false, "merged": true }]
+        }))
+    }));
+
+    backend.calls.lock().unwrap().clear();
+    let res = engine
+        .command(yi_proto::methods::TASKS_CLEANUP_ENDED, json!({ "botId": bot.id }))
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&res);
+    assert_eq!(res["matched"], json!(1));
+    assert_eq!(res["cleaned"], json!(0));
+    assert_eq!(res["skipped"][0]["taskId"], json!("t_race"));
+    assert_eq!(res["skipped"][0]["reason"], json!("notEnded"));
+    assert_eq!(res["skipped"][0]["state"], json!("working"));
+    assert_eq!(backend.calls("session.kill").len(), 0);
+    assert_eq!(backend.calls("session.delete").len(), 0);
+    assert_eq!(backend.calls("git.worktreeRemove").len(), 0);
+    let after = engine.store.task("t_race").unwrap();
+    assert_eq!(after.state, TaskState::Working);
+    assert_eq!(after.session_id.as_deref(), Some("sess_new_retried"));
+    assert!(after.worktree.is_some());
+
+    // starting_tasks and task_busy tasks are skipped as notEnded
+    let t_start = make_test_task("t_start", &bot.id, TaskState::Done, Some("sess_s"), None, json!({}), None);
+    let t_busy = make_test_task("t_busy", &bot.id, TaskState::Done, Some("sess_b"), None, json!({}), None);
+    engine.store.spawn(&t_start, &[], None).unwrap();
+    engine.store.spawn(&t_busy, &[], None).unwrap();
+    engine.starting_tasks.lock().unwrap().insert("t_start".into(), (bot.id.clone(), false));
+    engine.task_busy.lock().unwrap().insert("t_busy".into(), true);
+    let res_busy = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "taskIds": ["t_start", "t_busy"] }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&res_busy);
+    assert_eq!(res_busy["cleaned"], json!(0));
+    assert_eq!(res_busy["skipped"].as_array().unwrap().len(), 2);
+    engine.starting_tasks.lock().unwrap().remove("t_start");
+    engine.task_busy.lock().unwrap().remove("t_busy");
+
+    // In-flight mutex: concurrent tasks.cleanupEnded, bots.delete, tasks.cleanup, and tasks.removeWorktree fail with BUSY / bots.cleanupInFlight
+    let _guard = engine.try_acquire_cleaning_bot(&bot.id).unwrap();
+    let err_batch = engine
+        .command(yi_proto::methods::TASKS_CLEANUP_ENDED, json!({ "botId": bot.id }))
+        .await
+        .unwrap_err();
+    let ae_batch = err_batch.downcast_ref::<yi_proto::AppError>().expect("AppError expected");
+    assert_eq!(ae_batch.code, yi_proto::error_codes::BUSY);
+    assert_eq!(ae_batch.key(), Some("bots.cleanupInFlight"));
+
+    let err_del = engine
+        .command(yi_proto::methods::BOTS_DELETE, json!({ "id": bot.id, "sessions": true }))
+        .await
+        .unwrap_err();
+    let ae_del = err_del.downcast_ref::<yi_proto::AppError>().expect("AppError expected");
+    assert_eq!(ae_del.code, yi_proto::error_codes::BUSY);
+    assert_eq!(ae_del.key(), Some("bots.cleanupInFlight"));
+
+    let err_single = engine
+        .command(yi_proto::methods::TASKS_CLEANUP, json!({ "id": "t_start" }))
+        .await
+        .unwrap_err();
+    let ae_single = err_single.downcast_ref::<yi_proto::AppError>().expect("AppError expected");
+    assert_eq!(ae_single.code, yi_proto::error_codes::BUSY);
+    assert_eq!(ae_single.key(), Some("bots.cleanupInFlight"));
+
+    let err_rm_wt = engine
+        .command(yi_proto::methods::TASKS_REMOVE_WORKTREE, json!({ "id": "t_race" }))
+        .await
+        .unwrap_err();
+    let ae_rm_wt = err_rm_wt.downcast_ref::<yi_proto::AppError>().expect("AppError expected");
+    assert_eq!(ae_rm_wt.code, yi_proto::error_codes::BUSY);
+    assert_eq!(ae_rm_wt.key(), Some("bots.cleanupInFlight"));
+    drop(_guard);
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn batch_cleanup_state_isolation_protected_adopted_and_delete_bot() {
+    let (engine, backend) = make_engine();
+    let (bot, bot_main_sid) = create_bot(&engine, "Isolation Bot", json!({})).await;
+
+    // 1. All 8 TaskStates: 5 non-terminal must NEVER be touched
+    for (tid, st, sid) in [
+        ("t_st_queued", TaskState::Queued, "sess_st_queued"),
+        ("t_st_working", TaskState::Working, "sess_st_working"),
+        ("t_st_needs", TaskState::NeedsYou, "sess_st_needs"),
+        ("t_st_review", TaskState::Reviewing, "sess_st_review"),
+        ("t_st_ready", TaskState::Ready, "sess_st_ready"),
+        ("t_st_failed", TaskState::Failed, "sess_st_failed"),
+        ("t_st_done", TaskState::Done, "sess_st_done"),
+        ("t_st_stopped", TaskState::Stopped, "sess_st_stopped"),
+    ] {
+        let row = make_test_task(tid, &bot.id, st, Some(sid), None, json!({ "mode": "scratch" }), None);
+        engine.store.spawn(&row, &[], None).unwrap();
+    }
+
+    // 2. Ended task abnormally referencing Bot's main session & an active task's session
+    let t_protected = make_test_task(
+        "t_protected",
+        &bot.id,
+        TaskState::Done,
+        Some(&bot_main_sid),
+        None,
+        json!({
+            "mode": "scratch",
+            "priorSessions": [{ "sessionId": "sess_st_working", "mode": "repo", "cwd": "/tmp", "endedAt": 1 }]
+        }),
+        None,
+    );
+    engine.store.spawn(&t_protected, &[], None).unwrap();
+
+    // 3. Pure adopted task (user SessionWorktree has repoRoot/branch but NO path!)
+    let t_adopted_pure = make_test_task(
+        "t_adopted_pure",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_user_orig"),
+        Some(json!({ "repoRoot": "/tmp/repo", "branch": "feat/user-own" })),
+        json!({ "adopted": true, "adoptedSessionId": "sess_user_orig", "mode": "worktree" }),
+        None,
+    );
+    engine.store.spawn(&t_adopted_pure, &[], None).unwrap();
+
+    // 4. Adopted task upgraded to Bot worktree (original user session in priorSessions[0], new Bot session active)
+    let t_adopted_up = make_test_task(
+        "t_adopted_up",
+        &bot.id,
+        TaskState::Done,
+        Some("sess_bot_phase2"),
+        Some(json!({ "path": "/tmp/wt/up", "branch": "yi/up", "repo": "/tmp/repo", "botCreated": true })),
+        json!({
+            "adopted": true,
+            "adoptedSessionId": "sess_user_phase1",
+            "mode": "worktree",
+            "priorSessions": [{ "sessionId": "sess_user_phase1", "mode": "repo", "cwd": "/tmp/repo", "endedAt": 1 }]
+        }),
+        None,
+    );
+    engine.store.spawn(&t_adopted_up, &[], None).unwrap();
+
+    // 5. Legacy cleaned row (cleaned_at set, session_id None, priorSessions without `cleaned` flag) -> Class C
+    let t_legacy = make_test_task(
+        "t_legacy",
+        &bot.id,
+        TaskState::Done,
+        None,
+        None,
+        json!({ "priorSessions": [{ "sessionId": "sess_legacy_old", "mode": "repo", "cwd": "/tmp", "endedAt": 1 }] }),
+        Some(now_ms() - 9000),
+    );
+    engine.store.spawn(&t_legacy, &[], None).unwrap();
+    assert_eq!(
+        super::helpers::classify_ended_task_cleanup(&engine.store.task("t_legacy").unwrap()),
+        super::helpers::TaskCleanupClass::Clean
+    );
+
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({ "repo": "/tmp/repo", "branch": "yi/up", "files": [] }))
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({
+            "repo": "/tmp/repo",
+            "current": "main",
+            "defaultBranch": "main",
+            "branches": [{ "name": "yi/up", "current": false, "merged": true }]
+        }))
+    }));
+
+    // Dry-run on pure adopted task MUST execute zero RPCs and zero DB mutations
+    backend.calls.lock().unwrap().clear();
+    let dry_adopted = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "taskIds": ["t_adopted_pure"], "dryRun": true }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&dry_adopted);
+    assert_eq!(dry_adopted["cleaned"], json!(1));
+    assert_eq!(dry_adopted["sessionsDeleted"], json!(0));
+    assert_eq!(dry_adopted["sessionsUnbound"], json!(1));
+    assert_eq!(dry_adopted["worktreesKept"], json!(0));
+    assert_eq!(dry_adopted["keptWorktrees"], json!([]));
+    assert!(dry_adopted["note"].is_string());
+    assert!(backend.calls.lock().unwrap().is_empty(), "dryRun on adopted task must issue 0 RPCs");
+
+    // Batch with includeFailed: false -> cleans Done/Stopped + protected + adopted_pure + adopted_up, skips Failed & 5 non-terminal
+    backend.calls.lock().unwrap().clear();
+    let res = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "includeFailed": false }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&res);
+    assert_eq!(res["matched"], json!(5)); // done, stopped, protected, adopted_pure, adopted_up
+    assert_eq!(res["cleaned"], json!(5));
+    assert_eq!(res["sessionsDeleted"], json!(3)); // sess_st_done, sess_st_stopped, sess_bot_phase2
+    assert_eq!(res["sessionsUnbound"], json!(2)); // sess_user_orig, sess_user_phase1
+    assert_eq!(res["worktreesRemoved"], json!(1)); // /tmp/wt/up
+    assert_eq!(res["worktreesKept"], json!(0)); // KeptAdopted NEVER enters keptWorktrees
+
+    let deleted_sids: Vec<String> = backend
+        .calls("session.delete")
+        .into_iter()
+        .filter_map(|p| p["sessionId"].as_str().map(str::to_string))
+        .collect();
+    assert!(!deleted_sids.contains(&bot_main_sid), "Bot main session must never be deleted");
+    assert!(!deleted_sids.contains(&"sess_st_working".to_string()), "Active task session must never be deleted");
+    assert!(!deleted_sids.contains(&"sess_user_orig".to_string()), "Adopted user session must never be deleted");
+    assert!(!deleted_sids.contains(&"sess_user_phase1".to_string()), "Adopted prior user session must never be deleted");
+    assert!(!deleted_sids.contains(&"sess_st_failed".to_string()), "Failed task skipped when includeFailed=false");
+    assert!(!deleted_sids.contains(&"sess_legacy_old".to_string()), "Legacy cleaned priorSessions must not be re-deleted");
+
+    // Failed and all 5 non-terminal tasks remain intact
+    for (tid, sid) in [
+        ("t_st_queued", "sess_st_queued"),
+        ("t_st_working", "sess_st_working"),
+        ("t_st_needs", "sess_st_needs"),
+        ("t_st_review", "sess_st_review"),
+        ("t_st_ready", "sess_st_ready"),
+        ("t_st_failed", "sess_st_failed"),
+    ] {
+        assert_eq!(engine.store.task(tid).unwrap().session_id.as_deref(), Some(sid));
+    }
+    // priorSessions[*].cleaned marked true on upgraded adopted task
+    let up_after = engine.store.task("t_adopted_up").unwrap();
+    assert_eq!(up_after.spec["priorSessions"][0]["cleaned"], json!(true));
+    assert!(engine.store.task("t_adopted_pure").unwrap().worktree.is_none());
+
+    // Now test delete_bot: keeps dirty & unmerged, excludes AlreadyGone, skips cleaned priorSessions, shares 1 git.branches
+    let (bot_del, _) = create_bot(&engine, "Delete Bot", json!({})).await;
+    for (tid, wt_path, br, spec, cleaned_at) in [
+        ("td_clean", "/tmp/wt/del-clean", "yi/del-clean", json!({ "priorSessions": [{ "sessionId": "sess_already_cleaned", "cleaned": true }] }), None),
+        ("td_dirty", "/tmp/wt/del-dirty", "yi/del-dirty", json!({}), None),
+        ("td_unmerged", "/tmp/wt/del-unmerged", "yi/del-unmerged", json!({}), None),
+        ("td_gone", "/tmp/wt/del-gone", "yi/del-gone", json!({}), Some(now_ms())),
+    ] {
+        let sid_owned = format!("s_{tid}");
+        let row = make_test_task(
+            tid,
+            &bot_del.id,
+            TaskState::Done,
+            if cleaned_at.is_some() { None } else { Some(sid_owned.as_str()) },
+            Some(json!({ "path": wt_path, "branch": br, "repo": "/tmp/repo-del" })),
+            spec,
+            cleaned_at,
+        );
+        engine.store.spawn(&row, &[], None).unwrap();
+    }
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|p: &Value| {
+        match p["cwd"].as_str().unwrap_or("") {
+            "/tmp/wt/del-clean" => Ok(json!({ "repo": "/tmp/repo-del", "branch": "yi/del-clean", "files": [] })),
+            "/tmp/wt/del-dirty" => Ok(json!({ "repo": "/tmp/repo-del", "branch": "yi/del-dirty", "files": [{ "path": "x" }] })),
+            "/tmp/wt/del-unmerged" => Ok(json!({ "repo": "/tmp/repo-del", "branch": "yi/del-unmerged", "files": [] })),
+            "/tmp/wt/del-gone" => Ok(json!({ "repo": null, "files": [] })),
+            _ => Ok(json!({ "repo": "/tmp/repo-del", "files": [] })),
+        }
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({
+            "repo": "/tmp/repo-del",
+            "current": "main",
+            "defaultBranch": "main",
+            "branches": [
+                { "name": "yi/del-clean", "current": false, "merged": true },
+                { "name": "yi/del-unmerged", "current": false, "merged": false }
+            ]
+        }))
+    }));
+    backend.calls.lock().unwrap().clear();
+    let del_resp = engine
+        .command(yi_proto::methods::BOTS_DELETE, json!({ "id": bot_del.id, "sessions": true }))
+        .await
+        .unwrap();
+    let kept_paths: Vec<String> = del_resp["keptWorktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(kept_paths.len(), 2, "only dirty & unmerged kept; AlreadyGone excluded: {kept_paths:?}");
+    assert!(kept_paths.contains(&"/tmp/wt/del-dirty".to_string()));
+    assert!(kept_paths.contains(&"/tmp/wt/del-unmerged".to_string()));
+    assert_eq!(backend.calls("git.branches").len(), 1);
+    let del_sids: Vec<String> = backend
+        .calls("session.delete")
+        .into_iter()
+        .filter_map(|p| p["sessionId"].as_str().map(str::to_string))
+        .collect();
+    assert!(!del_sids.contains(&"sess_already_cleaned".to_string()));
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn batch_cleanup_strict_params_and_cross_bot_isolation() {
+    let (engine, backend) = make_engine();
+    let (bot_a, _) = create_bot(&engine, "Bot A", json!({})).await;
+    let (bot_b, _) = create_bot(&engine, "Bot B", json!({})).await;
+
+    let t_a = make_test_task("t_a_ok", &bot_a.id, TaskState::Done, Some("sess_a_ok"), None, json!({}), None);
+    let t_b = make_test_task("t_b_secret", &bot_b.id, TaskState::Working, Some("sess_b_sec"), None, json!({}), None);
+    engine.store.spawn(&t_a, &[], None).unwrap();
+    engine.store.spawn(&t_b, &[], None).unwrap();
+
+    // Non-boolean params MUST fail with INVALID_PARAMS and 0 deletions
+    backend.calls.lock().unwrap().clear();
+    for bad in [
+        json!({ "botId": bot_a.id, "dryRun": "true" }),
+        json!({ "botId": bot_a.id, "includeFailed": "false" }),
+        json!({ "botId": bot_a.id, "recheckKeptWorktrees": 1 }),
+        json!({ "botId": bot_a.id, "taskIds": "t_a_ok" }),
+        json!({ "botId": bot_a.id, "taskIds": [""] }),
+        json!({ "botId": bot_a.id, "taskIds": ["   "] }),
+        json!({ "botId": bot_a.id, "taskIds": vec!["t_a_ok"; 501] }),
+    ] {
+        let err = engine
+            .command(yi_proto::methods::TASKS_CLEANUP_ENDED, bad.clone())
+            .await
+            .unwrap_err();
+        let ae = err.downcast_ref::<yi_proto::AppError>().expect("AppError expected");
+        assert_eq!(ae.code, yi_proto::error_codes::INVALID_PARAMS, "expected INVALID_PARAMS for {bad}");
+    }
+    assert_eq!(backend.calls("session.delete").len(), 0);
+
+    // Explicit empty taskIds: [] -> zero-op (must NOT fall back to auto-scan)
+    let noop = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot_a.id, "taskIds": [] }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&noop);
+    assert_eq!(noop["matched"], json!(0));
+    assert_eq!(noop["cleaned"], json!(0));
+    assert_eq!(engine.store.task("t_a_ok").unwrap().session_id.as_deref(), Some("sess_a_ok"));
+
+    // Cross-Bot taskIds -> skipped(reason="notFound") with ZERO state/title leakage
+    let cross = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot_a.id, "taskIds": ["t_b_secret", "t_missing"] }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&cross);
+    assert_eq!(cross["matched"], json!(2));
+    assert_eq!(cross["cleaned"], json!(0));
+    for item in cross["skipped"].as_array().unwrap() {
+        assert_eq!(item["reason"], json!("notFound"));
+        assert!(item.get("state").is_none(), "cross-Bot skip must not leak state: {item}");
+        assert!(item.get("title").is_none(), "cross-Bot skip must not leak title: {item}");
+    }
+    assert_eq!(engine.store.task("t_b_secret").unwrap().session_id.as_deref(), Some("sess_b_sec"));
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn yi_bot_cleanup_tasks_mcp_trust_look_around_and_ipc_isolation() {
+    // IPC isolation check
+    assert!(yi_proto::methods::is_bot_rpc(yi_proto::methods::TASKS_CLEANUP_ENDED));
+
+    // Strict 2-tool progressive disclosure
+    let surface = crate::tools::bot_tools();
+    assert_eq!(surface.len(), 2);
+    let names: Vec<&str> = surface.iter().filter_map(|v| v["name"].as_str()).collect();
+    assert_eq!(names, vec!["bot_guide", "bot_call"]);
+
+    let (engine, backend) = make_engine();
+    let (bot, bot_sid) = create_bot(
+        &engine,
+        "MCP Bot",
+        json!({
+            "policy": {
+                "replyOwner": "auto",
+                "replyExternal": "auto",
+                "sendExternal": "auto",
+                "spawnReadonlyTask": "auto",
+                "spawnMutateTask": "auto",
+                "toolRead": "auto",
+                "toolWrite": "auto",
+                "toolDestructive": "auto"
+            }
+        }),
+    )
+    .await;
+
+    let t_done = make_test_task("t_mcp_done", &bot.id, TaskState::Done, Some("sess_mcp_done"), None, json!({}), None);
+    let t_fail = make_test_task("t_mcp_fail", &bot.id, TaskState::Failed, Some("sess_mcp_fail"), None, json!({}), None);
+    let t_kept = make_test_task(
+        "t_mcp_kept",
+        &bot.id,
+        TaskState::Done,
+        None,
+        Some(json!({ "path": "/tmp/wt/mcp-kept", "branch": "yi/mcp-kept", "repo": "/tmp/repo", "unmerged": true })),
+        json!({ "mode": "worktree" }),
+        Some(now_ms() - 1000),
+    );
+    engine.store.spawn(&t_done, &[], None).unwrap();
+    engine.store.spawn(&t_fail, &[], None).unwrap();
+    engine.store.spawn(&t_kept, &[], None).unwrap();
+
+    // 1. bot_guide(action="cleanup_tasks") returns full schema
+    let guide_res = engine
+        .mcp_call(&bot_sid, crate::tools::BOT_SERVER, "bot_guide", json!({ "action": "cleanup_tasks" }))
+        .await
+        .unwrap();
+    assert_eq!(guide_res["isError"], json!(false));
+    let guide_text = guide_res["content"][0]["text"].as_str().unwrap();
+    let guide_json: Value = serde_json::from_str(guide_text).unwrap();
+    assert_eq!(guide_json["action"]["name"], json!("cleanup_tasks"));
+    assert!(guide_json["action"]["inputSchema"]["properties"]["recheck_kept_worktrees"].is_object());
+
+    // 2. Non-owner trusts (External even with Auto policy + Auto rule override, TaskReport, Review) AND Look Around MUST be hard-denied (including dry_run: true!)
+    for (trust, rule_pol, look_around) in [
+        (TurnTrust::External, Some(crate::config::PolicyDecision::Auto), false),
+        (TurnTrust::TaskReport, None, false),
+        (TurnTrust::Review, None, false),
+        (TurnTrust::Owner, None, true),
+    ] {
+        {
+            let mut bots = engine.bots.lock().unwrap();
+            let rt = bots.entry(bot.id.clone()).or_default();
+            rt.turn_trust = trust;
+            rt.turn_rule_policy = rule_pol;
+            rt.turn_look_around = look_around;
+        }
+        for dry in [true, false] {
+            let denied = engine
+                .mcp_call(
+                    &bot_sid,
+                    crate::tools::BOT_SERVER,
+                    "bot_call",
+                    json!({ "action": "cleanup_tasks", "args": { "dry_run": dry } }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                denied["isError"],
+                json!(true),
+                "expected hard denial for trust={trust:?} look_around={look_around} dry_run={dry}: {denied}"
+            );
+        }
+    }
+
+    // 3. Owner turn: strict opt_bool rejects string "true"
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.turn_trust = TurnTrust::Owner;
+        rt.turn_rule_policy = None;
+        rt.turn_look_around = false;
+    }
+    let bad_bool = engine
+        .mcp_call(
+            &bot_sid,
+            crate::tools::BOT_SERVER,
+            "bot_call",
+            json!({ "action": "cleanup_tasks", "args": { "dry_run": "true" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_bool["isError"], json!(true));
+
+    // 4. Owner turn dry_run: true previews both done & failed without deleting
+    backend.calls.lock().unwrap().clear();
+    let preview = engine
+        .mcp_call(
+            &bot_sid,
+            crate::tools::BOT_SERVER,
+            "bot_call",
+            json!({ "action": "cleanup_tasks", "args": { "dry_run": true } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["isError"], json!(false));
+    let preview_val: Value = serde_json::from_str(preview["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_cleanup_invariants(&preview_val);
+    assert_eq!(preview_val["dryRun"], json!(true));
+    assert_eq!(preview_val["matched"], json!(2));
+    assert_eq!(preview_val["cleaned"], json!(2));
+    assert_eq!(preview_val["sessionsDeleted"], json!(2));
+    assert!(backend.calls("session.delete").is_empty());
+
+    // 5. Owner turn real cleanup + recheck_kept_worktrees: true removes now-merged Class B worktree
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({ "repo": "/tmp/repo", "branch": "yi/mcp-kept", "files": [] }))
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({
+            "repo": "/tmp/repo",
+            "current": "main",
+            "defaultBranch": "main",
+            "branches": [{ "name": "yi/mcp-kept", "current": false, "merged": true }]
+        }))
+    }));
+    let exec_res = engine
+        .mcp_call(
+            &bot_sid,
+            crate::tools::BOT_SERVER,
+            "bot_call",
+            json!({ "action": "cleanup_tasks", "args": { "include_failed": true, "recheck_kept_worktrees": true } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_res["isError"], json!(false));
+    let exec_val: Value = serde_json::from_str(exec_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_cleanup_invariants(&exec_val);
+    assert_eq!(exec_val["matched"], json!(3));
+    assert_eq!(exec_val["cleaned"], json!(3));
+    assert_eq!(exec_val["sessionsDeleted"], json!(2));
+    assert_eq!(exec_val["worktreesRemoved"], json!(1));
+    assert!(engine.store.task("t_mcp_done").unwrap().session_id.is_none());
+    assert!(engine.store.task("t_mcp_fail").unwrap().session_id.is_none());
+    assert!(engine.store.task("t_mcp_kept").unwrap().worktree.is_none());
+
     engine.shutdown();
 }

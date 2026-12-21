@@ -175,6 +175,7 @@ impl Engine {
                 Ok(json!({ "stopped": true, "taskId": tid }))
             }
             "close_task" => self.bot_close_task(c, &a).await,
+            "cleanup_tasks" => self.bot_cleanup_tasks(c, &a).await,
             "ignore" => self.bot_ignore(c, &a),
             "reply" => self.bot_reply(c, &a).await,
             "send_message" => self.bot_send_message(c, &a).await,
@@ -1077,6 +1078,24 @@ impl Engine {
         self.start_queued(&c.id).await;
         self.changed();
         Ok(json!({ "closed": true, "taskId": tid, "state": next_state }))
+    }
+
+    async fn bot_cleanup_tasks(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        if self.turn_trust(&c.id) != TurnTrust::Owner {
+            bail!("`cleanup_tasks` is only allowed in direct owner turns.");
+        }
+        let task_ids = super::tasks::parse_task_ids_param(a, "task_ids")?;
+        let include_failed = super::helpers::opt_bool(a, "include_failed", true)?;
+        let recheck_kept_worktrees = super::helpers::opt_bool(a, "recheck_kept_worktrees", false)?;
+        let dry_run = super::helpers::opt_bool(a, "dry_run", false)?;
+        self.cleanup_ended_tasks_batch(
+            &c.id,
+            task_ids,
+            include_failed,
+            recheck_kept_worktrees,
+            dry_run,
+        )
+        .await
     }
 
     fn bot_ignore(&self, c: &BotConfig, a: &Value) -> Result<Value> {

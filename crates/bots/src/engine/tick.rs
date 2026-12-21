@@ -114,14 +114,18 @@ impl Engine {
         self.tidy_tasks().await;
     }
 
-    async fn tidy_tasks(&self) {
+    pub(super) async fn tidy_tasks(&self) {
         let now = now_ms();
         let mut changed = false;
+        let mut branch_cache = super::tasks::RepoBranchCache::default();
         for mut t in self.store.untidy_tasks().unwrap_or_default() {
-            let Ok(b) = self.store.bot(&t.bot_id) else { continue };
-            if self.task_busy.lock().unwrap().get(&t.id).copied().unwrap_or(false) {
+            if self.cleaning_bots.lock().unwrap().contains(&t.bot_id) {
                 continue;
             }
+            if self.is_task_in_flight(&t.id) {
+                continue;
+            }
+            let Ok(b) = self.store.bot(&t.bot_id) else { continue };
             // Never auto-delete the user's own session/worktree adopted via Hand-to-Bot,
             // while still cleaning up any Bot-created upgraded worktree or Bot-created session.
             let is_adopted = t.spec["adopted"].as_bool() == Some(true);
@@ -132,14 +136,30 @@ impl Engine {
             }
             let keep = b.config.task.keep_days as i64 * 86_400_000;
             let due = keep > 0 && t.ended_at.is_some_and(|e| now - e > keep);
-            let fresh = bot_wt && t.worktree.as_ref().is_some_and(|w| w["dirty"] != true && w["error"].is_null());
+            let fresh = bot_wt
+                && t.worktree.as_ref().is_some_and(|w| {
+                    w["dirty"] != true && w["unmerged"] != true && w["error"].is_null()
+                });
             if fresh || (due && bot_wt) {
-                self.drop_worktree(&mut t).await;
-                changed = true;
+                let wt_res = self
+                    .drop_worktree_safe(&mut t, true, true, false, Some(&mut branch_cache))
+                    .await;
+                if wt_res.metadata_updated
+                    || matches!(
+                        wt_res.status,
+                        super::tasks::WorktreeCleanupStatus::Removed
+                            | super::tasks::WorktreeCleanupStatus::AlreadyGone
+                    )
+                {
+                    changed = true;
+                }
             }
             if due {
-                self.clean_task(&mut t).await;
-                changed = true;
+                if let Ok(sess_res) = self.clean_task_sessions_cas(&mut t, false).await {
+                    if sess_res.mutated {
+                        changed = true;
+                    }
+                }
             }
         }
         if changed {

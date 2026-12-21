@@ -30,6 +30,7 @@ import {
   useBotList,
   useBots,
   type BotEntry,
+  type CleanupEndedResult,
   type ConnectorsOverview,
   type EventRow,
   type InteractionRow,
@@ -37,6 +38,16 @@ import {
 } from '../bots';
 import { pickNextDefaultBotAvatar, type BotAvatarId } from '../botAvatars';
 import { autoResolvableAttentionIds, isDocumentForeground, shouldAutoResolveBotAttention } from '../botAttention';
+import {
+  hasBotCreatedWorktree,
+  hasUncleanedPriorSessions,
+  selectCleanupConfirmCopy,
+  selectCleanupEndedToast,
+  summarizeCleanableEnded,
+  type CleanupConfirmSpec,
+  type CleanupToastSpec,
+} from '../botCleanup';
+import { isUnknownMethod } from '../rpcError';
 import {
   answeredWaitingTasks,
   chatPendingSummary,
@@ -66,6 +77,56 @@ import { TodayFunnelDrawer } from './TodayFunnelDrawer';
 import { resolveAgentDisplay, resolveSessionBadge, type AgentId, type SessionInfo } from '../types';
 
 const t = getT('bots');
+
+function renderCleanupConfirm(spec: CleanupConfirmSpec): string {
+  switch (spec.key) {
+    case 'cleanEndedConfirmSessionsAndWorktrees':
+      return t('cleanEndedConfirmSessionsAndWorktrees', spec.params);
+    case 'cleanEndedConfirmSessionsOnly':
+      return t('cleanEndedConfirmSessionsOnly', spec.params);
+    case 'cleanEndedConfirmAdoptedOnly':
+      return t('cleanEndedConfirmAdoptedOnly', spec.params);
+    case 'cleanEndedConfirmWorktreesOnly':
+      return t('cleanEndedConfirmWorktreesOnly', spec.params);
+    default: {
+      const _never: never = spec;
+      return String(_never);
+    }
+  }
+}
+
+function renderCleanupToast(spec: CleanupToastSpec): string {
+  switch (spec.key) {
+    case 'cleanEndedNothing':
+      return t('cleanEndedNothing');
+    case 'cleanEndedOnlyKeptWorktrees':
+      return t('cleanEndedOnlyKeptWorktrees', spec.params);
+    case 'cleanEndedDone':
+      return t('cleanEndedDone', spec.params);
+    case 'cleanEndedDoneWithWorktrees':
+      return t('cleanEndedDoneWithWorktrees', spec.params);
+    case 'cleanEndedDoneWithKept':
+      return t('cleanEndedDoneWithKept', spec.params);
+    case 'cleanEndedDoneFull':
+      return t('cleanEndedDoneFull', spec.params);
+    case 'cleanEndedDoneMore':
+      return t('cleanEndedDoneMore', spec.params);
+    case 'cleanEndedDoneMoreWithKept':
+      return t('cleanEndedDoneMoreWithKept', spec.params);
+    case 'cleanEndedDoneUnbound':
+      return t('cleanEndedDoneUnbound', spec.params);
+    case 'cleanEndedDoneWorktreesOnly':
+      return t('cleanEndedDoneWorktreesOnly', spec.params);
+    case 'cleanEndedDoneWithFailed':
+      return t('cleanEndedDoneWithFailed', spec.params);
+    case 'cleanEndedDoneWithFailedAndKept':
+      return t('cleanEndedDoneWithFailedAndKept', spec.params);
+    default: {
+      const _never: never = spec;
+      return String(_never);
+    }
+  }
+}
 
 export {
   answeredWaitingTasks,
@@ -240,7 +301,7 @@ export function taskMenu(task: TaskRow, src = 'local'): (MenuItem | '-')[] {
       : [
           { label: t('markDone'), icon: 'check', disabled: task.state === 'done', run: () => run(botCall('tasks.markDone', { id }, hostId)) },
           { label: t('retryTask'), icon: 'refresh', run: () => run(botCall('tasks.retry', { id }, hostId)) },
-          ...(task.state !== 'ready' && (task.sessionId || task.worktree)
+          ...(task.state !== 'ready' && (task.sessionId || task.worktree || hasUncleanedPriorSessions(task))
             ? [
                 {
                   label: t('cleanTask'),
@@ -248,8 +309,20 @@ export function taskMenu(task: TaskRow, src = 'local'): (MenuItem | '-')[] {
                   run: async () => {
                     if (!(await askConfirm({ title: t('cleanTaskTitle', { title: task.title }), message: t('cleanTaskMessage') }))) return;
                     try {
-                      const r = await botCall<{ worktreeRemoved: boolean }>('tasks.cleanup', { id }, hostId);
-                      if (!r.worktreeRemoved && task.worktree) toast(t('cleanTaskKept', { path: task.worktree.path }));
+                      const r = await botCall<{
+                        worktreeRemoved?: boolean;
+                        worktreeKeptReason?: 'dirty' | 'unmerged' | 'error' | null;
+                      }>('tasks.cleanup', { id }, hostId);
+                      const wtPath = task.worktree?.path;
+                      if (r.worktreeKeptReason === 'unmerged' && wtPath) {
+                        toast(t('cleanTaskKeptUnmerged', { path: wtPath }));
+                      } else if (r.worktreeKeptReason === 'dirty' && wtPath) {
+                        toast(t('cleanTaskKept', { path: wtPath }));
+                      } else if (r.worktreeKeptReason === 'error' && wtPath) {
+                        toast(t('cleanTaskWorktreeError', { path: wtPath }), 'error');
+                      } else if (r.worktreeKeptReason === undefined && !r.worktreeRemoved && wtPath) {
+                        toast(t('cleanTaskKept', { path: wtPath }));
+                      }
                     } catch (e) {
                       errorToast(e);
                     }
@@ -258,7 +331,7 @@ export function taskMenu(task: TaskRow, src = 'local'): (MenuItem | '-')[] {
               ]
             : []),
         ]),
-    ...(task.worktree && !active
+    ...(hasBotCreatedWorktree(task) && !active
       ? [
           '-' as const,
           {
@@ -267,7 +340,13 @@ export function taskMenu(task: TaskRow, src = 'local'): (MenuItem | '-')[] {
             danger: true,
             run: async () => {
               const w = task.worktree!;
-              if (!(await askConfirm({ title: t('removeWorktreeTitle'), message: t('removeWorktreeMessage', { path: w.path, branch: w.branch }), danger: true })))
+              if (
+                !(await askConfirm({
+                  title: t('removeWorktreeTitle'),
+                  message: t('removeWorktreeMessage', { path: w.path ?? task.cwd, branch: w.branch }),
+                  danger: true,
+                }))
+              )
                 return;
               run(botCall('tasks.removeWorktree', { id }, hostId));
             },
@@ -300,13 +379,18 @@ function TaskLine({ task, active, src }: { task: TaskRow; active: boolean; src: 
         return { tool: id, label: d.label, color: d.color };
       })();
   const open = () => task.sessionId && openOn(src, task.host, task.sessionId);
+  const wtHint = task.worktree?.dirty
+    ? `\n${t('worktreeKeptDirtyHint')}`
+    : task.worktree?.unmerged
+      ? `\n${t('worktreeKeptUnmergedHint')}`
+      : '';
   return (
     <div className={`session-row-wrap ${active ? 'active' : ''}`}>
       <button
         className={`session-row bot-task-row ${active ? 'active' : ''} ${ACTIVE_TASK.includes(task.state) ? '' : 's-off'}`}
         onClick={open}
         onContextMenu={(e) => openMenu(e, taskMenu(task, src))}
-        title={`${task.title}\n${task.cwd}${mode !== 'worktree' ? ` (${t(mode === 'repo' ? 'modeRepo' : 'modeScratch')})` : ''}\n${taskStateLabel(task.state)}${task.lastReport?.summary ? `\n${task.lastReport.summary}` : ''}`}
+        title={`${task.title}\n${task.cwd}${mode !== 'worktree' ? ` (${t(mode === 'repo' ? 'modeRepo' : 'modeScratch')})` : ''}\n${taskStateLabel(task.state)}${wtHint}${task.lastReport?.summary ? `\n${task.lastReport.summary}` : ''}`}
       >
         <span className="row-badge">
           <ToolBadge tool={badge.tool} size={16} label={badge.label} color={badge.color} />
@@ -333,12 +417,22 @@ function TaskLine({ task, active, src }: { task: TaskRow; active: boolean; src: 
 }
 
 function BotBlock({ b, src, hostLabel, filter }: { b: BotEntry; src: string; hostLabel?: string; filter: string }) {
+  useLang();
   const view = useStore((s) => s.view);
   const hostId = normSrc(src);
   const id = b.config.id;
   const collapseKey = hostId === 'local' ? `collapse-bot-${id}` : `collapse-bot-${hostId}-${id}`;
   const [showEnded, setShowEnded] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => lsGet(collapseKey, false));
+  const [cleaning, setCleaning] = useState(false);
+  const cleaningRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const toggle = () => {
     lsSet(collapseKey, !collapsed);
     setCollapsed(!collapsed);
@@ -351,10 +445,53 @@ function BotBlock({ b, src, hostLabel, filter }: { b: BotEntry; src: string; hos
   const isActive = (sid?: string | null) => view.kind === 'session' && view.hostId === hostId && view.sessionId === sid;
   const botActive =
     (b.session && isActive(b.session.sessionId)) || (view.kind === 'bot' && view.botId === id && normSrc(view.src) === hostId);
-  const live = b.tasks.filter((x) => ACTIVE_TASK.includes(x.state) || x.state === 'ready' || x.state === 'failed');
-  const ended = b.tasks.filter((x) => !live.includes(x));
+  const live = useMemo(
+    () => b.tasks.filter((x) => ACTIVE_TASK.includes(x.state) || x.state === 'ready' || x.state === 'failed'),
+    [b.tasks],
+  );
+  const ended = useMemo(() => {
+    const liveSet = new Set(live);
+    return b.tasks.filter((x) => !liveSet.has(x));
+  }, [b.tasks, live]);
+  const cleanable = useMemo(() => summarizeCleanableEnded(ended), [ended]);
   const shownTasks = q ? (botMatched && matchedTasks.length === 0 ? live : matchedTasks) : live;
   const open = () => (b.session ? openOn(hostId, b.session.host, b.session.sessionId) : navigate({ kind: 'bot', botId: id, src: hostId }));
+
+  const handleCleanupEnded = async () => {
+    if (cleaningRef.current || cleanable.cleanableCount === 0) return;
+    cleaningRef.current = true;
+    try {
+      const confirmSpec = selectCleanupConfirmCopy(cleanable);
+      const ok = await askConfirm({
+        title: t('cleanEndedTitle', { name: b.config.name }),
+        message: renderCleanupConfirm(confirmSpec),
+        okText: t('cleanEndedConfirmBtn'),
+        danger: true,
+      });
+      if (!ok) return;
+      if (mountedRef.current) setCleaning(true);
+      const res = await botCall<CleanupEndedResult>(
+        'tasks.cleanupEnded',
+        { botId: id, includeFailed: false },
+        hostId,
+      );
+      const toastSpec = selectCleanupEndedToast(res);
+      toast(renderCleanupToast(toastSpec), toastSpec.kind);
+      if (res.cleaned === 0) {
+        void refreshBots(hostId);
+      }
+    } catch (e) {
+      if (isUnknownMethod(e)) {
+        toast(t('cleanEndedRequiresDaemonUpgrade'), 'error');
+      } else {
+        errorToast(e);
+      }
+    } finally {
+      cleaningRef.current = false;
+      if (mountedRef.current) setCleaning(false);
+    }
+  };
+
   return (
     <div className="bot-block">
       <div className={`session-row-wrap ${botActive ? 'active' : ''}`}>
@@ -407,12 +544,36 @@ function BotBlock({ b, src, hostLabel, filter }: { b: BotEntry; src: string; hos
             <TaskLine key={x.id} task={x} active={isActive(x.sessionId)} src={hostId} />
           ))}
           {!q && ended.length > 0 && (
-            <button className="old-toggle" onClick={() => setShowEnded(!showEnded)}>
-              <span className={`chev ${showEnded ? 'open' : ''}`}>
-                <Icon name="chevron" size={12} />
-              </span>
-              {showEnded ? t('hideEnded') : t('showEnded', { n: ended.length })}
-            </button>
+            <div className="bot-ended-row">
+              <button
+                type="button"
+                className="old-toggle bot-ended-toggle"
+                aria-expanded={showEnded}
+                onClick={() => setShowEnded(!showEnded)}
+              >
+                <span className={`chev ${showEnded ? 'open' : ''}`}>
+                  <Icon name="chevron" size={12} />
+                </span>
+                <span className="truncate">
+                  {showEnded ? t('hideEnded') : t('showEnded', { n: ended.length })}
+                </span>
+              </button>
+              {cleanable.cleanableCount > 0 && (
+                <button
+                  type="button"
+                  className={`bot-ended-clean-btn${cleaning ? ' is-busy' : ''}`}
+                  disabled={cleaning}
+                  title={cleaning ? t('cleanEndedRunning') : t('cleanEndedTooltip', { n: cleanable.cleanableCount })}
+                  aria-label={t('cleanEndedTooltip', { n: cleanable.cleanableCount })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleCleanupEnded();
+                  }}
+                >
+                  {cleaning ? <StatusSpinner size={12} /> : <Icon name="trash" size={13} />}
+                </button>
+              )}
+            </div>
           )}
           {!q && showEnded && ended.map((x) => <TaskLine key={x.id} task={x} active={isActive(x.sessionId)} src={hostId} />)}
         </div>
@@ -1085,7 +1246,9 @@ export function SessionBotBar({ hostId, info, chatReady = true }: { hostId: stri
     const hasAnswered = !!task && !isPrior && task.state === 'needsYou' && !task.manual && !!task.lastReport?.answered;
     const waitingExternal = !!task && !isPrior && task.state === 'needsYou' && !task.manual && !info.pending;
     const sopName = typeof task?.spec.sopName === 'string' ? task.spec.sopName : undefined;
-    const priors = Array.isArray(task?.spec.priorSessions) ? task!.spec.priorSessions : [];
+    const priors = Array.isArray(task?.spec.priorSessions)
+      ? task!.spec.priorSessions.filter((p) => !p.cleaned)
+      : [];
     const canDiff = !!task && !isPrior && (!!task.worktree || task.state === 'ready' || task.state === 'reviewing');
 
     return (
@@ -1122,7 +1285,7 @@ export function SessionBotBar({ hostId, info, chatReady = true }: { hostId: stri
             </button>
           )}
           {task?.worktree && !isPrior ? (
-            <span className="muted small mono truncate" title={task.worktree.path}>
+            <span className="muted small mono truncate" title={task.worktree.path ?? task.cwd}>
               {task.worktree.branch}
             </span>
           ) : task && taskMode(task) !== 'worktree' ? (

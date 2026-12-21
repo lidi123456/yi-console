@@ -212,6 +212,7 @@ export interface PriorSession {
   cwd: string;
   summary?: string;
   endedAt: number;
+  cleaned?: boolean;
 }
 
 export interface Routine {
@@ -279,7 +280,16 @@ export interface TaskRow {
   threads: string[];
   cwd: string;
   workspace: string;
-  worktree?: { path: string; branch: string; repo: string; dirty?: boolean } | null;
+  worktree?: {
+    path?: string;
+    branch: string;
+    repo?: string;
+    repoRoot?: string;
+    dirty?: boolean;
+    unmerged?: boolean;
+    error?: string;
+    botCreated?: boolean;
+  } | null;
   spec: {
     mode?: 'worktree' | 'repo' | 'scratch';
     sop?: string;
@@ -312,6 +322,43 @@ export interface TaskRow {
   startedAt?: number | null;
   endedAt?: number | null;
   cleanedAt?: number | null;
+}
+
+export interface KeptWorktreeInfo {
+  taskId: string;
+  title: string;
+  path: string;
+  branch: string;
+  reason: 'dirty' | 'unmerged' | 'error';
+}
+
+export interface CleanupSkippedItem {
+  taskId: string;
+  reason: 'notFound' | 'notEnded' | 'alreadyClean' | 'worktreeDirty' | 'worktreeUnmerged' | string;
+  state?: string;
+}
+
+export interface CleanupFailedItem {
+  taskId: string;
+  error: string;
+}
+
+export interface CleanupEndedResult {
+  ok: boolean;
+  botId: string;
+  dryRun: boolean;
+  matched: number;
+  cleaned: number;
+  sessionsDeleted: number;
+  sessionsUnbound: number;
+  worktreesRemoved: number;
+  worktreesKept: number;
+  keptWorktrees: KeptWorktreeInfo[];
+  skipped: CleanupSkippedItem[];
+  failed: CleanupFailedItem[];
+  hasMore: boolean;
+  remaining: number;
+  note?: string;
 }
 
 export interface Attention {

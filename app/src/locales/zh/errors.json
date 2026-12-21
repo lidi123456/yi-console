@@ -167,6 +167,7 @@
     "approvalNotFound": "找不到这条待批准的操作",
     "avatarInvalid": "无效的 Bot 头像标识",
     "changeAlreadyHandled": "这个修改已经处理过了",
+    "cleanupInFlight": "该 Bot 正在清理已结束任务，请稍候",
     "computerUseUnsupported": "操作电脑仅支持 Windows x64 和 macOS",
     "cwdRequired": "请选择目录",
     "desktopDriverMissing": "远端电脑缺少桌面驱动",

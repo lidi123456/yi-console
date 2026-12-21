@@ -3549,6 +3549,7 @@ pub mod methods {
     pub const TASKS_HAND_BACK: &str = "tasks.handBack";
     pub const TASKS_RETRY: &str = "tasks.retry";
     pub const TASKS_CLEANUP: &str = "tasks.cleanup";
+    pub const TASKS_CLEANUP_ENDED: &str = "tasks.cleanupEnded";
     pub const TASKS_REMOVE_WORKTREE: &str = "tasks.removeWorktree";
     pub const INTERACTIONS_LIST: &str = "interactions.list";
     pub const INTERACTIONS_RESOLVE: &str = "interactions.resolve";
@@ -3771,6 +3772,7 @@ pub mod methods {
                 | TASKS_HAND_BACK
                 | TASKS_RETRY
                 | TASKS_CLEANUP
+                | TASKS_CLEANUP_ENDED
                 | TASKS_REMOVE_WORKTREE
                 | INTERACTIONS_LIST
                 | INTERACTIONS_RESOLVE

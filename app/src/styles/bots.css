@@ -3884,3 +3884,65 @@ button.link-btn.bot-approval-heading:hover {
   }
 }
 
+/* Ended tasks fold row with sibling batch cleanup button */
+.bot-ended-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0 6px 1px;
+}
+
+.bot-ended-row .bot-ended-toggle {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  margin: 0;
+  padding-left: 10px;
+}
+
+.bot-ended-clean-btn {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--r-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--shell-muted);
+  opacity: 0.72;
+  cursor: pointer;
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out), opacity 140ms var(--ease-out);
+}
+
+.bot-ended-row:hover .bot-ended-clean-btn,
+.bot-ended-clean-btn:focus-visible,
+.bot-ended-clean-btn.is-busy {
+  opacity: 1;
+}
+
+.bot-ended-clean-btn:hover:not(:disabled) {
+  background: var(--err-bg);
+  color: var(--err);
+}
+
+.bot-ended-clean-btn:focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: -2px;
+}
+
+.bot-ended-clean-btn:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+@media (max-width: 760px) {
+  .bot-ended-row .bot-ended-toggle {
+    height: 30px;
+  }
+  .bot-ended-clean-btn {
+    width: 30px;
+    height: 30px;
+    opacity: 0.88;
+  }
+}
+

@@ -157,10 +157,37 @@ pub struct Engine {
     pub(super) task_busy: Mutex<HashMap<String, bool>>,
     pub(super) look_around_running: Mutex<HashSet<String>>,
     pub(super) adopting_sessions: Mutex<HashSet<String>>,
+    pub(super) cleaning_bots: Mutex<HashSet<String>>,
     tick_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
+pub(super) struct CleaningBotGuard<'a> {
+    engine: &'a Engine,
+    bot_id: String,
+}
+
+impl Drop for CleaningBotGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.cleaning_bots.lock().unwrap().remove(&self.bot_id);
+    }
+}
+
 impl Engine {
+    pub(super) fn try_acquire_cleaning_bot(&self, bot_id: &str) -> Result<CleaningBotGuard<'_>> {
+        let mut guard = self.cleaning_bots.lock().unwrap();
+        if !guard.insert(bot_id.to_string()) {
+            return Err(AppError::busy(
+                "bots.cleanupInFlight",
+                "Ended task cleanup is already in progress for this Bot",
+            )
+            .into());
+        }
+        Ok(CleaningBotGuard {
+            engine: self,
+            bot_id: bot_id.to_string(),
+        })
+    }
+
     pub fn new(backend: Arc<dyn DaemonBackend>, store: Store) -> Arc<Engine> {
         let preferred_port = store
             .kv_get(GATEWAY_KV_NS, "port")
@@ -182,6 +209,7 @@ impl Engine {
             task_busy: Mutex::new(HashMap::new()),
             look_around_running: Mutex::new(HashSet::new()),
             adopting_sessions: Mutex::new(HashSet::new()),
+            cleaning_bots: Mutex::new(HashSet::new()),
             tick_stop: Mutex::new(None),
         })
     }
@@ -739,6 +767,7 @@ impl Engine {
 
     pub(super) async fn delete_bot(&self, id: &str, sessions: bool) -> Result<Vec<String>> {
         let bot = self.store.bot(id)?;
+        let _cleaning_guard = self.try_acquire_cleaning_bot(id)?;
         let tasks = self.store.tasks(Some(id), 100_000).unwrap_or_default();
         let bound_connectors: Vec<String> = self
             .store
@@ -749,6 +778,8 @@ impl Engine {
             .collect();
         let mut kept = vec![];
         if sessions {
+            let mut branch_cache = tasks::RepoBranchCache::default();
+            let bot_main_sid = bot.session.as_ref().map(|s| s.session_id.as_str());
             for mut t in tasks {
                 let adopted_sid = helpers::adopted_user_session_id(&t).map(str::to_string);
                 let cur_is_adopted_user =
@@ -759,27 +790,47 @@ impl Engine {
                     }
                 } else {
                     if let Some(sid) = t.session_id.as_deref() {
-                        let _ = self.rpc("session.kill", json!({ "sessionId": sid })).await;
+                        if bot_main_sid != Some(sid) {
+                            let _ = self.rpc("session.kill", json!({ "sessionId": sid })).await;
+                        }
                     }
-                    if helpers::has_bot_created_worktree(&t) && !self.drop_worktree(&mut t).await {
-                        if let Some(p) = t.worktree.as_ref().and_then(|w| w["path"].as_str()) {
-                            kept.push(p.to_string());
+                    if helpers::has_bot_created_worktree(&t) {
+                        let wt_res = self
+                            .drop_worktree_safe(&mut t, true, false, false, Some(&mut branch_cache))
+                            .await;
+                        if matches!(
+                            wt_res.status,
+                            tasks::WorktreeCleanupStatus::KeptDirty
+                                | tasks::WorktreeCleanupStatus::KeptUnmerged
+                                | tasks::WorktreeCleanupStatus::Error
+                        ) {
+                            if let Some(p) = wt_res.path {
+                                kept.push(p);
+                            }
                         }
                     }
                     if let Some(sid) = t.session_id.as_deref() {
-                        let _ = self.rpc("session.delete", json!({ "sessionId": sid })).await;
+                        if bot_main_sid != Some(sid) {
+                            let _ = self.rpc("session.delete", json!({ "sessionId": sid })).await;
+                        }
                     }
                 }
-                if let Some(priors) = t.spec["priorSessions"].as_array() {
-                    for p in priors {
-                        if let Some(psid) = p["sessionId"].as_str() {
-                            if adopted_sid.as_deref() == Some(psid) {
-                                // Never kill/delete the user's original adopted session; unbind only.
-                                let _ = self
-                                    .rpc("session.setBot", json!({ "sessionId": psid, "bot": Value::Null }))
-                                    .await;
-                            } else {
-                                let _ = self.rpc("session.delete", json!({ "sessionId": psid })).await;
+                let legacy_priors_cleaned = t.cleaned_at.is_some() && t.session_id.is_none();
+                if !legacy_priors_cleaned {
+                    if let Some(priors) = t.spec["priorSessions"].as_array() {
+                        for p in priors {
+                            if p["cleaned"].as_bool() == Some(true) {
+                                continue;
+                            }
+                            if let Some(psid) = p["sessionId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                if adopted_sid.as_deref() == Some(psid) {
+                                    // Never kill/delete the user's original adopted session; unbind only.
+                                    let _ = self
+                                        .rpc("session.setBot", json!({ "sessionId": psid, "bot": Value::Null }))
+                                        .await;
+                                } else if bot_main_sid != Some(psid) {
+                                    let _ = self.rpc("session.delete", json!({ "sessionId": psid })).await;
+                                }
                             }
                         }
                     }
@@ -794,10 +845,16 @@ impl Engine {
                 if let Some(sid) = t.session_id.as_deref() {
                     let _ = self.rpc("session.setBot", json!({ "sessionId": sid, "bot": Value::Null })).await;
                 }
-                if let Some(priors) = t.spec["priorSessions"].as_array() {
-                    for p in priors {
-                        if let Some(psid) = p["sessionId"].as_str() {
-                            let _ = self.rpc("session.setBot", json!({ "sessionId": psid, "bot": Value::Null })).await;
+                let legacy_priors_cleaned = t.cleaned_at.is_some() && t.session_id.is_none();
+                if !legacy_priors_cleaned {
+                    if let Some(priors) = t.spec["priorSessions"].as_array() {
+                        for p in priors {
+                            if p["cleaned"].as_bool() == Some(true) {
+                                continue;
+                            }
+                            if let Some(psid) = p["sessionId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                let _ = self.rpc("session.setBot", json!({ "sessionId": psid, "bot": Value::Null })).await;
+                            }
                         }
                     }
                 }
