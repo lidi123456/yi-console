@@ -349,32 +349,88 @@ fn is_executable_file(p: &Path) -> bool {
     true
 }
 
-/// Find an executable on PATH
-pub fn which(name: &str) -> Option<PathBuf> {
+fn path_dedup_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn find_in_path_dirs(
+    name: &str,
+    dirs: &[PathBuf],
+    pathext: Option<&str>,
+    stop_after_first: bool,
+) -> Vec<PathBuf> {
     let p = Path::new(name);
     if p.is_absolute() {
-        return is_executable_file(p).then(|| p.to_path_buf());
+        return if is_executable_file(p) {
+            vec![p.to_path_buf()]
+        } else {
+            vec![]
+        };
     }
-    let path = std::env::var_os("PATH")?;
     let exts: Vec<String> = if cfg!(windows) {
-        std::env::var("PATHEXT")
-            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
+        let mut list: Vec<String> = pathext
+            .unwrap_or(".EXE;.CMD;.BAT;.COM")
             .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase())
-            .chain(std::iter::once(String::new()))
-            .collect()
+            .collect();
+        // Only allow a bare match on Windows when the caller already passed an explicit extension;
+        // otherwise npm/pnpm/yarn extensionless POSIX shell shims (e.g. `agent` beside `agent.cmd`)
+        // would falsely match and fail CreateProcess with ERROR_BAD_EXE_FORMAT.
+        if p.extension().is_some() {
+            list.insert(0, String::new());
+        }
+        list
     } else {
         vec![String::new()]
     };
-    for dir in std::env::split_paths(&path) {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
         for ext in &exts {
             let cand = dir.join(format!("{name}{ext}"));
-            if is_executable_file(&cand) {
-                return Some(cand);
+            if is_executable_file(&cand) && seen.insert(path_dedup_key(&cand)) {
+                out.push(cand);
+                if stop_after_first {
+                    return out;
+                }
             }
         }
     }
-    None
+    out
+}
+
+fn find_on_path(name: &str, stop_after_first: bool) -> Vec<PathBuf> {
+    let p = Path::new(name);
+    if p.is_absolute() {
+        return if is_executable_file(p) {
+            vec![p.to_path_buf()]
+        } else {
+            vec![]
+        };
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return vec![];
+    };
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").ok()).flatten();
+    find_in_path_dirs(name, &dirs, pathext.as_deref(), stop_after_first)
+}
+
+/// Find all matching executables on PATH in search order.
+pub fn which_all(name: &str) -> Vec<PathBuf> {
+    find_on_path(name, false)
+}
+
+/// Find an executable on PATH (short-circuits on the first match).
+pub fn which(name: &str) -> Option<PathBuf> {
+    find_on_path(name, true).into_iter().next()
 }
 
 /// Resolve a built-in AI agent's executable: settings override (`agents` / `tools`) first, then `binary_names` on PATH.
@@ -551,5 +607,30 @@ mod path_tests {
         let mut v = vec![PathBuf::from(r"C:\Windows\System32")];
         push_unique(&mut v, PathBuf::from(r"c:\windows\system32\"));
         assert_eq!(v.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_in_path_dirs_skips_extensionless_shims_and_short_circuits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d1 = tmp.path().join("bin1");
+        let d2 = tmp.path().join("bin2");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        // Extensionless POSIX shim beside `.cmd` shim (npm layout on Windows)
+        std::fs::write(d1.join("tool"), "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(d1.join("tool.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(d2.join("tool.exe"), b"MZ").unwrap();
+
+        let dirs = vec![d1.clone(), d1.clone(), d2.clone()];
+        let all = find_in_path_dirs("tool", &dirs, Some(".EXE;.CMD;.BAT"), false);
+        assert_eq!(all, vec![d1.join("tool.cmd"), d2.join("tool.exe")]);
+
+        let first = find_in_path_dirs("tool", &dirs, Some(".EXE;.CMD;.BAT"), true);
+        assert_eq!(first, vec![d1.join("tool.cmd")]);
+
+        // Explicit extension still matches bare filename when requested.
+        let explicit = find_in_path_dirs("tool.cmd", &dirs, Some(".EXE;.CMD;.BAT"), true);
+        assert_eq!(explicit, vec![d1.join("tool.cmd")]);
     }
 }

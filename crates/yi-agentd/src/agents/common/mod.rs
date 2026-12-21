@@ -33,7 +33,7 @@ pub fn resolve_builtin_program(
 
 /// Detect availability, executable path, `--version`, and capability metadata for a built-in agent.
 pub fn detect_builtin_info(agent: &dyn AiAgent, settings: &DaemonSettings) -> AgentInfo {
-    let path = resolve_builtin_program(agent, settings).ok();
+    let path = agent.resolve_program(settings).ok();
     let version = path.as_deref().and_then(crate::tools::version_of);
     let oauth_isolation = agent
         .accounts()

@@ -245,6 +245,8 @@ pub struct GrokDialect {
     http_mcp_warned: bool,
     model_config_id: Option<String>,
     model_fallback_tried: bool,
+    model_context_tokens: HashMap<String, u64>,
+    active_model_id: Option<String>,
     effort: AcpEffortTracker,
     synced_perm_flags: Option<(bool, bool)>,
     pre_plan_perm: String,
@@ -272,6 +274,8 @@ impl GrokDialect {
             http_mcp_warned: false,
             model_config_id: None,
             model_fallback_tried: false,
+            model_context_tokens: HashMap::new(),
+            active_model_id: None,
             effort: AcpEffortTracker::new("reasoning_effort"),
             synced_perm_flags: None,
             pre_plan_perm: "default".into(),
@@ -285,6 +289,37 @@ impl GrokDialect {
             interject_seq: 0,
             startup_stdout_tail: VecDeque::new(),
         }
+    }
+
+    fn record_model_context_windows(&mut self, models_obj: &Value) {
+        if let Some(cur) = non_empty_str(&models_obj["currentModelId"]) {
+            self.active_model_id = Some(cur.to_string());
+        }
+        for m in models_obj["availableModels"].as_array().into_iter().flatten() {
+            let Some(id) = non_empty_str(&m["modelId"]) else {
+                continue;
+            };
+            if let Some(ctx) = m["_meta"]["totalContextTokens"]
+                .as_u64()
+                .filter(|&n| n > 0)
+            {
+                self.model_context_tokens.insert(id.to_string(), ctx);
+            }
+        }
+    }
+
+    fn current_context_window(&self, st: &State) -> Option<u64> {
+        let active = st
+            .model_current
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.active_model_id.as_deref());
+        if let Some(m) = active {
+            return self.model_context_tokens.get(m).copied();
+        }
+        (self.model_context_tokens.len() == 1)
+            .then(|| self.model_context_tokens.values().next().copied())
+            .flatten()
     }
 
     fn push_startup_stdout(&mut self, line: &str) {
@@ -607,8 +642,9 @@ impl AcpDialect for GrokDialect {
         false
     }
 
-    fn on_init_result(&mut self, st: &mut State, _r: &Value, http_mcp_ok: bool) {
+    fn on_init_result(&mut self, st: &mut State, r: &Value, http_mcp_ok: bool) {
         self.http_mcp_ok = http_mcp_ok;
+        self.record_model_context_windows(&r["_meta"]["modelState"]);
         // Grok's `prompt_parser` and `x.ai/interject` natively accept `ContentBlock::Image`
         // blocks even though `initialize.promptCapabilities` only advertises `embeddedContext`.
         st.image_ok = true;
@@ -801,6 +837,7 @@ impl AcpDialect for GrokDialect {
         is_new: bool,
         out: &mut Vec<Value>,
     ) {
+        self.record_model_context_windows(&r["models"]);
         if let Some((cid, _)) = config_model_option(r) {
             self.model_config_id = Some(cid);
         }
@@ -844,6 +881,10 @@ impl AcpDialect for GrokDialect {
     }
 
     fn on_model_switch_pre_replace(&mut self, st: &mut State, em: &Emitter, m: &str, r: &Value) {
+        if !m.is_empty() {
+            self.active_model_id = Some(m.to_string());
+        }
+        self.record_model_context_windows(&r["models"]);
         if let Some((cid, _)) = config_model_option(r) {
             self.model_config_id = Some(cid);
         }
@@ -867,6 +908,9 @@ impl AcpDialect for GrokDialect {
             self.model_config_id = Some(cid);
         }
         self.effort.on_config_option_update(st, em, u);
+        if let Some(m) = st.model_current.as_deref().filter(|s| !s.is_empty()) {
+            self.active_model_id = Some(m.to_string());
+        }
     }
 
     fn drain_outbound(&mut self, st: &mut State) -> Vec<Value> {
@@ -1112,8 +1156,30 @@ impl AcpDialect for GrokDialect {
         params: &Value,
     ) {
         let (norm_method, norm_params) = unwrap_xai_ext(method, params);
+        if norm_method == "x.ai/models/update" {
+            self.record_model_context_windows(norm_params);
+            if !st.loading && st.switching.is_none() && st.queued_model.is_none() {
+                if let Some(cur) = non_empty_str(&norm_params["currentModelId"]) {
+                    if st.model_current.as_deref() != Some(cur) {
+                        st.model_current = Some(cur.to_string());
+                        em.model(cur);
+                    }
+                }
+            }
+            return;
+        }
         if norm_method != "x.ai/session_notification" && norm_method != "x.ai/session/update" {
             return;
+        }
+        // Ignore notifications targeting other sessions (e.g. subagent / subagent_fork streams)
+        // so they never pollute the primary session's context %, compaction state, or title.
+        if let (Some(cur_sid), Some(msg_sid)) = (
+            st.session_id.as_deref(),
+            non_empty_str(&norm_params["sessionId"]),
+        ) {
+            if cur_sid != msg_sid {
+                return;
+            }
         }
         let u = &norm_params["update"];
         let kind = u["sessionUpdate"].as_str().unwrap_or("");
@@ -1131,6 +1197,25 @@ impl AcpDialect for GrokDialect {
                 ) {
                     if used > 0.0 {
                         em.context((used / size * 100.0).clamp(0.0, 100.0));
+                    }
+                }
+            }
+            "response_completed" => {
+                if st.loading || st.muted() {
+                    return;
+                }
+                // Each `response_completed` carries single-call usage (uncached input + cached
+                // input + output), representing live context-window occupancy for the latest call.
+                let usage = &u["usage"];
+                let used = usage["input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(usage["cache_read_input_tokens"].as_u64().unwrap_or(0))
+                    .saturating_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0))
+                    .saturating_add(usage["output_tokens"].as_u64().unwrap_or(0));
+                if used > 0 {
+                    if let Some(size) = self.current_context_window(st).filter(|&s| s > 0) {
+                        em.context((used as f64 / size as f64 * 100.0).clamp(0.0, 100.0));
                     }
                 }
             }
@@ -1796,5 +1881,176 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { id, name, .. } if id == "tc-bash" && name == "bash")));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::PermissionRequest { tool_name, .. } if tool_name == "write_file")));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "tc-bash" && output == "test result: ok\n1 warning" && !is_error)));
+    }
+
+    #[test]
+    fn response_completed_updates_context_percent_from_model_context_window() {
+        let spec = test_spec();
+        let (hub, em, _rx) = test_emitter();
+        let mut st = State::default();
+        st.session_id = Some("sess-1".into());
+        st.model_current = Some("grok-4.7".into());
+        let mut dialect = GrokDialect::new();
+
+        // Populate `totalContextTokens` from real `_x.ai/models/update` payload.
+        let models_update = json!({
+            "jsonrpc": "2.0",
+            "method": "_x.ai/models/update",
+            "params": {
+                "currentModelId": "grok-4.7",
+                "availableModels": [{
+                    "modelId": "grok-4.7",
+                    "name": "Grok 4.7",
+                    "_meta": { "totalContextTokens": 256000 }
+                }]
+            }
+        });
+        let _ = handle_with_dialect(&mut st, &spec, &models_update, &em, &mut dialect).unwrap();
+
+        // Real `response_completed` notification captured from grok 1.0.116.
+        let resp_done = json!({
+            "jsonrpc": "2.0",
+            "method": "_x.ai/session_notification",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "response_completed",
+                    "usage": {
+                        "input_tokens": 14154,
+                        "output_tokens": 33,
+                        "cache_read_input_tokens": 1664,
+                        "cache_creation_input_tokens": 0,
+                        "reasoning_tokens": 32
+                    }
+                }
+            }
+        });
+        let _ = handle_with_dialect(&mut st, &spec, &resp_done, &em, &mut dialect).unwrap();
+
+        let pct = hub
+            .store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "s")
+            .unwrap()
+            .context_percent
+            .expect("context_percent recorded");
+        // (14154 + 1664 + 33) / 256000 * 100 = 6.191796875%
+        assert!((pct - 6.191796875).abs() < 0.05, "unexpected pct={pct}");
+
+        // Subagent `response_completed` with a different sessionId must be ignored.
+        let subagent_done = json!({
+            "jsonrpc": "2.0",
+            "method": "_x.ai/session_notification",
+            "params": {
+                "sessionId": "subagent-sess-99",
+                "update": {
+                    "sessionUpdate": "response_completed",
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 10,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0
+                    }
+                }
+            }
+        });
+        let _ = handle_with_dialect(&mut st, &spec, &subagent_done, &em, &mut dialect).unwrap();
+        let pct_after_sub = hub
+            .store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "s")
+            .unwrap()
+            .context_percent
+            .unwrap();
+        assert!((pct_after_sub - pct).abs() < 1e-6);
+
+        // Switching via `_x.ai/models/update` updates `st.model_current` and uses the new denominator.
+        let switch_update = json!({
+            "jsonrpc": "2.0",
+            "method": "_x.ai/models/update",
+            "params": {
+                "currentModelId": "grok-4.6",
+                "availableModels": [
+                    { "modelId": "grok-4.7", "_meta": { "totalContextTokens": 256000 } },
+                    { "modelId": "grok-4.6", "_meta": { "totalContextTokens": 500000 } }
+                ]
+            }
+        });
+        let _ = handle_with_dialect(&mut st, &spec, &switch_update, &em, &mut dialect).unwrap();
+        assert_eq!(st.model_current.as_deref(), Some("grok-4.6"));
+        let _ = handle_with_dialect(&mut st, &spec, &resp_done, &em, &mut dialect).unwrap();
+        let pct_switched = hub
+            .store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "s")
+            .unwrap()
+            .context_percent
+            .unwrap();
+        // (14154 + 1664 + 33) / 500000 * 100 = 3.1702%
+        assert!((pct_switched - 3.1702).abs() < 0.05, "unexpected pct_switched={pct_switched}");
+
+        // Switching to a model with unknown context window must not silently fall back to an older model.
+        st.model_current = Some("grok-unknown".into());
+        assert_eq!(dialect.current_context_window(&st), None);
+    }
+
+    #[test]
+    fn config_option_update_preserves_effort_tracker_model_change_reset() {
+        let (_hub, em, _rx) = test_emitter();
+        let mut st = State::default();
+        st.session_id = Some("sess-1".into());
+        st.model_current = Some("grok-4.7".into());
+        let mut dialect = GrokDialect::new();
+
+        // Seed initial effort options for grok-4.7 (default high) and simulate a clamped target.
+        let init_cfg = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "grok-4.7",
+                    "options": [{"value": "grok-4.7"}, {"value": "grok-4.5"}]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [{"value": "xhigh"}, {"value": "high"}, {"value": "low"}]
+                }
+            ]
+        });
+        dialect.on_config_option_update(&mut st, &em, &init_cfg);
+        dialect.effort.clamped_target = Some("xhigh".into());
+        assert_eq!(dialect.effort.initial_default.as_deref(), Some("high"));
+
+        // Model switches via config_option_update: AcpEffortTracker must see model_changed == true,
+        // reset initial_default & clamped_target, and update both st.model_current and active_model_id.
+        let switched_cfg = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "grok-4.5",
+                    "options": [{"value": "grok-4.7"}, {"value": "grok-4.5"}]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "medium",
+                    "options": [{"value": "high"}, {"value": "medium"}, {"value": "low"}]
+                }
+            ]
+        });
+        dialect.on_config_option_update(&mut st, &em, &switched_cfg);
+        assert_eq!(st.model_current.as_deref(), Some("grok-4.5"));
+        assert_eq!(dialect.active_model_id.as_deref(), Some("grok-4.5"));
+        assert_eq!(dialect.effort.initial_default.as_deref(), Some("medium"));
+        assert!(dialect.effort.clamped_target.is_none());
     }
 }

@@ -145,6 +145,9 @@ pub(crate) fn parse_grok_billing(
         }
     };
 
+    let has_unified_period = (cfg["currentPeriod"].is_object()
+        && (!period_type.is_empty() || !resets_at.is_null()))
+        || (cfg["isUnifiedBillingUser"].as_bool() == Some(true) && !resets_at.is_null());
     let used_pct = cfg["creditUsagePercent"]
         .as_f64()
         .filter(|p| p.is_finite() && *p >= 0.0)
@@ -152,7 +155,10 @@ pub(crate) fn parse_grok_billing(
             let limit = parse_cents(&cfg["monthlyLimit"]).filter(|l| *l > 0.0)?;
             let used = parse_cents(&cfg["used"]).filter(|u| *u >= 0.0)?;
             Some(used / limit * 100.0)
-        });
+        })
+        // Protobuf JSON omits default-zero scalar fields (`creditUsagePercent: 0`);
+        // still report a 0% window whenever a unified billing period is present.
+        .or_else(|| has_unified_period.then_some(0.0));
 
     if let Some(pct) = used_pct {
         let detail = match (parse_cents(&cfg["used"]), parse_cents(&cfg["monthlyLimit"])) {
@@ -184,8 +190,12 @@ pub(crate) fn parse_grok_billing(
         });
     }
 
-    if let Some(od_used) = parse_cents(&cfg["onDemandUsed"]).filter(|u| *u > 0.0) {
+    let od_used = parse_cents(&cfg["onDemandUsed"])
+        .filter(|u| *u > 0.0)
+        .or_else(|| parse_cents(&cfg["additionalUsageLimit"]["spent"]).filter(|u| *u > 0.0));
+    if let Some(od_used) = od_used {
         let od_cap = parse_cents(&cfg["onDemandCap"]).filter(|c| *c > 0.0);
+        let od_resets = parse_reset_iso(&cfg["additionalUsageLimit"]["resetsAt"]);
         let (used_percent, detail) = match od_cap {
             Some(cap) => (
                 json!(round_pct(od_used / cap * 100.0)),
@@ -198,7 +208,7 @@ pub(crate) fn parse_grok_billing(
             label_key: Some("quota.payAsYouGo".to_string()),
             label_params: None,
             used_percent,
-            resets_at: Value::Null,
+            resets_at: od_resets,
             detail,
             detail_i18n: None,
         });
@@ -645,5 +655,49 @@ mod tests {
         assert_eq!(q_skipped["account"]["email"], "dev@x.ai");
         assert_eq!(q_skipped["noteDetail"]["key"], "quota.noQuotaInfo");
         assert_eq!(q_skipped["windows"], json!([]));
+    }
+
+    #[test]
+    fn parse_grok_billing_emits_zero_percent_weekly_window_when_proto3_omits_credit_usage_percent() {
+        // Real payload returned by `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`
+        // when 0% of the weekly unified billing window has been used.
+        let payload = json!({
+            "config": {
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "start": "2026-12-15T03:48:12.868+00:00",
+                    "end": "2026-12-22T03:48:12.868+00:00"
+                },
+                "isUnifiedBillingUser": true,
+                "prepaidBalance": { "val": 0 },
+                "topUpMethod": "TOP_UP_METHOD_SAVED_PAYMENT_METHOD",
+                "additionalUsageLimit": {
+                    "state": "STATE_NONE",
+                    "spent": { "val": 0 },
+                    "resetsAt": "2027-01-01T00:00:00+00:00"
+                },
+                "billingPeriodStart": "2026-12-15T03:48:12.868+00:00",
+                "billingPeriodEnd": "2026-12-22T03:48:12.868+00:00"
+            }
+        });
+        let q = parse_grok_billing(&payload, Some("dev@x.ai"), None).unwrap();
+        assert_eq!(q.windows.len(), 1);
+        assert_eq!(q.windows[0].label_key.as_deref(), Some("quota.weekly"));
+        assert_eq!(q.windows[0].used_percent, json!(0.0));
+        assert!(q.windows[0].resets_at.is_i64());
+
+        // Prepaid-only / unsubscribed unified user with no period type or reset timestamp
+        // must NOT fabricate a fake Monthly 0% window.
+        let prepaid_only = json!({
+            "config": {
+                "isUnifiedBillingUser": true,
+                "currentPeriod": {},
+                "prepaidBalance": { "val": 1000 }
+            }
+        });
+        let q2 = parse_grok_billing(&prepaid_only, Some("dev@x.ai"), None).unwrap();
+        assert_eq!(q2.windows.len(), 1);
+        assert_eq!(q2.windows[0].label_key.as_deref(), Some("quota.addOnCredits"));
+        assert_eq!(q2.windows[0].detail.as_deref(), Some("$10"));
     }
 }

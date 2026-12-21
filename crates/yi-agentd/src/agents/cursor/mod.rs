@@ -9,9 +9,7 @@ use crate::accounts::{
     LoginCommandSpec, SaveAccountRequest, SnapshotBundle, StoredAccount,
 };
 use crate::adapters::{AdapterCmd, StartSpec};
-use crate::agents::common::{
-    detect_builtin_info, inject_acp_mcp, perm_spec, resolve_builtin_program, update_cap,
-};
+use crate::agents::common::{inject_acp_mcp, perm_spec, update_cap};
 use crate::agents::{
     AgentAccountDriver, AgentHistory, AgentModelPolicy, AgentProbe, AgentSkills, AgentTerminal,
     AiAgent, BoxFuture, LaunchContext, SlashDecision, TerminalTrackingStrategy,
@@ -19,9 +17,10 @@ use crate::agents::{
 use crate::hub::{error_detail_of, Emitter, Hub, SessionRt};
 use anyhow::{bail, Result};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use yi_proto::*;
 
@@ -30,6 +29,207 @@ pub(crate) const BINARY_NAMES: &[&str] = &["cursor-agent", "agent"];
 const PERMS_STRUCTURED: &[&str] = &["default", "acceptEdits", "plan", "bypass"];
 const PERMS_TERMINAL: &[&str] = &["default", "plan", "bypass"];
 const REPO_SKILL_DIRS: &[&str] = &[".cursor/skills", ".claude/skills", ".agents/skills"];
+const AGENT_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const AGENT_VERSION_NEGATIVE_TTL: Duration = Duration::from_secs(20);
+
+#[derive(Hash, PartialEq, Eq)]
+struct AgentVersionCacheKey {
+    path: PathBuf,
+    mtime_nanos: u128,
+    len: u64,
+}
+
+#[derive(Clone)]
+struct CachedAgentVersion {
+    version: Option<String>,
+    cached_at: Instant,
+}
+
+impl CachedAgentVersion {
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.version.is_some()
+            || now.saturating_duration_since(self.cached_at) < AGENT_VERSION_NEGATIVE_TTL
+    }
+}
+
+static AGENT_VERSION_CACHE: OnceLock<Mutex<HashMap<AgentVersionCacheKey, CachedAgentVersion>>> =
+    OnceLock::new();
+
+pub(crate) fn clear_agent_version_cache() {
+    if let Some(cache) = AGENT_VERSION_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+}
+
+fn path_looks_like_grok(path: &Path) -> bool {
+    let has_grok_marker = |p: &Path| {
+        let mut saw_xai_scope = false;
+        for c in p.components() {
+            let Some(s) = c.as_os_str().to_str() else {
+                continue;
+            };
+            if s.eq_ignore_ascii_case(".grok") || s.eq_ignore_ascii_case("@xai-official") {
+                return true;
+            }
+            if saw_xai_scope && s.eq_ignore_ascii_case("grok") {
+                return true;
+            }
+            saw_xai_scope = s.eq_ignore_ascii_case("@xai-official");
+        }
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| {
+                let low = stem.to_ascii_lowercase();
+                low == "grok" || low.starts_with("grok-")
+            })
+    };
+    if has_grok_marker(path) {
+        return true;
+    }
+    if std::fs::canonicalize(path)
+        .ok()
+        .is_some_and(|canon| has_grok_marker(&canon))
+    {
+        return true;
+    }
+    // Inspect small npm/pnpm/yarn `.cmd`/`.bat` shims without spawning a subprocess.
+    let is_batch_shim = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if is_batch_shim {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() <= 8192 {
+                if let Ok(body) = std::fs::read_to_string(path) {
+                    let low = body.to_ascii_lowercase();
+                    if low.contains("@xai-official/grok")
+                        || low.contains("@xai-official\\grok")
+                        || low.contains("grok-windows")
+                        || low.contains("grok-linux")
+                        || low.contains("grok-darwin")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_windows_runnable_extension(path: &Path) -> bool {
+    // Match `adapters::std_command` on Windows (`.cmd`/`.bat` via `cmd /c`, `.exe`/`.com` direct);
+    // `.ps1` cannot be launched directly via `CreateProcessW` and must never pass as a runnable shim.
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "exe" | "com" | "cmd" | "bat"))
+}
+
+fn cache_key_for(path: &Path) -> Option<AgentVersionCacheKey> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = std::fs::metadata(&canon).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(AgentVersionCacheKey {
+        path: canon,
+        mtime_nanos,
+        len: meta.len(),
+    })
+}
+
+fn probe_agent_version_cached(path: &Path) -> Option<String> {
+    let key = cache_key_for(path);
+    let cache = AGENT_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Some(ref k) = key {
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(k) {
+                if hit.is_fresh(now) {
+                    return hit.version.clone();
+                }
+            }
+        }
+    }
+    let probed = crate::tools::version_of_timeout(path, AGENT_VERSION_PROBE_TIMEOUT);
+    if let Some(k) = key {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(
+                k,
+                CachedAgentVersion {
+                    version: probed.clone(),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+    }
+    probed
+}
+
+/// Classify an `agent` PATH candidate. Returns `Some(version_opt)` when it can be Cursor,
+/// or `None` when it belongs to Grok or is an unexecutable Windows shim.
+fn inspect_agent_candidate(path: &Path) -> Option<Option<String>> {
+    if path_looks_like_grok(path) {
+        return None;
+    }
+    let ver = probe_agent_version_cached(path);
+    if ver.as_deref().is_some_and(|v| {
+        let low = v.trim_start().to_ascii_lowercase();
+        low.starts_with("grok ") || low == "grok"
+    }) {
+        return None;
+    }
+    // Defense-in-depth on Windows: reject extensionless POSIX shims or non-runnable files
+    // that failed `--version` so they cannot shadow a genuine Cursor binary later on PATH.
+    if cfg!(windows) && ver.is_none() && !has_windows_runnable_extension(path) {
+        return None;
+    }
+    Some(ver)
+}
+
+/// Resolve Cursor CLI and optionally reuse any `--version` output already probed while
+/// filtering foreign `agent` aliases (so `detect_info` never spawns `agent --version` twice).
+fn resolve_cursor_binary_with_version(
+    settings: &DaemonSettings,
+) -> Option<(PathBuf, Option<Option<String>>)> {
+    if let Some(o) = settings.effective_agent_override(ID) {
+        if !o.command.is_empty() {
+            let p = crate::tools::which(&o.command).or_else(|| Some(PathBuf::from(&o.command)))?;
+            return Some((p, None));
+        }
+    }
+    if let Some(p) = crate::tools::which("cursor-agent") {
+        return Some((p, None));
+    }
+    for cand in crate::tools::which_all("agent") {
+        if let Some(probed_ver) = inspect_agent_candidate(&cand) {
+            return Some((cand, Some(probed_ver)));
+        }
+    }
+    None
+}
+
+/// Resolve Cursor CLI without accidentally picking up Grok Build's `agent` alias symlink or shim.
+pub(crate) fn resolve_cursor_binary(settings: &DaemonSettings) -> Option<PathBuf> {
+    resolve_cursor_binary_with_version(settings).map(|(p, _)| p)
+}
+
+/// Async wrapper around `resolve_cursor_binary` so cold `--version` probes never block Tokio workers.
+pub(crate) async fn resolve_cursor_binary_async(settings: &DaemonSettings) -> Option<PathBuf> {
+    let settings = settings.clone();
+    tokio::task::spawn_blocking(move || resolve_cursor_binary(&settings))
+        .await
+        .ok()
+        .flatten()
+}
 
 pub(crate) fn cursor_skill_scope(desc: &str) -> Option<&'static str> {
     let trimmed = desc.trim_end();
@@ -219,7 +419,7 @@ impl AgentHistory for CursorAgent {
                 from_cache = true;
             }
             if !ctx.opts.local_only {
-                if let Ok(p) = self.resolve_program(ctx.settings) {
+                if let Some(p) = resolve_cursor_binary_async(ctx.settings).await {
                     if ctx.opts.refresh || !ctx.opts.cached_first {
                         if let (Some(mgr), Some(res)) = (ctx.accounts, &resolved) {
                             if res.auth_kind == AccountAuthKind::Oauth {
@@ -705,6 +905,10 @@ impl AiAgent for CursorAgent {
         BINARY_NAMES
     }
 
+    fn forget_probes(&self) {
+        clear_agent_version_cache();
+    }
+
     fn native_memory_sources(
         &self,
         project_root: Option<&Path>,
@@ -723,11 +927,48 @@ impl AiAgent for CursorAgent {
     }
 
     fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {
-        resolve_builtin_program(self, settings)
+        resolve_cursor_binary(settings).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "session.toolNotFound",
+                format!("{ID} was not found on this machine"),
+            )
+            .param("tool", ID)
+            .param("agent", ID)
+            .into()
+        })
     }
 
     fn detect_info(&self, settings: &DaemonSettings) -> AgentInfo {
-        detect_builtin_info(self, settings)
+        let resolved = resolve_cursor_binary_with_version(settings);
+        let (path, version) = match resolved {
+            Some((p, Some(cached_ver))) => (Some(p), cached_ver),
+            Some((p, None)) => {
+                let v = crate::tools::version_of(&p);
+                (Some(p), v)
+            }
+            None => (None, None),
+        };
+        let oauth_isolation = self
+            .accounts()
+            .map(|a| a.oauth_isolation())
+            .unwrap_or(AccountIsolation::HostActive);
+        AgentInfo {
+            id: self.id().clone(),
+            display_name: self.display_name().to_string(),
+            custom: false,
+            enabled: true,
+            available: path.is_some(),
+            path: path.map(|p| p.display().to_string()),
+            version,
+            color: None,
+            login_hint: None,
+            oauth_isolation,
+            account_count: 0,
+            active_account_id: None,
+            active_account_label: None,
+            capabilities: self.capabilities(settings),
+        }
     }
 
     fn inject_mcp(&self, servers: &[McpServerConfig], _extra_args: &mut Vec<String>) -> Vec<Value> {
@@ -818,5 +1059,81 @@ impl AiAgent for CursorAgent {
     }
     fn skills(&self) -> Option<&dyn AgentSkills> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_looks_like_grok_filters_grok_symlinks_and_npm_shims() {
+        assert!(path_looks_like_grok(Path::new("/home/u/.grok/bin/agent")));
+        assert!(path_looks_like_grok(Path::new(
+            "/home/u/.grok/downloads/grok-linux-x86_64"
+        )));
+        assert!(path_looks_like_grok(Path::new(
+            "/usr/local/lib/node_modules/@xai-official/grok/bin/agent"
+        )));
+        assert!(!path_looks_like_grok(Path::new("/usr/local/bin/cursor-agent")));
+        assert!(!path_looks_like_grok(Path::new("/home/u/.local/bin/agent")));
+
+        // Windows npm `.cmd` shim pointing at `@xai-official/grok` is detected without spawning cmd.exe.
+        let tmp = tempfile::tempdir().unwrap();
+        let grok_cmd = tmp.path().join("agent.cmd");
+        std::fs::write(
+            &grok_cmd,
+            "@ECHO off\r\n\"%~dp0\\node_modules\\@xai-official\\grok\\bin\\grok.js\" %*\r\n",
+        )
+        .unwrap();
+        assert!(path_looks_like_grok(&grok_cmd));
+
+        let cursor_cmd = tmp.path().join("cursor-shim.cmd");
+        std::fs::write(
+            &cursor_cmd,
+            "@ECHO off\r\n\"%~dp0\\cursor-agent.exe\" %*\r\n",
+        )
+        .unwrap();
+        assert!(!path_looks_like_grok(&cursor_cmd));
+    }
+
+    #[test]
+    fn windows_runnable_extension_check_rejects_extensionless_and_ps1_shims() {
+        assert!(has_windows_runnable_extension(Path::new("C:\\bin\\agent.cmd")));
+        assert!(has_windows_runnable_extension(Path::new("C:\\bin\\agent.EXE")));
+        assert!(has_windows_runnable_extension(Path::new("C:\\bin\\agent.bat")));
+        assert!(has_windows_runnable_extension(Path::new("C:\\bin\\agent.com")));
+        assert!(!has_windows_runnable_extension(Path::new("C:\\bin\\agent")));
+        assert!(!has_windows_runnable_extension(Path::new("C:\\bin\\agent.ps1")));
+        assert!(!has_windows_runnable_extension(Path::new("C:\\bin\\agent.sh")));
+    }
+
+    #[test]
+    fn negative_version_cache_expires_and_forget_probes_clears_cache() {
+        let t0 = Instant::now();
+        let positive = CachedAgentVersion {
+            version: Some("1.0.0".into()),
+            cached_at: t0,
+        };
+        assert!(positive.is_fresh(t0 + Duration::from_secs(3600)));
+
+        let neg = CachedAgentVersion {
+            version: None,
+            cached_at: t0,
+        };
+        assert!(neg.is_fresh(t0 + Duration::from_secs(5)));
+        assert!(!neg.is_fresh(t0 + AGENT_VERSION_NEGATIVE_TTL + Duration::from_secs(1)));
+
+        let cache = AGENT_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        cache.lock().unwrap().insert(
+            AgentVersionCacheKey {
+                path: PathBuf::from("/tmp/fake-agent-cache-test"),
+                mtime_nanos: 1,
+                len: 2,
+            },
+            neg,
+        );
+        CursorAgent::new().forget_probes();
+        assert!(cache.lock().unwrap().is_empty());
     }
 }

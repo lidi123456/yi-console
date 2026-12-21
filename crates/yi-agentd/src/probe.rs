@@ -1215,7 +1215,7 @@ pub async fn quotas_for_registry(
     refresh_inactive: bool,
 ) -> Result<Value> {
     let settings = hub.settings.read().unwrap().clone();
-    let agents_list: Vec<Arc<dyn crate::agents::AiAgent>> = match agent_filter {
+    let candidates: Vec<Arc<dyn crate::agents::AiAgent>> = match agent_filter {
         Some(id) => hub
             .agents
             .resolve(id, &settings)
@@ -1227,18 +1227,37 @@ pub async fn quotas_for_registry(
             .builtins()
             .iter()
             .filter(|a| a.capabilities(&settings).quota)
-            .filter(|a| {
-                let has_cli = a.resolve_program(&settings).is_ok();
-                let has_acc = !hub.accounts.all_accounts_for_agent(a.id()).is_empty();
-                let has_pa = a.provider_auth().is_some_and(|pa| pa.summary_counts().0 > 0);
-                has_cli || has_acc || has_pa
-            })
             .cloned()
             .collect(),
     };
+    let settings_for_resolve = settings.clone();
+    let resolved_cli: Vec<(Arc<dyn crate::agents::AiAgent>, bool)> =
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .map(|a| {
+                    let has_cli = a.resolve_program(&settings_for_resolve).is_ok();
+                    (a, has_cli)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+    let agents_list: Vec<(Arc<dyn crate::agents::AiAgent>, bool)> = if agent_filter.is_some() {
+        resolved_cli
+    } else {
+        resolved_cli
+            .into_iter()
+            .filter(|(a, has_cli)| {
+                let has_acc = !hub.accounts.all_accounts_for_agent(a.id()).is_empty();
+                let has_pa = a.provider_auth().is_some_and(|pa| pa.summary_counts().0 > 0);
+                *has_cli || has_acc || has_pa
+            })
+            .collect()
+    };
 
     let mut out_agents = Vec::new();
-    for agent in agents_list {
+    for (agent, has_cli) in agents_list {
         let agent_id = agent.id().clone();
         let legacy_tool = agent_id.to_legacy_pair().0;
         let cap = hub.accounts.driver_capabilities(&agent_id);
@@ -1249,7 +1268,7 @@ pub async fn quotas_for_registry(
             let has_provider_creds = agent
                 .provider_auth()
                 .is_some_and(|pa| pa.summary_counts().0 > 0);
-            let native_res = if agent.resolve_program(&settings).is_ok() || has_provider_creds {
+            let native_res = if has_cli || has_provider_creds {
                 Some(quota_for_agent(hub, agent.clone(), &settings, None, refresh).await)
             } else {
                 None

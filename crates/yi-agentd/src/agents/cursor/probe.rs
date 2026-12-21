@@ -25,7 +25,8 @@ impl crate::probe::AcpProbeDialect for CursorAcpProbe {
 }
 
 pub(crate) async fn probe_models(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Probe> {
-    let program = crate::tools::resolve_agent_binary(crate::agents::cursor::ID, crate::agents::cursor::BINARY_NAMES, settings)
+    let program = crate::agents::cursor::resolve_cursor_binary_async(settings)
+        .await
         .ok_or_else(|| tool_not_found_err(crate::agents::cursor::ID))?;
     run_acp_probe(
         crate::agents::cursor::ID,
@@ -56,7 +57,8 @@ pub(crate) async fn cursor_model_config(
             super::accounts::ensure_cursor_oauth_host_clean(&hub.accounts, &res.id)?;
         }
     }
-    let program = crate::tools::resolve_agent_binary(crate::agents::cursor::ID, crate::agents::cursor::BINARY_NAMES, settings)
+    let program = crate::agents::cursor::resolve_cursor_binary_async(settings)
+        .await
         .ok_or_else(|| tool_not_found_err(crate::agents::cursor::ID))?;
     let penv = resolved.as_ref().map(ProbeEnv::from_resolved).unwrap_or_default();
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,
@@ -385,7 +387,8 @@ pub(crate) async fn cursor_account(settings: &DaemonSettings, penv: &ProbeEnv) -
         }
     }
 
-    let program = crate::tools::resolve_agent_binary(crate::agents::cursor::ID, crate::agents::cursor::BINARY_NAMES, settings)
+    let program = crate::agents::cursor::resolve_cursor_binary_async(settings)
+        .await
         .ok_or_else(|| tool_not_found_err(crate::agents::cursor::ID))?;
     let mut cmd: tokio::process::Command =
         adapters::std_command(&program, &["about".to_string()]).into();
