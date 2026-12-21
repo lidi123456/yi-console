@@ -2813,6 +2813,7 @@ export const ChatView = memo(function ChatView({
   onRetrySync,
   onLoadOlder,
   focusSeq,
+  focusNonce,
   jumpReq,
   onJumpDone,
   promptSeqs,
@@ -2857,8 +2858,10 @@ export const ChatView = memo(function ChatView({
   /** Retry a failed load/sync in place */
   onRetrySync?: () => void;
   onLoadOlder?: (targetSeq?: number) => void;
-  /** Scroll to this message and highlight it (jumped here from global search) */
+  /** Scroll to this message and highlight it (jumped here from session/global search) */
   focusSeq?: number;
+  /** Monotonic nonce so repeated jumps to the same `focusSeq` re-scroll and replay the highlight flash */
+  focusNonce?: number;
   /** Trigger an explicit jump/flash to any message seq (supports repeated jumps to the same seq) */
   jumpReq?: { seq: number; nonce: number } | null;
   onJumpDone?: () => void;
@@ -3442,7 +3445,9 @@ export const ChatView = memo(function ChatView({
   const seenJumpNonce = useRef(0);
   const handledJumpNonce = useRef(0);
   const jumpStartedLoaded = useRef(true);
-  const focused = useRef<number | null>(null);
+  const focused = useRef<string | null>(null);
+  const focusFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusFlashElRef = useRef<Element | null>(null);
 
   useEffect(() => {
     if (prevScrollKeyRef.current === scrollKey) return;
@@ -3481,18 +3486,46 @@ export const ChatView = memo(function ChatView({
     schedulePromptScroll();
   }, [blocks, promptSeqs, info?.id]);
 
+  useEffect(
+    () => () => {
+      if (focusFlashTimerRef.current) {
+        clearTimeout(focusFlashTimerRef.current);
+        focusFlashTimerRef.current = null;
+      }
+      focusFlashElRef.current?.classList.remove('flash');
+      focusFlashElRef.current = null;
+    },
+    [],
+  );
+
   // Jump to a given message: if it isn't loaded yet, keep fetching older ones until we find it or reach the start
   useEffect(() => {
-    if (focusSeq == null || focused.current === focusSeq) return;
+    if (focusSeq == null) return;
+    const focusKey = `${focusSeq}:${focusNonce ?? 0}`;
+    if (focused.current === focusKey) return;
     const el = ref.current?.querySelector(`[data-key="e${focusSeq}"]`);
     if (el) {
-      focused.current = focusSeq;
+      focused.current = focusKey;
       pendingRestoreRef.current = null;
       restoringScrollRef.current = false;
       stick.current = false;
       el.scrollIntoView({ block: 'center' });
+      if (focusFlashTimerRef.current) {
+        clearTimeout(focusFlashTimerRef.current);
+        focusFlashTimerRef.current = null;
+      }
+      if (focusFlashElRef.current && focusFlashElRef.current !== el) {
+        focusFlashElRef.current.classList.remove('flash');
+      }
+      el.classList.remove('flash');
+      void (el as HTMLElement).offsetWidth;
       el.classList.add('flash');
-      setTimeout(() => el.classList.remove('flash'), 2400);
+      focusFlashElRef.current = el;
+      focusFlashTimerRef.current = setTimeout(() => {
+        el.classList.remove('flash');
+        if (focusFlashElRef.current === el) focusFlashElRef.current = null;
+        focusFlashTimerRef.current = null;
+      }, 2400);
       saveScrollSnapshot();
       return;
     }
@@ -3503,6 +3536,9 @@ export const ChatView = memo(function ChatView({
       const idx = items.findIndex((x) => x.key === `e${focusSeq}`);
       const needed = idx >= 0 ? Math.max(PAGE, items.length - idx + 20) : items.length;
       if (needed > limit) setLimit(needed);
+    } else if (loaded && !loading && !hydrating && !syncing && !hasMore && !loadingOlder && items.length <= shown.length) {
+      // Stream has fully settled with all history rendered and target seq no longer exists (e.g. /clear or rewind)
+      focused.current = focusKey;
     }
   });
 

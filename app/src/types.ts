@@ -553,6 +553,17 @@ export interface SearchHit {
   snippet: string;
 }
 
+export type SearchSessionScope = 'host' | 'all';
+export type SearchMessageRole = 'all' | 'user' | 'assistant';
+
+export interface SessionSearchHit {
+  sessionId: string;
+  seq: number;
+  ts: number;
+  snippet: string;
+  matchCount: number;
+}
+
 export interface GitFile {
   path: string;
   /** git status code (M, A, D…); untracked new files are new */

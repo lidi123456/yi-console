@@ -750,6 +750,14 @@ body.resizing .side-resizer::after {
   margin-right: -3px;
 }
 
+.side-search-spin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--shell-muted);
+}
+
 .kbd-btn {
   display: inline-flex;
   align-items: center;
@@ -988,8 +996,105 @@ body.resizing .side-resizer::after {
   font-size: var(--fs-side);
 }
 
+.session-title mark,
+.row-match-text mark {
+  background: var(--search-mark-bg);
+  color: var(--search-mark-fg);
+  font-weight: 600;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
 .row-dir {
   color: var(--text-3);
+}
+
+/* Plan B sidebar split section for user-message content matches */
+.side-msg-div {
+  height: 1px;
+  background: var(--hairline-strong);
+  margin: 8px 12px 6px;
+}
+
+.side-msg-hd {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 12px 2px 14px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+
+.side-msg-hd > svg {
+  flex: none;
+  opacity: 0.85;
+}
+
+.side-msg-cnt {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 5px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: var(--r-pill);
+  background: var(--side-active);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.session-row.row-match {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  height: auto;
+  min-height: 46px;
+  padding: 5px 8px;
+  gap: 2.5px;
+}
+
+.session-row-wrap.has-match .row-actions {
+  top: 15px;
+}
+
+.row-match-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 24px;
+  min-width: 0;
+  width: 100%;
+}
+
+.row-match-icon {
+  flex: none;
+  color: var(--shell-muted);
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.85;
+}
+
+.row-match-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 15px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-match-cnt {
+  flex: none;
+  height: 15px;
+  padding: 0 4.5px;
+  border-radius: 4px;
+  background: var(--side-active);
+  color: var(--text-2);
+  font: 600 10px/15px var(--mono);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Worktree sessions expand to two lines: Line 1 keeps full title width, Line 2 shows a borderless branch subtitle */
@@ -1616,7 +1721,8 @@ body.resizing .side-resizer::after {
   .inbox-quick-btn {
     height: 30px;
   }
-  .session-row.row-wt {
+  .session-row.row-wt,
+  .session-row.row-match {
     min-height: 50px;
     padding-top: 7px;
     padding-bottom: 7px;

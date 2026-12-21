@@ -69,7 +69,17 @@ function useNarrowViewport() {
   return narrow;
 }
 
-export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessionId: string; seq?: number }) {
+export function SessionView({
+  hostId,
+  sessionId,
+  seq,
+  focusNonce,
+}: {
+  hostId: string;
+  sessionId: string;
+  seq?: number;
+  focusNonce?: number;
+}) {
   const key = skey(hostId, sessionId);
   const hostSessions = useStore((s) => s.sessions[hostId]);
   const info = useMemo(() => hostSessions?.find((x) => x.id === sessionId), [hostSessions, sessionId]);
@@ -1182,6 +1192,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 onRetrySync={() => void retrySessionSync(hostId, sessionId)}
                 onLoadOlder={(targetSeq) => loadOlder(hostId, sessionId, targetSeq).catch(errorToast)}
                 focusSeq={seq}
+                focusNonce={focusNonce}
                 jumpReq={jumpReq}
                 onJumpDone={() => setJumpingSeq(null)}
                 promptSeqs={promptSeqs}

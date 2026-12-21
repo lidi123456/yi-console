@@ -6,7 +6,8 @@ import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessi
 import { openQuickCapture, openQuickSwitcher } from '../notes';
 import { openFileInPanel, renameSession } from './SessionActions';
 import { isDiskBackedTabKey, stripDiffTabPrefix } from '../fileTabPredicates';
-import { resolveSessionBadge, sessionToolLabel } from '../types';
+import { isHostSession, resolveSessionBadge, sessionToolLabel } from '../types';
+import { HighlightText, buildCrossHostMessageMatches, useSessionContentSearch } from '../sessionContentSearch';
 import { basename, fuzzyScore, timeAgo } from '../util';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { unseenTurn, useSeenVersion } from '../overview';
@@ -18,6 +19,10 @@ interface Entry {
   key: string;
   label: string;
   sub?: string;
+  snippet?: string;
+  matchCount?: number;
+  sectionHeader?: string;
+  hostSessionKey?: string;
   icon?: string;
   tool?: string;
   toolLabel?: string;
@@ -170,9 +175,21 @@ export function Palette() {
   const seenV = useSeenVersion();
   const [, lang] = useLang();
   const [q, setQ] = useState('');
-  const [sel, setSel] = useState(0);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const navMode = useRef<'key' | 'mouse'>('key');
+
+  const connectedHostIds = useMemo(
+    () => hosts.filter((h) => h.status.status === 'connected').map((h) => h.config.id),
+    [hosts],
+  );
+  const contentSearch = useSessionContentSearch({
+    hostIds: connectedHostIds,
+    query: q,
+    scope: 'host',
+    limit: 20,
+    enabled: open,
+  });
 
   const close = () => setState({ palette: false });
   useBack(open, close);
@@ -181,7 +198,7 @@ export function Palette() {
     if (open) {
       setQ('');
       navMode.current = 'key';
-      setSel(0);
+      setSelectedKey(null);
     }
   }, [open]);
 
@@ -207,6 +224,7 @@ export function Palette() {
         updatedAt: s.updatedAt,
         entry: {
           key: `s-${hostId}-${s.id}`,
+          hostSessionKey: `${hostId}::${s.id}`,
           label: s.title || t('untitledSession'),
           sub: `${sessionToolLabel(s, acpAgents, hostAgentsList)} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
           tool: badge.tool,
@@ -303,19 +321,68 @@ export function Palette() {
       .sort((a, b) => b.s - a.s)
       .map((x) => x.e)
       .slice(0, 40);
-    return [...ranked, search];
+
+    const matchedSessionKeys = new Set<string>();
+    for (const e of ranked) {
+      if (e.hostSessionKey) matchedSessionKeys.add(e.hostSessionKey);
+    }
+    const msgMatches = buildCrossHostMessageMatches(
+      contentSearch.hitsByHost,
+      sessions,
+      matchedSessionKeys,
+      (_hid, s) => isHostSession(s),
+      20,
+    );
+    const msgEntries: Entry[] = msgMatches.map(({ hostId, session: s, hit }, idx) => {
+      const cls = sessionStatusClass(s);
+      const isCur = view.kind === 'session' && view.hostId === hostId && view.sessionId === s.id;
+      const badgeCls =
+        cls === 'busy' || cls === 'attn' || cls === 'err'
+          ? cls
+          : isSessionUnread(s, { unseen: unseenTurn(hostId, s), active: isCur })
+            ? 'unread'
+            : undefined;
+      const hostHello = hosts.find((h) => h.config.id === hostId)?.status.hello;
+      const acpAgents = hostHello?.acpAgents;
+      const hostAgentsList = hostHello?.agents;
+      const badge = resolveSessionBadge(s, hostAgentsList, acpAgents);
+      return {
+        key: `sm-${hostId}-${s.id}`,
+        label: s.title || t('untitledSession'),
+        sub: `${sessionToolLabel(s, acpAgents, hostAgentsList)} · ${hostName(hostId)} · ${basename(s.cwd)} · ${timeAgo(hit.ts || s.updatedAt)}`,
+        snippet: hit.snippet,
+        matchCount: hit.matchCount,
+        sectionHeader: idx === 0 ? t('search.userMessageMatches') : undefined,
+        tool: badge.tool,
+        toolLabel: badge.label,
+        toolColor: badge.color,
+        cls: badgeCls,
+        run: () => navigate({ kind: 'session', hostId, sessionId: s.id, seq: hit.seq }),
+      };
+    });
+
+    return [...ranked, ...msgEntries, search];
     // seenV: unseenTurn reads the seen marks
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, q, hosts, sessions, view, lang, seenV]);
+  }, [open, q, hosts, sessions, view, lang, seenV, contentSearch.hitsByHost]);
+
+  const sel = useMemo(() => {
+    if (!entries.length) return 0;
+    if (selectedKey) {
+      const idx = entries.findIndex((e) => e.key === selectedKey);
+      if (idx >= 0) return idx;
+    }
+    return 0;
+  }, [entries, selectedKey]);
 
   useEffect(() => {
     navMode.current = 'key';
-    setSel(0);
+    setSelectedKey(null);
   }, [q]);
   useEffect(() => {
     if (navMode.current !== 'key') return;
     list.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
-  }, [sel]);
+  }, [sel, selectedKey]);
 
   if (!open) return null;
   const pick = (e?: Entry) => {
@@ -350,38 +417,74 @@ export function Palette() {
                 close();
               } else if (e.key === 'ArrowDown') {
                 e.preventDefault();
+                if (!entries.length) return;
                 navMode.current = 'key';
-                setSel((sel + 1) % entries.length);
+                const next = entries[(sel + 1) % entries.length];
+                setSelectedKey(next?.key ?? null);
               } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
+                if (!entries.length) return;
                 navMode.current = 'key';
-                setSel((sel - 1 + entries.length) % entries.length);
+                const next = entries[(sel - 1 + entries.length) % entries.length];
+                setSelectedKey(next?.key ?? null);
               } else if (e.key === 'Enter') {
                 e.preventDefault();
                 pick(entries[sel]);
               }
             }}
           />
+          {contentSearch.loading && q.trim() && <StatusSpinner size={14} />}
         </div>
         <div className="palette-list" ref={list}>
           {entries.map((e, i) => (
-            <button
-              key={e.key}
-              className={`palette-item ${i === sel ? 'active' : ''}`}
-              onMouseMove={() => {
-                if (sel !== i) {
-                  navMode.current = 'mouse';
-                  setSel(i);
-                }
-              }}
-              onClick={() => pick(e)}
-            >
-              {e.tool ? <ToolBadge tool={e.tool} size={18} label={e.toolLabel} color={e.toolColor} /> : <Icon name={e.icon ?? 'chat'} size={16} />}
-              <span className="palette-label truncate">{e.label}</span>
-              {e.cls === 'busy' ? <StatusSpinner size={12} /> : e.cls && <span className={`sdot sdot-${e.cls}`} />}
-              {e.sub && <span className="palette-sub truncate">{e.sub}</span>}
-              {e.hotkey && <kbd className="palette-hotkey hide-mobile">{e.hotkey}</kbd>}
-            </button>
+            <div key={e.key}>
+              {e.sectionHeader && (
+                <div className="palette-sec-hd" aria-hidden="true">
+                  <Icon name="chat" size={12} />
+                  <span>{e.sectionHeader}</span>
+                </div>
+              )}
+              <button
+                className={`palette-item ${e.snippet ? 'has-snippet' : ''} ${i === sel ? 'active' : ''}`}
+                onMouseMove={() => {
+                  if (sel !== i) {
+                    navMode.current = 'mouse';
+                    setSelectedKey(e.key);
+                  }
+                }}
+                onClick={() => pick(e)}
+              >
+                {e.snippet ? (
+                  <>
+                    <span className="palette-item-main">
+                      {e.tool ? <ToolBadge tool={e.tool} size={18} label={e.toolLabel} color={e.toolColor} /> : <Icon name={e.icon ?? 'chat'} size={16} />}
+                      <span className="palette-label truncate">{e.label}</span>
+                      {e.cls === 'busy' ? <StatusSpinner size={12} /> : e.cls && <span className={`sdot sdot-${e.cls}`} />}
+                      {e.sub && <span className="palette-sub truncate">{e.sub}</span>}
+                    </span>
+                    <span className="palette-item-snippet">
+                      <span className="row-match-icon" aria-hidden="true">↳</span>
+                      <span className="palette-item-snippet-text">
+                        <HighlightText text={e.snippet} query={q} />
+                      </span>
+                      {e.matchCount && e.matchCount > 1 && (
+                        <span className="palette-item-cnt" title={t('search.matchCountTooltip', { count: e.matchCount })}>
+                          +{e.matchCount - 1}
+                        </span>
+                      )}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    {e.tool ? <ToolBadge tool={e.tool} size={18} label={e.toolLabel} color={e.toolColor} /> : <Icon name={e.icon ?? 'chat'} size={16} />}
+                    <span className="palette-label truncate">{e.label}</span>
+                    {e.cls === 'busy' ? <StatusSpinner size={12} /> : e.cls && <span className={`sdot sdot-${e.cls}`} />}
+                    {e.sub && <span className="palette-sub truncate">{e.sub}</span>}
+                    {e.hotkey && <kbd className="palette-hotkey hide-mobile">{e.hotkey}</kbd>}
+                  </>
+                )}
+              </button>
+            </div>
           ))}
         </div>
         <div className="palette-foot hide-mobile">

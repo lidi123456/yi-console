@@ -116,8 +116,8 @@ export type SettingsSection =
 export type View =
   | { kind: 'home' }
   | { kind: 'hosts'; editId?: string }
-  /** seq: scroll to this message after opening (jumped here from global search) */
-  | { kind: 'session'; hostId: string; sessionId: string; seq?: number }
+  /** seq: scroll to this message after opening (jumped here from session/global search); jumpNonce distinguishes repeated jumps to the same seq */
+  | { kind: 'session'; hostId: string; sessionId: string; seq?: number; jumpNonce?: number }
   | { kind: 'search'; q?: string }
   /** cwd: only history sessions under this directory (including subdirectories) */
   | { kind: 'history'; hostId: string; cwd?: string }
@@ -2393,7 +2393,16 @@ let recentSessions: SessionRef[] = [];
 let lastNonSettingsView: View = { kind: 'new' };
 let lastSettingsHostId = '';
 const pendingDeletes = new Set<string>();
-const sameView = (a: View, b: View) => JSON.stringify(a) === JSON.stringify(b);
+let sessionJumpNonce = 0;
+
+/** Strip transient one-shot jump metadata (`seq`, `jumpNonce`) so Back/Forward and Settings return never replay old search jumps. */
+export function stripSessionJump(view: View): View {
+  if (view.kind !== 'session') return view;
+  if (view.seq === undefined && view.jumpNonce === undefined) return view;
+  return { kind: 'session', hostId: view.hostId, sessionId: view.sessionId };
+}
+
+const sameView = (a: View, b: View) => JSON.stringify(stripSessionJump(a)) === JSON.stringify(stripSessionJump(b));
 const syncNav = () => setState({ canBack: past.length > 0, canForward: future.length > 0 });
 
 export function isSettingsView(view: View): boolean {
@@ -2505,7 +2514,7 @@ export function handleSessionsRemoved(hostId: string, sessionIds: string[]) {
 export function goBack() {
   const v = past.pop();
   if (!v) return;
-  future.push(getState().view);
+  future.push(stripSessionJump(getState().view));
   show(v);
   syncNav();
 }
@@ -2513,7 +2522,7 @@ export function goBack() {
 export function goForward() {
   const v = future.pop();
   if (!v) return;
-  past.push(getState().view);
+  past.push(stripSessionJump(getState().view));
   show(v);
   syncNav();
 }
@@ -2610,10 +2619,13 @@ export function navigate(view: View) {
       resolved.openPanel();
       next = resolved.view;
     }
+    if (next.kind === 'session' && next.seq != null) {
+      next = { ...next, jumpNonce: ++sessionJumpNonce };
+    }
   }
   const cur = getState().view;
   if (!sameView(cur, next)) {
-    past.push(cur);
+    past.push(stripSessionJump(cur));
     if (past.length > 50) past.shift();
     future.length = 0;
     syncNav();
@@ -2671,7 +2683,7 @@ function show(view: View, opts?: { skipPrevSeen?: boolean }) {
     saveLastSession({ hostId: view.hostId, sessionId: view.sessionId });
   }
   if (!isSettingsView(view)) {
-    lastNonSettingsView = view;
+    lastNonSettingsView = stripSessionJump(view);
   } else if (view.kind === 'settings' && view.hostId) {
     lastSettingsHostId = view.hostId;
   }

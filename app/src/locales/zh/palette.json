@@ -39,6 +39,8 @@
   },
   "search": {
     "all": "在所有会话的消息里搜索",
-    "query": "在消息里搜索“{{query}}”"
+    "query": "在消息里搜索“{{query}}”",
+    "userMessageMatches": "用户消息匹配",
+    "matchCountTooltip_other": "共 {{count}} 条用户消息匹配"
   }
 }

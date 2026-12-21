@@ -760,6 +760,8 @@ pub struct Hub {
     pub settings: RwLock<DaemonSettings>,
     settings_write: Mutex<()>,
     sidebar_order_write: Mutex<()>,
+    /// Limits concurrent search RPCs to 1 so searches never saturate `Store`'s 2-connection read pool
+    pub(crate) search_gate: Arc<tokio::sync::Semaphore>,
     pub shutdown: tokio::sync::Notify,
     pub desktop: crate::computer_use::Desktop,
     /// The AI browser (`yi_browser`), one Chrome per session that turned it on
@@ -932,6 +934,7 @@ impl Hub {
             settings: RwLock::new(settings),
             settings_write: Mutex::new(()),
             sidebar_order_write: Mutex::new(()),
+            search_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             shutdown: tokio::sync::Notify::new(),
             desktop: crate::computer_use::Desktop::new(),
             browsers: crate::browser::Browsers::new(),
@@ -1000,6 +1003,7 @@ impl Hub {
             settings: RwLock::new(settings),
             settings_write: Mutex::new(()),
             sidebar_order_write: Mutex::new(()),
+            search_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             shutdown: tokio::sync::Notify::new(),
             desktop: crate::computer_use::Desktop::new(),
             browsers: crate::browser::Browsers::new(),
@@ -3611,9 +3615,18 @@ impl Hub {
         Ok(())
     }
 
-    /// Global search: messages whose text contains q, with the session title and some context around the match
+    /// Global search: messages whose text contains all query terms, with session metadata and snippet
     pub fn search(&self, q: &str, limit: usize) -> Result<Value> {
-        let hits = self.store.search(q, limit)?;
+        self.search_with_role(q, SearchMessageRole::All, limit)
+    }
+
+    /// Global message search with optional role filtering (`all` / `user` / `assistant`)
+    pub fn search_with_role(&self, q: &str, role: SearchMessageRole, limit: usize) -> Result<Value> {
+        let tokens = crate::store::tokenize_search_query(q);
+        if tokens.is_empty() {
+            return Ok(json!([]));
+        }
+        let hits = self.store.search_messages(q, role, limit)?;
         let sessions = self.sessions.lock().unwrap();
         let out: Vec<Value> = hits
             .into_iter()
@@ -3631,11 +3644,57 @@ impl Hub {
                 Some(json!({
                     "sessionId": sid, "seq": seq, "ts": ts, "kind": kind,
                     "title": info.title, "tool": info.tool, "cwd": info.cwd,
-                    "snippet": around(text, q, 60),
+                    "snippet": around_tokens(text, &tokens, 45, 75),
                 }))
             })
             .collect();
         Ok(json!(out))
+    }
+
+    /// Session-level search over cleaned user messages: at most one (latest) hit per distinct session,
+    /// ordered by latest matching message timestamp descending.
+    pub fn search_sessions(
+        &self,
+        q: &str,
+        scope: SearchSessionScope,
+        limit: usize,
+    ) -> Result<Vec<SessionSearchHit>> {
+        let tokens = crate::store::tokenize_search_query(q);
+        if tokens.is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+        let hits = self.store.search_user_message_sessions(q, scope, limit)?;
+        let sessions = self.sessions.lock().unwrap();
+        let out = hits
+            .into_iter()
+            .filter_map(|(sid, seq, ts, text, match_count)| {
+                let rt = sessions.get(&sid)?;
+                let info = rt.info.lock().unwrap();
+                if info.parent_id.is_some() || info.workspace_dir.is_some() || info.side_chat {
+                    return None;
+                }
+                match scope {
+                    SearchSessionScope::Host => {
+                        if info.bot.is_some() {
+                            return None;
+                        }
+                    }
+                    SearchSessionScope::All => {
+                        if info.bot.as_ref().is_some_and(|b| b.role == "task") {
+                            return None;
+                        }
+                    }
+                }
+                Some(SessionSearchHit {
+                    session_id: sid,
+                    seq,
+                    ts,
+                    snippet: around_tokens(&text, &tokens, 14, 52),
+                    match_count,
+                })
+            })
+            .collect();
+        Ok(out)
     }
 
     /// Search messages across an explicit set of readable `session_ids` (including side chats and review chats).
@@ -6033,16 +6092,40 @@ fn after_users(evs: Vec<EventBody>, skip: usize) -> Vec<EventBody> {
 
 /// Take ctx characters on each side of the match and flatten into one line
 fn around(text: &str, q: &str, ctx: usize) -> String {
+    let ql = q.to_lowercase();
+    if ql.is_empty() {
+        around_tokens(text, &[], ctx, ctx)
+    } else {
+        around_tokens(text, &[ql], ctx, ctx)
+    }
+}
+
+/// Flatten whitespace and take `before_ctx` characters before and `after_ctx` characters after the
+/// earliest matched token (safe for any Unicode case-folding length changes).
+fn around_tokens(text: &str, tokens_lower: &[String], before_ctx: usize, after_ctx: usize) -> String {
     let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = one.to_lowercase();
     let chars: Vec<char> = one.chars().collect();
-    // to_lowercase may change byte lengths, so convert by character position
-    let pos = lower
-        .find(&q.to_lowercase())
-        .map(|b| lower[..b].chars().count())
-        .unwrap_or(0);
-    let start = pos.saturating_sub(ctx);
-    let end = (pos + q.chars().count() + ctx).min(chars.len());
+    if chars.is_empty() {
+        return String::new();
+    }
+    let lower = one.to_lowercase();
+    let mut best: Option<(usize, usize)> = None;
+    for tok in tokens_lower {
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(byte_idx) = lower.find(tok.as_str()) {
+            let char_pos = lower[..byte_idx].chars().count().min(chars.len());
+            let tok_chars = tok.chars().count();
+            match best {
+                Some((cur, _)) if char_pos >= cur => {}
+                _ => best = Some((char_pos, tok_chars)),
+            }
+        }
+    }
+    let (pos, tok_len) = best.unwrap_or((0, 0));
+    let start = pos.saturating_sub(before_ctx).min(chars.len());
+    let end = pos.saturating_add(tok_len).saturating_add(after_ctx).min(chars.len());
     let mut s: String = chars[start..end].iter().collect();
     if start > 0 {
         s.insert(0, '…');
@@ -6117,6 +6200,21 @@ const SWITCH_CONTINUE_ZH: &str =
     "Switched to a backup account. Continue the task that was interrupted by the usage limit; do not repeat work that is already complete. Respond in Simplified Chinese.";
 const SWITCH_CONTINUE_EN: &str =
     "Switched to a backup account. Continue the task that was interrupted by the usage limit; do not repeat work that is already complete.";
+
+/// True when `trimmed` is one of the daemon's synthetic auto-continue / failover prompts.
+pub(crate) fn is_system_continue_prompt(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        RESTART_CONTINUE_ZH
+            | RESTART_CONTINUE_EN
+            | CONTINUE_ZH
+            | CONTINUE_EN
+            | FAILOVER_CONTINUE_ZH
+            | FAILOVER_CONTINUE_EN
+            | SWITCH_CONTINUE_ZH
+            | SWITCH_CONTINUE_EN
+    )
+}
 
 /// The MCP setup a tool process was started with: the user's servers and whether the desktop entry was attached
 /// (its ticket changes on every enable, so only its presence counts)

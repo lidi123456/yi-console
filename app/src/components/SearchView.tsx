@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
+import { HighlightText } from '../sessionContentSearch';
 import { navigate, useStore } from '../store';
 import { rpc } from '../transport';
-import { resolveAgentDisplay, resolveSessionBadge, sessionToolLabel, type SearchHit } from '../types';
+import { resolveAgentDisplay, resolveSessionBadge, sessionToolLabel, type SearchHit, type SearchMessageRole } from '../types';
 import { basename, timeAgo } from '../util';
 import { Icon, ToolBadge } from './Icon';
 
@@ -19,46 +20,53 @@ interface Group {
   hits: SearchHit[];
 }
 
-/** Bold the matched words; escape first, then join, so message content is never treated as HTML */
-function Highlight({ text, q }: { text: string; q: string }) {
-  if (!q) return <>{text}</>;
-  const parts: ReactNode[] = [];
-  const lower = text.toLowerCase();
-  const ql = q.toLowerCase();
-  let i = 0;
-  let n = 0;
-  for (;;) {
-    const j = lower.indexOf(ql, i);
-    if (j < 0) break;
-    parts.push(text.slice(i, j), <mark key={n++}>{text.slice(j, j + q.length)}</mark>);
-    i = j + q.length;
-  }
-  parts.push(text.slice(i));
-  return <>{parts}</>;
-}
-
 export function SearchView({ initial }: { initial?: string }) {
   const hosts = useStore((s) => s.hosts);
   const allSessions = useStore((s) => s.sessions);
   const [q, setQ] = useState(initial ?? '');
+  const [role, setRole] = useState<SearchMessageRole>('all');
+  const [hostFilter, setHostFilter] = useState<string>('all');
   const [groups, setGroups] = useState<Group[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
   const seq = useRef(0);
-  const connected = hosts.filter((h) => h.status.status === 'connected');
+  const connected = useMemo(() => hosts.filter((h) => h.status.status === 'connected'), [hosts]);
+  const connectedKey = useMemo(() => connected.map((h) => h.config.id).join('\0'), [connected]);
 
-  const run = async (query: string) => {
+  useEffect(() => {
+    if (hostFilter !== 'all' && !connected.some((h) => h.config.id === hostFilter)) {
+      setHostFilter('all');
+    }
+  }, [hostFilter, connected]);
+
+  const targetHosts = useMemo(
+    () => (hostFilter === 'all' ? connected : connected.filter((h) => h.config.id === hostFilter)),
+    [connected, hostFilter],
+  );
+
+  const run = async (query: string, curRole: SearchMessageRole, targets: typeof connected) => {
     const my = ++seq.current;
     if (!query.trim()) {
       setGroups(null);
+      setErrors([]);
+      setBusy(false);
       return;
     }
     setBusy(true);
     const errs: string[] = [];
+    const params: { query: string; limit: number; role?: SearchMessageRole } = {
+      query: query.trim(),
+      limit: 100,
+      ...(curRole !== 'all' ? { role: curRole } : {}),
+    };
     const results = await Promise.all(
-      connected.map((h) =>
-        rpc<SearchHit[]>(h.config.id, 'search.messages', { query: query.trim(), limit: 100 })
-          .then((hits) => ({ h, hits }))
+      targets.map((h) =>
+        rpc<SearchHit[]>(h.config.id, 'search.messages', params)
+          .then((hits) => ({
+            h,
+            // Client-side fallback filter for older daemons that ignore the `role` parameter
+            hits: curRole === 'all' ? hits : hits.filter((hit) => hit.kind === curRole),
+          }))
           .catch((e) => {
             errs.push(`${h.config.name}: ${isUnknownMethod(e) ? t('daemonIsTooOldRestart') : e?.message ?? e}`);
             return { h, hits: [] as SearchHit[] };
@@ -85,10 +93,17 @@ export function SearchView({ initial }: { initial?: string }) {
   };
 
   useEffect(() => {
-    const t = setTimeout(() => run(q), 300);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => void run(q, role, targetHosts), 250);
+    return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, connected.length]);
+  }, [q, role, hostFilter, connectedKey]);
+
+  const placeholder =
+    role === 'user'
+      ? t('searchUserMessagesOnly')
+      : role === 'assistant'
+        ? t('searchAssistantRepliesOnly')
+        : t('searchUserMessagesAndReplies');
 
   const total = groups?.reduce((n, g) => n + g.hits.length, 0) ?? 0;
   return (
@@ -98,8 +113,60 @@ export function SearchView({ initial }: { initial?: string }) {
       </div>
       <div className="search-box">
         <Icon name="search" size={16} />
-        <input autoFocus value={q} placeholder={t('searchUserMessagesAndReplies')} onChange={(e) => setQ(e.target.value)} />
+        <input autoFocus value={q} placeholder={placeholder} onChange={(e) => setQ(e.target.value)} />
         {busy && <span className="spinner" />}
+      </div>
+      <div className="search-filters">
+        <div className="search-role-seg" role="tablist" aria-label={t('filterRoleAria')}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={role === 'all'}
+            className={role === 'all' ? 'active' : ''}
+            onClick={() => setRole('all')}
+          >
+            {t('roleAll')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={role === 'user'}
+            className={role === 'user' ? 'active' : ''}
+            onClick={() => setRole('user')}
+          >
+            {t('roleUser')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={role === 'assistant'}
+            className={role === 'assistant' ? 'active' : ''}
+            onClick={() => setRole('assistant')}
+          >
+            {t('roleAssistant')}
+          </button>
+        </div>
+        {connected.length > 1 && (
+          <div className="search-host-chips">
+            <button
+              type="button"
+              className={`search-host-chip ${hostFilter === 'all' ? 'active' : ''}`}
+              onClick={() => setHostFilter('all')}
+            >
+              {t('allHosts')}
+            </button>
+            {connected.map((h) => (
+              <button
+                key={h.config.id}
+                type="button"
+                className={`search-host-chip ${hostFilter === h.config.id ? 'active' : ''}`}
+                onClick={() => setHostFilter(h.config.id)}
+              >
+                {h.config.name}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
       {errors.map((e) => (
         <div key={e} className="muted small">
@@ -145,7 +212,7 @@ export function SearchView({ initial }: { initial?: string }) {
             >
               <span className={`pill ${h.kind === 'user' ? '' : 'pill-ok'}`}>{h.kind === 'user' ? t('me') : 'AI'}</span>
               <span className="search-snippet">
-                <Highlight text={h.snippet} q={q.trim()} />
+                <HighlightText text={h.snippet} query={q} />
               </span>
               <span className="muted small">{timeAgo(h.ts)}</span>
             </button>

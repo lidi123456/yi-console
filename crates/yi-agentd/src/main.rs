@@ -300,39 +300,84 @@ fn serve(foreground: bool) -> Result<()> {
         tokio::spawn(relay::run(hub.clone()));
         hub.reattach_terminals();
         hub.arm_pending_resumes();
-        if hub.store.needs_kind_backfill() {
+        if hub.store.needs_kind_backfill() || hub.store.needs_user_search_backfill() {
             let hub_bf = hub.clone();
             tokio::spawn(async move {
-                let mut cursor: Option<(String, i64)> = None;
-                loop {
-                    let h = hub_bf.clone();
-                    let cur_in = cursor.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        let mut cur = cur_in;
-                        let more = h.store.backfill_event_kinds_batch(&mut cur, 2000)?;
-                        Ok::<_, anyhow::Error>((more, cur))
-                    })
-                    .await;
-                    match res {
-                        Ok(Ok((true, next_cursor))) => {
-                            cursor = next_cursor;
+                let mut aborted = false;
+                if hub_bf.store.needs_kind_backfill() {
+                    let mut cursor: Option<(String, i64)> = None;
+                    loop {
+                        let h = hub_bf.clone();
+                        let cur_in = cursor.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            let mut cur = cur_in;
+                            let more = h.store.backfill_event_kinds_batch(&mut cur, 2000)?;
+                            Ok::<_, anyhow::Error>((more, cur))
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok((true, next_cursor))) => {
+                                cursor = next_cursor;
+                            }
+                            Ok(Ok((false, _))) => {
+                                info!("events.kind background backfill complete");
+                                break;
+                            }
+                            Ok(Err(e)) => {
+                                crate::warn!("events.kind backfill failed: {e:#}");
+                                aborted = true;
+                                break;
+                            }
+                            Err(e) => {
+                                crate::warn!("events.kind backfill task aborted: {e}");
+                                aborted = true;
+                                break;
+                            }
                         }
-                        Ok(Ok((false, _))) => {
-                            info!("events.kind background backfill complete");
-                            break;
-                        }
-                        Ok(Err(e)) => {
-                            crate::warn!("events.kind backfill failed: {e:#}");
-                            break;
-                        }
-                        Err(e) => {
-                            crate::warn!("events.kind backfill task aborted: {e}");
-                            break;
+                        tokio::select! {
+                            _ = hub_bf.shutdown.notified() => {
+                                aborted = true;
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
                         }
                     }
-                    tokio::select! {
-                        _ = hub_bf.shutdown.notified() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                if !aborted
+                    && !hub_bf.store.needs_kind_backfill()
+                    && hub_bf.store.needs_user_search_backfill()
+                {
+                    let mut cursor: Option<(String, i64)> = None;
+                    loop {
+                        let h = hub_bf.clone();
+                        let cur_in = cursor.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            let mut cur = cur_in;
+                            let more = h.store.backfill_user_message_search_batch(&mut cur, 2000)?;
+                            Ok::<_, anyhow::Error>((more, cur))
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok((true, next_cursor))) => {
+                                cursor = next_cursor;
+                            }
+                            Ok(Ok((false, _))) => {
+                                info!("user_message_search background backfill complete");
+                                break;
+                            }
+                            Ok(Err(e)) => {
+                                crate::warn!("user_message_search backfill failed: {e:#}");
+                                break;
+                            }
+                            Err(e) => {
+                                crate::warn!("user_message_search backfill task aborted: {e}");
+                                break;
+                            }
+                        }
+                        tokio::select! {
+                            _ = hub_bf.shutdown.notified() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                        }
                     }
                 }
             });

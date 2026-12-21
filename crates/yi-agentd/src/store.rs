@@ -1,7 +1,7 @@
 //! SQLite persistence: session metadata, event log, usage records, queued messages.
 
 use anyhow::Result;
-use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ExternalMcpTier, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SessionInfo, SidebarOrder, SlashCommand, Usage, UserMessageSummary};
+use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ExternalMcpTier, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SearchMessageRole, SearchSessionScope, SessionInfo, SidebarOrder, SlashCommand, Usage, UserMessageSummary};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 #[cfg(test)]
 use serde_json::value::RawValue;
@@ -12,8 +12,220 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const KIND_BACKFILLED_META_KEY: &str = "events.kind_backfilled_v1";
+const USER_MSG_SEARCH_BACKFILLED_META_KEY: &str = "user_message_search.backfilled_v1";
 const SIDEBAR_ORDER_META_KEY: &str = "sidebar.order.v1";
 const READ_POOL_SIZE: usize = 2;
+const MAX_USER_SEARCH_BYTES: usize = 16 * 1024;
+const MAX_SEARCH_TOKENS: usize = 8;
+const SEARCH_FALLBACK_BATCH_SIZE: usize = 500;
+
+/// Tokenize a search query on whitespace into deduplicated lowercase terms (capped at 8).
+pub(crate) fn tokenize_search_query(q: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in q.split_whitespace() {
+        let tok = raw.to_lowercase();
+        if tok.is_empty() || out.contains(&tok) {
+            continue;
+        }
+        out.push(tok);
+        if out.len() >= MAX_SEARCH_TOKENS {
+            break;
+        }
+    }
+    out
+}
+
+/// True when SQLite's ASCII-only case-insensitive `LIKE` matches `tok` identically to full Unicode case folding
+/// (true for all ASCII text and caseless scripts such as CJK; false for cased non-ASCII letters like `ü`/`é`).
+fn token_is_sql_like_safe(tok: &str) -> bool {
+    tok.chars().all(|c| {
+        c.is_ascii()
+            || (c.to_uppercase().eq(std::iter::once(c)) && c.to_lowercase().eq(std::iter::once(c)))
+    })
+}
+
+fn escape_like_pattern(tok: &str) -> String {
+    format!(
+        "%{}%",
+        tok.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Strip leading `<tag ...>...</tag>` blocks for any tag in `allowed_tags` using exact tag pairing.
+fn strip_leading_tagged_blocks<'a>(mut s: &'a str, allowed_tags: &[&str]) -> &'a str {
+    loop {
+        let trimmed = s.trim_start();
+        let Some(after_lt) = trimmed.strip_prefix('<') else {
+            return trimmed;
+        };
+        let mut matched = None;
+        for &tag in allowed_tags {
+            if let Some(rest) = after_lt.strip_prefix(tag) {
+                if rest.starts_with('>') || rest.starts_with(char::is_whitespace) {
+                    matched = Some((tag, rest));
+                    break;
+                }
+            }
+        }
+        let Some((tag, rest)) = matched else {
+            return trimmed;
+        };
+        let mut in_quote = false;
+        let mut open_end = None;
+        for (idx, b) in rest.bytes().enumerate() {
+            if b == b'"' {
+                in_quote = !in_quote;
+            } else if b == b'>' && !in_quote {
+                open_end = Some(idx);
+                break;
+            }
+        }
+        let Some(gt_idx) = open_end else {
+            return trimmed;
+        };
+        let after_open = &rest[gt_idx + 1..];
+        let close_tag = format!("</{tag}>");
+        let Some(close_idx) = after_open.find(&close_tag) else {
+            return trimmed;
+        };
+        s = &after_open[close_idx + close_tag.len()..];
+    }
+}
+
+fn strip_trailing_session_naming(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_end();
+        let Some(without_close) = trimmed.strip_suffix("</yi-session-naming>") else {
+            return trimmed;
+        };
+        let Some(open_idx) = without_close.rfind("<yi-session-naming>") else {
+            return trimmed;
+        };
+        s = &without_close[..open_idx];
+    }
+}
+
+/// Strip all `<yi-context ...>\n...\n</yi-context>` and `<yi-context-N ...>\n...\n</yi-context-N>`
+/// blocks with exact tag-name pairing (mirroring `app/src/contextRefs.ts` without regex backreferences).
+fn strip_all_yi_context_blocks(s: &str) -> String {
+    if !s.contains("<yi-context") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel) = s[cursor..].find("<yi-context") {
+        let open_start = cursor + rel;
+        let after_prefix = open_start + "<yi-context".len();
+        let mut tag_end = after_prefix;
+        if bytes.get(tag_end) == Some(&b'-') {
+            let digit_start = tag_end + 1;
+            let mut d = digit_start;
+            while bytes.get(d).is_some_and(|b| b.is_ascii_digit()) {
+                d += 1;
+            }
+            if d > digit_start {
+                tag_end = d;
+            }
+        }
+        let tag_name = &s[open_start + 1..tag_end];
+        let mut parsed_block_end = None;
+        if bytes.get(tag_end).is_some_and(|b| *b == b' ' || *b == b'\t') {
+            let attr_start = tag_end + 1;
+            if let Some(gt_rel) = s[attr_start..].find(['>', '\n', '\r']) {
+                let gt_pos = attr_start + gt_rel;
+                if bytes[gt_pos] == b'>' && gt_pos > attr_start {
+                    let after_gt = gt_pos + 1;
+                    let body_start = if s[after_gt..].starts_with("\r\n") {
+                        Some(after_gt + 2)
+                    } else if s[after_gt..].starts_with('\n') {
+                        Some(after_gt + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(body_start) = body_start {
+                        let close_tag = format!("</{tag_name}>");
+                        let mut search_from = body_start;
+                        while let Some(close_rel) = s[search_from..].find(&close_tag) {
+                            let close_pos = search_from + close_rel;
+                            if close_pos > 0 && bytes[close_pos - 1] == b'\n' {
+                                parsed_block_end = Some(close_pos + close_tag.len());
+                                break;
+                            }
+                            search_from = close_pos + close_tag.len();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(block_end) = parsed_block_end {
+            out.push_str(&s[cursor..open_start]);
+            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                out.push('\n');
+            }
+            cursor = block_end;
+        } else {
+            out.push_str(&s[cursor..after_prefix]);
+            cursor = after_prefix;
+        }
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
+/// Clean a stored `UserMessage` for user-message content indexing and search.
+/// Excludes non-human origins (`bot-engine`, `collab`), synthetic `/compact` and auto-continue prompts,
+/// leading engine/handoff/naming wrappers, and all `<yi-context>` blocks.
+/// Returns `Some((clean_text, clean_text_lower))` when searchable user text remains.
+pub(crate) fn clean_user_message_for_search(text: &str, origin: Option<&str>) -> Option<(String, String)> {
+    const OWNER_SYNC_TAGS: &[&str] = &["notes", "soul-updated", "memories", "sops", "sops-updated"];
+    const SYSTEM_WRAPPER_TAGS: &[&str] = &[
+        "yi-account-handoff",
+        "yi-workspace-handoff",
+        "yi-side-context",
+        "yi-rewind-context",
+        "yi-session-naming",
+        "yi-collab-notify",
+    ];
+    if matches!(origin, Some("bot-engine") | Some("collab")) {
+        return None;
+    }
+    let mut s = text;
+    if origin == Some("bot-owner") {
+        s = strip_leading_tagged_blocks(s, OWNER_SYNC_TAGS);
+    }
+    s = strip_leading_tagged_blocks(s, SYSTEM_WRAPPER_TAGS);
+    s = strip_trailing_session_naming(s);
+    let stripped_ctx = strip_all_yi_context_blocks(s);
+    let s2 = strip_trailing_session_naming(strip_leading_tagged_blocks(&stripped_ctx, SYSTEM_WRAPPER_TAGS));
+    let trimmed = s2.trim();
+    if trimmed.is_empty()
+        || trimmed == "/compact"
+        || crate::hub::is_system_continue_prompt(trimmed)
+    {
+        return None;
+    }
+    let capped = truncate_utf8_bytes(trimmed, MAX_USER_SEARCH_BYTES).trim_end();
+    if capped.is_empty() {
+        return None;
+    }
+    let clean = capped.to_string();
+    let lower = clean.to_lowercase();
+    Some((clean, lower))
+}
 
 #[derive(serde::Deserialize)]
 struct KindOnly<'a> {
@@ -120,6 +332,8 @@ pub struct Store {
     read_rr: AtomicUsize,
     /// Set once every row in `events` has its `kind` column populated (avoids `body GLOB` fallback).
     kind_backfilled: AtomicBool,
+    /// Set once all legacy `user_message` events have been indexed into `user_message_search`.
+    user_msg_search_backfilled: AtomicBool,
 }
 
 impl Drop for Store {
@@ -187,6 +401,151 @@ impl Store {
     /// True if legacy rows in `events` still need their `kind` column populated in the background.
     pub fn needs_kind_backfill(&self) -> bool {
         !self.kind_backfilled.load(Ordering::Acquire)
+    }
+
+    /// True if legacy `user_message` rows still need indexing into `user_message_search`.
+    pub fn needs_user_search_backfill(&self) -> bool {
+        !self.user_msg_search_backfilled.load(Ordering::Acquire)
+    }
+
+    /// Backfill up to `batch_size` `user_message` rows from `events` into `user_message_search`.
+    /// Uses `WHERE EXISTS (SELECT 1 FROM events ...)` on write so concurrent `/clear`, `rewind`,
+    /// or `delete_session` can never be resurrected as zombie index entries.
+    pub fn backfill_user_message_search_batch(
+        &self,
+        cursor: &mut Option<(String, i64)>,
+        batch_size: usize,
+    ) -> Result<bool> {
+        if self.user_msg_search_backfilled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let batch_size = batch_size.max(1);
+        let kind_backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let rows: Vec<(String, i64, i64, String)> = self.with_read_conn(|c| {
+            if kind_backfilled {
+                // Drive from `sessions` via `CROSS JOIN` so SQLite probes the composite
+                // `events_session_kind_seq(session_id, kind, seq)` index instead of scanning the
+                // full `events` table (dominated by non-text tool/diff payloads).
+                if let Some((ref last_sid, last_seq)) = *cursor {
+                    let mut st = c.prepare(
+                        "SELECT e.session_id, e.seq, e.ts, e.body
+                         FROM sessions s
+                         CROSS JOIN events e ON e.session_id = s.id
+                         WHERE s.id >= ?1
+                           AND e.kind = 'user_message'
+                           AND (s.id > ?1 OR e.seq > ?2)
+                         ORDER BY s.id ASC, e.seq ASC
+                         LIMIT ?3",
+                    )?;
+                    let mapped = st.query_map(params![last_sid, last_seq, batch_size as i64], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?;
+                    Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+                } else {
+                    let mut st = c.prepare(
+                        "SELECT e.session_id, e.seq, e.ts, e.body
+                         FROM sessions s
+                         CROSS JOIN events e ON e.session_id = s.id
+                         WHERE e.kind = 'user_message'
+                         ORDER BY s.id ASC, e.seq ASC
+                         LIMIT ?1",
+                    )?;
+                    let mapped = st.query_map(params![batch_size as i64], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?;
+                    Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+                }
+            } else if let Some((ref last_sid, last_seq)) = *cursor {
+                let mut st = c.prepare(
+                    "SELECT session_id, seq, ts, body FROM events
+                     WHERE (session_id, seq) > (?1, ?2)
+                       AND (kind = 'user_message' OR (kind = '' AND json_extract(body, '$.kind') = 'user_message'))
+                     ORDER BY session_id ASC, seq ASC
+                     LIMIT ?3",
+                )?;
+                let mapped = st.query_map(params![last_sid, last_seq, batch_size as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+            } else {
+                let mut st = c.prepare(
+                    "SELECT session_id, seq, ts, body FROM events
+                     WHERE (kind = 'user_message' OR (kind = '' AND json_extract(body, '$.kind') = 'user_message'))
+                     ORDER BY session_id ASC, seq ASC
+                     LIMIT ?1",
+                )?;
+                let mapped = st.query_map(params![batch_size as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+            }
+        })?;
+
+        let fetched = rows.len();
+        if let Some((sid, seq, _, _)) = rows.last() {
+            *cursor = Some((sid.clone(), *seq));
+        }
+
+        if !rows.is_empty() {
+            let entries: Vec<(String, i64, i64, String, String)> = rows
+                .into_iter()
+                .filter_map(|(sid, seq, ts, body)| {
+                    let Ok(EventBody::UserMessage { text, origin, .. }) =
+                        serde_json::from_str::<EventBody>(&body)
+                    else {
+                        return None;
+                    };
+                    let (clean, lower) = clean_user_message_for_search(&text, origin.as_deref())?;
+                    Some((sid, seq, ts, clean, lower))
+                })
+                .collect();
+
+            if !entries.is_empty() {
+                let mut c = self.conn.lock().unwrap();
+                let tx = c.transaction()?;
+                {
+                    let mut st = tx.prepare(
+                        "INSERT OR REPLACE INTO user_message_search(session_id, seq, ts, text, text_lower)
+                         SELECT ?1, ?2, ?3, ?4, ?5
+                         WHERE EXISTS (
+                             SELECT 1 FROM events
+                             WHERE session_id = ?1 AND seq = ?2 AND (kind = 'user_message' OR kind = '')
+                         )",
+                    )?;
+                    for (sid, seq, ts, clean, lower) in &entries {
+                        st.execute(params![sid, seq, ts, clean, lower])?;
+                    }
+                }
+                tx.commit()?;
+            }
+        }
+
+        if fetched < batch_size {
+            self.meta_set(USER_MSG_SEARCH_BACKFILLED_META_KEY, "1")?;
+            self.user_msg_search_backfilled.store(true, Ordering::Release);
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Backfill up to `batch_size` rows in `events` whose `kind` is empty.
@@ -298,6 +657,14 @@ impl Store {
                  ts INTEGER NOT NULL,
                  kind TEXT NOT NULL DEFAULT '',
                  body TEXT NOT NULL,
+                 PRIMARY KEY (session_id, seq)
+             );
+             CREATE TABLE IF NOT EXISTS user_message_search (
+                 session_id TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 ts INTEGER NOT NULL,
+                 text TEXT NOT NULL,
+                 text_lower TEXT NOT NULL,
                  PRIMARY KEY (session_id, seq)
              );
              CREATE TABLE IF NOT EXISTS usage_log (
@@ -643,6 +1010,41 @@ impl Store {
                 false
             }
         };
+        let already_user_search_backfilled = conn
+            .query_row(
+                "SELECT value FROM daemon_meta WHERE key = ?1",
+                [USER_MSG_SEARCH_BACKFILLED_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            == Some("1");
+        let user_msg_search_backfilled = if already_user_search_backfilled {
+            true
+        } else {
+            let has_user_events: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM events
+                         WHERE kind = 'user_message'
+                            OR (kind = '' AND json_extract(body, '$.kind') = 'user_message')
+                         LIMIT 1
+                     )",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(1)
+                != 0;
+            if !has_user_events {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO daemon_meta(key, value) VALUES (?1, '1')",
+                    [USER_MSG_SEARCH_BACKFILLED_META_KEY],
+                );
+                true
+            } else {
+                false
+            }
+        };
         let mut read_pool = Vec::new();
         if let Some(path) = read_path {
             for _ in 0..READ_POOL_SIZE {
@@ -656,6 +1058,7 @@ impl Store {
             read_pool,
             read_rr: AtomicUsize::new(0),
             kind_backfilled: AtomicBool::new(kind_backfilled),
+            user_msg_search_backfilled: AtomicBool::new(user_msg_search_backfilled),
         })
     }
 
@@ -776,56 +1179,541 @@ impl Store {
         self.meta_set(SIDEBAR_ORDER_META_KEY, &json)
     }
 
-    /// Find user messages and assistant replies containing q (case-insensitive), newest first
+    /// Find user messages and assistant replies containing all whitespace-separated query terms
+    /// (case-insensitive), newest first.
     pub fn search(&self, q: &str, limit: usize) -> Result<Vec<(String, i64, i64, EventBody)>> {
+        self.search_messages(q, SearchMessageRole::All, limit)
+    }
+
+    /// Find messages matching all whitespace-separated query terms (Unicode case-insensitive),
+    /// newest first. Both user and assistant legs share the same top-level session filter
+    /// (`parentId` empty/null) so `All == User ∪ Assistant`.
+    pub fn search_messages(
+        &self,
+        q: &str,
+        role: SearchMessageRole,
+        limit: usize,
+    ) -> Result<Vec<(String, i64, i64, EventBody)>> {
         if limit == 0 {
             return Ok(vec![]);
         }
-        let pat = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        let sql_limit = limit.saturating_mul(2).max(limit.saturating_add(16)) as i64;
-        let backfilled = self.kind_backfilled.load(Ordering::Acquire);
-        let raw_rows: Vec<(String, i64, i64, String)> = self.with_read_conn(|c| {
-            let sql = if backfilled {
-                "SELECT e.session_id, e.seq, e.ts, e.body
-                 FROM events e
-                 JOIN sessions s ON s.id = e.session_id
-                 WHERE (json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
-                   AND e.kind IN ('user_message', 'assistant_text')
-                   AND json_extract(e.body, '$.text') LIKE ?1 ESCAPE '\\'
-                 ORDER BY e.ts DESC LIMIT ?2"
-            } else {
-                "SELECT e.session_id, e.seq, e.ts, e.body
-                 FROM events e
-                 JOIN sessions s ON s.id = e.session_id
-                 WHERE (json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
-                   AND (e.kind IN ('user_message', 'assistant_text')
-                        OR (e.kind = '' AND json_extract(e.body, '$.kind') IN ('user_message', 'assistant_text')))
-                   AND json_extract(e.body, '$.text') LIKE ?1 ESCAPE '\\'
-                 ORDER BY e.ts DESC LIMIT ?2"
-            };
-            let mut st = c.prepare(sql)?;
-            let rows = st.query_map(params![pat, sql_limit], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+        let tokens = tokenize_search_query(q);
+        if tokens.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut out = Vec::new();
+        if matches!(role, SearchMessageRole::User | SearchMessageRole::All) {
+            out.extend(self.search_user_messages_leg(&tokens, limit)?);
+        }
+        if matches!(role, SearchMessageRole::Assistant | SearchMessageRole::All) {
+            out.extend(self.search_assistant_messages_leg(&tokens, limit)?);
+        }
+        if role == SearchMessageRole::All {
+            out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+            out.truncate(limit);
+        }
+        Ok(out)
+    }
+
+    fn search_user_messages_leg(
+        &self,
+        tokens: &[String],
+        limit: usize,
+    ) -> Result<Vec<(String, i64, i64, EventBody)>> {
+        if self.user_msg_search_backfilled.load(Ordering::Acquire) {
+            let rows: Vec<(String, i64, i64, String)> = self.with_read_conn(|c| {
+                let mut sql = String::from(
+                    "SELECT u.session_id, u.seq, u.ts, u.text
+                     FROM user_message_search u
+                     JOIN sessions s ON s.id = u.session_id
+                     WHERE (json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')",
+                );
+                let mut param_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(tokens.len() + 1);
+                for (i, tok) in tokens.iter().enumerate() {
+                    let _ = write!(sql, " AND INSTR(u.text_lower, ?{}) > 0", i + 1);
+                    param_vals.push(rusqlite::types::Value::Text(tok.clone()));
+                }
+                let limit_idx = tokens.len() + 1;
+                let _ = write!(sql, " ORDER BY u.ts DESC, u.seq DESC LIMIT ?{limit_idx}");
+                param_vals.push(rusqlite::types::Value::Integer(limit as i64));
+                let mut st = c.prepare(&sql)?;
+                let mapped = st.query_map(rusqlite::params_from_iter(param_vals.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
             })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
-        let ql = q.to_lowercase();
-        let mut out = vec![];
-        for (sid, seq, ts, body) in raw_rows {
-            let Ok(b) = serde_json::from_str::<EventBody>(&body) else { continue };
-            // LIKE matches the raw JSON and may hit escape sequences or field names, so confirm against the text again
-            let text = match &b {
-                EventBody::UserMessage { text, .. } | EventBody::AssistantText { text, .. } => text,
-                _ => continue,
-            };
-            if !text.to_lowercase().contains(&ql) {
-                continue;
+            return Ok(rows
+                .into_iter()
+                .map(|(sid, seq, ts, text)| {
+                    (
+                        sid,
+                        seq,
+                        ts,
+                        EventBody::UserMessage {
+                            text,
+                            images: vec![],
+                            origin: None,
+                        },
+                    )
+                })
+                .collect());
+        }
+
+        // Transitional fallback while legacy `user_message_search` background backfill is running.
+        self.search_user_messages_leg_fallback(tokens, limit, SEARCH_FALLBACK_BATCH_SIZE)
+    }
+
+    fn search_user_messages_leg_fallback(
+        &self,
+        tokens: &[String],
+        limit: usize,
+        max_batch_size: usize,
+    ) -> Result<Vec<(String, i64, i64, EventBody)>> {
+        let kind_backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let safe_pats: Vec<String> = tokens
+            .iter()
+            .filter(|t| token_is_sql_like_safe(t))
+            .map(|t| escape_like_pattern(t))
+            .collect();
+        let has_unsafe = safe_pats.len() < tokens.len();
+        let max_batch = max_batch_size.max(1);
+        let batch_size = if has_unsafe {
+            max_batch
+        } else {
+            limit.saturating_mul(2).clamp(1, max_batch)
+        };
+
+        let mut out = Vec::new();
+        let mut cursor: Option<(i64, i64, String)> = None;
+        loop {
+            let batch: Vec<(String, i64, i64, String)> = self.with_read_conn(|c| {
+                let (from_clause, kind_clause) = if kind_backfilled {
+                    (
+                        "FROM sessions s CROSS JOIN events e ON e.session_id = s.id",
+                        "e.kind = 'user_message'",
+                    )
+                } else {
+                    (
+                        "FROM events e JOIN sessions s ON s.id = e.session_id",
+                        "(e.kind = 'user_message' OR (e.kind = '' AND json_extract(e.body, '$.kind') = 'user_message'))",
+                    )
+                };
+                let mut sql = format!(
+                    "SELECT e.session_id, e.seq, e.ts, e.body
+                     {from_clause}
+                     WHERE (json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
+                       AND {kind_clause}"
+                );
+                let mut param_vals: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(safe_pats.len() + 4);
+                for pat in &safe_pats {
+                    let idx = param_vals.len() + 1;
+                    let _ = write!(
+                        sql,
+                        " AND json_extract(e.body, '$.text') LIKE ?{idx} ESCAPE '\\'"
+                    );
+                    param_vals.push(rusqlite::types::Value::Text(pat.clone()));
+                }
+                if let Some((cur_ts, cur_seq, ref cur_sid)) = cursor {
+                    let p_ts = param_vals.len() + 1;
+                    let p_seq = param_vals.len() + 2;
+                    let p_sid = param_vals.len() + 3;
+                    let _ = write!(
+                        sql,
+                        " AND (e.ts, e.seq, e.session_id) < (?{p_ts}, ?{p_seq}, ?{p_sid})"
+                    );
+                    param_vals.push(rusqlite::types::Value::Integer(cur_ts));
+                    param_vals.push(rusqlite::types::Value::Integer(cur_seq));
+                    param_vals.push(rusqlite::types::Value::Text(cur_sid.clone()));
+                }
+                let lim_idx = param_vals.len() + 1;
+                let _ = write!(
+                    sql,
+                    " ORDER BY e.ts DESC, e.seq DESC, e.session_id DESC LIMIT ?{lim_idx}"
+                );
+                param_vals.push(rusqlite::types::Value::Integer(batch_size as i64));
+                let mut st = c.prepare(&sql)?;
+                let mapped = st.query_map(rusqlite::params_from_iter(param_vals.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+
+            let fetched = batch.len();
+            if let Some((sid, seq, ts, _)) = batch.last() {
+                cursor = Some((*ts, *seq, sid.clone()));
             }
-            out.push((sid, seq, ts, b));
-            if out.len() >= limit {
+            for (sid, seq, ts, body) in batch {
+                let Ok(EventBody::UserMessage { text, origin, .. }) =
+                    serde_json::from_str::<EventBody>(&body)
+                else {
+                    continue;
+                };
+                let Some((clean, lower)) = clean_user_message_for_search(&text, origin.as_deref())
+                else {
+                    continue;
+                };
+                if !tokens.iter().all(|tok| lower.contains(tok)) {
+                    continue;
+                }
+                out.push((
+                    sid,
+                    seq,
+                    ts,
+                    EventBody::UserMessage {
+                        text: clean,
+                        images: vec![],
+                        origin: None,
+                    },
+                ));
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+            if fetched < batch_size {
                 break;
             }
         }
+        Ok(out)
+    }
+
+    fn search_assistant_messages_leg(
+        &self,
+        tokens: &[String],
+        limit: usize,
+    ) -> Result<Vec<(String, i64, i64, EventBody)>> {
+        self.search_assistant_messages_leg_batched(tokens, limit, SEARCH_FALLBACK_BATCH_SIZE)
+    }
+
+    fn search_assistant_messages_leg_batched(
+        &self,
+        tokens: &[String],
+        limit: usize,
+        max_batch_size: usize,
+    ) -> Result<Vec<(String, i64, i64, EventBody)>> {
+        let kind_backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let safe_pats: Vec<String> = tokens
+            .iter()
+            .filter(|t| token_is_sql_like_safe(t))
+            .map(|t| escape_like_pattern(t))
+            .collect();
+        let has_unsafe = safe_pats.len() < tokens.len();
+        let max_batch = max_batch_size.max(1);
+        // Fetch bounded batches ordered by `(e.ts, e.seq, e.session_id) DESC` and release the
+        // read connection between pages so non-ASCII Unicode queries never load the entire
+        // `events` table into memory or pin the read pool.
+        let batch_size = if has_unsafe {
+            max_batch
+        } else {
+            limit.saturating_mul(2).clamp(1, max_batch)
+        };
+
+        let mut out = Vec::new();
+        let mut cursor: Option<(i64, i64, String)> = None;
+        loop {
+            let batch: Vec<(String, i64, i64, String)> = self.with_read_conn(|c| {
+                let (from_clause, kind_clause) = if kind_backfilled {
+                    (
+                        "FROM sessions s CROSS JOIN events e ON e.session_id = s.id",
+                        "e.kind = 'assistant_text'",
+                    )
+                } else {
+                    (
+                        "FROM events e JOIN sessions s ON s.id = e.session_id",
+                        "(e.kind = 'assistant_text' OR (e.kind = '' AND json_extract(e.body, '$.kind') = 'assistant_text'))",
+                    )
+                };
+                let mut sql = format!(
+                    "SELECT e.session_id, e.seq, e.ts, e.body
+                     {from_clause}
+                     WHERE (json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
+                       AND {kind_clause}"
+                );
+                let mut param_vals: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(safe_pats.len() + 4);
+                for pat in &safe_pats {
+                    let idx = param_vals.len() + 1;
+                    let _ = write!(
+                        sql,
+                        " AND json_extract(e.body, '$.text') LIKE ?{idx} ESCAPE '\\'"
+                    );
+                    param_vals.push(rusqlite::types::Value::Text(pat.clone()));
+                }
+                if let Some((cur_ts, cur_seq, ref cur_sid)) = cursor {
+                    let p_ts = param_vals.len() + 1;
+                    let p_seq = param_vals.len() + 2;
+                    let p_sid = param_vals.len() + 3;
+                    let _ = write!(
+                        sql,
+                        " AND (e.ts, e.seq, e.session_id) < (?{p_ts}, ?{p_seq}, ?{p_sid})"
+                    );
+                    param_vals.push(rusqlite::types::Value::Integer(cur_ts));
+                    param_vals.push(rusqlite::types::Value::Integer(cur_seq));
+                    param_vals.push(rusqlite::types::Value::Text(cur_sid.clone()));
+                }
+                let lim_idx = param_vals.len() + 1;
+                let _ = write!(
+                    sql,
+                    " ORDER BY e.ts DESC, e.seq DESC, e.session_id DESC LIMIT ?{lim_idx}"
+                );
+                param_vals.push(rusqlite::types::Value::Integer(batch_size as i64));
+                let mut st = c.prepare(&sql)?;
+                let mapped = st.query_map(rusqlite::params_from_iter(param_vals.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+
+            let fetched = batch.len();
+            if let Some((sid, seq, ts, _)) = batch.last() {
+                cursor = Some((*ts, *seq, sid.clone()));
+            }
+            for (sid, seq, ts, body) in batch {
+                let Ok(b) = serde_json::from_str::<EventBody>(&body) else {
+                    continue;
+                };
+                let EventBody::AssistantText { ref text, .. } = b else {
+                    continue;
+                };
+                let lower = text.to_lowercase();
+                if !tokens.iter().all(|tok| lower.contains(tok)) {
+                    continue;
+                }
+                out.push((sid, seq, ts, b));
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+            if fetched < batch_size {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Search distinct sessions whose cleaned user messages match all whitespace-separated query terms
+    /// within a single user message (Unicode case-insensitive), returning the latest matching message
+    /// `(session_id, seq, ts, clean_text, match_count)` per session sorted by `(ts DESC, seq DESC)`.
+    pub fn search_user_message_sessions(
+        &self,
+        q: &str,
+        scope: SearchSessionScope,
+        limit: usize,
+    ) -> Result<Vec<(String, i64, i64, String, u32)>> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+        let tokens = tokenize_search_query(q);
+        if tokens.is_empty() {
+            return Ok(vec![]);
+        }
+        let scope_sql = match scope {
+            SearchSessionScope::Host => {
+                "(json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
+                 AND (json_extract(s.info, '$.workspaceDir') IS NULL OR json_extract(s.info, '$.workspaceDir') = '')
+                 AND json_extract(s.info, '$.bot') IS NULL
+                 AND COALESCE(json_extract(s.info, '$.sideChat'), 0) = 0"
+            }
+            SearchSessionScope::All => {
+                "(json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
+                 AND (json_extract(s.info, '$.workspaceDir') IS NULL OR json_extract(s.info, '$.workspaceDir') = '')
+                 AND COALESCE(json_extract(s.info, '$.sideChat'), 0) = 0
+                 AND COALESCE(json_extract(s.info, '$.bot.role'), '') != 'task'"
+            }
+        };
+
+        if self.user_msg_search_backfilled.load(Ordering::Acquire) {
+            return self.with_read_conn(|c| {
+                let mut sql = format!(
+                    "WITH matched AS (
+                         SELECT
+                             u.session_id,
+                             u.seq,
+                             u.ts,
+                             u.text,
+                             ROW_NUMBER() OVER (PARTITION BY u.session_id ORDER BY u.ts DESC, u.seq DESC) AS rn,
+                             COUNT(*) OVER (PARTITION BY u.session_id) AS match_count
+                         FROM user_message_search u
+                         JOIN sessions s ON s.id = u.session_id
+                         WHERE {scope_sql}"
+                );
+                let mut param_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(tokens.len() + 1);
+                for (i, tok) in tokens.iter().enumerate() {
+                    let _ = write!(sql, " AND INSTR(u.text_lower, ?{}) > 0", i + 1);
+                    param_vals.push(rusqlite::types::Value::Text(tok.clone()));
+                }
+                let limit_idx = tokens.len() + 1;
+                let _ = write!(
+                    sql,
+                    " )
+                     SELECT session_id, seq, ts, text, match_count
+                     FROM matched
+                     WHERE rn = 1
+                     ORDER BY ts DESC, seq DESC
+                     LIMIT ?{limit_idx}"
+                );
+                param_vals.push(rusqlite::types::Value::Integer(limit as i64));
+                let mut st = c.prepare(&sql)?;
+                let rows = st.query_map(rusqlite::params_from_iter(param_vals.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?.max(1) as u32,
+                    ))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            });
+        }
+
+        // Transitional fallback while legacy `user_message_search` background backfill is running.
+        self.search_user_message_sessions_fallback(
+            &tokens,
+            scope_sql,
+            limit,
+            SEARCH_FALLBACK_BATCH_SIZE,
+        )
+    }
+
+    fn search_user_message_sessions_fallback(
+        &self,
+        tokens: &[String],
+        scope_sql: &str,
+        limit: usize,
+        batch_size: usize,
+    ) -> Result<Vec<(String, i64, i64, String, u32)>> {
+        let kind_backfilled = self.kind_backfilled.load(Ordering::Acquire);
+        let safe_pats: Vec<String> = tokens
+            .iter()
+            .filter(|t| token_is_sql_like_safe(t))
+            .map(|t| escape_like_pattern(t))
+            .collect();
+        let batch_size = batch_size.max(1);
+
+        // Stream in bounded `(session_id, seq)` batches so we never buffer the entire `events`
+        // table in memory; only the compact per-session aggregate (`by_session`) is retained.
+        let mut by_session: HashMap<String, (i64, i64, String, u32)> = HashMap::new();
+        let mut cursor: Option<(String, i64)> = None;
+        loop {
+            let batch: Vec<(String, i64, i64, String)> = self.with_read_conn(|c| {
+                let mut param_vals: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(safe_pats.len() + 3);
+                let mut sql = if kind_backfilled {
+                    format!(
+                        "SELECT e.session_id, e.seq, e.ts, e.body
+                         FROM sessions s
+                         CROSS JOIN events e ON e.session_id = s.id
+                         WHERE {scope_sql}
+                           AND e.kind = 'user_message'"
+                    )
+                } else {
+                    format!(
+                        "SELECT e.session_id, e.seq, e.ts, e.body
+                         FROM events e
+                         JOIN sessions s ON s.id = e.session_id
+                         WHERE {scope_sql}
+                           AND (e.kind = 'user_message' OR (e.kind = '' AND json_extract(e.body, '$.kind') = 'user_message'))"
+                    )
+                };
+                if let Some((ref cur_sid, cur_seq)) = cursor {
+                    let p_sid = param_vals.len() + 1;
+                    let p_seq = param_vals.len() + 2;
+                    if kind_backfilled {
+                        let _ = write!(
+                            sql,
+                            " AND s.id >= ?{p_sid} AND (s.id > ?{p_sid} OR e.seq > ?{p_seq})"
+                        );
+                    } else {
+                        let _ = write!(sql, " AND (e.session_id, e.seq) > (?{p_sid}, ?{p_seq})");
+                    }
+                    param_vals.push(rusqlite::types::Value::Text(cur_sid.clone()));
+                    param_vals.push(rusqlite::types::Value::Integer(cur_seq));
+                }
+                for pat in &safe_pats {
+                    let idx = param_vals.len() + 1;
+                    let _ = write!(
+                        sql,
+                        " AND json_extract(e.body, '$.text') LIKE ?{idx} ESCAPE '\\'"
+                    );
+                    param_vals.push(rusqlite::types::Value::Text(pat.clone()));
+                }
+                let lim_idx = param_vals.len() + 1;
+                if kind_backfilled {
+                    let _ = write!(sql, " ORDER BY s.id ASC, e.seq ASC LIMIT ?{lim_idx}");
+                } else {
+                    let _ = write!(
+                        sql,
+                        " ORDER BY e.session_id ASC, e.seq ASC LIMIT ?{lim_idx}"
+                    );
+                }
+                param_vals.push(rusqlite::types::Value::Integer(batch_size as i64));
+                let mut st = c.prepare(&sql)?;
+                let rows = st.query_map(rusqlite::params_from_iter(param_vals.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+
+            let fetched = batch.len();
+            if let Some((sid, seq, _, _)) = batch.last() {
+                cursor = Some((sid.clone(), *seq));
+            }
+            for (sid, seq, ts, body) in batch {
+                let Ok(EventBody::UserMessage { text, origin, .. }) =
+                    serde_json::from_str::<EventBody>(&body)
+                else {
+                    continue;
+                };
+                let Some((clean, lower)) = clean_user_message_for_search(&text, origin.as_deref())
+                else {
+                    continue;
+                };
+                if !tokens.iter().all(|tok| lower.contains(tok)) {
+                    continue;
+                }
+                by_session
+                    .entry(sid)
+                    .and_modify(|entry| {
+                        entry.3 = entry.3.saturating_add(1);
+                        if (ts, seq) > (entry.1, entry.0) {
+                            entry.0 = seq;
+                            entry.1 = ts;
+                            entry.2 = clean.clone();
+                        }
+                    })
+                    .or_insert((seq, ts, clean, 1));
+            }
+            if fetched < batch_size {
+                break;
+            }
+        }
+        let mut out: Vec<(String, i64, i64, String, u32)> = by_session
+            .into_iter()
+            .map(|(sid, (seq, ts, text, count))| (sid, seq, ts, text, count))
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+        out.truncate(limit);
         Ok(out)
     }
 
@@ -945,21 +1833,24 @@ impl Store {
     }
 
     pub fn delete_session(&self, id: &str) -> Result<()> {
-        let c = self.conn.lock().unwrap();
-        c.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
-        c.execute("DELETE FROM events WHERE session_id = ?1", params![id])?;
-        c.execute("DELETE FROM queues WHERE session_id = ?1", params![id])?;
-        c.execute(
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM events WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM user_message_search WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM queues WHERE session_id = ?1", params![id])?;
+        tx.execute(
             "DELETE FROM session_read_grants WHERE caller = ?1 OR target = ?1",
             params![id],
         )?;
-        c.execute("DELETE FROM review_dispositions WHERE session_id = ?1", params![id])?;
-        c.execute("DELETE FROM review_submitted_findings WHERE session_id = ?1", params![id])?;
-        c.execute("DELETE FROM console_pending_confirms WHERE session_id = ?1", params![id])?;
-        c.execute(
+        tx.execute("DELETE FROM review_dispositions WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM review_submitted_findings WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM console_pending_confirms WHERE session_id = ?1", params![id])?;
+        tx.execute(
             "DELETE FROM external_principal_resources WHERE resource_kind = 'session' AND resource_id = ?1",
             params![id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1195,21 +2086,30 @@ impl Store {
 
     /// Delete all of a session's events (/clear); the session itself and its external principal ownership are kept.
     pub fn delete_events(&self, id: &str) -> Result<()> {
-        let c = self.conn.lock().unwrap();
-        c.execute("DELETE FROM events WHERE session_id = ?1", params![id])?;
-        c.execute("DELETE FROM review_dispositions WHERE session_id = ?1", params![id])?;
-        c.execute("DELETE FROM review_submitted_findings WHERE session_id = ?1", params![id])?;
-        c.execute("DELETE FROM console_pending_confirms WHERE session_id = ?1", params![id])?;
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM events WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM user_message_search WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM review_dispositions WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM review_submitted_findings WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM console_pending_confirms WHERE session_id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Delete events from `from_seq` (inclusive) onward for `session.rewind`.
     pub fn truncate_events_from(&self, id: &str, from_seq: i64) -> Result<usize> {
-        let c = self.conn.lock().unwrap();
-        let n = c.execute(
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let n = tx.execute(
             "DELETE FROM events WHERE session_id = ?1 AND seq >= ?2",
             params![id, from_seq],
         )?;
+        tx.execute(
+            "DELETE FROM user_message_search WHERE session_id = ?1 AND seq >= ?2",
+            params![id, from_seq],
+        )?;
+        tx.commit()?;
         Ok(n)
     }
 
@@ -1883,11 +2783,31 @@ impl Store {
     pub fn append_event(&self, session_id: &str, ev: &Event) -> Result<()> {
         let kind = ev.body.kind_str();
         let body_json = serde_json::to_string(&ev.body)?;
-        let c = self.conn.lock().unwrap();
-        c.execute(
+        let search_entry = match &ev.body {
+            EventBody::UserMessage { text, origin, .. } => {
+                clean_user_message_for_search(text, origin.as_deref())
+            }
+            _ => None,
+        };
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO events(session_id, seq, ts, kind, body) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![session_id, ev.seq, ev.ts, kind, body_json],
         )?;
+        if let Some((clean, lower)) = search_entry {
+            tx.execute(
+                "INSERT OR REPLACE INTO user_message_search(session_id, seq, ts, text, text_lower)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![session_id, ev.seq, ev.ts, clean, lower],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM user_message_search WHERE session_id = ?1 AND seq = ?2",
+                params![session_id, ev.seq],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2702,8 +3622,15 @@ impl Store {
             return Ok(0);
         }
         let mut event_rows = Vec::with_capacity(bodies.len());
+        let mut search_rows = Vec::new();
         for (i, body) in bodies.iter().enumerate() {
-            event_rows.push(((i as i64) + 1, body.kind_str(), serde_json::to_string(body)?));
+            let seq = (i as i64) + 1;
+            event_rows.push((seq, body.kind_str(), serde_json::to_string(body)?));
+            if let EventBody::UserMessage { text, origin, .. } = body {
+                if let Some((clean, lower)) = clean_user_message_for_search(text, origin.as_deref()) {
+                    search_rows.push((seq, clean, lower));
+                }
+            }
         }
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
@@ -2717,6 +3644,15 @@ impl Store {
                 last_seq = *seq;
             }
         }
+        if !search_rows.is_empty() {
+            let mut st = tx.prepare(
+                "INSERT OR REPLACE INTO user_message_search(session_id, seq, ts, text, text_lower)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (seq, clean, lower) in &search_rows {
+                st.execute(params![session_id, seq, ts, clean, lower])?;
+            }
+        }
         tx.commit()?;
         Ok(last_seq)
     }
@@ -2726,8 +3662,15 @@ impl Store {
     pub fn save_session_with_events(&self, info: &SessionInfo, bodies: &[EventBody], ts: i64) -> Result<i64> {
         let info_json = serde_json::to_string(info)?;
         let mut event_rows = Vec::with_capacity(bodies.len());
+        let mut search_rows = Vec::new();
         for (i, body) in bodies.iter().enumerate() {
-            event_rows.push(((i as i64) + 1, body.kind_str(), serde_json::to_string(body)?));
+            let seq = (i as i64) + 1;
+            event_rows.push((seq, body.kind_str(), serde_json::to_string(body)?));
+            if let EventBody::UserMessage { text, origin, .. } = body {
+                if let Some((clean, lower)) = clean_user_message_for_search(text, origin.as_deref()) {
+                    search_rows.push((seq, clean, lower));
+                }
+            }
         }
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
@@ -2744,6 +3687,15 @@ impl Store {
             for (seq, kind, json) in &event_rows {
                 st.execute(params![info.id, seq, ts, kind, json])?;
                 last_seq = *seq;
+            }
+        }
+        if !search_rows.is_empty() {
+            let mut st = tx.prepare(
+                "INSERT OR REPLACE INTO user_message_search(session_id, seq, ts, text, text_lower)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (seq, clean, lower) in &search_rows {
+                st.execute(params![info.id, seq, ts, clean, lower])?;
             }
         }
         tx.commit()?;
@@ -3830,5 +4782,336 @@ mod tests {
         // Invalidation clears cache
         store.delete_tool_commands("acme-agent").unwrap();
         assert!(store.load_tool_commands("acme-agent").unwrap().is_empty());
+    }
+
+    #[test]
+    fn clean_user_message_strips_wrappers_contexts_and_system_origins() {
+        // Non-human origins are excluded
+        assert!(clean_user_message_for_search("Worker task done", Some("collab")).is_none());
+        assert!(clean_user_message_for_search("<event>ping</event>", Some("bot-engine")).is_none());
+        // Synthetic /compact and auto-continue prompts are excluded
+        assert!(clean_user_message_for_search("  /compact  ", None).is_none());
+        assert!(clean_user_message_for_search(
+            "Your usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.",
+            None
+        )
+        .is_none());
+
+        // bot-owner strips leading sync blocks and keeps real user text
+        let owner_msg = "<notes count=\"1\">secret note</notes>\n<memories>mem</memories>\n请帮我排查 nginx 超时";
+        let (clean, lower) = clean_user_message_for_search(owner_msg, Some("bot-owner")).unwrap();
+        assert_eq!(clean, "请帮我排查 nginx 超时");
+        assert_eq!(lower, "请帮我排查 nginx 超时");
+
+        // All <yi-context> and numbered <yi-context-2> blocks (including paste/quote/diff) are stripped,
+        // even when body contains a literal `</yi-context>` line.
+        let with_ctx = concat!(
+            "<yi-session-naming>name it</yi-session-naming>\n",
+            "排查线上 502 错误\n\n",
+            "<yi-context kind=\"diff\" path=\"src/main.rs\" lines=\"1-5\">\n```diff\n+nginx_diff_noise\n```\n</yi-context>\n\n",
+            "<yi-context-2 kind=\"paste\" path=\"pasted\">\nPasted text (20 lines)\nliteral </yi-context> inside\nnginx_paste_noise\n</yi-context-2>\n",
+            "<yi-session-naming>trailing</yi-session-naming>"
+        );
+        let (clean2, _) = clean_user_message_for_search(with_ctx, None).unwrap();
+        assert_eq!(clean2, "排查线上 502 错误");
+
+        // Context-only message with no user prose yields None
+        let only_ctx = "<yi-context kind=\"quote\" path=\"a.ts\">\nquoted text\n</yi-context>";
+        assert!(clean_user_message_for_search(only_ctx, None).is_none());
+
+        // Plain prose mentioning literal `<yi-context>` without attrs/newline stays intact
+        let literal = "fix <yi-context parser bug";
+        let (clean3, _) = clean_user_message_for_search(literal, None).unwrap();
+        assert_eq!(clean3, literal);
+
+        // Collab notify tag without origin is still stripped
+        let collab_raw = "<yi-collab-notify runId=\"r1\" taskId=\"t1\">\nWorker task completed\n</yi-collab-notify>";
+        assert!(clean_user_message_for_search(collab_raw, None).is_none());
+    }
+
+    #[test]
+    fn search_user_message_sessions_scopes_unicode_multiterm_and_mutations() {
+        let s = Store::open_memory().unwrap();
+
+        let mut host_a = info("host-a");
+        host_a.title = "Gateway issue".into();
+        let mut host_b = info("host-b");
+        host_b.title = "Old gateway".into();
+        let mut ws_term = info("ws-term");
+        ws_term.workspace_dir = Some("/repo".into());
+        let mut side = info("side-1");
+        side.parent_id = Some("host-a".into());
+        side.side_chat = true;
+        let mut bot_main = info("bot-main");
+        bot_main.bot = Some(yi_proto::BotLink {
+            bot_id: "b1".into(),
+            bot_name: "OpsBot".into(),
+            role: "bot".into(),
+            task_id: None,
+            client_id: String::new(),
+        });
+        let mut bot_task = info("bot-task");
+        bot_task.bot = Some(yi_proto::BotLink {
+            bot_id: "b1".into(),
+            bot_name: "OpsBot".into(),
+            role: "task".into(),
+            task_id: Some("t1".into()),
+            client_id: String::new(),
+        });
+        for si in [&host_a, &host_b, &ws_term, &side, &bot_main, &bot_task] {
+            s.save_session(si).unwrap();
+        }
+
+        // host-a: 2 matching messages (seq 1 and seq 3), plus an excluded context-only match (seq 2)
+        s.append_event("host-a", &Event { seq: 1, ts: 100, body: EventBody::UserMessage { text: "检查 nginx 超时 Übung".into(), images: vec![], origin: None } }).unwrap();
+        s.append_event("host-a", &Event { seq: 2, ts: 200, body: EventBody::UserMessage { text: "unrelated\n<yi-context kind=\"paste\" path=\"p\">\nnginx 超时 Übung\n</yi-context>".into(), images: vec![], origin: None } }).unwrap();
+        s.append_event("host-a", &Event { seq: 3, ts: 300, body: EventBody::UserMessage { text: "再次排查 NGINX 超时 übung 情况".into(), images: vec![], origin: None } }).unwrap();
+        // host-b: older single match
+        s.append_event("host-b", &Event { seq: 1, ts: 150, body: EventBody::UserMessage { text: "nginx 超时 übung".into(), images: vec![], origin: None } }).unwrap();
+        // Excluded from host scope (and task/side/workspaceDir excluded from all scope too)
+        s.append_event("ws-term", &Event { seq: 1, ts: 500, body: EventBody::UserMessage { text: "nginx 超时 übung".into(), images: vec![], origin: None } }).unwrap();
+        s.append_event("side-1", &Event { seq: 1, ts: 500, body: EventBody::UserMessage { text: "nginx 超时 übung".into(), images: vec![], origin: None } }).unwrap();
+        s.append_event("bot-main", &Event { seq: 1, ts: 400, body: EventBody::UserMessage { text: "nginx 超时 übung".into(), images: vec![], origin: None } }).unwrap();
+        s.append_event("bot-task", &Event { seq: 1, ts: 450, body: EventBody::UserMessage { text: "nginx 超时 übung".into(), images: vec![], origin: None } }).unwrap();
+
+        // Scope::Host returns only host-a (latest seq 3, match_count 2) and host-b (seq 1, match_count 1)
+        let host_hits = s.search_user_message_sessions("nginx 超时 ÜBUNG", SearchSessionScope::Host, 10).unwrap();
+        assert_eq!(host_hits.len(), 2);
+        assert_eq!((host_hits[0].0.as_str(), host_hits[0].1, host_hits[0].4), ("host-a", 3, 2));
+        assert_eq!((host_hits[1].0.as_str(), host_hits[1].1, host_hits[1].4), ("host-b", 1, 1));
+
+        // Scope::All includes bot-main (newest ts 400), excludes bot-task, ws-term, side-1
+        let all_hits = s.search_user_message_sessions("nginx 超时 übung", SearchSessionScope::All, 10).unwrap();
+        let all_ids: Vec<&str> = all_hits.iter().map(|h| h.0.as_str()).collect();
+        assert_eq!(all_ids, vec!["bot-main", "host-a", "host-b"]);
+
+        // Rewind truncates seq >= 3 on host-a -> latest becomes seq 1 with match_count 1
+        s.truncate_events_from("host-a", 3).unwrap();
+        let after_rw = s.search_user_message_sessions("nginx 超时 übung", SearchSessionScope::Host, 10).unwrap();
+        assert_eq!((after_rw[0].0.as_str(), after_rw[0].1, after_rw[0].4), ("host-b", 1, 1));
+        assert_eq!((after_rw[1].0.as_str(), after_rw[1].1, after_rw[1].4), ("host-a", 1, 1));
+
+        // /clear deletes all indexed messages for host-a
+        s.delete_events("host-a").unwrap();
+        let after_clear = s.search_user_message_sessions("nginx 超时 übung", SearchSessionScope::Host, 10).unwrap();
+        assert_eq!(after_clear.len(), 1);
+        assert_eq!(after_clear[0].0, "host-b");
+
+        // delete_session deletes indexed messages for host-b
+        s.delete_session("host-b").unwrap();
+        assert!(s.search_user_message_sessions("nginx 超时 übung", SearchSessionScope::Host, 10).unwrap().is_empty());
+
+        // save_session_with_events (history import) indexes imported user messages atomically
+        let imp = info("imported-1");
+        s.save_session_with_events(
+            &imp,
+            &[
+                EventBody::UserMessage { text: "导入的 nginx 代理问题".into(), images: vec![], origin: None },
+                EventBody::AssistantText { id: "a1".into(), text: "已处理".into() },
+            ],
+            600,
+        )
+        .unwrap();
+        let imp_hits = s.search_user_message_sessions("nginx 代理", SearchSessionScope::Host, 10).unwrap();
+        assert_eq!(imp_hits.len(), 1);
+        assert_eq!((imp_hits[0].0.as_str(), imp_hits[0].1, imp_hits[0].4), ("imported-1", 1, 1));
+    }
+
+    #[test]
+    fn search_messages_roles_and_two_way_merge_are_consistent() {
+        let s = Store::open_memory().unwrap();
+        s.save_session(&info("s1")).unwrap();
+        // Context-only user noise must NOT appear in User or All search
+        s.append_event("s1", &Event { seq: 1, ts: 100, body: EventBody::UserMessage { text: "hi\n<yi-context kind=\"diff\" path=\"a\">\nÜbung_needle\n</yi-context>".into(), images: vec![], origin: None } }).unwrap();
+        s.append_event("s1", &Event { seq: 2, ts: 200, body: EventBody::UserMessage { text: "real Übung_needle prompt".into(), images: vec![], origin: None } }).unwrap();
+        s.append_event("s1", &Event { seq: 3, ts: 300, body: EventBody::AssistantText { id: "a1".into(), text: "assistant übung_needle reply".into() } }).unwrap();
+
+        let user_only = s.search_messages("übUnG_needle", SearchMessageRole::User, 10).unwrap();
+        assert_eq!(user_only.len(), 1);
+        assert_eq!(user_only[0].1, 2);
+
+        let assistant_only = s.search_messages("übUnG_needle", SearchMessageRole::Assistant, 10).unwrap();
+        assert_eq!(assistant_only.len(), 1);
+        assert_eq!(assistant_only[0].1, 3);
+
+        let all = s.search_messages("übUnG_needle", SearchMessageRole::All, 10).unwrap();
+        assert_eq!(all.iter().map(|r| r.1).collect::<Vec<_>>(), vec![3, 2]);
+    }
+
+    #[test]
+    fn user_message_search_backfill_fallback_and_zombie_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-user-search.db");
+
+        // Create a pre-upgrade DB that already completed `events.kind` backfill but has no `user_message_search`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, info TEXT NOT NULL);
+                 CREATE TABLE events (
+                     session_id TEXT NOT NULL,
+                     seq INTEGER NOT NULL,
+                     ts INTEGER NOT NULL,
+                     kind TEXT NOT NULL DEFAULT '',
+                     body TEXT NOT NULL,
+                     PRIMARY KEY (session_id, seq)
+                 );
+                 CREATE TABLE daemon_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO daemon_meta(key, value) VALUES (?1, '1')",
+                [KIND_BACKFILLED_META_KEY],
+            )
+            .unwrap();
+            for sid in ["s1", "s2"] {
+                let si = info(sid);
+                conn.execute(
+                    "INSERT INTO sessions(id, info) VALUES (?1, ?2)",
+                    params![si.id, serde_json::to_string(&si).unwrap()],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO events(session_id, seq, ts, kind, body) VALUES ('s1', 1, 100, 'user_message', ?1)",
+                params![serde_json::json!({"kind": "user_message", "text": "legacy nginx prompt"}).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events(session_id, seq, ts, kind, body) VALUES ('s2', 1, 200, 'user_message', ?1)",
+                params![serde_json::json!({"kind": "user_message", "text": "deleted nginx prompt"}).to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        assert!(!store.needs_kind_backfill());
+        assert!(store.needs_user_search_backfill());
+
+        // Pre-backfill transitional fallback works immediately
+        let pre = store
+            .search_user_message_sessions("nginx", SearchSessionScope::Host, 10)
+            .unwrap();
+        assert_eq!(pre.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["s2", "s1"]);
+
+        // Delete s2 before backfill runs (and verify backfill does not resurrect it)
+        store.delete_session("s2").unwrap();
+        let mut cursor = None;
+        while store.backfill_user_message_search_batch(&mut cursor, 1).unwrap() {}
+        assert!(!store.needs_user_search_backfill());
+
+        let post = store
+            .search_user_message_sessions("nginx", SearchSessionScope::Host, 10)
+            .unwrap();
+        assert_eq!(post.len(), 1);
+        assert_eq!(post[0].0, "s1");
+
+        // Reopen confirms backfill flag persists
+        store.close_readers();
+        drop(store);
+        let store2 = Store::open(&db_path).unwrap();
+        assert!(!store2.needs_user_search_backfill());
+        assert_eq!(
+            store2
+                .search_user_message_sessions("nginx", SearchSessionScope::Host, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        store2.close_readers();
+    }
+
+    #[test]
+    fn batched_search_paginates_unicode_and_ties_without_loss() {
+        let s = Store::open_memory().unwrap();
+        for sid in ["s1", "s2", "s3"] {
+            s.save_session(&info(sid)).unwrap();
+        }
+        // Populate assistant replies across sessions with identical timestamps/seqs and non-ASCII cased text
+        for (sid, seq, ts, text) in [
+            ("s1", 1, 100, "First Übung guide"),
+            ("s2", 1, 100, "Second übung guide"),
+            ("s3", 1, 100, "Unrelated filler text"),
+            ("s1", 2, 200, "No match here"),
+            ("s2", 2, 200, "Another ÜBUNG reply"),
+            ("s3", 2, 300, "Newest Übung answer"),
+        ] {
+            s.append_event(
+                sid,
+                &Event {
+                    seq,
+                    ts,
+                    body: EventBody::AssistantText {
+                        id: format!("{sid}-{seq}"),
+                        text: text.into(),
+                    },
+                },
+            )
+            .unwrap();
+        }
+        // Force 2-row batches across 6 assistant rows with non-ASCII token `übung`
+        let tokens = tokenize_search_query("übung");
+        let asst_hits = s
+            .search_assistant_messages_leg_batched(&tokens, 3, 2)
+            .unwrap();
+        assert_eq!(asst_hits.len(), 3);
+        assert_eq!(asst_hits[0].0, "s3");
+        assert_eq!(asst_hits[0].1, 2);
+        assert_eq!(asst_hits[1].0, "s2");
+        assert_eq!(asst_hits[1].1, 2);
+        // Tie at ts=100, seq=1 breaks deterministically by session_id DESC (`s2` before `s1`)
+        assert_eq!(asst_hits[2].0, "s2");
+        assert_eq!(asst_hits[2].1, 1);
+
+        let all_asst = s
+            .search_assistant_messages_leg_batched(&tokens, 10, 2)
+            .unwrap();
+        assert_eq!(all_asst.len(), 4);
+        assert_eq!(all_asst[3].0, "s1");
+
+        // Now populate user messages including context-only noise that drops entire batches
+        for (sid, seq, ts, text) in [
+            ("s1", 3, 400, "User Übung question 1"),
+            ("s1", 4, 500, "<yi-context kind=\"code\" path=\"a.rs\" lines=\"1-1\">\nÜbung\n</yi-context>\n\nnormal"),
+            ("s2", 3, 500, "User übung question 2"),
+            ("s2", 4, 600, "User ÜBUNG question 3"),
+            ("s3", 3, 700, "<yi-context kind=\"paste\">\nÜbung only in paste\n</yi-context>\n\nhello"),
+        ] {
+            s.append_event(
+                sid,
+                &Event {
+                    seq,
+                    ts,
+                    body: EventBody::UserMessage {
+                        text: text.into(),
+                        images: vec![],
+                        origin: None,
+                    },
+                },
+            )
+            .unwrap();
+        }
+        let user_fallback = s
+            .search_user_messages_leg_fallback(&tokens, 10, 2)
+            .unwrap();
+        assert_eq!(
+            user_fallback
+                .iter()
+                .map(|r| (r.0.as_str(), r.1))
+                .collect::<Vec<_>>(),
+            vec![("s2", 4), ("s2", 3), ("s1", 3)]
+        );
+
+        let scope_sql = "(json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')";
+        let sess_fallback = s
+            .search_user_message_sessions_fallback(&tokens, scope_sql, 10, 2)
+            .unwrap();
+        assert_eq!(
+            sess_fallback
+                .iter()
+                .map(|r| (r.0.as_str(), r.1, r.4))
+                .collect::<Vec<_>>(),
+            vec![("s2", 4, 2), ("s1", 3, 1)]
+        );
     }
 }

@@ -73,7 +73,15 @@ function Main() {
   const view = useStore((s) => s.view);
   switch (view.kind) {
     case 'session':
-      return <SessionView key={skey(view.hostId, view.sessionId)} hostId={view.hostId} sessionId={view.sessionId} seq={view.seq} />;
+      return (
+        <SessionView
+          key={skey(view.hostId, view.sessionId)}
+          hostId={view.hostId}
+          sessionId={view.sessionId}
+          seq={view.seq}
+          focusNonce={view.jumpNonce}
+        />
+      );
     case 'hosts':
     case 'settings':
     case 'prefs':

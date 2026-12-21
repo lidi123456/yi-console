@@ -350,6 +350,8 @@ const SESSION_BULK_METHODS: &[&str] = &[
     "session.history",
     "session.userMessages",
     "session.taskEvents",
+    "search.sessions",
+    "search.messages",
 ];
 
 /// File/git/CLI-history bulk methods routed to the lazy `Io` bulk lane.
@@ -385,6 +387,8 @@ fn is_v2_raw_passthrough_method(method: &str) -> bool {
         "session.history"
             | "session.userMessages"
             | "session.taskEvents"
+            | "search.sessions"
+            | "search.messages"
             | "history.list"
             | "history.read"
             | "fs.read"

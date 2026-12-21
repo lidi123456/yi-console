@@ -1236,6 +1236,38 @@ pub struct UserMessageSummary {
     pub origin: Option<String>,
 }
 
+/// Scope for session-level user-message content search (`search.sessions`)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchSessionScope {
+    /// Ordinary top-level host sessions (excludes child/side chats, bottom workspace terminals, and Bots)
+    #[default]
+    Host,
+    /// Top-level host sessions plus Bot main sessions (excludes child/side chats, workspace terminals, and Bot task sessions)
+    All,
+}
+
+/// Message role filter for global message search (`search.messages`)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMessageRole {
+    #[default]
+    All,
+    User,
+    Assistant,
+}
+
+/// Per-session match returned by `search.sessions` (deduplicated to the latest matching user message)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub seq: i64,
+    pub ts: i64,
+    pub snippet: String,
+    pub match_count: u32,
+}
+
 /// A slash command or skill provided by the tool
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -3253,8 +3285,10 @@ pub mod methods {
     /// -> {provider, symbol, truncated, totalFiles, totalHits, hits:[{path, absPath, line, col, len, text, isDefinition, contextStartLine, context}]}:
     /// find symbol references with surrounding context lines
     pub const NAV_REFERENCES: &str = "nav.references";
-    /// {query, limit} -> [{sessionId, seq, ts, kind, snippet}]: search messages across all sessions
+    /// {query, limit?, role?} -> [{sessionId, seq, ts, kind, title, tool, cwd, snippet}]: search messages across all sessions
     pub const SEARCH_MESSAGES: &str = "search.messages";
+    /// {query, limit?, scope?} -> [{sessionId, seq, ts, snippet, matchCount}]: search sessions by user message content
+    pub const SEARCH_SESSIONS: &str = "search.sessions";
     /// {cwd, diff?, paths?} -> {repo, branch, head, total?, files:[{path, status, diff}]}; diff=false skips diffs, paths returns only those files; at most 10000 files, total is set when more were left out
     pub const GIT_CHANGES: &str = "git.changes";
     /// {cwd} -> {branch, ahead, behind, changed} or null when not a git repo. One `git status --porcelain -b` with a

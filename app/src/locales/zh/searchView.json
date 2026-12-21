@@ -8,5 +8,12 @@
   "me": "我",
   "more": "还有 {{v}} 处",
   "hitsInSessions": "{{sessions}} 个会话里找到 {{total}} 处",
-  "upTo100PerHost": "（每台主机最多显示 100 处）"
+  "upTo100PerHost": "（每台主机最多显示 100 处）",
+  "filterRoleAria": "按消息角色筛选",
+  "roleAll": "全部消息",
+  "roleUser": "仅用户消息",
+  "roleAssistant": "仅 AI 回复",
+  "allHosts": "全部主机",
+  "searchUserMessagesOnly": "搜索所有主机上会话里的用户消息",
+  "searchAssistantRepliesOnly": "搜索所有主机上会话里的 AI 回复"
 }

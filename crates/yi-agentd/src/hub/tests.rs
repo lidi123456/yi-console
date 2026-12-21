@@ -2471,6 +2471,14 @@ async fn side_chat_excluded_from_search_and_notify_carries_parent_hints() {
         .collect();
     assert_eq!(hit_ids, vec!["parent"]);
 
+    let sess_hits = hub
+        .search_sessions("unique_needle", SearchSessionScope::Host, 10)
+        .unwrap();
+    assert_eq!(sess_hits.len(), 1);
+    assert_eq!(sess_hits[0].session_id, "parent");
+    assert_eq!(sess_hits[0].match_count, 1);
+    assert!(sess_hits[0].snippet.contains("unique_needle"));
+
     let mut bus_rx = hub.bus.subscribe();
     hub.emit(
         "side-1",

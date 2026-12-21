@@ -39,6 +39,9 @@
   },
   "search": {
     "all": "Search messages across all sessions",
-    "query": "Search messages for \"{{query}}\""
+    "query": "Search messages for \"{{query}}\"",
+    "userMessageMatches": "User message matches",
+    "matchCountTooltip_one": "{{count}} matching user message",
+    "matchCountTooltip_other": "{{count}} matching user messages"
   }
 }

@@ -973,7 +973,8 @@ fn grants_session_read(method: &str, p: &Value) -> bool {
         | methods::SESSION_LOG_FILE
         | methods::HISTORY_LIST
         | methods::HISTORY_READ
-        | methods::SEARCH_MESSAGES => true,
+        | methods::SEARCH_MESSAGES
+        | methods::SEARCH_SESSIONS => true,
         methods::SESSION_SEND => !read_sessions(p).is_empty(),
         methods::SESSION_CREATE => p["handoffFrom"].as_str().is_some_and(|f| !f.is_empty()),
         _ => false,
@@ -2156,8 +2157,47 @@ async fn dispatch_inner(
                 return Ok(json!([]));
             }
             let limit = p["limit"].as_u64().unwrap_or(50).min(200) as usize;
+            let role = match p["role"].as_str().unwrap_or("all") {
+                "user" => SearchMessageRole::User,
+                "assistant" => SearchMessageRole::Assistant,
+                _ => SearchMessageRole::All,
+            };
+            let permit = hub
+                .search_gate
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow::anyhow!("search gate closed"))?;
             let hub2 = hub.clone();
-            tokio::task::spawn_blocking(move || hub2.search(&q, limit)).await??
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                hub2.search_with_role(&q, role, limit)
+            })
+            .await??
+        }
+        SEARCH_SESSIONS => {
+            let q = s(&p, "query")?.trim().to_string();
+            if q.is_empty() {
+                return Ok(json!([]));
+            }
+            let limit = p["limit"].as_u64().unwrap_or(50).min(100) as usize;
+            let scope = match p["scope"].as_str().unwrap_or("host") {
+                "all" => SearchSessionScope::All,
+                _ => SearchSessionScope::Host,
+            };
+            let permit = hub
+                .search_gate
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow::anyhow!("search gate closed"))?;
+            let hub2 = hub.clone();
+            let hits = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                hub2.search_sessions(&q, scope, limit)
+            })
+            .await??;
+            serde_json::to_value(hits)?
         }
         GIT_CHANGES => {
             let cwd = s(&p, "cwd")?.to_string();
@@ -3887,6 +3927,8 @@ mod tests {
         assert!(!grants_session_read(methods::SESSION_SEND, &json!({"sessionId": "a", "readSessions": []})));
         assert!(!grants_session_read(methods::SESSION_SEND, &json!({"sessionId": "a", "text": "hi"})));
         assert!(grants_session_read(methods::SESSION_CREATE, &json!({"handoffFrom": "a"})));
+        assert!(grants_session_read(methods::SEARCH_MESSAGES, &json!({"query": "x"})));
+        assert!(grants_session_read(methods::SEARCH_SESSIONS, &json!({"query": "x"})));
         assert!(!grants_session_read(methods::SESSION_CREATE, &json!({"tool": "codex"})));
         assert!(!grants_session_read(methods::SESSION_READ_GRANTS, &json!({"sessionId": "a"})));
         // Bounded and deduplicated

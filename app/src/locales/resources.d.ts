@@ -2256,11 +2256,11 @@ export default interface Resources {
       "databricksTokenConflict": "Remove or unset DATABRICKS_TOKEN before starting Databricks OAuth sign-in, otherwise Goose will reuse the existing PAT instead of launching OAuth.",
       "devinAuthFailed": "Devin authentication failed: {{cause}}",
       "devinNotLoggedIn": "Devin is not signed in. Sign in via Account Manager, run devin auth login --force-manual-token-flow --process-model in-process, or configure WINDSURF_API_KEY.",
-      "grokAuthFailed": "Grok authentication failed: {{cause}}",
-      "grokNotLoggedIn": "Grok is not signed in. Sign in via Account Manager, run grok login --device-auth, or configure XAI_API_KEY.",
       "executableNotFound": "Executable for {{tool}} not found",
       "failoverContinueFailed": "Auto-continue after switching to backup account failed: {{cause}}",
       "gooseInvalidAuthBundle": "Invalid Goose credential bundle (expected a JSON object mapping provider IDs to API keys)",
+      "grokAuthFailed": "Grok authentication failed: {{cause}}",
+      "grokNotLoggedIn": "Grok is not signed in. Sign in via Account Manager, run grok login --device-auth, or configure XAI_API_KEY.",
       "hostActiveModelsRequiresActivation": "{{label}} is a host-active account; activate it first to read its model list",
       "hostBusyDuringModels": "{{tool}} is switching accounts or signing in; try reading models again once finished",
       "hostChangedDuringModels": "Active account changed while loading the model list; result discarded, please retry",
@@ -5548,7 +5548,10 @@ export default interface Resources {
     "placeholder": "Jump to session, or type a command…",
     "search": {
       "all": "Search messages across all sessions",
-      "query": "Search messages for \"{{query}}\""
+      "matchCountTooltip_one": "{{count}} matching user message",
+      "matchCountTooltip_other": "{{count}} matching user messages",
+      "query": "Search messages for \"{{query}}\"",
+      "userMessageMatches": "User message matches"
     },
     "shortcuts": {
       "backForward": "Back / Forward",
@@ -5838,15 +5841,22 @@ export default interface Resources {
     "typeAFileName": "Type a file name"
   },
   "searchView": {
+    "allHosts": "All hosts",
     "daemonIsTooOldRestart": "Daemon is too old. Restart it to search.",
+    "filterRoleAria": "Filter by message role",
     "hitsInSessions": "{{total}} hits in {{sessions}} sessions",
     "me": "Me",
     "more": "{{v}} more",
     "newSession": "New session",
     "noMatches": "No matches",
     "onlyYiConsoleSessionsAre": "Only Yi Console sessions are searched. Open a tool history from History first if it has not been imported.",
+    "roleAll": "All messages",
+    "roleAssistant": "AI replies only",
+    "roleUser": "User only",
+    "searchAssistantRepliesOnly": "Search AI replies across all hosts",
     "searchMessages": "Search messages",
     "searchUserMessagesAndReplies": "Search user messages and replies on all hosts",
+    "searchUserMessagesOnly": "Search user messages across all hosts",
     "upTo100PerHost": " (up to 100 per host)"
   },
   "sessionActions": {
@@ -6361,6 +6371,8 @@ export default interface Resources {
     "layoutShortFlat": "Flat",
     "manageContainers": "Manage Containers…",
     "manageWorktreeSpace": "Worktree disk space…",
+    "matchCountTooltip_one": "{{count}} matching user message",
+    "matchCountTooltip_other": "{{count}} matching user messages",
     "memory": "Personal Memory",
     "more": "More",
     "moreSessionsIdleForA": "{{length}} more sessions idle for a while",
@@ -6408,6 +6420,7 @@ export default interface Resources {
     "searchHistoryInDirectory": "Import CLI History in Folder…",
     "searchMessagesFor": "Search messages for \"{{v}}\"",
     "searchSessionsMessages": "Search sessions & messages",
+    "searchingUserMessages": "Searching user messages…",
     "selectSessionsIn": "Select sessions in {{v}}",
     "selectSessionsInBranch": "Select Sessions in Branch",
     "selectSessionsInDirectory": "Select Sessions…",
@@ -6447,6 +6460,7 @@ export default interface Resources {
     "usageLimitReachedContinuesAt": "Usage limit reached, continues at {{v}}",
     "usageShort": "Usage",
     "usageStats": "Usage Stats",
+    "userMessageMatches": "User message matches",
     "viewAndSortTooltip": "View & sort ({{layout}} · {{sort}})",
     "waitingForApproval": "Waiting for approval",
     "webBrowserGroup": "Web Browser",

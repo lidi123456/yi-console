@@ -8,5 +8,12 @@
   "me": "Me",
   "more": "{{v}} more",
   "hitsInSessions": "{{total}} hits in {{sessions}} sessions",
-  "upTo100PerHost": " (up to 100 per host)"
+  "upTo100PerHost": " (up to 100 per host)",
+  "filterRoleAria": "Filter by message role",
+  "roleAll": "All messages",
+  "roleUser": "User only",
+  "roleAssistant": "AI replies only",
+  "allHosts": "All hosts",
+  "searchUserMessagesOnly": "Search user messages across all hosts",
+  "searchAssistantRepliesOnly": "Search AI replies across all hosts"
 }

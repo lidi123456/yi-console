@@ -15,6 +15,7 @@ import {
   openNewSession,
   openSettings,
   setState,
+  stripSessionJump,
   toast,
   updateSidebarOrder,
   useStore,
@@ -23,7 +24,13 @@ import {
 } from '../store';
 import { useNotesState } from '../notes';
 import { useBots } from '../bots';
-import { isHostSession, isSideChatSession, normDirPath, resolveSessionBadge, sessionProjectDir, type SessionInfo } from '../types';
+import {
+  HighlightText,
+  buildCrossHostMessageMatches,
+  buildHostMessageMatches,
+  useSessionContentSearch,
+} from '../sessionContentSearch';
+import { isHostSession, isSideChatSession, normDirPath, resolveSessionBadge, sessionProjectDir, type SessionInfo, type SessionSearchHit } from '../types';
 import { basename, clock, fuzzyScore, isMobile, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
 import { writeClipboard } from '../clipboard';
@@ -310,6 +317,7 @@ function SessionRow({
   drag,
   reorderItems,
   onSelectMultiple,
+  highlightQuery,
 }: {
   hostId: string;
   s: SessionInfo;
@@ -321,6 +329,7 @@ function SessionRow({
   drag?: RowDragBind;
   reorderItems?: MenuItem[];
   onSelectMultiple?: () => void;
+  highlightQuery?: string;
 }) {
   const cls = sessionStatusClass(s);
   const hostKind = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind);
@@ -401,7 +410,7 @@ function SessionRow({
         {s.tool === 'browser' && s.browser && (
           <span className={`bs-dot bs-bg-${s.browser.color || 'blue'}`} aria-hidden="true" />
         )}
-        {s.title || tx('newSession')}
+        {highlightQuery ? <HighlightText text={s.title || tx('newSession')} query={highlightQuery} /> : s.title || tx('newSession')}
         {showDir && (
           <span className="row-dir">
             {' '}
@@ -506,6 +515,151 @@ function SessionRow({
         ) : (
           mainLine
         )}
+      </div>
+      <div className="row-actions">
+        <button
+          className={`row-act ${s.pinned ? 'on' : ''}`}
+          draggable={false}
+          title={s.pinned ? tx('unpin') : tx('pin')}
+          onClick={() => pin(hostId, s)}
+        >
+          <Icon name="pin" size={13} />
+        </button>
+        <button
+          className="row-act"
+          draggable={false}
+          title={tx('more')}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            openMenu({ clientX: r.left, clientY: r.bottom + 2 }, sessionMenu(hostId, s, menuOpts));
+          }}
+        >
+          <Icon name="more" size={14} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Plan B lower-section row for a session matched via user-message content inside a single host drawer. */
+function MessageMatchSessionRow({
+  hostId,
+  s,
+  hit,
+  query,
+  active,
+  sides,
+  now,
+  onSelectMultiple,
+}: {
+  hostId: string;
+  s: SessionInfo;
+  hit: SessionSearchHit;
+  query: string;
+  active: boolean;
+  sides?: SessionInfo[];
+  now: number;
+  onSelectMultiple?: () => void;
+}) {
+  const cls = sessionStatusClass(s);
+  const hostAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
+  const acpAgents = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
+  const badge = resolveSessionBadge(s, hostAgents, acpAgents);
+  const termLive = isTerminalLiveSession(s);
+  const main = resolveMainStatus(s, { unseen: unseenTurn(hostId, s), active });
+  const unread = main.kind === 'unread';
+  const side = summarizeActiveSides(hostId, sides, now);
+  const dirLabel = s.tool === 'browser' ? s.browser?.profileName || '' : basename(sessionProjectDir(s));
+  const extraMatches = hit.matchCount > 1 ? hit.matchCount - 1 : 0;
+
+  const mainStatus =
+    main.kind === 'attn-count' ? (
+      <span className="pill pill-attn">{main.count}</span>
+    ) : main.kind === 'busy' ? (
+      <StatusSpinner size={13} />
+    ) : main.kind === 'attn' || main.kind === 'err' || main.kind === 'unread' ? (
+      <span className={`sdot sdot-${main.kind}`} />
+    ) : main.kind === 'wait' ? (
+      <span className="row-time row-wait">
+        <Icon name="clock" size={11} />
+        {clock(main.at)}
+      </span>
+    ) : main.kind === 'paused' ? (
+      <span className="row-time row-wait row-paused">
+        <Icon name="pause" size={11} />
+        {tx('autoResumePausedShort')}
+      </span>
+    ) : null;
+
+  const sideStatus =
+    side.pending > 0 ? (
+      <span className="pill pill-attn pill-side">{side.pending}</span>
+    ) : side.cls === 'busy' ? (
+      <span className="side-spin-halo">
+        <StatusSpinner size={11} />
+      </span>
+    ) : side.cls === 'attn' || side.cls === 'err' || side.cls === 'unread' ? (
+      <span className={`sdot sdot-${side.cls} sdot-side`} />
+    ) : side.cls === 'wait' && side.waitAt ? (
+      <span className="row-time row-wait row-wait-side">
+        <Icon name="clock" size={11} />
+        {clock(side.waitAt)}
+      </span>
+    ) : null;
+
+  const menuOpts = onSelectMultiple ? { onSelectMultiple } : undefined;
+  const openTarget = () => navigate({ kind: 'session', hostId, sessionId: s.id, seq: hit.seq });
+
+  return (
+    <div className={`session-row-wrap has-match ${active ? 'active' : ''}`}>
+      <div
+        role="button"
+        tabIndex={0}
+        className={`session-row s-${cls} row-match ${active ? 'active' : ''} ${unread ? 'is-unread' : ''}`}
+        onClick={openTarget}
+        onContextMenu={(e) => openMenu(e, sessionMenu(hostId, s, menuOpts))}
+        onKeyDown={(e) => {
+          if (e.key === 'F2') {
+            e.preventDefault();
+            renameSession(hostId, s);
+          } else if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openTarget();
+          }
+        }}
+        title={`${s.title || tx('newSession')}\n${s.cwd}\n${hit.snippet}`}
+      >
+        <span className="row-main">
+          <span className="row-badge">
+            <ToolBadge tool={badge.tool} size={16} label={badge.label} color={badge.color} />
+            {s.mode === 'terminal' && s.tool !== 'shell' && (
+              <span className={`row-badge-term ${termLive ? 'is-live' : ''}`}>
+                <Icon name="terminal" size={9} />
+              </span>
+            )}
+            {s.tool === 'shell' && termLive && <span className="row-badge-live" aria-hidden="true" />}
+          </span>
+          <span className="session-title">
+            {s.title || tx('newSession')}
+            {dirLabel && <span className="row-dir"> · {dirLabel}</span>}
+          </span>
+          <span className="row-end">
+            {mainStatus}
+            {sideStatus}
+            {!mainStatus && !sideStatus && <span className="row-time">{shortAgo(hit.ts || s.updatedAt)}</span>}
+          </span>
+        </span>
+        <span className="row-match-line">
+          <span className="row-match-icon" aria-hidden="true">↳</span>
+          <span className="row-match-text">
+            <HighlightText text={hit.snippet} query={query} />
+          </span>
+          {extraMatches > 0 && (
+            <span className="row-match-cnt" title={tx('matchCountTooltip', { count: hit.matchCount })}>
+              +{extraMatches}
+            </span>
+          )}
+        </span>
       </div>
       <div className="row-actions">
         <button
@@ -733,6 +887,7 @@ function OldList({
   makeRowDrag,
   makeRowReorderItems,
   onSelectMultipleFor,
+  highlightQuery,
 }: {
   k: string;
   old: SessionInfo[];
@@ -746,6 +901,7 @@ function OldList({
   makeRowDrag?: (s: SessionInfo) => RowDragBind | undefined;
   makeRowReorderItems?: (s: SessionInfo, idx: number) => MenuItem[] | undefined;
   onSelectMultipleFor?: (s: SessionInfo) => (() => void) | undefined;
+  highlightQuery?: string;
 }) {
   if (old.length === 0) return null;
   const rows = open ? old : old.filter(isActive);
@@ -763,6 +919,7 @@ function OldList({
           drag={open ? makeRowDrag?.(s) : undefined}
           reorderItems={open ? makeRowReorderItems?.(s, idx) : undefined}
           onSelectMultiple={onSelectMultipleFor?.(s)}
+          highlightQuery={highlightQuery}
         />
       ))}
       <button
@@ -947,7 +1104,7 @@ function HostScopePane({
   const activeSid = view.kind === 'session' && view.hostId === id ? view.sessionId : null;
 
   const q = filter.trim();
-  const { pinned, browsers, fullBrowserIds, groups, fullDirKeys, flat, fullFlatIds, sideByParent, counts } = useMemo(() => {
+  const { pinned, browsers, fullBrowserIds, groups, fullDirKeys, flat, fullFlatIds, sideByParent, counts, matchedIds } = useMemo(() => {
     const sideByParent = new Map<string, SessionInfo[]>();
     for (const s of sessions ?? []) {
       if (!isSideChatSession(s)) continue;
@@ -1024,6 +1181,7 @@ function HostScopePane({
       ? sortSessionsByOrder(rest, sidebarOrder.flat)
       : [...rest].sort(compareRecentDesc);
     const fullFlatIds = sortSessionsByOrder(base, sidebarOrder.flat).map((s) => s.id);
+    const matchedIds = new Set(matched.map((s) => s.id));
     return {
       pinned,
       browsers,
@@ -1034,10 +1192,43 @@ function HostScopePane({
       fullFlatIds,
       sideByParent,
       counts: { all: base.length, running: runningCnt, pending: pendingCnt },
+      matchedIds,
     };
     // seenV triggers recompute on read/unread toggles
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, sessions, sidebarOrder, isCustomSort, q, statusTab, staleDays, now, seenV, activeSid]);
+
+  const hostIdsForSearch = useMemo(() => (connected ? [id] : []), [connected, id]);
+  const contentSearch = useSessionContentSearch({
+    hostIds: hostIdsForSearch,
+    query: q,
+    scope: 'host',
+    limit: 50,
+    enabled: connected && !batchCwd,
+  });
+
+  const messageHits = useMemo(() => {
+    if (!q) return [];
+    return buildHostMessageMatches(contentSearch.hitsByHost[id], sessions, matchedIds, (s) => {
+      if (!listed(s)) return false;
+      const sideCls = summarizeActiveSides(id, sideByParent.get(s.id), now).cls;
+      return matchesHostStatusFilter(s, statusTab, {
+        unseen: unseenTurn(id, s),
+        active: activeSid === s.id,
+        sideSummary: sideCls,
+        now,
+      });
+    });
+    // seenV refreshes unread status filter
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [q, contentSearch.hitsByHost, id, sessions, matchedIds, sideByParent, statusTab, activeSid, now, seenV]);
+
+  const hasUpperResults =
+    pinned.length > 0 ||
+    browsers.length > 0 ||
+    groups.length > 0 ||
+    flat.recent.length > 0 ||
+    flat.old.length > 0;
 
   const summarizeGroup = (list: SessionInfo[]): GroupSummaryKind | null => {
     let best: GroupSummaryKind | null = null;
@@ -1325,9 +1516,16 @@ function HostScopePane({
           }}
         />
         {filter ? (
-          <button type="button" className="icon-btn" title={tx('clear')} onClick={() => onFilterChange('')}>
-            <Icon name="x" size={13} />
-          </button>
+          <>
+            {contentSearch.loading && (
+              <span className="side-search-spin" aria-hidden="true">
+                <StatusSpinner size={12} />
+              </span>
+            )}
+            <button type="button" className="icon-btn" title={tx('clear')} onClick={() => onFilterChange('')}>
+              <Icon name="x" size={13} />
+            </button>
+          </>
         ) : (
           <button
             type="button"
@@ -1408,6 +1606,7 @@ function HostScopePane({
                       : undefined
                   }
                   onSelectMultiple={selectMultipleFor(s)}
+                  highlightQuery={q || undefined}
                 />
               ))}
             </div>
@@ -1427,6 +1626,7 @@ function HostScopePane({
                   sides={sideByParent.get(s.id)}
                   now={now}
                   onSelectMultiple={selectMultipleFor(s)}
+                  highlightQuery={q || undefined}
                   drag={makeRowDrag(
                     { kind: 'flat-recent', id: s.id },
                     'flat-recent',
@@ -1525,6 +1725,7 @@ function HostScopePane({
                             active={isActive(s)}
                             sides={sideByParent.get(s.id)}
                             now={now}
+                            highlightQuery={q || undefined}
                             drag={makeRowDrag(
                               { kind: 'browsers', id: s.id },
                               'browsers',
@@ -1734,6 +1935,7 @@ function HostScopePane({
                                     : undefined
                                 }
                                 onSelectMultiple={selectMultipleFor(s)}
+                                highlightQuery={q || undefined}
                               />
                             );
                           }
@@ -1931,6 +2133,7 @@ function HostScopePane({
                                         : undefined
                                     }
                                     onSelectMultiple={selectMultipleFor(m)}
+                                    highlightQuery={q || undefined}
                                   />
                                 ))}
                               </div>
@@ -1983,8 +2186,33 @@ function HostScopePane({
               })}
             </>
           )}
-          {filtering && pinned.length === 0 && browsers.length === 0 && groups.length === 0 && flat.recent.length === 0 && (
-            <div className="muted small pad-x">{tx('noMatchingSessions')}</div>
+          {messageHits.length > 0 && (
+            <div className="project side-msg-section">
+              {hasUpperResults && <div className="side-msg-div" />}
+              <div className="side-msg-hd">
+                <Icon name="chat" size={12} />
+                <span>{tx('userMessageMatches')}</span>
+                <span className="side-msg-cnt">{messageHits.length}</span>
+              </div>
+              {messageHits.map(({ session, hit }) => (
+                <MessageMatchSessionRow
+                  key={session.id}
+                  hostId={id}
+                  s={session}
+                  hit={hit}
+                  query={q}
+                  active={isActive(session)}
+                  sides={sideByParent.get(session.id)}
+                  now={now}
+                  onSelectMultiple={selectMultipleFor(session)}
+                />
+              ))}
+            </div>
+          )}
+          {filtering && !hasUpperResults && messageHits.length === 0 && (
+            <div className="muted small pad-x">
+              {contentSearch.loading ? tx('searchingUserMessages') : tx('noMatchingSessions')}
+            </div>
           )}
           {!filtering && connected && sessions && !sessions.some(listed) && (
             <div className="muted small pad-x">
@@ -2013,7 +2241,7 @@ function HomeInboxPane({
   filter: string;
   onFilterChange: (v: string) => void;
   onSearchMessages: () => void;
-  onOpenFromInbox: (item: InboxItem) => void;
+  onOpenFromInbox: (item: InboxItem, seq?: number) => void;
   activeInboxKey: string | null;
 }) {
   const [, lang] = useLang();
@@ -2105,6 +2333,49 @@ function HomeInboxPane({
 
   const multiHost = hosts.length > 1;
   const hasActiveItems = buckets.needsYou.length > 0 || buckets.running.length > 0 || buckets.toReview.length > 0;
+  const hasUpperInboxItems = hasActiveItems || buckets.recent.length > 0;
+
+  const connectedIds = useMemo(() => connected.map((h) => h.config.id), [connected]);
+  const inboxHostMonos = useMemo(
+    () => buildHostMonograms(hosts.map((h) => ({ id: h.config.id, name: h.config.name, kind: h.config.kind }))),
+    [hosts],
+  );
+  const inboxContentSearch = useSessionContentSearch({
+    hostIds: connectedIds,
+    query: q,
+    scope: 'all',
+    limit: 30,
+    enabled: connectedIds.length > 0,
+  });
+
+  const inboxExcludedKeys = useMemo(() => {
+    const excluded = new Set<string>();
+    const collect = (items: readonly InboxItem[]) => {
+      for (const it of items) {
+        if (it.kind === 'bot') {
+          if (it.sessionId) excluded.add(`${it.hostId}::${it.sessionId}`);
+        } else {
+          excluded.add(`${it.hostId}::${it.s.id}`);
+        }
+      }
+    };
+    collect(buckets.needsYou);
+    collect(buckets.running);
+    collect(buckets.toReview);
+    collect(buckets.recent);
+    return excluded;
+  }, [buckets]);
+
+  const inboxMessageHits = useMemo(() => {
+    if (!q) return [];
+    return buildCrossHostMessageMatches(
+      inboxContentSearch.hitsByHost,
+      sessions,
+      inboxExcludedKeys,
+      (_hid, s) => !s.parentId && !s.workspaceDir && !s.sideChat && s.bot?.role !== 'task',
+      50,
+    );
+  }, [q, inboxContentSearch.hitsByHost, sessions, inboxExcludedKeys]);
 
   const activeSideParentKey = useMemo(() => {
     if (!activeInboxKey) return null;
@@ -2156,7 +2427,9 @@ function HomeInboxPane({
               <span className="row-badge">
                 <BotAvatar avatar={entry?.bot.config.avatar} botId={it.botId} name={it.botName} size={18} />
               </span>
-              <span className="session-title">{it.botName}</span>
+              <span className="session-title">
+                {q ? <HighlightText text={it.botName} query={q} /> : it.botName}
+              </span>
               {multiHost && <span className={`inbox-host-pill tone-${it.hostTone}`}>{it.hostMono}</span>}
               <span className="row-end">
                 {it.attnCount > 0 ? (
@@ -2199,7 +2472,9 @@ function HomeInboxPane({
             <span className="row-badge">
               <ToolBadge tool={inboxBadge.tool} size={16} label={inboxBadge.label} color={inboxBadge.color} />
             </span>
-            <span className="session-title">{title}</span>
+            <span className="session-title">
+              {q ? <HighlightText text={title} query={q} /> : title}
+            </span>
             {multiHost && <span className={`inbox-host-pill tone-${it.hostTone}`}>{it.hostMono}</span>}
             <span className="row-end">
               {main.kind === 'attn-count' ? (
@@ -2280,9 +2555,16 @@ function HomeInboxPane({
           }}
         />
         {filter ? (
-          <button type="button" className="icon-btn" title={tx('clear')} onClick={() => onFilterChange('')}>
-            <Icon name="x" size={13} />
-          </button>
+          <>
+            {inboxContentSearch.loading && (
+              <span className="side-search-spin" aria-hidden="true">
+                <StatusSpinner size={12} />
+              </span>
+            )}
+            <button type="button" className="icon-btn" title={tx('clear')} onClick={() => onFilterChange('')}>
+              <Icon name="x" size={13} />
+            </button>
+          </>
         ) : (
           <button
             type="button"
@@ -2398,8 +2680,171 @@ function HomeInboxPane({
           </div>
         )}
 
-        {q && !hasActiveItems && buckets.recent.length === 0 && (
-          <div className="muted small pad-x">{tx('noMatchingSessions')}</div>
+        {q && inboxMessageHits.length > 0 && (
+          <div className="inbox-sec side-msg-section">
+            {hasUpperInboxItems && <div className="side-msg-div" />}
+            <div className="side-msg-hd">
+              <Icon name="chat" size={12} />
+              <span>{tx('userMessageMatches')}</span>
+              <span className="side-msg-cnt">{inboxMessageHits.length}</span>
+            </div>
+            {inboxMessageHits.map(({ hostId: hid, session: s, hit }) => {
+              const hostEntry = hosts.find((h) => h.config.id === hid);
+              const hostName = hostEntry?.config.name ?? hid;
+              const hostKind = hostEntry?.config.kind ?? (hid === 'local' ? 'local' : 'ssh');
+              const hostMono = inboxHostMonos.get(hid) ?? hostMonogram(hostName, hostKind);
+              const hostTone = hostToneIndex(hid, hostKind);
+              const extraMatches = hit.matchCount > 1 ? hit.matchCount - 1 : 0;
+
+              if (s.bot?.role === 'bot') {
+                const botId = s.bot.botId;
+                const botEntry = botsByHost[hid]?.list?.find((b) => b.config.id === botId);
+                const botName = botEntry?.config.name || s.bot.botName || s.title || tx('newSession');
+                const botKey = `bot::${hid}::${botId}`;
+                const attnCount = botEntry ? needsYouCount(botEntry) : 0;
+                const dot = botEntry ? botDot(botEntry) : null;
+                const act =
+                  (view.kind === 'bot' && view.botId === botId && (view.src || 'local') === hid) ||
+                  (view.kind === 'session' && view.hostId === hid && view.sessionId === s.id);
+                const inboxBotItem: InboxItem = {
+                  kind: 'bot',
+                  key: botKey,
+                  hostId: hid,
+                  hostName,
+                  hostMono,
+                  hostTone,
+                  botId,
+                  botName,
+                  sessionId: s.id,
+                  attnCount,
+                  dot,
+                  updatedAt: hit.ts || s.updatedAt,
+                };
+                return (
+                  <div key={`${hid}::${s.id}`} className={`session-row-wrap ${act ? 'active' : ''}`}>
+                    <button
+                      type="button"
+                      className={`session-row inbox-row is-two-line ${act ? 'active' : ''}`}
+                      onClick={() => onOpenFromInbox(inboxBotItem, hit.seq)}
+                      onContextMenu={(e) => botEntry && openMenu(e, botMenu(botEntry, hid))}
+                      title={`${botName} · ${hostName}\n${hit.snippet}`}
+                    >
+                      <div className="inbox-row-main">
+                        <span className="row-badge">
+                          <BotAvatar avatar={botEntry?.config.avatar} botId={botId} name={botName} size={18} />
+                        </span>
+                        <span className="session-title">{botName}</span>
+                        {multiHost && <span className={`inbox-host-pill tone-${hostTone}`}>{hostMono}</span>}
+                        <span className="row-end">
+                          {attnCount > 0 ? (
+                            <span className="pill pill-attn">{attnCount}</span>
+                          ) : dot === 'busy' ? (
+                            <StatusSpinner size={13} />
+                          ) : dot ? (
+                            <span className={`sdot sdot-${dot}`} />
+                          ) : (
+                            <span className="row-time">{shortAgo(hit.ts || s.updatedAt)}</span>
+                          )}
+                        </span>
+                      </div>
+                      <div className="inbox-row-sub">{hostName}</div>
+                      <div className="row-match-line">
+                        <span className="row-match-icon" aria-hidden="true">↳</span>
+                        <span className="row-match-text">
+                          <HighlightText text={hit.snippet} query={q} />
+                        </span>
+                        {extraMatches > 0 && (
+                          <span className="row-match-cnt" title={tx('matchCountTooltip', { count: hit.matchCount })}>
+                            +{extraMatches}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  </div>
+                );
+              }
+
+              const inboxBadge = resolveSessionBadge(s, hostEntry?.status.hello?.agents, hostEntry?.status.hello?.acpAgents);
+              const act =
+                view.kind === 'session' &&
+                view.hostId === hid &&
+                view.sessionId === s.id &&
+                activeSideParentKey !== `${hid}::${s.id}`;
+              const main = resolveMainStatus(s, { unseen: unseenTurn(hid, s), active: act });
+              const title = s.title || tx('newSession');
+              const repoName = basename(sessionProjectDir(s));
+              const wtBranch = s.worktree?.branch.replace(/^yi\//, '');
+              const subLine = wtBranch ? `${repoName} · ${wtBranch}` : repoName;
+              const inboxSessionItem: InboxItem = {
+                kind: 'session',
+                key: `${hid}::${s.id}`,
+                hostId: hid,
+                hostName,
+                hostMono,
+                hostTone,
+                s,
+                updatedAt: s.updatedAt,
+              };
+              return (
+                <div key={`${hid}::${s.id}`} className={`session-row-wrap ${act ? 'active' : ''}`}>
+                  <button
+                    type="button"
+                    className={`session-row inbox-row is-two-line ${act ? 'active' : ''} ${main.kind === 'unread' ? 'is-unread' : ''}`}
+                    onClick={() => onOpenFromInbox(inboxSessionItem, hit.seq)}
+                    onContextMenu={(e) => openMenu(e, sessionMenu(hid, s))}
+                    title={`${title}\n${hostName} · ${s.cwd}\n${hit.snippet}`}
+                  >
+                    <div className="inbox-row-main">
+                      <span className="row-badge">
+                        <ToolBadge tool={inboxBadge.tool} size={16} label={inboxBadge.label} color={inboxBadge.color} />
+                      </span>
+                      <span className="session-title">{title}</span>
+                      {multiHost && <span className={`inbox-host-pill tone-${hostTone}`}>{hostMono}</span>}
+                      <span className="row-end">
+                        {main.kind === 'attn-count' ? (
+                          <span className="pill pill-attn">{main.count}</span>
+                        ) : main.kind === 'busy' ? (
+                          <StatusSpinner size={13} />
+                        ) : main.kind === 'attn' || main.kind === 'err' || main.kind === 'unread' ? (
+                          <span className={`sdot sdot-${main.kind}`} />
+                        ) : main.kind === 'wait' ? (
+                          <span className="row-time row-wait">
+                            <Icon name="clock" size={11} />
+                            {clock(main.at)}
+                          </span>
+                        ) : main.kind === 'paused' ? (
+                          <span className="row-time row-wait row-paused">
+                            <Icon name="pause" size={11} />
+                            {tx('autoResumePausedShort')}
+                          </span>
+                        ) : (
+                          <span className="row-time">{shortAgo(hit.ts || s.updatedAt)}</span>
+                        )}
+                      </span>
+                    </div>
+                    {subLine && <div className="inbox-row-sub">{subLine}</div>}
+                    <div className="row-match-line">
+                      <span className="row-match-icon" aria-hidden="true">↳</span>
+                      <span className="row-match-text">
+                        <HighlightText text={hit.snippet} query={q} />
+                      </span>
+                      {extraMatches > 0 && (
+                        <span className="row-match-cnt" title={tx('matchCountTooltip', { count: hit.matchCount })}>
+                          +{extraMatches}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {q && !hasActiveItems && buckets.recent.length === 0 && inboxMessageHits.length === 0 && (
+          <div className="muted small pad-x">
+            {inboxContentSearch.loading ? tx('searchingUserMessages') : tx('noMatchingSessions')}
+          </div>
         )}
       </div>
     </>
@@ -2513,7 +2958,11 @@ export function Sidebar() {
     }
     // Returning from Settings back to the same non-settings view (gear toggle, Back, or Esc):
     // preserve active Inbox triage state and the user's current left-drawer scope.
-    if (returnedFromSettings && prevView && JSON.stringify(prevView) === JSON.stringify(view)) {
+    if (
+      returnedFromSettings &&
+      prevView &&
+      JSON.stringify(stripSessionJump(prevView)) === JSON.stringify(stripSessionJump(view))
+    ) {
       return;
     }
     const triage = consumeHomeInboxTriage();
@@ -2662,16 +3111,19 @@ export function Sidebar() {
     [hosts],
   );
 
-  const openFromInbox = (it: InboxItem) => {
+  const openFromInbox = (it: InboxItem, seq?: number) => {
     keepHomeScopeRef.current = true;
     markHomeInboxTriage(it.key);
     setInboxActiveKey(it.key);
     if (it.kind === 'bot') {
-      if (it.sessionId) navigate({ kind: 'session', hostId: it.hostId, sessionId: it.sessionId });
-      else navigate({ kind: 'bot', botId: it.botId, src: it.hostId });
+      if (it.sessionId) {
+        navigate({ kind: 'session', hostId: it.hostId, sessionId: it.sessionId, ...(seq != null ? { seq } : {}) });
+      } else {
+        navigate({ kind: 'bot', botId: it.botId, src: it.hostId });
+      }
       return;
     }
-    navigate({ kind: 'session', hostId: it.hostId, sessionId: it.s.id });
+    navigate({ kind: 'session', hostId: it.hostId, sessionId: it.s.id, ...(seq != null ? { seq } : {}) });
   };
 
   const activeHostEntry =

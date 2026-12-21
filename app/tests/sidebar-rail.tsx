@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
 import { Sidebar } from '../src/components/Sidebar';
 import { Home } from '../src/components/Home';
+import { Palette } from '../src/components/Palette';
+import { SearchView } from '../src/components/SearchView';
 import { Overlays } from '../src/components/Overlay';
 import { AccountManagerHost } from '../src/components/AccountManagerModal';
 import { QuotaDialogHost, SessionTriageBar, openQuotaDialog } from '../src/homeQuick';
@@ -207,6 +209,8 @@ const coldStart = q.has('coldStart');
 const initialSessions = { local: localSessions, gpu: gpuSessions, mac: macSessions, dev: [] };
 
 let mockBotsByHost: Record<string, unknown[]> = {};
+let mockSearchSessionsByHost: Record<string, unknown[]> = {};
+let mockSearchMessagesByHost: Record<string, unknown[]> = {};
 const mockSidebarOrders: Record<string, SidebarOrder> = {};
 
 class FixtureSocket {
@@ -279,6 +283,21 @@ class FixtureSocket {
         result = null;
       } else if (method === 'agents.accounts.list' || method === 'tools.accounts.list') {
         result = { tools: [] };
+      } else if (method === 'search.sessions') {
+        const list = mockSearchSessionsByHost[hostId] ?? [];
+        const qStr = String(params?.query ?? '').trim().toLowerCase();
+        const scope = String(params?.scope ?? 'host');
+        result = (list as { sessionId: string; seq: number; ts: number; snippet: string; matchCount: number; scope?: string }[])
+          .filter((h) => {
+            if (scope === 'host' && h.scope === 'bot') return false;
+            return !qStr || h.snippet.toLowerCase().includes(qStr);
+          });
+      } else if (method === 'search.messages') {
+        const list = mockSearchMessagesByHost[hostId] ?? [];
+        const qStr = String(params?.query ?? '').trim().toLowerCase();
+        const role = String(params?.role ?? 'all');
+        result = (list as { sessionId: string; seq: number; ts: number; kind: string; title: string; tool: string; cwd: string; snippet: string }[])
+          .filter((h) => (role === 'all' || h.kind === role) && (!qStr || h.snippet.toLowerCase().includes(qStr)));
       }
     }
     setTimeout(() => {
@@ -321,6 +340,12 @@ Object.assign(window, {
       for (const hid of Object.keys(byHost)) await refreshBots(hid);
       if (Object.keys(byHost).length === 0) dropHostBots('local');
     },
+    setMockSearchSessions: (byHost: Record<string, unknown[]>) => {
+      mockSearchSessionsByHost = byHost;
+    },
+    setMockSearchMessages: (byHost: Record<string, unknown[]>) => {
+      mockSearchMessagesByHost = byHost;
+    },
   },
 });
 
@@ -344,6 +369,8 @@ function Harness() {
           <div className={`main-body view-${view.kind}`}>
             {view.kind === 'home' ? (
               <Home />
+            ) : view.kind === 'search' ? (
+              <SearchView initial={view.q} />
             ) : (
               <div className="session-view" style={{ height: '100%' }}>
                 {view.kind === 'session' && activeSession && (
@@ -351,7 +378,9 @@ function Harness() {
                 )}
                 <div style={{ padding: 28 }}>
                   <h2 style={{ margin: '0 0 8px', fontSize: 16 }}>
-                    {view.kind === 'session' ? `Session: ${view.hostId}/${view.sessionId}` : `View: ${view.kind}`}
+                    {view.kind === 'session'
+                      ? `Session: ${view.hostId}/${view.sessionId}${view.seq != null ? ` @seq=${view.seq}` : ''}`
+                      : `View: ${view.kind}`}
                   </h2>
                   <p className="muted small">Triaging session inside Option A Home Inbox keeps left triage list active.</p>
                 </div>
@@ -360,6 +389,7 @@ function Harness() {
           </div>
         </main>
       </div>
+      <Palette />
       <AccountManagerHost />
       <QuotaDialogHost />
       <Overlays />
