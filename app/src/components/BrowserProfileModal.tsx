@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useBack } from '../back';
 import { canUseNativeBrowser, isLocalBrowserHost } from '../browserEngine';
-import { BROWSER_PROFILES_UPDATED } from '../browserProfiles';
+import { BROWSER_PROFILES_UPDATED, drainNativeSync, resetNativeSyncState } from '../browserProfiles';
 import { getT, useLang } from '../i18n';
 import { isImeComposing } from '../keyboard';
 import { errorToast, toast, useStore } from '../store';
@@ -177,6 +177,8 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
     setBusy(true);
     try {
       closeWebTabsMatching((k) => k.startsWith(`bs:${hostId}:`) && k.includes(`:${p.id}:`));
+      resetNativeSyncState(hostId, p.id);
+      await drainNativeSync(hostId, p.id);
       await rpc(hostId, 'browser.profiles.delete', { id: p.id });
       if (NATIVE_WEB) {
         // Also clean up any legacy local WebView2 directory for deleted remote containers

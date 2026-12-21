@@ -390,33 +390,25 @@ impl Browser {
                 if name.is_empty() {
                     bail!("set requires name");
                 }
-                let mut p = json!({"name": name, "value": a["value"].as_str().unwrap_or("")});
-                match a["domain"].as_str().filter(|d| !d.is_empty()) {
-                    Some(d) => {
-                        p["domain"] = json!(d);
-                        p["path"] = json!(a["path"].as_str().unwrap_or("/"));
+                let raw = RawCookie {
+                    name: name.to_string(),
+                    value: a["value"].as_str().unwrap_or("").to_string(),
+                    domain: a["domain"].as_str().unwrap_or("").to_string(),
+                    path: a["path"].as_str().unwrap_or("/").to_string(),
+                    expires: a["expires"].as_f64(),
+                    http_only: a["httpOnly"].as_bool().unwrap_or(false),
+                    secure: a["secure"].as_bool().unwrap_or(false),
+                    same_site: a["sameSite"].as_str().map(str::to_string),
+                    partition_key: a.get("partitionKey").filter(|v| !v.is_null()).cloned(),
+                };
+                let fallback = url.starts_with("http").then_some(url.as_str());
+                let p = cdp_cookie_param(&raw, fallback).map_err(|e| {
+                    if raw.domain.trim().is_empty() && fallback.is_none() {
+                        anyhow!("Current page is not http(s); specify url or domain for the cookie")
+                    } else {
+                        e
                     }
-                    None => {
-                        if !url.starts_with("http") {
-                            bail!("Current page is not http(s); specify url or domain for the cookie");
-                        }
-                        p["url"] = json!(url);
-                        if let Some(path) = a["path"].as_str() {
-                            p["path"] = json!(path);
-                        }
-                    }
-                }
-                for k in ["httpOnly", "secure"] {
-                    if let Some(b) = a[k].as_bool() {
-                        p[k] = json!(b);
-                    }
-                }
-                if let Some(s) = a["sameSite"].as_str() {
-                    p["sameSite"] = json!(s);
-                }
-                if let Some(t) = a["expires"].as_f64() {
-                    p["expires"] = json!(t);
-                }
+                })?;
                 let r = self.cdp().call(Some(&tab.session), "Network.setCookie", p).await?;
                 if r["success"] == json!(false) {
                     bail!("Browser rejected this cookie (check domain, secure, and note sameSite=None requires secure)");
@@ -674,22 +666,61 @@ fn raw_cookie_from_cdp(c: &Value) -> Option<RawCookie> {
     })
 }
 
+fn url_host_literal(host: &str) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+fn synthesize_cookie_url(host: &str, secure: bool) -> String {
+    let scheme = if secure { "https" } else { "http" };
+    format!("{scheme}://{}/", url_host_literal(host))
+}
+
 fn cdp_cookie_param(c: &RawCookie, fallback_url: Option<&str>) -> Result<Value> {
-    if c.name.trim().is_empty() {
+    let name = c.name.trim();
+    if name.is_empty() {
         bail!("Cookie name cannot be empty");
     }
+    let is_host_prefix = name.starts_with("__Host-");
+    let is_secure_prefix = name.starts_with("__Secure-");
+    let has_partition_key = c.partition_key.as_ref().is_some_and(|v| !v.is_null());
     let same_site = normalize_same_site(c.same_site.as_deref());
-    // Both CDP and WebView2 reject SameSite=None unless Secure is set
-    let secure = c.secure || same_site == Some("None");
+    // Both CDP and WebView2 reject SameSite=None unless Secure is set;
+    // __Host-, __Secure-, and CHIPS partitioned cookies also strictly require Secure.
+    let secure = c.secure || same_site == Some("None") || is_host_prefix || is_secure_prefix || has_partition_key;
+    let path = if is_host_prefix {
+        "/"
+    } else if c.path.is_empty() {
+        "/"
+    } else {
+        c.path.as_str()
+    };
     let mut p = json!({
-        "name": c.name,
+        "name": name,
         "value": c.value,
-        "path": if c.path.is_empty() { "/" } else { c.path.as_str() },
+        "path": path,
         "httpOnly": c.http_only,
         "secure": secure,
     });
-    if !c.domain.trim().is_empty() {
-        p["domain"] = json!(c.domain.trim());
+    let domain = c.domain.trim();
+    if !domain.is_empty() {
+        if is_host_prefix || !domain.starts_with('.') {
+            // Host-only cookies (and all `__Host-` prefixed cookies):
+            // Chromium's CDP `Network.setCookie` / `Storage.setCookies` treats any explicit `domain`
+            // field as a domain-scoped cookie and strictly rejects `__Host-` cookies if `domain` is set.
+            // Supplying `url` without `domain` creates a true host-only cookie on that exact host.
+            let bare_host = domain.trim_start_matches('.');
+            if bare_host.is_empty() {
+                bail!("Cookie {} has an invalid domain", c.name);
+            }
+            p["url"] = json!(synthesize_cookie_url(bare_host, secure));
+        } else {
+            // Domain cookie (leading dot, e.g. `.example.com`): matches the domain and its subdomains.
+            p["domain"] = json!(domain);
+        }
     } else if let Some(u) = fallback_url.filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
         p["url"] = json!(u);
     } else {
@@ -1140,7 +1171,81 @@ mod tests {
             "partitionKey": "https://top.test"
         }))
         .unwrap();
-        assert_eq!(cdp_cookie_param(&str_pk, None).unwrap()["partitionKey"], json!("https://top.test"));
+        let pk_param = cdp_cookie_param(&str_pk, None).unwrap();
+        assert_eq!(pk_param["partitionKey"], json!("https://top.test"));
+        assert_eq!(pk_param["secure"], json!(true));
+        assert_eq!(pk_param["url"], json!("https://a.test/"));
+        assert!(pk_param.get("domain").is_none());
+
+        // __Host- prefixed cookies must omit `domain`, enforce `secure=true` + `path=/`, and supply an https `url`
+        let host_prefixed = RawCookie {
+            name: "__Host-user_session_same_site".into(),
+            value: "tok".into(),
+            domain: "github.com".into(),
+            path: "/custom".into(),
+            expires: None,
+            http_only: true,
+            secure: false,
+            same_site: Some("Strict".into()),
+            partition_key: None,
+        };
+        let hp_param = cdp_cookie_param(&host_prefixed, None).unwrap();
+        assert!(hp_param.get("domain").is_none());
+        assert_eq!(hp_param["url"], json!("https://github.com/"));
+        assert_eq!(hp_param["path"], json!("/"));
+        assert_eq!(hp_param["secure"], json!(true));
+        assert_eq!(hp_param["httpOnly"], json!(true));
+
+        // Even if a __Host- cookie carries a leading dot from a bad import, sanitize it to host-only `url`
+        let host_dotted = RawCookie { domain: ".github.com".into(), ..host_prefixed.clone() };
+        let hd_param = cdp_cookie_param(&host_dotted, None).unwrap();
+        assert!(hd_param.get("domain").is_none());
+        assert_eq!(hd_param["url"], json!("https://github.com/"));
+
+        // __Secure- domain cookie preserves `.domain` and forces `secure=true`
+        let secure_domain = RawCookie {
+            name: "__Secure-1PSID".into(),
+            value: "abc".into(),
+            domain: ".google.com".into(),
+            path: "/".into(),
+            expires: Some(1900000000.0),
+            http_only: true,
+            secure: false,
+            same_site: Some("Lax".into()),
+            partition_key: None,
+        };
+        let sd_param = cdp_cookie_param(&secure_domain, None).unwrap();
+        assert_eq!(sd_param["domain"], json!(".google.com"));
+        assert!(sd_param.get("url").is_none());
+        assert_eq!(sd_param["secure"], json!(true));
+
+        // Host-only cookie (no leading dot) omits `domain` and preserves its explicit `path`
+        let host_only = RawCookie {
+            name: "sid".into(),
+            value: "123".into(),
+            domain: "app.example.com".into(),
+            path: "/admin".into(),
+            expires: None,
+            http_only: true,
+            secure: false,
+            same_site: Some("Lax".into()),
+            partition_key: None,
+        };
+        let ho_param = cdp_cookie_param(&host_only, None).unwrap();
+        assert!(ho_param.get("domain").is_none());
+        assert_eq!(ho_param["url"], json!("http://app.example.com/"));
+        assert_eq!(ho_param["path"], json!("/admin"));
+
+        // IPv6 host-only cookie wraps bare literal in brackets, while host:port is left intact
+        let ipv6_cookie = RawCookie { domain: "::1".into(), ..host_only.clone() };
+        let ipv6_param = cdp_cookie_param(&ipv6_cookie, None).unwrap();
+        assert!(ipv6_param.get("domain").is_none());
+        assert_eq!(ipv6_param["url"], json!("http://[::1]/"));
+
+        let host_port_cookie = RawCookie { domain: "localhost:3000".into(), ..host_only };
+        let hp_url_param = cdp_cookie_param(&host_port_cookie, None).unwrap();
+        assert!(hp_url_param.get("domain").is_none());
+        assert_eq!(hp_url_param["url"], json!("http://localhost:3000/"));
     }
 
     #[test]

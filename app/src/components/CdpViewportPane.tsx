@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { getPanelCdpNavState, recordPanelCdpNavState, shouldSkipPanelCdpOpen } from '../browserProfiles';
+import {
+  ensureNativeToCdpCookiesSynced,
+  getPanelCdpNavState,
+  recordPanelCdpNavState,
+  shouldSkipPanelCdpOpen,
+} from '../browserProfiles';
 import { getT } from '../i18n';
 import { isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
 import { errText, errorToast, onBrowserView, openSettings } from '../store';
@@ -7,6 +12,7 @@ import { rpc } from '../transport';
 import type { BrowserViewStatus } from '../types';
 import type { DesignPickedElement } from './DesignModeOverlay';
 import { Icon } from './Icon';
+import { NATIVE_WEB } from './NativeWeb';
 
 const tu = getT('browserUse');
 const tbs = getT('browserSession');
@@ -35,6 +41,7 @@ function enqueuePanelViewOp(key: string, fn: () => Promise<void>): Promise<void>
 
 export function CdpViewportPane({
   hostId,
+  isLocal = false,
   viewSid,
   profileId,
   url,
@@ -51,6 +58,7 @@ export function CdpViewportPane({
   onFrameDim,
 }: {
   hostId: string;
+  isLocal?: boolean;
   viewSid: string;
   profileId: string;
   url: string;
@@ -269,20 +277,35 @@ export function CdpViewportPane({
     });
     let alive = true;
     setStartupErr('');
-    void rpc(hostId, 'session.browserUse', {
-      sessionId: viewSid,
-      profileId,
-      action: 'open',
-      url,
-    }).catch((e) => {
-      recordPanelCdpNavState(hostId, viewSid, { lastNavKey: '', lastNavSeq: -1, lastUrl: '' });
+    void (async () => {
+      if (NATIVE_WEB && isLocal) {
+        await ensureNativeToCdpCookiesSynced(hostId, true, profileId);
+        if (!alive) {
+          if (lastExplicitNavRef.current === navKey) {
+            lastExplicitNavRef.current = '';
+            recordPanelCdpNavState(hostId, viewSid, { lastNavKey: '', lastNavSeq: -1, lastUrl: '' });
+          }
+          return;
+        }
+      }
+      await rpc(hostId, 'session.browserUse', {
+        sessionId: viewSid,
+        profileId,
+        action: 'open',
+        url,
+      });
+    })().catch((e) => {
+      if (lastExplicitNavRef.current === navKey) {
+        lastExplicitNavRef.current = '';
+        recordPanelCdpNavState(hostId, viewSid, { lastNavKey: '', lastNavSeq: -1, lastUrl: '' });
+      }
       if (alive) setStartupErr(errText(e));
     });
     return () => {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, hostId, viewSid, profileId, url, navSeq, retryN]);
+  }, [connected, hostId, isLocal, viewSid, profileId, url, navSeq, retryN]);
 
   const prevReloadRef = useRef(reloadSeq);
   useEffect(() => {

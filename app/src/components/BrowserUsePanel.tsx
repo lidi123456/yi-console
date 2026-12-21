@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
-import { syncNativeToCdpCookies, useBrowserProfiles } from '../browserProfiles';
+import { ensureNativeToCdpCookiesSynced, useBrowserProfiles } from '../browserProfiles';
 import { getT, trErr } from '../i18n';
 import { errorToast, useStore } from '../store';
 import { rpc } from '../transport';
@@ -80,9 +80,12 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
     setBusy(true);
     setError('');
     try {
-      const targetPid = typeof extra?.profileId === 'string' ? extra.profileId : '';
+      const explicitPid = typeof extra?.profileId === 'string' ? extra.profileId : '';
+      const targetPid =
+        explicitPid ||
+        (action === 'enable' ? defaultProfile?.id || state?.defaultProfileId || '' : '');
       if (isLocal && targetPid && targetPid !== 'ephemeral') {
-        await syncNativeToCdpCookies(hostId, true, targetPid);
+        await ensureNativeToCdpCookiesSynced(hostId, true, targetPid);
       }
       setState(await rpc(hostId, 'session.browserUse', { sessionId: info.id, action, ...extra }));
       if (closeOnDone) setOpen(false);

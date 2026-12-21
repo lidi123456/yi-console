@@ -557,6 +557,48 @@ async fn e2e_borrowed_real_browser() {
     assert!(c.contains("sid=abc123") && c.contains("httpOnly"), "{c}");
     call("browser_cookies", json!({"action": "set", "name": "flag", "value": "on"})).await.unwrap();
     assert!(call("browser_eval", json!({"expression": "document.cookie"})).await.unwrap().page.unwrap().contains("flag=on"));
+    // Cross-engine raw cookie import: __Host- prefix, __Secure- domain, host-only, and .domain cookies must all succeed
+    let imported_batch = vec![
+        crate::RawCookie {
+            name: "__Host-auth".into(),
+            value: "host-secret".into(),
+            domain: "login.example.test".into(),
+            path: "/".into(),
+            expires: None,
+            http_only: true,
+            secure: true,
+            same_site: Some("Strict".into()),
+            partition_key: None,
+        },
+        crate::RawCookie {
+            name: "__Secure-sso".into(),
+            value: "sso-secret".into(),
+            domain: ".example.test".into(),
+            path: "/".into(),
+            expires: None,
+            http_only: true,
+            secure: true,
+            same_site: Some("Lax".into()),
+            partition_key: None,
+        },
+        crate::RawCookie {
+            name: "host_only".into(),
+            value: "ho1".into(),
+            domain: "app.example.test".into(),
+            path: "/portal".into(),
+            expires: None,
+            http_only: false,
+            secure: false,
+            same_site: Some("Lax".into()),
+            partition_key: None,
+        },
+    ];
+    let (imp_ok, imp_skip) = b.cookies_import_raw(&imported_batch).await.unwrap();
+    assert_eq!((imp_ok, imp_skip), (3, 0), "all __Host-, __Secure-, and host-only cookies must import cleanly");
+    let all_raw = b.cookies_list_raw(None, true).await.unwrap();
+    assert!(all_raw.iter().any(|x| x.name == "__Host-auth" && x.domain == "login.example.test" && x.secure && x.http_only));
+    assert!(all_raw.iter().any(|x| x.name == "__Secure-sso" && x.domain == ".example.test" && x.secure && x.http_only));
+    assert!(all_raw.iter().any(|x| x.name == "host_only" && x.domain == "app.example.test" && x.path == "/portal"));
     call("browser_storage", json!({"action": "set", "key": "feature", "value": "beta"})).await.unwrap();
     assert_eq!(call("browser_storage", json!({"key": "feature"})).await.unwrap().page.unwrap(), "beta");
     assert!(call("browser_storage", json!({})).await.unwrap().page.unwrap().contains("\"feature\": \"beta\""));

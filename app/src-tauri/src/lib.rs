@@ -96,6 +96,17 @@ mod webtab {
         let _ = (profile_id, scope);
         Err(unsupported())
     }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ProfileCookiesState {
+        pub mtime_ms: u64,
+        pub has_live_webview: bool,
+    }
+    #[tauri::command]
+    pub async fn webtab_profile_cookies_state(profile_id: String) -> Result<ProfileCookiesState, crate::HubCallError> {
+        let _ = profile_id;
+        Err(unsupported())
+    }
     #[tauri::command]
     pub async fn webtab_profile_cookies_list(profile_id: String) -> Result<Vec<NativeCookie>, crate::HubCallError> {
         let _ = profile_id;
@@ -792,6 +803,7 @@ pub fn run() {
             webtab::webtab_cookies_delete,
             webtab::webtab_clear_data,
             webtab::webtab_clear_profile_data,
+            webtab::webtab_profile_cookies_state,
             webtab::webtab_profile_cookies_list,
             webtab::webtab_profile_cookies_import,
             webtab::webtab_open_devtools,

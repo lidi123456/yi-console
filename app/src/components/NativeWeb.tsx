@@ -886,6 +886,15 @@ export function nativeCookiesImport(label: string, cookies: BrowserCookie[]): Pr
   return invoke<{ imported: number; skipped: number }>('webtab_cookies_import', { label, cookies });
 }
 
+export interface NativeProfileCookiesState {
+  mtimeMs: number;
+  hasLiveWebview: boolean;
+}
+
+export function nativeProfileCookiesState(profileId: string): Promise<NativeProfileCookiesState> {
+  return invoke<NativeProfileCookiesState>('webtab_profile_cookies_state', { profileId });
+}
+
 export function nativeProfileCookiesList(profileId: string): Promise<BrowserCookie[]> {
   return invoke<BrowserCookie[]>('webtab_profile_cookies_list', { profileId });
 }

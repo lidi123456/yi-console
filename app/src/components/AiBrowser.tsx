@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
-import { syncNativeToCdpCookies, useBrowserProfiles } from '../browserProfiles';
+import {
+  ensureNativeToCdpCookiesSynced,
+  getCachedBrowserProfiles,
+  useBrowserProfiles,
+} from '../browserProfiles';
 import { getT, useLang } from '../i18n';
 import { isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
-import { errorToast, onBrowserView, sessionInfo, useStore } from '../store';
+import { errorToast, isLocalHostId, onBrowserView, sessionInfo, useStore } from '../store';
 import { rpc } from '../transport';
 import type { BrowserViewStatus } from '../types';
 import { openBrowserProfileModal } from './BrowserProfileModal';
@@ -214,9 +218,18 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
     if (!editing) setAddress(status?.url && status.url !== 'about:blank' ? status.url : '');
   }, [status?.url, editing]);
 
+  const activeProfileId = status?.profileId !== undefined ? (status.profileId ?? '') : sessionProfileId;
+  const activeProfile = useMemo(
+    () => (activeProfileId ? profiles.find((p) => p.id === activeProfileId) : undefined),
+    [profiles, activeProfileId],
+  );
+
   const control = async (action: string, params: Record<string, unknown> = {}) => {
     setBusy(true);
     try {
+      if ((action === 'start' || action === 'open') && isLocal && activeProfileId) {
+        await ensureNativeToCdpCookiesSynced(hostId, true, activeProfileId);
+      }
       await rpc(hostId, 'session.browserUse', { sessionId, action, ...params });
     } catch (e) {
       errorToast(e);
@@ -225,18 +238,12 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
     }
   };
 
-  const activeProfileId = status?.profileId !== undefined ? (status.profileId ?? '') : sessionProfileId;
-  const activeProfile = useMemo(
-    () => (activeProfileId ? profiles.find((p) => p.id === activeProfileId) : undefined),
-    [profiles, activeProfileId],
-  );
-
   const switchProfile = async (nextPid: string) => {
     if ((nextPid || '') === (activeProfileId || '') || busy) return;
     setBusy(true);
     try {
       if (nextPid && isLocal) {
-        await syncNativeToCdpCookies(hostId, true, nextPid);
+        await ensureNativeToCdpCookiesSynced(hostId, true, nextPid);
       }
       await rpc(hostId, 'session.browserUse', {
         sessionId,
@@ -485,7 +492,7 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
             onClick={() => {
               void (async () => {
                 if (defaultProfile && isLocal) {
-                  await syncNativeToCdpCookies(hostId, true, defaultProfile.id);
+                  await ensureNativeToCdpCookiesSynced(hostId, true, defaultProfile.id);
                 }
                 await control('enable');
               })();
@@ -763,6 +770,15 @@ function AiCursor({ p, w, h }: { p: { x: number; y: number; clicks: number }; w:
 export async function handToAiBrowser(hostId: string, sessionId: string, url: string, profileId?: string) {
   const info = sessionInfo(hostId, sessionId);
   const pid = (profileId ?? '').trim();
+  if (isLocalHostId(hostId)) {
+    const resolvedPid =
+      pid ||
+      (info?.browserUse ? (info.browserProfileId ?? '').trim() : '') ||
+      (getCachedBrowserProfiles(hostId).find((p) => p.isDefault)?.id ?? '');
+    if (resolvedPid) {
+      await ensureNativeToCdpCookiesSynced(hostId, true, resolvedPid);
+    }
+  }
   if (!info?.browserUse) {
     await rpc(hostId, 'session.browserUse', {
       sessionId,

@@ -1631,6 +1631,11 @@ export function hostStatus(hostId: string): HostStatus {
   return state.hosts.find((h) => h.config.id === hostId)?.status ?? {};
 }
 
+export function isLocalHostId(hostId: string): boolean {
+  const host = state.hosts.find((h) => h.config.id === hostId);
+  return host ? host.config.kind === 'local' : hostId === 'local';
+}
+
 /** Unified v2 detected AI agents on a host (`hello.agents`). */
 export function hostAgents(hostId: string): AgentInfo[] {
   return hostStatus(hostId).hello?.agents ?? [];

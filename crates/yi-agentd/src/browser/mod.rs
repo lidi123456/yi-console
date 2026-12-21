@@ -730,12 +730,28 @@ fn clear_disk_cache(profile: &std::path::Path) -> Result<()> {
 }
 
 const COOKIE_SEED_FILE: &str = ".yi-cookie-seed.json";
+const COOKIE_DELETE_SEED_FILE: &str = ".yi-cookie-deletes.json";
 
-fn write_cookie_seed(profile_dir: &std::path::Path, cookies: &[BrowserCookie]) -> Result<()> {
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CookieDeleteSeed {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partition_key: Option<Value>,
+}
+
+fn write_restricted_json<T: serde::Serialize + ?Sized>(path: &std::path::Path, value: &T) -> Result<()> {
     use std::io::Write;
-    std::fs::create_dir_all(profile_dir)?;
-    let bytes = serde_json::to_vec(cookies)?;
-    let path = profile_dir.join(COOKIE_SEED_FILE);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec(value)?;
     #[cfg(unix)]
     let mut f = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -744,16 +760,118 @@ fn write_cookie_seed(profile_dir: &std::path::Path, cookies: &[BrowserCookie]) -
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(&path)?
+            .open(path)?
     };
     #[cfg(not(unix))]
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&path)?;
+        .open(path)?;
     f.write_all(&bytes)?;
     Ok(())
+}
+
+fn write_cookie_seed(profile_dir: &std::path::Path, cookies: &[BrowserCookie]) -> Result<()> {
+    write_restricted_json(&profile_dir.join(COOKIE_SEED_FILE), cookies)
+}
+
+fn write_cookie_delete_seed(profile_dir: &std::path::Path, deletes: &[CookieDeleteSeed]) -> Result<()> {
+    let path = profile_dir.join(COOKIE_DELETE_SEED_FILE);
+    if deletes.is_empty() {
+        remove_file_retry(&path)?;
+        return Ok(());
+    }
+    write_restricted_json(&path, deletes)
+}
+
+fn has_persisted_chrome_cookies(profile_dir: &std::path::Path) -> bool {
+    [
+        "Default/Network/Cookies",
+        "Default/Network/Cookies-journal",
+        "Default/Cookies",
+        "Default/Cookies-journal",
+    ]
+    .iter()
+    .any(|rel| profile_dir.join(rel).exists())
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    if hostport.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let end = after_open.find(']')?;
+        let host = &after_open[..end];
+        return (!host.is_empty()).then_some(host);
+    }
+    let host = hostport.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+fn cookie_domain_matches_host(cookie_domain: &str, host: &str) -> bool {
+    let cd = cookie_domain.trim();
+    if cd.is_empty() || host.is_empty() {
+        return false;
+    }
+    if let Some(bare) = cd.strip_prefix('.') {
+        if bare.is_empty() {
+            return false;
+        }
+        host.eq_ignore_ascii_case(bare)
+            || (host.len() > bare.len()
+                && host.as_bytes()[host.len() - bare.len() - 1] == b'.'
+                && host[host.len() - bare.len()..].eq_ignore_ascii_case(bare))
+    } else {
+        cd.eq_ignore_ascii_case(host)
+    }
+}
+
+fn cookie_matches_delete(
+    c: &BrowserCookie,
+    name: &str,
+    domain: Option<&str>,
+    path: Option<&str>,
+    url: Option<&str>,
+    partition_key: Option<&Value>,
+) -> bool {
+    if c.name != name {
+        return false;
+    }
+    if c.partition_key.as_ref() != partition_key {
+        return false;
+    }
+    let dom = domain.map(str::trim).filter(|s| !s.is_empty());
+    let u = url.map(str::trim).filter(|s| !s.is_empty());
+    match (dom, u) {
+        (Some(d), _) => {
+            if !c.domain.eq_ignore_ascii_case(d) {
+                return false;
+            }
+        }
+        (None, Some(raw_url)) => {
+            let Some(host) = extract_url_host(raw_url) else {
+                return false;
+            };
+            if !cookie_domain_matches_host(&c.domain, host) {
+                return false;
+            }
+        }
+        (None, None) => return false,
+    }
+    if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+        let cp = if c.path.is_empty() { "/" } else { c.path.as_str() };
+        if cp != p {
+            return false;
+        }
+    }
+    true
 }
 
 fn clear_disk_cookies(profile: &std::path::Path) -> Result<()> {
@@ -763,6 +881,7 @@ fn clear_disk_cookies(profile: &std::path::Path) -> Result<()> {
         "Default/Cookies",
         "Default/Cookies-journal",
         COOKIE_SEED_FILE,
+        COOKIE_DELETE_SEED_FILE,
     ] {
         remove_file_retry(&profile.join(rel))?;
     }
@@ -2007,7 +2126,80 @@ impl Browsers {
             }
             let count = list.len();
             write_cookie_seed(&host.profile_dir, &merged)?;
+            // Prune any queued pending delete tombstones superseded by freshly imported cookies.
+            let del_path = host.profile_dir.join(COOKIE_DELETE_SEED_FILE);
+            if let Ok(bytes) = std::fs::read(&del_path) {
+                if let Ok(mut pending_dels) = serde_json::from_slice::<Vec<CookieDeleteSeed>>(&bytes) {
+                    let before = pending_dels.len();
+                    pending_dels.retain(|d| {
+                        !list.iter().any(|c| {
+                            cookie_matches_delete(
+                                c,
+                                &d.name,
+                                d.domain.as_deref(),
+                                d.path.as_deref(),
+                                d.url.as_deref(),
+                                d.partition_key.as_ref(),
+                            )
+                        })
+                    });
+                    if pending_dels.len() != before {
+                        write_cookie_delete_seed(&host.profile_dir, &pending_dels)?;
+                    }
+                }
+            }
             return Ok(json!({ "imported": count, "skipped": 0, "seeded": true }));
+        }
+        if action == "delete" {
+            let name = p["name"].as_str().map(str::trim).unwrap_or("");
+            if name.is_empty() {
+                bail!("Missing cookie name");
+            }
+            let domain = p["domain"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let path = p["path"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let url = p["url"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let partition_key = p.get("partitionKey").filter(|v| !v.is_null()).cloned();
+            let _pguard = host.lock.lock().await;
+            if let Some(b) = host.live_root() {
+                *host.last_used.lock().unwrap() = Some(Instant::now());
+                b.cookie_delete_raw(name, domain, path, url, partition_key.as_ref()).await?;
+                return Ok(json!({ "ok": true }));
+            }
+            // Chrome is not running yet: prune matching entries from `.yi-cookie-seed.json`, and if Chrome already has
+            // a persisted Cookies DB on disk, queue a delete tombstone for next launch without spawning Chrome now.
+            let seed_path = host.profile_dir.join(COOKIE_SEED_FILE);
+            if let Ok(bytes) = std::fs::read(&seed_path) {
+                if let Ok(mut seeded) = serde_json::from_slice::<Vec<BrowserCookie>>(&bytes) {
+                    let before = seeded.len();
+                    seeded.retain(|c| !cookie_matches_delete(c, name, domain, path, url, partition_key.as_ref()));
+                    if seeded.len() != before {
+                        if seeded.is_empty() {
+                            let _ = remove_file_retry(&seed_path);
+                        } else {
+                            write_cookie_seed(&host.profile_dir, &seeded)?;
+                        }
+                    }
+                }
+            }
+            if has_persisted_chrome_cookies(&host.profile_dir) {
+                let del_path = host.profile_dir.join(COOKIE_DELETE_SEED_FILE);
+                let mut dels: Vec<CookieDeleteSeed> = std::fs::read(&del_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or_default();
+                let entry = CookieDeleteSeed {
+                    name: name.to_string(),
+                    domain: domain.map(str::to_string),
+                    path: path.map(str::to_string),
+                    url: url.map(str::to_string),
+                    partition_key,
+                };
+                if !dels.contains(&entry) {
+                    dels.push(entry);
+                    write_cookie_delete_seed(&host.profile_dir, &dels)?;
+                }
+            }
+            return Ok(json!({ "ok": true }));
         }
         if action == "clear" {
             self.session_clear_data("", profile_id, true, false).await?;
@@ -2022,7 +2214,7 @@ impl Browsers {
     pub async fn session_cookies(&self, sid: &str, p: &Value, settings: &DaemonSettings) -> Result<Value> {
         let slot = self.slot(sid)?;
         let action = p["action"].as_str().unwrap_or("list");
-        if matches!(action, "import" | "clear") {
+        if matches!(action, "import" | "delete" | "clear") {
             if let Some(pid) = slot.profile_id() {
                 return self.profile_cookies(&pid, p, settings).await;
             }
@@ -2789,6 +2981,27 @@ async fn ensure_profile_root_locked(host: &Arc<ProfileHost>, settings: &DaemonSe
     Ok(root)
 }
 
+async fn apply_cookie_delete_seed(browser: &Browser, profile_dir: &Path, label: &str) {
+    let del_path = profile_dir.join(COOKIE_DELETE_SEED_FILE);
+    let Ok(bytes) = std::fs::read(&del_path) else { return };
+    let _ = std::fs::remove_file(&del_path);
+    let Ok(list) = serde_json::from_slice::<Vec<CookieDeleteSeed>>(&bytes) else { return };
+    for d in list {
+        if let Err(e) = browser
+            .cookie_delete_raw(
+                &d.name,
+                d.domain.as_deref(),
+                d.path.as_deref(),
+                d.url.as_deref(),
+                d.partition_key.as_ref(),
+            )
+            .await
+        {
+            eprintln!("[yi-browser] cookie delete seed failed for {label} ({}): {e:#}", d.name);
+        }
+    }
+}
+
 async fn launch_profile_host(host: &Arc<ProfileHost>, settings: &DaemonSettings) -> Result<Arc<Browser>> {
     let exe = find(settings).ok_or_else(err_browser_missing)?;
     let mut options = LaunchOptions::new(exe, host.profile_dir.clone(), host.headless.load(Ordering::SeqCst));
@@ -2812,13 +3025,28 @@ async fn launch_profile_host(host: &Arc<ProfileHost>, settings: &DaemonSettings)
             })?,
     );
     *host.last_used.lock().unwrap() = Some(Instant::now());
+    apply_cookie_delete_seed(&root, &host.profile_dir, &host.profile_id).await;
     let seed_path = host.profile_dir.join(COOKIE_SEED_FILE);
     if let Ok(bytes) = std::fs::read(&seed_path) {
         let _ = std::fs::remove_file(&seed_path);
         if let Ok(list) = serde_json::from_slice::<Vec<BrowserCookie>>(&bytes) {
             let raw: Vec<RawCookie> = list.into_iter().map(raw_cookie).collect();
             if !raw.is_empty() {
-                let _ = root.cookies_import_raw(&raw).await;
+                match root.cookies_import_raw(&raw).await {
+                    Ok((imported, skipped)) if skipped > 0 => {
+                        eprintln!(
+                            "[yi-browser] cookie seed import for {}: imported={imported} skipped={skipped}",
+                            host.profile_id
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[yi-browser] cookie seed import failed for {}: {e:#}",
+                            host.profile_id
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -2981,13 +3209,24 @@ async fn launch_standalone(
     })?);
     *slot.live.lock().unwrap() = Some(browser.clone());
     slot.touch();
+    apply_cookie_delete_seed(&browser, profile_dir, "standalone").await;
     let seed_path = profile_dir.join(COOKIE_SEED_FILE);
     if let Ok(bytes) = std::fs::read(&seed_path) {
         let _ = std::fs::remove_file(&seed_path);
         if let Ok(list) = serde_json::from_slice::<Vec<BrowserCookie>>(&bytes) {
             let raw: Vec<RawCookie> = list.into_iter().map(raw_cookie).collect();
             if !raw.is_empty() {
-                let _ = browser.cookies_import_raw(&raw).await;
+                match browser.cookies_import_raw(&raw).await {
+                    Ok((imported, skipped)) if skipped > 0 => {
+                        eprintln!(
+                            "[yi-browser] standalone cookie seed import: imported={imported} skipped={skipped}"
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[yi-browser] standalone cookie seed import failed: {e:#}");
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -3605,8 +3844,121 @@ mod tests {
         .await
         .unwrap();
         assert!(container_dir(&pid).join(COOKIE_SEED_FILE).exists());
+        // Unpartitioned delete MUST NOT remove a partitioned CHIPS cookie of the same name/domain
+        b.profile_cookies(
+            &pid,
+            &json!({
+                "action": "delete",
+                "name": "sid",
+                "domain": "127.0.0.1",
+                "path": "/"
+            }),
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert!(container_dir(&pid).join(COOKIE_SEED_FILE).exists());
+        // Partitioned delete with matching partitionKey prunes it cleanly without spawning Chrome
+        b.profile_cookies(
+            &pid,
+            &json!({
+                "action": "delete",
+                "name": "sid",
+                "domain": "127.0.0.1",
+                "path": "/",
+                "partitionKey": { "topLevelSite": "https://site.test" }
+            }),
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert!(!container_dir(&pid).join(COOKIE_SEED_FILE).exists());
+        assert!(!container_dir(&pid).join(COOKIE_DELETE_SEED_FILE).exists());
+
+        // URL-only delete matches only cookies belonging to that URL's host/parent domain, never unrelated domains
+        let c_host = BrowserCookie {
+            name: "tok".into(),
+            value: "1".into(),
+            domain: "app.example.com".into(),
+            path: "/".into(),
+            expires: None,
+            http_only: true,
+            secure: true,
+            same_site: Some("Lax".into()),
+            partition_key: None,
+        };
+        let c_parent = BrowserCookie { domain: ".example.com".into(), ..c_host.clone() };
+        let c_other = BrowserCookie { domain: "evil-example.com".into(), ..c_host.clone() };
+        assert!(cookie_matches_delete(&c_host, "tok", None, Some("/"), Some("https://app.example.com/home"), None));
+        assert!(cookie_matches_delete(&c_parent, "tok", None, Some("/"), Some("https://app.example.com/home"), None));
+        assert!(!cookie_matches_delete(&c_other, "tok", None, Some("/"), Some("https://app.example.com/home"), None));
+        assert!(!cookie_matches_delete(&c_host, "tok", None, Some("/"), None, None));
+
+        // When Chrome has a persisted Cookies DB on disk, idle delete queues a tombstone in .yi-cookie-deletes.json;
+        // importing a partitioned cookie must NOT prune an unpartitioned delete tombstone, whereas importing the
+        // matching unpartitioned cookie prunes it so it is not deleted on launch.
+        std::fs::create_dir_all(container_dir(&pid).join("Default/Network")).unwrap();
+        std::fs::write(container_dir(&pid).join("Default/Network/Cookies"), b"sqlite").unwrap();
+        b.profile_cookies(
+            &pid,
+            &json!({
+                "action": "delete",
+                "name": "sid",
+                "domain": ".example.com",
+                "path": "/"
+            }),
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert!(container_dir(&pid).join(COOKIE_DELETE_SEED_FILE).exists());
+        b.profile_cookies(
+            &pid,
+            &json!({
+                "action": "import",
+                "cookies": [BrowserCookie {
+                    name: "sid".into(),
+                    value: "chips".into(),
+                    domain: ".example.com".into(),
+                    path: "/".into(),
+                    expires: None,
+                    http_only: true,
+                    secure: true,
+                    same_site: Some("Lax".into()),
+                    partition_key: Some(json!({ "topLevelSite": "https://parent.test" })),
+                }]
+            }),
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert!(container_dir(&pid).join(COOKIE_DELETE_SEED_FILE).exists());
+        b.profile_cookies(
+            &pid,
+            &json!({
+                "action": "import",
+                "cookies": [BrowserCookie {
+                    name: "sid".into(),
+                    value: "v2".into(),
+                    domain: ".example.com".into(),
+                    path: "/".into(),
+                    expires: None,
+                    http_only: true,
+                    secure: true,
+                    same_site: Some("Lax".into()),
+                    partition_key: None,
+                }]
+            }),
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert!(!container_dir(&pid).join(COOKIE_DELETE_SEED_FILE).exists());
+        assert!(container_dir(&pid).join(COOKIE_SEED_FILE).exists());
+
         b.session_clear_data(&p2, &pid, true, true).await.unwrap();
         assert!(!container_dir(&pid).join(COOKIE_SEED_FILE).exists());
+        assert!(!container_dir(&pid).join(COOKIE_DELETE_SEED_FILE).exists());
         b.close_container_slot(&p1).await;
         assert!(!b.enabled(&p1) && !b.enabled(&side) && b.enabled(&p2));
         b.close_profile_slots(&pid).await;

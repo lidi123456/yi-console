@@ -10,6 +10,13 @@ import {
   shouldSkipPanelCdpOpen,
 } from '../src/webTabKeys.ts';
 import { browserToolName, isDesktopTool } from '../src/gatewayFold.ts';
+import {
+  buildCookieSyncSnapshot,
+  cookieSyncKey,
+  createNativeSyncTracker,
+  diffChangedCookies,
+  shouldAutoSyncNativeToCdp,
+} from '../src/browserCookieSync.ts';
 
 describe('File Panel web tab profile key encoding & parsing', () => {
   test('parses legacy unprofiled, file preview, AI browser, and profiled web tab keys accurately', () => {
@@ -276,5 +283,124 @@ describe('yi_browser browser_profile gateway folding', () => {
       assert.equal(browserToolName(toolRow), 'browser_profile');
       assert.equal(isDesktopTool(toolRow, { kind: 'browser_use', tool: 'browser_profile' }), true);
     }
+  });
+});
+
+describe('WebView2 <-> CDP cookie sync diffing and freshness guards', () => {
+  test('cookieSyncKey preserves leading-dot domain vs host-only scope and partitionKey', () => {
+    const hostOnly = { name: 'sid', value: '1', domain: 'github.com', path: '/' };
+    const subDomain = { name: 'sid', value: '2', domain: '.github.com', path: '/' };
+    const partitioned = {
+      name: 'sid',
+      value: '3',
+      domain: 'github.com',
+      path: '/',
+      partitionKey: { topLevelSite: 'https://parent.example' },
+    };
+    assert.notEqual(cookieSyncKey(hostOnly), cookieSyncKey(subDomain));
+    assert.notEqual(cookieSyncKey(hostOnly), cookieSyncKey(partitioned));
+  });
+
+  test('diffChangedCookies sends full list on initial sync and only added/updated cookies thereafter', () => {
+    const initial = [
+      { name: '__Host-session', value: 'v1', domain: 'app.example.com', path: '/', httpOnly: true, secure: true, sameSite: 'Strict' },
+      { name: 'prefs', value: 'dark', domain: '.example.com', path: '/', httpOnly: false, secure: true, sameSite: 'Lax' },
+    ];
+    const first = diffChangedCookies(undefined, initial);
+    assert.equal(first.changed.length, 2);
+
+    // No changes -> empty delta (protects fresher CDP cookies from being clobbered)
+    const unchanged = diffChangedCookies(first.nextSnapshot, initial);
+    assert.deepEqual(unchanged.changed, []);
+
+    // New login cookie added + existing cookie value rotated -> only those 2 are returned
+    const updated = [
+      initial[0],
+      { ...initial[1], value: 'light' },
+      { name: 'sso_tok', value: 'fresh', domain: '.sso.example.com', path: '/', httpOnly: true, secure: true, sameSite: 'None' },
+    ];
+    const second = diffChangedCookies(first.nextSnapshot, updated);
+    assert.deepEqual(
+      second.changed.map((c) => c.name),
+      ['prefs', 'sso_tok'],
+    );
+    assert.equal(second.nextSnapshot.size, 3);
+    assert.equal(buildCookieSyncSnapshot(updated).size, 3);
+  });
+
+  test('shouldAutoSyncNativeToCdp triggers on dirty, live webview, or newer disk mtime and skips otherwise', () => {
+    assert.equal(
+      shouldAutoSyncNativeToCdp({ isDirty: true, hasLiveWebview: false, diskMtimeMs: 0, lastSyncedMtimeMs: 0 }),
+      'dirty',
+    );
+    assert.equal(
+      shouldAutoSyncNativeToCdp({ isDirty: true, hasLiveWebview: true, diskMtimeMs: 100, lastSyncedMtimeMs: 200 }),
+      'dirty',
+    );
+    // Live WebView2 reads directly from memory (catching SPA/XHR logins & session cookies) even when clean
+    assert.equal(
+      shouldAutoSyncNativeToCdp({ isDirty: false, hasLiveWebview: true, diskMtimeMs: 500, lastSyncedMtimeMs: 500 }),
+      'live_webview',
+    );
+    assert.equal(
+      shouldAutoSyncNativeToCdp({ isDirty: false, hasLiveWebview: false, diskMtimeMs: 500, lastSyncedMtimeMs: 0 }),
+      'disk_newer',
+    );
+    assert.equal(
+      shouldAutoSyncNativeToCdp({ isDirty: false, hasLiveWebview: false, diskMtimeMs: 500, lastSyncedMtimeMs: 400 }),
+      'disk_newer',
+    );
+    assert.equal(
+      shouldAutoSyncNativeToCdp({ isDirty: false, hasLiveWebview: false, diskMtimeMs: 500, lastSyncedMtimeMs: 500 }),
+      'skip',
+    );
+    assert.equal(
+      shouldAutoSyncNativeToCdp({ isDirty: false, hasLiveWebview: false, diskMtimeMs: 0, lastSyncedMtimeMs: 0 }),
+      'skip',
+    );
+  });
+
+  test('createNativeSyncTracker preserves newer dirtyGen during in-flight sync and aborts commits after resetEpoch', () => {
+    const tracker = createNativeSyncTracker();
+    const k = 'local|bp-work';
+
+    // 1. Page load #1 marks dirty (gen=1); sync starts and captures epoch=0, readDirtyGen=1
+    assert.equal(tracker.markDirty(k), 1);
+    assert.equal(tracker.isDirty(k), true);
+    const epoch1 = tracker.getResetEpoch(k);
+    const readGen1 = tracker.getDirtyGen(k);
+
+    // While sync #1 is awaiting RPC, page load #2 marks dirty again (gen=2)
+    assert.equal(tracker.markDirty(k), 2);
+
+    // Sync #1 finishes: commits snapshot & advances syncedDirtyGen to 1, but gen=2 MUST stay dirty!
+    const snap1 = buildCookieSyncSnapshot([
+      { name: 'a', value: '1', domain: 'example.com', path: '/' },
+    ]);
+    assert.equal(tracker.commitSync(k, { expectedEpoch: epoch1, readDirtyGen: readGen1, nextSnapshot: snap1 }), true);
+    assert.equal(tracker.isDirty(k), true);
+    assert.equal(tracker.getSnapshot(k)?.size, 1);
+
+    // Sync #2 reads at gen=2 and commits cleanly -> now clean
+    const readGen2 = tracker.getDirtyGen(k);
+    const snap2 = buildCookieSyncSnapshot([
+      { name: 'a', value: '1', domain: 'example.com', path: '/' },
+      { name: 'b', value: '2', domain: 'example.com', path: '/' },
+    ]);
+    assert.equal(tracker.commitSync(k, { expectedEpoch: epoch1, readDirtyGen: readGen2, nextSnapshot: snap2 }), true);
+    assert.equal(tracker.isDirty(k), false);
+
+    // 2. Sync #3 starts at epoch=0; while in flight, user clears cookies / deletes container (resetEpoch -> 1)
+    assert.equal(tracker.markDirty(k), 3);
+    const epoch3 = tracker.getResetEpoch(k);
+    const readGen3 = tracker.getDirtyGen(k);
+    assert.equal(tracker.markReset(k), 1);
+    assert.equal(tracker.isDirty(k), false);
+    assert.equal(tracker.getSnapshot(k), undefined);
+
+    // Stale sync #3 tries to commit -> rejected, snapshot stays undefined and isDirty stays false
+    assert.equal(tracker.commitSync(k, { expectedEpoch: epoch3, readDirtyGen: readGen3, nextSnapshot: snap2 }), false);
+    assert.equal(tracker.getSnapshot(k), undefined);
+    assert.equal(tracker.isDirty(k), false);
   });
 });

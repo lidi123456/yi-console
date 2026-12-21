@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { canUseNativeBrowser } from '../browserEngine';
+import {
+  drainNativeSync,
+  resetNativeSyncState,
+  scheduleNativeToCdpDeltaSync,
+  syncNativeCookieDeleteToCdp,
+} from '../browserProfiles';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
 import { errorToast, toast } from '../store';
@@ -240,6 +246,9 @@ export function BrowserCookieDrawer({
       if (effectiveEngine === 'native') {
         if (!activeNativeLabel) throw new Error(t('nativeNoTabForCookies'));
         await nativeCookiesSet(activeNativeLabel, cookie, activeUrl || undefined);
+        if (canUseNative && profileId) {
+          scheduleNativeToCdpDeltaSync(hostId, true, profileId, activeNativeLabel, 0);
+        }
       } else if (sessionId) {
         await rpc(hostId, 'browser.session.cookies', {
           sessionId,
@@ -268,6 +277,9 @@ export function BrowserCookieDrawer({
       if (effectiveEngine === 'native') {
         if (!activeNativeLabel) return;
         await nativeCookiesDelete(activeNativeLabel, c.name, c.domain, c.path || '/');
+        if (canUseNative && profileId) {
+          await syncNativeCookieDeleteToCdp(hostId, true, profileId, c, activeNativeLabel);
+        }
       } else if (sessionId) {
         await rpc(hostId, 'browser.session.cookies', {
           sessionId,
@@ -329,6 +341,9 @@ export function BrowserCookieDrawer({
         } else {
           throw new Error(t('nativeNoTabForCookies'));
         }
+        if (canUseNative && profileId) {
+          scheduleNativeToCdpDeltaSync(hostId, true, profileId, activeNativeLabel || undefined, 0);
+        }
       } else if (sessionId) {
         res = await rpc<{ imported: number; skipped: number }>(hostId, 'browser.session.cookies', {
           sessionId,
@@ -360,6 +375,10 @@ export function BrowserCookieDrawer({
     if (!ok) return;
     setBusy(true);
     try {
+      if (profileId && (target === 'cookies' || target === 'all')) {
+        resetNativeSyncState(hostId, profileId);
+        await drainNativeSync(hostId, profileId);
+      }
       if (meta && sessionId) {
         await rpc(hostId, 'browser.session.clearData', {
           sessionId,

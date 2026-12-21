@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  buildCookieSyncSnapshot,
+  createNativeSyncTracker,
+  diffChangedCookies,
+  shouldAutoSyncNativeToCdp,
+} from './browserCookieSync';
+import {
   NATIVE_WEB,
   nativeCookiesImport,
   nativeCookiesList,
   nativeProfileCookiesImport,
   nativeProfileCookiesList,
+  nativeProfileCookiesState,
   nativeProfileStorageId,
 } from './components/NativeWeb';
+import { isLocalHostId } from './store';
 import { onHubEvent, rpc } from './transport';
 import type { BrowserCookie, BrowserProfileView, SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
@@ -180,27 +188,322 @@ export function cleanupClosedWebTab(hostId: string, closedTabKey: string): void 
 
 // ---------- Local Windows Native WebView2 <-> Host Chrome CDP Cookie Sync ----------
 
+const NATIVE_SYNC_MTIME_STORAGE_KEY = 'bp-native-cdp-mtime';
+const nativeSyncTail = new Map<string, Promise<number>>();
+const nativeSyncTracker = createNativeSyncTracker();
+const nativeProactiveTimers = new Map<string, number>();
+
+function syncStateKey(hostId: string, profileId: string): string {
+  return `${hostId}|${profileId}`;
+}
+
+function readSyncedMtimeMap(): Record<string, number> {
+  const raw = lsGet<Record<string, number> | null>(NATIVE_SYNC_MTIME_STORAGE_KEY, null);
+  return raw && typeof raw === 'object' ? raw : {};
+}
+
+function getLastSyncedNativeMtime(profileId: string): number {
+  const v = readSyncedMtimeMap()[profileId];
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+function setLastSyncedNativeMtime(profileId: string, mtimeMs: number): void {
+  const cur = readSyncedMtimeMap();
+  if (mtimeMs <= 0) {
+    if (!(profileId in cur)) return;
+    delete cur[profileId];
+  } else if (cur[profileId] === mtimeMs) {
+    return;
+  } else {
+    cur[profileId] = mtimeMs;
+  }
+  lsSet(NATIVE_SYNC_MTIME_STORAGE_KEY, cur);
+}
+
+function enqueueProfileSync(key: string, fn: () => Promise<number>): Promise<number> {
+  const prev = nativeSyncTail.get(key) ?? Promise.resolve(0);
+  const next = prev.catch(() => 0).then(fn);
+  nativeSyncTail.set(key, next);
+  void next.finally(() => {
+    if (nativeSyncTail.get(key) === next) nativeSyncTail.delete(key);
+  });
+  return next;
+}
+
+function cancelProactiveTimer(key: string): void {
+  const t = nativeProactiveTimers.get(key);
+  if (t !== undefined) {
+    window.clearTimeout(t);
+    nativeProactiveTimers.delete(key);
+  }
+}
+
+async function readNativeProfileStateSafe(storageId: string): Promise<{ mtimeMs: number; hasLiveWebview: boolean }> {
+  return nativeProfileCookiesState(storageId).catch(() => ({ mtimeMs: 0, hasLiveWebview: false }));
+}
+
+export function resetNativeSyncState(hostId: string, profileId: string): void {
+  if (!profileId) return;
+  const k = syncStateKey(hostId, profileId);
+  cancelProactiveTimer(k);
+  nativeSyncTracker.markReset(k);
+  setLastSyncedNativeMtime(profileId, 0);
+}
+
+/** Wait for any already-in-flight sync task on `(hostId, profileId)` to settle (e.g. before clear/delete RPCs). */
+export async function drainNativeSync(hostId: string, profileId: string): Promise<void> {
+  if (!profileId) return;
+  const pending = nativeSyncTail.get(syncStateKey(hostId, profileId));
+  if (pending) await pending.catch(() => {});
+}
+
+export async function recordNativeToCdpSyncSnapshot(
+  hostId: string,
+  isLocalHost: boolean,
+  profileId: string,
+  cookies: readonly BrowserCookie[],
+  beforeMtimeMs = 0,
+): Promise<void> {
+  if (!NATIVE_WEB || !isLocalHost || !profileId) return;
+  const k = syncStateKey(hostId, profileId);
+  const epochAtCall = nativeSyncTracker.getResetEpoch(k);
+  const dirtyGenAtCall = nativeSyncTracker.getDirtyGen(k);
+  cancelProactiveTimer(k);
+  await enqueueProfileSync(k, async () => {
+    if (nativeSyncTracker.getResetEpoch(k) !== epochAtCall) return 0;
+    const storageId = nativeProfileStorageId(hostId, true, profileId);
+    const afterState = await readNativeProfileStateSafe(storageId);
+    if (nativeSyncTracker.getResetEpoch(k) !== epochAtCall) return 0;
+    const mergedMtime = Math.max(beforeMtimeMs, afterState.mtimeMs);
+    if (
+      nativeSyncTracker.commitSync(k, {
+        expectedEpoch: epochAtCall,
+        readDirtyGen: dirtyGenAtCall,
+        nextSnapshot: buildCookieSyncSnapshot(cookies),
+      }) &&
+      mergedMtime > 0
+    ) {
+      setLastSyncedNativeMtime(profileId, mergedMtime);
+    }
+    return 0;
+  });
+}
+
+/**
+ * Refresh the in-memory snapshot and persisted mtime baseline from WebView2 without pushing to CDP
+ * (e.g. right after importing CDP cookies into WebView2 during a `CDP -> Native` engine switch).
+ */
+export async function refreshNativeSyncBaseline(
+  hostId: string,
+  isLocalHost: boolean,
+  profileId: string,
+  activeNativeLabel?: string,
+): Promise<void> {
+  if (!NATIVE_WEB || !isLocalHost || !profileId) return;
+  const k = syncStateKey(hostId, profileId);
+  const epochAtCall = nativeSyncTracker.getResetEpoch(k);
+  cancelProactiveTimer(k);
+  await enqueueProfileSync(k, async () => {
+    try {
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtCall) return 0;
+      const storageId = nativeProfileStorageId(hostId, true, profileId);
+      const beforeState = await readNativeProfileStateSafe(storageId);
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtCall) return 0;
+      const dirtyGenBeforeRead = nativeSyncTracker.getDirtyGen(k);
+      const cookies = activeNativeLabel
+        ? await nativeCookiesList(activeNativeLabel, true).catch(() => nativeProfileCookiesList(storageId))
+        : await nativeProfileCookiesList(storageId);
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtCall) return 0;
+      const afterState = await readNativeProfileStateSafe(storageId);
+      const mergedMtime = Math.max(beforeState.mtimeMs, afterState.mtimeMs);
+      if (
+        nativeSyncTracker.commitSync(k, {
+          expectedEpoch: epochAtCall,
+          readDirtyGen: dirtyGenBeforeRead,
+          nextSnapshot: buildCookieSyncSnapshot(cookies),
+        }) &&
+        mergedMtime > 0
+      ) {
+        setLastSyncedNativeMtime(profileId, mergedMtime);
+      }
+      return 0;
+    } catch {
+      return 0;
+    }
+  });
+}
+
 export async function syncNativeToCdpCookies(
   hostId: string,
   isLocalHost: boolean,
   profileId: string,
   activeNativeLabel?: string,
+  opts?: { force?: boolean; deltaOnly?: boolean },
 ): Promise<number> {
   if (!NATIVE_WEB || !isLocalHost || !profileId) return 0;
-  try {
-    const storageId = nativeProfileStorageId(hostId, true, profileId);
-    const cookies = activeNativeLabel
-      ? await nativeCookiesList(activeNativeLabel, true)
-      : await nativeProfileCookiesList(storageId);
-    if (!cookies.length) return 0;
-    const r = await rpc<{ imported?: number }>(hostId, 'browser.session.cookies', {
-      profileId,
-      action: 'import',
-      cookies,
+  const k = syncStateKey(hostId, profileId);
+  const force = opts?.force ?? true;
+  const deltaOnly = opts?.deltaOnly ?? false;
+  const epochAtEnqueue = nativeSyncTracker.getResetEpoch(k);
+  cancelProactiveTimer(k);
+  return enqueueProfileSync(k, async () => {
+    try {
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      const storageId = nativeProfileStorageId(hostId, true, profileId);
+      const beforeState = await readNativeProfileStateSafe(storageId);
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      const lastMtime = getLastSyncedNativeMtime(profileId);
+      const isDirty = nativeSyncTracker.isDirty(k);
+      if (!force && !deltaOnly) {
+        const decision = shouldAutoSyncNativeToCdp({
+          isDirty,
+          hasLiveWebview: beforeState.hasLiveWebview || !!activeNativeLabel,
+          diskMtimeMs: beforeState.mtimeMs,
+          lastSyncedMtimeMs: lastMtime,
+        });
+        if (decision === 'skip') return 0;
+      }
+      const dirtyGenBeforeRead = nativeSyncTracker.getDirtyGen(k);
+      const cookies = activeNativeLabel
+        ? await nativeCookiesList(activeNativeLabel, true).catch(() => nativeProfileCookiesList(storageId))
+        : await nativeProfileCookiesList(storageId);
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      // Re-read disk mtime after reading (and after any temporary WebView2 closes/checkpoints SQLite)
+      // so we never record a stale pre-read mtime that would trigger endless temp-webview re-opens.
+      const afterState = await readNativeProfileStateSafe(storageId);
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      const mergedMtime = Math.max(beforeState.mtimeMs, afterState.mtimeMs);
+
+      const prevSnapshot = nativeSyncTracker.getSnapshot(k);
+      const { changed, nextSnapshot } = force
+        ? { changed: cookies, nextSnapshot: buildCookieSyncSnapshot(cookies) }
+        : diffChangedCookies(prevSnapshot, cookies);
+
+      let imported = 0;
+      if (changed.length > 0) {
+        if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+        const r = await rpc<{ imported?: number }>(hostId, 'browser.session.cookies', {
+          profileId,
+          action: 'import',
+          cookies: changed,
+        });
+        if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+        imported = r?.imported ?? changed.length;
+      }
+      if (
+        nativeSyncTracker.commitSync(k, {
+          expectedEpoch: epochAtEnqueue,
+          readDirtyGen: dirtyGenBeforeRead,
+          nextSnapshot,
+        }) &&
+        mergedMtime > 0
+      ) {
+        setLastSyncedNativeMtime(profileId, mergedMtime);
+      }
+      return imported;
+    } catch {
+      return 0;
+    }
+  });
+}
+
+/**
+ * Propagate a single Native WebView2 cookie deletion directly to Host Chrome CDP (or its idle seed/delete files),
+ * then refresh the local WebView2 baseline snapshot and mtime.
+ */
+export async function syncNativeCookieDeleteToCdp(
+  hostId: string,
+  isLocalHost: boolean,
+  profileId: string,
+  cookie: Pick<BrowserCookie, 'name' | 'domain' | 'path' | 'partitionKey'>,
+  activeNativeLabel?: string,
+): Promise<void> {
+  if (!NATIVE_WEB || !isLocalHost || !profileId) return;
+  const k = syncStateKey(hostId, profileId);
+  const epochAtEnqueue = nativeSyncTracker.getResetEpoch(k);
+  cancelProactiveTimer(k);
+  await enqueueProfileSync(k, async () => {
+    try {
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      await rpc(hostId, 'browser.session.cookies', {
+        profileId,
+        action: 'delete',
+        name: cookie.name,
+        domain: cookie.domain,
+        path: cookie.path || '/',
+        ...(cookie.partitionKey !== undefined && cookie.partitionKey !== null
+          ? { partitionKey: cookie.partitionKey }
+          : {}),
+      });
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      const storageId = nativeProfileStorageId(hostId, true, profileId);
+      const beforeState = await readNativeProfileStateSafe(storageId);
+      const dirtyGenBeforeRead = nativeSyncTracker.getDirtyGen(k);
+      const latestNative = activeNativeLabel
+        ? await nativeCookiesList(activeNativeLabel, true).catch(() => nativeProfileCookiesList(storageId))
+        : await nativeProfileCookiesList(storageId);
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      const afterState = await readNativeProfileStateSafe(storageId);
+      const mergedMtime = Math.max(beforeState.mtimeMs, afterState.mtimeMs);
+      if (
+        nativeSyncTracker.commitSync(k, {
+          expectedEpoch: epochAtEnqueue,
+          readDirtyGen: dirtyGenBeforeRead,
+          nextSnapshot: buildCookieSyncSnapshot(latestNative),
+        }) &&
+        mergedMtime > 0
+      ) {
+        setLastSyncedNativeMtime(profileId, mergedMtime);
+      }
+      return 0;
+    } catch {
+      return 0;
+    }
+  });
+}
+
+/**
+ * Ensure local Windows WebView2 cookies are synced into Host Chrome CDP before opening/starting a CDP view.
+ * - If a live WebView2 holds the profile in memory, reads directly from memory and applies only changed deltas
+ *   (catching SPA/XHR logins and session cookies without spawning a temp view or overwriting fresher CDP cookies).
+ * - If no live WebView2 exists, skips immediately when disk mtime is unchanged since the last sync.
+ */
+export async function ensureNativeToCdpCookiesSynced(
+  hostId: string,
+  isLocalHost: boolean,
+  profileId: string,
+  activeNativeLabel?: string,
+): Promise<number> {
+  return syncNativeToCdpCookies(hostId, isLocalHost, profileId, activeNativeLabel, { force: false });
+}
+
+/**
+ * Mark a named local WebView2 profile as having fresh activity and schedule a debounced delta sync into CDP
+ * (writes `.yi-cookie-seed.json` if Chrome is idle, or pushes directly if Chrome is running), eliminating races
+ * when AI tools or CDP tabs later open pages in the same profile.
+ */
+export function scheduleNativeToCdpDeltaSync(
+  hostId: string,
+  isLocalHost: boolean,
+  profileId: string,
+  activeNativeLabel?: string,
+  delayMs = 1200,
+): void {
+  if (!NATIVE_WEB || !isLocalHost || !profileId) return;
+  const k = syncStateKey(hostId, profileId);
+  nativeSyncTracker.markDirty(k);
+  cancelProactiveTimer(k);
+  const run = () => {
+    nativeProactiveTimers.delete(k);
+    void syncNativeToCdpCookies(hostId, true, profileId, activeNativeLabel, {
+      force: false,
+      deltaOnly: true,
     });
-    return r?.imported ?? cookies.length;
-  } catch {
-    return 0;
+  };
+  if (delayMs <= 0) {
+    run();
+  } else if (typeof window !== 'undefined') {
+    nativeProactiveTimers.set(k, window.setTimeout(run, delayMs));
   }
 }
 
@@ -211,22 +514,48 @@ export async function syncCdpToNativeCookies(
   activeNativeLabel?: string,
 ): Promise<number> {
   if (!NATIVE_WEB || !isLocalHost || !profileId) return 0;
-  try {
-    const r = await rpc<{ cookies?: BrowserCookie[] }>(hostId, 'browser.session.cookies', {
-      profileId,
-      action: 'list',
-      all: true,
-    });
-    const cookies = r?.cookies ?? [];
-    if (!cookies.length) return 0;
-    const storageId = nativeProfileStorageId(hostId, true, profileId);
-    const res = activeNativeLabel
-      ? await nativeCookiesImport(activeNativeLabel, cookies)
-      : await nativeProfileCookiesImport(storageId, cookies);
-    return res?.imported ?? 0;
-  } catch {
-    return 0;
-  }
+  const k = syncStateKey(hostId, profileId);
+  const epochAtEnqueue = nativeSyncTracker.getResetEpoch(k);
+  cancelProactiveTimer(k);
+  return enqueueProfileSync(k, async () => {
+    try {
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      const r = await rpc<{ cookies?: BrowserCookie[] }>(hostId, 'browser.session.cookies', {
+        profileId,
+        action: 'list',
+        all: true,
+      });
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      const cookies = r?.cookies ?? [];
+      if (!cookies.length) return 0;
+      const storageId = nativeProfileStorageId(hostId, true, profileId);
+      const res = activeNativeLabel
+        ? await nativeCookiesImport(activeNativeLabel, cookies)
+        : await nativeProfileCookiesImport(storageId, cookies);
+      if (nativeSyncTracker.getResetEpoch(k) !== epochAtEnqueue) return 0;
+      // Refresh our WebView2 baseline snapshot and post-import disk mtime so imported CDP cookies are not bounced back.
+      const beforeState = await readNativeProfileStateSafe(storageId);
+      const dirtyGenBeforeRead = nativeSyncTracker.getDirtyGen(k);
+      const latestNative = activeNativeLabel
+        ? await nativeCookiesList(activeNativeLabel, true).catch(() => cookies)
+        : await nativeProfileCookiesList(storageId).catch(() => cookies);
+      const afterState = await readNativeProfileStateSafe(storageId);
+      const mergedMtime = Math.max(beforeState.mtimeMs, afterState.mtimeMs);
+      if (
+        nativeSyncTracker.commitSync(k, {
+          expectedEpoch: epochAtEnqueue,
+          readDirtyGen: dirtyGenBeforeRead,
+          nextSnapshot: buildCookieSyncSnapshot(latestNative),
+        }) &&
+        mergedMtime > 0
+      ) {
+        setLastSyncedNativeMtime(profileId, mergedMtime);
+      }
+      return res?.imported ?? 0;
+    } catch {
+      return 0;
+    }
+  });
 }
 
 // Automatically sync local Windows WebView2 cookies -> Host Chrome CDP whenever an AI session binds or switches
@@ -251,8 +580,8 @@ onHubEvent((ev) => {
     const prevPid = lastObservedAiSessionProfile.get(key) ?? '';
     if (prevPid === nextPid) return;
     lastObservedAiSessionProfile.set(key, nextPid);
-    if (nextPid && NATIVE_WEB && ev.hostId === 'local') {
-      void syncNativeToCdpCookies(ev.hostId, true, nextPid);
+    if (nextPid && NATIVE_WEB && isLocalHostId(ev.hostId)) {
+      void ensureNativeToCdpCookiesSynced(ev.hostId, true, nextPid);
     }
   }
 });

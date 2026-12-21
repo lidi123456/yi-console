@@ -20,7 +20,6 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 use crate::HubCallError;
 use serde::{Deserialize, Serialize};
-use tauri::webview::cookie::{time::OffsetDateTime, Cookie, Expiration, SameSite};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewBuilder, WebviewUrl};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
@@ -625,52 +624,46 @@ pub struct NativeCookie {
     pub partition_key: Option<serde_json::Value>,
 }
 
-fn same_site_to_str(s: SameSite) -> &'static str {
-    match s {
-        SameSite::Strict => "Strict",
-        SameSite::Lax => "Lax",
-        SameSite::None => "None",
-    }
+#[derive(Clone, Debug, PartialEq)]
+struct NormalizedWin32Cookie {
+    name: String,
+    value: String,
+    /// Raw WebView2 domain: leading `.` indicates a domain-scoped cookie (matches subdomains);
+    /// no leading `.` indicates a host-only cookie.
+    domain: String,
+    path: String,
+    expires: Option<f64>,
+    http_only: bool,
+    secure: bool,
+    same_site: Option<&'static str>,
 }
 
-fn parse_same_site(s: Option<&str>) -> Option<SameSite> {
+fn normalize_same_site_str(s: Option<&str>) -> Option<&'static str> {
     match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("strict") => Some(SameSite::Strict),
-        Some("lax") => Some(SameSite::Lax),
-        Some("none") => Some(SameSite::None),
+        Some("strict") => Some("Strict"),
+        Some("lax") => Some("Lax"),
+        Some("none") => Some("None"),
         _ => None,
     }
 }
 
-fn to_native_cookie(c: Cookie<'static>) -> NativeCookie {
-    let expires = c
-        .expires_datetime()
-        .map(|dt| dt.unix_timestamp() as f64)
-        .filter(|t| *t > 0.0);
-    NativeCookie {
-        name: c.name().to_string(),
-        value: c.value().to_string(),
-        domain: c.domain().unwrap_or("").to_string(),
-        path: c.path().filter(|p| !p.is_empty()).unwrap_or("/").to_string(),
-        expires,
-        http_only: c.http_only().unwrap_or(false),
-        secure: c.secure().unwrap_or(false),
-        same_site: c.same_site().map(|s| same_site_to_str(s).to_string()),
-        partition_key: None,
-    }
-}
-
-fn from_native_cookie(c: &NativeCookie, fallback_url: Option<&str>) -> WtResult<Cookie<'static>> {
+fn normalize_native_cookie_for_write(
+    c: &NativeCookie,
+    fallback_url: Option<&str>,
+) -> WtResult<NormalizedWin32Cookie> {
     if c.partition_key.is_some() {
         return Err(wt_err(
             "webtab.partitionedCookieUnsupported",
             "WebView2 does not yet support writing partitioned cookies",
         ));
     }
-    if c.name.trim().is_empty() {
+    let name = c.name.trim();
+    if name.is_empty() {
         return Err(wt_err("webtab.cookieNameEmpty", "Cookie name cannot be empty"));
     }
-    let domain = {
+    let is_host_prefix = name.starts_with("__Host-");
+    let is_secure_prefix = name.starts_with("__Secure-");
+    let raw_domain = {
         let d = c.domain.trim();
         if !d.is_empty() {
             d.to_string()
@@ -686,24 +679,66 @@ fn from_native_cookie(c: &NativeCookie, fallback_url: Option<&str>) -> WtResult<
             ));
         }
     };
-    let path = if c.path.trim().is_empty() { "/".to_string() } else { c.path.trim().to_string() };
-    let same_site = parse_same_site(c.same_site.as_deref());
-    // WebView2 requires Secure when SameSite=None
-    let secure = c.secure || same_site == Some(SameSite::None);
-    let mut builder = Cookie::build((c.name.clone(), c.value.clone()))
-        .domain(domain)
-        .path(path)
-        .http_only(c.http_only)
-        .secure(secure);
-    if let Some(ss) = same_site {
-        builder = builder.same_site(ss);
-    }
-    if let Some(exp) = c.expires.filter(|t| *t > 0.0) {
-        if let Ok(dt) = OffsetDateTime::from_unix_timestamp(exp as i64) {
-            builder = builder.expires(Expiration::DateTime(dt));
+    let domain = if is_host_prefix {
+        let bare = raw_domain.trim_start_matches('.');
+        if bare.is_empty() {
+            return Err(wt_err_detail(
+                ErrorDetail::new("webtab.cookieMissingDomain").param("name", c.name.clone()),
+                format!("Cookie {} is missing a domain or valid URL", c.name),
+            ));
+        }
+        bare.to_string()
+    } else {
+        raw_domain
+    };
+    let path = if is_host_prefix {
+        "/".to_string()
+    } else if c.path.trim().is_empty() {
+        "/".to_string()
+    } else {
+        c.path.trim().to_string()
+    };
+    let same_site = normalize_same_site_str(c.same_site.as_deref());
+    // WebView2 requires Secure when SameSite=None, and __Host- / __Secure- prefixes also require Secure.
+    let secure = c.secure || same_site == Some("None") || is_host_prefix || is_secure_prefix;
+    let expires = c.expires.filter(|t| t.is_finite() && *t > 0.0);
+    Ok(NormalizedWin32Cookie {
+        name: name.to_string(),
+        value: c.value.clone(),
+        domain,
+        path,
+        expires,
+        http_only: c.http_only,
+        secure,
+        same_site,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileCookiesState {
+    pub mtime_ms: u64,
+    pub has_live_webview: bool,
+}
+
+fn profile_cookies_mtime_in_dir(dir: &Path) -> u64 {
+    let mut max_ms = 0u64;
+    for rel in [
+        "EBWebView/Default/Network/Cookies",
+        "EBWebView/Default/Network/Cookies-wal",
+        "EBWebView/Default/Network/Cookies-journal",
+        "EBWebView/Default/Cookies",
+        "EBWebView/Default/Cookies-journal",
+    ] {
+        if let Ok(md) = std::fs::metadata(dir.join(rel)) {
+            if let Ok(mod_t) = md.modified() {
+                if let Ok(dur) = mod_t.duration_since(std::time::UNIX_EPOCH) {
+                    max_ms = max_ms.max(dur.as_millis() as u64);
+                }
+            }
         }
     }
-    Ok(builder.build())
+    max_ms
 }
 
 #[derive(Deserialize)]
@@ -2104,6 +2139,260 @@ pub async fn webtab_reset(app: AppHandle) {
     }
 }
 
+/// Query cookies directly from WebView2's `ICoreWebView2CookieManager` so raw `Domain`
+/// (leading `.` for domain cookies vs no leading `.` for host-only cookies) is preserved verbatim.
+async fn list_cookies_from_webview(w: &tauri::Webview, uri: Option<String>) -> Result<Vec<NativeCookie>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<NativeCookie>, String>>();
+    let tx_err = std::sync::Arc::new(Mutex::new(Some(tx)));
+    let tx_cb = tx_err.clone();
+    w.with_webview(move |pw| {
+        catch_ui("webtab.cookies_list", move || unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2Cookie, ICoreWebView2_2, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+            };
+            use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
+            use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
+
+            let read_cookie = |cookie: &ICoreWebView2Cookie| -> windows::core::Result<NativeCookie> {
+                let mut name_p = PWSTR::null();
+                cookie.Name(&mut name_p)?;
+                let name = take_pwstr(name_p);
+
+                let mut val_p = PWSTR::null();
+                cookie.Value(&mut val_p)?;
+                let value = take_pwstr(val_p);
+
+                let mut dom_p = PWSTR::null();
+                cookie.Domain(&mut dom_p)?;
+                let domain = take_pwstr(dom_p);
+
+                let mut path_p = PWSTR::null();
+                cookie.Path(&mut path_p)?;
+                let raw_path = take_pwstr(path_p);
+                let path = if raw_path.is_empty() { "/".to_string() } else { raw_path };
+
+                let mut http_only = Default::default();
+                cookie.IsHttpOnly(&mut http_only)?;
+
+                let mut secure = Default::default();
+                cookie.IsSecure(&mut secure)?;
+
+                let mut same_site_raw = COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
+                cookie.SameSite(&mut same_site_raw)?;
+                let same_site = match same_site_raw {
+                    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT => Some("Strict".to_string()),
+                    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX => Some("Lax".to_string()),
+                    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE => Some("None".to_string()),
+                    _ => None,
+                };
+
+                let mut is_session = Default::default();
+                cookie.IsSession(&mut is_session)?;
+
+                let mut exp = 0.0f64;
+                cookie.Expires(&mut exp)?;
+                let expires = if is_session.as_bool() || !exp.is_finite() || exp <= 0.0 {
+                    None
+                } else {
+                    Some(exp)
+                };
+
+                Ok(NativeCookie {
+                    name,
+                    value,
+                    domain,
+                    path,
+                    expires,
+                    http_only: http_only.as_bool(),
+                    secure: secure.as_bool(),
+                    same_site,
+                    partition_key: None,
+                })
+            };
+
+            let start = || -> windows::core::Result<()> {
+                let core2 = pw.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?;
+                let manager = core2.CookieManager()?;
+                let uri_hstr = uri.as_deref().map(HSTRING::from);
+                let uri_pcwstr = match uri_hstr.as_ref() {
+                    Some(h) => PCWSTR::from_raw(h.as_ptr()),
+                    None => PCWSTR::null(),
+                };
+                let tx_done = tx_cb.clone();
+                let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list_opt| {
+                    catch_com("webtab.GetCookiesCompleted", || {
+                        let out = (|| -> Result<Vec<NativeCookie>, String> {
+                            hr.map_err(|e| e.to_string())?;
+                            let Some(list) = list_opt else {
+                                return Ok(Vec::new());
+                            };
+                            let mut count = 0u32;
+                            list.Count(&mut count).map_err(|e| e.to_string())?;
+                            let mut cookies = Vec::with_capacity(count as usize);
+                            for i in 0..count {
+                                if let Ok(item) = list.GetValueAtIndex(i) {
+                                    if let Ok(nc) = read_cookie(&item) {
+                                        cookies.push(nc);
+                                    }
+                                }
+                            }
+                            Ok(cookies)
+                        })();
+                        if let Some(tx) = lock_or_recover(&tx_done).take() {
+                            let _ = tx.send(out);
+                        }
+                        Ok(())
+                    })
+                }));
+                let res = manager.GetCookies(uri_pcwstr, &handler);
+                drop(uri_hstr);
+                res
+            };
+            if let Err(e) = start() {
+                if let Some(tx) = lock_or_recover(&tx_err).take() {
+                    let _ = tx.send(Err(e.to_string()));
+                }
+            }
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .map_err(|_| "Timed out reading WebView2 cookies".to_string())?
+        .map_err(|_| "Failed to read WebView2 cookies".to_string())?
+}
+
+/// Write normalized cookies directly via `ICoreWebView2CookieManager::CreateCookie` + `AddOrUpdateCookie`
+/// so leading `.` domain cookies and host-only cookies keep their exact scope.
+async fn write_cookies_to_webview(
+    w: &tauri::Webview,
+    cookies: Vec<NormalizedWin32Cookie>,
+) -> Result<(usize, usize), String> {
+    if cookies.is_empty() {
+        return Ok((0, 0));
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(usize, usize), String>>();
+    let tx_slot = std::sync::Arc::new(Mutex::new(Some(tx)));
+    w.with_webview(move |pw| {
+        catch_ui("webtab.cookies_write", move || unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2_2, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+            };
+            use windows::core::{HSTRING, Interface};
+
+            let res = (|| -> windows::core::Result<(usize, usize)> {
+                let core2 = pw.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?;
+                let manager = core2.CookieManager()?;
+                let mut imported = 0usize;
+                let mut skipped = 0usize;
+                for c in &cookies {
+                    let name = HSTRING::from(&c.name);
+                    let value = HSTRING::from(&c.value);
+                    let domain = HSTRING::from(&c.domain);
+                    let path = HSTRING::from(&c.path);
+                    let Ok(item) = manager.CreateCookie(&name, &value, &domain, &path) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if let Some(exp) = c.expires {
+                        let _ = item.SetExpires(exp);
+                    }
+                    let _ = item.SetIsHttpOnly(c.http_only);
+                    let _ = item.SetIsSecure(c.secure);
+                    if let Some(ss) = c.same_site {
+                        let kind = match ss {
+                            "Strict" => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+                            "Lax" => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                            _ => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+                        };
+                        let _ = item.SetSameSite(kind);
+                    }
+                    if manager.AddOrUpdateCookie(&item).is_ok() {
+                        imported += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                Ok((imported, skipped))
+            })();
+            if let Some(tx) = lock_or_recover(&tx_slot).take() {
+                let _ = tx.send(res.map_err(|e| e.to_string()));
+            }
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .map_err(|_| "Timed out writing WebView2 cookies".to_string())?
+        .map_err(|_| "Failed to write WebView2 cookies".to_string())?
+}
+
+async fn delete_cookie_from_webview(
+    w: &tauri::Webview,
+    name: String,
+    domain: String,
+    path: String,
+) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let tx_slot = std::sync::Arc::new(Mutex::new(Some(tx)));
+    w.with_webview(move |pw| {
+        catch_ui("webtab.cookies_delete", move || unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+            use windows::core::{HSTRING, Interface};
+
+            let res = (|| -> windows::core::Result<()> {
+                let core2 = pw.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?;
+                let manager = core2.CookieManager()?;
+                let item = manager.CreateCookie(
+                    &HSTRING::from(&name),
+                    &HSTRING::new(),
+                    &HSTRING::from(&domain),
+                    &HSTRING::from(&path),
+                )?;
+                manager.DeleteCookie(&item)
+            })();
+            if let Some(tx) = lock_or_recover(&tx_slot).take() {
+                let _ = tx.send(res.map_err(|e| e.to_string()));
+            }
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .map_err(|_| "Timed out deleting WebView2 cookie".to_string())?
+        .map_err(|_| "Failed to delete WebView2 cookie".to_string())?
+}
+
+async fn clear_cookies_on_webview(w: &tauri::Webview) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let tx_slot = std::sync::Arc::new(Mutex::new(Some(tx)));
+    w.with_webview(move |pw| {
+        catch_ui("webtab.cookies_clear", move || unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+            use windows::core::Interface;
+
+            let res = (|| -> windows::core::Result<()> {
+                let core2 = pw.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?;
+                core2.CookieManager()?.DeleteAllCookies()
+            })();
+            if let Some(tx) = lock_or_recover(&tx_slot).take() {
+                let _ = tx.send(res.map_err(|e| e.to_string()));
+            }
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    let res = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .map_err(|_| "Timed out clearing WebView2 cookies".to_string())?
+        .map_err(|_| "Failed to clear WebView2 cookies".to_string())?;
+    res?;
+    // Flush WebView2's CookieManager IPC queue before returning so temporary webviews persist the clear before closing.
+    let _ = list_cookies_from_webview(w, None).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn webtab_cookies_list(
     app: AppHandle,
@@ -2118,20 +2407,19 @@ pub async fn webtab_cookies_list(
     } else {
         let raw = url.as_deref().map(str::trim).filter(|s| !s.is_empty());
         match raw {
-            Some(s) => Some(Url::parse(s).map_err(|_| wt_err("webtab.invalidUrl", "Invalid URL"))?),
-            None => w.url().ok().filter(|u| matches!(u.scheme(), "http" | "https")),
+            Some(s) => Some(
+                Url::parse(s)
+                    .map_err(|_| wt_err("webtab.invalidUrl", "Invalid URL"))?
+                    .to_string(),
+            ),
+            None => w
+                .url()
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+                .map(|u| u.to_string()),
         }
     };
-    let list = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<Cookie<'static>>, String> {
-        if let Some(u) = target_url {
-            w.cookies_for_url(u).map_err(|e| e.to_string())
-        } else {
-            w.cookies().map_err(|e| e.to_string())
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    Ok(list.into_iter().map(to_native_cookie).collect())
+    list_cookies_from_webview(&w, target_url).await.map_err(HubCallError::from)
 }
 
 #[tauri::command]
@@ -2149,11 +2437,12 @@ pub async fn webtab_cookies_set(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| w.url().ok().map(|u| u.to_string()));
-    let c = from_native_cookie(&cookie, fallback.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || w.set_cookie(c).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(HubCallError::from)
+    let c = normalize_native_cookie_for_write(&cookie, fallback.as_deref())?;
+    let (imported, _) = write_cookies_to_webview(&w, vec![c]).await.map_err(HubCallError::from)?;
+    if imported == 0 {
+        return Err(HubCallError::from("WebView2 rejected this cookie".to_string()));
+    }
+    Ok(())
 }
 
 async fn import_cookies_into_webview(w: tauri::Webview, cookies: Vec<NativeCookie>) -> Result<(usize, usize), String> {
@@ -2161,29 +2450,20 @@ async fn import_cookies_into_webview(w: tauri::Webview, cookies: Vec<NativeCooki
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut imported = 0usize;
-        let mut skipped = 0usize;
-        for c in &cookies {
-            if c.partition_key.is_some() || c.expires.is_some_and(|t| t > 0.0 && t < now) {
-                skipped += 1;
-                continue;
-            }
-            match from_native_cookie(c, None) {
-                Ok(parsed) => {
-                    if w.set_cookie(parsed).is_ok() {
-                        imported += 1;
-                    } else {
-                        skipped += 1;
-                    }
-                }
-                Err(_) => skipped += 1,
-            }
+    let mut normalized = Vec::with_capacity(cookies.len());
+    let mut pre_skipped = 0usize;
+    for c in &cookies {
+        if c.partition_key.is_some() || c.expires.is_some_and(|t| t > 0.0 && t < now) {
+            pre_skipped += 1;
+            continue;
         }
-        (imported, skipped)
-    })
-    .await
-    .map_err(|e| e.to_string())
+        match normalize_native_cookie_for_write(c, None) {
+            Ok(parsed) => normalized.push(parsed),
+            Err(_) => pre_skipped += 1,
+        }
+    }
+    let (imported, write_skipped) = write_cookies_to_webview(&w, normalized).await?;
+    Ok((imported, pre_skipped + write_skipped))
 }
 
 #[tauri::command]
@@ -2215,13 +2495,8 @@ pub async fn webtab_cookies_delete(
     }
     let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     let p = if path.trim().is_empty() { "/".to_string() } else { path.trim().to_string() };
-    let c = Cookie::build((name, String::new()))
-        .domain(domain.trim().to_string())
-        .path(p)
-        .build();
-    tauri::async_runtime::spawn_blocking(move || w.delete_cookie(c).map_err(|e| e.to_string()))
+    delete_cookie_from_webview(&w, name, domain.trim().to_string(), p)
         .await
-        .map_err(|e| e.to_string())?
         .map_err(HubCallError::from)
 }
 
@@ -2233,20 +2508,40 @@ async fn clear_data_on_webview(w: tauri::Webview, scope: &str) -> WtResult<()> {
     use windows::core::Interface;
 
     match scope {
-        "all" => tauri::async_runtime::spawn_blocking(move || w.clear_all_browsing_data().map_err(|e| e.to_string()))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(HubCallError::from),
-        "cookies" => tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-            let list = w.cookies().map_err(|e| e.to_string())?;
-            for c in list {
-                let _ = w.delete_cookie(c);
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(HubCallError::from),
+        "all" => {
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+            let tx_err = std::sync::Arc::new(Mutex::new(Some(tx)));
+            let tx_cb = tx_err.clone();
+            w.with_webview(move |pw| {
+                catch_ui("webtab.clear_all", move || unsafe {
+                    let start = || -> windows::core::Result<()> {
+                        let core = pw.controller().CoreWebView2()?;
+                        let profile = core.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile2>()?;
+                        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |r| {
+                            catch_com("webtab.ClearBrowsingDataAllCompleted", || {
+                                if let Some(tx) = lock_or_recover(&tx_cb).take() {
+                                    let _ = tx.send(r.map_err(|e| e.to_string()));
+                                }
+                                Ok(())
+                            })
+                        }));
+                        profile.ClearBrowsingDataAll(&handler)
+                    };
+                    if let Err(e) = start() {
+                        if let Some(tx) = lock_or_recover(&tx_err).take() {
+                            let _ = tx.send(Err(e.to_string()));
+                        }
+                    }
+                });
+            })
+            .map_err(|e| e.to_string())?;
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                .await
+                .map_err(|_| wt_err("webtab.clearCacheTimeout", "Timed out clearing browsing data"))?
+                .map_err(|_| wt_err("webtab.clearCacheFailed", "Failed to clear browsing data"))?
+                .map_err(HubCallError::from)
+        }
+        "cookies" => clear_cookies_on_webview(&w).await.map_err(HubCallError::from),
         "cache" => {
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
             let tx_err = std::sync::Arc::new(Mutex::new(Some(tx)));
@@ -2334,11 +2629,12 @@ fn open_temp_profile_webview(app: &AppHandle, dir: PathBuf) -> WtResult<tauri::W
     let window = app
         .get_window("main")
         .ok_or_else(|| wt_err("webtab.mainWindowNotFound", "Main window not found"))?;
+    let seq = NEXT_DL_ID.fetch_add(1, Ordering::Relaxed);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
-    let tmp_label = format!("{PREFIX}pck-{ts:x}");
+    let tmp_label = format!("{PREFIX}pck-{ts:x}-{seq}");
     let blank = Url::parse("about:blank").map_err(|e| e.to_string())?;
     let builder = WebviewBuilder::new(&tmp_label, WebviewUrl::External(blank)).data_directory(dir);
     let w = window
@@ -2354,28 +2650,41 @@ fn open_temp_profile_webview(app: &AppHandle, dir: PathBuf) -> WtResult<tauri::W
 }
 
 #[tauri::command]
+pub async fn webtab_profile_cookies_state(
+    app: AppHandle,
+    profile_id: String,
+) -> WtResult<ProfileCookiesState> {
+    let dir = profile_dir(&app, &profile_id)?;
+    let has_live_webview = {
+        let map = lock_or_recover(&PROFILES);
+        map.iter()
+            .any(|(label, pid)| pid == &profile_id && app.get_webview(label).is_some())
+    };
+    let mtime_ms = tauri::async_runtime::spawn_blocking(move || profile_cookies_mtime_in_dir(&dir))
+        .await
+        .map_err(|e| HubCallError::from(e.to_string()))?;
+    Ok(ProfileCookiesState {
+        mtime_ms,
+        has_live_webview,
+    })
+}
+
+#[tauri::command]
 pub async fn webtab_profile_cookies_list(app: AppHandle, profile_id: String) -> WtResult<Vec<NativeCookie>> {
     let dir = profile_dir(&app, &profile_id)?;
     let live_label = lock_or_recover(&PROFILES)
         .iter()
         .find_map(|(k, v)| (v == &profile_id).then(|| k.clone()));
     if let Some(w) = live_label.and_then(|l| app.get_webview(&l)) {
-        let list = tauri::async_runtime::spawn_blocking(move || w.cookies().map_err(|e| e.to_string()))
-            .await
-            .map_err(|e| e.to_string())??;
-        return Ok(list.into_iter().map(to_native_cookie).collect());
+        return list_cookies_from_webview(&w, None).await.map_err(HubCallError::from);
     }
     if !dir.exists() {
         return Ok(Vec::new());
     }
     let w = open_temp_profile_webview(&app, dir)?;
-    let w_read = w.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || w_read.cookies().map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string());
+    let res = list_cookies_from_webview(&w, None).await;
     let _ = w.close();
-    let list = res??;
-    Ok(list.into_iter().map(to_native_cookie).collect())
+    res.map_err(HubCallError::from)
 }
 
 #[tauri::command]
@@ -2403,6 +2712,8 @@ pub async fn webtab_profile_cookies_import(
     })?;
     let w = open_temp_profile_webview(&app, dir)?;
     let res = import_cookies_into_webview(w.clone(), cookies).await;
+    // Flush WebView2's cookie manager IPC queue before closing the temporary webview.
+    let _ = list_cookies_from_webview(&w, None).await;
     let _ = w.close();
     let (imported, skipped) = res?;
     Ok(serde_json::json!({ "imported": imported, "skipped": skipped }))
@@ -2547,15 +2858,35 @@ mod tests {
             same_site: Some("none".into()),
             partition_key: None,
         };
-        let parsed = from_native_cookie(&nc, Some("https://app.example.com/login")).unwrap();
-        assert_eq!(parsed.domain(), Some("app.example.com"));
-        assert_eq!(parsed.path(), Some("/"));
-        assert_eq!(parsed.secure(), Some(true));
-        assert_eq!(parsed.http_only(), Some(true));
-        assert_eq!(parsed.same_site(), Some(SameSite::None));
+        let parsed = normalize_native_cookie_for_write(&nc, Some("https://app.example.com/login")).unwrap();
+        assert_eq!(parsed.domain, "app.example.com");
+        assert_eq!(parsed.path, "/");
+        assert!(parsed.secure);
+        assert!(parsed.http_only);
+        assert_eq!(parsed.same_site, Some("None"));
+
+        // Domain cookie preserves its leading dot verbatim (crucial for subdomain auth cookies)
+        let dot_domain = NativeCookie { domain: ".example.com".into(), ..nc.clone() };
+        let parsed_dot = normalize_native_cookie_for_write(&dot_domain, None).unwrap();
+        assert_eq!(parsed_dot.domain, ".example.com");
+
+        // __Host- cookies strip any leading dot and enforce Secure + Path=/
+        let host_prefixed = NativeCookie {
+            name: "__Host-session".into(),
+            domain: ".github.com".into(),
+            path: "/nested".into(),
+            secure: false,
+            same_site: Some("Lax".into()),
+            ..nc.clone()
+        };
+        let parsed_host = normalize_native_cookie_for_write(&host_prefixed, None).unwrap();
+        assert_eq!(parsed_host.domain, "github.com");
+        assert_eq!(parsed_host.path, "/");
+        assert!(parsed_host.secure);
+
         let mut partitioned = nc.clone();
         partitioned.partition_key = Some(serde_json::json!({ "topLevelSite": "https://parent.example" }));
-        assert!(from_native_cookie(&partitioned, Some("https://app.example.com/login")).is_err());
+        assert!(normalize_native_cookie_for_write(&partitioned, Some("https://app.example.com/login")).is_err());
 
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2569,6 +2900,9 @@ mod tests {
         std::fs::write(src.join("EBWebView/Default/Network/Cookies"), b"db").unwrap();
         std::fs::write(src.join("EBWebView/Default/Cache/data_0"), b"cache").unwrap();
         std::fs::write(src.join("lockfile"), b"lock").unwrap();
+
+        assert!(profile_cookies_mtime_in_dir(&src) > 0);
+        assert_eq!(profile_cookies_mtime_in_dir(&dst), 0);
 
         copy_dir_filtered(&src, &dst).unwrap();
         assert!(dst.join("EBWebView/Default/Network/Cookies").exists());

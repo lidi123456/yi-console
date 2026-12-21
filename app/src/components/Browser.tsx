@@ -14,10 +14,14 @@ import { canUseNativeBrowser, resolveBrowserEngine } from '../browserEngine';
 import {
   acquirePanelCdpViewSid,
   buildUniqueWebTabKey,
+  drainNativeSync,
+  ensureNativeToCdpCookiesSynced,
   getCachedBrowserProfile,
   parseWebTab,
   recordSessionWebProfileChoice,
   releasePanelCdpViewByIdent,
+  resetNativeSyncState,
+  scheduleNativeToCdpDeltaSync,
   syncCdpToNativeCookies,
   syncNativeToCdpCookies,
   updatePanelCdpTabKey,
@@ -655,7 +659,7 @@ export function BrowserPane({
     setSwitchingEngine(true);
     try {
       if (targetEngine === 'cdp') {
-        await syncNativeToCdpCookies(hostId, isLocal, profileId, activeNativeLabel);
+        await syncNativeToCdpCookies(hostId, isLocal, profileId, activeNativeLabel, { force: true });
       } else {
         await syncCdpToNativeCookies(hostId, isLocal, profileId, activeNativeLabel);
         releasePanelCdpViewByIdent(hostId, view);
@@ -809,6 +813,9 @@ export function BrowserPane({
     const staleForPending = !!pending && (typeof e.navSeq !== 'number' || e.navSeq < pending.navSeq);
     if (e.kind === 'loading') setLoading(true);
     else if ((e.kind === 'loaded' || e.kind === 'error' || e.kind === 'blocked') && !staleForPending) setLoading(false);
+    if (e.kind === 'loaded' && !staleForPending && !isCdpMode && canUseNative && profileId) {
+      scheduleNativeToCdpDeltaSync(hostId, true, profileId, activeNativeLabel);
+    }
     if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.title !== undefined && !staleForPending) {
       setPageTitle(e.title);
     }
@@ -956,6 +963,10 @@ export function BrowserPane({
   const handleDataCleared = async (scope: 'cache' | 'cookies' | 'all') => {
     if (!profileId) return;
     try {
+      if (scope === 'cookies' || scope === 'all') {
+        resetNativeSyncState(hostId, profileId);
+        await drainNativeSync(hostId, profileId);
+      }
       if (effectiveEngine === 'native' && canUseNative && nativeStorageId) {
         await nativeClearProfileData(nativeStorageId, scope);
       } else if (isCdpMode) {
@@ -1128,7 +1139,7 @@ export function BrowserPane({
             onClick={() => {
               void (async () => {
                 if (profileId && effectiveEngine === 'native') {
-                  await syncNativeToCdpCookies(hostId, isLocal, profileId, activeNativeLabel);
+                  await ensureNativeToCdpCookiesSynced(hostId, isLocal, profileId, activeNativeLabel);
                 }
                 await handToAiBrowser(hostId, sessionId!, handoffUrl, profileId || undefined);
                 onOpenTab?.(AI_PREFIX + sessionId);
@@ -1303,6 +1314,7 @@ export function BrowserPane({
             <CdpViewportPane
               key={cdpViewSid}
               hostId={hostId}
+              isLocal={isLocal}
               viewSid={cdpViewSid}
               profileId={profileId}
               url={url}

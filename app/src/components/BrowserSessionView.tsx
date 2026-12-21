@@ -17,6 +17,14 @@ import {
   isLocalBrowserHost,
   resolveBrowserEngine,
 } from '../browserEngine';
+import {
+  drainNativeSync,
+  ensureNativeToCdpCookiesSynced,
+  recordNativeToCdpSyncSnapshot,
+  refreshNativeSyncBaseline,
+  resetNativeSyncState,
+  scheduleNativeToCdpDeltaSync,
+} from '../browserProfiles';
 import { clampZoom, MAX_ZOOM, MIN_ZOOM, stepZoom } from '../browserZoom';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
@@ -57,6 +65,8 @@ import {
   nativeClearProfileData,
   nativeCookiesList,
   nativeOpenDevTools,
+  nativeProfileCookiesList,
+  nativeProfileCookiesState,
   nativeProfileStorageId,
   nativeSetZoom,
   nativeToggleInspect,
@@ -488,7 +498,9 @@ export function BrowserSessionView({
     setNativeResolved({ src: u.toString(), forTab: activeNativeTab.id, navSeq });
   }, [effectiveEngine, activeNativeTab.id, activeNativeTab.url, key]);
 
+  const activeNativeLabelRef = useRef('');
   const handleNativeLabelReady = useCallback((label: string) => {
+    activeNativeLabelRef.current = label;
     setActiveNativeLabel(label);
   }, []);
 
@@ -500,19 +512,25 @@ export function BrowserSessionView({
     return pending.cookies;
   }, []);
 
-  const handleInitialCookiesImported = useCallback((res: { imported: number; skipped: number }) => {
-    const alreadyNotified = deferredImportToastRef.current;
-    deferredImportToastRef.current = false;
-    if (alreadyNotified) {
-      toast(t('cookiesImported', { imported: res.imported, skipped: res.skipped }));
-      return;
-    }
-    toast(
-      res.skipped > 0
-        ? t('switchedToNativeMigratedSkipped', { count: res.imported, skipped: res.skipped })
-        : t('switchedToNativeMigrated', { count: res.imported }),
-    );
-  }, []);
+  const handleInitialCookiesImported = useCallback(
+    (res: { imported: number; skipped: number }) => {
+      if (canUseNative && profileId) {
+        void refreshNativeSyncBaseline(hostId, true, profileId, activeNativeLabelRef.current || undefined);
+      }
+      const alreadyNotified = deferredImportToastRef.current;
+      deferredImportToastRef.current = false;
+      if (alreadyNotified) {
+        toast(t('cookiesImported', { imported: res.imported, skipped: res.skipped }));
+        return;
+      }
+      toast(
+        res.skipped > 0
+          ? t('switchedToNativeMigratedSkipped', { count: res.imported, skipped: res.skipped })
+          : t('switchedToNativeMigrated', { count: res.imported }),
+      );
+    },
+    [canUseNative, hostId, profileId],
+  );
 
   const handleInitialCookiesError = useCallback((e: unknown) => {
     deferredImportToastRef.current = false;
@@ -533,6 +551,10 @@ export function BrowserSessionView({
       if (e.kind === 'loading') setNativeLoading(true);
       else if ((e.kind === 'loaded' || e.kind === 'error' || e.kind === 'blocked') && !staleForPending) {
         setNativeLoading(false);
+      }
+
+      if (e.kind === 'loaded' && !staleForPending && canUseNative && profileId) {
+        scheduleNativeToCdpDeltaSync(hostId, true, profileId, activeNativeLabel);
       }
 
       if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.url && /^https?:/i.test(e.url)) {
@@ -576,7 +598,7 @@ export function BrowserSessionView({
         setNativeResolved({ error: e.title ?? '', forTab: activeNativeTab.id });
       }
     },
-    [activeNativeTab.id, activeNativeTab.url, schedulePersistTabs],
+    [activeNativeTab.id, activeNativeTab.url, schedulePersistTabs, canUseNative, profileId, hostId, activeNativeLabel],
   );
 
   // Downloads popover & state (Native WebView2 + CDP disk/live)
@@ -817,12 +839,18 @@ export function BrowserSessionView({
     if (autoStartKeyRef.current === startKey) return;
     autoStartKeyRef.current = startKey;
     inFlightStartKeyRef.current = startKey;
-    void rpc(hostId, 'browser.session.tabs', {
-      sessionId,
-      action: 'start',
-      tabs: nativeTabs,
-      activeTab: nativeActiveId,
-    })
+    void (async () => {
+      if (canUseNative && profileId) {
+        await ensureNativeToCdpCookiesSynced(hostId, true, profileId);
+      }
+      if (activeStartKeyRef.current !== startKey) return;
+      await rpc(hostId, 'browser.session.tabs', {
+        sessionId,
+        action: 'start',
+        tabs: nativeTabs,
+        activeTab: nativeActiveId,
+      });
+    })()
       .then(() => {
         if (inFlightStartKeyRef.current === startKey) inFlightStartKeyRef.current = '';
         if (activeStartKeyRef.current === startKey) setCdpTabsReady(true);
@@ -831,7 +859,7 @@ export function BrowserSessionView({
         if (inFlightStartKeyRef.current === startKey) inFlightStartKeyRef.current = '';
         if (activeStartKeyRef.current === startKey) setEngineErr(errText(e));
       });
-  }, [cdpPersisted, effectiveEngine, connected, cdpStatus, key, retrySeq, hostId, sessionId, nativeTabs, nativeActiveId]);
+  }, [cdpPersisted, effectiveEngine, connected, cdpStatus, key, retrySeq, hostId, sessionId, nativeTabs, nativeActiveId, canUseNative, profileId]);
 
   // Sync live CDP tabs back into persisted session metadata occasionally when they diverge
   const cdpTabsSyncRef = useRef('');
@@ -1124,6 +1152,9 @@ export function BrowserSessionView({
       if (!cdpPersisted) return;
       setCdpBusy(true);
       try {
+        if ((action === 'start' || action === 'open') && canUseNative && profileId) {
+          await ensureNativeToCdpCookiesSynced(hostId, true, profileId);
+        }
         const next = await rpc<BrowserViewStatus>(hostId, 'session.browserUse', { sessionId, action, ...params });
         if (next && typeof next === 'object') setCdpStatus(next);
       } catch (e) {
@@ -1132,7 +1163,7 @@ export function BrowserSessionView({
         setCdpBusy(false);
       }
     },
-    [cdpPersisted, hostId, sessionId],
+    [cdpPersisted, canUseNative, profileId, hostId, sessionId],
   );
 
   const pageMinZoom = effectiveEngine === 'cdp' ? clampZoom(cdpStatus?.minZoom ?? MIN_ZOOM) : MIN_ZOOM;
@@ -1389,6 +1420,9 @@ export function BrowserSessionView({
     }
     setCdpBusy(true);
     try {
+      if (clean && canUseNative && profileId) {
+        await ensureNativeToCdpCookiesSynced(hostId, true, profileId);
+      }
       await rpc(hostId, 'browser.session.tabs', {
         sessionId,
         action: 'new',
@@ -1480,7 +1514,16 @@ export function BrowserSessionView({
         nativeTabsCache.delete(key);
         const startKey = `${key}:cdp:${retrySeq}`;
         setCdpTabsReady(false);
-        const cookies = activeNativeLabel ? await nativeCookiesList(activeNativeLabel, true).catch(() => []) : [];
+        const beforeState = nativeStorageId
+          ? await nativeProfileCookiesState(nativeStorageId).catch(() => ({ mtimeMs: 0, hasLiveWebview: false }))
+          : { mtimeMs: 0, hasLiveWebview: false };
+        const cookies = activeNativeLabel
+          ? await nativeCookiesList(activeNativeLabel, true).catch(() =>
+              nativeStorageId ? nativeProfileCookiesList(nativeStorageId).catch(() => []) : [],
+            )
+          : nativeStorageId
+            ? await nativeProfileCookiesList(nativeStorageId).catch(() => [])
+            : [];
         const snapshotTabs = nativeTabs;
         autoStartKeyRef.current = startKey;
         inFlightStartKeyRef.current = startKey;
@@ -1493,13 +1536,22 @@ export function BrowserSessionView({
         // Guarantee no resident native WebView2 instances remain parked after switching this session to CDP
         closeWebTabsMatching((k) => k.startsWith(`bs:${hostId}:${sessionId}:`));
         let migrated = 0;
+        let importSucceeded = cookies.length === 0;
         if (cookies.length > 0) {
-          const imp = await rpc<{ imported: number }>(hostId, 'browser.session.cookies', {
-            sessionId,
-            action: 'import',
-            cookies,
-          }).catch(() => ({ imported: 0 }));
-          migrated = imp.imported ?? 0;
+          try {
+            const imp = await rpc<{ imported: number }>(hostId, 'browser.session.cookies', {
+              sessionId,
+              action: 'import',
+              cookies,
+            });
+            migrated = imp.imported ?? 0;
+            importSucceeded = true;
+          } catch {
+            importSucceeded = false;
+          }
+        }
+        if (meta.profileId && importSucceeded) {
+          await recordNativeToCdpSyncSnapshot(hostId, true, meta.profileId, cookies, beforeState.mtimeMs);
         }
         try {
           if (snapshotTabs.some((x) => /^https?:/i.test(x.url))) {
@@ -1579,6 +1631,12 @@ export function BrowserSessionView({
     const ok = await askConfirm({ title, message, okText: t('confirmClear'), danger: target !== 'cache' });
     if (!ok) return;
     try {
+      if (target === 'cookies' || target === 'all') {
+        pendingNativeImportRef.current = null;
+        deferredImportToastRef.current = false;
+        resetNativeSyncState(hostId, meta.profileId);
+        await drainNativeSync(hostId, meta.profileId);
+      }
       await rpc(hostId, 'browser.session.clearData', {
         sessionId,
         cookies: target === 'cookies' || target === 'all',
@@ -1586,10 +1644,6 @@ export function BrowserSessionView({
       });
       if (canUseNative && nativeStorageId) {
         await nativeClearProfileData(nativeStorageId, target);
-      }
-      if (target === 'cookies' || target === 'all') {
-        pendingNativeImportRef.current = null;
-        deferredImportToastRef.current = false;
       }
       if (effectiveEngine === 'native' && activeNativeLabel) {
         setNativeReload((n) => n + 1);
