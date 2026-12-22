@@ -2298,7 +2298,7 @@ fn compact_always_body(body: &str, max_chars: usize) -> String {
     if joined.chars().count() <= max_chars {
         joined
     } else {
-        format!("{}… (call memory_read for full details)", truncate_chars(&joined, max_chars))
+        format!("{}… (call `memory.read` for full details)", truncate_chars(&joined, max_chars))
     }
 }
 

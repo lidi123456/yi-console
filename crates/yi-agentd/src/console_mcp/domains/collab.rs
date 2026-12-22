@@ -17,7 +17,7 @@ use std::sync::Arc;
 use yi_proto::{error_codes, CollabReadScope, ErrorDetail, ExternalMcpTier};
 
 pub const NAME: &str = "collab";
-pub const SUMMARY: &str = "Orchestrate multi-agent collaboration Workers (Run -> Task -> Attempt): spawn, wait, status, diff, apply, send, reply, retry, stop, close, archive, cleanup, plus Worker report/ask signals.";
+pub const SUMMARY: &str = "Preferred subagent/multi-agent Worker orchestration (`Run -> Task -> Attempt`, up to 6 active Workers): spawn, wait, status, diff, apply, send, reply, retry, stop, close, archive, cleanup, plus Worker report/ask signals.";
 
 pub const ENTRY: DomainEntry = DomainEntry {
     name: NAME,
@@ -544,7 +544,7 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Collaborator),
         summary: "Spawn a delegated collaboration Worker (auto-creates a Run if `runId` is omitted, plus Task and Attempt #1).",
-        notes: "Supports isolated Git worktrees (`workspaceMode: \"worktree\"`, optional `workspaceSource: \"working_tree\"` to include parent uncommitted edits cleanly via a real parented snapshot commit), `readOnly: true` (enforced via agent `plan` mode), strict `readScope` (`none|parent|siblings|family`), and `idempotencyKey` for zero-duplicate retries.",
+        notes: "Preferred way to spawn delegated/parallel subagent Workers (max 6 active Workers per coordinator). Defaults to isolated context (`readScope: \"none\"`) and `workspaceMode: \"shared\"` (use `workspaceMode: \"worktree\"` when Workers edit files concurrently or when you want `collab.diff` / `collab.apply`; set `workspaceSource: \"working_tree\"` if Workers need uncommitted parent edits). `readOnly: true` overrides `permissionMode` with native `plan` mode (fails if the target agent lacks `plan` support). Supports `idempotencyKey` for zero-duplicate retries. Keep `notifyParent: false` whenever you coordinate Workers in the current turn with `collab.wait` or `collab.status`; only set `notifyParent: true` for fire-and-forget Workers when you will end your turn right after spawning and want an injected follow-up turn to wake your idle session later.",
         input_schema: || json!({
             "type": "object",
             "required": ["prompt"],
@@ -554,17 +554,17 @@ pub static ACTIONS: &[ActionDef] = &[
                 "title": {"type": "string", "description": "Short task title"},
                 "prompt": {"type": "string", "description": "Task instructions sent to the Worker"},
                 "agent": {"type": "string", "description": "Target AI agent ID (e.g. claude, codex, acp:<slug>); defaults to current session agent"},
-                "model": {"type": "string"},
-                "effort": {"type": "string"},
-                "permissionMode": {"type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypass"]},
-                "readOnly": {"type": "boolean", "description": "Run Worker in native read-only (`plan`) mode; Worker can still call `collab.report` and `collab.ask`"},
+                "model": {"type": "string", "description": "Optional model override for the Worker"},
+                "effort": {"type": "string", "description": "Optional reasoning effort override for the Worker"},
+                "permissionMode": {"type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypass"], "description": "Optional permission mode (cannot exceed caller ceiling; ignored when `readOnly: true`)"},
+                "readOnly": {"type": "boolean", "description": "Run Worker in native read-only (`plan`) mode (overrides `permissionMode`; fails if target agent lacks `plan` support; Worker can still call `collab.report` and `collab.ask`)"},
                 "readScope": {"type": "string", "enum": ["none", "parent", "siblings", "family"], "description": "Context visibility scope for the Worker (default: none)"},
-                "workspaceMode": {"type": "string", "enum": ["shared", "worktree"], "description": "Run in shared directory or isolated managed Git worktree (default: shared)"},
-                "workspaceSource": {"type": "string", "enum": ["head", "working_tree"], "description": "Base for worktree creation: HEAD/baseBranch or parented snapshot including uncommitted edits (default: head)"},
+                "workspaceMode": {"type": "string", "enum": ["shared", "worktree"], "description": "Run in shared directory (default; avoid overlapping edits across concurrent Workers) or isolated managed Git worktree (required for `collab.diff` and `collab.apply`)"},
+                "workspaceSource": {"type": "string", "enum": ["head", "working_tree"], "description": "Base for `worktree` mode: `head` (default, ignores parent uncommitted changes) or `working_tree` (includes uncommitted parent edits via a real parented snapshot commit)"},
                 "baseBranch": {"type": "string", "description": "Optional Git base ref when workspaceMode=worktree and workspaceSource=head"},
                 "branch": {"type": "string", "description": "Optional Git branch name for the Worker worktree"},
                 "cwd": {"type": "string", "description": "Optional project directory (validated against allowedRoots for external callers)"},
-                "notifyParent": {"type": "boolean", "description": "When true inside an AI session, automatically send a wake-up notice to the parent session on completion, failure, blocker, or question (default false)"},
+                "notifyParent": {"type": "boolean", "description": "Fire-and-forget async wake-up (default false). ONLY set true when you will end your current turn after spawning and want Yi Console to auto-wake your idle parent session later by injecting a `<yi-collab-notify>` follow-up turn on completion, failure, cancellation, blocker, or question. Keep false whenever you use `collab.wait` or `collab.status` in the same turn—otherwise each Worker milestone also enqueues a redundant follow-up turn into the parent session's pending queue."},
                 "idempotencyKey": {"type": "string", "description": "Optional client idempotency key (1..=128 chars)"}
             }
         }),
@@ -584,14 +584,14 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Event-driven wait for collaboration milestones (completion, failure, reports, Worker questions, approval needed).",
-        notes: "Supports `cursor` for lossless replay across reconnects and `waitFor: \"any\" | \"all\"`. Cancelling a `wait` request only releases the wait and never stops running Workers.",
+        notes: "Preferred way to coordinate Workers within the current turn (leave `notifyParent: false` on `collab.spawn` so Workers do not also queue redundant `<yi-collab-notify>` follow-up turns). Always pass the `cursor` / `nextCursor` from your previous `spawn`/`wait`/`status` call—passing `cursor: 0` immediately replays the initial `spawned` event on `waitFor: \"any\"`. `waitFor: \"all\"` waits until all watched tasks are terminal, but still wakes early if any task asks a question (`waiting_reply`), blocks (`blocked`), or needs approval (`waiting_approval`). Cancelling a `wait` request only releases the wait and never stops running Workers.",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "runId": {"type": "string", "description": "Watch all tasks in this Run"},
-                "taskIds": {"type": "array", "items": {"type": "string"}, "description": "Watch specific Task IDs"},
-                "cursor": {"type": "integer", "minimum": 0, "description": "Event sequence cursor returned by previous spawn/wait/status call"},
-                "waitFor": {"type": "string", "enum": ["any", "all"], "description": "Wake on any event (default) or wait until all watched tasks finish or require attention"},
+                "runId": {"type": "string", "description": "Watch all tasks in this Run (provide `runId` or `taskIds`)"},
+                "taskIds": {"type": "array", "items": {"type": "string"}, "description": "Watch specific Task IDs (provide `taskIds` or `runId`)"},
+                "cursor": {"type": "integer", "minimum": 0, "description": "Event sequence cursor from the previous spawn/wait/status call (default 0; advance with `nextCursor` on every loop iteration to avoid immediate replay of already-seen `spawned`/earlier events)"},
+                "waitFor": {"type": "string", "enum": ["any", "all"], "description": "`any` (default): wake on any new event including `progress` reports; `all`: wait until all watched tasks finish or any requires attention"},
                 "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 300000, "description": "Max wait duration in ms (default 120000)"}
             }
         }),
@@ -607,9 +607,9 @@ pub static ACTIONS: &[ActionDef] = &[
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "runId": {"type": "string"},
-                "includeArchived": {"type": "boolean"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                "runId": {"type": "string", "description": "Optional Run ID to inspect in detail (omit to list recent Runs)"},
+                "includeArchived": {"type": "boolean", "description": "Include archived Runs when listing (default false)"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max Runs to return when listing (default 20)"}
             }
         }),
         example: || json!({"runId": "run-abc123"}),
@@ -620,13 +620,13 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Inspect a Worker Task's pure incremental Git diff against its baseline (`snapshotCommit` or `baseCommit`), including uncommitted & new files.",
-        notes: "Excludes parent pre-existing uncommitted files captured in `snapshotCommit`.",
+        notes: "Requires a task spawned with `workspaceMode: \"worktree\"`. Excludes parent pre-existing uncommitted files captured in `snapshotCommit`.",
         input_schema: || json!({
             "type": "object",
             "required": ["taskId"],
             "properties": {
-                "taskId": {"type": "string"},
-                "maxChars": {"type": "integer", "minimum": 1000, "maximum": 200000}
+                "taskId": {"type": "string", "description": "Target worktree-mode Task ID"},
+                "maxChars": {"type": "integer", "minimum": 1000, "maximum": 200000, "description": "Max diff output characters (default 40000)"}
             }
         }),
         example: || json!({"taskId": "task-abc123", "maxChars": 40000}),
@@ -637,14 +637,15 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Atomically 3-way apply a Worker Task's pure incremental delta into the target workspace while preserving staged & unstaged user edits (requires confirmation unless autonomous).",
-        notes: "Never modifies `.git/index`, aborts with zero writes on any conflict, and includes Worker uncommitted new files. Pass `dryRun: true` to preview.",
+        notes: "Requires a finished `workspaceMode: \"worktree\"` task (refuses actively running Workers). Never modifies `.git/index`, aborts with zero writes on any conflict, and includes Worker uncommitted new files. Pass `dryRun: true` to preview conflicts non-blockingly without queueing a confirmation card. Supports `idempotencyKey`.",
         input_schema: || json!({
             "type": "object",
             "required": ["taskId"],
             "properties": {
-                "taskId": {"type": "string"},
+                "taskId": {"type": "string", "description": "Target worktree-mode Task ID"},
                 "targetCwd": {"type": "string", "description": "Optional target checkout directory (defaults to task baseCwd)"},
-                "dryRun": {"type": "boolean"}
+                "dryRun": {"type": "boolean", "description": "Preview files and conflicts without writing or requiring confirmation (default false)"},
+                "idempotencyKey": {"type": "string", "description": "Optional client idempotency key (1..=128 chars)"}
             }
         }),
         example: || json!({"taskId": "task-abc123", "dryRun": false}),
@@ -655,13 +656,13 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Collaborator),
         summary: "Send follow-up instructions to a Worker Task (queues on Running or wakes Blocked/Completed Worker).",
-        notes: "For Failed or Cancelled tasks, use `collab.retry` instead.",
+        notes: "Re-activates a `Completed` or `Blocked` task back to `Running` and cancels any pending `collab.ask` question on the attempt—use `collab.reply` instead when answering a Worker's pending `collab.ask` question. For `Failed` or `Cancelled` tasks, use `collab.retry` instead.",
         input_schema: || json!({
             "type": "object",
             "required": ["taskId", "message"],
             "properties": {
-                "taskId": {"type": "string"},
-                "message": {"type": "string"}
+                "taskId": {"type": "string", "description": "Target Task ID"},
+                "message": {"type": "string", "description": "Follow-up instructions to deliver to the Worker"}
             }
         }),
         example: || json!({"taskId": "task-abc123", "message": "Also cover the expired token edge case."}),
@@ -672,14 +673,14 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Collaborator),
         summary: "Answer a Worker's pending `collab.ask` question and resume the Worker from `waiting_reply` to `running`.",
-        notes: "Provide `questionId` (or `taskId` to answer that task's pending question) and `answer`.",
+        notes: "Provide `questionId` (or `taskId` to answer that task's pending question) and `answer`. Prefer this over `collab.send` when a Worker is in `waiting_reply`.",
         input_schema: || json!({
             "type": "object",
             "required": ["answer"],
             "properties": {
-                "questionId": {"type": "string"},
-                "taskId": {"type": "string"},
-                "answer": {"type": "string"}
+                "questionId": {"type": "string", "description": "Pending question ID (provide `questionId` or `taskId`)"},
+                "taskId": {"type": "string", "description": "Task ID whose pending question to answer (alternative to `questionId`)"},
+                "answer": {"type": "string", "description": "Coordinator's answer delivered to the Worker"}
             }
         }),
         example: || json!({"questionId": "q-abc123", "answer": "Keep backwards compatibility with v1 clients."}),
@@ -690,17 +691,17 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Collaborator),
         summary: "Retry a Failed, Cancelled, Completed, or Blocked Task as a fresh Attempt (`attemptNo + 1`) with generational isolation.",
-        notes: "Late messages from previous attempts cannot affect the new attempt. Supports `idempotencyKey`.",
+        notes: "Late messages from previous attempts cannot affect the new attempt. Preserves original `permissionMode`/`readOnly` and reuses the task's existing worktree if present. Omitted `prompt`/`agent`/`model`/`effort` keep the task's previous values. Supports `idempotencyKey`.",
         input_schema: || json!({
             "type": "object",
             "required": ["taskId"],
             "properties": {
-                "taskId": {"type": "string"},
+                "taskId": {"type": "string", "description": "Target Task ID to retry"},
                 "prompt": {"type": "string", "description": "Optional revised prompt for the new attempt"},
                 "agent": {"type": "string", "description": "Optional replacement AI agent"},
-                "model": {"type": "string"},
-                "effort": {"type": "string"},
-                "idempotencyKey": {"type": "string"}
+                "model": {"type": "string", "description": "Optional replacement model"},
+                "effort": {"type": "string", "description": "Optional replacement reasoning effort"},
+                "idempotencyKey": {"type": "string", "description": "Optional client idempotency key (1..=128 chars)"}
             }
         }),
         example: || json!({"taskId": "task-abc123", "prompt": "Fix the failing import and re-run tests."}),
@@ -711,12 +712,12 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Collaborator),
         summary: "Stop a running/waiting Worker Task (or all non-terminal tasks in a Run) without deleting its session or worktree.",
-        notes: "Explicit lifecycle step 1 (Stop). Preserves session transcript and worktree files for inspection or retry.",
+        notes: "Explicit lifecycle step 1 (Stop). Provide `taskId` (stop one task) or `runId` (stop all non-terminal tasks in the Run). Preserves session transcript and worktree files for inspection or retry.",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "taskId": {"type": "string"},
-                "runId": {"type": "string"}
+                "taskId": {"type": "string", "description": "Stop a single task (provide `taskId` or `runId`)"},
+                "runId": {"type": "string", "description": "Stop all non-terminal tasks in a Run (provide `runId` or `taskId`)"}
             }
         }),
         example: || json!({"taskId": "task-abc123"}),

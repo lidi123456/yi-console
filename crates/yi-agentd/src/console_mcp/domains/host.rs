@@ -367,15 +367,15 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN_AND_SIDE,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "List cached or freshly probed model options for a specific AI agent (`claude`, `codex`, `pi`, `acp:<slug>`, etc.).",
-        notes: "Defaults to returning cached models; pass `refresh: true` to probe live.",
+        notes: "Defaults to returning cached models (`refresh: false`); pass `refresh: true` to probe live (may take several seconds).",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "agent": {"type": "string", "description": "Canonical AI agent ID (e.g. `claude`, `codex`, `acp:<slug>`)"},
                 "tool": {"type": "string", "description": "Legacy alias for `agent`"},
                 "acpAgentId": {"type": "string", "description": "Custom ACP agent ID when `tool` is `acp`"},
-                "accountId": {"type": "string"},
-                "refresh": {"type": "boolean"}
+                "accountId": {"type": "string", "description": "Optional account ID to scope cached/probed models"},
+                "refresh": {"type": "boolean", "description": "Force live model probe instead of returning cache (default false)"}
             },
             "required": ["agent"]
         }),
@@ -387,12 +387,12 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Inspect redacted account quota status across installed AI agents (never reveals API keys or tokens).",
-        notes: "Optional `agent` filter and `refresh` flag.",
+        notes: "Optional `agent` filter and `refresh` flag (`refresh: true` probes live and may take several seconds).",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "agent": {"type": "string", "description": "Optional canonical AI agent ID filter"},
-                "refresh": {"type": "boolean"}
+                "refresh": {"type": "boolean", "description": "Force fresh quota probe instead of cache (default false)"}
             }
         }),
         example: || json!({}),
@@ -403,16 +403,16 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Read aggregated token and cost usage statistics on this host.",
-        notes: "Supports `days`, `from`/`to` (YYYY-MM-DD), `cwd`, or `all: true`.",
+        notes: "Range precedence: `all: true` > `from`/`to` (inclusive `YYYY-MM-DD`) > `days` (default 30). `tzOffset` is minutes EAST of UTC (e.g. `480` for UTC+8, `-300` for UTC-5—opposite sign from JS `Date.getTimezoneOffset()`). External callers restricted by `allowedRoots` are scoped to their authorized `cwd`.",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "days": {"type": "integer", "minimum": 1, "maximum": 365},
-                "from": {"type": "string"},
-                "to": {"type": "string"},
-                "cwd": {"type": "string"},
-                "all": {"type": "boolean"},
-                "tzOffset": {"type": "integer"}
+                "days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "Trailing calendar days including today (default 30; ignored when `all` or `from`/`to` is set)"},
+                "from": {"type": "string", "description": "Inclusive start date `YYYY-MM-DD`"},
+                "to": {"type": "string", "description": "Inclusive end date `YYYY-MM-DD`"},
+                "cwd": {"type": "string", "description": "Optional project directory filter"},
+                "all": {"type": "boolean", "description": "Query all recorded history regardless of `days`/`from`/`to` (default false)"},
+                "tzOffset": {"type": "integer", "description": "Timezone offset in minutes EAST of UTC (default 0; e.g. `480` for UTC+8, `-300` for UTC-5)"}
             }
         }),
         example: || json!({"days": 7}),

@@ -103,10 +103,14 @@ fn guide_text(action: Option<&str>, readonly: bool) -> String {
             "patch_board" if !readonly => "notes_call({ action: \"patch_board\", args: { vaultId?, notePath?, relPath, ops?: [{ op: \"update_label\", id, text } | { op: \"add_node\", id?, type?: \"rectangle\"|\"diamond\"|\"ellipse\", label, near?: { id, side: \"right\"|\"left\"|\"bottom\"|\"top\", gap? }, x?, y?, w?, h?, strokeColor?, backgroundColor? } | { op: \"add_arrow\", from, to, label?, dashed? } | { op: \"update_style\", id, strokeColor?, backgroundColor?, strokeStyle?, strokeWidth? } | { op: \"move\", id, dx?, dy?, x?, y? } | { op: \"delete\", id }], replaceMermaid?: \"...\", summary? } }) -> Surgically edits an existing .excalidraw.png whiteboard while preserving all untouched manual layout, re-rendering its PNG preview and recording a binary undo snapshot.".into(),
             "create_board" if !readonly => "notes_call({ action: \"create_board\", args: { vaultId?, notePath?, mermaid?: \"...\", nodes?: [{ id, type?, label, x?, y?, w?, h? }], arrows?: [{ from, to, label?, dashed? }], filename?, alt?, heading?, insertAfter?, theme?: \"light\"|\"dark\", summary? } }) -> Creates a new draggable .excalidraw.png whiteboard from Mermaid or structured nodes/arrows, optionally inserting it into notePath.".into(),
             "search" => "notes_call({ action: \"search\", args: { vaultId?, query, limit?: 20 } }) -> Weighted CJK + ASCII search across titles, tags, properties, and content.".into(),
-            "daily" => "notes_call({ action: \"daily\", args: { vaultId?, date?: \"YYYY-MM-DD\" } }) -> Opens or creates the daily note.".into(),
+            "daily" => if readonly {
+                "notes_call({ action: \"daily\", args: { vaultId?, date?: \"YYYY-MM-DD\" } }) -> Opens an existing daily note (in read-only mode, returns an error if the daily note does not exist yet).".into()
+            } else {
+                "notes_call({ action: \"daily\", args: { vaultId?, date?: \"YYYY-MM-DD\" } }) -> Opens an existing daily note or creates it if missing (queues for confirmation when writePolicy is confirm).".into()
+            },
             "create" if !readonly => "notes_call({ action: \"create\", args: { vaultId?, folder?, title, body?, properties?: { status?, priority?, project?, tags? }, linkCurrentSession?: true } }) -> Creates a Markdown note and returns its path and undoId.".into(),
-            "patch_text" if !readonly => "notes_call({ action: \"patch_text\", args: { vaultId?, path, edits?: [{ oldText, newText }], oldText?, newText?, startLine?, endLine?, replacement?, summary? } }) -> Applies surgical text or line-range edits to an existing note without rewriting unrelated sections.".into(),
-            "update" if !readonly => "notes_call({ action: \"update\", args: { vaultId?, path, raw?, body?, properties?, replaceProperties?: false } }) -> Updates note body and/or YAML frontmatter losslessly.".into(),
+            "patch_text" if !readonly => "notes_call({ action: \"patch_text\", args: { vaultId?, path, edits?: [{ oldText, newText }], oldText?, newText?, startLine?, endLine?, replacement?, summary? } }) -> Applies surgical edits using ONE of three modes: (1) line range `startLine`+`endLine`+`replacement`, (2) batch `edits: [{ oldText, newText }]`, or (3) single `oldText`+`newText` (`oldText` must match uniquely).".into(),
+            "update" if !readonly => "notes_call({ action: \"update\", args: { vaultId?, path, raw?, body?, properties?, replaceProperties?: false } }) -> Updates note content and/or YAML frontmatter. `raw` replaces the entire file (including frontmatter) and takes precedence over `body`; `body` replaces Markdown body while preserving existing frontmatter; `properties` is then merged (or replaced when `replaceProperties: true`).".into(),
             "append" if !readonly => "notes_call({ action: \"append\", args: { vaultId?, path, text, heading? } }) -> Appends Markdown text to the end of a note (or under an optional heading).".into(),
             "toggle_check" if !readonly => "notes_call({ action: \"toggle_check\", args: { vaultId?, path, line?: 12, matchText?: \"substring\", checked: true } }) -> Checks or unchecks a Markdown task item by 1-based line number or matching text.".into(),
             "link_session" if !readonly => "notes_call({ action: \"link_session\", args: { vaultId?, path, role? } }) -> Links the current AI session to a note in sidecar metadata (never pollutes .md files).".into(),
@@ -125,7 +129,7 @@ fn guide_text(action: Option<&str>, readonly: bool) -> String {
          - get_asset: visually read an embedded local image or whiteboard attachment (.png/.jpg/.jpeg/.gif/.webp, <= 6 MiB)\n\
          - get_board: inspect editable nodes/arrows/texts topology inside an .excalidraw.png whiteboard\n\
          - search: full-text CJK/ASCII search across notes\n\
-         - daily: open or create today's daily note\n",
+         - daily: open today's (or date's) daily note (also creates it when writable; errors if missing in read-only mode)\n",
     );
     if readonly {
         s.push_str("\nWrite actions are currently disabled (read-only mode or plan/review session).\n");

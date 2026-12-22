@@ -156,8 +156,8 @@ pub static ACTIONS: &[ActionDef] = &[
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string"},
-                "showHidden": {"type": "boolean"}
+                "path": {"type": "string", "description": "Optional directory path (defaults to caller cwd)"},
+                "showHidden": {"type": "boolean", "description": "Include dotfiles/hidden entries (default false)"}
             }
         }),
         example: || json!({"showHidden": false}),
@@ -168,15 +168,15 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN_AND_SIDE,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Read a text file inside authorized roots, with optional 1-based `startLine`/`endLine` range or `tail`.",
-        notes: "Relative paths resolve against caller's effective cwd.",
+        notes: "Relative paths resolve against caller's effective cwd. Reads at most 1 MiB from the file (from byte 0 when `tail: false`, or the trailing 1 MiB when `tail: true`), then applies optional 1-based `startLine`/`endLine` slicing to that buffer—for files > 1 MiB with `tail: true`, line numbers are relative to the trailing 1 MiB slice, not line 1 of the file.",
         input_schema: || json!({
             "type": "object",
             "required": ["path"],
             "properties": {
-                "path": {"type": "string"},
-                "tail": {"type": "boolean"},
-                "startLine": {"type": "integer", "minimum": 1},
-                "endLine": {"type": "integer", "minimum": 1}
+                "path": {"type": "string", "description": "File path (absolute or relative to caller cwd)"},
+                "tail": {"type": "boolean", "description": "For files larger than 1 MiB, read the trailing 1 MiB instead of the first 1 MiB (default false)"},
+                "startLine": {"type": "integer", "minimum": 1, "description": "Optional 1-based inclusive start line within the read buffer"},
+                "endLine": {"type": "integer", "minimum": 1, "description": "Optional 1-based inclusive end line within the read buffer"}
             }
         }),
         example: || json!({"path": "Cargo.toml", "startLine": 1, "endLine": 40}),
@@ -192,14 +192,14 @@ pub static ACTIONS: &[ActionDef] = &[
             "type": "object",
             "required": ["query"],
             "properties": {
-                "root": {"type": "string"},
-                "query": {"type": "string"},
-                "regex": {"type": "boolean"},
-                "caseSensitive": {"type": "boolean"},
-                "wholeWord": {"type": "boolean"},
+                "root": {"type": "string", "description": "Optional root directory to search (defaults to caller cwd)"},
+                "query": {"type": "string", "description": "Literal substring (default) or regex pattern when `regex: true`"},
+                "regex": {"type": "boolean", "description": "Interpret `query` as a regular expression (default false: literal substring)"},
+                "caseSensitive": {"type": "boolean", "description": "Case-sensitive matching (default false)"},
+                "wholeWord": {"type": "boolean", "description": "Match whole words only (default false)"},
                 "include": {"type": "string", "description": "Comma-separated include globs (e.g. '*.rs,*.ts')"},
                 "exclude": {"type": "string", "description": "Comma-separated exclude globs"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Max matches to return (default 100)"}
             }
         }),
         example: || json!({"query": "CollabManager", "include": "*.rs", "limit": 50}),
@@ -215,9 +215,9 @@ pub static ACTIONS: &[ActionDef] = &[
             "type": "object",
             "required": ["query"],
             "properties": {
-                "root": {"type": "string"},
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+                "root": {"type": "string", "description": "Optional root directory to search (defaults to caller cwd)"},
+                "query": {"type": "string", "description": "Fuzzy file-path search query"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max file paths to return (default 50)"}
             }
         }),
         example: || json!({"query": "collab", "limit": 30}),

@@ -540,7 +540,7 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::RequireAnchor(ExternalMcpTier::Developer),
         summary: "Migrate the current main-directory session in-place into a new Yi Console managed worktree.",
-        notes: "When called during an active turn, migration is automatically scheduled for TurnEnd so the session moves cleanly once this turn settles. Automatically copies gitignored `.env*`, symlinks `node_modules`/`.venv`, updates sidebar binding, and preserves conversation context.",
+        notes: "Migrates THIS session in-place (unlike `worktree.add`, which creates a standalone unbound worktree). When called during an active turn, migration is deferred until TurnEnd—stop making further edits in the main directory and wrap up the turn so migration executes cleanly. Automatically copies gitignored `.env*`, symlinks `node_modules`/`.venv`, updates sidebar binding, and preserves conversation context.",
         input_schema: || json!({
             "type": "object",
             "properties": {
@@ -575,16 +575,16 @@ pub static ACTIONS: &[ActionDef] = &[
         access: ActionAccess::Confirm,
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
-        summary: "Create a new Yi Console managed Git worktree under worktree_root (requires confirmation unless autonomous).",
-        notes: "Prepares `.env*` copies and dependency symlinks automatically.",
+        summary: "Create a new standalone Yi Console managed Git worktree under worktree_root (not bound to the current session; requires confirmation unless autonomous).",
+        notes: "Creates an unbound worktree (use `worktree.enter` to migrate the current session in-place, or `collab.spawn` with `workspaceMode: \"worktree\"` for an isolated subagent Worker). Prepares `.env*` copies and dependency symlinks automatically.",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "cwd": {"type": "string", "description": "Optional repository directory path (for external MCP callers)"},
-                "name": {"type": "string"},
+                "name": {"type": "string", "description": "Optional worktree folder name (auto-generated codename when omitted)"},
                 "branch": {"type": "string", "description": "Optional branch name (e.g. feat/parallel-experiment; defaults to tmp/<codename>)"},
                 "branchSlug": {"type": "string", "description": "Optional legacy alias for `branch`"},
-                "base": {"type": "string"},
+                "base": {"type": "string", "description": "Optional base branch/ref (defaults to HEAD)"},
                 "idempotencyKey": {"type": "string", "description": "Optional client idempotency key (1..=128 chars)"}
             }
         }),
@@ -602,7 +602,7 @@ pub static ACTIONS: &[ActionDef] = &[
             "properties": {
                 "cwd": {"type": "string", "description": "Optional repository directory path (for external MCP callers)"},
                 "path": {"type": "string", "description": "Absolute worktree directory path from `worktree.list`"},
-                "deleteBranch": {"type": "boolean"}
+                "deleteBranch": {"type": "boolean", "description": "Also delete the worktree's local branch if merged (default false)"}
             },
             "required": ["path"]
         }),
@@ -614,13 +614,13 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Operator),
         summary: "Safely batch-prune clean, merged Git worktrees (requires confirmation unless autonomous).",
-        notes: "Skips any dirty, unmerged, or open-session-bound worktree.",
+        notes: "When `paths` is omitted, scans and removes ALL clean, merged, session-free worktrees for the repo. Always skips dirty, unmerged, or open-session-bound worktrees.",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "cwd": {"type": "string", "description": "Optional repository directory path (for external MCP callers)"},
-                "paths": {"type": "array", "items": {"type": "string"}},
-                "deleteBranches": {"type": "boolean"}
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of worktree paths to prune (omit to scan all eligible worktrees)"},
+                "deleteBranches": {"type": "boolean", "description": "Also delete local branches of pruned merged worktrees (default false)"}
             }
         }),
         example: || json!({"deleteBranches": false}),

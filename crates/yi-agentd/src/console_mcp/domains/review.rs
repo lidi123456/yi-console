@@ -315,7 +315,7 @@ async fn call_review_start(
         Ok(Some(p)) => p,
         Ok(None) => {
             return tool_error(
-                "External `review.start` requires an explicit authorized AI `parentSessionId` (or `--session <id>`); standalone hub-less reviews arrive in Phase 2.",
+                "External `review.start` requires an explicit authorized AI `parentSessionId` (or `--session <id>`).",
             );
         }
         Err(e) => return tool_error(&e.to_string()),
@@ -733,28 +733,29 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Collaborator),
         summary: "Launch a cross-tool AI code review side chat for uncommitted, branch, commit, or range changes.",
-        notes: "Main sessions or authorized external callers with an AI `parentSessionId` (max 2 concurrent active reviews). Automatically picks a different installed AI tool when `agent`/`tool` is omitted; explicit `permissionMode` cannot exceed the caller/parent ceiling. Set `wait: true` to wait for the review to complete and return structured findings directly.",
+        notes: "Main sessions or authorized external callers with an AI `parentSessionId` (max 2 concurrent active reviews). Scope parameters: `uncommitted` (default) uses `uncommittedFilter`; `branch` uses `base`/`target`/`includeUncommitted`; `commits` requires `commits[]`; `range` requires `range`. Automatically picks a different installed AI tool when `agent`/`tool` is omitted; explicit `permissionMode` cannot exceed the caller/parent ceiling. Set `wait: true` to block until completion (up to `timeoutSecs`, default 180s) and return structured findings directly.",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "parentSessionId": {"type": "string", "description": "Required for unbound external MCP callers: target AI parent session ID"},
-                "scope": {"type": "string", "enum": ["uncommitted", "branch", "commits", "range"], "description": "Default: uncommitted"},
-                "uncommittedFilter": {"type": "string", "enum": ["all", "tracked", "staged"]},
-                "base": {"type": "string", "description": "Base branch for `branch` scope"},
-                "target": {"type": "string", "description": "Target branch/ref for `branch` scope"},
-                "includeUncommitted": {"type": "boolean"},
-                "commits": {"type": "array", "items": {"type": "string"}},
-                "range": {"type": "string", "description": "Git range expression like A..B or A...B"},
-                "excludedFiles": {"type": "array", "items": {"type": "string"}},
-                "agent": {"type": "string", "description": "Optional reviewer AI agent ID (e.g. \"claude\", \"codex\", \"acp:<id>\")"},
+                "scope": {"type": "string", "enum": ["uncommitted", "branch", "commits", "range"], "description": "Review scope (default: `uncommitted`)"},
+                "uncommittedFilter": {"type": "string", "enum": ["all", "tracked", "staged"], "description": "For `scope: \"uncommitted\"`: which uncommitted changes to review (default: `all`)"},
+                "base": {"type": "string", "description": "For `scope: \"branch\"`: base branch/ref"},
+                "target": {"type": "string", "description": "For `scope: \"branch\"`: target branch/ref (defaults to HEAD)"},
+                "includeUncommitted": {"type": "boolean", "description": "For `scope: \"branch\"`: also include working-tree uncommitted changes (default false)"},
+                "commits": {"type": "array", "items": {"type": "string"}, "description": "Required for `scope: \"commits\"`: list of commit hashes to review"},
+                "range": {"type": "string", "description": "Required for `scope: \"range\"`: Git range expression like `A..B` or `A...B`"},
+                "excludedFiles": {"type": "array", "items": {"type": "string"}, "description": "Optional repo-relative paths to exclude from review scope"},
+                "agent": {"type": "string", "description": "Optional reviewer AI agent ID (e.g. \"claude\", \"codex\", \"acp:<id>\"); omits to auto-pick a different installed agent"},
                 "tool": {"type": "string", "description": "Optional reviewer AI tool (legacy alias of `agent`)"},
                 "acpAgentId": {"type": "string", "description": "Custom ACP agent ID when `tool` is `acp`"},
-                "model": {"type": "string"},
-                "effort": {"type": "string"},
-                "permissionMode": {"type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypass"]},
+                "model": {"type": "string", "description": "Optional reviewer model override"},
+                "effort": {"type": "string", "description": "Optional reviewer reasoning effort override"},
+                "accountId": {"type": "string", "description": "Optional reviewer account ID"},
+                "permissionMode": {"type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypass"], "description": "Optional permission mode (cannot exceed caller/parent ceiling)"},
                 "focus": {"type": "string", "description": "Extra review instructions or areas to focus on"},
                 "wait": {"type": "boolean", "description": "Wait until review finishes and return findings (default false)"},
-                "timeoutSecs": {"type": "integer", "minimum": 5, "maximum": 300}
+                "timeoutSecs": {"type": "integer", "minimum": 5, "maximum": 300, "description": "Max wait seconds when `wait: true` (default 180)"}
             }
         }),
         example: || json!({"scope": "uncommitted", "focus": "Check concurrency and error handling", "wait": true}),
@@ -765,16 +766,16 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Collaborator),
         summary: "Ask a follow-up question or discuss a specific finding with the AI reviewer (synced with Diff inline threads).",
-        notes: "Pass `findingId` (e.g. \"ri-0\") to attach `<yi-review-ref>` to that finding's thread. Set `wait: true` to wait for the reply.",
+        notes: "Use to clarify or challenge a finding with the reviewer (after applying code fixes, use `review.rerun` instead for a fresh diff review). Pass `findingId` (e.g. \"ri-0\") to attach `<yi-review-ref>` to that finding's thread. Set `wait: true` to wait for the reply.",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "reviewSessionId": {"type": "string", "description": "Defaults to latest review"},
                 "parentSessionId": {"type": "string", "description": "Optional parent session ID (for external MCP callers)"},
                 "findingId": {"type": "string", "description": "Optional finding id (e.g. ri-0)"},
-                "question": {"type": "string"},
-                "wait": {"type": "boolean"},
-                "timeoutSecs": {"type": "integer", "minimum": 5, "maximum": 300}
+                "question": {"type": "string", "description": "Question or discussion message for the reviewer"},
+                "wait": {"type": "boolean", "description": "Wait for the reviewer's reply before returning (default false)"},
+                "timeoutSecs": {"type": "integer", "minimum": 5, "maximum": 300, "description": "Max wait seconds when `wait: true` (default 180)"}
             },
             "required": ["question"]
         }),
@@ -806,15 +807,15 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Collaborator),
         summary: "Ask an existing review side chat to re-review changes after fixes have been applied.",
-        notes: "Set `wait: true` to wait for the new round's findings.",
+        notes: "Prompts the reviewer to inspect fresh diffs and submit a new round of structured findings. Set `wait: true` to wait for the new round's findings.",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "reviewSessionId": {"type": "string", "description": "Defaults to latest review"},
                 "parentSessionId": {"type": "string", "description": "Optional parent session ID (for external MCP callers)"},
                 "note": {"type": "string", "description": "Summary of fixes applied since the last round"},
-                "wait": {"type": "boolean"},
-                "timeoutSecs": {"type": "integer", "minimum": 5, "maximum": 300}
+                "wait": {"type": "boolean", "description": "Wait until the re-review finishes and return findings (default false)"},
+                "timeoutSecs": {"type": "integer", "minimum": 5, "maximum": 300, "description": "Max wait seconds when `wait: true` (default 180)"}
             }
         }),
         example: || json!({"note": "Fixed ri-0 and ri-1; please verify.", "wait": true}),

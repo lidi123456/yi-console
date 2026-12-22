@@ -405,7 +405,7 @@ impl Memories {
 
         if found.is_empty() {
             return tool_error(&format!(
-                "Memory not found: {}. Call memory_list or memory_search first to confirm the ID.",
+                "Memory not found: {}. Call `memory.list` or `memory.search` first to confirm the ID.",
                 missing.join(", ")
             ));
         }
@@ -647,7 +647,7 @@ impl Memories {
         hub.memory_changed();
         tool_ok(
             &format!(
-                "Saved {} memory `{}` (mode: {}). It is readable immediately via `memory_read` and will appear in future sessions' <yi-memory> index.",
+                "Saved {} memory `{}` (mode: {}). It is readable immediately via `memory.read` and will appear in future sessions' <yi-memory> index.",
                 outcome.entry.meta.scope.as_str(),
                 outcome.entry.meta.id,
                 outcome.entry.meta.mode.as_str()

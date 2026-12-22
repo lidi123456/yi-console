@@ -133,7 +133,7 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
         bot_action(
             "tasks",
             "spawn_task",
-            "Start a background task session for complex work (code edits, deep repo investigation, browser/desktop automation, multi-step jobs). For simple replies or quick read-only connector lookups, handle directly without spawning a task.",
+            "Start a background task session for complex work (code edits, deep repo investigation, browser/desktop automation, multi-step jobs; concurrency capped by `task.maxConcurrent`, default 3). For simple replies or quick read-only connector lookups, handle directly without spawning a task.",
             json!({
                 "event_ids": {"type": "array", "items": {"type": "string"}, "description": "Events this task handles; may be empty when the owner asked in this session directly"},
                 "title": {"type": "string", "description": "Short title shown in the sidebar"},
@@ -326,11 +326,20 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
         bot_action(
             "memory",
             "memory_forget",
-            "Explicitly remove matching line(s) from MEMORY.md (with 1-click Undo snapshot). Required to remove facts because silent direct file deletions are restored.",
+            "Preferred way to remove matching line(s) from MEMORY.md (owner turns only, with 1-click Undo snapshot). Required to remove facts because silent direct file deletions are restored.",
             json!({"fact": {"type": "string", "description": "Distinctive substring of the MEMORY.md line to remove"}}),
             &["fact"],
         ),
-        bot_action("memory", "memory_delete", "Delete an outdated memory by id or matching fact text.", json!({"id": {"type": "string"}, "fact": {"type": "string"}}), &[]),
+        bot_action(
+            "memory",
+            "memory_delete",
+            "Legacy compatibility alias for deleting a memory (owner turns only): pass `fact` to remove matching MEMORY.md line(s) (prefer `memory_forget`), or `id` to delete a legacy SQLite memory entry.",
+            json!({
+                "id": {"type": "string", "description": "Legacy memory entry id to delete (used when `fact` is omitted or matched nothing)"},
+                "fact": {"type": "string", "description": "Distinctive substring of a MEMORY.md line to remove (prefer `memory_forget`)"}
+            }),
+            &[],
+        ),
         bot_action(
             "events",
             "suggest",

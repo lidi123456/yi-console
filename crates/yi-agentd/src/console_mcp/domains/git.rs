@@ -262,13 +262,13 @@ pub static ACTIONS: &[ActionDef] = &[
         access: ActionAccess::ReadOnly,
         roles: ActionRoles::MAIN_AND_SIDE,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
-        summary: "Inspect working-tree Git diffs (optionally filtered to specific repo-relative `paths`).",
-        notes: "Paths must be repo-relative without `..`.",
+        summary: "Inspect uncommitted working-tree and staged Git diffs vs HEAD (including untracked files; optionally filtered to specific repo-relative `paths`).",
+        notes: "Inspects uncommitted changes only (for a past commit, use `git.show`). Paths must be repo-relative without `..`; omit `paths` to return all changed files (passing an empty array `[]` returns zero files).",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "cwd": {"type": "string"},
-                "paths": {"type": "array", "items": {"type": "string"}}
+                "cwd": {"type": "string", "description": "Optional repository directory path"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional repo-relative file paths to include (omit for all changed files)"}
             }
         }),
         example: || json!({"paths": ["src/main.rs"]}),
@@ -283,10 +283,10 @@ pub static ACTIONS: &[ActionDef] = &[
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "cwd": {"type": "string"},
-                "skip": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                "query": {"type": "string"}
+                "cwd": {"type": "string", "description": "Optional repository directory path"},
+                "skip": {"type": "integer", "minimum": 0, "description": "Number of commits to skip for pagination (default 0)"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max commits to return (default 20)"},
+                "query": {"type": "string", "description": "Optional filter matching commit subject/author/hash"}
             }
         }),
         example: || json!({"limit": 15}),
@@ -296,15 +296,15 @@ pub static ACTIONS: &[ActionDef] = &[
         access: ActionAccess::ReadOnly,
         roles: ActionRoles::MAIN_AND_SIDE,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
-        summary: "Show metadata and file diffs for a single commit `hash`.",
-        notes: "Requires a hex commit hash (e.g. from `git.log`). Optionally restrict diffs to specific repo-relative `paths`.",
+        summary: "Show commit metadata, changed file stats, and (when `paths` is provided) unified diffs for a single commit `hash`.",
+        notes: "Requires a hex commit hash (e.g. from `git.log`). Omitting `paths` returns commit metadata and changed file statuses/line counts with empty `diff` strings; pass a non-empty repo-relative `paths` array to fetch actual unified diff bodies (passing `[]` returns an empty file list).",
         input_schema: || json!({
             "type": "object",
             "required": ["hash"],
             "properties": {
-                "cwd": {"type": "string"},
-                "hash": {"type": "string"},
-                "paths": {"type": "array", "items": {"type": "string"}}
+                "cwd": {"type": "string", "description": "Optional repository directory path"},
+                "hash": {"type": "string", "description": "Hex commit hash (e.g. from `git.log`)"},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional repo-relative file paths to fetch unified diff bodies for (omit for metadata and file stats with empty diffs; passing `[]` returns zero files)"}
             }
         }),
         example: || json!({"hash": "a1b2c3d"}),
@@ -319,8 +319,8 @@ pub static ACTIONS: &[ActionDef] = &[
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "cwd": {"type": "string"},
-                "includeRemote": {"type": "boolean"}
+                "cwd": {"type": "string", "description": "Optional repository directory path"},
+                "includeRemote": {"type": "boolean", "description": "Also include remote-tracking branches (default false)"}
             }
         }),
         example: || json!({"includeRemote": false}),
@@ -331,14 +331,14 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Stage specified repo-relative `paths` and create a Git commit (requires confirmation unless autonomous).",
-        notes: "L2 confirm-gated; requires `Developer` tier externally. Always pass explicit repo-relative `paths`.",
+        notes: "L2 confirm-gated; requires `Developer` tier externally. Uses an isolated temporary Git index so ONLY the listed repo-relative `paths` are staged and committed (other pre-staged files remain untouched). Always pass explicit repo-relative `paths` without `..`.",
         input_schema: || json!({
             "type": "object",
             "required": ["message", "paths"],
             "properties": {
-                "cwd": {"type": "string"},
-                "message": {"type": "string"},
-                "paths": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+                "cwd": {"type": "string", "description": "Optional repository directory path"},
+                "message": {"type": "string", "description": "Commit message"},
+                "paths": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Non-empty list of repo-relative file paths to commit"}
             }
         }),
         example: || json!({"message": "feat: add collab apply", "paths": ["src/collab.rs"]}),
@@ -349,15 +349,15 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Switch to an existing branch or create and checkout a new branch (requires confirmation unless autonomous).",
-        notes: "L2 confirm-gated; requires `Developer` tier externally.",
+        notes: "L2 confirm-gated; requires `Developer` tier externally. Set `create: true` to create a new branch (optionally from `base`); when `create` is false (default), switches to an existing local or remote-tracking branch and ignores `base`.",
         input_schema: || json!({
             "type": "object",
             "required": ["branch"],
             "properties": {
-                "cwd": {"type": "string"},
-                "branch": {"type": "string"},
-                "create": {"type": "boolean"},
-                "base": {"type": "string"}
+                "cwd": {"type": "string", "description": "Optional repository directory path"},
+                "branch": {"type": "string", "description": "Target branch name"},
+                "create": {"type": "boolean", "description": "Create a new branch (`git checkout -b`) instead of switching to an existing branch (default false)"},
+                "base": {"type": "string", "description": "Optional start-point branch/ref; only used when `create: true`"}
             }
         }),
         example: || json!({"branch": "feat/new-branch", "create": true}),

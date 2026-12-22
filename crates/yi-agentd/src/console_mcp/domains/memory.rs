@@ -249,7 +249,8 @@ pub static ACTIONS: &[ActionDef] = &[
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["all", "global", "project"], "description": "Filter by scope (default: all)"}
+                "scope": {"type": "string", "enum": ["all", "global", "project"], "description": "Filter by scope (default: all)"},
+                "cwd": {"type": "string", "description": "Optional project directory path (for external MCP callers)"}
             }
         }),
         example: || json!({"scope": "all"}),
@@ -264,10 +265,11 @@ pub static ACTIONS: &[ActionDef] = &[
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "id": {"type": "string", "description": "Memory id to read"},
-                "scope": {"type": "string", "enum": ["global", "project"]},
+                "id": {"type": "string", "description": "Memory id to read (provide `id` or `items`)"},
+                "scope": {"type": "string", "enum": ["global", "project"], "description": "Optional scope; when omitted, `project` overrides `global`"},
                 "items": {
                     "type": "array",
+                    "description": "Batch read list of `{scope?, id}` entries (up to 10)",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -276,7 +278,8 @@ pub static ACTIONS: &[ActionDef] = &[
                         },
                         "required": ["id"]
                     }
-                }
+                },
+                "cwd": {"type": "string", "description": "Optional project directory path (for external MCP callers)"}
             }
         }),
         example: || json!({"id": "local-build", "scope": "project"}),
@@ -292,8 +295,9 @@ pub static ACTIONS: &[ActionDef] = &[
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query"},
-                "scope": {"type": "string", "enum": ["global", "project"]},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 30}
+                "scope": {"type": "string", "enum": ["global", "project"], "description": "Optional scope filter (omit to search both global and project)"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Max hits to return (default 10)"},
+                "cwd": {"type": "string", "description": "Optional project directory path (for external MCP callers)"}
             },
             "required": ["query"]
         }),
@@ -305,8 +309,13 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::ALL,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Scan external tool rule/memory files (CLAUDE.md, .cursor/rules, GEMINI.md, etc.) available for import.",
-        notes: "Strictly read-only scan; takes no required arguments.",
-        input_schema: || json!({"type": "object", "properties": {}}),
+        notes: "Strictly read-only scan; optional `cwd` for external callers.",
+        input_schema: || json!({
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string", "description": "Optional project directory path (for external MCP callers)"}
+            }
+        }),
         example: || json!({}),
     },
     ActionDef {
@@ -315,17 +324,18 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN_AND_SIDE,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Create or update a personal environment memory outside the git repo.",
-        notes: "Check existing topics first and reuse `id` when updating. Never store passwords, API keys, tokens, or private keys. Respects host writePolicy (`direct` or `confirm`).",
+        notes: "Check existing topics first and reuse `id` when updating. Use `scope: \"project\"` for repo-specific paths/scripts and `scope: \"global\"` for host-wide preferences (when omitted, defaults to `project` if in a project directory, else `global`). Keep `mode: \"on-demand\"` (default) unless a short rule must be injected into every turn of every session (`always`). Never store passwords, API keys, tokens, or private keys. Respects host writePolicy (`direct` writes immediately; `confirm` queues an approval card; `readonly` or `plan` mode rejects writes).",
         input_schema: || json!({
             "type": "object",
             "properties": {
                 "id": {"type": "string", "description": "Short kebab-case ASCII id (1-64 chars)"},
-                "scope": {"type": "string", "enum": ["global", "project"]},
-                "title": {"type": "string"},
+                "scope": {"type": "string", "enum": ["global", "project"], "description": "Target scope (defaults to `project` when in a project directory, else `global`)"},
+                "title": {"type": "string", "description": "Short human-readable topic title"},
                 "description": {"type": "string", "description": "One-line trigger description explaining WHEN to read this memory"},
-                "mode": {"type": "string", "enum": ["on-demand", "always"]},
-                "tags": {"type": "array", "items": {"type": "string"}},
-                "content": {"type": "string", "description": "Markdown body"}
+                "mode": {"type": "string", "enum": ["on-demand", "always"], "description": "`on-demand` (default, read when relevant) or `always` (auto-injected into every prompt—use sparingly for brief mandatory rules)"},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional search tags"},
+                "content": {"type": "string", "description": "Markdown body"},
+                "cwd": {"type": "string", "description": "Optional project directory path (for external MCP callers)"}
             },
             "required": ["id", "content"]
         }),
@@ -337,12 +347,13 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN_AND_SIDE,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Delete an obsolete or incorrect personal memory (soft-deleted with undo history).",
-        notes: "Requires explicit `scope` (\"global\" or \"project\") and `id`.",
+        notes: "Requires explicit `scope` (\"global\" or \"project\") and `id`. Respects host writePolicy (`direct` or `confirm`; blocked in `readonly` / `plan` mode).",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["global", "project"]},
-                "id": {"type": "string"}
+                "scope": {"type": "string", "enum": ["global", "project"], "description": "Scope of the memory to delete"},
+                "id": {"type": "string", "description": "Memory id to delete"},
+                "cwd": {"type": "string", "description": "Optional project directory path (for external MCP callers)"}
             },
             "required": ["scope", "id"]
         }),
@@ -354,14 +365,15 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN_AND_SIDE,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Move a memory between global and project scope (or rename its id) with undo backup.",
-        notes: "Requires `fromScope`, `toScope`, and `id`; optional `newId`.",
+        notes: "Requires `fromScope`, `toScope`, and `id`; optional `newId`. Only permitted when host memory `writePolicy` is `direct` (rejected when `writePolicy` is `confirm` or `readonly`, or in `plan` mode).",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "fromScope": {"type": "string", "enum": ["global", "project"]},
-                "toScope": {"type": "string", "enum": ["global", "project"]},
-                "id": {"type": "string"},
-                "newId": {"type": "string"}
+                "fromScope": {"type": "string", "enum": ["global", "project"], "description": "Source scope"},
+                "toScope": {"type": "string", "enum": ["global", "project"], "description": "Destination scope"},
+                "id": {"type": "string", "description": "Existing memory id"},
+                "newId": {"type": "string", "description": "Optional new kebab-case id after moving"},
+                "cwd": {"type": "string", "description": "Optional project directory path (for external MCP callers)"}
             },
             "required": ["fromScope", "toScope", "id"]
         }),
@@ -373,11 +385,12 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN_AND_SIDE,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Undo a recent memory save, delete, or move using its `undoId`.",
-        notes: "Verifies no conflicting external modification happened before restoring.",
+        notes: "Verifies no conflicting external modification happened before restoring. Only permitted when host memory `writePolicy` is `direct` (rejected when `writePolicy` is `confirm` or `readonly`, or in `plan` mode).",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "undoId": {"type": "string", "description": "Undo revision id returned by save/delete/move"}
+                "undoId": {"type": "string", "description": "Undo revision id returned by save/delete/move"},
+                "cwd": {"type": "string", "description": "Optional project directory path (for external MCP callers)"}
             },
             "required": ["undoId"]
         }),

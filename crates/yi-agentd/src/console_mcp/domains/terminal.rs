@@ -15,7 +15,7 @@ use std::sync::Arc;
 use yi_proto::{error_codes, ErrorDetail, ExternalMcpTier, SessionInfo, SessionMode, ToolKind};
 
 pub const NAME: &str = "terminal";
-pub const SUMMARY: &str = "Inspect and interact with Yi Console terminal/shell sessions (list, read, create, send).";
+pub const SUMMARY: &str = "Inspect and asynchronously control persistent Yi Console PTY terminal/shell sessions (list, read, create, send).";
 
 pub const ENTRY: DomainEntry = DomainEntry {
     name: NAME,
@@ -426,7 +426,7 @@ pub static ACTIONS: &[ActionDef] = &[
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "cwd": {"type": "string"}
+                "cwd": {"type": "string", "description": "Optional workspace directory filter"}
             }
         }),
         example: || json!({}),
@@ -437,14 +437,14 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN_AND_SIDE,
         external: ExternalPolicy::Allow(ExternalMcpTier::Readonly),
         summary: "Read buffered tail output from a terminal session (ANSI-cleaned by default).",
-        notes: "Pass `raw: true` to keep ANSI escape sequences.",
+        notes: "Returns up to the trailing `maxChars` characters of buffered terminal output (default 12000). Pass `raw: true` to keep ANSI escape sequences.",
         input_schema: || json!({
             "type": "object",
             "required": ["sessionId"],
             "properties": {
-                "sessionId": {"type": "string"},
-                "maxChars": {"type": "integer", "minimum": 256, "maximum": 64000},
-                "raw": {"type": "boolean"}
+                "sessionId": {"type": "string", "description": "Target terminal session ID from `terminal.list` or `terminal.create`"},
+                "maxChars": {"type": "integer", "minimum": 256, "maximum": 64000, "description": "Max trailing characters to return (default 12000)"},
+                "raw": {"type": "boolean", "description": "Keep raw ANSI escape sequences instead of stripping them (default false)"}
             }
         }),
         example: || json!({"sessionId": "term-123", "maxChars": 8000}),
@@ -455,15 +455,15 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Create a new shell terminal session in an authorized directory (requires confirmation unless autonomous).",
-        notes: "L2 confirm-gated; requires `Developer` tier externally. Supports `idempotencyKey`.",
+        notes: "Asynchronous PTY launch: returns `sessionId` immediately without waiting for `command` to finish or returning stdout—call `terminal.read` later to inspect output. For ordinary one-shot commands, prefer your own synchronous shell tool when available. L2 confirm-gated; requires `Developer` tier externally. Supports `idempotencyKey`.",
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "cwd": {"type": "string"},
-                "title": {"type": "string"},
-                "command": {"type": "string", "description": "Optional initial command"},
+                "cwd": {"type": "string", "description": "Optional working directory (defaults to caller cwd)"},
+                "title": {"type": "string", "description": "Optional terminal title"},
+                "command": {"type": "string", "description": "Optional initial command started asynchronously in the PTY"},
                 "parentSessionId": {"type": "string", "description": "Optional parent chat session for bottom-panel attachment"},
-                "idempotencyKey": {"type": "string"}
+                "idempotencyKey": {"type": "string", "description": "Optional client idempotency key (1..=128 chars)"}
             }
         }),
         example: || json!({"title": "Test runner", "command": "cargo test"}),
@@ -474,14 +474,14 @@ pub static ACTIONS: &[ActionDef] = &[
         roles: ActionRoles::MAIN,
         external: ExternalPolicy::Allow(ExternalMcpTier::Developer),
         summary: "Send command input to a running terminal session (requires confirmation unless autonomous).",
-        notes: "Appends carriage return by default (`newline: true`). L2 confirm-gated; requires `Developer` tier externally.",
+        notes: "Asynchronous PTY write: returns immediately without waiting for command completion or returning stdout—call `terminal.read` afterward to inspect output. Appends carriage return by default (`newline: true`); pass `newline: false` when sending raw control keys (e.g. `\\u0003` for Ctrl+C). L2 confirm-gated; requires `Developer` tier externally.",
         input_schema: || json!({
             "type": "object",
             "required": ["sessionId", "input"],
             "properties": {
-                "sessionId": {"type": "string"},
-                "input": {"type": "string"},
-                "newline": {"type": "boolean"}
+                "sessionId": {"type": "string", "description": "Target terminal session ID"},
+                "input": {"type": "string", "description": "Text or control sequence to write into the PTY"},
+                "newline": {"type": "boolean", "description": "Append `\\r` if `input` does not end with a newline (default true; set false for raw keys like Ctrl+C)"}
             }
         }),
         example: || json!({"sessionId": "term-123", "input": "git status"}),

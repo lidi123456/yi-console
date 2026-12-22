@@ -325,10 +325,63 @@ impl DomainSpec {
 impl MultiDomainSpec {
     /// Returns the exact two-tool MCP surface (`yi_guide` + `yi_call`).
     pub fn tool_schemas(&self) -> Vec<Value> {
+        self.tool_schemas_with_descs(
+            self.guide_desc,
+            self.call_desc,
+            &["collab", "session", "review", "worktree", "memory"],
+            &["collab.spawn", "memory.read", "session.rename", "review.start", "worktree.enter"],
+        )
+    }
+
+    /// Returns the two-tool MCP surface with caller-scoped tool descriptions and parameter examples.
+    pub fn tool_schemas_with_descs(
+        &self,
+        guide_desc: &str,
+        call_desc: &str,
+        domain_examples: &[&str],
+        action_examples: &[&str],
+    ) -> Vec<Value> {
+        let dom_ex = if domain_examples.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (e.g. {})",
+                domain_examples
+                    .iter()
+                    .map(|d| format!("\"{d}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let guide_act_ex = if action_examples.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (e.g. {})",
+                action_examples
+                    .iter()
+                    .take(3)
+                    .map(|a| format!("\"{a}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let call_act_ex = if action_examples.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (e.g. {})",
+                action_examples
+                    .iter()
+                    .map(|a| format!("\"{a}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         vec![
             json!({
                 "name": self.guide_tool,
-                "description": self.guide_desc,
+                "description": guide_desc,
                 "annotations": {
                     "readOnlyHint": true,
                     "destructiveHint": false,
@@ -340,18 +393,18 @@ impl MultiDomainSpec {
                     "properties": {
                         "domain": {
                             "type": "string",
-                            "description": "Optional domain name (e.g. \"memory\", \"session\", \"review\", \"worktree\") to list its available actions, or \"all\" for a summary of all domains."
+                            "description": format!("Optional domain name{dom_ex} to list its available actions, or \"all\" for a summary of all domains.")
                         },
                         "action": {
                             "type": "string",
-                            "description": "Optional fully-qualified action name (e.g. \"review.start\", \"memory.read\") or action name within `domain` (or \"all\" with `domain`) to inspect full inputSchema and examples."
+                            "description": format!("Optional fully-qualified action name{guide_act_ex} or action name within `domain` (or \"all\" with `domain`) to inspect full inputSchema and examples.")
                         }
                     }
                 }
             }),
             json!({
                 "name": self.call_tool,
-                "description": self.call_desc,
+                "description": call_desc,
                 "annotations": {
                     "readOnlyHint": false,
                     "destructiveHint": false,
@@ -363,7 +416,7 @@ impl MultiDomainSpec {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "description": "Fully-qualified action name `<domain>.<action>` (e.g. \"memory.read\", \"session.rename\", \"review.start\", \"worktree.enter\"). Call `yi_guide` if unsure."
+                            "description": format!("Fully-qualified action name `<domain>.<action>`{call_act_ex}. Call `{}` if unsure.", self.guide_tool)
                         },
                         "args": {
                             "type": "object",
@@ -376,10 +429,17 @@ impl MultiDomainSpec {
         ]
     }
 
-    /// Returns the exact two-tool MCP surface (`yi_guide` + `yi_call`), plus optional flat tools
-    /// (`<domain>__<action>`) for external clients configured with `--flat-tools`.
-    pub fn flat_tool_schemas(&self, allow: impl Fn(&str, &ActionDef) -> bool) -> Vec<Value> {
-        let mut out = self.tool_schemas();
+    /// Returns the caller-scoped two-tool MCP surface plus optional flat tools (`<domain>__<action>`)
+    /// for external clients configured with `--flat-tools`.
+    pub fn flat_tool_schemas_with_descs(
+        &self,
+        guide_desc: &str,
+        call_desc: &str,
+        domain_examples: &[&str],
+        action_examples: &[&str],
+        allow: impl Fn(&str, &ActionDef) -> bool,
+    ) -> Vec<Value> {
+        let mut out = self.tool_schemas_with_descs(guide_desc, call_desc, domain_examples, action_examples);
         for dom in self.domains {
             for act in dom.actions {
                 if !allow(dom.name, act) {
