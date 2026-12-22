@@ -6795,6 +6795,13 @@ fn assert_cleanup_invariants(resp: &Value) {
     let wt_kept = resp["worktreesKept"].as_u64().unwrap();
     let kept_arr = resp["keptWorktrees"].as_array().unwrap().len() as u64;
     assert_eq!(wt_kept, kept_arr, "worktreesKept mismatch: {resp}");
+    let records_deleted = resp["recordsDeleted"]
+        .as_u64()
+        .expect("recordsDeleted must always be a number");
+    assert!(
+        records_deleted <= cleaned,
+        "recordsDeleted ({records_deleted}) must be <= cleaned ({cleaned}): {resp}"
+    );
 }
 
 #[tokio::test]
@@ -7961,6 +7968,1113 @@ async fn yi_bot_cleanup_tasks_mcp_trust_look_around_and_ipc_isolation() {
     assert!(engine.store.task("t_mcp_done").unwrap().session_id.is_none());
     assert!(engine.store.task("t_mcp_fail").unwrap().session_id.is_none());
     assert!(engine.store.task("t_mcp_kept").unwrap().worktree.is_none());
+
+    engine.shutdown();
+}
+
+fn make_test_interaction(
+    id: &str,
+    bot_id: &str,
+    task_id: Option<&str>,
+    kind: &str,
+    state: InteractionState,
+    event_id: Option<&str>,
+    payload: Value,
+    expires_at: Option<i64>,
+) -> crate::store::InteractionRow {
+    crate::store::InteractionRow {
+        id: id.into(),
+        bot_id: bot_id.into(),
+        task_id: task_id.map(str::to_string),
+        event_id: event_id.map(str::to_string),
+        kind: kind.into(),
+        state,
+        title: format!("Interaction {id}"),
+        summary: format!("Summary for {id}"),
+        details: None,
+        payload,
+        options: vec![],
+        allow_edit: false,
+        allow_always: false,
+        decision: None,
+        option_id: None,
+        edited_text: None,
+        comment: None,
+        resolved_by: None,
+        result: None,
+        external_refs: vec![],
+        created_at: now_ms() - 10_000,
+        expires_at,
+        resolved_at: None,
+    }
+}
+
+fn make_test_event(id: &str, bot_id: &str, key: &str, disp: EventDisposition, task_id: Option<&str>) -> EventRow {
+    EventRow {
+        id: id.into(),
+        connector_id: "conn_test".into(),
+        bot_id: bot_id.into(),
+        event_key: key.into(),
+        event_type: "im.message.created".into(),
+        thread: format!("th_{key}"),
+        channel_id: "ch_1".into(),
+        channel_type: "dm".into(),
+        channel_name: "DM".into(),
+        reply_to_id: None,
+        is_thread_scoped: false,
+        sender: "u_1".into(),
+        sender_name: "Alice".into(),
+        sender_role: "user".into(),
+        addressed: true,
+        text: "hello".into(),
+        url: None,
+        attachments: vec![],
+        meta: json!({}),
+        at: now_ms() - 20_000,
+        disposition: disp,
+        matched_rule_id: None,
+        task_id: task_id.map(str::to_string),
+        note: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn delete_ended_task_atomic_cascades_and_all_six_variants() {
+    let (engine, _backend) = make_engine();
+    let (bot, _) = create_bot(&engine, "Atomic Del Bot", json!({})).await;
+    let (other_bot, _) = create_bot(&engine, "Other Bot", json!({})).await;
+    let now = now_ms();
+
+    // 1. NotFound (missing id and cross-bot id)
+    assert_eq!(
+        engine.store.delete_ended_task_atomic(&bot.id, "t_missing").unwrap(),
+        crate::store::DeleteTaskRecordResult::NotFound
+    );
+    let t_other = make_test_task("t_other", &other_bot.id, TaskState::Done, None, None, json!({}), Some(now));
+    engine.store.spawn(&t_other, &[], None).unwrap();
+    assert_eq!(
+        engine.store.delete_ended_task_atomic(&bot.id, "t_other").unwrap(),
+        crate::store::DeleteTaskRecordResult::NotFound
+    );
+    assert!(engine.store.task("t_other").is_ok());
+
+    // 2. NotTerminal
+    let t_working = make_test_task("t_work", &bot.id, TaskState::Working, None, None, json!({}), None);
+    engine.store.spawn(&t_working, &[], None).unwrap();
+    assert_eq!(
+        engine.store.delete_ended_task_atomic(&bot.id, "t_work").unwrap(),
+        crate::store::DeleteTaskRecordResult::NotTerminal(TaskState::Working)
+    );
+
+    // 3. HasUncleanedSessions (live session_id AND uncleaned priorSessions)
+    let t_sess = make_test_task("t_sess", &bot.id, TaskState::Done, Some("s_live"), None, json!({}), None);
+    engine.store.spawn(&t_sess, &[], None).unwrap();
+    assert_eq!(
+        engine.store.delete_ended_task_atomic(&bot.id, "t_sess").unwrap(),
+        crate::store::DeleteTaskRecordResult::HasUncleanedSessions
+    );
+    let t_prior = make_test_task(
+        "t_prior",
+        &bot.id,
+        TaskState::Done,
+        None,
+        None,
+        json!({ "priorSessions": [{ "sessionId": "s_old", "mode": "repo", "cwd": "/tmp", "endedAt": 1 }] }),
+        None,
+    );
+    engine.store.spawn(&t_prior, &[], None).unwrap();
+    assert_eq!(
+        engine.store.delete_ended_task_atomic(&bot.id, "t_prior").unwrap(),
+        crate::store::DeleteTaskRecordResult::HasUncleanedSessions
+    );
+
+    // 4. HasKeptWorktree
+    let t_wt = make_test_task(
+        "t_wt",
+        &bot.id,
+        TaskState::Done,
+        None,
+        Some(json!({ "path": "/tmp/wt/kept", "branch": "yi/kept", "repo": "/tmp/repo", "dirty": true })),
+        json!({ "mode": "worktree" }),
+        Some(now),
+    );
+    engine.store.spawn(&t_wt, &[], None).unwrap();
+    assert_eq!(
+        engine.store.delete_ended_task_atomic(&bot.id, "t_wt").unwrap(),
+        crate::store::DeleteTaskRecordResult::HasKeptWorktree
+    );
+
+    // 5. HasPendingInteraction
+    let t_pend = make_test_task("t_pend", &bot.id, TaskState::Done, None, None, json!({}), Some(now));
+    engine.store.spawn(&t_pend, &[], None).unwrap();
+    let inter_pend = make_test_interaction(
+        "int_pend",
+        &bot.id,
+        Some("t_pend"),
+        "confirm",
+        InteractionState::Pending,
+        None,
+        json!({}),
+        None,
+    );
+    engine.store.save_interaction(&inter_pend).unwrap();
+    assert_eq!(
+        engine.store.delete_ended_task_atomic(&bot.id, "t_pend").unwrap(),
+        crate::store::DeleteTaskRecordResult::HasPendingInteraction
+    );
+
+    // 6. Deleted: cascades attention & bot_suggestions, nullifies ycp_events & settled interactions, preserves event dedupe
+    let t_del = make_test_task("t_del", &bot.id, TaskState::Failed, None, None, json!({}), Some(now));
+    let ev = make_test_event("ev_del", &bot.id, "k_dedupe_1", EventDisposition::Spawned, Some("t_del"));
+    engine.store.add_event_with_inbox(&ev, None, now).unwrap();
+    engine.store.spawn(&t_del, &[ev.clone()], None).unwrap();
+
+    engine
+        .store
+        .add_attention(&crate::store::Attention {
+            id: "att_del".into(),
+            bot_id: bot.id.clone(),
+            task_id: Some("t_del".into()),
+            source: "task".into(),
+            text: "Failed task alert".into(),
+            urgency: "high".into(),
+            at: now,
+        })
+        .unwrap();
+    engine
+        .store
+        .add_attention(&crate::store::Attention {
+            id: "att_keep".into(),
+            bot_id: bot.id.clone(),
+            task_id: Some("t_work".into()),
+            source: "task".into(),
+            text: "Active task alert".into(),
+            urgency: "normal".into(),
+            at: now,
+        })
+        .unwrap();
+
+    engine
+        .store
+        .upsert_suggestion(
+            &crate::store::SuggestionRow {
+                id: "sug_del".into(),
+                bot_id: bot.id.clone(),
+                dedupe_key: "dk_del".into(),
+                source: "system".into(),
+                title: "Check failed task".into(),
+                why: "ended".into(),
+                draft_prompt: "check".into(),
+                link: Some("task:t_del".into()),
+                status: "open".into(),
+                created_at: now,
+                updated_at: now,
+                expires_at: now + 60_000,
+            },
+            now,
+        )
+        .unwrap();
+    engine
+        .store
+        .upsert_suggestion(
+            &crate::store::SuggestionRow {
+                id: "sug_keep".into(),
+                bot_id: bot.id.clone(),
+                dedupe_key: "dk_keep".into(),
+                source: "system".into(),
+                title: "Keep suggestion".into(),
+                why: "active".into(),
+                draft_prompt: "keep".into(),
+                link: Some("task:t_work".into()),
+                status: "open".into(),
+                created_at: now,
+                updated_at: now,
+                expires_at: now + 60_000,
+            },
+            now,
+        )
+        .unwrap();
+
+    let inter_done = make_test_interaction(
+        "int_done",
+        &bot.id,
+        Some("t_del"),
+        "task_decision",
+        InteractionState::Resolved,
+        None,
+        json!({}),
+        None,
+    );
+    engine.store.save_interaction(&inter_done).unwrap();
+
+    assert_eq!(
+        engine.store.delete_ended_task_atomic(&bot.id, "t_del").unwrap(),
+        crate::store::DeleteTaskRecordResult::Deleted
+    );
+
+    // Task row deleted
+    assert!(engine.store.task("t_del").is_err());
+    // Task-scoped attention deleted; unrelated attention preserved
+    let atts = engine.store.attention(Some(&bot.id)).unwrap();
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].id, "att_keep");
+    // Task-scoped suggestion deleted; unrelated suggestion preserved
+    let sugs = engine.store.open_suggestions(Some(&bot.id), now).unwrap();
+    assert_eq!(sugs.len(), 1);
+    assert_eq!(sugs[0].id, "sug_keep");
+    // Event preserved with task_id nullified AND event_key deduplication intact
+    let ev_after = engine.store.event("ev_del").unwrap();
+    assert!(ev_after.task_id.is_none());
+    let dup_ev = make_test_event("ev_dup", &bot.id, "k_dedupe_1", EventDisposition::Recorded, None);
+    let (inserted, _) = engine.store.add_event_with_inbox(&dup_ev, None, now + 1).unwrap();
+    assert!(!inserted, "event_key dedupe must remain active after deleting task record");
+    // Settled interaction preserved with task_id nullified
+    let inter_after = engine.store.interaction("int_done").unwrap();
+    assert!(inter_after.task_id.is_none());
+    assert_eq!(inter_after.state, InteractionState::Resolved);
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn delete_records_dry_run_exact_prediction_and_four_combinations() {
+    let (engine, backend) = make_engine();
+    let (bot, _bot_sid) = create_bot(&engine, "DryRun Del Bot", json!({})).await;
+    let now = now_ms();
+
+    // 1. Actionable regular session
+    let t_sess = make_test_task("t_dr_sess", &bot.id, TaskState::Done, Some("s_dr_sess"), None, json!({}), None);
+    // 2. Actionable clean merged worktree
+    let t_wt_ok = make_test_task(
+        "t_dr_wt_ok",
+        &bot.id,
+        TaskState::Done,
+        Some("s_dr_wt_ok"),
+        Some(json!({ "path": "/tmp/wt/ok", "branch": "yi/ok", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    // 3. Actionable dirty worktree (session would be cleaned, record MUST NOT be counted as deleted)
+    let t_wt_dirty = make_test_task(
+        "t_dr_wt_dirty",
+        &bot.id,
+        TaskState::Done,
+        Some("s_dr_wt_dirty"),
+        Some(json!({ "path": "/tmp/wt/dirty", "branch": "yi/dirty", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        None,
+    );
+    // 4. Pure adopted task (Branch A)
+    let t_adopted = make_test_task(
+        "t_dr_adopt",
+        &bot.id,
+        TaskState::Stopped,
+        Some("s_user_orig"),
+        Some(json!({ "repoRoot": "/tmp/repo", "branch": "feat/user" })),
+        json!({ "adopted": true, "adoptedSessionId": "s_user_orig" }),
+        None,
+    );
+    // 5. Already-cleaned record (Class C)
+    let t_clean = make_test_task("t_dr_clean", &bot.id, TaskState::Done, None, None, json!({}), Some(now - 5000));
+    // 6. KeptWorktreeOnly (Class B)
+    let t_kept = make_test_task(
+        "t_dr_kept",
+        &bot.id,
+        TaskState::Done,
+        None,
+        Some(json!({ "path": "/tmp/wt/unmerged", "branch": "yi/unmerged", "repo": "/tmp/repo", "unmerged": true })),
+        json!({ "mode": "worktree" }),
+        Some(now - 5000),
+    );
+    // 7. Blocked by non-lifecycle pending interaction
+    let t_blocked = make_test_task("t_dr_blocked", &bot.id, TaskState::Done, None, None, json!({}), Some(now - 5000));
+
+    for t in [&t_sess, &t_wt_ok, &t_wt_dirty, &t_adopted, &t_clean, &t_kept, &t_blocked] {
+        engine.store.spawn(t, &[], None).unwrap();
+    }
+    engine
+        .store
+        .save_interaction(&make_test_interaction(
+            "int_dr_blk",
+            &bot.id,
+            Some("t_dr_blocked"),
+            "confirm",
+            InteractionState::Pending,
+            None,
+            json!({}),
+            None,
+        ))
+        .unwrap();
+
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|args| {
+        let cwd = args["cwd"].as_str().unwrap_or("");
+        if cwd.contains("dirty") {
+            Ok(json!({ "repo": "/tmp/repo", "branch": "yi/dirty", "files": [{ "path": "a.rs", "status": "M" }] }))
+        } else {
+            Ok(json!({ "repo": "/tmp/repo", "branch": "yi/ok", "files": [] }))
+        }
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({
+            "repo": "/tmp/repo",
+            "current": "main",
+            "defaultBranch": "main",
+            "branches": [
+                { "name": "yi/ok", "current": false, "merged": true },
+                { "name": "yi/dirty", "current": false, "merged": true },
+                { "name": "yi/unmerged", "current": false, "merged": false }
+            ]
+        }))
+    }));
+
+    // Verify all 4 (deleteRecords, dryRun) combinations on explicit empty taskIds: []
+    for (del_rec, dry) in [(false, false), (false, true), (true, false), (true, true)] {
+        let r = engine
+            .command(
+                yi_proto::methods::TASKS_CLEANUP_ENDED,
+                json!({ "botId": bot.id, "taskIds": [], "deleteRecords": del_rec, "dryRun": dry }),
+            )
+            .await
+            .unwrap();
+        assert_cleanup_invariants(&r);
+        assert_eq!(r["deleteRecords"], json!(del_rec));
+        assert_eq!(r["dryRun"], json!(dry));
+        assert_eq!(r["recordsDeleted"], json!(0));
+        if dry && del_rec {
+            assert_eq!(r["wouldDeleteRecords"], json!(0));
+            assert!(r["note"].as_str().unwrap().contains("task records"));
+        } else if dry {
+            assert!(r.get("wouldDeleteRecords").is_none());
+            assert!(r["note"].as_str().unwrap().contains("no sessions or worktrees"));
+        } else {
+            assert!(r.get("wouldDeleteRecords").is_none());
+            assert!(r.get("note").is_none());
+        }
+    }
+
+    // Dry-run with deleteRecords: true across auto-scan (must exclude t_dr_blocked and t_dr_kept)
+    backend.calls.lock().unwrap().clear();
+    backend.events.lock().unwrap().clear();
+    let preview = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "deleteRecords": true, "dryRun": true }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&preview);
+    assert_eq!(preview["deleteRecords"], json!(true));
+    assert_eq!(preview["dryRun"], json!(true));
+    assert_eq!(preview["matched"], json!(5)); // sess + wt_ok + wt_dirty + adopted + clean
+    assert_eq!(preview["cleaned"], json!(5)); // wt_dirty's session would be cleaned
+    assert_eq!(preview["recordsDeleted"], json!(4)); // sess + wt_ok + adopted + clean (NOT wt_dirty)
+    assert_eq!(preview["wouldDeleteRecords"], json!(4));
+    assert_eq!(preview["sessionsDeleted"], json!(3));
+    assert_eq!(preview["sessionsUnbound"], json!(1));
+    assert_eq!(preview["worktreesRemoved"], json!(1));
+    assert_eq!(preview["worktreesKept"], json!(1));
+    // Zero side effects
+    assert!(backend.calls("session.delete").is_empty());
+    assert!(backend.calls("session.setBot").is_empty());
+    assert!(backend.calls("git.worktreeRemove").is_empty());
+    assert!(backend.events.lock().unwrap().is_empty());
+    for tid in ["t_dr_sess", "t_dr_wt_ok", "t_dr_wt_dirty", "t_dr_adopt", "t_dr_clean", "t_dr_kept", "t_dr_blocked"] {
+        assert!(engine.store.task(tid).is_ok(), "dry_run must keep {tid}");
+    }
+
+    // Dry-run with explicit taskIds including t_dr_blocked -> skipped as pendingInteraction
+    let preview_explicit = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "taskIds": ["t_dr_blocked", "t_dr_clean"], "deleteRecords": true, "dryRun": true }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&preview_explicit);
+    assert_eq!(preview_explicit["recordsDeleted"], json!(1));
+    assert_eq!(preview_explicit["wouldDeleteRecords"], json!(1));
+    assert_eq!(preview_explicit["skipped"][0]["reason"], json!("pendingInteraction"));
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn delete_records_settles_expired_lifecycle_cards_and_closes_upgrade_events() {
+    let (engine, _backend) = make_engine();
+    let (bot, _) = create_bot(&engine, "Lifecycle Settle Bot", json!({})).await;
+    let now = now_ms();
+
+    // 1. Overdue expired pending `task_decision` (expires_at <= now, before 30s tick runs)
+    let t_exp = make_test_task("t_exp_card", &bot.id, TaskState::Done, None, None, json!({}), Some(now - 5000));
+    let ev_exp = make_test_event("ev_exp_1", &bot.id, "k_exp_1", EventDisposition::Queued, Some("t_exp_card"));
+    engine.store.add_event_with_inbox(&ev_exp, None, now - 5000).unwrap();
+    engine.store.spawn(&t_exp, &[], None).unwrap();
+    engine
+        .store
+        .save_interaction(&make_test_interaction(
+            "int_overdue",
+            &bot.id,
+            Some("t_exp_card"),
+            "task_decision",
+            InteractionState::Pending,
+            Some("ev_exp_1"),
+            json!({}),
+            Some(now - 1000), // already overdue!
+        ))
+        .unwrap();
+
+    let res1 = engine
+        .command(yi_proto::methods::TASKS_DELETE, json!({ "id": "t_exp_card" }))
+        .await
+        .unwrap();
+    assert_eq!(res1["deleted"], json!(true));
+    assert!(engine.store.task("t_exp_card").is_err());
+    let inter1 = engine.store.interaction("int_overdue").unwrap();
+    assert_eq!(inter1.state, InteractionState::Expired);
+    assert!(inter1.task_id.is_none());
+    let ev1_after = engine.store.event("ev_exp_1").unwrap();
+    assert_eq!(ev1_after.disposition, EventDisposition::Ignored);
+
+    // 2. Non-expired pending `upgrade_worktree` referencing a Queued event -> superseded + closes Queued event
+    let t_upg = make_test_task("t_upg_card", &bot.id, TaskState::Stopped, None, None, json!({}), Some(now - 5000));
+    let ev_upg = make_test_event("ev_upg_1", &bot.id, "k_upg_1", EventDisposition::Queued, Some("t_upg_card"));
+    engine.store.add_event_with_inbox(&ev_upg, None, now - 5000).unwrap();
+    engine.store.spawn(&t_upg, &[], None).unwrap();
+    engine
+        .store
+        .save_interaction(&make_test_interaction(
+            "int_upg",
+            &bot.id,
+            Some("t_upg_card"),
+            "upgrade_worktree",
+            InteractionState::Pending,
+            Some("ev_upg_1"),
+            json!({}),
+            Some(now + 60_000),
+        ))
+        .unwrap();
+
+    let res2 = engine
+        .command(yi_proto::methods::TASKS_DELETE, json!({ "id": "t_upg_card" }))
+        .await
+        .unwrap();
+    assert_eq!(res2["deleted"], json!(true));
+    assert!(engine.store.task("t_upg_card").is_err());
+    let inter2 = engine.store.interaction("int_upg").unwrap();
+    assert_eq!(inter2.state, InteractionState::Resolved);
+    assert_eq!(inter2.decision.as_deref(), Some("superseded"));
+    assert!(inter2.task_id.is_none());
+    let ev2_after = engine.store.event("ev_upg_1").unwrap();
+    assert_eq!(ev2_after.disposition, EventDisposition::Ignored);
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn delete_records_adopted_branch_a_class_c_and_phase2_n1_isolation() {
+    let (engine, backend) = make_engine();
+    let (bot, bot_sid) = create_bot(&engine, "Adopted Receipts Bot", json!({})).await;
+    let now = now_ms();
+
+    // Case 1: Branch A uncleaned pure adopted task with stale pending task_decision recorded on user session
+    let t_a = make_test_task(
+        "t_adopt_a",
+        &bot.id,
+        TaskState::Done,
+        Some("s_user_a"),
+        Some(json!({ "repoRoot": "/tmp/repo", "branch": "feat/user-a" })),
+        json!({ "adopted": true, "adoptedSessionId": "s_user_a" }),
+        None,
+    );
+    engine.store.spawn(&t_a, &[], None).unwrap();
+    engine
+        .store
+        .save_interaction(&make_test_interaction(
+            "int_adopt_a",
+            &bot.id,
+            Some("t_adopt_a"),
+            "task_decision",
+            InteractionState::Pending,
+            None,
+            json!({ "_cardTaskSessionId": "s_user_a" }),
+            None,
+        ))
+        .unwrap();
+
+    backend.calls.lock().unwrap().clear();
+    backend.session_events.lock().unwrap().clear();
+    let res_a = engine
+        .command(yi_proto::methods::TASKS_DELETE, json!({ "id": "t_adopt_a" }))
+        .await
+        .unwrap();
+    assert_eq!(res_a["deleted"], json!(true));
+    assert_eq!(res_a["sessionsUnbound"], json!(1));
+    assert_eq!(res_a["sessionsDeleted"], json!(0));
+    assert!(backend.calls("session.delete").is_empty());
+    assert_eq!(backend.calls("session.setBot").len(), 1);
+    assert!(engine.store.task("t_adopt_a").is_err());
+    {
+        let evs = backend.session_events.lock().unwrap();
+        let targets: Vec<&str> = evs
+            .iter()
+            .filter_map(|(sid, body)| match body {
+                yi_proto::EventBody::BotInteraction { interaction_id, state, .. }
+                    if interaction_id == "int_adopt_a" && state == "resolved" =>
+                {
+                    Some(sid.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(targets.contains(&bot_sid.as_str()), "bot session must receive settled receipt: {targets:?}");
+        assert!(targets.contains(&"s_user_a"), "adopted user session must receive settled receipt: {targets:?}");
+    }
+
+    // Case 2: Class C already-cleaned adopted task with legacy stale pending task_ready (no _cardTaskSessionId)
+    let t_c = make_test_task(
+        "t_adopt_c",
+        &bot.id,
+        TaskState::Done,
+        None,
+        None,
+        json!({ "adopted": true, "adoptedSessionId": "s_user_c" }),
+        Some(now - 5000),
+    );
+    engine.store.spawn(&t_c, &[], None).unwrap();
+    engine
+        .store
+        .save_interaction(&make_test_interaction(
+            "int_adopt_c",
+            &bot.id,
+            Some("t_adopt_c"),
+            "task_ready",
+            InteractionState::Pending,
+            None,
+            json!({}),
+            None,
+        ))
+        .unwrap();
+
+    backend.session_events.lock().unwrap().clear();
+    let res_c = engine
+        .command(yi_proto::methods::TASKS_DELETE, json!({ "id": "t_adopt_c" }))
+        .await
+        .unwrap();
+    assert_eq!(res_c["deleted"], json!(true));
+    {
+        let evs = backend.session_events.lock().unwrap();
+        let targets: Vec<&str> = evs
+            .iter()
+            .filter_map(|(sid, body)| match body {
+                yi_proto::EventBody::BotInteraction { interaction_id, state, .. }
+                    if interaction_id == "int_adopt_c" && state == "resolved" =>
+                {
+                    Some(sid.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(targets.contains(&bot_sid.as_str()));
+        assert!(targets.contains(&"s_user_c"), "Class C legacy card must fall back to adopted user session: {targets:?}");
+    }
+
+    // Case 3 [R2 n-1]: Upgraded adopted task with Phase-2 card recorded on deleted Bot worktree session `s_bot_wt`.
+    // Must settle on `bot_sid`, and MUST NOT fall back and emit a settled receipt into Phase-1 `s_user_u`!
+    let t_upg = make_test_task(
+        "t_adopt_upg",
+        &bot.id,
+        TaskState::Done,
+        Some("s_bot_wt"),
+        Some(json!({ "path": "/tmp/wt/upg", "branch": "yi/upg", "repo": "/tmp/repo", "botCreated": true })),
+        json!({
+            "adopted": true,
+            "adoptedSessionId": "s_user_u",
+            "mode": "worktree",
+            "priorSessions": [{ "sessionId": "s_user_u", "mode": "repo", "cwd": "/tmp/repo", "endedAt": 1 }]
+        }),
+        None,
+    );
+    engine.store.spawn(&t_upg, &[], None).unwrap();
+    engine
+        .store
+        .save_interaction(&make_test_interaction(
+            "int_phase2_wt",
+            &bot.id,
+            Some("t_adopt_upg"),
+            "task_decision",
+            InteractionState::Pending,
+            None,
+            json!({ "_cardTaskSessionId": "s_bot_wt" }),
+            None,
+        ))
+        .unwrap();
+
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({ "repo": "/tmp/repo", "branch": "yi/upg", "files": [] }))
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({
+            "repo": "/tmp/repo",
+            "current": "main",
+            "defaultBranch": "main",
+            "branches": [{ "name": "yi/upg", "current": false, "merged": true }]
+        }))
+    }));
+
+    backend.calls.lock().unwrap().clear();
+    backend.session_events.lock().unwrap().clear();
+    let res_upg = engine
+        .command(yi_proto::methods::TASKS_DELETE, json!({ "id": "t_adopt_upg" }))
+        .await
+        .unwrap();
+    assert_eq!(res_upg["deleted"], json!(true));
+    assert_eq!(res_upg["sessionsDeleted"], json!(1));
+    assert_eq!(res_upg["sessionsUnbound"], json!(1));
+    assert_eq!(res_upg["worktreeRemoved"], json!(true));
+    {
+        let evs = backend.session_events.lock().unwrap();
+        let targets: Vec<&str> = evs
+            .iter()
+            .filter_map(|(sid, body)| match body {
+                yi_proto::EventBody::BotInteraction { interaction_id, state, .. }
+                    if interaction_id == "int_phase2_wt" && state == "resolved" =>
+                {
+                    Some(sid.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(targets.contains(&bot_sid.as_str()), "bot session must receive Phase-2 settled receipt");
+        assert!(
+            !targets.contains(&"s_user_u"),
+            "deleted Phase-2 session card must NOT pollute Phase-1 user standalone session: {targets:?}"
+        );
+    }
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn delete_records_blocking_pending_interaction_anti_starvation_over_500() {
+    let (engine, _backend) = make_engine();
+    let (bot, _) = create_bot(&engine, "Anti-Starvation Bot", json!({})).await;
+    let base = now_ms() - 1_000_000;
+
+    // 505 oldest done tasks blocked by non-lifecycle pending `confirm` interactions
+    for i in 0..505usize {
+        let tid = format!("t_blk_{i:03}");
+        let mut t = make_test_task(&tid, &bot.id, TaskState::Done, None, None, json!({}), Some(base + i as i64));
+        t.ended_at = Some(base + i as i64);
+        engine.store.spawn(&t, &[], None).unwrap();
+        engine
+            .store
+            .save_interaction(&make_test_interaction(
+                &format!("int_blk_{i:03}"),
+                &bot.id,
+                Some(&tid),
+                "confirm",
+                InteractionState::Pending,
+                None,
+                json!({}),
+                None,
+            ))
+            .unwrap();
+    }
+    // 15 newer clean deletable tasks
+    for i in 0..15usize {
+        let tid = format!("t_ok_{i:02}");
+        let mut t = make_test_task(&tid, &bot.id, TaskState::Done, None, None, json!({}), Some(base + 10_000 + i as i64));
+        t.ended_at = Some(base + 10_000 + i as i64);
+        engine.store.spawn(&t, &[], None).unwrap();
+    }
+
+    // Auto-scan must bypass all 505 blocked rows and delete all 15 eligible tasks in 1 batch
+    let batch = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "deleteRecords": true }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&batch);
+    assert_eq!(batch["matched"], json!(15));
+    assert_eq!(batch["cleaned"], json!(15));
+    assert_eq!(batch["recordsDeleted"], json!(15));
+    assert_eq!(batch["hasMore"], json!(false));
+    assert_eq!(batch["remaining"], json!(0));
+    for i in 0..15usize {
+        assert!(engine.store.task(&format!("t_ok_{i:02}")).is_err());
+    }
+    assert!(engine.store.task("t_blk_000").is_ok());
+    assert!(engine.store.task("t_blk_504").is_ok());
+
+    // Explicit taskIds on a blocked task -> skipped with reason = "pendingInteraction"
+    let explicit = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "taskIds": ["t_blk_000"], "deleteRecords": true }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&explicit);
+    assert_eq!(explicit["matched"], json!(1));
+    assert_eq!(explicit["recordsDeleted"], json!(0));
+    assert_eq!(explicit["skipped"][0]["reason"], json!("pendingInteraction"));
+
+    // Single tasks.delete on a blocked task -> CONFLICT / bots.taskHasPendingInteraction
+    let err = engine
+        .command(yi_proto::methods::TASKS_DELETE, json!({ "id": "t_blk_000" }))
+        .await
+        .unwrap_err();
+    let ae = err.downcast_ref::<yi_proto::AppError>().expect("AppError expected");
+    assert_eq!(ae.code, yi_proto::error_codes::CONFLICT);
+    assert_eq!(ae.key(), Some("bots.taskHasPendingInteraction"));
+    assert!(engine.store.task("t_blk_000").is_ok());
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn delete_records_90_legacy_batch_failed_red_dot_kept_worktrees_and_cas() {
+    let (engine, backend) = make_engine();
+    let (bot, _) = create_bot(&engine, "Legacy 90 Bot", json!({})).await;
+    let now = now_ms();
+
+    // 90 already-cleaned done/stopped records
+    for i in 0..90usize {
+        let st = if i % 2 == 0 { TaskState::Done } else { TaskState::Stopped };
+        let t = make_test_task(&format!("t_leg_{i:02}"), &bot.id, st, None, None, json!({}), Some(now - 60_000));
+        engine.store.spawn(&t, &[], None).unwrap();
+    }
+    // 1 dirty, 1 unmerged, 1 git-error worktree task
+    let t_dirty = make_test_task(
+        "t_k_dirty",
+        &bot.id,
+        TaskState::Done,
+        None,
+        Some(json!({ "path": "/tmp/wt/k-dirty", "branch": "yi/k-dirty", "repo": "/tmp/repo", "dirty": true })),
+        json!({ "mode": "worktree" }),
+        Some(now - 60_000),
+    );
+    let t_unmerged = make_test_task(
+        "t_k_unmerged",
+        &bot.id,
+        TaskState::Done,
+        None,
+        Some(json!({ "path": "/tmp/wt/k-unmerged", "branch": "yi/k-unmerged", "repo": "/tmp/repo", "unmerged": true })),
+        json!({ "mode": "worktree" }),
+        Some(now - 60_000),
+    );
+    let t_wt_err = make_test_task(
+        "t_k_err",
+        &bot.id,
+        TaskState::Done,
+        None,
+        Some(json!({ "path": "/tmp/wt/k-err", "branch": "yi/k-err", "repo": "/tmp/repo" })),
+        json!({ "mode": "worktree" }),
+        Some(now - 60_000),
+    );
+    // 1 failed task with active red-dot attention
+    let t_failed = make_test_task("t_fail_red", &bot.id, TaskState::Failed, None, None, json!({}), Some(now - 60_000));
+    for t in [&t_dirty, &t_unmerged, &t_wt_err, &t_failed] {
+        engine.store.spawn(t, &[], None).unwrap();
+    }
+    engine
+        .store
+        .add_attention(&crate::store::Attention {
+            id: "att_fail_red".into(),
+            bot_id: bot.id.clone(),
+            task_id: Some("t_fail_red".into()),
+            source: "task".into(),
+            text: "Task failed".into(),
+            urgency: "high".into(),
+            at: now,
+        })
+        .unwrap();
+
+    // tick::tidy_tasks MUST NEVER delete task records
+    engine.tidy_tasks().await;
+    assert!(engine.store.task("t_leg_00").is_ok());
+
+    *backend.git_changes_handler.lock().unwrap() = Some(Arc::new(|args| {
+        let cwd = args["cwd"].as_str().unwrap_or("");
+        if cwd.contains("k-dirty") {
+            Ok(json!({ "repo": "/tmp/repo", "branch": "yi/k-dirty", "files": [{ "path": "x.txt", "status": "M" }] }))
+        } else if cwd.contains("k-unmerged") {
+            Ok(json!({ "repo": "/tmp/repo", "branch": "yi/k-unmerged", "files": [] }))
+        } else {
+            Ok(json!({ "repo": "/tmp/repo", "branch": "yi/k-err", "files": [] }))
+        }
+    }));
+    *backend.git_branches_handler.lock().unwrap() = Some(Arc::new(|_| {
+        Ok(json!({
+            "repo": "/tmp/repo",
+            "current": "main",
+            "defaultBranch": "main",
+            "branches": [
+                { "name": "yi/k-dirty", "current": false, "merged": true },
+                { "name": "yi/k-unmerged", "current": false, "merged": false },
+                { "name": "yi/k-err", "current": false, "merged": true }
+            ]
+        }))
+    }));
+    *backend.git_worktree_remove_handler.lock().unwrap() = Some(Arc::new(|_| {
+        anyhow::bail!("simulated git worktree remove failure")
+    }));
+
+    // Batch cleanupEnded(includeFailed: false, deleteRecords: true) deletes all 90 clean records + keeps t_k_err/dirty/unmerged & t_fail_red with exactly 1 bots.changed
+    backend.events.lock().unwrap().clear();
+    let batch = engine
+        .command(
+            yi_proto::methods::TASKS_CLEANUP_ENDED,
+            json!({ "botId": bot.id, "includeFailed": false, "deleteRecords": true }),
+        )
+        .await
+        .unwrap();
+    assert_cleanup_invariants(&batch);
+    assert_eq!(batch["recordsDeleted"], json!(90));
+    assert_eq!(batch["worktreesKept"], json!(1)); // t_k_err was actionable (unchecked) and failed remove -> kept with reason error
+    let changed_count = backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "bots.changed")
+        .count();
+    assert_eq!(changed_count, 1, "batch must emit at most one bots.changed");
+    assert!(engine.store.task("t_leg_00").is_err());
+    assert!(engine.store.task("t_leg_89").is_err());
+    assert!(engine.store.task("t_fail_red").is_ok());
+
+    // Single tasks.delete returns unified keptReason: "dirty" | "unmerged" | "error"
+    for (tid, expected_reason) in [
+        ("t_k_dirty", "dirty"),
+        ("t_k_unmerged", "unmerged"),
+        ("t_k_err", "error"),
+    ] {
+        let r = engine
+            .command(yi_proto::methods::TASKS_DELETE, json!({ "id": tid }))
+            .await
+            .unwrap();
+        assert_eq!(r["deleted"], json!(false));
+        assert_eq!(r["keptReason"], json!(expected_reason));
+        assert!(r["worktreePath"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(r["worktreeBranch"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(engine.store.task(tid).is_ok(), "{tid} record must be preserved");
+    }
+
+    // Single tasks.delete on failed red-dot task removes row AND cascades attention
+    let r_fail = engine
+        .command(yi_proto::methods::TASKS_DELETE, json!({ "id": "t_fail_red" }))
+        .await
+        .unwrap();
+    assert_eq!(r_fail["deleted"], json!(true));
+    assert!(r_fail["keptReason"].is_null());
+    assert!(engine.store.task("t_fail_red").is_err());
+    assert!(engine.store.attention(Some(&bot.id)).unwrap().is_empty());
+
+    // CleaningBotGuard mutual exclusion -> BUSY / bots.cleanupInFlight
+    {
+        let _guard = engine.try_acquire_cleaning_bot(&bot.id).unwrap();
+        let busy = engine
+            .command(yi_proto::methods::TASKS_DELETE, json!({ "id": "t_k_dirty" }))
+            .await
+            .unwrap_err();
+        let ae = busy.downcast_ref::<yi_proto::AppError>().expect("AppError expected");
+        assert_eq!(ae.code, yi_proto::error_codes::BUSY);
+        assert_eq!(ae.key(), Some("bots.cleanupInFlight"));
+    }
+
+    // Partial-progress CAS conflict (M-1): concurrent non-lifecycle interaction inserted while session.delete runs
+    // must still emit bots.changed (because session was deleted) AND return CONFLICT without deleting the record.
+    let t_race = make_test_task("t_race_cas", &bot.id, TaskState::Done, Some("s_race_cas"), None, json!({}), None);
+    engine.store.spawn(&t_race, &[], None).unwrap();
+    let engine_for_hook = engine.clone();
+    let bid_for_hook = bot.id.clone();
+    *backend.session_delete_handler.lock().unwrap() = Some(Arc::new(move |_| {
+        engine_for_hook
+            .store
+            .save_interaction(&make_test_interaction(
+                "int_race_confirm",
+                &bid_for_hook,
+                Some("t_race_cas"),
+                "confirm",
+                InteractionState::Pending,
+                None,
+                json!({}),
+                None,
+            ))
+            .unwrap();
+        Ok(json!({ "ok": true }))
+    }));
+    backend.events.lock().unwrap().clear();
+    let race_err = engine
+        .command(yi_proto::methods::TASKS_DELETE, json!({ "id": "t_race_cas" }))
+        .await
+        .unwrap_err();
+    let ae = race_err.downcast_ref::<yi_proto::AppError>().expect("AppError expected");
+    assert_eq!(ae.code, yi_proto::error_codes::CONFLICT);
+    assert_eq!(ae.key(), Some("bots.taskHasPendingInteraction"));
+    assert!(
+        backend.events.lock().unwrap().iter().any(|e| e["type"] == "bots.changed"),
+        "partial mutation (deleted session) must still broadcast bots.changed before returning conflict"
+    );
+    let race_after = engine.store.task("t_race_cas").unwrap();
+    assert!(race_after.session_id.is_none());
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn yi_bot_cleanup_tasks_delete_records_mcp_owner_only_and_is_bot_rpc() {
+    assert!(yi_proto::methods::is_bot_rpc(yi_proto::methods::TASKS_DELETE));
+
+    let (engine, backend) = make_engine();
+    let (bot, bot_sid) = create_bot(
+        &engine,
+        "MCP Delete Bot",
+        json!({
+            "policy": {
+                "replyOwner": "auto",
+                "replyExternal": "auto",
+                "sendExternal": "auto",
+                "spawnReadonlyTask": "auto",
+                "spawnMutateTask": "auto",
+                "toolRead": "auto",
+                "toolWrite": "auto",
+                "toolDestructive": "auto"
+            }
+        }),
+    )
+    .await;
+    let now = now_ms();
+
+    let t_clean = make_test_task("t_md_clean", &bot.id, TaskState::Done, None, None, json!({}), Some(now - 5000));
+    let t_sess = make_test_task("t_md_sess", &bot.id, TaskState::Stopped, Some("s_md_sess"), None, json!({}), None);
+    let t_dirty = make_test_task(
+        "t_md_dirty",
+        &bot.id,
+        TaskState::Done,
+        None,
+        Some(json!({ "path": "/tmp/wt/md-dirty", "branch": "yi/md-dirty", "repo": "/tmp/repo", "dirty": true })),
+        json!({ "mode": "worktree" }),
+        Some(now - 5000),
+    );
+    let t_blk = make_test_task("t_md_blk", &bot.id, TaskState::Done, None, None, json!({}), Some(now - 5000));
+    for t in [&t_clean, &t_sess, &t_dirty, &t_blk] {
+        engine.store.spawn(t, &[], None).unwrap();
+    }
+    engine
+        .store
+        .save_interaction(&make_test_interaction(
+            "int_md_blk",
+            &bot.id,
+            Some("t_md_blk"),
+            "reply",
+            InteractionState::Pending,
+            None,
+            json!({}),
+            None,
+        ))
+        .unwrap();
+
+    // 1. bot_guide(action="cleanup_tasks") exposes delete_records
+    let guide_res = engine
+        .mcp_call(&bot_sid, crate::tools::BOT_SERVER, "bot_guide", json!({ "action": "cleanup_tasks" }))
+        .await
+        .unwrap();
+    assert_eq!(guide_res["isError"], json!(false));
+    let guide_json: Value = serde_json::from_str(guide_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(guide_json["action"]["inputSchema"]["properties"]["delete_records"].is_object());
+
+    // 2. Non-owner trusts and Look Around hard-deny delete_records: true (even for dry_run: true)
+    for (trust, rule_pol, look_around) in [
+        (TurnTrust::External, Some(crate::config::PolicyDecision::Auto), false),
+        (TurnTrust::TaskReport, None, false),
+        (TurnTrust::Review, None, false),
+        (TurnTrust::Owner, None, true),
+    ] {
+        {
+            let mut bots = engine.bots.lock().unwrap();
+            let rt = bots.entry(bot.id.clone()).or_default();
+            rt.turn_trust = trust;
+            rt.turn_rule_policy = rule_pol;
+            rt.turn_look_around = look_around;
+        }
+        for dry in [true, false] {
+            let denied = engine
+                .mcp_call(
+                    &bot_sid,
+                    crate::tools::BOT_SERVER,
+                    "bot_call",
+                    json!({ "action": "cleanup_tasks", "args": { "delete_records": true, "dry_run": dry } }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied["isError"], json!(true));
+        }
+    }
+
+    // 3. Owner turn: strict opt_bool rejects string "true" for delete_records
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.turn_trust = TurnTrust::Owner;
+        rt.turn_rule_policy = None;
+        rt.turn_look_around = false;
+    }
+    let bad = engine
+        .mcp_call(
+            &bot_sid,
+            crate::tools::BOT_SERVER,
+            "bot_call",
+            json!({ "action": "cleanup_tasks", "args": { "delete_records": "true" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad["isError"], json!(true));
+
+    // 4. Owner turn dry_run: true, delete_records: true
+    backend.calls.lock().unwrap().clear();
+    let dry_res = engine
+        .mcp_call(
+            &bot_sid,
+            crate::tools::BOT_SERVER,
+            "bot_call",
+            json!({ "action": "cleanup_tasks", "args": { "delete_records": true, "dry_run": true } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_res["isError"], json!(false));
+    let dry_val: Value = serde_json::from_str(dry_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_cleanup_invariants(&dry_val);
+    assert_eq!(dry_val["deleteRecords"], json!(true));
+    assert_eq!(dry_val["recordsDeleted"], json!(2));
+    assert_eq!(dry_val["wouldDeleteRecords"], json!(2));
+    assert!(backend.calls("session.delete").is_empty());
+    assert!(engine.store.task("t_md_clean").is_ok());
+    assert!(engine.store.task("t_md_sess").is_ok());
+
+    // 5. Owner turn live delete_records: true deletes t_md_clean + t_md_sess, keeps t_md_dirty + t_md_blk
+    let live_res = engine
+        .mcp_call(
+            &bot_sid,
+            crate::tools::BOT_SERVER,
+            "bot_call",
+            json!({ "action": "cleanup_tasks", "args": { "delete_records": true } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_res["isError"], json!(false));
+    let live_val: Value = serde_json::from_str(live_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_cleanup_invariants(&live_val);
+    assert_eq!(live_val["deleteRecords"], json!(true));
+    assert_eq!(live_val["recordsDeleted"], json!(2));
+    assert!(live_val.get("wouldDeleteRecords").is_none());
+    assert!(engine.store.task("t_md_clean").is_err());
+    assert!(engine.store.task("t_md_sess").is_err());
+    assert!(engine.store.task("t_md_dirty").is_ok());
+    assert!(engine.store.task("t_md_blk").is_ok());
 
     engine.shutdown();
 }

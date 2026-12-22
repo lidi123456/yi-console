@@ -305,18 +305,7 @@ pub fn is_known_kept_worktree(wt: &Value) -> bool {
 /// For legacy rows created before `cleaned` flags existed, `cleaned_at.is_some() && session_id.is_none()`
 /// treats old entries as already cleaned.
 pub fn has_uncleaned_prior_sessions(t: &TaskRow) -> bool {
-    if t.cleaned_at.is_some() && t.session_id.is_none() {
-        return false;
-    }
-    t.spec["priorSessions"].as_array().is_some_and(|arr| {
-        arr.iter().any(|p| {
-            p["sessionId"]
-                .as_str()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-                && p["cleaned"].as_bool() != Some(true)
-        })
-    })
+    t.has_uncleaned_prior_sessions()
 }
 
 /// True when the task owns at least one Bot-created session (separate from the user's original

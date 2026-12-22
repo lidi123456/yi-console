@@ -221,6 +221,7 @@
     "sopTooManyRefs": "SOP \"{{name}}\" can have at most 12 reference pages",
     "taskCleanupEndedOnly": "Only ended tasks can be cleaned up",
     "taskEnded": "Task has already ended",
+    "taskHasPendingInteraction": "This task still has a pending confirmation; resolve it before deleting the task record",
     "taskNoWorktree": "This task does not have a worktree",
     "taskNotFound": "Task not found: {{id}}",
     "taskNotWaiting": "Only a task waiting for your attention can be continued",

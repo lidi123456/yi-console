@@ -185,7 +185,7 @@ const BOT_REVIEW_GUIDE: &str = "\
 
 - On `<report state=\"reviewing\">`: fetch `sop_get(id)` to check `delivery`. If gaps exist, `send_task` with concrete feedback; if satisfied, call `accept_ready` (silent by default; pass `notify=true` only when explicit owner acceptance is required); if no further review is needed, relay outcome and `close_task(result=\"done\")`.
 - On `<interaction kind=\"task_decision\">` resolved for a `repo` task: if owner approved code changes, upgrade in place with `send_task(task_id, mode=\"worktree\", text=\"...\")`; otherwise continue read-only or `close_task`.
-- In direct owner turns, use `cleanup_tasks` (supports `dry_run: true` and `recheck_kept_worktrees: true`) to batch clean ended task sessions and clean merged worktrees while preserving adopted user sessions and dirty/unmerged worktrees.";
+- In direct owner turns, use `cleanup_tasks` (supports `delete_records: true`, `dry_run: true`, and `recheck_kept_worktrees: true`) to batch clean ended task sessions and clean merged worktrees—and optionally permanently delete clean ended task records—while preserving adopted user sessions, pending confirmations, and dirty/unmerged worktrees (and their records).";
 
 const TASK_WORK_GUIDE: &str = "\
 # Task Work Guidelines

@@ -7,7 +7,9 @@ use super::helpers::{
 use super::{Engine, ENGINE_ORIGIN};
 use crate::config::BotConfig;
 use crate::prompt;
-use crate::store::{EventRow, TaskRow, TaskState};
+use crate::store::{
+    DeleteTaskRecordResult, EventRow, TaskRow, TaskState, TASK_DELETABLE_STALE_INTERACTION_KINDS,
+};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -91,17 +93,49 @@ pub(super) struct SessionCleanupOutcome {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RecordDeleteConflict {
+    NotTerminal(Option<TaskState>),
+    PendingInteraction,
+    NotFound,
+}
+
+impl RecordDeleteConflict {
+    pub(super) fn into_app_error(self, task_id: &str) -> AppError {
+        match self {
+            RecordDeleteConflict::NotTerminal(_) => AppError::coded(
+                error_codes::CONFLICT,
+                "bots.taskStillActive",
+                "Only completed, failed, or stopped tasks can be cleaned up",
+            ),
+            RecordDeleteConflict::PendingInteraction => AppError::coded(
+                error_codes::CONFLICT,
+                "bots.taskHasPendingInteraction",
+                "This task still has a pending confirmation; resolve it before deleting the task record",
+            ),
+            RecordDeleteConflict::NotFound => AppError::coded(
+                error_codes::NOT_FOUND,
+                "bots.taskNotFound",
+                format!("Task not found: {task_id}"),
+            )
+            .param("id", task_id),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct SingleTaskCleanupOutcome {
     pub task_id: String,
     pub title: String,
     pub cleaned: bool,
     pub already_clean: bool,
+    pub record_deleted: bool,
     pub sessions_deleted: u32,
     pub sessions_unbound: u32,
     pub worktree: WorktreeCleanupResult,
     pub mutated: bool,
     pub error: Option<String>,
+    pub record_delete_conflict: Option<RecordDeleteConflict>,
 }
 
 fn app_err_key(e: &anyhow::Error) -> Option<&str> {
@@ -1670,14 +1704,67 @@ impl Engine {
         Ok(out)
     }
 
-    /// Single source of truth for cleaning up one ended task (shared by `tasks.cleanup`,
-    /// `tasks.cleanupEnded`, and `yi_bot.cleanup_tasks`). Never calls `self.changed()`.
+    fn finalize_delete_task_record(
+        &self,
+        t: &TaskRow,
+        outcome: &mut SingleTaskCleanupOutcome,
+    ) -> Result<()> {
+        if self.is_task_in_flight(&t.id) {
+            let latest_state = self
+                .store
+                .task(&t.id)
+                .ok()
+                .filter(|row| row.bot_id == t.bot_id)
+                .map(|row| row.state);
+            outcome.record_deleted = false;
+            outcome.record_delete_conflict = Some(RecordDeleteConflict::NotTerminal(latest_state));
+            return Ok(());
+        }
+        match self.store.delete_ended_task_atomic(&t.bot_id, &t.id)? {
+            DeleteTaskRecordResult::Deleted => {
+                self.task_busy.lock().unwrap().remove(&t.id);
+                outcome.record_deleted = true;
+                outcome.cleaned = true;
+                outcome.already_clean = false;
+                outcome.mutated = true;
+            }
+            DeleteTaskRecordResult::NotFound => {
+                self.task_busy.lock().unwrap().remove(&t.id);
+                outcome.record_deleted = false;
+                outcome.record_delete_conflict = Some(RecordDeleteConflict::NotFound);
+            }
+            DeleteTaskRecordResult::NotTerminal(st) => {
+                outcome.record_deleted = false;
+                outcome.record_delete_conflict = Some(RecordDeleteConflict::NotTerminal(Some(st)));
+            }
+            DeleteTaskRecordResult::HasPendingInteraction => {
+                outcome.record_deleted = false;
+                outcome.record_delete_conflict = Some(RecordDeleteConflict::PendingInteraction);
+            }
+            DeleteTaskRecordResult::HasUncleanedSessions => {
+                outcome.record_deleted = false;
+                outcome.error =
+                    Some("Task still has uncleaned sessions; record preserved".into());
+            }
+            DeleteTaskRecordResult::HasKeptWorktree => {
+                outcome.record_deleted = false;
+                outcome.error = Some("Task still has a worktree; record preserved".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Single source of truth for cleaning up (and optionally permanently deleting) one ended task
+    /// (shared by `tasks.cleanup`, `tasks.delete`, `tasks.cleanupEnded`, and `yi_bot.cleanup_tasks`).
+    /// Never calls `self.changed()`.
     pub(super) async fn cleanup_single_ended_task(
         &self,
         tid: &str,
         expected_bot_id: Option<&str>,
         branch_cache: Option<&mut RepoBranchCache>,
+        delete_record: bool,
         dry_run: bool,
+        actor: &str,
     ) -> Result<SingleTaskCleanupOutcome> {
         let mut t = self.store.task(tid)?;
         if expected_bot_id.is_some_and(|bid| t.bot_id != bid) {
@@ -1705,9 +1792,67 @@ impl Engine {
             )
             .into());
         }
+        if delete_record {
+            let has_blocking_pending = self
+                .store
+                .pending_interactions_for_task(&t.id, None)?
+                .iter()
+                .any(|inter| !TASK_DELETABLE_STALE_INTERACTION_KINDS.contains(&inter.kind.as_str()));
+            if has_blocking_pending {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "bots.taskHasPendingInteraction",
+                    "This task still has a pending confirmation; resolve it before deleting the task record",
+                )
+                .into());
+            }
+        }
 
         let class = classify_ended_task_cleanup(&t);
         if class == TaskCleanupClass::Clean {
+            if delete_record {
+                if dry_run {
+                    return Ok(SingleTaskCleanupOutcome {
+                        task_id: t.id,
+                        title: t.title,
+                        cleaned: true,
+                        already_clean: false,
+                        record_deleted: true,
+                        sessions_deleted: 0,
+                        sessions_unbound: 0,
+                        worktree: WorktreeCleanupResult::none(),
+                        mutated: false,
+                        error: None,
+                        record_delete_conflict: None,
+                    });
+                }
+                let settled = self
+                    .settle_task_interactions(
+                        &t.id,
+                        TASK_DELETABLE_STALE_INTERACTION_KINDS,
+                        "superseded",
+                        actor,
+                        "Task record deleted",
+                        Some("Task record deleted"),
+                    )
+                    .await;
+                let mut outcome = SingleTaskCleanupOutcome {
+                    task_id: t.id.clone(),
+                    title: t.title.clone(),
+                    cleaned: false,
+                    already_clean: false,
+                    record_deleted: false,
+                    sessions_deleted: 0,
+                    sessions_unbound: 0,
+                    worktree: WorktreeCleanupResult::none(),
+                    mutated: settled > 0,
+                    error: None,
+                    record_delete_conflict: None,
+                };
+                self.finalize_delete_task_record(&t, &mut outcome)?;
+                return Ok(outcome);
+            }
+
             let mut mutated = false;
             if !dry_run && t.cleaned_at.is_none() {
                 let now = now_ms();
@@ -1734,11 +1879,13 @@ impl Engine {
                 title: t.title,
                 cleaned: false,
                 already_clean: true,
+                record_deleted: false,
                 sessions_deleted: 0,
                 sessions_unbound: 0,
                 worktree: WorktreeCleanupResult::none(),
                 mutated,
                 error: None,
+                record_delete_conflict: None,
             });
         }
 
@@ -1777,11 +1924,13 @@ impl Engine {
                     title: t.title,
                     cleaned: true,
                     already_clean: false,
+                    record_deleted: delete_record,
                     sessions_deleted: 0,
                     sessions_unbound: unbindable.len() as u32,
                     worktree: wt_outcome,
                     mutated: false,
                     error: None,
+                    record_delete_conflict: None,
                 });
             }
 
@@ -1825,12 +1974,30 @@ impl Engine {
                     title: t.title,
                     cleaned: false,
                     already_clean: false,
+                    record_deleted: false,
                     sessions_deleted: 0,
                     sessions_unbound,
                     worktree: wt_outcome,
                     mutated: sessions_unbound > 0,
                     error: Some(err),
+                    record_delete_conflict: None,
                 });
+            }
+
+            // Settle stale lifecycle cards before clearing session_id/worktree so surviving
+            // adopted user sessions receive settled receipts with full task metadata.
+            let mut settled = 0usize;
+            if delete_record {
+                settled += self
+                    .settle_task_interactions(
+                        &t.id,
+                        TASK_DELETABLE_STALE_INTERACTION_KINDS,
+                        "superseded",
+                        actor,
+                        "Task record deleted",
+                        Some("Task record deleted"),
+                    )
+                    .await;
             }
 
             let now = now_ms();
@@ -1844,26 +2011,57 @@ impl Engine {
                 mark_prior_sessions_cleaned(&mut fresh.spec);
                 Ok(Some(fresh.clone()))
             })?;
-            if updated.is_none() {
-                return Err(AppError::coded(
-                    error_codes::CONFLICT,
-                    "bots.taskStillActive",
-                    "Only completed, failed, or stopped tasks can be cleaned up",
-                )
-                .into());
-            }
+            let Some(fresh) = updated else {
+                let latest_state = self
+                    .store
+                    .task(&t.id)
+                    .ok()
+                    .filter(|row| row.bot_id == t.bot_id)
+                    .map(|row| row.state);
+                return Ok(SingleTaskCleanupOutcome {
+                    task_id: t.id,
+                    title: t.title,
+                    cleaned: false,
+                    already_clean: false,
+                    record_deleted: false,
+                    sessions_deleted: 0,
+                    sessions_unbound,
+                    worktree: wt_outcome,
+                    mutated: sessions_unbound > 0 || settled > 0,
+                    error: None,
+                    record_delete_conflict: Some(RecordDeleteConflict::NotTerminal(latest_state)),
+                });
+            };
+            t = fresh;
             self.task_busy.lock().unwrap().remove(&t.id);
-            return Ok(SingleTaskCleanupOutcome {
-                task_id: t.id,
-                title: t.title,
+            let mut outcome = SingleTaskCleanupOutcome {
+                task_id: t.id.clone(),
+                title: t.title.clone(),
                 cleaned: true,
                 already_clean: false,
+                record_deleted: false,
                 sessions_deleted: 0,
                 sessions_unbound,
                 worktree: wt_outcome,
                 mutated: true,
                 error: None,
-            });
+                record_delete_conflict: None,
+            };
+            if delete_record {
+                // Re-sweep in case a stale lifecycle interaction arrived in the narrow window.
+                let _ = self
+                    .settle_task_interactions(
+                        &t.id,
+                        TASK_DELETABLE_STALE_INTERACTION_KINDS,
+                        "superseded",
+                        actor,
+                        "Task record deleted",
+                        Some("Task record deleted"),
+                    )
+                    .await;
+                self.finalize_delete_task_record(&t, &mut outcome)?;
+            }
+            return Ok(outcome);
         }
 
         // Branch B: regular Bot task or adopted task upgraded with a Bot worktree/session
@@ -1889,12 +2087,30 @@ impl Engine {
         let sess_res = if had_sessions {
             let r = self.clean_task_sessions_cas(&mut t, dry_run).await?;
             if r.aborted_not_terminal {
-                return Err(AppError::coded(
-                    error_codes::CONFLICT,
-                    "bots.taskStillActive",
-                    "Only completed, failed, or stopped tasks can be cleaned up",
-                )
-                .into());
+                let wt_mutated = wt_res.metadata_updated
+                    || matches!(
+                        wt_res.status,
+                        WorktreeCleanupStatus::Removed | WorktreeCleanupStatus::AlreadyGone
+                    );
+                let latest_state = self
+                    .store
+                    .task(&t.id)
+                    .ok()
+                    .filter(|row| row.bot_id == t.bot_id)
+                    .map(|row| row.state);
+                return Ok(SingleTaskCleanupOutcome {
+                    task_id: t.id,
+                    title: t.title,
+                    cleaned: false,
+                    already_clean: false,
+                    record_deleted: false,
+                    sessions_deleted: r.sessions_deleted,
+                    sessions_unbound: r.sessions_unbound,
+                    worktree: wt_res,
+                    mutated: wt_mutated || r.mutated,
+                    error: None,
+                    record_delete_conflict: Some(RecordDeleteConflict::NotTerminal(latest_state)),
+                });
             }
             r
         } else {
@@ -1922,13 +2138,7 @@ impl Engine {
             r
         };
 
-        // Step B3: classify outcome while preserving any Step B1 mutations/stats on Step B2 failure
-        let wt_mutated = wt_res.metadata_updated
-            || matches!(
-                wt_res.status,
-                WorktreeCleanupStatus::Removed | WorktreeCleanupStatus::AlreadyGone
-            );
-        let mutated = wt_mutated || sess_res.mutated;
+        // Step B3: split dry-run prediction from live deletion gate
         let did_clean = sess_res.sessions_deleted > 0
             || sess_res.sessions_unbound > 0
             || matches!(
@@ -1937,29 +2147,94 @@ impl Engine {
             )
             || (had_sessions && sess_res.error.is_none());
 
+        if dry_run {
+            let would_delete_record = delete_record
+                && sess_res.error.is_none()
+                && (!bot_wt
+                    || matches!(
+                        wt_res.status,
+                        WorktreeCleanupStatus::None
+                            | WorktreeCleanupStatus::Removed
+                            | WorktreeCleanupStatus::AlreadyGone
+                            | WorktreeCleanupStatus::KeptAdopted
+                    ));
+            let cleaned = sess_res.error.is_none() && (did_clean || would_delete_record);
+            return Ok(SingleTaskCleanupOutcome {
+                task_id: t.id,
+                title: t.title,
+                cleaned,
+                already_clean: false,
+                record_deleted: would_delete_record,
+                sessions_deleted: sess_res.sessions_deleted,
+                sessions_unbound: sess_res.sessions_unbound,
+                worktree: wt_res,
+                mutated: false,
+                error: sess_res.error,
+                record_delete_conflict: None,
+            });
+        }
+
+        let wt_mutated = wt_res.metadata_updated
+            || matches!(
+                wt_res.status,
+                WorktreeCleanupStatus::Removed | WorktreeCleanupStatus::AlreadyGone
+            );
+        let mutated = wt_mutated || sess_res.mutated;
         let cleaned = sess_res.error.is_none() && did_clean;
 
-        Ok(SingleTaskCleanupOutcome {
-            task_id: t.id,
-            title: t.title,
+        let mut outcome = SingleTaskCleanupOutcome {
+            task_id: t.id.clone(),
+            title: t.title.clone(),
             cleaned,
             already_clean: false,
+            record_deleted: false,
             sessions_deleted: sess_res.sessions_deleted,
             sessions_unbound: sess_res.sessions_unbound,
             worktree: wt_res,
             mutated,
             error: sess_res.error,
-        })
+            record_delete_conflict: None,
+        };
+
+        let eligible_to_delete = delete_record
+            && outcome.error.is_none()
+            && t.session_id.is_none()
+            && !t.has_uncleaned_prior_sessions()
+            && t.worktree.is_none()
+            && !matches!(
+                outcome.worktree.status,
+                WorktreeCleanupStatus::KeptDirty
+                    | WorktreeCleanupStatus::KeptUnmerged
+                    | WorktreeCleanupStatus::Error
+            );
+        if eligible_to_delete {
+            let settled = self
+                .settle_task_interactions(
+                    &t.id,
+                    TASK_DELETABLE_STALE_INTERACTION_KINDS,
+                    "superseded",
+                    actor,
+                    "Task record deleted",
+                    Some("Task record deleted"),
+                )
+                .await;
+            outcome.mutated |= settled > 0;
+            self.finalize_delete_task_record(&t, &mut outcome)?;
+        }
+
+        Ok(outcome)
     }
 
-    /// Batch cleanup engine shared by `tasks.cleanupEnded` RPC and `yi_bot.cleanup_tasks` MCP.
+    /// Batch cleanup/delete engine shared by `tasks.cleanupEnded` RPC and `yi_bot.cleanup_tasks` MCP.
     pub(super) async fn cleanup_ended_tasks_batch(
         &self,
         bot_id: &str,
         explicit_task_ids: Option<Vec<String>>,
         include_failed: bool,
         recheck_kept_worktrees: bool,
+        delete_records: bool,
         dry_run: bool,
+        actor: &str,
     ) -> Result<Value> {
         let _bot = self.store.bot(bot_id)?;
         let _cleaning_guard = if dry_run {
@@ -1971,17 +2246,33 @@ impl Engine {
         let (target_ids, remaining) = match explicit_task_ids {
             Some(ids) => (ids, 0usize),
             None => {
-                let rows = self.store.ended_tasks_for_bot(bot_id, include_failed)?;
+                let blocked_ids = if delete_records {
+                    self.store.blocking_pending_interaction_task_ids(bot_id)?
+                } else {
+                    HashSet::new()
+                };
+                let rows =
+                    self.store
+                        .ended_tasks_for_bot(bot_id, include_failed, delete_records)?;
                 let mut actionable = Vec::new();
+                let mut clean_records = Vec::new();
                 let mut kept_only = Vec::new();
                 for row in rows {
+                    if blocked_ids.contains(&row.id) {
+                        continue;
+                    }
                     match classify_ended_task_cleanup(&row) {
                         TaskCleanupClass::Actionable => actionable.push(row.id),
+                        TaskCleanupClass::Clean => {
+                            if delete_records {
+                                clean_records.push(row.id);
+                            }
+                        }
                         TaskCleanupClass::KeptWorktreeOnly => kept_only.push(row.id),
-                        TaskCleanupClass::Clean => {}
                     }
                 }
                 let mut queue = actionable;
+                queue.extend(clean_records);
                 if recheck_kept_worktrees {
                     queue.extend(kept_only);
                 }
@@ -1993,6 +2284,7 @@ impl Engine {
 
         let matched = target_ids.len();
         let mut cleaned = 0usize;
+        let mut records_deleted = 0usize;
         let mut sessions_deleted = 0u32;
         let mut sessions_unbound = 0u32;
         let mut worktrees_removed = 0usize;
@@ -2004,12 +2296,22 @@ impl Engine {
 
         for tid in target_ids {
             match self
-                .cleanup_single_ended_task(&tid, Some(bot_id), Some(&mut branch_cache), dry_run)
+                .cleanup_single_ended_task(
+                    &tid,
+                    Some(bot_id),
+                    Some(&mut branch_cache),
+                    delete_records,
+                    dry_run,
+                    actor,
+                )
                 .await
             {
                 Ok(outcome) => {
                     sessions_deleted += outcome.sessions_deleted;
                     sessions_unbound += outcome.sessions_unbound;
+                    if outcome.record_deleted {
+                        records_deleted += 1;
+                    }
                     if outcome.worktree.status == WorktreeCleanupStatus::Removed {
                         worktrees_removed += 1;
                     }
@@ -2031,6 +2333,36 @@ impl Engine {
 
                     if let Some(err) = outcome.error {
                         failed.push(json!({ "taskId": outcome.task_id, "error": err }));
+                    } else if outcome.record_deleted {
+                        cleaned += 1;
+                    } else if let Some(conflict) = outcome.record_delete_conflict {
+                        match conflict {
+                            RecordDeleteConflict::NotTerminal(Some(st)) => {
+                                skipped.push(json!({
+                                    "taskId": outcome.task_id,
+                                    "reason": "notEnded",
+                                    "state": st.as_str(),
+                                }));
+                            }
+                            RecordDeleteConflict::NotTerminal(None) => {
+                                skipped.push(json!({
+                                    "taskId": outcome.task_id,
+                                    "reason": "notEnded",
+                                }));
+                            }
+                            RecordDeleteConflict::PendingInteraction => {
+                                skipped.push(json!({
+                                    "taskId": outcome.task_id,
+                                    "reason": "pendingInteraction",
+                                }));
+                            }
+                            RecordDeleteConflict::NotFound => {
+                                skipped.push(json!({
+                                    "taskId": outcome.task_id,
+                                    "reason": "notFound",
+                                }));
+                            }
+                        }
                     } else if outcome.already_clean {
                         skipped.push(json!({ "taskId": outcome.task_id, "reason": "alreadyClean" }));
                     } else if outcome.cleaned {
@@ -2072,6 +2404,9 @@ impl Engine {
                             }));
                         }
                     }
+                    Some("bots.taskHasPendingInteraction") => {
+                        skipped.push(json!({ "taskId": tid, "reason": "pendingInteraction" }));
+                    }
                     _ => {
                         failed.push(json!({ "taskId": tid, "error": format!("{e:#}") }));
                     }
@@ -2087,8 +2422,10 @@ impl Engine {
             "ok": true,
             "botId": bot_id,
             "dryRun": dry_run,
+            "deleteRecords": delete_records,
             "matched": matched,
             "cleaned": cleaned,
+            "recordsDeleted": records_deleted,
             "sessionsDeleted": sessions_deleted,
             "sessionsUnbound": sessions_unbound,
             "worktreesRemoved": worktrees_removed,
@@ -2100,7 +2437,15 @@ impl Engine {
             "remaining": remaining,
         });
         if dry_run {
-            resp["note"] = json!("Dry-run preview only; no sessions or worktrees were modified.");
+            if delete_records {
+                resp["wouldDeleteRecords"] = json!(records_deleted);
+                resp["note"] = json!(
+                    "Dry-run preview only; no sessions, worktrees, or task records were modified."
+                );
+            } else {
+                resp["note"] =
+                    json!("Dry-run preview only; no sessions or worktrees were modified.");
+            }
         }
         Ok(resp)
     }

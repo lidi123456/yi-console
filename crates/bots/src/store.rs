@@ -417,6 +417,22 @@ pub struct TaskRow {
     pub cleaned_at: Option<i64>,
 }
 
+/// Interaction kinds tied exclusively to a task's active lifecycle.
+/// Stale pending rows of these kinds on an already-terminal task cannot succeed if clicked
+/// and are safely settled/expired before deleting the task record.
+pub const TASK_DELETABLE_STALE_INTERACTION_KINDS: &[&str] =
+    &["task_ready", "task_decision", "upgrade_worktree"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteTaskRecordResult {
+    Deleted,
+    NotFound,
+    NotTerminal(TaskState),
+    HasUncleanedSessions,
+    HasKeptWorktree,
+    HasPendingInteraction,
+}
+
 impl TaskRow {
     pub fn active(&self) -> bool {
         self.state.is_active()
@@ -428,6 +444,23 @@ impl TaskRow {
             _ if !self.workspace.is_empty() => "repo",
             _ => "scratch",
         }
+    }
+    /// True when this task still has uncleaned `priorSessions` entries.
+    /// For legacy rows created before per-entry `cleaned` flags existed,
+    /// `cleaned_at.is_some() && session_id.is_none()` treats old entries as already cleaned.
+    pub fn has_uncleaned_prior_sessions(&self) -> bool {
+        if self.cleaned_at.is_some() && self.session_id.is_none() {
+            return false;
+        }
+        self.spec["priorSessions"].as_array().is_some_and(|arr| {
+            arr.iter().any(|p| {
+                p["sessionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                    && p["cleaned"].as_bool() != Some(true)
+            })
+        })
     }
 }
 
@@ -939,11 +972,14 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_bindings_bot ON connector_bindings(bot_id);
             CREATE INDEX IF NOT EXISTS idx_ycp_events_bot ON ycp_events(bot_id, at DESC);
             CREATE INDEX IF NOT EXISTS idx_ycp_events_thread ON ycp_events(bot_id, thread);
+            CREATE INDEX IF NOT EXISTS idx_ycp_events_bot_task ON ycp_events(bot_id, task_id);
             CREATE INDEX IF NOT EXISTS idx_tasks_bot ON tasks(bot_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id);
             CREATE INDEX IF NOT EXISTS idx_attention_bot_resolved ON attention(bot_id, resolved_at);
+            CREATE INDEX IF NOT EXISTS idx_attention_bot_task ON attention(bot_id, task_id);
             CREATE INDEX IF NOT EXISTS idx_interactions_state ON interactions(state, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_interactions_bot ON interactions(bot_id, state, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_interactions_bot_task ON interactions(bot_id, task_id, state);
             CREATE INDEX IF NOT EXISTS idx_interactions_expires ON interactions(state, expires_at);
             CREATE INDEX IF NOT EXISTS idx_ycp_outbox_due ON ycp_outbox(connector_id, state, next_at);
             CREATE INDEX IF NOT EXISTS idx_ycp_outbox_state_next ON ycp_outbox(state, next_at);
@@ -1878,18 +1914,27 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn ended_tasks_for_bot(&self, bot_id: &str, include_failed: bool) -> Result<Vec<TaskRow>> {
+    pub fn ended_tasks_for_bot(
+        &self,
+        bot_id: &str,
+        include_failed: bool,
+        include_clean_records: bool,
+    ) -> Result<Vec<TaskRow>> {
         let c = self.db.lock().unwrap();
         let states = if include_failed {
             "('done','failed','stopped')"
         } else {
             "('done','stopped')"
         };
+        let resource_filter = if include_clean_records {
+            ""
+        } else {
+            " AND (session_id IS NOT NULL OR worktree IS NOT NULL OR cleaned_at IS NULL)"
+        };
         let sql = format!(
             "SELECT {} FROM tasks \
              WHERE bot_id = ?1 \
-               AND state IN {states} \
-               AND (session_id IS NOT NULL OR worktree IS NOT NULL OR cleaned_at IS NULL) \
+               AND state IN {states}{resource_filter} \
              ORDER BY COALESCE(ended_at, created_at) ASC",
             Self::TASK_COLS
         );
@@ -1898,6 +1943,28 @@ impl Store {
             .query_map([bot_id], Self::parse_task)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Return task IDs for `bot_id` that currently have at least one non-lifecycle `pending`
+    /// interaction (e.g. `reply`, `send`, `tool`, `confirm`). Used to exclude blocked rows from
+    /// auto-scan batch deletion so they cannot starve the 500-item batch cap.
+    pub fn blocking_pending_interaction_task_ids(
+        &self,
+        bot_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT DISTINCT task_id FROM interactions \
+             WHERE bot_id = ?1 \
+               AND task_id IS NOT NULL \
+               AND state = 'pending' \
+               AND kind NOT IN ('task_ready', 'task_decision', 'upgrade_worktree')",
+        )?;
+        let mut out = std::collections::HashSet::new();
+        for row in st.query_map([bot_id], |r| r.get::<_, String>(0))? {
+            out.insert(row?);
+        }
+        Ok(out)
     }
 
     pub fn non_terminal_session_ids(&self) -> Result<std::collections::HashSet<String>> {
@@ -2007,6 +2074,79 @@ impl Store {
         let c = self.db.lock().unwrap();
         let n = c.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
         Ok(n > 0)
+    }
+
+    /// Atomically verify that an ended task row is terminal, fully cleaned (no active/prior
+    /// sessions, no kept worktree), and free of pending interactions, then delete the task row
+    /// along with its task-scoped attention & suggestions while nullifying historical references.
+    pub fn delete_ended_task_atomic(
+        &self,
+        bot_id: &str,
+        task_id: &str,
+    ) -> Result<DeleteTaskRecordResult> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {} FROM tasks WHERE id = ?1", Self::TASK_COLS);
+        let Some(row) = tx
+            .query_row(&sql, [task_id], Self::parse_task)
+            .optional()?
+        else {
+            tx.commit()?;
+            return Ok(DeleteTaskRecordResult::NotFound);
+        };
+        if row.bot_id != bot_id {
+            tx.commit()?;
+            return Ok(DeleteTaskRecordResult::NotFound);
+        }
+        if !row.state.is_terminal() {
+            tx.commit()?;
+            return Ok(DeleteTaskRecordResult::NotTerminal(row.state));
+        }
+        if row.session_id.is_some() || row.has_uncleaned_prior_sessions() {
+            tx.commit()?;
+            return Ok(DeleteTaskRecordResult::HasUncleanedSessions);
+        }
+        if row.worktree.is_some() {
+            tx.commit()?;
+            return Ok(DeleteTaskRecordResult::HasKeptWorktree);
+        }
+        let has_pending: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interactions WHERE bot_id = ?1 AND task_id = ?2 AND state = 'pending')",
+            params![bot_id, task_id],
+            |r| r.get(0),
+        )?;
+        if has_pending != 0 {
+            tx.commit()?;
+            return Ok(DeleteTaskRecordResult::HasPendingInteraction);
+        }
+
+        let deleted = tx.execute(
+            "DELETE FROM tasks WHERE id = ?1 AND bot_id = ?2",
+            params![task_id, bot_id],
+        )?;
+        if deleted == 0 {
+            tx.commit()?;
+            return Ok(DeleteTaskRecordResult::NotFound);
+        }
+        tx.execute(
+            "DELETE FROM attention WHERE bot_id = ?1 AND task_id = ?2",
+            params![bot_id, task_id],
+        )?;
+        let task_link = format!("task:{task_id}");
+        tx.execute(
+            "DELETE FROM bot_suggestions WHERE bot_id = ?1 AND link = ?2",
+            params![bot_id, task_link],
+        )?;
+        tx.execute(
+            "UPDATE ycp_events SET task_id = NULL WHERE bot_id = ?1 AND task_id = ?2",
+            params![bot_id, task_id],
+        )?;
+        tx.execute(
+            "UPDATE interactions SET task_id = NULL WHERE bot_id = ?1 AND task_id = ?2 AND state != 'pending'",
+            params![bot_id, task_id],
+        )?;
+        tx.commit()?;
+        Ok(DeleteTaskRecordResult::Deleted)
     }
 
     pub fn task_by_session(&self, session_id: &str) -> Result<Option<TaskRow>> {

@@ -221,6 +221,7 @@
     "sopTooManyRefs": "SOP「{{name}}」的参考页最多 12 个",
     "taskCleanupEndedOnly": "只能清理已结束的任务",
     "taskEnded": "任务已结束",
+    "taskHasPendingInteraction": "该任务仍有待处理的确认卡片，请先处理后再删除任务记录",
     "taskNoWorktree": "这个任务没有 worktree",
     "taskNotFound": "任务不存在：{{id}}",
     "taskNotWaiting": "只有等待你处理的任务才能继续",

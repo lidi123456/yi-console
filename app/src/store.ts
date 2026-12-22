@@ -1,4 +1,5 @@
 import { lsGet, lsSet } from './util';
+import { createPendingDeleteTracker } from './botCleanup';
 import {
   clearChatScrollStateForHost,
   clearReviewPaneStateForHost,
@@ -2397,7 +2398,7 @@ const future: View[] = [];
 let recentSessions: SessionRef[] = [];
 let lastNonSettingsView: View = { kind: 'new' };
 let lastSettingsHostId = '';
-const pendingDeletes = new Set<string>();
+const pendingDeletes = createPendingDeleteTracker();
 let sessionJumpNonce = 0;
 
 /** Strip transient one-shot jump metadata (`seq`, `jumpNonce`) so Back/Forward and Settings return never replay old search jumps. */
@@ -2481,13 +2482,10 @@ function isValidSessionFallback(ref: SessionRef): boolean {
   return !!info && !info.parentId;
 }
 
-/** Mark sessions as being deleted (e.g. directory batch deletion) so intermediate notifications do not jump to them. */
+/** Mark sessions as being deleted (e.g. directory batch deletion or Bot task record deletion) so intermediate notifications do not jump to them. */
 export function markSessionsDeleting(hostId: string, sessionIds: string[]): () => void {
   const keys = sessionIds.map((id) => skey(hostId, id));
-  for (const k of keys) pendingDeletes.add(k);
-  return () => {
-    for (const k of keys) pendingDeletes.delete(k);
-  };
+  return pendingDeletes.mark(keys);
 }
 
 function applySessionRemoval(isRemovedSession: (ref: SessionRef) => boolean) {
@@ -2972,7 +2970,7 @@ function interactionNeeded(ev: any, hostId: string) {
     label: t('view'),
     run: () => {
       const sid = findBot(ev.botId, hostId)?.session?.sessionId ?? botSessionId;
-      if (sid) {
+      if (sid && sessionInfo(hostId, sid)) {
         requestChatScrollToBottom(skey(hostId, sid));
         navigate({ kind: 'session', hostId, sessionId: sid });
       } else {
@@ -3047,7 +3045,7 @@ function botToast(ev: any, hostId: string) {
             : taskId
               ? findTask(taskId, hostId)?.sessionId ?? taskSessionId
               : null;
-          if (sid) {
+          if (sid && sessionInfo(hostId, sid)) {
             requestChatScrollToBottom(skey(hostId, sid));
             navigate({ kind: 'session', hostId, sessionId: sid });
           } else {

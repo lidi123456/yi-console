@@ -193,12 +193,12 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
         bot_action(
             "tasks",
             "cleanup_tasks",
-            "Clean up sessions and clean merged worktrees for ended tasks (done, failed, or stopped) belonging to this Bot. Owner turns only. Never deletes active/ready tasks, the Bot's own session, adopted user sessions, or dirty/unmerged worktrees; task records remain in history.",
+            "Clean up sessions and clean merged worktrees for ended tasks (done, failed, or stopped) belonging to this Bot, and optionally permanently delete fully clean ended task records from history (`delete_records: true`). Owner turns only. Never deletes active/ready tasks, the Bot's own session, adopted user sessions, dirty/unmerged worktrees (nor their task records), or tasks with pending confirmations.",
             json!({
                 "task_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional list of ended task IDs to clean up (max 500; explicit [] is a no-op; omit to auto-scan actionable ended tasks; passing IDs with kept dirty/unmerged worktrees rechecks them)"
+                    "description": "Optional list of ended task IDs to process (max 500; explicit [] is a no-op; omit to auto-scan eligible ended tasks; passing IDs with kept dirty/unmerged worktrees rechecks them)"
                 },
                 "include_failed": {
                     "type": "boolean",
@@ -210,10 +210,15 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
                     "default": false,
                     "description": "When `task_ids` is omitted, also recheck ended tasks whose sessions were already cleaned and only have a previously kept dirty/unmerged worktree (default: false)"
                 },
+                "delete_records": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true, also permanently delete ended task records from history after cleaning (and already-cleaned ended records with no kept worktree or pending confirmation). Tasks with kept dirty/unmerged worktrees or pending confirmations are strictly preserved. (default: false)"
+                },
                 "dry_run": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Preview what would be cleaned without modifying sessions or worktrees (default: false)"
+                    "description": "Preview what would be cleaned or deleted (including `wouldDeleteRecords` when `delete_records` is true) without modifying sessions, worktrees, or task records (default: false)"
                 }
             }),
             &[],

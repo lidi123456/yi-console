@@ -334,7 +334,14 @@ export interface KeptWorktreeInfo {
 
 export interface CleanupSkippedItem {
   taskId: string;
-  reason: 'notFound' | 'notEnded' | 'alreadyClean' | 'worktreeDirty' | 'worktreeUnmerged' | string;
+  reason:
+    | 'notFound'
+    | 'notEnded'
+    | 'alreadyClean'
+    | 'worktreeDirty'
+    | 'worktreeUnmerged'
+    | 'pendingInteraction'
+    | string;
   state?: string;
 }
 
@@ -347,8 +354,11 @@ export interface CleanupEndedResult {
   ok: boolean;
   botId: string;
   dryRun: boolean;
+  deleteRecords?: boolean;
   matched: number;
   cleaned: number;
+  recordsDeleted?: number;
+  wouldDeleteRecords?: number;
   sessionsDeleted: number;
   sessionsUnbound: number;
   worktreesRemoved: number;
@@ -359,6 +369,18 @@ export interface CleanupEndedResult {
   hasMore: boolean;
   remaining: number;
   note?: string;
+}
+
+export interface DeleteTaskResult {
+  ok: boolean;
+  taskId: string;
+  deleted: boolean;
+  keptReason?: 'dirty' | 'unmerged' | 'error' | null;
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  worktreeRemoved: boolean;
+  sessionsDeleted: number;
+  sessionsUnbound: number;
 }
 
 export interface Attention {

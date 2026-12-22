@@ -1087,13 +1087,16 @@ impl Engine {
         let task_ids = super::tasks::parse_task_ids_param(a, "task_ids")?;
         let include_failed = super::helpers::opt_bool(a, "include_failed", true)?;
         let recheck_kept_worktrees = super::helpers::opt_bool(a, "recheck_kept_worktrees", false)?;
+        let delete_records = super::helpers::opt_bool(a, "delete_records", false)?;
         let dry_run = super::helpers::opt_bool(a, "dry_run", false)?;
         self.cleanup_ended_tasks_batch(
             &c.id,
             task_ids,
             include_failed,
             recheck_kept_worktrees,
+            delete_records,
             dry_run,
+            "bot (owner turn)",
         )
         .await
     }

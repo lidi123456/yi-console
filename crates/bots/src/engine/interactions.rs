@@ -340,7 +340,8 @@ impl Engine {
     }
 
     /// Settle any pending interactions matching `kinds` for `task_id` in place (updating both
-    /// external interactive cards and inline chat timeline cards).
+    /// external interactive cards and inline chat timeline cards). Returns the number of rows
+    /// settled or expired.
     pub(super) async fn settle_task_interactions(
         &self,
         task_id: &str,
@@ -349,14 +350,15 @@ impl Engine {
         resolved_by: &str,
         status_line: &str,
         result: Option<&str>,
-    ) {
+    ) -> usize {
         if kinds.is_empty() {
-            return;
+            return 0;
         }
         let Ok(pending) = self.store.pending_interactions_for_task(task_id, None) else {
-            return;
+            return 0;
         };
         let now = now_ms();
+        let mut settled = 0usize;
         for inter in pending {
             if !kinds.iter().any(|k| *k == inter.kind.as_str()) {
                 continue;
@@ -376,10 +378,31 @@ impl Engine {
                     let _ = self.store.update_interaction_result(&claimed.id, claimed.result.as_deref());
                 }
                 let latest = self.store.interaction(&claimed.id).unwrap_or(claimed);
+                if decision == "superseded" && !latest.referenced_event_ids().is_empty() {
+                    let note = result.unwrap_or(status_line);
+                    self.close_interaction_events_if_unblocked(
+                        &latest,
+                        EventDisposition::Ignored,
+                        Some(note),
+                    );
+                }
                 self.sync_interaction_cards(&latest, status_line).await;
                 self.emit_interaction_card(&latest);
+                settled += 1;
+            } else if let Ok(Some(expired)) = self.store.expire_interaction(&inter.id, now) {
+                // Fallback for overdue pending rows whose `expires_at <= now` before the next 30s tick.
+                self.close_interaction_events_if_unblocked(
+                    &expired,
+                    EventDisposition::Ignored,
+                    Some("confirmation expired"),
+                );
+                self.sync_interaction_cards(&expired, "Expired (no response in time)")
+                    .await;
+                self.emit_interaction_card(&expired);
+                settled += 1;
             }
         }
+        settled
     }
 
     /// Convenience wrapper for settling only pending `task_ready` interactions for `task_id`.
@@ -1005,18 +1028,26 @@ impl Engine {
             .filter(|s| !s.is_empty());
         let task_owns_sid = |t: &crate::store::TaskRow, sid: &str| {
             t.session_id.as_deref() == Some(sid)
+                || super::helpers::adopted_user_session_id(t) == Some(sid)
                 || t.spec["priorSessions"]
                     .as_array()
                     .is_some_and(|arr| arr.iter().any(|p| p["sessionId"].as_str() == Some(sid)))
         };
         // Always anchor task card updates on the task session that originally received the card
         // (verified against task ownership) so in-place worktree upgrades settle the prior session
-        // rather than emitting an orphan settled card into the fresh worktree session.
+        // rather than emitting an orphan settled card into another session. When `_cardTaskSessionId`
+        // is recorded, never fall back to `adopted_user_session_id` if that recorded session is gone
+        // (e.g. a deleted Phase-2 upgraded worktree session must not emit a settled receipt into the
+        // user's original Phase-1 standalone session).
         let task_sid = task_row.as_ref().and_then(|t| {
-            recorded_task_sid
-                .filter(|sid| task_owns_sid(t, sid))
-                .or_else(|| fallback_task_sid.filter(|sid| task_owns_sid(t, sid)))
-                .or(t.session_id.as_deref())
+            if let Some(sid) = recorded_task_sid {
+                task_owns_sid(t, sid).then_some(sid)
+            } else {
+                fallback_task_sid
+                    .filter(|sid| task_owns_sid(t, sid))
+                    .or(t.session_id.as_deref())
+                    .or_else(|| super::helpers::adopted_user_session_id(t))
+            }
         });
         if bot_sid.is_none() && task_sid.is_none() {
             return;

@@ -1,15 +1,41 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import {
   adoptedUserSessionId,
+  blockingPendingInteractionTaskIds,
   classifyEndedTaskCleanup,
+  collectDeletableBotSessionIds,
+  collectProtectedActiveSessionIds,
+  createPendingDeleteTracker,
   hasBotCreatedWorktree,
+  hasUncleanedAdoptedUserSession,
   hasUncleanedPriorSessions,
   isKnownKeptWorktree,
+  isTerminalTaskState,
   selectCleanupConfirmCopy,
   selectCleanupEndedToast,
+  selectDeleteEndedConfirmCopy,
+  selectDeleteTaskConfirmCopy,
+  selectDeleteTaskToast,
+  shouldEagerlyEvictBatchDeletedSessions,
+  shouldEagerlyEvictSingleDeletedSessions,
   summarizeCleanableEnded,
+  summarizeEndedTasks,
 } from '../src/botCleanup.ts';
+
+const __dir = dirname(fileURLToPath(import.meta.url));
+const enBots = JSON.parse(readFileSync(join(__dir, '../src/locales/en/bots.json'), 'utf8'));
+const zhBots = JSON.parse(readFileSync(join(__dir, '../src/locales/zh/bots.json'), 'utf8'));
+
+function interpolate(template, params = {}) {
+  return template.replace(/\{\{(\w+)\}\}/g, (_, k) => {
+    assert.ok(Object.prototype.hasOwnProperty.call(params, k), `missing placeholder {{${k}}} in template: ${template}`);
+    return String(params[k]);
+  });
+}
 
 function makeTask(overrides = {}) {
   return {
@@ -387,5 +413,426 @@ describe('botCleanup confirm and toast spec selectors', () => {
       selectCleanupEndedToast(makeCleanupResult({ cleaned: 4, sessionsDeleted: 3, sessionsUnbound: 1 })),
       { kind: 'info', key: 'cleanEndedDone', params: { cleaned: 4, sessions: 3 } },
     );
+  });
+});
+
+describe('Requirement K permanent task record deletion helpers', () => {
+  test('summarizeEndedTasks handles 90 legacy records, mixed, blocking pending interactions, and zero ghost button', () => {
+    // 90 already-cleaned legacy records -> deletableCount === 90, actionableCount === 0
+    const legacy90 = Array.from({ length: 90 }, (_, i) =>
+      makeTask({ id: `t_leg_${i}`, state: i % 2 === 0 ? 'done' : 'stopped', cleanedAt: 5000 }),
+    );
+    const s90 = summarizeEndedTasks(legacy90, []);
+    assert.deepEqual(s90, {
+      totalEnded: 90,
+      deletableCount: 90,
+      actionableCount: 0,
+      cleanRecordCount: 90,
+      keptWorktreeOnlyCount: 0,
+      pendingBlockedCount: 0,
+      sessionCount: 0,
+      adoptedSessionCount: 0,
+      worktreeCount: 0,
+    });
+    assert.deepEqual(selectDeleteEndedConfirmCopy(s90), {
+      key: 'deleteEndedConfirmRecordsOnly',
+      params: { records: 90 },
+    });
+
+    // All Class B kept worktrees -> zero ghost button (deletableCount === 0)
+    const onlyKept = [
+      makeTask({
+        id: 't_b1',
+        cleanedAt: 5000,
+        worktree: { path: '/wt/d', branch: 'yi/d', repo: '/r', dirty: true },
+      }),
+      makeTask({
+        id: 't_b2',
+        cleanedAt: 5000,
+        worktree: { path: '/wt/u', branch: 'yi/u', repo: '/r', unmerged: true },
+      }),
+    ];
+    const sKept = summarizeEndedTasks(onlyKept, []);
+    assert.equal(sKept.deletableCount, 0);
+    assert.equal(sKept.keptWorktreeOnlyCount, 2);
+
+    // Blocking non-lifecycle pending interaction hides ghost button; stale lifecycle pending does NOT block
+    const tBlocked = makeTask({ id: 't_blk', cleanedAt: 5000 });
+    const tStaleLifecycle = makeTask({ id: 't_stale', cleanedAt: 5000 });
+    const interactions = [
+      { id: 'i1', botId: 'bot_1', taskId: 't_blk', kind: 'confirm', state: 'pending', title: '', summary: '', createdAt: 1 },
+      { id: 'i2', botId: 'bot_1', taskId: 't_stale', kind: 'task_decision', state: 'pending', title: '', summary: '', createdAt: 1 },
+      { id: 'i3', botId: 'bot_1', taskId: 't_stale', kind: 'upgrade_worktree', state: 'pending', title: '', summary: '', createdAt: 1 },
+      { id: 'i4', botId: 'bot_1', taskId: 't_stale', kind: 'task_ready', state: 'pending', title: '', summary: '', createdAt: 1 },
+      { id: 'i5', botId: 'bot_1', taskId: 't_other', kind: 'reply', state: 'resolved', title: '', summary: '', createdAt: 1 },
+    ];
+    const blockedSet = blockingPendingInteractionTaskIds(interactions);
+    assert.deepEqual([...blockedSet], ['t_blk']);
+    assert.equal(summarizeEndedTasks([tBlocked], interactions).deletableCount, 0);
+    assert.equal(summarizeEndedTasks([tBlocked], interactions).pendingBlockedCount, 1);
+    const sBoth = summarizeEndedTasks([tBlocked, tStaleLifecycle], interactions);
+    assert.equal(sBoth.deletableCount, 1);
+    assert.equal(sBoth.cleanRecordCount, 1);
+    assert.equal(sBoth.pendingBlockedCount, 1);
+
+    // 1 pure adopted + 90 clean records -> deleteEndedConfirmAdoptedAndRecords
+    const pureAdopted = makeTask({
+      id: 't_adopt_1',
+      sessionId: 's_user_1',
+      worktree: { repoRoot: '/repo', branch: 'feat/u' },
+      spec: { adopted: true, adoptedSessionId: 's_user_1' },
+    });
+    assert.equal(hasUncleanedAdoptedUserSession(pureAdopted), true);
+    const sAdoptMix = summarizeEndedTasks([pureAdopted, ...legacy90], []);
+    assert.equal(sAdoptMix.deletableCount, 91);
+    assert.equal(sAdoptMix.adoptedSessionCount, 1);
+    assert.deepEqual(selectDeleteEndedConfirmCopy(sAdoptMix), {
+      key: 'deleteEndedConfirmAdoptedAndRecords',
+      params: { tasks: 91, adopted: 1 },
+    });
+
+    // Upgraded adopted task with dirty Bot worktree + uncleaned adopted prior session (no Bot session)
+    const upgAdoptedDirty = makeTask({
+      id: 't_upg_dirty',
+      sessionId: null,
+      cleanedAt: null,
+      worktree: { path: '/wt/upg', branch: 'yi/upg', repo: '/repo', botCreated: true, dirty: true },
+      spec: {
+        adopted: true,
+        adoptedSessionId: 's_user_u',
+        priorSessions: [{ sessionId: 's_user_u', mode: 'repo', cwd: '/repo', endedAt: 1 }],
+      },
+    });
+    assert.equal(hasUncleanedAdoptedUserSession(upgAdoptedDirty), true);
+    const sUpgDirty = summarizeEndedTasks([upgAdoptedDirty], []);
+    assert.equal(sUpgDirty.deletableCount, 1);
+    assert.equal(sUpgDirty.adoptedSessionCount, 1);
+    assert.equal(sUpgDirty.sessionCount, 0);
+    assert.equal(sUpgDirty.worktreeCount, 0);
+    assert.deepEqual(selectDeleteEndedConfirmCopy(sUpgDirty), {
+      key: 'deleteEndedConfirmAdoptedOnly',
+      params: { tasks: 1 },
+    });
+  });
+
+  test('selectDeleteEndedConfirmCopy covers all 7 discriminated union variants', () => {
+    const base = {
+      totalEnded: 5,
+      deletableCount: 5,
+      actionableCount: 2,
+      cleanRecordCount: 3,
+      keptWorktreeOnlyCount: 0,
+      pendingBlockedCount: 0,
+      sessionCount: 0,
+      adoptedSessionCount: 0,
+      worktreeCount: 0,
+    };
+
+    assert.deepEqual(
+      selectDeleteEndedConfirmCopy({ ...base, actionableCount: 0, cleanRecordCount: 5 }),
+      { key: 'deleteEndedConfirmRecordsOnly', params: { records: 5 } },
+    );
+    assert.deepEqual(
+      selectDeleteEndedConfirmCopy({ ...base, sessionCount: 2, worktreeCount: 1 }),
+      { key: 'deleteEndedConfirmSessionsAndWorktrees', params: { tasks: 5, sessions: 2, worktrees: 1 } },
+    );
+    assert.deepEqual(
+      selectDeleteEndedConfirmCopy({ ...base, sessionCount: 2 }),
+      { key: 'deleteEndedConfirmSessionsOnly', params: { tasks: 5, sessions: 2 } },
+    );
+    assert.deepEqual(
+      selectDeleteEndedConfirmCopy({ ...base, worktreeCount: 2 }),
+      { key: 'deleteEndedConfirmWorktreesOnly', params: { tasks: 5, worktrees: 2 } },
+    );
+    assert.deepEqual(
+      selectDeleteEndedConfirmCopy({ ...base, deletableCount: 2, actionableCount: 2, cleanRecordCount: 0, adoptedSessionCount: 2 }),
+      { key: 'deleteEndedConfirmAdoptedOnly', params: { tasks: 2 } },
+    );
+    assert.deepEqual(
+      selectDeleteEndedConfirmCopy({ ...base, adoptedSessionCount: 1 }),
+      { key: 'deleteEndedConfirmAdoptedAndRecords', params: { tasks: 5, adopted: 1 } },
+    );
+    assert.deepEqual(
+      selectDeleteEndedConfirmCopy(base),
+      { key: 'deleteEndedConfirmGeneric', params: { tasks: 5 } },
+    );
+  });
+
+  test('selectDeleteTaskConfirmCopy and selectDeleteTaskToast cover all single-task variants', () => {
+    assert.deepEqual(selectDeleteTaskConfirmCopy(makeTask({ cleanedAt: 1000 })), {
+      key: 'deleteTaskConfirmRecordOnly',
+    });
+    assert.deepEqual(selectDeleteTaskConfirmCopy(makeTask({ sessionId: 's_bot' })), {
+      key: 'deleteTaskConfirmWithSession',
+    });
+    assert.deepEqual(
+      selectDeleteTaskConfirmCopy(
+        makeTask({
+          sessionId: 's_bot',
+          worktree: { path: '/wt/1', branch: 'yi/1', repo: '/repo' },
+        }),
+      ),
+      { key: 'deleteTaskConfirmWithWorktree' },
+    );
+    assert.deepEqual(
+      selectDeleteTaskConfirmCopy(
+        makeTask({
+          sessionId: 's_user',
+          worktree: { repoRoot: '/repo', branch: 'feat/u' },
+          spec: { adopted: true, adoptedSessionId: 's_user' },
+        }),
+      ),
+      { key: 'deleteTaskConfirmAdopted' },
+    );
+
+    const baseDelRes = {
+      ok: true,
+      taskId: 't_1',
+      deleted: true,
+      keptReason: null,
+      worktreePath: null,
+      worktreeBranch: null,
+      worktreeRemoved: false,
+      sessionsDeleted: 0,
+      sessionsUnbound: 0,
+    };
+    assert.deepEqual(selectDeleteTaskToast(baseDelRes, '/fallback'), { kind: 'info', key: 'deleteTaskDone' });
+    assert.deepEqual(
+      selectDeleteTaskToast({ ...baseDelRes, deleted: false, keptReason: 'dirty', worktreePath: '/wt/d' }),
+      { kind: 'info', key: 'deleteTaskKeptDirty', params: { path: '/wt/d' } },
+    );
+    assert.deepEqual(
+      selectDeleteTaskToast({ ...baseDelRes, deleted: false, keptReason: 'unmerged', worktreePath: '/wt/u' }),
+      { kind: 'info', key: 'deleteTaskKeptUnmerged', params: { path: '/wt/u' } },
+    );
+    assert.deepEqual(
+      selectDeleteTaskToast({ ...baseDelRes, deleted: false, keptReason: 'error' }, '/wt/err'),
+      { kind: 'error', key: 'deleteTaskKeptWorktreeError', params: { path: '/wt/err' } },
+    );
+  });
+
+  test('selectCleanupEndedToast covers all deleteRecords branches, J-gen upgrade detection, and never emits zero-count phrasing', () => {
+    // J-generation old daemon detection (recordsDeleted === undefined)
+    assert.deepEqual(
+      selectCleanupEndedToast(makeCleanupResult({ cleaned: 0 }), { deleteRecordsRequested: true }),
+      { kind: 'error', key: 'deleteEndedRequiresDaemonUpgrade' },
+    );
+    assert.deepEqual(
+      selectCleanupEndedToast(makeCleanupResult({ cleaned: 4, sessionsDeleted: 4 }), { deleteRecordsRequested: true }),
+      { kind: 'info', key: 'deleteEndedPartialRequiresUpgrade', params: { cleaned: 4 } },
+    );
+
+    const cases = [
+      // failed > 0
+      [{ deleteRecords: true, recordsDeleted: 3, cleaned: 3, failed: [{ taskId: 't1', error: 'e' }], worktreesKept: 2 }, 'deleteEndedDoneWithFailedAndKept'],
+      [{ deleteRecords: true, recordsDeleted: 3, cleaned: 3, failed: [{ taskId: 't1', error: 'e' }], worktreesKept: 0 }, 'deleteEndedDoneWithFailed'],
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 0, failed: [{ taskId: 't1', error: 'e' }], worktreesKept: 2 }, 'deleteEndedFailedOnlyWithKept'],
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 0, failed: [{ taskId: 't1', error: 'e' }], worktreesKept: 0 }, 'deleteEndedFailedOnly'],
+      // deleted === 0 && cleaned === 0
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 0, worktreesKept: 2 }, 'deleteEndedOnlyKeptWorktrees'],
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 0, worktreesKept: 0 }, 'deleteEndedNothing'],
+      // hasMore && remaining > 0
+      [{ deleteRecords: true, recordsDeleted: 500, cleaned: 500, worktreesKept: 2, hasMore: true, remaining: 15 }, 'deleteEndedDoneMoreWithKept'],
+      [{ deleteRecords: true, recordsDeleted: 500, cleaned: 500, worktreesKept: 0, hasMore: true, remaining: 15 }, 'deleteEndedDoneMore'],
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 500, worktreesKept: 2, hasMore: true, remaining: 15 }, 'deleteEndedCleanedMoreWithKept'],
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 500, worktreesKept: 0, hasMore: true, remaining: 15 }, 'deleteEndedCleanedMore'],
+      // deleted === 0 && cleaned > 0
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 2, sessionsDeleted: 2, worktreesKept: 2 }, 'deleteEndedCleanedOnlyKept'],
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 2, sessionsDeleted: 0, worktreesKept: 2 }, 'deleteEndedCleanedOnlyKeptNoSessions'],
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 2, sessionsDeleted: 2, worktreesKept: 0 }, 'deleteEndedCleanedOnly'],
+      [{ deleteRecords: true, recordsDeleted: 0, cleaned: 2, sessionsDeleted: 0, worktreesKept: 0 }, 'deleteEndedCleanedOnlyGeneric'],
+      // deleted > 0
+      [{ deleteRecords: true, recordsDeleted: 5, cleaned: 5, sessionsDeleted: 4, worktreesRemoved: 2, worktreesKept: 1 }, 'deleteEndedDoneFull'],
+      [{ deleteRecords: true, recordsDeleted: 5, cleaned: 5, sessionsDeleted: 0, worktreesRemoved: 2, worktreesKept: 1 }, 'deleteEndedDoneWorktreesAndKept'],
+      [{ deleteRecords: true, recordsDeleted: 5, cleaned: 5, sessionsDeleted: 4, worktreesRemoved: 2, worktreesKept: 0 }, 'deleteEndedDoneWithWorktrees'],
+      [{ deleteRecords: true, recordsDeleted: 5, cleaned: 5, sessionsDeleted: 0, worktreesRemoved: 2, worktreesKept: 0 }, 'deleteEndedDoneWorktreesOnly'],
+      [{ deleteRecords: true, recordsDeleted: 5, cleaned: 5, sessionsDeleted: 4, worktreesRemoved: 0, worktreesKept: 1 }, 'deleteEndedDoneWithSessionsAndKept'],
+      [{ deleteRecords: true, recordsDeleted: 5, cleaned: 5, sessionsDeleted: 0, worktreesRemoved: 0, worktreesKept: 1 }, 'deleteEndedDoneWithKept'],
+      [{ deleteRecords: true, recordsDeleted: 5, cleaned: 5, sessionsDeleted: 4, worktreesRemoved: 0, worktreesKept: 0 }, 'deleteEndedDoneWithSessions'],
+      [{ deleteRecords: true, recordsDeleted: 2, cleaned: 2, sessionsDeleted: 0, sessionsUnbound: 2 }, 'deleteEndedDoneUnbound'],
+      [{ deleteRecords: true, recordsDeleted: 90, cleaned: 90, sessionsDeleted: 0, sessionsUnbound: 0 }, 'deleteEndedDoneRecordsOnly'],
+    ];
+
+    for (const [overrides, expectedKey] of cases) {
+      const spec = selectCleanupEndedToast(makeCleanupResult(overrides), { deleteRecordsRequested: true });
+      assert.equal(spec.key, expectedKey, `expected ${expectedKey} for ${JSON.stringify(overrides)}`);
+      const params = 'params' in spec ? spec.params : {};
+      for (const [k, v] of Object.entries(params)) {
+        if (typeof v === 'number') {
+          assert.ok(v > 0, `numeric param ${k} must be > 0 for ${expectedKey}`);
+        }
+      }
+      const enText = interpolate(enBots[spec.key], params);
+      const zhText = interpolate(zhBots[spec.key], params);
+      assert.doesNotMatch(enText, /Deleted 0|0 session\(s\)|0 worktree\(s\)|\{\{/);
+      assert.doesNotMatch(zhText, /\b0\b|\{\{/);
+    }
+  });
+
+  test('collectDeletableBotSessionIds excludes adopted, bot main, blocked, and active sessions', () => {
+    const allTasks = [
+      makeTask({ id: 't_active', state: 'working', sessionId: 's_shared_active' }),
+      makeTask({ id: 't_ok', state: 'done', sessionId: 's_bot_1', spec: { priorSessions: [{ sessionId: 's_bot_prior', mode: 'repo', cwd: '/r', endedAt: 1 }] } }),
+      makeTask({ id: 't_main_clash', state: 'done', sessionId: 's_bot_main' }),
+      makeTask({ id: 't_shared', state: 'done', sessionId: 's_shared_active' }),
+      makeTask({ id: 't_blocked', state: 'done', sessionId: 's_blocked_sess' }),
+      makeTask({
+        id: 't_adopted',
+        state: 'done',
+        sessionId: 's_bot_2',
+        spec: {
+          adopted: true,
+          adoptedSessionId: 's_user_orig',
+          priorSessions: [
+            { sessionId: 's_user_orig', mode: 'repo', cwd: '/r', endedAt: 1 },
+            { sessionId: 's_bot_already_cleaned', mode: 'repo', cwd: '/r', endedAt: 2, cleaned: true },
+          ],
+        },
+      }),
+    ];
+
+    const protectedSids = collectProtectedActiveSessionIds(allTasks);
+    assert.deepEqual([...protectedSids], ['s_shared_active']);
+
+    const deletable = collectDeletableBotSessionIds(allTasks, {
+      botMainSessionId: 's_bot_main',
+      blockedTaskIds: new Set(['t_blocked']),
+      protectedSessionIds: protectedSids,
+    });
+    assert.deepEqual(deletable, ['s_bot_1', 's_bot_prior', 's_bot_2']);
+  });
+
+  test('createPendingDeleteTracker ref-counts overlapping calls and makes unmark idempotent', () => {
+    const tracker = createPendingDeleteTracker();
+    const unmarkBatch = tracker.mark(['local::s1', 'local::s2', 'local::s1']); // duplicate in same call counts once
+    const unmarkSingle = tracker.mark(['local::s1']);
+
+    assert.equal(tracker.has('local::s1'), true);
+    assert.equal(tracker.has('local::s2'), true);
+    assert.equal(tracker.size(), 2);
+
+    // Single delete finishes early (e.g. BUSY): s1 MUST stay protected until batch finishes
+    unmarkSingle();
+    assert.equal(tracker.has('local::s1'), true);
+    // Double release is idempotent (must NOT decrement batch's refcount)
+    unmarkSingle();
+    assert.equal(tracker.has('local::s1'), true);
+    assert.equal(tracker.has('local::s2'), true);
+
+    unmarkBatch();
+    assert.equal(tracker.has('local::s1'), false);
+    assert.equal(tracker.has('local::s2'), false);
+    assert.equal(tracker.size(), 0);
+  });
+
+  test('isTerminalTaskState enforces explicit terminal whitelist fail-closed', () => {
+    for (const st of ['done', 'failed', 'stopped']) {
+      assert.equal(isTerminalTaskState(st), true, `${st} must be terminal`);
+    }
+    for (const st of ['queued', 'working', 'needsYou', 'reviewing', 'ready', 'blocked', 'unknown', '']) {
+      assert.equal(isTerminalTaskState(st), false, `${st} must NOT be terminal`);
+    }
+  });
+
+  test('shouldEagerlyEvictBatchDeletedSessions blocks stale/partial/zero-delete mis-eviction and allows exact full match', () => {
+    const fullMatch = makeCleanupResult({
+      deleteRecords: true,
+      matched: 2,
+      cleaned: 2,
+      recordsDeleted: 2,
+      sessionsDeleted: 2,
+    });
+    assert.equal(shouldEagerlyEvictBatchDeletedSessions(fullMatch, 2, 2), true);
+    assert.equal(shouldEagerlyEvictBatchDeletedSessions(fullMatch, 2, 1), true);
+
+    // Zero sessions deleted (e.g. task restarted or newly pending-blocked while confirm dialog was open) -> MUST refuse
+    assert.equal(
+      shouldEagerlyEvictBatchDeletedSessions(
+        makeCleanupResult({ deleteRecords: true, matched: 0, cleaned: 0, recordsDeleted: 0, sessionsDeleted: 0 }),
+        1,
+        1,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldEagerlyEvictBatchDeletedSessions(
+        makeCleanupResult({ deleteRecords: true, matched: 2, cleaned: 2, recordsDeleted: 2, sessionsDeleted: 0 }),
+        1,
+        1,
+      ),
+      false,
+    );
+
+    // Partial session deletion (sessionsDeleted < liveDeletableCount; another task silently excluded by auto-scan) -> MUST refuse
+    assert.equal(
+      shouldEagerlyEvictBatchDeletedSessions(
+        makeCleanupResult({ deleteRecords: true, matched: 1, cleaned: 1, recordsDeleted: 1, sessionsDeleted: 1 }),
+        2,
+        2,
+      ),
+      false,
+    );
+
+    // Zero records deleted -> MUST refuse
+    assert.equal(
+      shouldEagerlyEvictBatchDeletedSessions(
+        makeCleanupResult({ deleteRecords: true, matched: 1, cleaned: 1, recordsDeleted: 0, sessionsDeleted: 1 }),
+        1,
+        1,
+      ),
+      false,
+    );
+
+    // Non-delete mode, failed, hasMore, worktreesKept, skipped, or empty deletable list -> MUST refuse
+    assert.equal(shouldEagerlyEvictBatchDeletedSessions({ ...fullMatch, deleteRecords: false }, 2, 2), false);
+    assert.equal(
+      shouldEagerlyEvictBatchDeletedSessions({ ...fullMatch, failed: [{ taskId: 't_1', error: 'err' }] }, 2, 2),
+      false,
+    );
+    assert.equal(shouldEagerlyEvictBatchDeletedSessions({ ...fullMatch, hasMore: true, remaining: 5 }, 2, 2), false);
+    assert.equal(shouldEagerlyEvictBatchDeletedSessions({ ...fullMatch, worktreesKept: 1 }, 2, 2), false);
+    assert.equal(
+      shouldEagerlyEvictBatchDeletedSessions(
+        { ...fullMatch, skipped: [{ taskId: 't_1', reason: 'notEnded' }] },
+        2,
+        2,
+      ),
+      false,
+    );
+    assert.equal(shouldEagerlyEvictBatchDeletedSessions(fullMatch, 0, 0), false);
+  });
+
+  test('shouldEagerlyEvictSingleDeletedSessions refuses cross-Bot protected session mis-eviction when sessionsDeleted is 0 or partial', () => {
+    const base = {
+      ok: true,
+      taskId: 't_1',
+      deleted: true,
+      keptReason: null,
+      worktreePath: null,
+      worktreeBranch: null,
+      worktreeRemoved: false,
+      sessionsDeleted: 1,
+      sessionsUnbound: 0,
+    };
+
+    // Exact match: record and live session both deleted
+    assert.equal(shouldEagerlyEvictSingleDeletedSessions(base, 1, 1), true);
+    // Session deleted while dirty worktree kept (deleted: false, sessionsDeleted: 1) -> safe to evict deleted session
+    assert.equal(
+      shouldEagerlyEvictSingleDeletedSessions({ ...base, deleted: false, keptReason: 'dirty' }, 1, 1),
+      true,
+    );
+    // Cross-Bot protected session: record deleted (deleted: true), but daemon skipped session.delete (sessionsDeleted: 0) -> MUST refuse
+    assert.equal(
+      shouldEagerlyEvictSingleDeletedSessions({ ...base, deleted: true, sessionsDeleted: 0 }, 1, 1),
+      false,
+    );
+    // Partial deletion when task had 2 live sessions (e.g. one protected by another Bot) -> MUST refuse
+    assert.equal(
+      shouldEagerlyEvictSingleDeletedSessions({ ...base, deleted: true, sessionsDeleted: 1 }, 2, 2),
+      false,
+    );
+    // Empty deletable list -> MUST refuse
+    assert.equal(shouldEagerlyEvictSingleDeletedSessions(base, 0, 0), false);
   });
 });

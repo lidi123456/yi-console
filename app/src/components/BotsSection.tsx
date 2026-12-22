@@ -4,7 +4,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getAgentMru, queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { getLang, getT, useLang } from '../i18n';
-import { errorToast, goBack, hostAgents, navigate, replaceView, setState, toast, useStore, getState } from '../store';
+import {
+  errorToast,
+  goBack,
+  handleSessionsRemoved,
+  hostAgents,
+  markSessionsDeleting,
+  navigate,
+  replaceView,
+  sessionInfo,
+  setState,
+  toast,
+  useStore,
+  getState,
+} from '../store';
 import { permModes } from '../perm';
 import { fuzzyScore, lsGet, lsSet } from '../util';
 import {
@@ -18,6 +31,7 @@ import {
   autoResolveBotAttention,
   botCall,
   botsState,
+  findBot,
   normSrc,
   notifyConnectorsChanged,
   refreshBots,
@@ -32,6 +46,7 @@ import {
   type BotEntry,
   type CleanupEndedResult,
   type ConnectorsOverview,
+  type DeleteTaskResult,
   type EventRow,
   type InteractionRow,
   type TaskRow,
@@ -39,13 +54,23 @@ import {
 import { pickNextDefaultBotAvatar, type BotAvatarId } from '../botAvatars';
 import { autoResolvableAttentionIds, isDocumentForeground, shouldAutoResolveBotAttention } from '../botAttention';
 import {
+  blockingPendingInteractionTaskIds,
+  collectDeletableBotSessionIds,
+  collectProtectedActiveSessionIds,
   hasBotCreatedWorktree,
   hasUncleanedPriorSessions,
-  selectCleanupConfirmCopy,
+  isTerminalTaskState,
   selectCleanupEndedToast,
-  summarizeCleanableEnded,
-  type CleanupConfirmSpec,
+  selectDeleteEndedConfirmCopy,
+  selectDeleteTaskConfirmCopy,
+  selectDeleteTaskToast,
+  shouldEagerlyEvictBatchDeletedSessions,
+  shouldEagerlyEvictSingleDeletedSessions,
+  summarizeEndedTasks,
   type CleanupToastSpec,
+  type DeleteEndedConfirmSpec,
+  type DeleteTaskConfirmSpec,
+  type DeleteTaskToastSpec,
 } from '../botCleanup';
 import { isUnknownMethod } from '../rpcError';
 import {
@@ -78,16 +103,56 @@ import { resolveAgentDisplay, resolveSessionBadge, type AgentId, type SessionInf
 
 const t = getT('bots');
 
-function renderCleanupConfirm(spec: CleanupConfirmSpec): string {
+function renderDeleteEndedConfirm(spec: DeleteEndedConfirmSpec): string {
   switch (spec.key) {
-    case 'cleanEndedConfirmSessionsAndWorktrees':
-      return t('cleanEndedConfirmSessionsAndWorktrees', spec.params);
-    case 'cleanEndedConfirmSessionsOnly':
-      return t('cleanEndedConfirmSessionsOnly', spec.params);
-    case 'cleanEndedConfirmAdoptedOnly':
-      return t('cleanEndedConfirmAdoptedOnly', spec.params);
-    case 'cleanEndedConfirmWorktreesOnly':
-      return t('cleanEndedConfirmWorktreesOnly', spec.params);
+    case 'deleteEndedConfirmRecordsOnly':
+      return t('deleteEndedConfirmRecordsOnly', spec.params);
+    case 'deleteEndedConfirmSessionsAndWorktrees':
+      return t('deleteEndedConfirmSessionsAndWorktrees', spec.params);
+    case 'deleteEndedConfirmSessionsOnly':
+      return t('deleteEndedConfirmSessionsOnly', spec.params);
+    case 'deleteEndedConfirmWorktreesOnly':
+      return t('deleteEndedConfirmWorktreesOnly', spec.params);
+    case 'deleteEndedConfirmAdoptedOnly':
+      return t('deleteEndedConfirmAdoptedOnly', spec.params);
+    case 'deleteEndedConfirmAdoptedAndRecords':
+      return t('deleteEndedConfirmAdoptedAndRecords', spec.params);
+    case 'deleteEndedConfirmGeneric':
+      return t('deleteEndedConfirmGeneric', spec.params);
+    default: {
+      const _never: never = spec;
+      return String(_never);
+    }
+  }
+}
+
+function renderDeleteTaskConfirm(spec: DeleteTaskConfirmSpec): string {
+  switch (spec.key) {
+    case 'deleteTaskConfirmRecordOnly':
+      return t('deleteTaskConfirmRecordOnly');
+    case 'deleteTaskConfirmAdopted':
+      return t('deleteTaskConfirmAdopted');
+    case 'deleteTaskConfirmWithWorktree':
+      return t('deleteTaskConfirmWithWorktree');
+    case 'deleteTaskConfirmWithSession':
+      return t('deleteTaskConfirmWithSession');
+    default: {
+      const _never: never = spec;
+      return String(_never);
+    }
+  }
+}
+
+function renderDeleteTaskToast(spec: DeleteTaskToastSpec): string {
+  switch (spec.key) {
+    case 'deleteTaskDone':
+      return t('deleteTaskDone');
+    case 'deleteTaskKeptDirty':
+      return t('deleteTaskKeptDirty', spec.params);
+    case 'deleteTaskKeptUnmerged':
+      return t('deleteTaskKeptUnmerged', spec.params);
+    case 'deleteTaskKeptWorktreeError':
+      return t('deleteTaskKeptWorktreeError', spec.params);
     default: {
       const _never: never = spec;
       return String(_never);
@@ -121,6 +186,56 @@ function renderCleanupToast(spec: CleanupToastSpec): string {
       return t('cleanEndedDoneWithFailed', spec.params);
     case 'cleanEndedDoneWithFailedAndKept':
       return t('cleanEndedDoneWithFailedAndKept', spec.params);
+    case 'deleteEndedRequiresDaemonUpgrade':
+      return t('deleteEndedRequiresDaemonUpgrade');
+    case 'deleteEndedPartialRequiresUpgrade':
+      return t('deleteEndedPartialRequiresUpgrade', spec.params);
+    case 'deleteEndedNothing':
+      return t('deleteEndedNothing');
+    case 'deleteEndedOnlyKeptWorktrees':
+      return t('deleteEndedOnlyKeptWorktrees', spec.params);
+    case 'deleteEndedCleanedOnlyKept':
+      return t('deleteEndedCleanedOnlyKept', spec.params);
+    case 'deleteEndedCleanedOnlyKeptNoSessions':
+      return t('deleteEndedCleanedOnlyKeptNoSessions', spec.params);
+    case 'deleteEndedCleanedOnly':
+      return t('deleteEndedCleanedOnly', spec.params);
+    case 'deleteEndedCleanedOnlyGeneric':
+      return t('deleteEndedCleanedOnlyGeneric', spec.params);
+    case 'deleteEndedDoneRecordsOnly':
+      return t('deleteEndedDoneRecordsOnly', spec.params);
+    case 'deleteEndedDoneWithSessions':
+      return t('deleteEndedDoneWithSessions', spec.params);
+    case 'deleteEndedDoneWithWorktrees':
+      return t('deleteEndedDoneWithWorktrees', spec.params);
+    case 'deleteEndedDoneWorktreesOnly':
+      return t('deleteEndedDoneWorktreesOnly', spec.params);
+    case 'deleteEndedDoneWorktreesAndKept':
+      return t('deleteEndedDoneWorktreesAndKept', spec.params);
+    case 'deleteEndedDoneWithKept':
+      return t('deleteEndedDoneWithKept', spec.params);
+    case 'deleteEndedDoneWithSessionsAndKept':
+      return t('deleteEndedDoneWithSessionsAndKept', spec.params);
+    case 'deleteEndedDoneFull':
+      return t('deleteEndedDoneFull', spec.params);
+    case 'deleteEndedDoneUnbound':
+      return t('deleteEndedDoneUnbound', spec.params);
+    case 'deleteEndedDoneMore':
+      return t('deleteEndedDoneMore', spec.params);
+    case 'deleteEndedDoneMoreWithKept':
+      return t('deleteEndedDoneMoreWithKept', spec.params);
+    case 'deleteEndedCleanedMore':
+      return t('deleteEndedCleanedMore', spec.params);
+    case 'deleteEndedCleanedMoreWithKept':
+      return t('deleteEndedCleanedMoreWithKept', spec.params);
+    case 'deleteEndedDoneWithFailed':
+      return t('deleteEndedDoneWithFailed', spec.params);
+    case 'deleteEndedDoneWithFailedAndKept':
+      return t('deleteEndedDoneWithFailedAndKept', spec.params);
+    case 'deleteEndedFailedOnly':
+      return t('deleteEndedFailedOnly', spec.params);
+    case 'deleteEndedFailedOnlyWithKept':
+      return t('deleteEndedFailedOnlyWithKept', spec.params);
     default: {
       const _never: never = spec;
       return String(_never);
@@ -286,6 +401,8 @@ export function taskMenu(task: TaskRow, src = 'local'): (MenuItem | '-')[] {
   const id = task.id;
   const hostId = normSrc(src);
   const active = ACTIVE_TASK.includes(task.state);
+  const isTerminal = isTerminalTaskState(task.state);
+  const canRemoveWt = hasBotCreatedWorktree(task) && !active;
   return [
     ...(active
       ? [
@@ -301,7 +418,7 @@ export function taskMenu(task: TaskRow, src = 'local'): (MenuItem | '-')[] {
       : [
           { label: t('markDone'), icon: 'check', disabled: task.state === 'done', run: () => run(botCall('tasks.markDone', { id }, hostId)) },
           { label: t('retryTask'), icon: 'refresh', run: () => run(botCall('tasks.retry', { id }, hostId)) },
-          ...(task.state !== 'ready' && (task.sessionId || task.worktree || hasUncleanedPriorSessions(task))
+          ...(isTerminal && (task.sessionId || task.worktree || hasUncleanedPriorSessions(task))
             ? [
                 {
                   label: t('cleanTask'),
@@ -331,26 +448,89 @@ export function taskMenu(task: TaskRow, src = 'local'): (MenuItem | '-')[] {
               ]
             : []),
         ]),
-    ...(hasBotCreatedWorktree(task) && !active
+    ...(isTerminal || canRemoveWt
       ? [
           '-' as const,
-          {
-            label: t('removeWorktree'),
-            icon: 'trash',
-            danger: true,
-            run: async () => {
-              const w = task.worktree!;
-              if (
-                !(await askConfirm({
-                  title: t('removeWorktreeTitle'),
-                  message: t('removeWorktreeMessage', { path: w.path ?? task.cwd, branch: w.branch }),
+          ...(isTerminal
+            ? [
+                {
+                  label: t('deleteTask'),
+                  icon: 'trash',
                   danger: true,
-                }))
-              )
-                return;
-              run(botCall('tasks.removeWorktree', { id }, hostId));
-            },
-          },
+                  run: async () => {
+                    const confirmSpec = selectDeleteTaskConfirmCopy(task);
+                    if (
+                      !(await askConfirm({
+                        title: t('deleteTaskTitle', { title: task.title }),
+                        message: renderDeleteTaskConfirm(confirmSpec),
+                        okText: t('deleteTaskConfirmBtn'),
+                        danger: true,
+                      }))
+                    )
+                      return;
+                    const parentBot = findBot(task.botId, hostId);
+                    const latestTask = parentBot?.tasks.find((x) => x.id === id) ?? task;
+                    const deletableSids = collectDeletableBotSessionIds([latestTask], {
+                      botMainSessionId: parentBot?.session?.sessionId,
+                      blockedTaskIds: blockingPendingInteractionTaskIds(parentBot?.interactions),
+                      protectedSessionIds: parentBot
+                        ? collectProtectedActiveSessionIds(parentBot.tasks)
+                        : undefined,
+                    });
+                    const liveDeletableCount = deletableSids.filter((sid) =>
+                      Boolean(sessionInfo(hostId, sid)),
+                    ).length;
+                    const unmark = markSessionsDeleting(hostId, deletableSids);
+                    try {
+                      const res = await botCall<DeleteTaskResult>('tasks.delete', { id }, hostId);
+                      if (
+                        shouldEagerlyEvictSingleDeletedSessions(
+                          res,
+                          deletableSids.length,
+                          liveDeletableCount,
+                        )
+                      ) {
+                        handleSessionsRemoved(hostId, deletableSids);
+                      }
+                      const toastSpec = selectDeleteTaskToast(
+                        res,
+                        latestTask.worktree?.path ?? latestTask.cwd,
+                      );
+                      toast(renderDeleteTaskToast(toastSpec), toastSpec.kind);
+                    } catch (e) {
+                      if (isUnknownMethod(e)) {
+                        toast(t('deleteTaskRequiresDaemonUpgrade'), 'error');
+                      } else {
+                        errorToast(e);
+                      }
+                    } finally {
+                      unmark();
+                    }
+                  },
+                },
+              ]
+            : []),
+          ...(canRemoveWt
+            ? [
+                {
+                  label: t('removeWorktree'),
+                  icon: 'trash',
+                  danger: true,
+                  run: async () => {
+                    const w = task.worktree!;
+                    if (
+                      !(await askConfirm({
+                        title: t('removeWorktreeTitle'),
+                        message: t('removeWorktreeMessage', { path: w.path ?? task.cwd, branch: w.branch }),
+                        danger: true,
+                      }))
+                    )
+                      return;
+                    run(botCall('tasks.removeWorktree', { id }, hostId));
+                  },
+                },
+              ]
+            : []),
         ]
       : []),
   ];
@@ -453,36 +633,65 @@ function BotBlock({ b, src, hostLabel, filter }: { b: BotEntry; src: string; hos
     const liveSet = new Set(live);
     return b.tasks.filter((x) => !liveSet.has(x));
   }, [b.tasks, live]);
-  const cleanable = useMemo(() => summarizeCleanableEnded(ended), [ended]);
+  const endedSummary = useMemo(
+    () => summarizeEndedTasks(ended, b.interactions),
+    [ended, b.interactions],
+  );
   const shownTasks = q ? (botMatched && matchedTasks.length === 0 ? live : matchedTasks) : live;
   const open = () => (b.session ? openOn(hostId, b.session.host, b.session.sessionId) : navigate({ kind: 'bot', botId: id, src: hostId }));
 
   const handleCleanupEnded = async () => {
-    if (cleaningRef.current || cleanable.cleanableCount === 0) return;
+    if (cleaningRef.current || endedSummary.deletableCount === 0) return;
     cleaningRef.current = true;
     try {
-      const confirmSpec = selectCleanupConfirmCopy(cleanable);
+      const recordsOnly = endedSummary.actionableCount === 0 && endedSummary.cleanRecordCount > 0;
+      const confirmSpec = selectDeleteEndedConfirmCopy(endedSummary);
       const ok = await askConfirm({
-        title: t('cleanEndedTitle', { name: b.config.name }),
-        message: renderCleanupConfirm(confirmSpec),
-        okText: t('cleanEndedConfirmBtn'),
+        title: recordsOnly
+          ? t('deleteEndedRecordsOnlyTitle', { name: b.config.name })
+          : t('deleteEndedTitle', { name: b.config.name }),
+        message: renderDeleteEndedConfirm(confirmSpec),
+        okText: recordsOnly ? t('deleteTaskConfirmBtn') : t('deleteEndedConfirmBtn'),
         danger: true,
       });
       if (!ok) return;
       if (mountedRef.current) setCleaning(true);
-      const res = await botCall<CleanupEndedResult>(
-        'tasks.cleanupEnded',
-        { botId: id, includeFailed: false },
-        hostId,
-      );
-      const toastSpec = selectCleanupEndedToast(res);
-      toast(renderCleanupToast(toastSpec), toastSpec.kind);
-      if (res.cleaned === 0) {
-        void refreshBots(hostId);
+      const latestBot = findBot(id, hostId);
+      const latestEnded = latestBot
+        ? latestBot.tasks.filter((x) => x.state === 'done' || x.state === 'stopped')
+        : ended;
+      const latestSource = latestBot ?? b;
+      const deletableSids = collectDeletableBotSessionIds(latestEnded, {
+        botMainSessionId: latestSource.session?.sessionId,
+        blockedTaskIds: blockingPendingInteractionTaskIds(latestSource.interactions),
+        protectedSessionIds: collectProtectedActiveSessionIds(latestSource.tasks),
+      });
+      const liveDeletableCount = deletableSids.filter((sid) =>
+        Boolean(sessionInfo(hostId, sid)),
+      ).length;
+      const unmark = markSessionsDeleting(hostId, deletableSids);
+      try {
+        const res = await botCall<CleanupEndedResult>(
+          'tasks.cleanupEnded',
+          { botId: id, includeFailed: false, deleteRecords: true },
+          hostId,
+        );
+        if (
+          shouldEagerlyEvictBatchDeletedSessions(res, deletableSids.length, liveDeletableCount)
+        ) {
+          handleSessionsRemoved(hostId, deletableSids);
+        }
+        const toastSpec = selectCleanupEndedToast(res, { deleteRecordsRequested: true });
+        toast(renderCleanupToast(toastSpec), toastSpec.kind);
+        if ((res.recordsDeleted ?? 0) === 0 && res.cleaned === 0) {
+          void refreshBots(hostId);
+        }
+      } finally {
+        unmark();
       }
     } catch (e) {
       if (isUnknownMethod(e)) {
-        toast(t('cleanEndedRequiresDaemonUpgrade'), 'error');
+        toast(t('deleteEndedRequiresDaemonUpgrade'), 'error');
       } else {
         errorToast(e);
       }
@@ -558,13 +767,13 @@ function BotBlock({ b, src, hostLabel, filter }: { b: BotEntry; src: string; hos
                   {showEnded ? t('hideEnded') : t('showEnded', { n: ended.length })}
                 </span>
               </button>
-              {cleanable.cleanableCount > 0 && (
+              {endedSummary.deletableCount > 0 && (
                 <button
                   type="button"
                   className={`bot-ended-clean-btn${cleaning ? ' is-busy' : ''}`}
                   disabled={cleaning}
-                  title={cleaning ? t('cleanEndedRunning') : t('cleanEndedTooltip', { n: cleanable.cleanableCount })}
-                  aria-label={t('cleanEndedTooltip', { n: cleanable.cleanableCount })}
+                  title={cleaning ? t('deleteEndedRunning') : t('deleteEndedTooltip', { n: endedSummary.deletableCount })}
+                  aria-label={t('deleteEndedTooltip', { n: endedSummary.deletableCount })}
                   onClick={(e) => {
                     e.stopPropagation();
                     void handleCleanupEnded();

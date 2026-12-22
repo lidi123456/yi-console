@@ -687,16 +687,16 @@ impl Engine {
                 let bot_id = self.store.task(tid)?.bot_id;
                 let _cleaning_guard = self.try_acquire_cleaning_bot(&bot_id)?;
                 let outcome = self
-                    .cleanup_single_ended_task(tid, None, None, false)
+                    .cleanup_single_ended_task(tid, None, None, false, false, "owner (app)")
                     .await?;
-                if let Some(err) = outcome.error {
-                    if outcome.mutated {
-                        self.changed();
-                    }
-                    return Err(anyhow!(err));
-                }
                 if outcome.mutated {
                     self.changed();
+                }
+                if let Some(conflict) = outcome.record_delete_conflict {
+                    return Err(conflict.into_app_error(&outcome.task_id).into());
+                }
+                if let Some(err) = outcome.error {
+                    return Err(anyhow!(err));
                 }
                 Ok(json!({
                     "ok": true,
@@ -716,15 +716,56 @@ impl Engine {
                 let include_failed = super::helpers::opt_bool(&a, "includeFailed", true)?;
                 let recheck_kept_worktrees =
                     super::helpers::opt_bool(&a, "recheckKeptWorktrees", false)?;
+                let delete_records = super::helpers::opt_bool(&a, "deleteRecords", false)?;
                 let dry_run = super::helpers::opt_bool(&a, "dryRun", false)?;
                 self.cleanup_ended_tasks_batch(
                     bot_id,
                     task_ids,
                     include_failed,
                     recheck_kept_worktrees,
+                    delete_records,
                     dry_run,
+                    "owner (app)",
                 )
                 .await
+            }
+            methods::TASKS_DELETE => {
+                let tid = req_str(&a, "id")?;
+                let bot_id = self.store.task(tid)?.bot_id;
+                let _cleaning_guard = self.try_acquire_cleaning_bot(&bot_id)?;
+                let outcome = self
+                    .cleanup_single_ended_task(tid, None, None, true, false, "owner (app)")
+                    .await?;
+                if outcome.mutated {
+                    self.changed();
+                }
+                if let Some(conflict) = outcome.record_delete_conflict {
+                    return Err(conflict.into_app_error(&outcome.task_id).into());
+                }
+                if let Some(err) = outcome.error {
+                    return Err(anyhow!(err));
+                }
+                let kept_reason = match outcome.worktree.status {
+                    super::tasks::WorktreeCleanupStatus::KeptDirty => Some("dirty"),
+                    super::tasks::WorktreeCleanupStatus::KeptUnmerged => Some("unmerged"),
+                    super::tasks::WorktreeCleanupStatus::Error => Some("error"),
+                    _ => None,
+                };
+                Ok(json!({
+                    "ok": true,
+                    "taskId": outcome.task_id,
+                    "deleted": outcome.record_deleted,
+                    "keptReason": kept_reason,
+                    "worktreePath": outcome.worktree.path,
+                    "worktreeBranch": outcome.worktree.branch,
+                    "worktreeRemoved": matches!(
+                        outcome.worktree.status,
+                        super::tasks::WorktreeCleanupStatus::Removed
+                            | super::tasks::WorktreeCleanupStatus::AlreadyGone
+                    ),
+                    "sessionsDeleted": outcome.sessions_deleted,
+                    "sessionsUnbound": outcome.sessions_unbound,
+                }))
             }
             methods::TASKS_REMOVE_WORKTREE => {
                 let tid = req_str(&a, "id")?;
