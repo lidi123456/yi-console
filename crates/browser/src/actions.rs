@@ -1098,6 +1098,8 @@ pub(crate) fn nav_hint(error: &str, url: &str) -> String {
         ". Browser is offline (use browser_set offline=false to reconnect)".into()
     } else if error.contains("ERR_TIMED_OUT") || error.contains("ERR_CONNECTION_TIMED_OUT") {
         ". Connection timed out: the server may be hung or behind a firewall".into()
+    } else if error.contains("ERR_EMPTY_RESPONSE") {
+        ". The server closed the connection without sending data (e.g. server crash, proxy/WAF rejection, or protocol mismatch)".into()
     } else {
         String::new()
     }

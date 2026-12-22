@@ -458,6 +458,15 @@ async fn serve_borrow() -> u16 {
                         Some(a) if a == "Basic dTpw" => (200, html, String::new(), "<title>Secret</title>secret ok".into()),
                         _ => (401, html, "WWW-Authenticate: Basic realm=\"test\"\r\n".into(), "denied".into()),
                     },
+                    "/no-headless" | "/no-headless-popup" => {
+                        let ua = header("user-agent").unwrap_or_default();
+                        // Simulate a corporate SSO/WAF gateway dropping connections that expose HeadlessChrome
+                        if ua.contains("HeadlessChrome") || ua.contains("HeadlessEdg") {
+                            return;
+                        }
+                        let title = if path == "/no-headless-popup" { "Clean Popup UA" } else { "Clean UA" };
+                        (200, html, String::new(), format!("<title>{title}</title><div id=ua>{ua}</div>"))
+                    }
                     _ => (404, "text/plain", String::new(), "no".into()),
                 };
                 let resp = format!("HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -641,13 +650,42 @@ async fn e2e_borrowed_real_browser() {
     call("browser_open", json!({"url": format!("{base}/secret")})).await.unwrap();
     assert!(call("browser_get", json!({"what": "text"})).await.unwrap().page.unwrap().contains("secret ok"));
 
+    // Headless mode sends a normal desktop User-Agent (never HeadlessChrome) on direct loads and popups,
+    // keeping native Sec-CH-UA / navigator.userAgentData brands intact before and after device resets
+    call("browser_open", json!({"url": format!("{base}/no-headless")})).await.unwrap();
+    let ua_hdr = call("browser_get", json!({"what": "text", "selector": "#ua"})).await.unwrap().page.unwrap();
+    assert!(!ua_hdr.contains("HeadlessChrome") && ua_hdr.contains("Chrome/"), "{ua_hdr}");
+    let v: serde_json::Value = serde_json::from_str(
+        &call("browser_eval", json!({"expression": "({ua: navigator.userAgent, brands: (navigator.userAgentData?.brands || []).length})"})).await.unwrap().page.unwrap(),
+    ).unwrap();
+    assert!(!v["ua"].as_str().unwrap_or("").contains("HeadlessChrome"), "{v}");
+    assert!(v["brands"].as_u64().unwrap_or(0) > 0, "{v}");
+    // Popup opened via window.open must also avoid HeadlessChrome on its very first HTTP request
+    call("browser_eval", json!({"expression": format!("window.open('{base}/no-headless-popup', '_blank'); true")})).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let popup_id = loop {
+        if let Some((id, ..)) = b.tab_list().into_iter().find(|(_, url, _, cur)| !cur && url.contains("/no-headless-popup")) {
+            break id;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "popup tab did not appear: {:?}", b.tab_list());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    call("browser_tabs", json!({"action": "select", "tab": &popup_id})).await.unwrap();
+    call("browser_wait", json!({"selector": "#ua", "timeoutMs": 5000})).await.unwrap();
+    let pop_ua = call("browser_get", json!({"what": "text", "selector": "#ua"})).await.unwrap().page.unwrap();
+    assert!(!pop_ua.contains("HeadlessChrome") && pop_ua.contains("Chrome/"), "{pop_ua}");
+    call("browser_tabs", json!({"action": "close", "tab": &popup_id})).await.unwrap();
+    call("browser_tabs", json!({"action": "select", "tab": "t1"})).await.unwrap();
+
     // Devices, timezone, geolocation
     call("browser_set", json!({"device": "iPhone 15", "timezone": "Asia/Tokyo", "locale": "ja-JP", "geolocation": {"latitude": 35.6, "longitude": 139.7}})).await.unwrap();
     let v = call("browser_eval", json!({"expression": "(async()=>({w: screen.width, dpr: devicePixelRatio, ua: navigator.userAgent.includes('iPhone'), touch: navigator.maxTouchPoints > 0, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, lat: await new Promise(r=>navigator.geolocation.getCurrentPosition(p=>r(p.coords.latitude), e=>r(e.message)))}))()"})).await.unwrap().page.unwrap();
     assert!(v.contains("\"w\": 393") && v.contains("\"dpr\": 3") && v.contains("\"ua\": true") && v.contains("\"touch\": true") && v.contains("Asia/Tokyo") && v.contains("35.6"), "{v}");
     call("browser_set", json!({"reset": true})).await.unwrap();
-    let v = call("browser_eval", json!({"expression": "[innerWidth, navigator.userAgent.includes('iPhone')]"})).await.unwrap().page.unwrap();
-    assert!(!v.contains("393") && v.contains("false"), "{v}");
+    let v: serde_json::Value = serde_json::from_str(
+        &call("browser_eval", json!({"expression": "[innerWidth, navigator.userAgent.includes('iPhone'), navigator.userAgent.includes('HeadlessChrome'), (navigator.userAgentData?.brands || []).length > 0]"})).await.unwrap().page.unwrap(),
+    ).unwrap();
+    assert!(v[0].as_u64().unwrap_or(0) != 393 && v[1] == false && v[2] == false && v[3] == true, "{v}");
 
     // Navigation hints: nothing listening, an error page, console errors
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

@@ -301,6 +301,72 @@ impl State {
     }
 }
 
+/// Fallback desktop User-Agent applied via CDP when headless Chrome launched without a process-level
+/// `--user-agent` (so `Browser.getVersion().userAgent` still contains `HeadlessChrome`).
+#[derive(Debug, Clone)]
+pub(crate) struct DefaultUserAgent {
+    pub user_agent: String,
+    pub metadata: Value,
+}
+
+impl DefaultUserAgent {
+    pub(crate) fn from_version(v: &Value) -> Option<Self> {
+        let raw_ua = v["userAgent"].as_str()?;
+        if !raw_ua.contains("HeadlessChrome") && !raw_ua.contains("HeadlessEdg") {
+            return None;
+        }
+        let user_agent = raw_ua
+            .replace("HeadlessChrome", "Chrome")
+            .replace("HeadlessEdg", "Edg");
+        let product = v["product"].as_str().unwrap_or("");
+        let full_version = product
+            .split_once('/')
+            .map(|(_, ver)| ver.trim())
+            .filter(|ver| !ver.is_empty())
+            .unwrap_or("120.0.0.0");
+        let major = full_version.split('.').next().filter(|m| !m.is_empty()).unwrap_or("120");
+        let is_edge = product.starts_with("Edg/") || user_agent.contains("Edg/");
+        let primary_brand = if is_edge { "Microsoft Edge" } else { "Google Chrome" };
+        let (platform, platform_version) = if cfg!(windows) {
+            ("Windows", "10.0.0")
+        } else if cfg!(target_os = "macos") {
+            ("macOS", "15.0.0")
+        } else {
+            ("Linux", "")
+        };
+        let architecture = if cfg!(target_arch = "aarch64") { "arm" } else { "x86" };
+        let bitness = if cfg!(target_pointer_width = "64") { "64" } else { "32" };
+        let metadata = json!({
+            "brands": [
+                {"brand": primary_brand, "version": major},
+                {"brand": "Chromium", "version": major},
+                {"brand": "Not:A-Brand", "version": "99"},
+            ],
+            "fullVersionList": [
+                {"brand": primary_brand, "version": full_version},
+                {"brand": "Chromium", "version": full_version},
+                {"brand": "Not:A-Brand", "version": "99.0.0.0"},
+            ],
+            "fullVersion": full_version,
+            "platform": platform,
+            "platformVersion": platform_version,
+            "architecture": architecture,
+            "model": "",
+            "mobile": false,
+            "bitness": bitness,
+            "wow64": false,
+        });
+        Some(Self { user_agent, metadata })
+    }
+
+    pub(crate) fn override_params(&self) -> Value {
+        json!({
+            "userAgent": self.user_agent,
+            "userAgentMetadata": self.metadata,
+        })
+    }
+}
+
 pub(crate) struct Inner {
     pub cdp: Cdp,
     pub state: Mutex<State>,
@@ -309,6 +375,8 @@ pub(crate) struct Inner {
     /// Hosts the browser may reach; empty: no limit
     pub allowed: Vec<String>,
     pub download_dir: Option<std::path::PathBuf>,
+    /// Non-headless UA fallback when process-level `--user-agent` could not be injected at launch
+    pub default_ua: Option<DefaultUserAgent>,
     /// Active CDP `Page.startScreencast` sessions: tab CDP session id -> merged CastConfig
     pub casting: Mutex<HashMap<String, crate::view::CastConfig>>,
     /// Serializes explicit `Target.createTarget` calls so newly spawned page targets attach under the caller's scope
@@ -641,6 +709,10 @@ impl Inner {
 
     async fn enable_session(&self, sid: &str, scope_hint: Option<&str>) -> Result<()> {
         let c = &self.cdp;
+        // Apply fallback UA before domain enables to minimize the first-request race window
+        if let Some(ref ua) = self.default_ua {
+            let _ = c.call(Some(sid), "Emulation.setUserAgentOverride", ua.override_params()).await;
+        }
         c.call(Some(sid), "Page.enable", json!({})).await?;
         c.call(Some(sid), "Runtime.enable", json!({})).await?;
         c.call(Some(sid), "DOM.enable", json!({})).await?;
@@ -721,7 +793,7 @@ impl Inner {
                 .map(|s| s.emulation.clone())
                 .unwrap_or_default();
             if e.any() {
-                crate::extra::apply_emulation(&self.cdp, &sid, &e).await?;
+                crate::extra::apply_emulation(&self.cdp, &sid, &e, self.default_ua.as_ref()).await?;
             }
             let tree = self.cdp.call(Some(&sid), "Page.getFrameTree", json!({})).await?;
             let frame = &tree["frameTree"]["frame"];
@@ -843,6 +915,12 @@ impl Browser {
             let _ = tx.send(ev);
         })
         .await?;
+        let v = cdp.call(None, "Browser.getVersion", json!({})).await?;
+        let default_ua = if options.headless && !launch::has_user_agent_arg(&options.extra_args) {
+            DefaultUserAgent::from_version(&v)
+        } else {
+            None
+        };
         let (version, _) = watch::channel(0);
         let inner = Arc::new(Inner {
             cdp,
@@ -850,6 +928,7 @@ impl Browser {
             version,
             allowed: options.allowed_domains.iter().map(|d| d.trim().to_ascii_lowercase()).filter(|d| !d.is_empty()).collect(),
             download_dir: options.download_dir.clone(),
+            default_ua,
             casting: Mutex::new(HashMap::new()),
             create_lock: tokio::sync::Mutex::new(()),
             creating_scope: Mutex::new(None),
@@ -862,7 +941,6 @@ impl Browser {
                 inner.handle(ev);
             }
         });
-        let v = inner.cdp.call(None, "Browser.getVersion", json!({})).await?;
         // Before any page loads: where downloads go
         let downloads = match &options.download_dir {
             Some(d) => {
@@ -1252,5 +1330,35 @@ mod tests {
         assert_eq!(remote_text(&json!({"type": "string", "value": "hi"})), "hi");
         assert_eq!(remote_text(&json!({"type": "number", "value": 3})), "3");
         assert_eq!(remote_text(&json!({"type": "object", "description": "Error: x"})), "Error: x");
+    }
+
+    #[test]
+    fn default_user_agent_only_triggers_for_headless_token() {
+        let clean = json!({
+            "product": "Chrome/159.0.8154.108",
+            "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+        });
+        assert!(DefaultUserAgent::from_version(&clean).is_none());
+
+        let headless_chrome = json!({
+            "product": "HeadlessChrome/159.0.8154.108",
+            "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36"
+        });
+        let d = DefaultUserAgent::from_version(&headless_chrome).expect("chrome fallback");
+        assert!(!d.user_agent.contains("HeadlessChrome"));
+        assert!(d.user_agent.contains("Chrome/159.0.0.0"));
+        assert_eq!(d.metadata["brands"][0]["brand"], "Google Chrome");
+        assert_eq!(d.metadata["brands"][0]["version"], "159");
+        assert_eq!(d.metadata["fullVersion"], "159.0.8154.108");
+
+        let headless_edge = json!({
+            "product": "Edg/159.0.4402.72",
+            "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
+        });
+        let de = DefaultUserAgent::from_version(&headless_edge).expect("edge fallback");
+        assert!(!de.user_agent.contains("HeadlessChrome"));
+        assert!(de.user_agent.contains("Chrome/159.0.0.0"));
+        assert!(de.user_agent.contains("Edg/159.0.0.0"));
+        assert_eq!(de.metadata["brands"][0]["brand"], "Microsoft Edge");
     }
 }

@@ -476,7 +476,7 @@ impl Browser {
     }
 
     pub(crate) async fn apply_emulation(&self, session: &str, e: &Emulation) -> Result<()> {
-        apply_emulation(self.cdp(), session, e).await
+        apply_emulation(self.cdp(), session, e, self.inner.default_ua.as_ref()).await
     }
 
     /// browser_eval: an expression (or async function body result) in the selected document, as JSON
@@ -554,7 +554,12 @@ pub(crate) fn effective_zoom_metrics(
     Some((w, h, dpr))
 }
 
-pub(crate) async fn apply_emulation(cdp: &crate::cdp::Cdp, session: &str, e: &Emulation) -> Result<()> {
+pub(crate) async fn apply_emulation(
+    cdp: &crate::cdp::Cdp,
+    session: &str,
+    e: &Emulation,
+    default_ua: Option<&crate::browser::DefaultUserAgent>,
+) -> Result<()> {
     let s = Some(session);
     let metrics = effective_zoom_metrics(e.viewport, e.scale, e.zoom);
     if let Some((w, h, dpr)) = metrics {
@@ -572,12 +577,16 @@ pub(crate) async fn apply_emulation(cdp: &crate::cdp::Cdp, session: &str, e: &Em
         Some(ua) => {
             cdp.call(s, "Emulation.setUserAgentOverride", json!({"userAgent": ua})).await?;
         }
-        None if e.reset || e.reset_ua => {
-            // There is no "clear": set the browser's own one back
-            let v = cdp.call(None, "Browser.getVersion", json!({})).await?;
-            let ua = v["userAgent"].as_str().unwrap_or("").replace("HeadlessChrome", "Chrome");
-            cdp.call(s, "Emulation.setUserAgentOverride", json!({"userAgent": ua})).await?;
-        }
+        None if e.reset || e.reset_ua => match default_ua {
+            Some(d) => {
+                cdp.call(s, "Emulation.setUserAgentOverride", d.override_params()).await?;
+            }
+            None => {
+                // Empty userAgent clears the per-session override and restores the browser's
+                // native User-Agent and Sec-CH-UA / navigator.userAgentData client hints
+                cdp.call(s, "Emulation.setUserAgentOverride", json!({"userAgent": ""})).await?;
+            }
+        },
         None => {}
     }
     let mut media = vec![];
