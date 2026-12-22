@@ -1,7 +1,7 @@
 {
   "id": "email",
-  "name": "Email (IMAP / SMTP)",
-  "version": "1.0.0",
+  "name": "Email",
+  "version": "1.1.0",
   "category": "productivity",
   "icon": "email",
   "group": "email",
@@ -9,14 +9,14 @@
   "setup": {
     "recommended": true,
     "authType": "credentials",
-    "summary": "Receive emails over IMAP (IDLE push or interval polling), reply or notify via SMTP, and search or read mailboxes through standard MCP tools.",
+    "summary": "Enter your email address and password to connect automatically (supports Gmail, QQ, 163, iCloud, corporate Microsoft Exchange via EWS/NTLM, and standard IMAP/SMTP).",
     "steps": [
-      "Enable IMAP (and SMTP if you want outbound replies) in your email provider settings (Gmail, Outlook, QQ Mail, 163 Mail, iCloud, Fastmail, or self-hosted).",
-      "Generate an app-specific password or authorization code instead of using your primary account login password.",
-      "Enter your email address, IMAP server host, and app password/authorization code below, plus SMTP server host to allow sending or replying."
+      "Enter your email address and password (use an app password or authorization code for Gmail, QQ, 163, or iCloud; use your domain password for corporate Exchange).",
+      "Click Verify & Connect: Yi Console automatically discovers Exchange EWS or IMAP/SMTP settings for your domain.",
+      "Only open Advanced settings if you need to override the protocol, Exchange EWS URL, login username (such as DOMAIN\\user), IMAP/SMTP hosts, or a custom CA bundle."
     ]
   },
-  "description": "Universal zero-dependency Email connector over IMAP and SMTP: monitors incoming mail with isolated IMAP IDLE/polling, preserves email threads via References/In-Reply-To, sends replies and notifications via SMTP, supports context/media fetching, and exposes a standard Email MCP server.",
+  "description": "Universal zero-dependency Email connector with Foxmail-style automatic discovery: supports standard IMAP/SMTP (with isolated IDLE push) and Microsoft Exchange Server (EWS SOAP over NTLMv2+EPA / Basic), preserves threads, fetches context and attachments, and exposes a standard Email MCP server.",
   "language": "python",
   "capabilities": [
     "inbox",
@@ -33,35 +33,60 @@
     "type": "object",
     "required": [
       "emailAddress",
-      "imapHost",
       "password"
     ],
     "properties": {
       "emailAddress": {
         "type": "string",
         "title": "Email Address",
-        "description": "Account email address used for From headers and as the default IMAP/SMTP login username."
-      },
-      "imapHost": {
-        "type": "string",
-        "title": "IMAP Server Host",
-        "description": "IMAP server hostname (for example, imap.gmail.com or imap.qq.com)."
+        "description": "Your email address. Mail servers (Exchange EWS or IMAP/SMTP) are discovered automatically."
       },
       "password": {
         "type": "string",
         "title": "Password / App Password",
-        "description": "App-specific password or authorization code for IMAP and SMTP authentication.",
+        "description": "Account password (corporate Exchange) or app password / authorization code (Gmail, QQ, 163, iCloud).",
         "x-secret": true
       },
-      "smtpHost": {
+      "protocol": {
         "type": "string",
-        "title": "SMTP Server Host (optional)",
-        "description": "SMTP server hostname for sending or replying to emails. Leave blank for read-only inbox ingestion."
+        "title": "Protocol",
+        "description": "Auto-detect Exchange EWS or IMAP/SMTP, or force a specific protocol.",
+        "enum": [
+          "auto",
+          "imap",
+          "ews"
+        ],
+        "default": "auto",
+        "x-advanced": true
       },
       "username": {
         "type": "string",
         "title": "Login Username",
-        "description": "Optional IMAP/SMTP login username if different from Email Address.",
+        "description": "Optional login username if different from Email Address (for example, DOMAIN\\user for corporate Exchange).",
+        "x-advanced": true
+      },
+      "ewsUrl": {
+        "type": "string",
+        "title": "Exchange EWS URL",
+        "description": "Optional explicit Exchange Web Services endpoint (for example, https://webmail.corp.example.com/EWS/Exchange.asmx). Leave blank for auto-discovery.",
+        "x-advanced": true
+      },
+      "ewsAuth": {
+        "type": "string",
+        "title": "Exchange Auth Mode",
+        "description": "Authentication method for Exchange EWS (auto negotiates NTLMv2 with Basic fallback).",
+        "enum": [
+          "auto",
+          "ntlm",
+          "basic"
+        ],
+        "default": "auto",
+        "x-advanced": true
+      },
+      "imapHost": {
+        "type": "string",
+        "title": "IMAP Server Host",
+        "description": "Optional explicit IMAP server hostname (for example, imap.gmail.com). Leave blank for auto-discovery.",
         "x-advanced": true
       },
       "imapPort": {
@@ -81,6 +106,12 @@
           "none"
         ],
         "default": "ssl",
+        "x-advanced": true
+      },
+      "smtpHost": {
+        "type": "string",
+        "title": "SMTP Server Host",
+        "description": "Optional explicit SMTP server hostname for sending or replying over IMAP/SMTP. Leave blank for auto-discovery (or read-only when IMAP Host is set manually).",
         "x-advanced": true
       },
       "smtpPort": {

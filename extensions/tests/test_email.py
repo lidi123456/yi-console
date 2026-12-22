@@ -181,6 +181,8 @@ class MockImapServer:
         self.password = password
         self.support_idle = support_idle
         self.reject_idle = reject_idle
+        self.support_id = False
+        self.id_commands: List[str] = []
         self.echo_bad_password = False
         self.fetch_chunk_size: Optional[int] = None
         self.truncate_fetch_after: Optional[int] = None
@@ -275,7 +277,12 @@ class MockImapServer:
                 buf = bytearray()
                 try:
                     self.request.settimeout(15.0)
-                    caps = "IMAP4rev1 IDLE" if parent.support_idle else "IMAP4rev1"
+                    cap_list = ["IMAP4rev1"]
+                    if parent.support_idle:
+                        cap_list.append("IDLE")
+                    if parent.support_id:
+                        cap_list.append("ID")
+                    caps = " ".join(cap_list)
                     self._send(f"* OK [CAPABILITY {caps}] Mock IMAP4 ready\r\n")
                     while True:
                         raw_line = self._read_line(buf)
@@ -307,6 +314,10 @@ class MockImapServer:
                                 self._send(f"{tag} NO [AUTHENTICATIONFAILED] Invalid credentials{leaked}\r\n")
                         elif not authed:
                             self._send(f"{tag} BAD Must authenticate first\r\n")
+                        elif cmd == "ID":
+                            with parent.lock:
+                                parent.id_commands.append(rest)
+                            self._send(f'* ID ("name" "MockIMAP" "version" "1.0")\r\n{tag} OK ID completed\r\n')
                         elif cmd == "LIST":
                             with parent.lock:
                                 names = list(parent.folders.keys())
@@ -733,8 +744,8 @@ class TestEmailManifestAndCodeHygiene(unittest.TestCase):
     def test_manifest_schema_and_advanced_fields(self):
         manifest = json.loads((EMAIL_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["id"], "email")
-        self.assertEqual(manifest["name"], "Email (IMAP / SMTP)")
-        self.assertEqual(manifest["version"], "1.0.0")
+        self.assertEqual(manifest["name"], "Email")
+        self.assertEqual(manifest["version"], "1.1.0")
         self.assertEqual(manifest["category"], "productivity")
         self.assertEqual(manifest["icon"], "email")
         self.assertEqual(manifest["group"], "email")
@@ -750,15 +761,21 @@ class TestEmailManifestAndCodeHygiene(unittest.TestCase):
         self.assertEqual(len(manifest["setup"]["steps"]), 3)
 
         schema = manifest["configSchema"]
-        self.assertEqual(schema["required"], ["emailAddress", "imapHost", "password"])
+        self.assertEqual(schema["required"], ["emailAddress", "password"])
         props = schema["properties"]
         self.assertTrue(props["password"].get("x-secret"))
-        self.assertFalse(props["smtpHost"].get("x-advanced", False))
+        self.assertFalse(props["emailAddress"].get("x-advanced", False))
+        self.assertFalse(props["password"].get("x-advanced", False))
 
         expected_advanced = (
+            "protocol",
             "username",
+            "ewsUrl",
+            "ewsAuth",
+            "imapHost",
             "imapPort",
             "imapSecurity",
+            "smtpHost",
             "smtpPort",
             "smtpSecurity",
             "folder",
@@ -784,8 +801,14 @@ class TestEmailManifestAndCodeHygiene(unittest.TestCase):
         for path in (
             EMAIL_DIR / "manifest.json",
             EMAIL_DIR / "main.py",
+            EMAIL_DIR / "ntlm.py",
+            EMAIL_DIR / "ews.py",
+            EMAIL_DIR / "autodiscover.py",
             Path(__file__).resolve(),
+            Path(__file__).resolve().with_name("test_email_ews.py"),
         ):
+            if not path.exists():
+                continue
             text = path.read_text(encoding="utf-8")
             self.assertIsNone(cjk_re.search(text), f"Unexpected CJK character in {path}")
 
@@ -1776,12 +1799,16 @@ class TestEmailConnectorE2E(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     await email_mod.tool_search_emails({"since": "not-a-date"})
 
-                # 3) email_read (uses BODY.PEEK[], does not set \Seen)
+                # 3) email_read (uses BODY.PEEK[], does not set \Seen; accepts both uid and itemId)
                 r_out = await email_mod.tool_read_email({"uid": uid_new})
                 self.assertEqual(r_out["subject"], "Urgent Deployment Notice")
+                self.assertEqual(r_out["itemId"], str(uid_new))
                 self.assertIn("production changelog", r_out["body"])
                 self.assertEqual(len(r_out["attachments"]), 1)
                 self.assertEqual(r_out["attachments"][0]["name"], "changelog.md")
+                r_by_item = await email_mod.tool_read_email({"itemId": str(uid_new)})
+                self.assertEqual(r_by_item["uid"], uid_new)
+                self.assertEqual(r_by_item["subject"], "Urgent Deployment Notice")
                 m_new = self.imap.get_message(uid_new)
                 assert m_new is not None
                 self.assertNotIn(r"\Seen", m_new.flags)
@@ -2168,6 +2195,24 @@ class TestEmailConnectorE2E(unittest.TestCase):
             asyncio.run(_run())
         finally:
             poll_imap.stop()
+
+    def test_netease_rfc2971_imap_id_command_sent_after_login(self):
+        self.imap.support_id = True
+        self.imap.id_commands.clear()
+        self.imap.add_message(
+            build_raw_email(
+                sender="sender@163.com",
+                to="bot@example.com",
+                subject="NetEase ID Test",
+                body_text="Works cleanly with RFC 2971 ID",
+                message_id="<id-test-1@163.com>",
+            )
+        )
+        cfg = self._make_config()
+        code, res = email_mod.check_config_dict(cfg)
+        self.assertEqual(code, 0, res)
+        self.assertGreaterEqual(len(self.imap.id_commands), 1)
+        self.assertIn("YiConsole", self.imap.id_commands[0])
 
 
 if __name__ == "__main__":

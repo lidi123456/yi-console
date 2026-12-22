@@ -1,50 +1,47 @@
-# Universal Email Connector (IMAP / SMTP) (`email`)
+# Universal Email Connector (Auto-Discovery · Exchange EWS / IMAP / SMTP) (`email`)
 
-中文：[通用邮箱连接器（IMAP / SMTP）](README.md)
+中文：[通用邮箱连接器（自动发现 · Exchange EWS / IMAP / SMTP）](README.md)
 
-Zero-dependency Python connector implementing **YCP v1.0** over standard **IMAP + SMTP**, compatible with Gmail, Outlook, QQ Mail, 163 Mail, iCloud, Fastmail, and self-hosted mail servers.
+Zero-dependency Python connector implementing **YCP v1.0** with **Foxmail-style 2-field setup** (just email address and password). Automatically discovers and connects to **popular cloud/standard mail providers (IMAP + SMTP)** and **on-premises Microsoft Exchange Server (EWS SOAP over NTLMv2+EPA / Basic)**.
 
 ## Features
-- **Zero External Dependencies**: Uses only Python 3.10+ standard library modules and the bundled `yi_connector.py` SDK.
-- **Strictly Isolated IMAP Connections**: Background IDLE/polling runs on its own dedicated IMAP connection while MCP tools, `context/read`, and `media/fetch` each open short-lived per-request connections—eliminating deadlocks and protocol interleaving.
-- **IMAP IDLE Push + Polling Fallback**: Uses RFC 2177 `IDLE` when advertised by the server (re-issuing IDLE every 20 minutes and terminating cleanly with `DONE`), falling back seamlessly to interval polling if unsupported or rejected.
-- **First-Start Baseline Protection**: Records current `UIDVALIDITY` and highest `UID` on initial startup so existing inbox history is never flooded into your Bot; resets cleanly if `UIDVALIDITY` changes.
-- **MIME & Thread Correlation**: Decodes RFC 2047 headers across UTF-8, GB18030/GBK, Big5, and Latin-1; prefers `text/plain` with safe HTML stripping (skipping `<script>`/`<style>`); correlates threads via `References` / `In-Reply-To` (`thread.id = "email:<root-id>"`).
-- **Self-Loop & Header-Injection Defense**: Tags outbound messages with `X-Yi-Console-Bot: 1` and tracks generated `Message-ID`s in a bounded LRU persisted in YCP KV (strictly under 32 KiB), preventing reply loops while still allowing the owner to email themselves from a normal mail client (`addressed=True`). Rejects `\r`, `\n`, and `\0` across all outbound headers and strictly validates email addresses.
-- **Preserves Unread State**: Uses `BODY.PEEK[]` by default (`markSeen: false`) so messages are never unexpectedly marked `\Seen`.
-- **Standard MCP Server (`email`) & Resources**: Exposes `email_list_folders`, `email_search`, `email_read`, and `email_send`, plus `context/read` thread history and `media/fetch` attachment downloads (capped at 5.5 MiB raw inline Base64).
+- **Zero External Dependencies**: Uses only Python 3.10+ standard library modules (including pure-Python RFC 1320 MD4, MS-NLMP NTLMv2, RFC 5929 TLS Channel Binding / EPA, and an EWS SOAP client) plus the bundled `yi_connector.py` SDK.
+- **Foxmail-Style Automatic Discovery**: Enter only `emailAddress` + `password`; a two-phase discovery engine handles the rest:
+  - **Phase A (0 Password Attempts)**: Built-in provider presets (QQ / Foxmail / 163 / 126 / Yeah / Gmail / iCloud / Aliyun / Fastmail / Zoho / Yahoo), hardcoded trusted MX allowlist (Tencent Exmail / Alimail / NetEase Enterprise / Feishu / Google Workspace), unauthenticated Exchange EWS & Autodiscover probes (reading NetBIOS domain from NTLM Type 2), Mozilla Autoconfig, and IMAP/SMTP banner probes.
+  - **Phase B (Active Directory Anti-Lockout)**: Shared `AuthBudget` caps failed auth attempts at 2 and never falls back to IMAP after an Exchange 401/403. At runtime, any authentication failure triggers a persistent credential latch (`status="error"`, 0 further mail-server calls) until you update and save credentials.
+- **Native Microsoft Exchange EWS Support**: Supports Exchange 2013 / 2016 / 2019 / SE with NTLMv2 + TLS Extended Protection (`MsvAvChannelBindings`, `MsvAvTargetName`, 16-byte MIC) and HTTP Basic fallback; 1-call baseline watermark (no historical flood), incremental watermark polling, `CreateItem` in strict `types.xsd` element order, AQS/Restriction search, and attachment download.
+- **Strictly Isolated IMAP + NetEase ID Support**: Dedicated background IMAP IDLE/polling connection (RFC 2177 20-min renewal with seamless polling fallback), automatic RFC 2971 `IMAP ID` for NetEase 163/126/yeah.net mailboxes, and short-lived per-request connections for MCP tools, `context/read`, and `media/fetch`.
+- **MIME, Threading, Self-Loop & Security Hygiene**: Decodes RFC 2047 headers across UTF-8, GB18030/GBK, Big5, and Latin-1; correlates threads via `References` / `In-Reply-To` (`thread.id = "email:<root-id>"`); guards against reply loops (`X-Yi-Console-Bot` + `X-Yi-Console-Msg-Id`); rejects CRLF/NUL header injection and XXE; keeps KV state strictly under 32 KiB; preserves unread state (`markSeen: false`).
+- **Standard MCP Server (`email`) & Resources**: Exposes `email_list_folders`, `email_search`, `email_read` (accepting `itemId` or IMAP `uid`), and `email_send`, plus `context/read` thread history and `media/fetch` attachment downloads (capped at 5.5 MiB raw inline Base64).
 
 ## Setup
-1. Enable **IMAP** (and **SMTP** if you want your Bot to send or reply to emails) in your email provider's account settings.
-2. Generate an **app-specific password** or **authorization code** rather than using your main login password:
-   - **Gmail**: Enable 2-Step Verification and create an App Password (IMAP: `imap.gmail.com:993`, SMTP: `smtp.gmail.com:465`).
-   - **QQ Mail**: Settings → Account → Enable POP3/IMAP/SMTP and generate an authorization code (IMAP: `imap.qq.com:993`, SMTP: `smtp.qq.com:465`).
-   - **163 Mail**: Settings → POP3/SMTP/IMAP → Enable service and obtain an authorization password (IMAP: `imap.163.com:993`, SMTP: `smtp.163.com:465`).
-   - **iCloud / Fastmail / Self-Hosted**: Use your provider's app-specific password and IMAP/SMTP host details.
-3. In Yi Console, open **Connectors → Add Connector → Email (IMAP / SMTP)** and fill in:
-   - **Email Address**: Account email address
-   - **IMAP Server Host**: IMAP server hostname
-   - **Password / App Password**: App-specific password or authorization code
-   - **SMTP Server Host** (optional): SMTP server hostname (leave blank for read-only inbox ingestion)
-4. Click **Test connection** (runs `--check-config` to verify IMAP authentication + folder `SELECT` and optional SMTP authentication), then bind the connector to your Bot.
+1. In Yi Console, open **Connectors → Connect App → Email**.
+2. Fill in just two fields:
+   - **Email Address**: Your email address (for example, `alice@corp.example.com`, `user@gmail.com`, `user@qq.com`, or `user@163.com`).
+   - **Password / App Password**: Domain password for corporate Exchange, or an app-specific password / authorization code for Gmail, QQ, 163, or iCloud.
+3. Click **Verify & Connect** (runs `--check-config` to auto-discover and verify credentials), then bind the connector to your Bot.
 
-## Advanced Configuration
-Expand **Advanced** in the setup dialog to customize:
-- `username`: Login username (defaults to `emailAddress`)
-- `imapPort` / `imapSecurity`: IMAP port (default `993`) and transport security (`ssl` / `starttls` / `none`)
-- `smtpPort` / `smtpSecurity`: SMTP port (default `465`) and transport security (`ssl` / `starttls` / `none`)
-- `folder`: Monitored IMAP mailbox folder (default `INBOX`)
+> **Outlook.com / Microsoft 365 Note**: Microsoft retired Basic Auth (password login) for cloud Outlook.com / Microsoft 365 IMAP/SMTP; OAuth2 is required for Microsoft cloud mailboxes. On-premises Microsoft Exchange Server (EWS over NTLMv2 / Basic) works out of the box.
+
+## Advanced Configuration (Optional Overrides)
+Most accounts work without touching Advanced settings. Expand **Advanced** only when you need custom overrides:
+- `protocol`: Protocol mode (`auto`, `ews`, or `imap`)
+- `username`: Login username override (for example, `DOMAIN\user` when AD sAMAccountName differs from the email prefix)
+- `ewsUrl` / `ewsAuth`: Explicit Exchange EWS URL (e.g. `https://webmail.corp.example.com/EWS/Exchange.asmx`) and auth mode (`auto` / `ntlm` / `basic`)
+- `imapHost` / `imapPort` / `imapSecurity`: Explicit IMAP server settings (bypasses auto-discovery)
+- `smtpHost` / `smtpPort` / `smtpSecurity`: Explicit SMTP server settings (leave blank with manual `imapHost` for read-only IMAP)
+- `folder`: Monitored mailbox folder (default `INBOX`; maps to Exchange distinguished `inbox` even on localized servers)
 - `pollIntervalSec`: Polling interval in seconds (default `30`, clamped `10..3600`)
-- `useIdle`: Enable RFC 2177 IMAP IDLE push (default `true`)
-- `markSeen`: Mark ingested emails as `\Seen` (default `false`)
+- `useIdle`: Enable RFC 2177 IMAP IDLE push in IMAP mode (default `true`)
+- `markSeen`: Mark ingested emails as read (default `false`)
 - `defaultRecipient`: Default fallback recipient for proactive `send` / `notify` / `confirm` deliveries
-- `caBundlePath`: Custom PEM CA bundle path for self-signed or private corporate mail servers
+- `caBundlePath`: Custom PEM CA bundle path for private or self-signed corporate mail servers
 - `maxBodyChars`: Maximum extracted body characters per message (default `16000`)
 
 ## Embedded MCP Tools (`email`)
 | Tool | Read-Only | Description |
 | --- | --- | --- |
-| `email_list_folders` | Yes | List available IMAP mailbox folders |
-| `email_search` | Yes | Search emails by query text, sender, subject, unread flag, or date |
-| `email_read` | Yes | Read full decoded email body and attachment list by `uid` (`BODY.PEEK[]`) |
-| `email_send` | No | Send a plain-text email over SMTP with optional `cc` and `reply_to_message_id` |
+| `email_list_folders` | Yes | List available mailbox folders (Exchange EWS or IMAP) |
+| `email_search` | Yes | Search emails by query text, sender, subject, unread flag, or date (returns unified `itemId`) |
+| `email_read` | Yes | Read full decoded email body and attachment list by `itemId` or IMAP `uid` without marking read |
+| `email_send` | No | Send a plain-text email (Exchange EWS or SMTP) with optional `cc` and `reply_to_message_id` |

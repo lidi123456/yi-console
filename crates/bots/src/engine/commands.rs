@@ -1562,7 +1562,7 @@ impl Engine {
             }
         }
 
-        // 2. If command is available, run `<cmd> --check-config` with YCP_CONFIG_JSON (12s timeout).
+        // 2. If command is available, run `<cmd> --check-config` with YCP_CONFIG_JSON (18s timeout).
         // Security: NEVER execute arbitrary `command`/`cwd` supplied in the request body.
         // - For existing connectors, trust ONLY persisted `row.command`/`row.cwd` (or `row.manifest_dir`'s manifest).
         // - For pre-creation tests (no `id`), trust ONLY a locally discovered manifest's `command`/`dir`.
@@ -1615,7 +1615,7 @@ impl Engine {
             if !cwd.is_empty() {
                 cmd.current_dir(&cwd);
             }
-            match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
+            match tokio::time::timeout(std::time::Duration::from_secs(18), cmd.output()).await {
                 Ok(Ok(out)) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1656,7 +1656,7 @@ impl Engine {
                 Err(_) => {
                     return Ok(json!({
                         "ok": false,
-                        "error": "Connection test timed out after 12s",
+                        "error": "Connection test timed out after 18s",
                     }));
                 }
             }

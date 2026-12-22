@@ -1,50 +1,47 @@
-# 通用邮箱连接器（IMAP / SMTP）(`email`)
+# 通用邮箱连接器（自动发现 · Exchange EWS / IMAP / SMTP）(`email`)
 
-English: [Universal Email Connector (IMAP / SMTP)](README.en.md)
+English: [Universal Email Connector (Auto-Discovery · Exchange EWS / IMAP / SMTP)](README.en.md)
 
-零第三方依赖的 Python 连接器，基于 **YCP v1.0** 协议通过标准 **IMAP + SMTP** 接入任意邮箱（Gmail、Outlook、QQ 邮箱、网易 163 邮箱、iCloud、Fastmail 或企业自建邮件服务器）。
+零第三方依赖的 Python 连接器，基于 **YCP v1.0** 协议，提供**类似 Foxmail 的极简两项配置**（只需填写邮箱地址和密码），自动识别并接入**主流公共/企业云邮局（IMAP + SMTP）**以及**企业内网 Microsoft Exchange Server（EWS SOAP + NTLMv2/EPA / Basic）**。
 
 ## 核心特性
-- **零外部依赖**：仅使用 Python 3.10+ 标准库与内置 `yi_connector.py` SDK，开箱即用。
-- **连接严格隔离**：后台 IMAP IDLE / 轮询使用独立专属连接；MCP 工具、`context/read` 与 `media/fetch` 各自使用短生命周期独立连接，彻底避免并发锁死与协议串包。
-- **实时推送与自动降级**：优先使用 RFC 2177 `IMAP IDLE` 实时接收新邮件（每 20 分钟自动续期），服务器不支持或异常时自动无缝降级为定时间隔轮询。
-- **首次启动基线保护**：首次连接时记录邮箱当前 `UIDVALIDITY` 与最大 `UID` 作为基线，绝不会把收件箱历史旧邮件一次性灌入 Bot；`UIDVALIDITY` 变更时自动重置基线。
-- **编码与线程还原**：完整解码 RFC 2047 邮件头（支持 UTF-8、GB18030/GBK、Big5、Latin-1），优先提取 `text/plain` 并在仅含 HTML 时安全清洗标签（自动跳过 `<script>`/`<style>`）；基于 `References` / `In-Reply-To` 自动聚合会话线程（`thread.id = "email:<root-id>"`）。
-- **防自循环与防头注入**：发出的邮件自动附加 `X-Yi-Console-Bot: 1` 并记录 `Message-ID` 至有界 LRU 缓存（KV 总大小严格控制在 32 KiB 以内），防止 Bot 自发自收死循环（同时保留主人通过普通邮件客户端给自己发邮件触发 Bot 的能力）；所有出站邮件头严格校验并拒绝 `\r`/`\n`/`\0` 注入攻击。
-- **不破坏未读状态**：默认 `markSeen: false`，全程使用 `BODY.PEEK[]` 拉取邮件与附件，不会把用户的未读邮件标为已读。
-- **内置标准 MCP 服务 (`email`)**：提供 `email_list_folders`、`email_search`、`email_read`、`email_send` 四个工具，并支持按需拉取历史上下文（`context/read`）与附件下载（`media/fetch`，单附件内联上限 5.5 MiB）。
+- **零外部依赖**：仅使用 Python 3.10+ 标准库（内置纯 Python RFC 1320 MD4、MS-NLMP NTLMv2、RFC 5929 TLS Channel Binding / EPA 与 EWS SOAP 引擎）与内置 `yi_connector.py` SDK，开箱即用。
+- **极简自动发现**：只需输入 `emailAddress` + `password`，两阶段自动探测：
+  - **阶段 A（零认证消耗）**：内置主流服务商预设表（QQ / Foxmail / 163 / 126 / Yeah / Gmail / iCloud / Aliyun / Fastmail / Zoho / Yahoo 等）、受信任云邮局 MX 白名单（腾讯企业邮 / 阿里企业邮 / 网易企业邮 / 飞书邮箱 / Google Workspace 等）、Exchange EWS 与 Autodiscover 无认证探测（同时从 NTLM Type 2 提取 NetBIOS 域名）、Mozilla Autoconfig 与 IMAP/SMTP Banner 探测。
+  - **阶段 B（防 AD 锁号）**：全局共享认证预算（最多 2 次失败尝试），企业 Exchange 401/403 绝不回退试探 IMAP；运行时若密码失效/过期，立即熔断锁存（`status="error"` 并持久化凭证指纹，0 网络重试），修改凭证保存后自动恢复。
+- **原生企业 Exchange 支持（EWS SOAP）**：支持 Exchange 2013 / 2016 / 2019 / SE，完整实现 NTLMv2 + TLS Extended Protection（`MsvAvChannelBindings` / `MsvAvTargetName` / 16 字节 MIC）与 Basic 回退；单次调用完成首启水位基线（不拉全量历史邮件）、增量轮询、`CreateItem` 严格 `types.xsd` 序发信、AQS/Restriction 检索与附件下载。
+- **IMAP 严格隔离与网易 ID 兼容**：后台 IMAP IDLE / 轮询使用独立专属连接（RFC 2177 每 20 分钟自动续期，不支持时自动降级轮询），登录网易 163/126/yeah.net 等邮局时自动发送 RFC 2971 `IMAP ID`；MCP 工具、`context/read` 与 `media/fetch` 各自使用短生命周期独立连接。
+- **编码、线程、自循环与安全防护**：完整解码 RFC 2047 与 UTF-8/GB18030/GBK/Big5/Latin-1；基于 `References`/`In-Reply-To` 聚合会话线程（`thread.id = "email:<root-id>"`）；`X-Yi-Console-Bot` + `X-Yi-Console-Msg-Id` 防自循环；严格防 RFC 5322 Header 注入与 XXE；KV 状态严格控制在 32 KiB 以内；默认不标已读（`markSeen: false`）。
+- **内置标准 MCP 服务 (`email`)**：提供 `email_list_folders`、`email_search`、`email_read`（同时支持 `itemId` 与 `uid`）、`email_send` 四个工具，并支持 `context/read` 与 `media/fetch`（单附件内联上限 5.5 MiB）。
 
 ## 配置步骤
-1. 在你的邮箱服务商后台开启 **IMAP**（如需让 Bot 发送或回复邮件，同时开启 **SMTP**）。
-2. 为 Yi Console 生成专用 **应用专用密码** 或 **客户端授权码**（不要直接填写邮箱主密码）：
-   - **Gmail**：开启两步验证后，在 Google 账号安全设置中生成 App Password（IMAP：`imap.gmail.com:993`，SMTP：`smtp.gmail.com:465`）。
-   - **QQ 邮箱**：设置 → 账号 → POP3/IMAP/SMTP 服务 → 开启并获取授权码（IMAP：`imap.qq.com:993`，SMTP：`smtp.qq.com:465`）。
-   - **网易 163 邮箱**：设置 → POP3/SMTP/IMAP → 开启并获取授权密码（IMAP：`imap.163.com:993`，SMTP：`smtp.163.com:465`）。
-   - **iCloud / Fastmail / 企业邮箱**：使用服务商提供的应用专用密码及对应 IMAP/SMTP 主机与端口。
-3. 在 Yi Console 中打开 **连接器（Connectors）→ 添加连接器 → Email (IMAP / SMTP)**，填写：
-   - **Email Address**：邮箱地址
-   - **IMAP Server Host**：IMAP 服务器域名
-   - **Password / App Password**：应用专用密码或授权码
-   - **SMTP Server Host**（可选）：SMTP 服务器域名（留空则仅接收只读）
-4. 点击 **测试连接**（内部执行 `--check-config` 校验 IMAP 选夹及可选 SMTP 登录），通过后绑定到目标 Bot 即可。
+1. 在 Yi Console 中打开 **连接器（Connectors）→ 连接应用 → 邮件（Email）**。
+2. 只需填写两项：
+   - **Email Address**：你的邮箱地址（例如 `alice@corp.example.com`、`user@qq.com`、`user@163.com`、`user@gmail.com`）。
+   - **Password / App Password**：企业 Exchange 填写域账号密码；QQ / 163 / Gmail / iCloud 等填写服务商后台生成的授权码或应用专用密码。
+3. 点击 **验证并连接**（内部执行 `--check-config` 自动探测并验证凭证），通过后绑定到目标 Bot 即可。
 
-## 高级配置项
-在配置弹窗展开 **高级设置（Advanced）** 可按需调整：
-- `username`：登录用户名（默认与 `emailAddress` 相同）
-- `imapPort` / `imapSecurity`：IMAP 端口（默认 `993`）与加密方式（`ssl` / `starttls` / `none`）
-- `smtpPort` / `smtpSecurity`：SMTP 端口（默认 `465`）与加密方式（`ssl` / `starttls` / `none`）
-- `folder`：监听的邮箱目录（默认 `INBOX`）
+> **Outlook.com / Microsoft 365 云邮局提示**：微软已对公共云 Outlook.com / M365 关闭基础密码认证（IMAP/SMTP Basic Auth），仅支持 OAuth2。企业自建 Exchange Server（支持 EWS + NTLMv2 / Basic）可直接开箱使用。
+
+## 高级配置项（可选覆盖）
+大多数场景无需填写高级设置；仅在自动发现无法覆盖的私有网络或需自定义登录名（如 `CORP\alice`）时展开 **高级设置（Advanced）**：
+- `protocol`：协议选择（`auto` 自动识别 / `ews` 强制 Exchange EWS / `imap` 强制 IMAP+SMTP）
+- `username`：登录用户名（默认自动推导；若域账号名与邮箱前缀不同可填 `DOMAIN\user`）
+- `ewsUrl` / `ewsAuth`：显式指定 Exchange EWS 地址（如 `https://webmail.corp.example.com/EWS/Exchange.asmx`）与认证模式（`auto` / `ntlm` / `basic`）
+- `imapHost` / `imapPort` / `imapSecurity`：显式指定 IMAP 服务器（填写后跳过自动发现）
+- `smtpHost` / `smtpPort` / `smtpSecurity`：显式指定 SMTP 服务器（手动填 `imapHost` 且 `smtpHost` 留空时为只读接收模式）
+- `folder`：监听的邮箱目录（默认 `INBOX`，Exchange 自动映射本地化收件箱）
 - `pollIntervalSec`：轮询间隔秒数（默认 `30`，范围 `10..3600`）
-- `useIdle`：是否启用 IMAP IDLE 实时推送（默认 `true`）
+- `useIdle`：IMAP 模式是否启用 IDLE 实时推送（默认 `true`）
 - `markSeen`：拉取邮件后是否标记为已读（默认 `false`）
 - `defaultRecipient`：主动发送 / 通知 / 确认邮件的默认收件人
-- `caBundlePath`：企业自建邮件服务器的自定义 PEM CA 证书路径
+- `caBundlePath`：企业内网自签名证书的自定义 PEM CA 证书路径
 - `maxBodyChars`：单封邮件正文最大字符数（默认 `16000`）
 
 ## 内置 MCP 工具（`email`）
 | 工具名 | 只读 | 说明 |
 | --- | --- | --- |
-| `email_list_folders` | 是 | 列出当前邮箱账号的所有 IMAP 目录 |
-| `email_search` | 是 | 按关键词、发件人、主题、未读状态、起始日期检索邮件 |
-| `email_read` | 是 | 按 `uid` 读取完整解码正文与附件列表（使用 `BODY.PEEK[]`） |
-| `email_send` | 否 | 通过 SMTP 发送纯文本邮件（支持 `cc` 与 `reply_to_message_id`） |
+| `email_list_folders` | 是 | 列出当前邮箱账号的所有目录（支持 Exchange EWS 与 IMAP） |
+| `email_search` | 是 | 按关键词、发件人、主题、未读状态、起始日期检索邮件（返回统一 `itemId`） |
+| `email_read` | 是 | 按 `itemId`（或 IMAP `uid`）读取完整解码正文与附件列表（不标已读） |
+| `email_send` | 否 | 发送纯文本邮件（Exchange EWS 或 SMTP，支持 `cc` 与 `reply_to_message_id`） |

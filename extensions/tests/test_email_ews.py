@@ -1,0 +1,1637 @@
+#!/usr/bin/env python3
+"""Comprehensive unit and local mock Exchange EWS + NTLMv2 + Auto-Discovery E2E test suite."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import http.server
+import importlib.util
+import json
+import os
+import re
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unittest
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+EMAIL_DIR = ROOT / "connectors" / "email"
+SDK_DIR = ROOT / "sdks" / "python"
+for p in (str(EMAIL_DIR), str(SDK_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import autodiscover  # noqa: E402
+import ews  # noqa: E402
+import ntlm  # noqa: E402
+from yi_connector import OutboxError  # noqa: E402
+
+
+def _load_email_module():
+    if "email_connector_main" in sys.modules:
+        return sys.modules["email_connector_main"]
+    spec = importlib.util.spec_from_file_location("email_connector_main", EMAIL_DIR / "main.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["email_connector_main"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+email_mod = _load_email_module()
+
+SOAP_NS = ews.SOAP_NS
+M_NS = ews.M_NS
+T_NS = ews.T_NS
+NS_MAP = ews.NS_MAP
+
+
+# ---------- Minimal ASN.1 DER Synthetic Cert Helper (RFC 5929 Unit Test) ----------
+
+
+def _der_tlv(tag: int, content: bytes) -> bytes:
+    n = len(content)
+    if n < 0x80:
+        length = bytes([n])
+    elif n < 0x100:
+        length = bytes([0x81, n])
+    else:
+        length = bytes([0x82, (n >> 8) & 0xFF, n & 0xFF])
+    return bytes([tag]) + length + content
+
+
+def _der_oid(oid_str: str) -> bytes:
+    parts = [int(p) for p in oid_str.split(".")]
+    out = bytearray([parts[0] * 40 + parts[1]])
+    for v in parts[2:]:
+        if v == 0:
+            out.append(0)
+            continue
+        segs = []
+        while v:
+            segs.append(v & 0x7F)
+            v >>= 7
+        segs.reverse()
+        for idx, s in enumerate(segs):
+            out.append(s | (0x80 if idx < len(segs) - 1 else 0))
+    return _der_tlv(0x06, bytes(out))
+
+
+def _build_synthetic_cert_der(sig_oid: str, *, pss_hash_oid: Optional[str] = None) -> bytes:
+    tbs = _der_tlv(0x30, b"\x02\x01\x01")
+    if pss_hash_oid:
+        hash_alg = _der_tlv(0x30, _der_oid(pss_hash_oid))
+        ctx0 = _der_tlv(0xA0, hash_alg)
+        params = _der_tlv(0x30, ctx0)
+        sig_alg = _der_tlv(0x30, _der_oid(sig_oid) + params)
+    else:
+        sig_alg = _der_tlv(0x30, _der_oid(sig_oid) + b"\x05\x00")
+    sig_val = _der_tlv(0x03, b"\x00\xde\xad\xbe\xef")
+    return _der_tlv(0x30, tbs + sig_alg + sig_val)
+
+
+# ---------- NTLM Server-Side Cryptographic Verifier Helper ----------
+
+
+def _build_mock_type2(
+    server_challenge: bytes,
+    *,
+    nb_domain: str = "CORP",
+    nb_computer: str = "EXCH01",
+    dns_domain: str = "corp.example.com",
+    dns_computer: str = "exch01.corp.example.com",
+    timestamp_bytes: Optional[bytes] = None,
+) -> bytes:
+    ts = timestamp_bytes or struct.pack("<Q", 134100000000000000)
+    av_pairs = [
+        (ntlm.AV_NB_DOMAIN_NAME, nb_domain.encode("utf-16-le")),
+        (ntlm.AV_NB_COMPUTER_NAME, nb_computer.encode("utf-16-le")),
+        (ntlm.AV_DNS_DOMAIN_NAME, dns_domain.encode("utf-16-le")),
+        (ntlm.AV_DNS_COMPUTER_NAME, dns_computer.encode("utf-16-le")),
+        (ntlm.AV_TIMESTAMP, ts),
+    ]
+    target_info = ntlm.encode_av_pairs(av_pairs)
+    target_name = nb_domain.encode("utf-16-le")
+    flags = (
+        ntlm.NTLMSSP_NEGOTIATE_UNICODE
+        | ntlm.NTLMSSP_NEGOTIATE_NTLM
+        | ntlm.NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY
+        | ntlm.NTLMSSP_NEGOTIATE_TARGET_INFO
+        | ntlm.NTLMSSP_NEGOTIATE_VERSION
+        | ntlm.NTLMSSP_NEGOTIATE_128
+        | ntlm.NTLMSSP_NEGOTIATE_56
+    )
+    tname_off = 56
+    ti_off = tname_off + len(target_name)
+    header = (
+        ntlm.NTLMSSP_SIGNATURE
+        + struct.pack("<I", 2)
+        + struct.pack("<HHI", len(target_name), len(target_name), tname_off)
+        + struct.pack("<I", flags)
+        + server_challenge
+        + (b"\x00" * 8)
+        + struct.pack("<HHI", len(target_info), len(target_info), ti_off)
+        + ntlm.NTLMSSP_VERSION_BYTES
+    )
+    return header + target_name + target_info
+
+
+def _verify_type3_ntlmv2(
+    type1_raw: bytes,
+    type2_raw: bytes,
+    type3_raw: bytes,
+    *,
+    accepted_users: Dict[str, str],
+    expected_spn_host: Optional[str] = None,
+    expected_cb_hash: Optional[bytes] = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Independently verify client NTLMv2 Type 3 NTProofStr, LMv2 zeros, AV_PAIRs, and 16-byte MIC."""
+    if len(type3_raw) < 88 or type3_raw[:8] != ntlm.NTLMSSP_SIGNATURE:
+        return False, "invalid type3 header", {}
+    if struct.unpack_from("<I", type3_raw, 8)[0] != 3:
+        return False, "not type3", {}
+    lm_len, _, lm_off = struct.unpack_from("<HHI", type3_raw, 12)
+    nt_len, _, nt_off = struct.unpack_from("<HHI", type3_raw, 20)
+    dom_len, _, dom_off = struct.unpack_from("<HHI", type3_raw, 28)
+    user_len, _, user_off = struct.unpack_from("<HHI", type3_raw, 36)
+    neg_flags = struct.unpack_from("<I", type3_raw, 60)[0]
+    mic = type3_raw[72:88]
+
+    lm_resp = type3_raw[lm_off : lm_off + lm_len]
+    nt_resp = type3_raw[nt_off : nt_off + nt_len]
+    dom = type3_raw[dom_off : dom_off + dom_len].decode("utf-16-le")
+    user = type3_raw[user_off : user_off + user_len].decode("utf-16-le")
+
+    full_identity = f"{dom}\\{user}" if dom else user
+    password = accepted_users.get(full_identity)
+    if password is None:
+        return False, f"unknown user {full_identity!r}", {"user": full_identity}
+
+    if len(nt_resp) < 16 + 28:
+        return False, "short nt_response", {"user": full_identity}
+    nt_proof = nt_resp[:16]
+    temp = nt_resp[16:]
+    server_challenge = type2_raw[24:32]
+
+    # Check AV_PAIRs inside temp (after 28-byte fixed NTLMv2 client challenge header).
+    av_raw = temp[28:-4]
+    av_pairs = dict(ntlm.parse_av_pairs(av_raw))
+    if ntlm.AV_FLAGS not in av_pairs:
+        return False, "missing MsvAvFlags", {"user": full_identity}
+    av_flags_val = struct.unpack("<I", av_pairs[ntlm.AV_FLAGS])[0]
+    if not (av_flags_val & ntlm.AV_FLAG_MIC_PRESENT):
+        return False, "MsvAvFlags MIC bit not set", {"user": full_identity}
+    if expected_spn_host is not None:
+        got_spn = av_pairs.get(ntlm.AV_TARGET_NAME, b"").decode("utf-16-le", errors="replace")
+        if got_spn.lower() != f"http/{expected_spn_host}".lower():
+            return False, f"SPN mismatch: {got_spn!r}", {"user": full_identity}
+    if expected_cb_hash is not None:
+        if av_pairs.get(ntlm.AV_CHANNEL_BINDINGS) != expected_cb_hash:
+            return False, "channel binding hash mismatch", {"user": full_identity}
+
+    # Verify LMv2 is 24 zero bytes when Type 2 had MsvAvTimestamp.
+    if lm_resp != (b"\x00" * 24):
+        return False, "expected 24-zero LMv2 when server timestamp present", {"user": full_identity}
+
+    # Verify NTProofStr & SessionBaseKey & 16-byte MIC.
+    nt_hash = ntlm.md4_digest(password.encode("utf-16-le"))
+    resp_key_nt = hmac.new(nt_hash, (user.upper() + dom).encode("utf-16-le"), hashlib.md5).digest()
+    expected_proof = hmac.new(resp_key_nt, server_challenge + temp, hashlib.md5).digest()
+    if not hmac.compare_digest(nt_proof, expected_proof):
+        return False, "NTProofStr mismatch", {"user": full_identity}
+
+    session_base_key = hmac.new(resp_key_nt, nt_proof, hashlib.md5).digest()
+    type3_zero_mic = type3_raw[:72] + (b"\x00" * 16) + type3_raw[88:]
+    expected_mic = hmac.new(session_base_key, type1_raw + type2_raw + type3_zero_mic, hashlib.md5).digest()
+    if not hmac.compare_digest(mic, expected_mic):
+        return False, "MIC verification failed", {"user": full_identity}
+
+    return True, "ok", {
+        "user": full_identity,
+        "flags": neg_flags,
+        "av_pairs": av_pairs,
+        "mic": mic,
+    }
+
+
+# ---------- In-Process Loopback Mock Exchange EWS HTTP/1.1 Server ----------
+
+
+@dataclass
+class MockEwsMessage:
+    item_id: str
+    change_key: str = "CK-1"
+    folder: str = "inbox"
+    subject: str = "Test Subject"
+    body: str = "Hello from Exchange"
+    body_type: str = "Text"
+    from_name: str = "Alice"
+    from_addr: str = "alice@corp.example.com"
+    to_addrs: List[str] = field(default_factory=lambda: ["bot@corp.example.com"])
+    cc_addrs: List[str] = field(default_factory=list)
+    received_at: str = "2026-12-22T02:00:00Z"
+    message_id: str = "<ews-1@corp.example.com>"
+    in_reply_to: str = ""
+    references: str = ""
+    conversation_id: str = "CONV-1"
+    importance: str = "Normal"
+    is_read: bool = False
+    headers: Dict[str, str] = field(default_factory=dict)
+    attachments: List[Dict[str, Any]] = field(default_factory=list)
+
+
+class MockExchangeServer:
+    """HTTP/1.1 keep-alive Exchange EWS + Autodiscover mock server with real NTLMv2 + Basic auth."""
+
+    def __init__(
+        self,
+        *,
+        accepted_users: Optional[Dict[str, str]] = None,
+        allow_ntlm: bool = True,
+        allow_basic: bool = True,
+        nb_domain: str = "CORP",
+        dns_domain: str = "corp.example.com",
+    ) -> None:
+        self.accepted_users: Dict[str, str] = dict(
+            accepted_users
+            or {
+                "bot@corp.example.com": "CorpPass!2026",
+                "CORP\\bot": "CorpPass!2026",
+            }
+        )
+        self.allow_ntlm = allow_ntlm
+        self.allow_basic = allow_basic
+        self.nb_domain = nb_domain
+        self.dns_domain = dns_domain
+        self.lock = threading.Lock()
+        self.messages: List[MockEwsMessage] = []
+        self.attachments_by_id: Dict[str, Dict[str, Any]] = {}
+        self.sent_create_items: List[Dict[str, Any]] = []
+        self.soap_ops: List[str] = []
+        self.failed_auth_attempts: int = 0
+        self.total_requests: int = 0
+        self.reject_aqs: bool = False
+        self.aqs_reject_code: str = "ErrorUnsupportedQueryFilter"
+        self.get_item_error_code: Optional[str] = None
+        self.last_aqs_query: str = ""
+        self.return_xxe: bool = False
+        self.oversized_body_size: int = 0
+        self.custom_folders: Dict[str, str] = {
+            "inbox": "Inbox-Localized",
+            "F-CUSTOM-1": "Project Alerts",
+        }
+        self._server: Optional[socketserver.ThreadingTCPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self.port: int = 0
+
+    @property
+    def ews_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/EWS/Exchange.asmx"
+
+    def add_message(self, msg: MockEwsMessage) -> None:
+        with self.lock:
+            self.messages.append(msg)
+            for att in msg.attachments:
+                self.attachments_by_id[att["id"]] = att
+
+    def start(self) -> None:
+        parent = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _send_bytes(self, status: int, body: bytes, headers: Optional[Dict[str, str]] = None) -> None:
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Date", "Tue, 22 Dec 2026 02:30:00 GMT")
+                self.send_header("Connection", "keep-alive")
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+                self.wfile.flush()
+
+            def _send_401(self, challenge_b64: Optional[str] = None) -> None:
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "keep-alive")
+                if challenge_b64:
+                    self.send_header("WWW-Authenticate", f"NTLM {challenge_b64}")
+                else:
+                    if parent.allow_ntlm:
+                        self.send_header("WWW-Authenticate", "Negotiate")
+                        self.send_header("WWW-Authenticate", "NTLM")
+                    if parent.allow_basic:
+                        self.send_header("WWW-Authenticate", 'Basic realm="Exchange"')
+                self.end_headers()
+                self.wfile.flush()
+
+            def _authenticate(self) -> Optional[str]:
+                with parent.lock:
+                    parent.total_requests += 1
+                auth_hdr = self.headers.get("Authorization") or ""
+                if getattr(self, "_ntlm_authed_user", None) and not auth_hdr:
+                    return self._ntlm_authed_user  # type: ignore[attr-defined]
+
+                if not auth_hdr:
+                    self._send_401()
+                    return None
+
+                if auth_hdr.startswith("Basic "):
+                    if not parent.allow_basic:
+                        with parent.lock:
+                            parent.failed_auth_attempts += 1
+                        self._send_401()
+                        return None
+                    try:
+                        decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8")
+                        user, pwd = decoded.split(":", 1)
+                    except Exception:
+                        with parent.lock:
+                            parent.failed_auth_attempts += 1
+                        self._send_401()
+                        return None
+                    with parent.lock:
+                        ok = parent.accepted_users.get(user) == pwd
+                        if not ok:
+                            parent.failed_auth_attempts += 1
+                    if not ok:
+                        self._send_401()
+                        return None
+                    return user
+
+                if auth_hdr.startswith("NTLM "):
+                    if not parent.allow_ntlm:
+                        self._send_401()
+                        return None
+                    token = base64.b64decode(auth_hdr[5:].strip())
+                    if len(token) < 12 or token[:8] != ntlm.NTLMSSP_SIGNATURE:
+                        self._send_401()
+                        return None
+                    mtype = struct.unpack_from("<I", token, 8)[0]
+                    if mtype == 1:
+                        chal = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+                        t2 = _build_mock_type2(
+                            chal,
+                            nb_domain=parent.nb_domain,
+                            dns_domain=parent.dns_domain,
+                        )
+                        self._ntlm_t1 = token  # type: ignore[attr-defined]
+                        self._ntlm_t2 = t2  # type: ignore[attr-defined]
+                        self._send_401(base64.b64encode(t2).decode("ascii"))
+                        return None
+                    if mtype == 3:
+                        t1 = getattr(self, "_ntlm_t1", b"")
+                        t2 = getattr(self, "_ntlm_t2", b"")
+                        with parent.lock:
+                            users_copy = dict(parent.accepted_users)
+                        ok, _reason, info = _verify_type3_ntlmv2(
+                            t1,
+                            t2,
+                            token,
+                            accepted_users=users_copy,
+                            expected_spn_host="127.0.0.1",
+                        )
+                        if not ok:
+                            with parent.lock:
+                                parent.failed_auth_attempts += 1
+                            self._send_401()
+                            return None
+                        self._ntlm_authed_user = info["user"]  # type: ignore[attr-defined]
+                        return info["user"]
+
+                self._send_401()
+                return None
+
+            def do_GET(self) -> None:
+                clen = int(self.headers.get("Content-Length") or "0")
+                if clen > 0:
+                    self.rfile.read(clen)
+                user = self._authenticate()
+                if user is None:
+                    return
+                self._send_bytes(200, b"OK", {"Content-Type": "text/plain"})
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(clen) if clen > 0 else b""
+                user = self._authenticate()
+                if user is None:
+                    return
+                if parent.return_xxe:
+                    xxe = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><foo>&xxe;</foo>'
+                    self._send_bytes(200, xxe, {"Content-Type": "text/xml; charset=utf-8"})
+                    return
+                if parent.oversized_body_size > 0:
+                    self._send_bytes(200, b"A" * parent.oversized_body_size, {"Content-Type": "text/xml; charset=utf-8"})
+                    return
+                resp_xml = self._handle_soap(body)
+                self._send_bytes(200, resp_xml.encode("utf-8"), {"Content-Type": "text/xml; charset=utf-8"})
+
+            def _wrap_soap(self, inner: str) -> str:
+                return (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    f'<s:Envelope xmlns:s="{SOAP_NS}" xmlns:m="{M_NS}" xmlns:t="{T_NS}">'
+                    f"<s:Body>{inner}</s:Body></s:Envelope>"
+                )
+
+            def _render_msg_xml(self, m: MockEwsMessage, *, include_body: bool = True) -> str:
+                to_xml = "".join(
+                    f"<t:Mailbox><t:EmailAddress>{ews.sanitize_xml_text(a)}</t:EmailAddress></t:Mailbox>"
+                    for a in m.to_addrs
+                )
+                cc_xml = "".join(
+                    f"<t:Mailbox><t:EmailAddress>{ews.sanitize_xml_text(a)}</t:EmailAddress></t:Mailbox>"
+                    for a in m.cc_addrs
+                )
+                hdr_xml = "".join(
+                    f'<t:InternetMessageHeader HeaderName="{ews.sanitize_xml_attr(k)}">{ews.sanitize_xml_text(v)}</t:InternetMessageHeader>'
+                    for k, v in m.headers.items()
+                )
+                att_xml = ""
+                if m.attachments:
+                    att_items = "".join(
+                        "<t:FileAttachment>"
+                        f'<t:AttachmentId Id="{ews.sanitize_xml_attr(a["id"])}"/>'
+                        f"<t:Name>{ews.sanitize_xml_text(a['name'])}</t:Name>"
+                        f"<t:ContentType>{ews.sanitize_xml_text(a['mimeType'])}</t:ContentType>"
+                        f"<t:Size>{len(a['data'])}</t:Size>"
+                        "</t:FileAttachment>"
+                        for a in m.attachments
+                    )
+                    att_xml = f"<t:Attachments>{att_items}</t:Attachments>"
+                body_part = (
+                    f'<t:Body BodyType="{ews.sanitize_xml_attr(m.body_type)}">{ews.sanitize_xml_text(m.body)}</t:Body>'
+                    if include_body
+                    else ""
+                )
+                return (
+                    "<t:Message>"
+                    f'<t:ItemId Id="{ews.sanitize_xml_attr(m.item_id)}" ChangeKey="{ews.sanitize_xml_attr(m.change_key)}"/>'
+                    f"<t:Subject>{ews.sanitize_xml_text(m.subject)}</t:Subject>"
+                    f"{body_part}"
+                    f"<t:DateTimeReceived>{ews.sanitize_xml_text(m.received_at)}</t:DateTimeReceived>"
+                    f"<t:Importance>{ews.sanitize_xml_text(m.importance)}</t:Importance>"
+                    f'<t:ConversationId Id="{ews.sanitize_xml_attr(m.conversation_id)}"/>'
+                    f"{att_xml}"
+                    f"<t:InternetMessageHeaders>{hdr_xml}</t:InternetMessageHeaders>"
+                    "<t:From><t:Mailbox>"
+                    f"<t:Name>{ews.sanitize_xml_text(m.from_name)}</t:Name>"
+                    f"<t:EmailAddress>{ews.sanitize_xml_text(m.from_addr)}</t:EmailAddress>"
+                    "</t:Mailbox></t:From>"
+                    f"<t:ToRecipients>{to_xml}</t:ToRecipients>"
+                    + (f"<t:CcRecipients>{cc_xml}</t:CcRecipients>" if cc_xml else "")
+                    + f"<t:InternetMessageId>{ews.sanitize_xml_text(m.message_id)}</t:InternetMessageId>"
+                    + (f"<t:InReplyTo>{ews.sanitize_xml_text(m.in_reply_to)}</t:InReplyTo>" if m.in_reply_to else "")
+                    + (f"<t:References>{ews.sanitize_xml_text(m.references)}</t:References>" if m.references else "")
+                    + f"<t:IsRead>{'true' if m.is_read else 'false'}</t:IsRead>"
+                    + "</t:Message>"
+                )
+
+            def _handle_soap(self, raw_body: bytes) -> str:
+                root = ET.fromstring(raw_body)
+                body_el = root.find("s:Body", NS_MAP)
+                assert body_el is not None
+                op_el = list(body_el)[0]
+                op = op_el.tag.rsplit("}", 1)[-1]
+                with parent.lock:
+                    parent.soap_ops.append(op)
+
+                if op == "GetFolder":
+                    with parent.lock:
+                        cnt = len(parent.messages)
+                    return self._wrap_soap(
+                        "<m:GetFolderResponse><m:ResponseMessages>"
+                        '<m:GetFolderResponseMessage ResponseClass="Success">'
+                        "<m:ResponseCode>NoError</m:ResponseCode>"
+                        "<m:Folders><t:Folder>"
+                        '<t:FolderId Id="F-INBOX"/>'
+                        "<t:DisplayName>Inbox-Localized</t:DisplayName>"
+                        f"<t:TotalCount>{cnt}</t:TotalCount><t:UnreadCount>{cnt}</t:UnreadCount>"
+                        "</t:Folder></m:Folders>"
+                        "</m:GetFolderResponseMessage>"
+                        "</m:ResponseMessages></m:GetFolderResponse>"
+                    )
+
+                if op == "FindFolder":
+                    folders_xml = "".join(
+                        "<t:Folder>"
+                        f'<t:FolderId Id="{ews.sanitize_xml_attr(fid)}"/>'
+                        f"<t:DisplayName>{ews.sanitize_xml_text(name)}</t:DisplayName>"
+                        "</t:Folder>"
+                        for fid, name in parent.custom_folders.items()
+                    )
+                    return self._wrap_soap(
+                        "<m:FindFolderResponse><m:ResponseMessages>"
+                        '<m:FindFolderResponseMessage ResponseClass="Success">'
+                        "<m:ResponseCode>NoError</m:ResponseCode>"
+                        f'<m:RootFolder IncludesLastItemInRange="true"><t:Folders>{folders_xml}</t:Folders></m:RootFolder>'
+                        "</m:FindFolderResponseMessage>"
+                        "</m:ResponseMessages></m:FindFolderResponse>"
+                    )
+
+                if op == "FindItem":
+                    # Mirror real Exchange Server: reject recipient collection & body/attachment fields in FindItem.
+                    forbidden_find_props = {
+                        "message:ToRecipients",
+                        "message:CcRecipients",
+                        "message:BccRecipients",
+                        "item:Body",
+                        "item:Attachments",
+                    }
+                    for furi in op_el.findall(".//t:FieldURI", NS_MAP):
+                        fname = furi.attrib.get("FieldURI", "")
+                        if fname in forbidden_find_props:
+                            return self._wrap_soap(
+                                "<m:FindItemResponse><m:ResponseMessages>"
+                                '<m:FindItemResponseMessage ResponseClass="Error">'
+                                "<m:ResponseCode>ErrorInvalidPropertyRequest</m:ResponseCode>"
+                                f"<m:MessageText>Property {fname} not allowed in FindItem</m:MessageText>"
+                                "</m:FindItemResponseMessage>"
+                                "</m:ResponseMessages></m:FindItemResponse>"
+                            )
+
+                    qs_el = op_el.find("m:QueryString", NS_MAP)
+                    if qs_el is not None:
+                        with parent.lock:
+                            parent.last_aqs_query = (qs_el.text or "").strip()
+                        if parent.reject_aqs:
+                            return self._wrap_soap(
+                                "<m:FindItemResponse><m:ResponseMessages>"
+                                '<m:FindItemResponseMessage ResponseClass="Error">'
+                                f"<m:ResponseCode>{ews.sanitize_xml_text(parent.aqs_reject_code)}</m:ResponseCode>"
+                                "<m:MessageText>AQS disabled</m:MessageText>"
+                                "</m:FindItemResponseMessage>"
+                                "</m:ResponseMessages></m:FindItemResponse>"
+                            )
+
+                    view = op_el.find("m:IndexedPageItemView", NS_MAP)
+                    max_ret = int(view.attrib.get("MaxEntriesReturned", "50")) if view is not None else 50
+                    offset = int(view.attrib.get("Offset", "0")) if view is not None else 0
+                    order_el = op_el.find(".//t:FieldOrder", NS_MAP)
+                    desc = (order_el.attrib.get("Order", "Ascending") == "Descending") if order_el is not None else False
+
+                    with parent.lock:
+                        items = list(parent.messages)
+
+                    # Apply Restriction or QueryString filtering.
+                    restr = op_el.find("m:Restriction", NS_MAP)
+                    if restr is not None:
+                        gte = restr.find(".//t:IsGreaterThanOrEqualTo", NS_MAP)
+                        if gte is not None:
+                            const_el = gte.find(".//t:Constant", NS_MAP)
+                            if const_el is not None:
+                                since_dt = ews.parse_ews_datetime(const_el.attrib.get("Value", ""))
+                                if since_dt is not None:
+                                    items = [
+                                        m for m in items
+                                        if (ews.parse_ews_datetime(m.received_at) or since_dt) >= since_dt
+                                    ]
+                        eq = restr.find(".//t:IsEqualTo", NS_MAP)
+                        if eq is not None:
+                            const_el = eq.find(".//t:Constant", NS_MAP)
+                            if const_el is not None and const_el.attrib.get("Value") == "false":
+                                items = [m for m in items if not m.is_read]
+                        cont = restr.find(".//t:Contains", NS_MAP)
+                        if cont is not None:
+                            const_el = cont.find(".//t:Constant", NS_MAP)
+                            if const_el is not None:
+                                needle = (const_el.attrib.get("Value") or "").lower()
+                                items = [m for m in items if needle in m.subject.lower()]
+                    elif qs_el is not None and qs_el.text:
+                        qs_low = qs_el.text.lower()
+                        if "isread:false" in qs_low:
+                            items = [m for m in items if not m.is_read]
+                        m_recv = re.search(r"received:>=(\d{4}-\d{2}-\d{2})", qs_low)
+                        if m_recv:
+                            since_iso = f"{m_recv.group(1)}T00:00:00Z"
+                            since_dt = ews.parse_ews_datetime(since_iso)
+                            if since_dt is not None:
+                                items = [
+                                    m for m in items
+                                    if (ews.parse_ews_datetime(m.received_at) or since_dt) >= since_dt
+                                ]
+                        m_subj = re.search(r'subject:"([^"]+)"', qs_low)
+                        if m_subj:
+                            items = [m for m in items if m_subj.group(1) in m.subject.lower()]
+                        m_from = re.search(r'from:"([^"]+)"', qs_low)
+                        if m_from:
+                            items = [m for m in items if m_from.group(1) in f"{m.from_name} {m.from_addr}".lower()]
+
+                    items.sort(key=lambda m: (m.received_at, m.item_id), reverse=desc)
+                    total = len(items)
+                    sliced = items[offset : offset + max_ret]
+                    includes_last = "true" if (offset + max_ret) >= len(items) else "false"
+                    items_xml = "".join(self._render_msg_xml(m, include_body=False) for m in sliced)
+                    return self._wrap_soap(
+                        "<m:FindItemResponse><m:ResponseMessages>"
+                        '<m:FindItemResponseMessage ResponseClass="Success">'
+                        "<m:ResponseCode>NoError</m:ResponseCode>"
+                        f'<m:RootFolder TotalItemsInView="{total}" IncludesLastItemInRange="{includes_last}">'
+                        f"<t:Items>{items_xml}</t:Items>"
+                        "</m:RootFolder>"
+                        "</m:FindItemResponseMessage>"
+                        "</m:ResponseMessages></m:FindItemResponse>"
+                    )
+
+                if op == "GetItem":
+                    req_ids = [el.attrib.get("Id", "") for el in op_el.findall(".//t:ItemId", NS_MAP)]
+                    with parent.lock:
+                        by_id = {m.item_id: m for m in parent.messages}
+                        forced_err = parent.get_item_error_code
+                    resp_msgs: List[str] = []
+                    for iid in req_ids:
+                        if forced_err:
+                            resp_msgs.append(
+                                '<m:GetItemResponseMessage ResponseClass="Error">'
+                                f"<m:ResponseCode>{ews.sanitize_xml_text(forced_err)}</m:ResponseCode>"
+                                f"<m:MessageText>Forced {forced_err}</m:MessageText>"
+                                "</m:GetItemResponseMessage>"
+                            )
+                            continue
+                        m = by_id.get(iid)
+                        if m is None:
+                            resp_msgs.append(
+                                '<m:GetItemResponseMessage ResponseClass="Error">'
+                                "<m:ResponseCode>ErrorItemNotFound</m:ResponseCode>"
+                                "</m:GetItemResponseMessage>"
+                            )
+                        else:
+                            resp_msgs.append(
+                                '<m:GetItemResponseMessage ResponseClass="Success">'
+                                "<m:ResponseCode>NoError</m:ResponseCode>"
+                                f"<m:Items>{self._render_msg_xml(m, include_body=True)}</m:Items>"
+                                "</m:GetItemResponseMessage>"
+                            )
+                    return self._wrap_soap(
+                        f"<m:GetItemResponse><m:ResponseMessages>{''.join(resp_msgs)}</m:ResponseMessages></m:GetItemResponse>"
+                    )
+
+                if op == "UpdateItem":
+                    req_ids = [el.attrib.get("Id", "") for el in op_el.findall(".//t:ItemId", NS_MAP)]
+                    with parent.lock:
+                        for m in parent.messages:
+                            if m.item_id in req_ids:
+                                m.is_read = True
+                    return self._wrap_soap(
+                        "<m:UpdateItemResponse><m:ResponseMessages>"
+                        '<m:UpdateItemResponseMessage ResponseClass="Success">'
+                        "<m:ResponseCode>NoError</m:ResponseCode>"
+                        "</m:UpdateItemResponseMessage>"
+                        "</m:ResponseMessages></m:UpdateItemResponse>"
+                    )
+
+                if op == "CreateItem":
+                    msg_el = op_el.find(".//t:Message", NS_MAP)
+                    assert msg_el is not None
+                    child_tags = [c.tag.rsplit("}", 1)[-1] for c in list(msg_el)]
+                    # Strict types.xsd order verification!
+                    xsd_rank = {
+                        "Subject": 1,
+                        "Body": 2,
+                        "InReplyTo": 3,
+                        "ExtendedProperty": 4,
+                        "ToRecipients": 5,
+                        "CcRecipients": 6,
+                        "References": 7,
+                    }
+                    ranks = [xsd_rank[t] for t in child_tags if t in xsd_rank]
+                    if ranks != sorted(ranks):
+                        return self._wrap_soap(
+                            "<m:CreateItemResponse><m:ResponseMessages>"
+                            '<m:CreateItemResponseMessage ResponseClass="Error">'
+                            "<m:ResponseCode>ErrorSchemaValidation</m:ResponseCode>"
+                            f"<m:MessageText>Out-of-order types.xsd elements: {child_tags}</m:MessageText>"
+                            "</m:CreateItemResponseMessage>"
+                            "</m:ResponseMessages></m:CreateItemResponse>"
+                        )
+                    subj = ews._t_text(msg_el, "t:Subject")
+                    body_txt = ews._t_text(msg_el, "t:Body")
+                    in_reply_to = ews._t_text(msg_el, "t:InReplyTo")
+                    refs = ews._t_text(msg_el, "t:References")
+                    to_list = [e.text.strip() for e in msg_el.findall("t:ToRecipients/t:Mailbox/t:EmailAddress", NS_MAP) if e.text]
+                    cc_list = [e.text.strip() for e in msg_el.findall("t:CcRecipients/t:Mailbox/t:EmailAddress", NS_MAP) if e.text]
+                    ext_props: Dict[str, str] = {}
+                    for ep in msg_el.findall("t:ExtendedProperty", NS_MAP):
+                        furi = ep.find("t:ExtendedFieldURI", NS_MAP)
+                        if furi is not None:
+                            ext_props[furi.attrib.get("PropertyName", "")] = ews._t_text(ep, "t:Value")
+                    with parent.lock:
+                        parent.sent_create_items.append({
+                            "child_tags": child_tags,
+                            "subject": subj,
+                            "body": body_txt,
+                            "in_reply_to": in_reply_to,
+                            "references": refs,
+                            "to": to_list,
+                            "cc": cc_list,
+                            "ext_props": ext_props,
+                        })
+                    return self._wrap_soap(
+                        "<m:CreateItemResponse><m:ResponseMessages>"
+                        '<m:CreateItemResponseMessage ResponseClass="Success">'
+                        "<m:ResponseCode>NoError</m:ResponseCode>"
+                        "</m:CreateItemResponseMessage>"
+                        "</m:ResponseMessages></m:CreateItemResponse>"
+                    )
+
+                if op == "GetAttachment":
+                    aid_el = op_el.find(".//t:AttachmentId", NS_MAP)
+                    aid = aid_el.attrib.get("Id", "") if aid_el is not None else ""
+                    with parent.lock:
+                        att = parent.attachments_by_id.get(aid)
+                    if att is None:
+                        return self._wrap_soap(
+                            "<m:GetAttachmentResponse><m:ResponseMessages>"
+                            '<m:GetAttachmentResponseMessage ResponseClass="Error">'
+                            "<m:ResponseCode>ErrorItemNotFound</m:ResponseCode>"
+                            "</m:GetAttachmentResponseMessage>"
+                            "</m:ResponseMessages></m:GetAttachmentResponse>"
+                        )
+                    b64 = base64.b64encode(att["data"]).decode("ascii")
+                    return self._wrap_soap(
+                        "<m:GetAttachmentResponse><m:ResponseMessages>"
+                        '<m:GetAttachmentResponseMessage ResponseClass="Success">'
+                        "<m:ResponseCode>NoError</m:ResponseCode>"
+                        "<m:Attachments><t:FileAttachment>"
+                        f'<t:AttachmentId Id="{ews.sanitize_xml_attr(aid)}"/>'
+                        f"<t:Name>{ews.sanitize_xml_text(att['name'])}</t:Name>"
+                        f"<t:ContentType>{ews.sanitize_xml_text(att['mimeType'])}</t:ContentType>"
+                        f"<t:Content>{b64}</t:Content>"
+                        "</t:FileAttachment></m:Attachments>"
+                        "</m:GetAttachmentResponseMessage>"
+                        "</m:ResponseMessages></m:GetAttachmentResponse>"
+                    )
+
+                return self._wrap_soap(
+                    f"<m:{op}Response><m:ResponseMessages>"
+                    '<m:ResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorInvalidOperation</m:ResponseCode></m:ResponseMessage>'
+                    f"</m:{op}Response>"
+                )
+
+        class _Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._server = _Server(("127.0.0.1", 0), _Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+
+# ---------- Unit Tests: MD4, RFC 5929 EPA, NTLMv2, Auto-Discovery, SSRF, XXE ----------
+
+
+class TestNtlmCryptoAndAutoDiscovery(unittest.TestCase):
+    def test_rfc1320_md4_official_vectors(self):
+        vectors = [
+            (b"", "31d6cfe0d16ae931b73c59d7e0c089c0"),
+            (b"a", "bde52cb31de33e46245e05fbdbd6fb24"),
+            (b"abc", "a448017aaf21d8525fc10ae87aa6729d"),
+            (b"message digest", "d9130a8164549fe818874806e1c7014b"),
+            (b"abcdefghijklmnopqrstuvwxyz", "d79e1c308aa5bbcdeea8ed63df412da9"),
+            (b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "043f8582f241db351ce627e153e7f0e4"),
+        ]
+        for data, expected_hex in vectors:
+            self.assertEqual(ntlm.md4_digest(data).hex(), expected_hex)
+
+    def test_rfc5929_tls_channel_binding_hash_across_cert_oids(self):
+        # SHA-1 cert -> RFC 5929 maps to sha256
+        cert_sha1 = _build_synthetic_cert_der("1.2.840.113549.1.1.5")
+        self.assertEqual(ntlm._cert_signature_hash_name(cert_sha1), "sha256")
+        # SHA-384 RSA -> sha384
+        cert_sha384 = _build_synthetic_cert_der("1.2.840.113549.1.1.12")
+        self.assertEqual(ntlm._cert_signature_hash_name(cert_sha384), "sha384")
+        # SHA-512 ECDSA -> sha512
+        cert_sha512 = _build_synthetic_cert_der("1.2.840.10045.4.3.4")
+        self.assertEqual(ntlm._cert_signature_hash_name(cert_sha512), "sha512")
+        # RSASSA-PSS with SHA-384 -> sha384
+        cert_pss384 = _build_synthetic_cert_der("1.2.840.113549.1.1.10", pss_hash_oid="2.16.840.1.101.3.4.2.2")
+        self.assertEqual(ntlm._cert_signature_hash_name(cert_pss384), "sha384")
+
+        # Verify exact gss_channel_bindings_struct MD5 digest
+        expected_app_data = b"tls-server-end-point:" + hashlib.sha384(cert_sha384).digest()
+        expected_cb = hashlib.md5(struct.pack("<IIIII", 0, 0, 0, 0, len(expected_app_data)) + expected_app_data).digest()
+        self.assertEqual(ntlm.compute_channel_binding_hash(cert_sha384), expected_cb)
+
+    def test_ntlmv2_type1_type2_type3_with_epa_spn_and_mic(self):
+        t1 = ntlm.build_type1_message()
+        self.assertEqual(t1[:8], ntlm.NTLMSSP_SIGNATURE)
+        t1_flags = struct.unpack_from("<I", t1, 12)[0]
+        self.assertEqual(t1_flags & 0x40000000, 0, "KEY_EXCH must be omitted so no RC4 is needed")
+
+        t2_raw = _build_mock_type2(b"\x01\x23\x45\x67\x89\xab\xcd\xef", nb_domain="CORP", dns_domain="corp.example.com")
+        chal = ntlm.parse_type2_message(t2_raw)
+        self.assertEqual(chal.nb_domain, "CORP")
+        self.assertEqual(chal.dns_domain, "corp.example.com")
+        self.assertIsNotNone(chal.timestamp_bytes)
+
+        cert_der = _build_synthetic_cert_der("1.2.840.113549.1.1.11")  # sha256WithRSAEncryption
+        expected_cb = ntlm.compute_channel_binding_hash(cert_der)
+
+        t3 = ntlm.build_type3_message(
+            t1,
+            chal,
+            "CORP\\alice",
+            "SecretPass#99",
+            target_hostname="webmail.corp.example.com",
+            peer_cert_der=cert_der,
+            client_challenge=b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11",
+        )
+        ok, reason, _info = _verify_type3_ntlmv2(
+            t1,
+            t2_raw,
+            t3,
+            accepted_users={"CORP\\alice": "SecretPass#99"},
+            expected_spn_host="webmail.corp.example.com",
+            expected_cb_hash=expected_cb,
+        )
+        self.assertTrue(ok, reason)
+
+        # Wrong password MUST fail NTProofStr verification
+        ok_bad, _reason_bad, _ = _verify_type3_ntlmv2(
+            t1, t2_raw, t3, accepted_users={"CORP\\alice": "WrongPass"}
+        )
+        self.assertFalse(ok_bad)
+
+    def test_presets_mx_allowlist_ssrf_and_xml_security(self):
+        # Built-in presets
+        p_qq = autodiscover.lookup_provider_preset("user@foxmail.com")
+        self.assertIsNotNone(p_qq)
+        assert p_qq is not None
+        self.assertEqual(p_qq.imap_host, "imap.qq.com")
+
+        p_163 = autodiscover.lookup_provider_preset("user@163.com")
+        assert p_163 is not None
+        self.assertTrue(p_163.needs_imap_id)
+
+        p_icloud = autodiscover.lookup_provider_preset("user@icloud.com")
+        assert p_icloud is not None
+        self.assertEqual((p_icloud.smtp_port, p_icloud.smtp_security), (587, "starttls"))
+
+        p_outlook = autodiscover.lookup_provider_preset("user@outlook.com")
+        assert p_outlook is not None
+        self.assertTrue(p_outlook.oauth_only_hint)
+        self.assertIn("OAuth2", p_outlook.auth_hint)
+
+        # MX allowlist
+        self.assertEqual(autodiscover.match_mx_allowlist(["mxbiz1.qq.com"]).imap_host, "imap.exmail.qq.com")  # type: ignore[union-attr]
+        self.assertEqual(autodiscover.match_mx_allowlist(["mx1.mxhichina.com"]).imap_host, "imap.qiye.aliyun.com")  # type: ignore[union-attr]
+        self.assertEqual(autodiscover.match_mx_allowlist(["mx.feishu.cn"]).imap_host, "imap.feishu.cn")  # type: ignore[union-attr]
+        self.assertIsNone(autodiscover.match_mx_allowlist(["mail.unknown-corp.example"]))
+
+        # SSRF validator: blocks loopback/metadata/link-local/multicast; allows RFC 1918 intranet IPs
+        for blocked in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "169.254.169.254", "fe80::1", "0.0.0.0", "224.0.0.1"):
+            self.assertTrue(autodiscover.is_blocked_discovered_ip(blocked), f"{blocked} must be blocked")
+        for allowed in ("10.10.1.5", "172.16.8.9", "192.168.1.25", "93.184.216.34"):
+            self.assertFalse(autodiscover.is_blocked_discovered_ip(allowed), f"{allowed} must be allowed")
+
+        self.assertEqual(
+            autodiscover.validate_discovered_https_url("https://10.20.30.40/EWS/Exchange.asmx", check_dns=False),
+            "https://10.20.30.40/EWS/Exchange.asmx",
+        )
+        for bad_url in (
+            "http://webmail.corp.example.com/EWS/Exchange.asmx",
+            "https://127.0.0.1/EWS/Exchange.asmx",
+            "https://169.254.169.254/latest/meta-data",
+            "https://user:pass@webmail.corp.example.com/EWS/Exchange.asmx",
+            "https://webmail.corp.example.com/EWS/Exchange.asmx?q=1",
+        ):
+            with self.assertRaises(ValueError):
+                autodiscover.validate_discovered_https_url(bad_url, check_dns=False)
+
+        # Autodiscover XML: prefers EXPR over EXCH, rejects XXE
+        ad_xml = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">'
+            b'<Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">'
+            b"<Account><Protocol><Type>EXCH</Type><EwsUrl>https://internal.corp.example.com/EWS/Exchange.asmx</EwsUrl></Protocol>"
+            b"<Protocol><Type>EXPR</Type><EwsUrl>https://webmail.corp.example.com/EWS/Exchange.asmx</EwsUrl></Protocol></Account>"
+            b"</Response></Autodiscover>"
+        )
+        parsed_ad = autodiscover.parse_autodiscover_xml(ad_xml, check_dns=False)
+        self.assertEqual(parsed_ad["ewsUrl"], "https://webmail.corp.example.com/EWS/Exchange.asmx")
+
+        xxe_xml = b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><Autodiscover/>'
+        with self.assertRaises(ValueError):
+            autodiscover.parse_autodiscover_xml(xxe_xml, check_dns=False)
+
+        # Autoconfig XML: refuses plaintext socketType=plain
+        ac_xml = (
+            b'<?xml version="1.0"?><clientConfig version="1.1"><emailProvider id="corp.example.com">'
+            b'<incomingServer type="imap"><hostname>imap.corp.example.com</hostname><port>993</port><socketType>SSL</socketType></incomingServer>'
+            b'<outgoingServer type="smtp"><hostname>smtp.corp.example.com</hostname><port>587</port><socketType>STARTTLS</socketType></outgoingServer>'
+            b"</emailProvider></clientConfig>"
+        )
+        parsed_ac = autodiscover.parse_autoconfig_xml(ac_xml, check_dns=False)
+        self.assertEqual(parsed_ac["imap"]["host"], "imap.corp.example.com")
+        self.assertEqual(parsed_ac["smtp"]["port"], 587)
+        self.assertEqual(parsed_ac["smtp"]["security"], "starttls")
+
+        ac_plain = (
+            b'<?xml version="1.0"?><clientConfig version="1.1"><emailProvider id="corp.example.com">'
+            b'<incomingServer type="imap"><hostname>imap.corp.example.com</hostname><port>143</port><socketType>plain</socketType></incomingServer>'
+            b"</emailProvider></clientConfig>"
+        )
+        self.assertEqual(autodiscover.parse_autoconfig_xml(ac_plain, check_dns=False), {})
+
+    def test_two_field_config_schema_defaults_trap_and_contradictions(self):
+        # 1) 2-field config with ConnectAppModal schemaDefaults pre-filled does NOT treat blank hosts as explicit
+        cfg = email_mod.EmailConfig.from_dict({
+            "emailAddress": "alice@icloud.com",
+            "password": "app-password",
+            "protocol": "auto",
+            "imapPort": 993,
+            "imapSecurity": "ssl",
+            "smtpPort": 465,
+            "smtpSecurity": "ssl",
+        })
+        self.assertFalse(cfg.explicit_imap_host)
+        self.assertFalse(cfg.explicit_smtp_host)
+        self.assertFalse(cfg.is_explicit_mode)
+
+        # Auto-resolve (verify_live=False) uses iCloud preset 587/starttls instead of schemaDefaults 465/ssl!
+        ep = email_mod.discover_and_resolve_endpoint(cfg, verify_live=False)
+        self.assertEqual(ep.protocol, "imap")
+        self.assertEqual(ep.imap_host, "imap.mail.me.com")
+        self.assertEqual(ep.smtp_host, "smtp.mail.me.com")
+        self.assertEqual(ep.smtp_port, 587)
+        self.assertEqual(ep.smtp_security, "starttls")
+
+        # 2) Contradictory configs MUST be rejected
+        with self.assertRaises(ValueError):
+            email_mod.EmailConfig.from_dict({
+                "emailAddress": "alice@corp.example.com",
+                "password": "secret",
+                "protocol": "imap",
+                "ewsUrl": "https://webmail.corp.example.com/EWS/Exchange.asmx",
+            })
+        with self.assertRaises(ValueError):
+            email_mod.EmailConfig.from_dict({
+                "emailAddress": "alice@corp.example.com",
+                "password": "secret",
+                "protocol": "ews",
+                "imapHost": "imap.corp.example.com",
+            })
+        with self.assertRaises(ValueError):
+            email_mod.EmailConfig.from_dict({
+                "emailAddress": "alice@corp.example.com",
+                "password": "secret",
+                "ewsUrl": "http://webmail.corp.example.com/EWS/Exchange.asmx",
+            })
+
+        # 3) Candidate username ordering with Windows USERDOMAIN match
+        cands_win = autodiscover.build_candidate_usernames(
+            "alice@corp.example.com",
+            nb_domain="CORP",
+            dns_domain="corp.example.com",
+            protocol="ews",
+            os_userdomain="CORP",
+            os_username="alice",
+        )
+        self.assertEqual(cands_win, ["CORP\\alice", "alice@corp.example.com"])
+
+        cands_generic = autodiscover.build_candidate_usernames(
+            "alice@corp.example.com",
+            nb_domain="CORP",
+            dns_domain="corp.example.com",
+            protocol="ews",
+            os_userdomain="",
+            os_username="",
+        )
+        self.assertEqual(cands_generic, ["alice@corp.example.com", "CORP\\alice"])
+
+
+# ---------- Full Local Mock Exchange EWS E2E Suite ----------
+
+
+class TestExchangeEwsE2E(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ews_srv = MockExchangeServer()
+        self.ews_srv.start()
+        self.kv_store: Dict[str, str] = {}
+        self.pushed_events: List[Dict[str, Any]] = []
+        self.reported_statuses: List[Tuple[str, str]] = []
+        self._orig_config = dict(email_mod.conn.config)
+        email_mod.state_store.reset_for_tests()
+        self._set_config()
+
+    def tearDown(self) -> None:
+        email_mod.conn.config = self._orig_config
+        email_mod.state_store.reset_for_tests()
+        self.ews_srv.stop()
+
+    def _make_config(self, **overrides: Any) -> Dict[str, Any]:
+        cfg: Dict[str, Any] = {
+            "emailAddress": "bot@corp.example.com",
+            "password": "CorpPass!2026",
+            "protocol": "ews",
+            "ewsUrl": self.ews_srv.ews_url,
+            "ewsAuth": "auto",
+            "folder": "INBOX",
+            "pollIntervalSec": 10,
+            "markSeen": False,
+            "defaultRecipient": "owner@corp.example.com",
+        }
+        cfg.update(overrides)
+        return cfg
+
+    def _set_config(self, **overrides: Any) -> Dict[str, Any]:
+        cfg = self._make_config(**overrides)
+        email_mod.conn.config = cfg
+        return cfg
+
+    def _patch_ycp(self):
+        async def fake_kv_get(key: str) -> Optional[str]:
+            return self.kv_store.get(key)
+
+        async def fake_kv_set(key: str, val: Optional[str]) -> None:
+            if val is None:
+                self.kv_store.pop(key, None)
+            else:
+                self.kv_store[key] = val
+
+        async def fake_push_event(**kwargs: Any) -> Dict[str, Any]:
+            self.pushed_events.append(kwargs)
+            return {"results": [{"status": "accepted"}]}
+
+        async def fake_report_status(state: str, detail: str = "") -> None:
+            self.reported_statuses.append((state, detail))
+
+        return (
+            patch.object(email_mod.conn, "kv_get", new=AsyncMock(side_effect=fake_kv_get)),
+            patch.object(email_mod.conn, "kv_set", new=AsyncMock(side_effect=fake_kv_set)),
+            patch.object(email_mod.conn, "push_event", new=AsyncMock(side_effect=fake_push_event)),
+            patch.object(email_mod.conn, "report_status", new=AsyncMock(side_effect=fake_report_status)),
+        )
+
+    def test_check_config_ntlmv2_domain_fallback_basic_and_ad_lockout_budget(self):
+        # 1) Direct & subprocess --check-config with NTLMv2 succeeds
+        cfg = self._make_config()
+        code, res = email_mod.check_config_dict(cfg)
+        self.assertEqual(code, 0, res)
+        self.assertTrue(res["ok"])
+        self.assertIn("Exchange EWS", res["detail"])
+
+        env = dict(os.environ)
+        env["YCP_CONFIG_JSON"] = json.dumps(cfg)
+        proc = subprocess.run(
+            [sys.executable, str(EMAIL_DIR / "main.py"), "--check-config"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(json.loads(proc.stdout.strip())["ok"])
+
+        # 2) Server requiring CORP\bot (rejecting UPN): learns CORP from unauthenticated Type 2 and succeeds on attempt 2!
+        self.ews_srv.accepted_users = {"CORP\\bot": "CorpPass!2026"}
+        self.ews_srv.failed_auth_attempts = 0
+        code_dom, res_dom = email_mod.check_config_dict(self._make_config())
+        self.assertEqual(code_dom, 0, res_dom)
+        self.assertIn("CORP\\bot", res_dom["detail"])
+        self.assertLessEqual(self.ews_srv.failed_auth_attempts, 1)
+
+        # 3) Wrong password: MUST cap failed_auth_attempts <= 2 (AD anti-lockout!) and NEVER leak password
+        self.ews_srv.failed_auth_attempts = 0
+        wrong_pwd = "WrongAdPassword!999"
+        code_bad, res_bad = email_mod.check_config_dict(self._make_config(password=wrong_pwd))
+        self.assertEqual(code_bad, 1)
+        self.assertFalse(res_bad["ok"])
+        self.assertLessEqual(self.ews_srv.failed_auth_attempts, 2)
+        self.assertNotIn(wrong_pwd, json.dumps(res_bad))
+        self.assertIn("DOMAIN\\user", res_bad["error"])
+
+        # 4) Basic-only Exchange server falls back cleanly when ewsAuth="auto"
+        self.ews_srv.allow_ntlm = False
+        self.ews_srv.allow_basic = True
+        self.ews_srv.accepted_users = {"bot@corp.example.com": "CorpPass!2026"}
+        code_basic, res_basic = email_mod.check_config_dict(self._make_config())
+        self.assertEqual(code_basic, 0, res_basic)
+
+    def test_autodiscover_ews_direct_skips_pox_and_never_falls_back_to_imap_on_401(self):
+        # Mock Phase A returning BOTH a direct EWS candidate AND an IMAP candidate
+        fake_chal = ntlm.parse_type2_message(_build_mock_type2(b"\x00" * 8, nb_domain="CORP"))
+        fake_phase_a = autodiscover.PhaseAResult(
+            ews_candidates=[
+                autodiscover.EwsCandidate(ews_url=self.ews_srv.ews_url, schemes=["ntlm"], challenge=fake_chal)
+            ],
+            autodiscover_candidates=[
+                autodiscover.AutodiscoverCandidate(url="https://autodiscover.corp.example.com/autodiscover/autodiscover.xml")
+            ],
+            imap_candidates=[
+                autodiscover.ImapCandidate(host="imap.corp.example.com", port=993, security="ssl")
+            ],
+        )
+        two_field_cfg = {"emailAddress": "bot@corp.example.com", "password": "CorpPass!2026"}
+
+        with patch.object(email_mod, "phase_a_discover_unauthenticated", return_value=fake_phase_a), \
+             patch.object(email_mod, "fetch_autodiscover_ews_url") as mock_ad, \
+             patch.object(email_mod, "open_imap_connection") as mock_imap:
+            code, res = email_mod.check_config_dict(two_field_cfg)
+            self.assertEqual(code, 0, res)
+            self.assertIn("source=ews-direct", res["detail"])
+            mock_ad.assert_not_called()
+            mock_imap.assert_not_called()
+
+            # Wrong password on EWS -> MUST NOT fall back to IMAP or POX Autodiscover!
+            self.ews_srv.failed_auth_attempts = 0
+            code_bad, res_bad = email_mod.check_config_dict({"emailAddress": "bot@corp.example.com", "password": "WrongPassword!"})
+            self.assertEqual(code_bad, 1)
+            self.assertFalse(res_bad["ok"])
+            self.assertLessEqual(self.ews_srv.failed_auth_attempts, 2)
+            mock_imap.assert_not_called()
+            mock_ad.assert_not_called()
+
+    def test_ews_baseline_incremental_poll_html_self_loop_mark_read_and_dedupe(self):
+        # Historical emails present BEFORE baseline -> must NOT be pushed!
+        self.ews_srv.add_message(
+            MockEwsMessage(
+                item_id="HIST-1",
+                subject="Old Email 1",
+                received_at="2026-12-21T10:00:00Z",
+                message_id="<hist-1@corp.example.com>",
+            )
+        )
+        self.ews_srv.add_message(
+            MockEwsMessage(
+                item_id="HIST-2",
+                subject="Old Email 2",
+                received_at="2026-12-22T01:00:00Z",
+                message_id="<hist-2@corp.example.com>",
+            )
+        )
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                cfg = email_mod.load_active_config()
+                poller = email_mod.EwsPoller(email_mod.conn, email_mod.state_store)
+
+                # 1-call baseline
+                self.ews_srv.soap_ops.clear()
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(self.pushed_events, [])
+                self.assertEqual(self.ews_srv.soap_ops, ["FindItem"])
+                self.assertEqual(email_mod.state_store.ews_watermark_dt, "2026-12-22T01:00:00Z")
+
+                # Add 4 new messages: HTML reply, attachment mail, bot echo (skipped), owner self-email (allowed)
+                att_bytes = b"exchange-attachment-payload-bytes"
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="NEW-1",
+                        subject="Re: Q4 Roadmap",
+                        body="<html><style>p{color:red}</style><script>bad()</script><body><p>Looks <b>great</b>!</p></body></html>",
+                        body_type="HTML",
+                        from_name="Alice Wang",
+                        from_addr="alice@corp.example.com",
+                        to_addrs=["bot@corp.example.com"],
+                        received_at="2026-12-22T01:05:00Z",
+                        message_id="<reply-1@corp.example.com>",
+                        in_reply_to="<root-q4@corp.example.com>",
+                        references="<root-q4@corp.example.com>",
+                        importance="High",
+                        attachments=[{"id": "ATT-100", "name": "plan.txt", "mimeType": "text/plain", "data": att_bytes}],
+                    )
+                )
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="NEW-BOT-ECHO",
+                        subject="Bot Sent Copy",
+                        body="Echoed",
+                        from_addr="bot@corp.example.com",
+                        to_addrs=["alice@corp.example.com"],
+                        received_at="2026-12-22T01:06:00Z",
+                        message_id="<bot-echo@corp.example.com>",
+                        headers={"X-Yi-Console-Bot": "1", "X-Yi-Console-Msg-Id": "<yi-bot-1@corp.example.com>"},
+                    )
+                )
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="NEW-OWNER-SELF",
+                        subject="Self Note",
+                        body="Check builds please",
+                        from_addr="bot@corp.example.com",
+                        to_addrs=["bot@corp.example.com"],
+                        received_at="2026-12-22T01:07:00Z",
+                        message_id="<self-note@corp.example.com>",
+                    )
+                )
+
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(len(self.pushed_events), 2)
+                by_id = {e["event_id"]: e for e in self.pushed_events}
+                self.assertIn("<reply-1@corp.example.com>", by_id)
+                self.assertIn("<self-note@corp.example.com>", by_id)
+                self.assertNotIn("<bot-echo@corp.example.com>", by_id)
+
+                ev1 = by_id["<reply-1@corp.example.com>"]
+                self.assertEqual(ev1["thread_id"], "email:root-q4@corp.example.com")
+                self.assertEqual(ev1["priority"], "high")
+                self.assertIn("Looks great!", ev1["text"])
+                self.assertNotIn("color:red", ev1["text"])
+                self.assertNotIn("bad()", ev1["text"])
+                self.assertEqual(ev1["attachments"][0]["fetchRef"], "ews:ATT-100")
+
+                ev_self = by_id["<self-note@corp.example.com>"]
+                self.assertTrue(ev_self["addressed"])
+
+                # Unread preserved when markSeen=False
+                m1 = [m for m in self.ews_srv.messages if m.item_id == "NEW-1"][0]
+                self.assertFalse(m1.is_read)
+
+                # Polling again with same 2s overlap window MUST NOT duplicate events!
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(len(self.pushed_events), 2)
+
+                # markSeen=True marks newly ingested message as read via UpdateItem
+                self._set_config(markSeen=True)
+                cfg_seen = email_mod.load_active_config()
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="NEW-MARK-READ",
+                        subject="Mark Read",
+                        body="Read me",
+                        received_at="2026-12-22T01:08:00Z",
+                        message_id="<mark-read@corp.example.com>",
+                    )
+                )
+                await poller.sync_once_isolated(cfg_seen)
+                m_read = [m for m in self.ews_srv.messages if m.item_id == "NEW-MARK-READ"][0]
+                self.assertTrue(m_read.is_read)
+
+        asyncio.run(_run())
+
+    def test_ews_outbox_mcp_tools_context_media_and_xxe_rejection(self):
+        att_data = b"PDF-binary-content-123"
+        oversize = b"X" * (email_mod.MAX_INLINE_MEDIA_BYTES + 2048)
+        self.ews_srv.add_message(
+            MockEwsMessage(
+                item_id="ITEM-A",
+                subject="Quarterly Review",
+                body="Please review attached deck.",
+                from_name="Alice",
+                from_addr="alice@corp.example.com",
+                received_at="2026-12-22T02:00:00Z",
+                message_id="<qr-1@corp.example.com>",
+                attachments=[
+                    {"id": "ATT-SMALL", "name": "deck.pdf", "mimeType": "application/pdf", "data": att_data},
+                    {"id": "ATT-BIG", "name": "huge.zip", "mimeType": "application/zip", "data": oversize},
+                ],
+            )
+        )
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                # 1) email_list_folders
+                fl = await email_mod.tool_list_folders({})
+                names = [f["name"] for f in fl["folders"]]
+                self.assertIn("Project Alerts", names)
+                self.assertIn("INBOX", names)
+
+                # 2) email_search (AQS path verifies standard isread:false & received:>=YYYY-MM-DD syntax)
+                sr_aqs = await email_mod.tool_search_emails({"subject": "Quarterly", "unseen": True, "since": "2026-12-01"})
+                self.assertEqual([m["itemId"] for m in sr_aqs["messages"]], ["ITEM-A"])
+                self.assertIn("isread:false", self.ews_srv.last_aqs_query)
+                self.assertIn("received:>=2026-12-01", self.ews_srv.last_aqs_query)
+
+                # 3) email_search (Restriction fallback on ErrorUnsupportedQueryFilter and ErrorContentIndexingNotEnabled)
+                for err_code in ("ErrorUnsupportedQueryFilter", "ErrorContentIndexingNotEnabled"):
+                    self.ews_srv.reject_aqs = True
+                    self.ews_srv.aqs_reject_code = err_code
+                    sr_fb = await email_mod.tool_search_emails({"from": "alice", "subject": "Quarterly", "unseen": True})
+                    self.assertEqual([m["itemId"] for m in sr_fb["messages"]], ["ITEM-A"])
+                self.ews_srv.reject_aqs = False
+
+                # 4) email_read by itemId
+                rd = await email_mod.tool_read_email({"itemId": "ITEM-A"})
+                self.assertEqual(rd["subject"], "Quarterly Review")
+                self.assertIn("attached deck", rd["body"])
+                self.assertEqual(rd["attachments"][0]["fetchRef"], "ews:ATT-SMALL")
+
+                # 5) media/fetch (valid + oversize cap)
+                med = await email_mod.handle_media({"fetchRef": "ews:ATT-SMALL"})
+                self.assertEqual(base64.b64decode(med["dataBase64"]), att_data)
+                self.assertEqual(med["fileName"], "deck.pdf")
+                with self.assertRaises(ews.EwsError):
+                    await email_mod.handle_media({"fetchRef": "ews:ATT-BIG"})
+
+                # 6) context/read from cached ewsItemIds
+                email_mod.state_store.load_from_json(None)
+                email_mod.state_store.record_thread(
+                    thread_id="email:qr-1@corp.example.com",
+                    root_id="<qr-1@corp.example.com>",
+                    message_id="<qr-1@corp.example.com>",
+                    references=["<qr-1@corp.example.com>"],
+                    subject="Quarterly Review",
+                    reply_to="alice@corp.example.com",
+                    ews_item_id="ITEM-A",
+                    folder="INBOX",
+                )
+                ctx = await email_mod.handle_context({"threadId": "email:qr-1@corp.example.com", "limit": 10})
+                self.assertEqual(len(ctx["messages"]), 1)
+                self.assertIn("attached deck", ctx["messages"][0]["text"])
+
+                # 7) outbox reply & email_send via EWS CreateItem (verifies strict types.xsd order!)
+                mid = await email_mod.handle_outbox({
+                    "action": "reply",
+                    "bot": {"id": "bot1", "name": "OpsBot"},
+                    "target": {"threadId": "email:qr-1@corp.example.com", "channelId": "alice@corp.example.com"},
+                    "payload": {"text": "Reviewed, looks great!", "meta": {"cc": "bob@corp.example.com"}},
+                })
+                self.assertIsNotNone(mid)
+                self.assertEqual(len(self.ews_srv.sent_create_items), 1)
+                sent = self.ews_srv.sent_create_items[0]
+                self.assertEqual(
+                    sent["child_tags"],
+                    ["Subject", "Body", "InReplyTo", "ExtendedProperty", "ExtendedProperty", "ToRecipients", "CcRecipients", "References"],
+                )
+                self.assertEqual(sent["subject"], "Re: Quarterly Review")
+                self.assertEqual(sent["in_reply_to"], "<qr-1@corp.example.com>")
+                self.assertEqual(sent["ext_props"]["X-Yi-Console-Bot"], "1")
+                self.assertEqual(sent["ext_props"]["X-Yi-Console-Msg-Id"], mid)
+
+                # Header injection rejected with permanent OutboxError
+                with self.assertRaises(OutboxError) as ctx_inj:
+                    await email_mod.handle_outbox({
+                        "action": "send",
+                        "target": {"channelId": "alice@corp.example.com\r\nBcc: evil@attacker.com"},
+                        "payload": {"text": "nope"},
+                    })
+                self.assertEqual(ctx_inj.exception.disposition, "permanent")
+
+                # email_send MCP tool works over EWS
+                send_res = await email_mod.tool_send_email({
+                    "to": "alice@corp.example.com",
+                    "subject": "Status Update",
+                    "body": "All services green.",
+                })
+                self.assertTrue(send_res["sent"])
+                self.assertEqual(len(self.ews_srv.sent_create_items), 2)
+
+                # 8) XXE in EWS XML response MUST be rejected immediately
+                self.ews_srv.return_xxe = True
+                with self.assertRaises(ews.EwsError) as ctx_xxe:
+                    await email_mod.tool_list_folders({})
+                self.assertIn("DOCTYPE", str(ctx_xxe.exception))
+                self.ews_srv.return_xxe = False
+
+        asyncio.run(_run())
+
+    def test_runtime_ad_lockout_auth_latch_persists_and_recovers_on_password_change(self):
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                # 1) Configure wrong password and start unified MailRuntimePoller
+                self._set_config(password="ExpiredPassword!1", username="CORP\\bot")
+                self.ews_srv.total_requests = 0
+                poller = email_mod.MailRuntimePoller(email_mod.conn, email_mod.state_store, poll_interval_override_sec=0.05)
+                task = poller.start()
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not any(st == "error" for st, _ in self.reported_statuses):
+                        await asyncio.sleep(0.05)
+                    self.assertTrue(any(st == "error" for st, _ in self.reported_statuses))
+                    # Poller stays alive (does NOT exit/crash-loop) while latched!
+                    await asyncio.sleep(0.2)
+                    self.assertFalse(task.done(), "Poller must stay alive while auth-latched to prevent respawn loops")
+
+                    # Persisted latch KV must NOT contain plaintext password!
+                    latch_raw = self.kv_store.get(email_mod.KV_AUTH_LATCH_KEY, "")
+                    self.assertTrue(latch_raw)
+                    self.assertNotIn("ExpiredPassword!1", latch_raw)
+
+                    reqs_after_latch = self.ews_srv.total_requests
+
+                    # Subsequent MCP / outbox / context calls MUST fail fast with ZERO network requests!
+                    with self.assertRaises(email_mod.EmailAuthError):
+                        await email_mod.tool_list_folders({})
+                    with self.assertRaises(OutboxError) as ctx_out:
+                        await email_mod.handle_outbox({
+                            "action": "send",
+                            "target": {"channelId": "alice@corp.example.com"},
+                            "payload": {"text": "test"},
+                        })
+                    self.assertEqual(ctx_out.exception.disposition, "permanent")
+                    self.assertEqual(self.ews_srv.total_requests, reqs_after_latch, "Latched runtime must make 0 mail-server calls")
+                finally:
+                    poller.stop()
+                    await asyncio.wait_for(task, timeout=5.0)
+
+                # 2) Simulated restart with same invalid password: loads KV latch -> 0 mail-server requests!
+                email_mod.auth_latch.reset_for_tests()
+                reqs_before_restart = self.ews_srv.total_requests
+                with self.assertRaises(email_mod.EmailAuthError):
+                    await email_mod.tool_list_folders({})
+                self.assertEqual(self.ews_srv.total_requests, reqs_before_restart)
+
+                # 3) User updates password -> credential fingerprint changes -> latch clears and resumes!
+                self._set_config(password="CorpPass!2026", username="CORP\\bot")
+                email_mod.auth_latch.reset_for_tests()
+                fl = await email_mod.tool_list_folders({})
+                self.assertGreaterEqual(len(fl["folders"]), 1)
+                self.assertNotIn(email_mod.KV_AUTH_LATCH_KEY, self.kv_store)
+
+        asyncio.run(_run())
+
+    def test_review_regressions_get_item_errors_burst_paging_state_budget_html_head_and_keepalive_close(self):
+        # 1) EWS HTML parser skips <head>/<title>/<noscript> cleanly (even without </head>)
+        html_with_head = "<html><head><title>Secret Header Title</title><noscript>NoJS</noscript><body><p>Body Text</p></body></html>"
+        extracted = ews._html_to_text(html_with_head)
+        self.assertEqual(extracted, "Body Text")
+        self.assertNotIn("Secret Header Title", extracted)
+        self.assertNotIn("NoJS", extracted)
+
+        # 2) fetch_autodiscover_ews_url rejects plain HTTP / loopback at entry
+        with self.assertRaises(ValueError):
+            autodiscover.fetch_autodiscover_ews_url(
+                "http://autodiscover.corp.example.com/autodiscover/autodiscover.xml",
+                email_address="alice@corp.example.com",
+                username="alice@corp.example.com",
+                password="secret",
+            )
+
+        # 3) EmailStateStore stores compact EWS seen digests and preserves active threads under 28 KiB
+        store = email_mod.EmailStateStore()
+        store.ews_folder = "INBOX"
+        store.ews_watermark_dt = "2026-12-22T02:00:00Z"
+        for i in range(250):
+            # Realistic 160-byte Exchange ItemId
+            long_id = f"AAMkAGI2TG93AAA=_{i:04d}_" + ("Z" * 140)
+            store.record_ews_seen(long_id)
+        for i in range(40):
+            store.record_thread(
+                thread_id=f"email:active-thread-{i:03d}@corp.example.com",
+                root_id=f"<active-thread-{i:03d}@corp.example.com>",
+                message_id=f"<active-msg-{i:03d}@corp.example.com>",
+                subject=f"Active thread #{i}",
+                reply_to=f"user{i}@corp.example.com",
+                ews_item_id=f"AAMkThread_{i:03d}_" + ("Q" * 100),
+                folder="INBOX",
+            )
+        ser = store.serialize()
+        self.assertLessEqual(len(ser.encode("utf-8")), email_mod.MAX_KV_STATE_BYTES)
+        reloaded = email_mod.EmailStateStore()
+        reloaded.load_from_json(ser)
+        self.assertIsNotNone(reloaded.get_thread("email:active-thread-039@corp.example.com"))
+        self.assertTrue(reloaded.has_ews_seen("AAMkAGI2TG93AAA=_0249_" + ("Z" * 140)))
+
+        # 4) NtlmHttpClient closes keep-alive connection on oversized response NtlmError
+        http_client = ntlm.NtlmHttpClient(self.ews_srv.ews_url)
+        try:
+            st, _, _ = http_client.request(
+                "POST",
+                b"<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'><s:Body><m:GetFolder xmlns:m='http://schemas.microsoft.com/exchange/services/2006/messages'/></s:Body></s:Envelope>",
+                username="bot@corp.example.com",
+                password="CorpPass!2026",
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(http_client._authenticated_ntlm)
+            self.ews_srv.oversized_body_size = 4096
+            with self.assertRaises(ntlm.NtlmError):
+                http_client.request(
+                    "POST",
+                    b"<ping/>",
+                    username="bot@corp.example.com",
+                    password="CorpPass!2026",
+                    max_bytes=512,
+                )
+            self.assertIsNone(http_client._conn)
+            self.assertFalse(http_client._authenticated_ntlm)
+        finally:
+            self.ews_srv.oversized_body_size = 0
+            http_client.close()
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                # 5) Transient GetItem ErrorServerBusy must raise (NOT advance watermark or lose email!)
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="BASE-0",
+                        subject="Baseline",
+                        received_at="2026-12-22T01:00:00Z",
+                        message_id="<base-0@corp.example.com>",
+                    )
+                )
+                cfg = email_mod.load_active_config()
+                poller = email_mod.EwsPoller(email_mod.conn, email_mod.state_store)
+                await poller.sync_once_isolated(cfg)
+
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="BUSY-1",
+                        subject="Important Alert",
+                        received_at="2026-12-22T01:05:00Z",
+                        message_id="<busy-1@corp.example.com>",
+                    )
+                )
+                self.ews_srv.get_item_error_code = "ErrorServerBusy"
+                with self.assertRaises(ews.EwsError):
+                    await poller.sync_once_isolated(cfg)
+                self.assertFalse(email_mod.state_store.has_ews_seen("BUSY-1"))
+                self.assertEqual(email_mod.state_store.ews_watermark_dt, "2026-12-22T01:00:00Z")
+
+                # ErrorAccessDenied in GetItem must raise EwsAuthError
+                self.ews_srv.get_item_error_code = "ErrorAccessDenied"
+                with self.assertRaises(ews.EwsAuthError):
+                    await poller.sync_once_isolated(cfg)
+                self.ews_srv.get_item_error_code = None
+
+                # Once server recovers, BUSY-1 is ingested cleanly with zero loss!
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual([e["event_id"] for e in self.pushed_events], ["<busy-1@corp.example.com>"])
+
+                # 6) Burst >50 messages sharing exact same timestamp paginate via offset without stalling!
+                self.pushed_events.clear()
+                for idx in range(55):
+                    self.ews_srv.add_message(
+                        MockEwsMessage(
+                            item_id=f"BURST-{idx:03d}",
+                            subject=f"Burst #{idx}",
+                            received_at="2026-12-22T01:10:00Z",
+                            message_id=f"<burst-{idx:03d}@corp.example.com>",
+                        )
+                    )
+                burst_client = email_mod.make_ews_client(cfg)
+                try:
+                    # Drain via the exact `while has_more` contract used by EwsPoller.run_loop.
+                    rounds = 0
+                    while True:
+                        rounds += 1
+                        more = await poller.sync_once_with_client(burst_client, cfg)
+                        if not more or rounds >= 6:
+                            break
+                    self.assertFalse(more)
+                    self.assertLessEqual(rounds, 4)
+                    self.assertEqual(len(self.pushed_events), 55)
+
+                    # Now add 3 MORE items at the exact same 01:10:00Z timestamp: page 1 (offset=0) has 50
+                    # already-seen items, so sync_once_with_client MUST advance offset to page 2 and ingest all 3!
+                    for extra in range(55, 58):
+                        self.ews_srv.add_message(
+                            MockEwsMessage(
+                                item_id=f"BURST-{extra:03d}",
+                                subject=f"Burst #{extra}",
+                                received_at="2026-12-22T01:10:00Z",
+                                message_id=f"<burst-{extra:03d}@corp.example.com>",
+                            )
+                        )
+                    has_more_extra = await poller.sync_once_with_client(burst_client, cfg)
+                    self.assertFalse(has_more_extra)
+                    self.assertEqual(len(self.pushed_events), 58)
+                finally:
+                    burst_client.close()
+
+                # 7) Running EwsPoller re-checks auth_latch tripped by outbox/MCP and makes 0 further calls
+                email_mod.state_store.reset_for_tests()
+                self.reported_statuses.clear()
+                self._set_config(username="CORP\\bot")
+                live_poller = email_mod.EwsPoller(email_mod.conn, email_mod.state_store, poll_interval_override_sec=0.05)
+                task = live_poller.start(cfg_override=email_mod.load_active_config())
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not any(st == "ok" for st, _ in self.reported_statuses):
+                        await asyncio.sleep(0.02)
+                    self.assertTrue(any(st == "ok" for st, _ in self.reported_statuses))
+
+                    # Trip auth_latch externally (simulating MCP / outbox auth failure)
+                    await email_mod.auth_latch.trip(email_mod.conn, email_mod.load_active_config(), "external 401")
+                    await asyncio.sleep(0.08)
+                    reqs_snapshot = self.ews_srv.total_requests
+                    await asyncio.sleep(0.2)
+                    self.assertEqual(self.ews_srv.total_requests, reqs_snapshot, "Running poller must stop immediately when auth_latch trips")
+                    self.assertEqual(self.reported_statuses[-1][0], "error")
+                finally:
+                    live_poller.stop()
+                    await asyncio.wait_for(task, timeout=5.0)
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

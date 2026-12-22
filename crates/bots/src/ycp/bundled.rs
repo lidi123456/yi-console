@@ -54,6 +54,18 @@ const BUNDLED_FILES: &[(&str, &str)] = &[
         include_str!("../../../../extensions/connectors/email/main.py"),
     ),
     (
+        "connectors/email/ntlm.py",
+        include_str!("../../../../extensions/connectors/email/ntlm.py"),
+    ),
+    (
+        "connectors/email/ews.py",
+        include_str!("../../../../extensions/connectors/email/ews.py"),
+    ),
+    (
+        "connectors/email/autodiscover.py",
+        include_str!("../../../../extensions/connectors/email/autodiscover.py"),
+    ),
+    (
         "connectors/gitlab/manifest.json",
         include_str!("../../../../extensions/connectors/gitlab/manifest.json"),
     ),
@@ -432,6 +444,12 @@ mod tests {
             assert!(
                 connectors_dir.join(id).join("main.py").is_file(),
                 "bundled connector `{id}` must materialize main.py"
+            );
+        }
+        for helper in ["ntlm.py", "ews.py", "autodiscover.py"] {
+            assert!(
+                connectors_dir.join("email").join(helper).is_file(),
+                "bundled email connector must materialize {helper}"
             );
         }
 
