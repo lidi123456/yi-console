@@ -1,0 +1,97 @@
+{
+  "id": "jira",
+  "name": "Jira",
+  "version": "1.0.0",
+  "category": "productivity",
+  "icon": "jira",
+  "group": "jira",
+  "groupName": "Jira",
+  "setup": {
+    "modeLabel": "Cloud & Server / DC",
+    "recommended": true,
+    "authType": "credentials",
+    "docsUrl": "https://id.atlassian.com/manage-profile/security/api-tokens",
+    "summary": "Monitor Jira issues and comments, post replies from Bots, and manage tickets via Jira MCP tools.",
+    "steps": [
+      "Enter your Jira site Base URL (Cloud https://your-org.atlassian.net or self-hosted Server/DC URL).",
+      "Choose cloud_basic (Account Email + Atlassian API Token) or server_pat (Personal Access Token).",
+      "Optionally restrict polling to comma-separated project keys, then test credentials and bind a Bot."
+    ]
+  },
+  "description": "Connects Jira Cloud (REST API v3 with ADF and /search/jql) and Jira Server / Data Center (REST API v2 with PAT): polls issue assignments, status transitions, and comments incrementally, posts outbound comments, reads issue context, and exposes a standard Jira MCP server.",
+  "language": "python",
+  "capabilities": ["inbox", "outbox", "mcp", "resources.context"],
+  "command": ["python3", "main.py"],
+  "configSchema": {
+    "type": "object",
+    "required": ["baseUrl", "authMode", "apiToken"],
+    "properties": {
+      "baseUrl": {
+        "type": "string",
+        "title": "Jira Base URL",
+        "description": "Site root URL, e.g. https://your-org.atlassian.net or https://jira.corp.local/jira"
+      },
+      "authMode": {
+        "type": "string",
+        "title": "Auth Mode",
+        "enum": ["cloud_basic", "server_pat"],
+        "default": "cloud_basic",
+        "description": "Use cloud_basic (Email + API Token, REST API v3) for Jira Cloud or server_pat (Personal Access Token, REST API v2) for Jira Server / Data Center."
+      },
+      "apiToken": {
+        "type": "string",
+        "title": "API Token / PAT",
+        "x-secret": true,
+        "description": "Atlassian API token (Jira Cloud) or Personal Access Token (Jira Server / Data Center)."
+      },
+      "email": {
+        "type": "string",
+        "title": "Account Email (Jira Cloud)",
+        "description": "Required when Auth Mode is cloud_basic."
+      },
+      "projects": {
+        "type": "string",
+        "title": "Project Keys",
+        "description": "Optional comma-separated Jira project keys to scope polling (e.g. PROJ,OPS)."
+      },
+      "jql": {
+        "type": "string",
+        "title": "Custom JQL",
+        "default": "assignee = currentUser() OR watcher = currentUser() ORDER BY updated DESC",
+        "x-advanced": true,
+        "description": "Optional custom JQL filter used for polling tracked issues."
+      },
+      "watchComments": {
+        "type": "boolean",
+        "title": "Watch Comments",
+        "default": true,
+        "x-advanced": true,
+        "description": "Emit inbound events when new comments from other users are added to tracked issues."
+      },
+      "pollIntervalSec": {
+        "type": "integer",
+        "title": "Poll Interval (seconds)",
+        "default": 45,
+        "minimum": 15,
+        "maximum": 3600,
+        "x-advanced": true,
+        "description": "Polling interval in seconds (clamped between 15 and 3600)."
+      },
+      "maxIssuesPerPoll": {
+        "type": "integer",
+        "title": "Max Issues Per Poll",
+        "default": 30,
+        "minimum": 1,
+        "maximum": 100,
+        "x-advanced": true,
+        "description": "Maximum number of issues fetched per poll cycle (clamped between 1 and 100)."
+      },
+      "caBundlePath": {
+        "type": "string",
+        "title": "CA Bundle Path",
+        "x-advanced": true,
+        "description": "Optional PEM CA certificate bundle path for self-hosted Jira Server / Data Center."
+      }
+    }
+  }
+}

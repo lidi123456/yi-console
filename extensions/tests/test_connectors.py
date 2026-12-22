@@ -1318,5 +1318,84 @@ class TestReviewFixesCoverage(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestYcpSdkPhase0Helpers(unittest.TestCase):
+    def test_outbox_error_propagates_disposition_and_retry_after(self):
+        from yi_connector import OutboxError, YcpConnector
+
+        async def _run():
+            c = YcpConnector(name="t-outbox-err", capabilities=["outbox"])
+            nacks = []
+
+            async def _fake_nack(outbox_id, lease_token, error, disposition="retryable", retry_after_sec=None):
+                nacks.append((outbox_id, lease_token, error, disposition, retry_after_sec))
+                return {}
+
+            c.outbox_nack = _fake_nack  # type: ignore[method-assign]
+
+            @c.on_outbox
+            async def _handler(env):
+                mode = env["payload"].get("text")
+                if mode == "perm":
+                    raise OutboxError("bad token", disposition="permanent")
+                if mode == "rate":
+                    raise OutboxError("rate limited", disposition="retryable", retry_after_sec=42)
+                if mode == "gone":
+                    raise OutboxError("deleted", disposition="gone")
+                raise RuntimeError("generic failure")
+
+            await c._handle_outbox_deliver({"outboxId": "o1", "leaseToken": "l1", "payload": {"text": "perm"}})
+            await c._handle_outbox_deliver({"outboxId": "o2", "leaseToken": "l2", "payload": {"text": "rate"}})
+            await c._handle_outbox_deliver({"outboxId": "o3", "leaseToken": "l3", "payload": {"text": "gone"}})
+            await c._handle_outbox_deliver({"outboxId": "o4", "leaseToken": "l4", "payload": {"text": "other"}})
+
+            self.assertEqual(nacks[0], ("o1", "l1", "bad token", "permanent", None))
+            self.assertEqual(nacks[1], ("o2", "l2", "rate limited", "retryable", 42))
+            self.assertEqual(nacks[2], ("o3", "l3", "deleted", "gone", None))
+            self.assertEqual(nacks[3], ("o4", "l4", "generic failure", "retryable", None))
+
+        asyncio.run(_run())
+
+    def test_push_event_priority_and_auth_channel(self):
+        from yi_connector import AuthChannel, YcpConnector
+
+        async def _run():
+            c = YcpConnector(name="t-prio", capabilities=["inbox"])
+            pushed = []
+
+            async def _fake_push(events):
+                pushed.extend(events)
+                return {"results": []}
+
+            c.push_events = _fake_push  # type: ignore[method-assign]
+            await c.push_event(
+                event_id="e1",
+                text="alert",
+                thread_id="t1",
+                sender_id="s1",
+                priority="high",
+                meta={"severity": "critical"},
+            )
+            self.assertEqual(pushed[0]["routing"]["priority"], "high")
+            self.assertEqual(pushed[0]["meta"]["severity"], "critical")
+
+        asyncio.run(_run())
+
+        out = io.StringIO()
+        inp = io.StringIO(json.dumps({"action": "submit", "input": {"code": "123456"}}) + "\n")
+        ch = AuthChannel(out_stream=out, in_stream=inp)
+        ch.emit_qr(qr_content="https://example.test/qr", expires_in_sec=120, user_code="ABCD-1234")
+        ch.emit_status("scanned", account_hint="alice")
+        ch.request_input("Enter 2FA code", {"required": ["code"], "properties": {"code": {"type": "string"}}})
+        got = ch.read_input()
+        self.assertEqual(got, {"code": "123456"})
+        ch.emit_confirmed({"botToken": "secret"}, account_label="alice", owner_hint={"id": "u_alice"})
+
+        lines = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        self.assertEqual([x["event"] for x in lines], ["qr", "status", "input_required", "confirmed"])
+        self.assertEqual(lines[0]["qrContent"], "https://example.test/qr")
+        self.assertEqual(lines[1]["accountHint"], "alice")
+        self.assertEqual(lines[3]["configPatch"]["botToken"], "secret")
+
+
 if __name__ == "__main__":
     unittest.main()

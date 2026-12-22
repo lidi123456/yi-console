@@ -18,9 +18,13 @@ import {
   type SchemaProp,
 } from '../bots';
 import { ConnectorAppIcon, groupManifests, type ManifestAppGroup } from './ConnectorIcons';
+import { ConnectorAuthPanel, type ConfirmedAuthState } from './ConnectorAuthPanel';
+import { SchemaField } from './ConnectorSchemaField';
 import { Icon } from './Icon';
 import { BotAvatar } from './BotAvatar';
 import { openUrl } from './PortsView';
+
+export { SchemaField };
 
 const t = getT('bots');
 
@@ -42,6 +46,11 @@ export function parseConfigObject(raw: string): Record<string, unknown> | null {
 /** Localized display name for a grouped external app (e.g. merged Feishu card). */
 export function appGroupName(g: ManifestAppGroup): string {
   if (g.groupId === 'feishu') return t('appGroupFeishuName');
+  if (g.groupId === 'wechat') return t('appGroupWechatName');
+  if (g.groupId === 'webhook') return t('appGroupWebhookName');
+  if (g.groupId === 'email') return t('appGroupEmailName');
+  if (g.groupId === 'gitlab') return t('appGroupGitlabName');
+  if (g.groupId === 'jira') return t('appGroupJiraName');
   if (g.groupId === 'example-echo') return t('manifestExampleEchoName');
   return g.primary.groupName || g.primary.name || g.groupId;
 }
@@ -49,6 +58,11 @@ export function appGroupName(g: ManifestAppGroup): string {
 /** Human-oriented value copy for a grouped app card (no low-level protocol jargon). */
 export function appGroupValue(g: ManifestAppGroup): string {
   if (g.groupId === 'feishu') return t('appGroupFeishuValue');
+  if (g.groupId === 'wechat') return t('appGroupWechatValue');
+  if (g.groupId === 'webhook') return t('appGroupWebhookValue');
+  if (g.groupId === 'email') return t('appGroupEmailValue');
+  if (g.groupId === 'gitlab') return t('appGroupGitlabValue');
+  if (g.groupId === 'jira') return t('appGroupJiraValue');
   if (g.groupId === 'example-echo') return t('manifestExampleEchoShort');
   return g.primary.setup?.summary || g.primary.description || g.primary.language || t('tileLocalExt');
 }
@@ -56,6 +70,11 @@ export function appGroupValue(g: ManifestAppGroup): string {
 /** Short mode label for variant pills inside a merged app. */
 export function variantModeLabel(m: DiscoveredManifest): string {
   if (m.id === 'feishu-bot') return t('variantFeishuEnterprise');
+  if (m.id === 'wechat-ilink') return t('variantWechatPersonal');
+  if (m.id === 'webhook') return t('variantWebhookGateway');
+  if (m.id === 'email') return t('variantEmailImapSmtp');
+  if (m.id === 'gitlab') return t('variantGitlabToken');
+  if (m.id === 'jira') return t('variantJiraDual');
   return m.setup?.modeLabel || m.name || m.id;
 }
 
@@ -63,6 +82,21 @@ export function variantModeLabel(m: DiscoveredManifest): string {
 function setupStepsFor(m: DiscoveredManifest): string[] {
   if (m.id === 'feishu-bot') {
     return [t('feishuSetupStep1'), t('feishuSetupStep2'), t('feishuSetupStep3')];
+  }
+  if (m.id === 'wechat-ilink') {
+    return [t('wechatSetupStep1'), t('wechatSetupStep2'), t('wechatSetupStep3')];
+  }
+  if (m.id === 'webhook') {
+    return [t('webhookSetupStep1'), t('webhookSetupStep2'), t('webhookSetupStep3')];
+  }
+  if (m.id === 'email') {
+    return [t('emailSetupStep1'), t('emailSetupStep2'), t('emailSetupStep3')];
+  }
+  if (m.id === 'gitlab') {
+    return [t('gitlabSetupStep1'), t('gitlabSetupStep2'), t('gitlabSetupStep3')];
+  }
+  if (m.id === 'jira') {
+    return [t('jiraSetupStep1'), t('jiraSetupStep2'), t('jiraSetupStep3')];
   }
   return m.setup?.steps ?? [];
 }
@@ -83,213 +117,6 @@ export function schemaDefaults(m?: DiscoveredManifest): Record<string, unknown> 
     }
   }
   return out;
-}
-
-function parseNumericValue(v: unknown, integer: boolean): number | null {
-  if (typeof v === 'number') {
-    if (!Number.isFinite(v)) return null;
-    const n = integer ? Math.trunc(v) : v;
-    return n === 0 ? 0 : n;
-  }
-  if (typeof v === 'string') {
-    const trimmed = v.trim();
-    if (!trimmed) return null;
-    const n = Number(trimmed);
-    if (!Number.isFinite(n)) return null;
-    const norm = integer ? Math.trunc(n) : n;
-    return norm === 0 ? 0 : norm;
-  }
-  return null;
-}
-
-function formatNumericValue(v: unknown): string {
-  if (typeof v === 'number' && Number.isFinite(v)) return String(v === 0 ? 0 : v);
-  if (typeof v === 'string') return v;
-  return '';
-}
-
-const INT_DRAFT_RE = /^-?\d*$/;
-const NUM_DRAFT_RE = /^(?:-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d*)?|-?\.?)$/;
-
-function SchemaNumberField({
-  labelText,
-  prop,
-  value,
-  required,
-  onChange,
-  onClear,
-}: {
-  labelText: string;
-  prop: SchemaProp;
-  value: unknown;
-  required?: boolean;
-  onChange: (nextVal: unknown) => void;
-  onClear: () => void;
-}) {
-  const isInteger = prop.type === 'integer';
-  const [draft, setDraft] = useState<string>(() => formatNumericValue(value));
-
-  useEffect(() => {
-    const extNum = parseNumericValue(value, isInteger);
-    setDraft((cur) => {
-      const curNum = parseNumericValue(cur, isInteger);
-      if (extNum !== null && extNum === curNum) return cur;
-      return formatNumericValue(value);
-    });
-  }, [value, isInteger]);
-
-  return (
-    <div className="field">
-      <label className="small">
-        {labelText}
-        {required && <span className="conn-req">*</span>}
-      </label>
-      <input
-        type="text"
-        inputMode={isInteger ? 'numeric' : 'decimal'}
-        autoComplete="off"
-        value={draft}
-        placeholder={prop.default !== undefined ? String(prop.default) : ''}
-        onChange={(e) => {
-          const rawVal = e.target.value;
-          const allowed = isInteger ? INT_DRAFT_RE : NUM_DRAFT_RE;
-          if (!allowed.test(rawVal)) {
-            return;
-          }
-          setDraft(rawVal);
-          const trimmed = rawVal.trim();
-          if (trimmed === '') {
-            onClear();
-            return;
-          }
-          if (trimmed === '-' || trimmed === '.' || trimmed === '-.' || /[eE][+-]?$/.test(trimmed)) {
-            return;
-          }
-          const num = Number(trimmed);
-          if (Number.isFinite(num)) {
-            const next = isInteger ? Math.trunc(num) : num;
-            onChange(next === 0 ? 0 : next);
-          }
-        }}
-        onBlur={() => {
-          setDraft(formatNumericValue(value));
-        }}
-      />
-      {prop.description && <span className="muted small">{prop.description}</span>}
-    </div>
-  );
-}
-
-/** Shared typed JSON-Schema form control (boolean checkbox, enum select, number/integer input, text/secret input). */
-export function SchemaField({
-  fieldKey,
-  prop,
-  value,
-  required,
-  onChange,
-  onClear,
-}: {
-  fieldKey: string;
-  prop: SchemaProp;
-  value: unknown;
-  required?: boolean;
-  onChange: (nextVal: unknown) => void;
-  onClear: () => void;
-}) {
-  const labelText = prop.title || fieldKey;
-
-  if (prop.type === 'boolean') {
-    const checked =
-      typeof value === 'boolean' ? value : typeof prop.default === 'boolean' ? prop.default : false;
-    return (
-      <div className="field">
-        <label className="row check small">
-          <input
-            type="checkbox"
-            checked={checked}
-            onChange={(e) => onChange(e.target.checked)}
-          />
-          <span>
-            {labelText}
-            {required && <span className="conn-req">*</span>}
-          </span>
-        </label>
-        {prop.description && <span className="muted small">{prop.description}</span>}
-      </div>
-    );
-  }
-
-  if (Array.isArray(prop.enum) && prop.enum.length > 0) {
-    const rawOpts = prop.enum.map((v) => String(v));
-    const strVal = value !== undefined && value !== null ? String(value) : '';
-    const hasEmptyOption = rawOpts.includes('');
-    const valueInOpts = rawOpts.includes(strVal);
-    return (
-      <div className="field">
-        <label className="small">
-          {labelText}
-          {required && <span className="conn-req">*</span>}
-        </label>
-        <select
-          value={valueInOpts ? strVal : ''}
-          onChange={(e) => {
-            const rawVal = e.target.value;
-            if (rawVal === '' && !hasEmptyOption) {
-              onClear();
-              return;
-            }
-            if (prop.type === 'number' || prop.type === 'integer') {
-              const num = Number(rawVal);
-              if (Number.isFinite(num)) {
-                onChange(prop.type === 'integer' ? Math.trunc(num) : num);
-                return;
-              }
-            }
-            onChange(rawVal);
-          }}
-        >
-          {(!required || !valueInOpts) && !hasEmptyOption && (
-            <option value="">{t('notSet')}</option>
-          )}
-          {rawOpts.map((opt) => (
-            <option key={opt} value={opt}>
-              {opt}
-            </option>
-          ))}
-        </select>
-        {prop.description && <span className="muted small">{prop.description}</span>}
-      </div>
-    );
-  }
-
-  if (prop.type === 'number' || prop.type === 'integer') {
-    return (
-      <SchemaNumberField
-        labelText={labelText}
-        prop={prop}
-        value={value}
-        required={required}
-        onChange={onChange}
-        onClear={onClear}
-      />
-    );
-  }
-
-  return (
-    <div className="field">
-      <label className="small">
-        {labelText}
-        {required && <span className="conn-req">*</span>}
-      </label>
-      <input
-        type={prop['x-secret'] ? 'password' : 'text'}
-        value={value !== undefined && value !== null ? String(value) : ''}
-        placeholder={prop.default !== undefined ? String(prop.default) : ''}
-        onChange={(e) => onChange(e.target.value)}
-      />
-      {prop.description && <span className="muted small">{prop.description}</span>}
-    </div>
-  );
 }
 
 export interface ConnectRevealInfo {
@@ -438,6 +265,8 @@ export function ConnectAppModal({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [authState, setAuthState] = useState<ConfirmedAuthState | null>(null);
+  const [claimOwnerFromAuth, setClaimOwnerFromAuth] = useState(true);
 
   // Existing connected count per app group (for subtle badge on cards)
   const connectedCountByGroup = useMemo(() => {
@@ -474,6 +303,8 @@ export function ConnectAppModal({
     setRawJson(false);
     setShowAdvanced(false);
     setTestResult(null);
+    setAuthState(null);
+    setClaimOwnerFromAuth(true);
   }, [activeManifestId]);
 
   const selectGroup = (g: ManifestAppGroup) => {
@@ -489,12 +320,18 @@ export function ConnectAppModal({
     const entries = Object.entries(schema?.properties ?? {}) as [string, SchemaProp][];
     const reqSet = new Set(schema?.required ?? []);
     // Keep primary form ultra-focused: required fields (or primary credentials/port) up top;
-    // optional/secondary fields like `domain`, `defaultChatId`, `ownerOpenId` tucked in Advanced!
+    // fields marked `"x-advanced": true` or legacy secondary keys tucked in Advanced!
     const secondaryKeys = new Set(['domain', 'defaultChatId', 'ownerOpenId', 'ownerId', 'outboundWebhookUrl']);
-    const primary = entries.filter(([k]) => reqSet.has(k) || !secondaryKeys.has(k));
-    const secondary = entries.filter(([k]) => !reqSet.has(k) && secondaryKeys.has(k));
+    const isSecondary = ([k, prop]: [string, SchemaProp]) =>
+      !reqSet.has(k) && (Boolean(prop['x-advanced']) || secondaryKeys.has(k));
+    const primary = entries.filter((e) => !isSecondary(e));
+    const secondary = entries.filter((e) => isSecondary(e));
     return { primary, secondary, reqSet };
   }, [activeManifest]);
+
+  const isInteractiveAuth =
+    activeManifest?.setup?.authType === 'qrcode' || activeManifest?.setup?.authType === 'interactive';
+  const authProvidedKeys = useMemo(() => new Set(authState?.providedKeys ?? []), [authState]);
 
   const currentConfig = (): Record<string, unknown> | null => {
     if (!rawJson) return cfgObj;
@@ -510,10 +347,12 @@ export function ConnectAppModal({
     if (!activeManifest) return false;
     const cfg = currentConfig();
     if (!cfg) return false;
-    // Client-side required field check with localized field labels (avoids raw English backend schema errors)
+    // Client-side required field check with localized field labels (skipping keys already supplied
+    // server-side via a confirmed interactive authSessionId).
     const missing: string[] = [];
     for (const [k, prop] of [...schemaProps.primary, ...schemaProps.secondary]) {
       if (!schemaProps.reqSet.has(k)) continue;
+      if (authProvidedKeys.has(k)) continue;
       const v = cfg[k];
       if (v === undefined || v === null || (typeof v === 'string' && !v.trim())) {
         missing.push(prop.title || k);
@@ -533,6 +372,7 @@ export function ConnectAppModal({
         command: mode === 'managed' ? cmd : [],
         cwd: mode === 'managed' ? cwd.trim() : '',
         config: cfg,
+        authSessionId: authState?.authSessionId,
       });
       if (res.ok) {
         setTestResult({ ok: true, msg: res.detail || t('connectTestOk') });
@@ -583,7 +423,10 @@ export function ConnectAppModal({
         command: mode === 'managed' ? cmd : [],
         cwd: mode === 'managed' ? cwd.trim() : '',
         config: cfg,
+        manifestId: activeManifest.id,
         manifestDir: activeManifest.dir,
+        authSessionId: authState?.authSessionId,
+        claimOwnerFromAuth: authState ? claimOwnerFromAuth : undefined,
         bindings: targetBots.map((id) => ({ botId: id, enabled: true })),
       });
       // Managed connectors authenticate automatically via daemon stdio/env — never confuse normal users with a raw Token popup!
@@ -777,10 +620,40 @@ export function ConnectAppModal({
               </div>
             )}
 
+            {/* Interactive QR / Device-Code authentication panel when manifest declares authType=qrcode|interactive */}
+            {isInteractiveAuth && mode === 'managed' && (
+              <ConnectorAuthPanel
+                manifestId={activeManifest.id}
+                manifestDir={activeManifest.dir}
+                config={cfgObj}
+                onConfirmed={(st) => {
+                  setAuthState(st);
+                  setTestResult(null);
+                }}
+                onCleared={() => {
+                  setAuthState(null);
+                }}
+              />
+            )}
+
+            {isInteractiveAuth && authState?.ownerHint?.id && (
+              <label className="row check small conn-auth-owner-check">
+                <input
+                  type="checkbox"
+                  checked={claimOwnerFromAuth}
+                  onChange={(e) => setClaimOwnerFromAuth(e.target.checked)}
+                />
+                <span>{t('authClaimOwnerCheck')}</span>
+              </label>
+            )}
+
             {/* Essential credential inputs */}
             <div className="form conn-auth-fields">
               {!rawJson ? (
-                schemaProps.primary.map(renderField)
+                (isInteractiveAuth
+                  ? schemaProps.primary.filter(([k]) => !authProvidedKeys.has(k) && !schemaProps.reqSet.has(k))
+                  : schemaProps.primary
+                ).map(renderField)
               ) : (
                 <div className="field">
                   <label className="small">{t('connectorConfigJson')}</label>
@@ -838,7 +711,14 @@ export function ConnectAppModal({
                     <label className="small">{t('accountAliasLabel')}</label>
                     <input value={accountName} onChange={(e) => setAccountName(e.target.value)} />
                   </div>
-                  {!rawJson && schemaProps.secondary.map(renderField)}
+                  {!rawJson &&
+                    (isInteractiveAuth
+                      ? [
+                          ...schemaProps.primary.filter(([k]) => schemaProps.reqSet.has(k) || authProvidedKeys.has(k)),
+                          ...schemaProps.secondary,
+                        ]
+                      : schemaProps.secondary
+                    ).map(renderField)}
                   <div className="field">
                     <label className="small">{t('transportMode')}</label>
                     <div className="row wrap">

@@ -71,13 +71,22 @@ asyncio.run(conn.run())
    - `"icon"` (built-in icon key or a relative bundled asset path like `"./icon.svg"` / `"./icon.png"`, ≤ 64 KiB)
    - `"group"` / `"groupName"` (merge multiple variants of the same app under one card)
    - `"developerOnly": true` (hide until Developer Mode is toggled on)
-   - `"setup"` (guided credential steps `steps`, `docsUrl`, `recommended`, `experimental`, `supportsOwnerClaim`)
+   - `"setup"` (guided credential steps `steps`, `docsUrl`, `recommended`, `experimental`, `supportsOwnerClaim`, `authType`: `credentials` / `oauth` / `bridge` / `qrcode` / `interactive`)
+   - `"configSchema"` supports per-property `"x-secret": true` (secret masking/redaction) and `"x-advanced": true` (collapsed under Advanced Settings)
    - Support a `--check-config` CLI flag reading `YCP_CONFIG_JSON` and printing `{"ok": true/false, "detail"/"error": "..."}` for instant credential validation on "Test connection".
+   - For `"authType": "qrcode"` or `"interactive"`, implement the single-process JSON-Lines `--auth` session protocol (see [`protocol/ycp-v1/SPEC.en.md`](../protocol/ycp-v1/SPEC.en.md) §2.1) for QR login, Device Flow, 2FA step-up, and re-authentication in edit modals (credentials are merged atomically inside `yi-agentd` and never returned to the browser).
 
 ## Official First-Party Connectors
 
+All official zero-dependency Python connectors are embedded inside `yi-agentd` and materialized to `~/.yi-console/bundled-extensions/` on startup (user overrides in `~/.yi-console/extensions/connectors/` always take precedence):
+
+- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md): Feishu / Lark Open Platform long-connection bot (zero dependencies, rich text/media, native Interactive Cards with bidirectional confirmation sync, and Feishu MCP tools).
+- [`extensions/connectors/wechat-ilink/`](../extensions/connectors/wechat-ilink/README.en.md): Personal WeChat (ClawBot / iLink long-polling protocol, interactive QR login & re-auth, text & attachment metadata summaries, `context_token` reply routing, anti-misclick plain-text approvals, and WeChat MCP tools).
+- [`extensions/connectors/webhook/`](../extensions/connectors/webhook/README.en.md): Universal Webhook Gateway (inbound Sentry / Alertmanager / Grafana / GitHub / GitLab / generic JSON with signature verification, 7 outbound presets with connection-time SSRF protection, and MCP tools).
+- [`extensions/connectors/email/`](../extensions/connectors/email/README.en.md): Universal Email connector (isolated IMAP IDLE / polling, RFC 5322-safe SMTP threaded replies, `context/read` & `media/fetch`, and 4 Email MCP tools).
+- [`extensions/connectors/gitlab/`](../extensions/connectors/gitlab/README.en.md): GitLab Cloud & Self-Hosted (Todos, MR/Issue discussions, failed CI/CD pipelines, threaded replies, context reading, and 7 GitLab MCP tools).
+- [`extensions/connectors/jira/`](../extensions/connectors/jira/README.en.md): Jira Cloud (REST v3 `/rest/api/3/search/jql` + ADF) & Server / Data Center (REST v2 + PAT), supporting issue/comment monitoring, outbound comments, context reading, and 6 Jira MCP tools.
 - [`extensions/connectors/example-echo/`](../extensions/connectors/example-echo/README.md): minimal reference template and rule/card sandbox tool.
-- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md): Feishu / Lark Open Platform long-connection bot (zero dependencies, rich text/media, native Interactive Cards with bidirectional confirmation sync, and Feishu tools).
 
 ## Conformance Testing
 

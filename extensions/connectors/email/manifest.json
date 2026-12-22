@@ -1,0 +1,153 @@
+{
+  "id": "email",
+  "name": "Email (IMAP / SMTP)",
+  "version": "1.0.0",
+  "category": "productivity",
+  "icon": "email",
+  "group": "email",
+  "groupName": "Email",
+  "setup": {
+    "recommended": true,
+    "authType": "credentials",
+    "summary": "Receive emails over IMAP (IDLE push or interval polling), reply or notify via SMTP, and search or read mailboxes through standard MCP tools.",
+    "steps": [
+      "Enable IMAP (and SMTP if you want outbound replies) in your email provider settings (Gmail, Outlook, QQ Mail, 163 Mail, iCloud, Fastmail, or self-hosted).",
+      "Generate an app-specific password or authorization code instead of using your primary account login password.",
+      "Enter your email address, IMAP server host, and app password/authorization code below, plus SMTP server host to allow sending or replying."
+    ]
+  },
+  "description": "Universal zero-dependency Email connector over IMAP and SMTP: monitors incoming mail with isolated IMAP IDLE/polling, preserves email threads via References/In-Reply-To, sends replies and notifications via SMTP, supports context/media fetching, and exposes a standard Email MCP server.",
+  "language": "python",
+  "capabilities": [
+    "inbox",
+    "outbox",
+    "mcp",
+    "resources.context",
+    "resources.media"
+  ],
+  "command": [
+    "python3",
+    "main.py"
+  ],
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "emailAddress",
+      "imapHost",
+      "password"
+    ],
+    "properties": {
+      "emailAddress": {
+        "type": "string",
+        "title": "Email Address",
+        "description": "Account email address used for From headers and as the default IMAP/SMTP login username."
+      },
+      "imapHost": {
+        "type": "string",
+        "title": "IMAP Server Host",
+        "description": "IMAP server hostname (for example, imap.gmail.com or imap.qq.com)."
+      },
+      "password": {
+        "type": "string",
+        "title": "Password / App Password",
+        "description": "App-specific password or authorization code for IMAP and SMTP authentication.",
+        "x-secret": true
+      },
+      "smtpHost": {
+        "type": "string",
+        "title": "SMTP Server Host (optional)",
+        "description": "SMTP server hostname for sending or replying to emails. Leave blank for read-only inbox ingestion."
+      },
+      "username": {
+        "type": "string",
+        "title": "Login Username",
+        "description": "Optional IMAP/SMTP login username if different from Email Address.",
+        "x-advanced": true
+      },
+      "imapPort": {
+        "type": "integer",
+        "title": "IMAP Port",
+        "default": 993,
+        "minimum": 1,
+        "maximum": 65535,
+        "x-advanced": true
+      },
+      "imapSecurity": {
+        "type": "string",
+        "title": "IMAP Security",
+        "enum": [
+          "ssl",
+          "starttls",
+          "none"
+        ],
+        "default": "ssl",
+        "x-advanced": true
+      },
+      "smtpPort": {
+        "type": "integer",
+        "title": "SMTP Port",
+        "default": 465,
+        "minimum": 1,
+        "maximum": 65535,
+        "x-advanced": true
+      },
+      "smtpSecurity": {
+        "type": "string",
+        "title": "SMTP Security",
+        "enum": [
+          "ssl",
+          "starttls",
+          "none"
+        ],
+        "default": "ssl",
+        "x-advanced": true
+      },
+      "folder": {
+        "type": "string",
+        "title": "Mailbox Folder",
+        "default": "INBOX",
+        "x-advanced": true
+      },
+      "pollIntervalSec": {
+        "type": "integer",
+        "title": "Poll Interval (seconds)",
+        "default": 30,
+        "minimum": 10,
+        "maximum": 3600,
+        "x-advanced": true
+      },
+      "useIdle": {
+        "type": "boolean",
+        "title": "Use IMAP IDLE Push",
+        "default": true,
+        "x-advanced": true
+      },
+      "markSeen": {
+        "type": "boolean",
+        "title": "Mark Fetched Emails as Read",
+        "default": false,
+        "x-advanced": true
+      },
+      "defaultRecipient": {
+        "type": "string",
+        "title": "Default Recipient",
+        "description": "Fallback recipient email address for proactive send, notify, and confirm outbox envelopes.",
+        "x-advanced": true
+      },
+      "caBundlePath": {
+        "type": "string",
+        "title": "Custom CA Bundle Path",
+        "description": "Optional PEM CA certificate bundle path for private or self-signed mail servers.",
+        "x-advanced": true
+      },
+      "maxBodyChars": {
+        "type": "integer",
+        "title": "Max Body Characters",
+        "default": 16000,
+        "minimum": 500,
+        "maximum": 100000,
+        "x-advanced": true
+      }
+    }
+  }
+}

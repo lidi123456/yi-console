@@ -836,8 +836,8 @@ impl Engine {
                 let manifests = ycp::discover_local_manifests(&self.backend.data_dir(), extra);
                 Ok(json!({ "manifests": manifests }))
             }
-            methods::CONNECTORS_CREATE => self.cmd_connectors_create(a),
-            methods::CONNECTORS_UPDATE => self.cmd_connectors_update(a),
+            methods::CONNECTORS_CREATE => self.cmd_connectors_create(a).await,
+            methods::CONNECTORS_UPDATE => self.cmd_connectors_update(a).await,
             methods::CONNECTORS_DELETE => {
                 let id = req_str(&a, "id")?;
                 // Delete DB row BEFORE stopping/kicking so a concurrent reconnect cannot re-register live.
@@ -1090,6 +1090,7 @@ impl Engine {
                 crate::ycp::mcp_client::call_tool(&srv, allow_stdio, name, input).await
             }
             methods::CONNECTORS_TEST => self.cmd_connectors_test(a).await,
+            methods::CONNECTORS_AUTH => self.cmd_connectors_auth(a).await,
             methods::CONNECTORS_INSTALL => self.cmd_connectors_install(a).await,
             other => Err(AppError::method_not_found(other).into()),
         }
@@ -1500,7 +1501,7 @@ impl Engine {
         } else {
             None
         };
-        let config = match existing.as_ref() {
+        let mut config = match existing.as_ref() {
             Some(row) => merge_redacted_config(&row.config, &raw_config),
             None => raw_config,
         };
@@ -1523,6 +1524,18 @@ impl Engine {
                     || manifest_dir.is_some_and(|d| m.dir.eq_ignore_ascii_case(d))
             })
         };
+
+        // Read-only merge of a confirmed interactive auth session (NEVER consumes the session so
+        // subsequent connectors.create / connectors.update can persist and consume it).
+        if let Some(auth_sid) = opt_str(&a, "authSessionId") {
+            let payload = self.auth_sessions.resolve_confirmed_readonly(
+                auth_sid,
+                existing.as_ref().map(|r| r.id.as_str()),
+                opt_str(&a, "manifestId").or_else(|| manifest.map(|m| m.id.as_str())),
+                opt_str(&a, "manifestDir").or_else(|| manifest.map(|m| m.dir.as_str())),
+            )?;
+            config = super::auth::merge_config_patch(config, &payload.config_patch);
+        }
 
         // 1. Validate required configSchema fields if manifest is known
         if let Some(m) = manifest {
@@ -1588,6 +1601,8 @@ impl Engine {
             }
             cmd.args(rest)
                 .arg("--check-config")
+                .env("PYTHONUTF8", "1")
+                .env("PYTHONUNBUFFERED", "1")
                 .env("YCP_CONFIG_JSON", config.to_string())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
@@ -1808,7 +1823,7 @@ impl Engine {
         Ok(json!({ "installed": true, "manifest": installed }))
     }
 
-    fn cmd_connectors_create(&self, a: Value) -> Result<Value> {
+    async fn cmd_connectors_create(&self, a: Value) -> Result<Value> {
         let name = req_str(&a, "name")?;
         let id = opt_str(&a, "id")
             .map(str::to_string)
@@ -1827,8 +1842,36 @@ impl Engine {
             .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
         let cwd = a["cwd"].as_str().unwrap_or("").trim().to_string();
-        let config = a.get("config").cloned().unwrap_or_else(|| json!({}));
+        let mut config = a.get("config").cloned().unwrap_or_else(|| json!({}));
         let manifest_dir = a["manifestDir"].as_str().unwrap_or("").trim().to_string();
+        let auth_sid = opt_str(&a, "authSessionId").map(str::to_string);
+        let claim_owner_from_auth = a["claimOwnerFromAuth"].as_bool().unwrap_or(true);
+
+        let manifests = ycp::discover_local_manifests(&self.backend.data_dir(), None);
+        let matched_manifest = if !manifest_dir.is_empty() {
+            manifests
+                .iter()
+                .find(|m| m.dir.eq_ignore_ascii_case(&manifest_dir))
+        } else {
+            opt_str(&a, "manifestId").and_then(|mid| manifests.iter().find(|m| m.id == mid))
+        };
+
+        let auth_payload = if let Some(ref sid) = auth_sid {
+            let payload = self.auth_sessions.resolve_confirmed_readonly(
+                sid,
+                None,
+                opt_str(&a, "manifestId").or_else(|| matched_manifest.map(|m| m.id.as_str())),
+                if !manifest_dir.is_empty() {
+                    Some(manifest_dir.as_str())
+                } else {
+                    matched_manifest.map(|m| m.dir.as_str())
+                },
+            )?;
+            config = super::auth::merge_config_patch(config, &payload.config_patch);
+            Some(payload)
+        } else {
+            None
+        };
 
         let (raw_token, token_hash, token_prefix) = ycp::generate_token(&id);
         let now = now_ms();
@@ -1886,6 +1929,17 @@ impl Engine {
             }
         }
 
+        // Consume interactive auth session ONLY AFTER persistence succeeded.
+        if let Some(ref sid) = auth_sid {
+            self.auth_sessions.consume(sid);
+        }
+
+        if claim_owner_from_auth {
+            if let Some(owner) = auth_payload.as_ref().and_then(|p| p.owner_hint.as_ref()) {
+                self.apply_auth_owner_claim(&row.id, &owner.id, &newly_bound_bots).await;
+            }
+        }
+
         if row.enabled && row.mode == "managed" && !row.command.is_empty() {
             self.ycp.start_managed(self.arc(), row.clone(), Some(raw_token.clone()));
         }
@@ -1895,7 +1949,6 @@ impl Engine {
             }
         }
         self.changed();
-        let manifests = ycp::discover_local_manifests(&self.backend.data_dir(), None);
         Ok(json!({
             "connector": self.redacted_connector(&row, &manifests),
             "token": raw_token,
@@ -2174,10 +2227,23 @@ impl Engine {
         self.push_trusted(bot_id, note, true, TurnTrust::Owner);
     }
 
-    fn cmd_connectors_update(&self, a: Value) -> Result<Value> {
+    async fn cmd_connectors_update(&self, a: Value) -> Result<Value> {
         let id = req_str(&a, "id")?;
         let mut row = self.store.external_connector(id)?;
         let prev_mode = row.mode.clone();
+        let auth_sid = opt_str(&a, "authSessionId").map(str::to_string);
+        let claim_owner_from_auth = a["claimOwnerFromAuth"].as_bool().unwrap_or(true);
+
+        // Validate interactive auth session scope BEFORE mutating or saving the connector.
+        let auth_payload = if let Some(ref sid) = auth_sid {
+            Some(
+                self.auth_sessions
+                    .resolve_confirmed_readonly(sid, Some(&row.id), None, None)?,
+            )
+        } else {
+            None
+        };
+
         if let Some(n) = opt_str(&a, "name") {
             row.name = n.into();
         }
@@ -2193,8 +2259,13 @@ impl Engine {
         if let Some(c) = a["cwd"].as_str() {
             row.cwd = c.trim().to_string();
         }
+        // Merge strictly in order: existing.config <- redacted form config <- authSession.configPatch
+        // so `********` placeholders in the form never clobber freshly authorized credentials.
         if let Some(cfg) = a.get("config").filter(|v| v.is_object()) {
             row.config = merge_redacted_config(&row.config, cfg);
+        }
+        if let Some(ref payload) = auth_payload {
+            row.config = super::auth::merge_config_patch(row.config, &payload.config_patch);
         }
         if let Some(md) = a["manifestDir"].as_str() {
             row.manifest_dir = md.trim().to_string();
@@ -2225,6 +2296,24 @@ impl Engine {
         }
         row.updated_at = now_ms();
         self.store.save_external_connector(&row)?;
+
+        // Consume interactive auth session ONLY AFTER DB save succeeds.
+        if let Some(ref sid) = auth_sid {
+            self.auth_sessions.consume(sid);
+        }
+        if claim_owner_from_auth {
+            if let Some(owner) = auth_payload.as_ref().and_then(|p| p.owner_hint.as_ref()) {
+                let bound_bots: Vec<String> = self
+                    .store
+                    .bindings_for_connector(&row.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| b.enabled)
+                    .map(|b| b.bot_id)
+                    .collect();
+                self.apply_auth_owner_claim(&row.id, &owner.id, &bound_bots).await;
+            }
+        }
 
         if !(row.enabled && row.mode == "managed" && !row.command.is_empty()) {
             self.ycp.stop_managed(&row.id);

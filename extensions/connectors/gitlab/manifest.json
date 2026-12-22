@@ -1,0 +1,104 @@
+{
+  "id": "gitlab",
+  "name": "GitLab",
+  "version": "1.0.0",
+  "category": "developer",
+  "icon": "gitlab",
+  "group": "gitlab",
+  "groupName": "GitLab",
+  "description": "Connects GitLab Cloud or Self-Hosted instances: monitors Todos, Merge Request and Issue discussions, and failed CI/CD pipelines, posts replies back to threads, reads thread history, and exposes a GitLab MCP server.",
+  "language": "python",
+  "capabilities": [
+    "inbox",
+    "outbox",
+    "mcp",
+    "resources.context"
+  ],
+  "command": [
+    "python3",
+    "main.py"
+  ],
+  "setup": {
+    "modeLabel": "Personal / Project Access Token",
+    "authType": "credentials",
+    "recommended": true,
+    "docsUrl": "https://gitlab.com/-/user_settings/personal_access_tokens",
+    "summary": "Monitor GitLab Todos, MR/Issue comments, and failed pipelines from Cloud or Self-Hosted instances, reply directly to threads, and expose GitLab MCP tools.",
+    "steps": [
+      "Open GitLab User Settings -> Access Tokens (or your self-hosted GitLab URL) and create an Access Token with the api scope (or read_api for read-only monitoring).",
+      "Enter your GitLab Base URL (e.g. https://gitlab.com or https://git.corp.local/gitlab) and paste your token.",
+      "Optionally list comma-separated project paths (e.g. org/team/repo) to watch MR/Issue comments and failed pipelines, then test the connection."
+    ]
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "baseUrl",
+      "token"
+    ],
+    "properties": {
+      "baseUrl": {
+        "type": "string",
+        "title": "GitLab Base URL",
+        "default": "https://gitlab.com",
+        "description": "GitLab Cloud (https://gitlab.com) or Self-Hosted instance URL (sub-paths such as https://git.corp.local/gitlab are supported)."
+      },
+      "token": {
+        "type": "string",
+        "title": "Access Token",
+        "x-secret": true,
+        "description": "Personal, Project, or Group Access Token (scope: api)."
+      },
+      "projects": {
+        "type": "string",
+        "title": "Projects (optional)",
+        "description": "Comma-separated project paths (e.g. group/sub/repo) or numeric IDs to monitor MR/Issue comments and failed pipelines. Leave empty to watch your Todos only."
+      },
+      "watchTodos": {
+        "type": "boolean",
+        "title": "Watch Todos",
+        "default": true,
+        "x-advanced": true,
+        "description": "Poll pending GitLab Todos (mentions, review requests, assignments, failed builds)."
+      },
+      "watchComments": {
+        "type": "boolean",
+        "title": "Watch MR & Issue Comments",
+        "default": true,
+        "x-advanced": true,
+        "description": "Poll new comments on recently updated Merge Requests and Issues in configured projects."
+      },
+      "watchPipelines": {
+        "type": "boolean",
+        "title": "Watch Failed Pipelines",
+        "default": true,
+        "x-advanced": true,
+        "description": "Poll failed CI/CD pipelines in configured projects and emit high-priority alerts."
+      },
+      "pollIntervalSec": {
+        "type": "integer",
+        "title": "Poll Interval (seconds)",
+        "default": 30,
+        "minimum": 10,
+        "maximum": 3600,
+        "x-advanced": true,
+        "description": "Polling interval in seconds (clamped to 10..3600)."
+      },
+      "maxItemsPerPoll": {
+        "type": "integer",
+        "title": "Max Items Per Poll",
+        "default": 25,
+        "minimum": 1,
+        "maximum": 100,
+        "x-advanced": true,
+        "description": "Maximum number of items fetched per endpoint per poll cycle (clamped to 1..100)."
+      },
+      "caBundlePath": {
+        "type": "string",
+        "title": "Custom CA Bundle Path (PEM)",
+        "x-advanced": true,
+        "description": "Optional path to a private CA certificate PEM file for self-hosted GitLab instances."
+      }
+    }
+  }
+}

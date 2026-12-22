@@ -13,8 +13,13 @@ extensions/
 │   ├── typescript/     # 零依赖 Node 22+ TypeScript SDK（原生 WebSocket + Stdio）
 │   └── go/             # 零依赖 Go 1.22+ SDK
 └── connectors/
+    ├── email/          # 通用邮箱（IMAP IDLE/轮询 + SMTP + 附件/上下文 + MCP 工具）
     ├── example-echo/   # 最小参考连接器 & 规则/卡片测试工具
-    └── feishu-bot/     # 飞书 / Lark 开放平台长连接机器人（互动卡片双向确认 + 工具）
+    ├── feishu-bot/     # 飞书 / Lark 开放平台长连接机器人（互动卡片双向确认 + 工具）
+    ├── gitlab/         # GitLab Cloud 与私有部署（Todos / MR / Issue / 流水线 + MCP 工具）
+    ├── jira/           # Jira Cloud (v3 /search/jql + ADF) 与 Server/DC (v2 + PAT) + MCP 工具
+    ├── webhook/        # 通用 Webhook 网关（告警/事件入站验签 + 7 种出站预设 + SSRF 防护 + MCP）
+    └── wechat-ilink/   # 个人微信（ClawBot / iLink 扫码登录 + 长轮询 + 防误触审批 + MCP）
 ```
 
 ## 快速上手

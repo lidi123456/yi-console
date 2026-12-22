@@ -90,6 +90,142 @@ def load_injected_config() -> Dict[str, Any]:
         return {}
 
 
+class OutboxError(Exception):
+    """Typed outbox delivery error specifying YCP nack disposition and optional retry backoff."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        disposition: str = "retryable",
+        retry_after_sec: Optional[int] = None,
+    ):
+        super().__init__(message)
+        if disposition not in ("retryable", "permanent", "gone"):
+            disposition = "retryable"
+        self.disposition = disposition
+        self.retry_after_sec = (
+            max(1, int(retry_after_sec)) if retry_after_sec is not None else None
+        )
+
+
+class AuthChannel:
+    """Zero-dependency JSON-Lines interactive auth channel for `<cmd> --auth` subprocesses.
+
+    Emits newline-delimited JSON events (`qr`, `status`, `input_required`, `confirmed`,
+    `expired`, `cancelled`, `error`) to stdout and reads user input lines from stdin.
+    """
+
+    def __init__(self, out_stream: Any = None, in_stream: Any = None):
+        self._out = out_stream if out_stream is not None else sys.stdout
+        self._in = in_stream if in_stream is not None else sys.stdin
+
+    def _emit(self, payload: Dict[str, Any]) -> None:
+        self._out.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self._out.flush()
+
+    def emit_qr(
+        self,
+        *,
+        qr_content: Optional[str] = None,
+        qr_image_data_url: Optional[str] = None,
+        verification_url: Optional[str] = None,
+        user_code: Optional[str] = None,
+        expires_in_sec: Optional[int] = None,
+        hint: Optional[str] = None,
+        message: Optional[str] = None,
+    ) -> None:
+        ev: Dict[str, Any] = {"event": "qr"}
+        if qr_content:
+            ev["qrContent"] = qr_content
+        if qr_image_data_url:
+            ev["qrImageDataUrl"] = qr_image_data_url
+        if verification_url:
+            ev["verificationUrl"] = verification_url
+        if user_code:
+            ev["userCode"] = user_code
+        if expires_in_sec is not None:
+            ev["expiresInSec"] = int(expires_in_sec)
+        if hint:
+            ev["hint"] = hint
+        if message:
+            ev["message"] = message
+        self._emit(ev)
+
+    def emit_status(
+        self,
+        status: str,
+        *,
+        account_hint: Optional[str] = None,
+        message: Optional[str] = None,
+    ) -> None:
+        ev: Dict[str, Any] = {"event": "status", "status": status}
+        if account_hint:
+            ev["accountHint"] = account_hint
+        if message:
+            ev["message"] = message
+        self._emit(ev)
+
+    def request_input(
+        self,
+        prompt: str,
+        fields: Dict[str, Any],
+        *,
+        message: Optional[str] = None,
+    ) -> None:
+        ev: Dict[str, Any] = {
+            "event": "input_required",
+            "prompt": prompt,
+            "fields": fields,
+        }
+        if message:
+            ev["message"] = message
+        self._emit(ev)
+
+    def read_input(self) -> Optional[Dict[str, Any]]:
+        """Read one JSON-line submission from stdin (`{"action": "submit", "input": {...}}`)."""
+        line = self._in.readline()
+        if not line:
+            return None
+        try:
+            parsed = json.loads(line.strip())
+        except Exception:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        inp = parsed.get("input")
+        return inp if isinstance(inp, dict) else {}
+
+    def emit_confirmed(
+        self,
+        config_patch: Dict[str, Any],
+        *,
+        account_label: Optional[str] = None,
+        detail: Optional[str] = None,
+        owner_hint: Optional[Dict[str, Any]] = None,
+        message: Optional[str] = None,
+    ) -> None:
+        ev: Dict[str, Any] = {"event": "confirmed", "configPatch": config_patch}
+        if account_label:
+            ev["accountLabel"] = account_label
+        if detail:
+            ev["detail"] = detail
+        if owner_hint:
+            ev["ownerHint"] = owner_hint
+        if message:
+            ev["message"] = message
+        self._emit(ev)
+
+    def emit_expired(self, message: str = "QR code expired") -> None:
+        self._emit({"event": "expired", "message": message})
+
+    def emit_cancelled(self, message: str = "Authorization cancelled") -> None:
+        self._emit({"event": "cancelled", "message": message})
+
+    def emit_error(self, message: str, *, retryable: bool = True) -> None:
+        self._emit({"event": "error", "message": message, "retryable": bool(retryable)})
+
+
 @dataclass
 class McpToolSpec:
     """Tool hosted by a connector's embedded standard MCP Streamable HTTP server."""
@@ -728,6 +864,7 @@ class YcpConnector:
         reply_to_id: Optional[str] = None,
         is_thread_scoped: bool = False,
         addressed: bool = False,
+        priority: str = "normal",
         event_type: str = "im.message.created",
         bot_id: Optional[str] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
@@ -751,7 +888,10 @@ class YcpConnector:
                 "text": text,
                 "attachments": attachments or [],
             },
-            "routing": {"addressed": addressed},
+            "routing": {
+                "addressed": addressed,
+                "priority": priority if priority in ("low", "normal", "high", "urgent") else "normal",
+            },
             "occurredAt": occurred_at or int(time.time() * 1000),
             "meta": meta or {},
         }
@@ -967,6 +1107,19 @@ class YcpConnector:
             return
         try:
             ext_id = await self._outbox_handler(env)
+        except OutboxError as exc:
+            try:
+                await self.outbox_nack(
+                    outbox_id,
+                    lease_token,
+                    str(exc),
+                    disposition=exc.disposition,
+                    retry_after_sec=exc.retry_after_sec,
+                )
+            except Exception as nack_exc:
+                sys.stderr.write(f"[{self.name}] outbox/nack failed for {outbox_id}: {nack_exc}\n")
+                sys.stderr.flush()
+            return
         except Exception as exc:
             try:
                 await self.outbox_nack(outbox_id, lease_token, str(exc), disposition="retryable")

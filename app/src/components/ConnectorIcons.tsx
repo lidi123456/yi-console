@@ -32,6 +32,7 @@ const KNOWN_ICONS = new Set([
   'system-events',
   'echo',
   'wecom',
+  'wechat',
   'slack',
   'discord',
   'telegram',
@@ -40,7 +41,9 @@ const KNOWN_ICONS = new Set([
   'notion',
   'calendar',
   'linear',
+  'jira',
   'github',
+  'gitlab',
   'webhook',
   'database',
   'browser',
@@ -52,7 +55,8 @@ export function normalizeIconKey(raw?: string | null): string {
   if (!s) return 'custom';
   if (KNOWN_ICONS.has(s)) return s;
   if (s.includes('feishu') || s.includes('lark')) return 'feishu';
-  if (s.includes('wecom') || s.includes('wechat') || s.includes('wx')) return 'wecom';
+  if (s.includes('wecom')) return 'wecom';
+  if (s.includes('wechat') || s.includes('weixin') || s.includes('ilink') || s.includes('wx')) return 'wechat';
   if (s.includes('slack')) return 'slack';
   if (s.includes('discord')) return 'discord';
   if (s.includes('telegram') || s.includes('tg')) return 'telegram';
@@ -60,8 +64,10 @@ export function normalizeIconKey(raw?: string | null): string {
   if (s.includes('mail') || s.includes('imap') || s.includes('smtp')) return 'email';
   if (s.includes('notion') || s.includes('doc') || s.includes('wiki')) return 'notion';
   if (s.includes('cal')) return 'calendar';
-  if (s.includes('linear') || s.includes('jira')) return 'linear';
-  if (s.includes('github') || s.includes('gitlab') || s.includes('git')) return 'github';
+  if (s.includes('jira')) return 'jira';
+  if (s.includes('linear')) return 'linear';
+  if (s.includes('gitlab')) return 'gitlab';
+  if (s.includes('github') || s.includes('git')) return 'github';
   if (s.includes('hook')) return 'webhook';
   if (s.includes('cron') || s.includes('sched') || s.includes('timer')) return 'schedule';
   if (s.includes('system') || s.includes('session') || s.includes('event')) return 'system-events';
@@ -121,9 +127,9 @@ export function resolveExternalMeta(
 
   let category = cfgCat || manifest?.category || '';
   if (!category) {
-    if (['feishu', 'app-channel', 'wecom', 'slack', 'discord', 'telegram', 'dingtalk'].includes(icon)) {
+    if (['feishu', 'app-channel', 'wecom', 'wechat', 'slack', 'discord', 'telegram', 'dingtalk'].includes(icon)) {
       category = 'messaging';
-    } else if (['notion', 'calendar', 'email', 'linear'].includes(icon)) {
+    } else if (['notion', 'calendar', 'email', 'linear', 'jira'].includes(icon)) {
       category = 'productivity';
     } else if (['schedule', 'system-events', 'webhook'].includes(icon)) {
       category = 'automation';
@@ -262,6 +268,19 @@ function glyphSvg(icon: string, px: number) {
           />
         </svg>
       );
+    case 'wechat':
+      return (
+        <svg {...p}>
+          <path
+            fill="currentColor"
+            d="M9.6 5.2c-3.5 0-6.2 2.2-6.2 5 0 1.6.9 3 2.3 3.9l-.6 1.9 2.1-1.1c.7.2 1.6.3 2.4.3.3 0 .6 0 .9-.1-.2-.5-.3-1.1-.3-1.7 0-2.7 2.6-4.8 5.9-4.8.2 0 .4 0 .6.1-.6-2-3.5-3.5-7.1-3.5Zm-2 3.9a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8Zm4.1 0a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8Z"
+          />
+          <path
+            fill="currentColor"
+            d="M16 9.8c-2.9 0-5.2 1.8-5.2 4.1 0 2.3 2.3 4.1 5.2 4.1.6 0 1.3-.1 1.9-.3l1.7.9-.5-1.5c1.3-.8 2.1-2 2.1-3.2 0-2.3-2.3-4.1-5.2-4.1Zm-1.7 3.4a.8.8 0 1 1 0-1.6.8.8 0 0 1 0 1.6Zm3.4 0a.8.8 0 1 1 0-1.6.8.8 0 0 1 0 1.6Z"
+          />
+        </svg>
+      );
     case 'slack':
       return (
         <svg {...p}>
@@ -328,6 +347,24 @@ function glyphSvg(icon: string, px: number) {
         <svg {...p}>
           <circle cx="12" cy="12" r="7.8" stroke="currentColor" strokeWidth="1.9" />
           <path stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" d="M6.8 14.2 14.2 6.8M9.5 16.9 16.9 9.5" />
+        </svg>
+      );
+    case 'jira':
+      return (
+        <svg {...p}>
+          <path
+            fill="currentColor"
+            d="M19.8 4.4H12c0 2 1.6 3.6 3.6 3.6h1.4v1.4c0 2 1.6 3.6 3.6 3.6V5.2c0-.4-.4-.8-.8-.8ZM15.5 8.8H7.7c0 2 1.6 3.6 3.6 3.6h1.4v1.4c0 2 1.6 3.6 3.6 3.6V9.6c0-.4-.4-.8-.8-.8ZM11.2 13.1H3.4c0 2 1.6 3.6 3.6 3.6h1.4v1.4c0 2 1.6 3.6 3.6 3.6v-7.8c0-.4-.4-.8-.8-.8Z"
+          />
+        </svg>
+      );
+    case 'gitlab':
+      return (
+        <svg {...p}>
+          <path
+            fill="currentColor"
+            d="M12 20.2 15.4 9.8H8.6L12 20.2Zm0 0-3.4-10.4H3.8L12 20.2Zm-8.2-10.4L2.8 13c-.2.5 0 1.1.4 1.4L12 20.2 3.8 9.8Zm0 0h4.8L6.5 3.6c-.2-.5-.9-.5-1.1 0L3.8 9.8Zm8.2 10.4 3.4-10.4h4.8L12 20.2Zm8.2-10.4 1 3.2c.2.5 0 1.1-.4 1.4L12 20.2l8.2-10.4Zm0 0h-4.8l2.1-6.2c.2-.5.9-.5 1.1 0l1.6 6.2Z"
+          />
         </svg>
       );
     case 'github':

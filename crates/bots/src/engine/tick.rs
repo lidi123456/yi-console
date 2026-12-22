@@ -110,7 +110,8 @@ impl Engine {
             self.flush_connector_outbox(&cid).await;
         }
 
-        // 6. Tidy ended tasks
+        // 6. Prune expired interactive auth sessions and tidy ended tasks
+        self.auth_sessions.prune_expired();
         self.tidy_tasks().await;
     }
 

@@ -22,6 +22,10 @@ Machine-readable contracts: [`openrpc.json`](openrpc.json) and [`schemas/ycp-v1.
 
 In managed mode, `yi-agentd` injects `YCP_TRANSPORT=stdio`, `YCP_TOKEN`, `YCP_CONNECTOR_ID`, `YCP_GATEWAY_URL`, and `YCP_CONFIG_JSON`.
 
+### 2.1 Interactive Auth Sessions (`authType: "qrcode" | "interactive"`)
+
+Managed connectors that authenticate via QR codes, OAuth Device Code flows, or multi-step prompts may declare `"qrcode"` or `"interactive"` in `manifest.json`'s `setup.authType` and implement the `--auth` CLI mode. The daemon supervises a single ephemeral subprocess via `connectors.auth` (`start` / `poll` / `submit` / `cancel`): the connector emits newline-delimited JSON events on `stdout` (`qr`, `status`, `input_required`, `confirmed`, `expired`, `cancelled`, `error`) and reads follow-up user inputs from `stdin`. Any `configPatch` emitted in `confirmed` stays strictly inside daemon memory under `authSessionId` (never sent in plaintext to the browser) and is merged atomically on the daemon side when the connector is tested, created, or updated.
+
 ## 3. Authentication & Multi-Bot Isolation
 
 1. Within **10 seconds** of connecting, the connector MUST call `initialize` with its desktop-issued `token` (`ycp_v1_<id>.<secret>`). Any call before authentication fails with `-32008` (Unauthorized).

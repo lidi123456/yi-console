@@ -966,15 +966,40 @@ impl Engine {
                 })
                 .await?;
                 if let Ok(mut conn) = self.store.external_connector(cid) {
+                    let manifests = crate::ycp::discover_local_manifests(&self.backend.data_dir(), None);
+                    let schema_props = if !conn.manifest_dir.is_empty() {
+                        manifests
+                            .iter()
+                            .find(|m| m.dir.eq_ignore_ascii_case(&conn.manifest_dir))
+                            .and_then(|m| m.config_schema.get("properties"))
+                            .and_then(Value::as_object)
+                    } else {
+                        None
+                    };
                     if let Some(obj) = conn.config.as_object_mut() {
                         let mut touched = false;
-                        if obj.get("ownerOpenId").and_then(Value::as_str).unwrap_or("").is_empty()
-                            && sender_id.starts_with("ou_")
+                        let has_owner_user_key = schema_props.is_some_and(|p| p.contains_key("ownerUserId"))
+                            || obj.contains_key("ownerUserId");
+                        let has_owner_open_key = schema_props.is_some_and(|p| p.contains_key("ownerOpenId"))
+                            || obj.contains_key("ownerOpenId")
+                            || sender_id.starts_with("ou_");
+                        let has_default_chat_key = schema_props.is_none()
+                            || schema_props.is_some_and(|p| p.contains_key("defaultChatId"))
+                            || obj.contains_key("defaultChatId");
+
+                        if has_owner_user_key
+                            && obj.get("ownerUserId").and_then(Value::as_str).unwrap_or("").is_empty()
+                        {
+                            obj.insert("ownerUserId".into(), json!(sender_id));
+                            touched = true;
+                        } else if has_owner_open_key
+                            && obj.get("ownerOpenId").and_then(Value::as_str).unwrap_or("").is_empty()
                         {
                             obj.insert("ownerOpenId".into(), json!(sender_id));
                             touched = true;
                         }
-                        if obj.get("defaultChatId").and_then(Value::as_str).unwrap_or("").is_empty()
+                        if has_default_chat_key
+                            && obj.get("defaultChatId").and_then(Value::as_str).unwrap_or("").is_empty()
                             && !channel_id.is_empty()
                         {
                             obj.insert("defaultChatId".into(), json!(channel_id));
@@ -983,7 +1008,7 @@ impl Engine {
                         if touched {
                             conn.updated_at = now_ms();
                             let _ = self.store.save_external_connector(&conn);
-                            // Restart running managed connector so it reloads updated ownerOpenId/defaultChatId
+                            // Restart running managed connector so it reloads updated owner/defaultChat config
                             // in YCP_CONFIG_JSON immediately (and push binding metadata updates to live connectors).
                             if conn.enabled && conn.mode == "managed" && !conn.command.is_empty() {
                                 let raw_tok = self.store.kv_get("_managed_tokens", &conn.id).ok().flatten();

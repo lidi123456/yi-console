@@ -5,7 +5,7 @@
 // daemon RPC (`rpc(hostId, method, params)`), and pushes live updates via `bots.event` notifications.
 // A Bot source (`src`) is simply a `hostId` (defaulting to `'local'`).
 
-import { createContext, useContext, useSyncExternalStore } from 'react';
+import { createContext, useCallback, useContext, useSyncExternalStore } from 'react';
 import { createBotAttentionAutoResolver, type AutoResolveResult } from './botAttention';
 import { getT } from './i18n';
 import { rpc } from './transport';
@@ -599,6 +599,47 @@ export interface SchemaProp {
   items?: { enum?: string[]; type?: string };
   'x-secret'?: boolean;
   'x-ui'?: string;
+  'x-advanced'?: boolean;
+}
+
+export interface ConnectorAuthQr {
+  qrContent?: string;
+  qrImageDataUrl?: string;
+  verificationUrl?: string;
+  userCode?: string;
+  expiresAt?: number;
+  hint?: string;
+}
+
+export interface ConnectorAuthOwnerHint {
+  id: string;
+  label?: string | null;
+}
+
+export interface ConnectorAuthSnapshot {
+  authSessionId: string;
+  status:
+    | 'starting'
+    | 'pending'
+    | 'scanned'
+    | 'working'
+    | 'input_required'
+    | 'confirmed'
+    | 'expired'
+    | 'cancelled'
+    | 'error';
+  qr?: ConnectorAuthQr | null;
+  accountHint?: string | null;
+  message?: string | null;
+  inputPrompt?: string | null;
+  inputFields?: { required?: string[]; properties?: Record<string, SchemaProp> } | null;
+  accountLabel?: string | null;
+  detail?: string | null;
+  retryable?: boolean | null;
+  providedKeys?: string[];
+  ownerHint?: ConnectorAuthOwnerHint | null;
+  expiresAt?: number;
+  updatedAt?: number;
 }
 
 export interface BuiltinSpec {
@@ -830,7 +871,10 @@ export function useBotSource() {
 
 export function useBotCall() {
   const src = useBotSource();
-  return <T = unknown,>(cmd: string, args: Record<string, unknown> = {}) => botCall<T>(cmd, args, src);
+  return useCallback(
+    <T = unknown,>(cmd: string, args: Record<string, unknown> = {}) => botCall<T>(cmd, args, src),
+    [src],
+  );
 }
 
 export function useBotList(src = 'local'): BotEntry[] | null {

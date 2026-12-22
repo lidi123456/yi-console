@@ -3,6 +3,7 @@
 //! tasks with full local computer capabilities (files, terminal, AI browser, Computer Use),
 //! and bridges built-in + external YCP v1 connectors.
 
+mod auth;
 mod commands;
 mod helpers;
 mod inbox;
@@ -158,6 +159,7 @@ pub struct Engine {
     pub(super) look_around_running: Mutex<HashSet<String>>,
     pub(super) adopting_sessions: Mutex<HashSet<String>>,
     pub(super) cleaning_bots: Mutex<HashSet<String>>,
+    pub(in crate::engine) auth_sessions: auth::AuthSessionManager,
     tick_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -210,6 +212,7 @@ impl Engine {
             look_around_running: Mutex::new(HashSet::new()),
             adopting_sessions: Mutex::new(HashSet::new()),
             cleaning_bots: Mutex::new(HashSet::new()),
+            auth_sessions: auth::AuthSessionManager::default(),
             tick_stop: Mutex::new(None),
         })
     }
@@ -289,6 +292,7 @@ impl Engine {
         for h in handles {
             h.stop();
         }
+        self.auth_sessions.cancel_all();
         self.ycp.stop_all();
     }
 

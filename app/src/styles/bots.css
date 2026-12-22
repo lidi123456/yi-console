@@ -1606,6 +1606,9 @@ button.link-btn.bot-approval-heading:hover {
 .conn-ic-wecom {
   background: #059669;
 }
+.conn-ic-wechat {
+  background: #07c160;
+}
 .conn-ic-slack {
   background: #4a154b;
 }
@@ -1630,8 +1633,14 @@ button.link-btn.bot-approval-heading:hover {
 .conn-ic-linear {
   background: #4338ca;
 }
+.conn-ic-jira {
+  background: #0052cc;
+}
 .conn-ic-github {
   background: #24292f;
+}
+.conn-ic-gitlab {
+  background: #e24329;
 }
 .conn-ic-webhook {
   background: #ea580c;
@@ -3945,4 +3954,72 @@ button.link-btn.bot-approval-heading:hover {
     opacity: 0.88;
   }
 }
+
+/* ---------- Interactive Connector Auth (QR / Device Code / Multi-Step) ---------- */
+.conn-qr-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-2);
+}
+.conn-qr-head {
+  align-items: center;
+}
+.conn-qr-lead {
+  margin: 0;
+}
+.conn-qr-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.conn-qr-img-wrap {
+  position: relative;
+  align-self: center;
+  padding: 8px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+}
+.conn-qr-img {
+  display: block;
+  width: 184px;
+  height: 184px;
+}
+.conn-qr-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.conn-qr-code-row {
+  align-items: center;
+  gap: 6px;
+}
+.conn-qr-user-code {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+.conn-qr-step-form {
+  gap: 8px;
+}
+.conn-auth-owner-check {
+  margin-top: 2px;
+}
+
 

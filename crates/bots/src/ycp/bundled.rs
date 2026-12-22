@@ -1,6 +1,6 @@
 //! Official first-party YCP v1.0 connectors and the zero-dependency Python YCP SDK
 //! embedded directly into `yi-agentd` (`yi-bots`) so installed desktop builds and
-//! remote SSH/Relay daemons ship working Feishu & sandbox connectors out of the box.
+//! remote SSH/Relay daemons ship working official connectors out of the box.
 
 use crate::memory_files::write_atomic;
 use sha2::{Digest, Sha256};
@@ -36,6 +36,46 @@ const BUNDLED_FILES: &[(&str, &str)] = &[
     (
         "connectors/example-echo/main.py",
         include_str!("../../../../extensions/connectors/example-echo/main.py"),
+    ),
+    (
+        "connectors/webhook/manifest.json",
+        include_str!("../../../../extensions/connectors/webhook/manifest.json"),
+    ),
+    (
+        "connectors/webhook/main.py",
+        include_str!("../../../../extensions/connectors/webhook/main.py"),
+    ),
+    (
+        "connectors/email/manifest.json",
+        include_str!("../../../../extensions/connectors/email/manifest.json"),
+    ),
+    (
+        "connectors/email/main.py",
+        include_str!("../../../../extensions/connectors/email/main.py"),
+    ),
+    (
+        "connectors/gitlab/manifest.json",
+        include_str!("../../../../extensions/connectors/gitlab/manifest.json"),
+    ),
+    (
+        "connectors/gitlab/main.py",
+        include_str!("../../../../extensions/connectors/gitlab/main.py"),
+    ),
+    (
+        "connectors/jira/manifest.json",
+        include_str!("../../../../extensions/connectors/jira/manifest.json"),
+    ),
+    (
+        "connectors/jira/main.py",
+        include_str!("../../../../extensions/connectors/jira/main.py"),
+    ),
+    (
+        "connectors/wechat-ilink/manifest.json",
+        include_str!("../../../../extensions/connectors/wechat-ilink/manifest.json"),
+    ),
+    (
+        "connectors/wechat-ilink/main.py",
+        include_str!("../../../../extensions/connectors/wechat-ilink/main.py"),
     ),
 ];
 
@@ -371,7 +411,15 @@ mod tests {
             !found.iter().any(|m| m.id == "feishu-personal"),
             "feishu-personal must not be bundled or discovered"
         );
-        for id in ["feishu-bot", "example-echo"] {
+        for id in [
+            "feishu-bot",
+            "example-echo",
+            "webhook",
+            "email",
+            "gitlab",
+            "jira",
+            "wechat-ilink",
+        ] {
             let m = found
                 .iter()
                 .find(|m| m.id == id)
@@ -380,6 +428,10 @@ mod tests {
                 m.dir,
                 connectors_dir.join(id).display().to_string(),
                 "bundled connector `{id}` should resolve from bundled-extensions when no user override exists"
+            );
+            assert!(
+                connectors_dir.join(id).join("main.py").is_file(),
+                "bundled connector `{id}` must materialize main.py"
             );
         }
 

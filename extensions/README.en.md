@@ -13,8 +13,13 @@ extensions/
 │   ├── typescript/     # Zero-dependency Node 22+ TypeScript SDK (native WebSocket & Stdio)
 │   └── go/             # Zero-dependency Go 1.22+ SDK
 └── connectors/
+    ├── email/          # Universal Email (isolated IMAP IDLE/polling + SMTP + resources + MCP)
     ├── example-echo/   # Minimal reference connector & interactive rule/card test tool
-    └── feishu-bot/     # Feishu / Lark Open Platform long-connection bot (interactive cards + tools)
+    ├── feishu-bot/     # Feishu / Lark Open Platform long-connection bot (interactive cards + tools)
+    ├── gitlab/         # GitLab Cloud & Self-Hosted (Todos / MR / Issue / pipelines + MCP)
+    ├── jira/           # Jira Cloud (v3 /search/jql + ADF) & Server/DC (v2 + PAT) + MCP
+    ├── webhook/        # Universal Webhook Gateway (inbound verification + 7 outbound presets + SSRF protection + MCP)
+    └── wechat-ilink/   # Personal WeChat (ClawBot / iLink QR login + long polling + plain-text approvals + MCP)
 ```
 
 ## Quick Start

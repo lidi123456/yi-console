@@ -282,7 +282,7 @@
             "modeLabel": { "type": "string" },
             "recommended": { "type": "boolean" },
             "experimental": { "type": "boolean" },
-            "authType": { "type": "string", "enum": ["credentials", "oauth", "bridge"] },
+            "authType": { "type": "string", "enum": ["credentials", "oauth", "bridge", "qrcode", "interactive"] },
             "docsUrl": { "type": "string" },
             "summary": { "type": "string" },
             "steps": { "type": "array", "items": { "type": "string" } },

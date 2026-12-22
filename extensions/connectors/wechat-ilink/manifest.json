@@ -1,0 +1,79 @@
+{
+  "id": "wechat-ilink",
+  "name": "WeChat (Personal ClawBot / iLink)",
+  "version": "1.0.0",
+  "category": "messaging",
+  "icon": "wechat",
+  "group": "wechat",
+  "groupName": "WeChat",
+  "setup": {
+    "modeLabel": "Personal QR Login",
+    "experimental": true,
+    "authType": "qrcode",
+    "summary": "Connect your personal WeChat account via ClawBot / iLink QR login with long-polling and plain-text action approvals.",
+    "steps": [
+      "Click Scan QR Code to generate a personal WeChat ClawBot login QR code.",
+      "Scan the QR code with WeChat on your phone and confirm login to save bot credentials automatically.",
+      "Send any message to your bot in WeChat to establish reply context and claim ownership if prompted."
+    ],
+    "supportsOwnerClaim": true
+  },
+  "description": "Connects a personal WeChat account via the ClawBot / iLink long-polling protocol: supports interactive QR login, inbound text and attachment metadata summaries, context_token reply routing, anti-misclick plain-text confirmations, and an embedded WeChat MCP server.",
+  "language": "python",
+  "capabilities": ["inbox", "outbox", "interactions", "mcp"],
+  "command": ["python3", "main.py"],
+  "configSchema": {
+    "type": "object",
+    "required": ["botToken"],
+    "properties": {
+      "botToken": {
+        "type": "string",
+        "title": "Bot Token",
+        "x-secret": true
+      },
+      "botId": {
+        "type": "string",
+        "title": "Bot ID (ilink_bot_id)",
+        "x-advanced": true
+      },
+      "ownerUserId": {
+        "type": "string",
+        "title": "Owner User ID (ilink_user_id)",
+        "x-advanced": true
+      },
+      "baseUrl": {
+        "type": "string",
+        "title": "iLink API Base URL",
+        "default": "https://ilinkai.weixin.qq.com",
+        "x-advanced": true
+      },
+      "skRouteTag": {
+        "type": "string",
+        "title": "SK Route Tag",
+        "x-advanced": true
+      },
+      "sendTyping": {
+        "type": "boolean",
+        "title": "Send Typing Indicator Before Replying",
+        "default": true,
+        "x-advanced": true
+      },
+      "pollTimeoutSec": {
+        "type": "integer",
+        "title": "Long-Poll Timeout (seconds)",
+        "default": 35,
+        "minimum": 5,
+        "maximum": 60,
+        "x-advanced": true
+      },
+      "bareApprovalWindowSec": {
+        "type": "integer",
+        "title": "Bare Approval Reply Window (seconds)",
+        "default": 300,
+        "minimum": 60,
+        "maximum": 1800,
+        "x-advanced": true
+      }
+    }
+  }
+}

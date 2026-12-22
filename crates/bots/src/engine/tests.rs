@@ -9078,3 +9078,1311 @@ async fn yi_bot_cleanup_tasks_delete_records_mcp_owner_only_and_is_bot_rpc() {
 
     engine.shutdown();
 }
+
+#[tokio::test]
+async fn connectors_auth_interactive_session_lifecycle_and_security() {
+    let (engine, backend) = make_engine();
+
+    // Create a local mock QR/interactive connector under <data_dir>/extensions/connectors/mock-qr/
+    let ext_dir = backend.dir.join("extensions").join("connectors").join("mock-qr");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let main_py = r#"import json, os, sys
+cfg = json.loads(os.environ.get("YCP_CONFIG_JSON", "{}"))
+if "--check-config" in sys.argv:
+    tok = cfg.get("botToken", "")
+    if tok.startswith("tok_"):
+        print(json.dumps({"ok": True, "detail": f"verified:{tok[:8]}"}))
+        sys.exit(0)
+    print(json.dumps({"ok": False, "error": "invalid token"}))
+    sys.exit(1)
+if "--auth" in sys.argv:
+    mode = cfg.get("testMode", "normal")
+    if mode == "svg":
+        print(json.dumps({"event": "qr", "qrImageDataUrl": "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="}), flush=True)
+        sys.exit(0)
+    if mode == "hang":
+        print(json.dumps({"event": "qr", "qrContent": "https://example.test/hang", "expiresInSec": 300}), flush=True)
+        sys.stdin.readline()
+        sys.exit(0)
+    print(json.dumps({
+        "event": "qr",
+        "qrContent": "https://example.test/qr-login",
+        "verificationUrl": "https://example.test/verify",
+        "userCode": "CODE-99",
+        "expiresInSec": 180
+    }), flush=True)
+    print(json.dumps({"event": "status", "status": "scanned", "accountHint": "alice"}), flush=True)
+    print(json.dumps({
+        "event": "input_required",
+        "prompt": "Enter PIN",
+        "fields": {"required": ["pin"], "properties": {"pin": {"type": "string"}}}
+    }), flush=True)
+    line = sys.stdin.readline()
+    req = json.loads(line)
+    pin = req.get("input", {}).get("pin", "")
+    next_tok = "tok_reauth_999" if mode == "reauth" else f"tok_new_{pin}"
+    print(json.dumps({
+        "event": "confirmed",
+        "configPatch": {"botToken": next_tok, "ownerUserId": "wx_alice"},
+        "accountLabel": "alice-bot",
+        "ownerHint": {"id": "wx_alice", "label": "Alice"}
+    }), flush=True)
+    sys.exit(0)
+"#;
+    std::fs::write(ext_dir.join("main.py"), main_py).unwrap();
+    std::fs::write(
+        ext_dir.join("manifest.json"),
+        json!({
+            "id": "mock-qr",
+            "name": "Mock QR App",
+            "version": "1.0.0",
+            "category": "messaging",
+            "icon": "wechat",
+            "setup": { "authType": "qrcode", "supportsOwnerClaim": true },
+            "command": ["python3", "main.py"],
+            "capabilities": ["inbox", "outbox"],
+            "configSchema": {
+                "type": "object",
+                "required": ["botToken"],
+                "properties": {
+                    "botToken": { "type": "string", "x-secret": true },
+                    "ownerUserId": { "type": "string", "x-advanced": true },
+                    "note": { "type": "string" }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Create a Bot to verify owner auto-claim on create
+    let (bot_cfg, _bot_sid) = create_bot(&engine, "QR Bot", json!({})).await;
+
+    // 1. Reject unverified manifest
+    assert!(engine
+        .command("connectors.auth", json!({ "action": "start", "manifestId": "does-not-exist" }))
+        .await
+        .is_err());
+
+    // 2. Reject SVG data URL
+    let svg_res = engine
+        .command(
+            "connectors.auth",
+            json!({ "action": "start", "manifestId": "mock-qr", "config": { "testMode": "svg" } }),
+        )
+        .await
+        .unwrap();
+    let svg_sid = svg_res["authSessionId"].as_str().unwrap().to_string();
+    let mut svg_status = svg_res["status"].as_str().unwrap().to_string();
+    for _ in 0..30 {
+        if svg_status == "error" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let p = engine
+            .command("connectors.auth", json!({ "action": "poll", "authSessionId": &svg_sid }))
+            .await
+            .unwrap();
+        svg_status = p["status"].as_str().unwrap().to_string();
+    }
+    assert_eq!(svg_status, "error", "svg+xml qrImageDataUrl must be rejected");
+
+    // 3. Cancel kills hanging auth session cleanly
+    let hang_res = engine
+        .command(
+            "connectors.auth",
+            json!({ "action": "start", "manifestId": "mock-qr", "config": { "testMode": "hang" } }),
+        )
+        .await
+        .unwrap();
+    let hang_sid = hang_res["authSessionId"].as_str().unwrap().to_string();
+    let cancel_res = engine
+        .command("connectors.auth", json!({ "action": "cancel", "authSessionId": &hang_sid }))
+        .await
+        .unwrap();
+    assert_eq!(cancel_res["status"], json!("cancelled"));
+    assert!(engine
+        .command("connectors.auth", json!({ "action": "poll", "authSessionId": &hang_sid }))
+        .await
+        .is_err());
+
+    // 4. Full multi-step flow: start -> input_required -> submit -> confirmed
+    let start = engine
+        .command("connectors.auth", json!({ "action": "start", "manifestId": "mock-qr" }))
+        .await
+        .unwrap();
+    let auth_sid = start["authSessionId"].as_str().unwrap().to_string();
+    let mut snap = start;
+    for _ in 0..40 {
+        if snap["status"] == "input_required" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        snap = engine
+            .command("connectors.auth", json!({ "action": "poll", "authSessionId": &auth_sid }))
+            .await
+            .unwrap();
+    }
+    assert_eq!(snap["status"], json!("input_required"));
+    assert_eq!(snap["qr"]["qrContent"], json!("https://example.test/qr-login"));
+    assert_eq!(snap["qr"]["userCode"], json!("CODE-99"));
+    assert_eq!(snap["accountHint"], json!("alice"));
+
+    let _ = engine
+        .command(
+            "connectors.auth",
+            json!({ "action": "submit", "authSessionId": &auth_sid, "input": { "pin": "4242" } }),
+        )
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        snap = engine
+            .command("connectors.auth", json!({ "action": "poll", "authSessionId": &auth_sid }))
+            .await
+            .unwrap();
+        if snap["status"] == "confirmed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(snap["status"], json!("confirmed"));
+    assert!(snap.get("configPatch").is_none(), "raw secrets must never be returned to UI");
+    let provided: Vec<&str> = snap["providedKeys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(provided.contains(&"botToken"));
+    assert_eq!(snap["ownerHint"]["id"], json!("wx_alice"));
+
+    // 5. connectors.test merges authSessionId READ-ONLY (never consumes it) & passes required check
+    let test_res = engine
+        .command(
+            "connectors.test",
+            json!({
+                "manifestId": "mock-qr",
+                "manifestDir": ext_dir.display().to_string(),
+                "config": { "note": "first" },
+                "authSessionId": &auth_sid
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_res["ok"], json!(true), "test_res={test_res}");
+
+    // Scope mismatch (including contradictory manifestId + manifestDir) must fail
+    assert!(engine
+        .command(
+            "connectors.test",
+            json!({
+                "manifestId": "other-manifest",
+                "config": {},
+                "authSessionId": &auth_sid
+            }),
+        )
+        .await
+        .is_err());
+    assert!(engine
+        .command(
+            "connectors.test",
+            json!({
+                "manifestId": "other-manifest",
+                "manifestDir": ext_dir.display().to_string(),
+                "config": {},
+                "authSessionId": &auth_sid
+            }),
+        )
+        .await
+        .is_err());
+
+    // 6. connectors.create merges & consumes authSessionId AND auto-claims owner into BotConfig
+    let created = engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_mock_qr",
+                "name": "Mock QR",
+                "mode": "managed",
+                "enabled": false,
+                "command": ["python3", "main.py"],
+                "cwd": ext_dir.display().to_string(),
+                "manifestId": "mock-qr",
+                "manifestDir": ext_dir.display().to_string(),
+                "config": { "note": "first" },
+                "authSessionId": &auth_sid,
+                "claimOwnerFromAuth": true,
+                "bindings": [{ "botId": &bot_cfg.id, "enabled": true }]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["connector"]["id"], json!("ext_mock_qr"));
+    let stored = engine.store.external_connector("ext_mock_qr").unwrap();
+    assert_eq!(stored.config["botToken"], json!("tok_new_4242"));
+    assert_eq!(stored.config["note"], json!("first"));
+    // Consumed session cannot be reused
+    assert!(engine
+        .command("connectors.auth", json!({ "action": "poll", "authSessionId": &auth_sid }))
+        .await
+        .is_err());
+    // Owner auto-claimed on bound Bot
+    let updated_bot = engine.store.bot(&bot_cfg.id).unwrap();
+    assert!(updated_bot.config.is_owner_sender("ext_mock_qr", "wx_alice"));
+    assert!(updated_bot.config.notify.iter().any(|n| n == "ext_mock_qr"));
+
+    // 7. Re-auth on existing connector: existing <- form (********) <- auth_patch must NOT clobber fresh token!
+    let reauth_start = engine
+        .command(
+            "connectors.auth",
+            json!({ "action": "start", "id": "ext_mock_qr", "config": { "testMode": "reauth" } }),
+        )
+        .await
+        .unwrap();
+    let reauth_sid = reauth_start["authSessionId"].as_str().unwrap().to_string();
+    let mut rsnap = reauth_start;
+    for _ in 0..40 {
+        if rsnap["status"] == "input_required" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        rsnap = engine
+            .command("connectors.auth", json!({ "action": "poll", "authSessionId": &reauth_sid }))
+            .await
+            .unwrap();
+    }
+    let _ = engine
+        .command(
+            "connectors.auth",
+            json!({ "action": "submit", "authSessionId": &reauth_sid, "input": { "pin": "0000" } }),
+        )
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        rsnap = engine
+            .command("connectors.auth", json!({ "action": "poll", "authSessionId": &reauth_sid }))
+            .await
+            .unwrap();
+        if rsnap["status"] == "confirmed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(rsnap["status"], json!("confirmed"));
+
+    let _ = engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_mock_qr",
+                "config": { "botToken": "********", "note": "updated" },
+                "authSessionId": &reauth_sid
+            }),
+        )
+        .await
+        .unwrap();
+    let stored2 = engine.store.external_connector("ext_mock_qr").unwrap();
+    assert_eq!(stored2.config["botToken"], json!("tok_reauth_999"), "redacted placeholder must never overwrite re-authed secret");
+    assert_eq!(stored2.config["note"], json!("updated"));
+
+    engine.shutdown();
+}
+
+async fn read_mock_http_req(sock: &mut tokio::net::TcpStream) -> Option<(String, String, String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        let n = sock.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 256 * 1024 {
+            return None;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let first = head.lines().next()?.trim();
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let content_len: usize = head
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + 4 + content_len {
+        let n = sock.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = buf[head_end + 4..buf.len().min(head_end + 4 + content_len)].to_vec();
+    Some((method, target, head, body))
+}
+
+async fn write_mock_http_json(sock: &mut tokio::net::TcpStream, status: &str, body: &Value) {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = sock.write_all(resp.as_bytes()).await;
+    let _ = sock.write_all(&bytes).await;
+}
+
+#[tokio::test]
+async fn bundled_five_connectors_managed_stdio_e2e() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (engine, backend) = make_engine();
+    let bundled_dir = crate::ycp::ensure_bundled_extensions(&backend.dir).expect("bundled extensions materialized");
+
+    // 1. Verify all 5 new bundled connectors are discovered by `connectors.discoverLocal`.
+    let discovered = engine.command("connectors.discoverLocal", json!({})).await.unwrap();
+    let manifests = discovered["manifests"].as_array().expect("manifests array");
+    for id in ["webhook", "email", "gitlab", "jira", "wechat-ilink"] {
+        assert!(
+            manifests.iter().any(|m| m["id"].as_str() == Some(id)),
+            "expected bundled connector `{id}` in discoverLocal"
+        );
+    }
+    let manifest_dir_for = |id: &str| -> String {
+        manifests
+            .iter()
+            .find(|m| m["id"].as_str() == Some(id))
+            .and_then(|m| m["dir"].as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| bundled_dir.join(id).display().to_string())
+    };
+
+    let (bot, bot_sid) = create_bot(
+        &engine,
+        "E2E Ops Bot",
+        json!({
+            "policy": {
+                "replyOwner": "auto",
+                "replyExternal": "auto",
+                "sendExternal": "auto",
+                "toolRead": "auto"
+            }
+        }),
+    )
+    .await;
+
+    let mut mock_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+    // --- Mock 1: Webhook outbound receiver + free local port for inbound webhook listener ---
+    let webhook_out_received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let wh_out_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_out_port = wh_out_listener.local_addr().unwrap().port();
+    {
+        let rec = webhook_out_received.clone();
+        mock_handles.push(tokio::spawn(async move {
+            while let Ok((mut sock, _)) = wh_out_listener.accept().await {
+                let rec = rec.clone();
+                tokio::spawn(async move {
+                    if let Some((_m, _t, _h, body)) = read_mock_http_req(&mut sock).await {
+                        rec.lock().unwrap().push(String::from_utf8_lossy(&body).to_string());
+                        write_mock_http_json(&mut sock, "200 OK", &json!({ "ok": true })).await;
+                    }
+                });
+            }
+        }));
+    }
+    let wh_in_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    };
+
+    // --- Mock 2: GitLab HTTP server ---
+    let gitlab_comments: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let gitlab_todo_calls = Arc::new(AtomicUsize::new(0));
+    let gl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gl_port = gl_listener.local_addr().unwrap().port();
+    {
+        let comments = gitlab_comments.clone();
+        let todo_calls = gitlab_todo_calls.clone();
+        mock_handles.push(tokio::spawn(async move {
+            while let Ok((mut sock, _)) = gl_listener.accept().await {
+                let comments = comments.clone();
+                let todo_calls = todo_calls.clone();
+                tokio::spawn(async move {
+                    let Some((method, target, _h, body)) = read_mock_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let path = target.split('?').next().unwrap_or(&target);
+                    match (method.as_str(), path) {
+                        ("GET", "/api/v4/user") => {
+                            write_mock_http_json(
+                                &mut sock,
+                                "200 OK",
+                                &json!({ "id": 42, "username": "yi-bot", "name": "Yi Bot" }),
+                            )
+                            .await;
+                        }
+                        ("GET", "/api/v4/projects") => {
+                            write_mock_http_json(
+                                &mut sock,
+                                "200 OK",
+                                &json!([{ "id": 101, "path_with_namespace": "org/repo", "name": "repo", "web_url": format!("http://127.0.0.1:{gl_port}/org/repo") }]),
+                            )
+                            .await;
+                        }
+                        ("GET", "/api/v4/todos") => {
+                            let n = todo_calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                write_mock_http_json(&mut sock, "200 OK", &json!([])).await;
+                            } else {
+                                write_mock_http_json(
+                                    &mut sock,
+                                    "200 OK",
+                                    &json!([{
+                                        "id": 9001,
+                                        "action_name": "mentioned",
+                                        "body": "Please review MR !7",
+                                        "target_type": "MergeRequest",
+                                        "target": {
+                                            "iid": 7,
+                                            "title": "Fix race condition",
+                                            "web_url": format!("http://127.0.0.1:{gl_port}/org/repo/-/merge_requests/7")
+                                        },
+                                        "project": { "id": 101, "path_with_namespace": "org/repo" },
+                                        "author": { "id": 99, "username": "alice", "name": "Alice" },
+                                        "created_at": "2099-01-01T00:00:01Z"
+                                    }]),
+                                )
+                                .await;
+                            }
+                        }
+                        ("POST", "/api/v4/projects/org%2Frepo/merge_requests/7/notes") => {
+                            comments.lock().unwrap().push(String::from_utf8_lossy(&body).to_string());
+                            write_mock_http_json(&mut sock, "201 Created", &json!({ "id": 701 })).await;
+                        }
+                        _ => {
+                            write_mock_http_json(&mut sock, "404 Not Found", &json!({ "message": "not found" })).await;
+                        }
+                    }
+                });
+            }
+        }));
+    }
+
+    // --- Mock 3: Jira Cloud v3 HTTP server (strictly enforces /search/jql, returns 410 on /search) ---
+    let jira_comments: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let jira_legacy_hit = Arc::new(AtomicBool::new(false));
+    let jira_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jira_port = jira_listener.local_addr().unwrap().port();
+    {
+        let comments = jira_comments.clone();
+        let legacy_hit = jira_legacy_hit.clone();
+        mock_handles.push(tokio::spawn(async move {
+            while let Ok((mut sock, _)) = jira_listener.accept().await {
+                let comments = comments.clone();
+                let legacy_hit = legacy_hit.clone();
+                tokio::spawn(async move {
+                    let Some((method, target, _h, body)) = read_mock_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let path = target.split('?').next().unwrap_or(&target);
+                    if path == "/rest/api/3/search" {
+                        legacy_hit.store(true, Ordering::SeqCst);
+                        write_mock_http_json(&mut sock, "410 Gone", &json!({ "errorMessages": ["Removed"] })).await;
+                        return;
+                    }
+                    match (method.as_str(), path) {
+                        ("GET", "/rest/api/3/myself") => {
+                            write_mock_http_json(
+                                &mut sock,
+                                "200 OK",
+                                &json!({
+                                    "accountId": "acct_bot",
+                                    "displayName": "Yi Jira Bot",
+                                    "emailAddress": "bot@example.com"
+                                }),
+                            )
+                            .await;
+                        }
+                        ("POST", "/rest/api/3/search/jql") => {
+                            let req_jql = serde_json::from_slice::<Value>(&body)
+                                .ok()
+                                .and_then(|v| v["jql"].as_str().map(ToString::to_string))
+                                .unwrap_or_default();
+                            // Distinguish baseline sync (no `updated >=` clause) from incremental polls & MCP `jira_search`
+                            // so MCP call timing can never race with the baseline snapshot.
+                            let return_issue = req_jql.contains("updated >=") || req_jql.trim() == "project = OPS";
+                            if !return_issue {
+                                write_mock_http_json(&mut sock, "200 OK", &json!({ "issues": [], "isLast": true })).await;
+                            } else {
+                                write_mock_http_json(
+                                    &mut sock,
+                                    "200 OK",
+                                    &json!({
+                                        "issues": [{
+                                            "id": "10042",
+                                            "key": "OPS-42",
+                                            "fields": {
+                                                "summary": "Database latency spike",
+                                                "status": { "name": "Open" },
+                                                "issuetype": { "name": "Bug" },
+                                                "priority": { "name": "High" },
+                                                "project": { "key": "OPS", "name": "Operations" },
+                                                "assignee": { "accountId": "acct_bot", "displayName": "Yi Jira Bot" },
+                                                "reporter": { "accountId": "acct_alice", "displayName": "Alice" },
+                                                "updated": "2099-01-01T00:00:01.000+0000",
+                                                "description": {
+                                                    "type": "doc",
+                                                    "version": 1,
+                                                    "content": [{
+                                                        "type": "paragraph",
+                                                        "content": [{ "type": "text", "text": "P99 latency exceeded 2s" }]
+                                                    }]
+                                                },
+                                                "comment": { "total": 0, "comments": [] }
+                                            }
+                                        }],
+                                        "isLast": true
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        ("POST", "/rest/api/3/issue/OPS-42/comment") => {
+                            comments.lock().unwrap().push(String::from_utf8_lossy(&body).to_string());
+                            write_mock_http_json(&mut sock, "201 Created", &json!({ "id": "c_42" })).await;
+                        }
+                        _ => {
+                            write_mock_http_json(&mut sock, "404 Not Found", &json!({ "errorMessages": ["Not found"] })).await;
+                        }
+                    }
+                });
+            }
+        }));
+    }
+
+    // --- Mock 4: Email IMAP (with IDLE push) + SMTP servers ---
+    let imap_pushed = Arc::new(AtomicBool::new(false));
+    let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let imap_port = imap_listener.local_addr().unwrap().port();
+    {
+        let pushed = imap_pushed.clone();
+        mock_handles.push(tokio::spawn(async move {
+            let raw_msg = concat!(
+                "From: Alice <alice@example.com>\r\n",
+                "To: bot@example.com\r\n",
+                "Subject: Disk Alert\r\n",
+                "Message-ID: <msg1@example.com>\r\n",
+                "Content-Type: text/plain; charset=utf-8\r\n",
+                "\r\n",
+                "Disk 95% full on prod-db-1\r\n"
+            );
+            while let Ok((sock, _)) = imap_listener.accept().await {
+                let pushed = pushed.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut reader = BufReader::new(r);
+                    let _ = w.write_all(b"* OK mock IMAP ready\r\n").await;
+                    let mut line = String::new();
+                    let mut idle_tag: Option<String> = None;
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if let Some(tag) = idle_tag.take() {
+                            if trimmed.eq_ignore_ascii_case("DONE") {
+                                let _ = w.write_all(format!("{tag} OK IDLE completed\r\n").as_bytes()).await;
+                                continue;
+                            }
+                        }
+                        let mut parts = trimmed.splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("*").to_string();
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        let rest = parts.next().unwrap_or("");
+                        match cmd.as_str() {
+                            "CAPABILITY" => {
+                                let _ = w
+                                    .write_all(
+                                        format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY completed\r\n")
+                                            .as_bytes(),
+                                    )
+                                    .await;
+                            }
+                            "LOGIN" => {
+                                let _ = w.write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes()).await;
+                            }
+                            "LIST" => {
+                                let _ = w
+                                    .write_all(
+                                        format!(
+                                            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST completed\r\n"
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                            }
+                            "EXAMINE" | "SELECT" => {
+                                let exists = if pushed.load(Ordering::SeqCst) { 1 } else { 0 };
+                                let resp = format!(
+                                    "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
+                                     * {exists} EXISTS\r\n\
+                                     * OK [UIDVALIDITY 1] UIDs valid\r\n\
+                                     {tag} OK [READ-ONLY] {cmd} completed\r\n"
+                                );
+                                let _ = w.write_all(resp.as_bytes()).await;
+                            }
+                            "IDLE" => {
+                                let _ = w.write_all(b"+ idling\r\n").await;
+                                if !pushed.swap(true, Ordering::SeqCst) {
+                                    let _ = w.write_all(b"* 1 EXISTS\r\n").await;
+                                }
+                                idle_tag = Some(tag);
+                            }
+                            "UID" => {
+                                let up = rest.to_ascii_uppercase();
+                                if up.starts_with("SEARCH") {
+                                    let list = if pushed.load(Ordering::SeqCst) { " 1" } else { "" };
+                                    let _ = w
+                                        .write_all(
+                                            format!("* SEARCH{list}\r\n{tag} OK SEARCH completed\r\n").as_bytes(),
+                                        )
+                                        .await;
+                                } else if up.starts_with("FETCH") {
+                                    let header = format!("* 1 FETCH (UID 1 BODY[] {{{}}}\r\n", raw_msg.len());
+                                    let _ = w.write_all(header.as_bytes()).await;
+                                    let _ = w.write_all(raw_msg.as_bytes()).await;
+                                    let _ = w
+                                        .write_all(format!(")\r\n{tag} OK FETCH completed\r\n").as_bytes())
+                                        .await;
+                                } else {
+                                    let _ = w.write_all(format!("{tag} OK UID completed\r\n").as_bytes()).await;
+                                }
+                            }
+                            "NOOP" => {
+                                let _ = w.write_all(format!("{tag} OK NOOP completed\r\n").as_bytes()).await;
+                            }
+                            "LOGOUT" => {
+                                let _ = w
+                                    .write_all(format!("* BYE logging out\r\n{tag} OK LOGOUT completed\r\n").as_bytes())
+                                    .await;
+                                break;
+                            }
+                            _ => {
+                                let _ = w.write_all(format!("{tag} OK {cmd} completed\r\n").as_bytes()).await;
+                            }
+                        }
+                    }
+                });
+            }
+        }));
+    }
+
+    let smtp_sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_port = smtp_listener.local_addr().unwrap().port();
+    {
+        let sent = smtp_sent.clone();
+        mock_handles.push(tokio::spawn(async move {
+            while let Ok((sock, _)) = smtp_listener.accept().await {
+                let sent = sent.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut reader = BufReader::new(r);
+                    let _ = w.write_all(b"220 mock.smtp ESMTP ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let up = line.trim().to_ascii_uppercase();
+                        if up.starts_with("EHLO") || up.starts_with("HELO") {
+                            let _ = w.write_all(b"250-mock.smtp\r\n250 AUTH PLAIN LOGIN\r\n").await;
+                        } else if up.starts_with("AUTH") {
+                            let _ = w.write_all(b"235 2.7.0 Authentication successful\r\n").await;
+                        } else if up.starts_with("MAIL FROM")
+                            || up.starts_with("RCPT TO")
+                            || up.starts_with("NOOP")
+                            || up.starts_with("RSET")
+                        {
+                            let _ = w.write_all(b"250 OK\r\n").await;
+                        } else if up == "DATA" {
+                            let _ = w.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n").await;
+                            let mut data = String::new();
+                            loop {
+                                line.clear();
+                                let Ok(dn) = reader.read_line(&mut line).await else {
+                                    break;
+                                };
+                                if dn == 0 || line == ".\r\n" || line == ".\n" {
+                                    break;
+                                }
+                                data.push_str(&line);
+                            }
+                            sent.lock().unwrap().push(data);
+                            let _ = w.write_all(b"250 OK queued\r\n").await;
+                        } else if up.starts_with("QUIT") {
+                            let _ = w.write_all(b"221 Bye\r\n").await;
+                            break;
+                        } else {
+                            let _ = w.write_all(b"250 OK\r\n").await;
+                        }
+                    }
+                });
+            }
+        }));
+    }
+
+    // --- Mock 5: WeChat iLink HTTP server ---
+    let wx_sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+    let wx_qr_status_calls = Arc::new(AtomicUsize::new(0));
+    let wx_getupdates_calls = Arc::new(AtomicUsize::new(0));
+    let wx_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wx_port = wx_listener.local_addr().unwrap().port();
+    let wx_base_url = format!("http://127.0.0.1:{wx_port}");
+    {
+        let sent = wx_sent.clone();
+        let qr_calls = wx_qr_status_calls.clone();
+        let upd_calls = wx_getupdates_calls.clone();
+        let burl = wx_base_url.clone();
+        mock_handles.push(tokio::spawn(async move {
+            while let Ok((mut sock, _)) = wx_listener.accept().await {
+                let sent = sent.clone();
+                let qr_calls = qr_calls.clone();
+                let upd_calls = upd_calls.clone();
+                let burl = burl.clone();
+                tokio::spawn(async move {
+                    let Some((method, target, _h, body)) = read_mock_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let path = target.split('?').next().unwrap_or(&target);
+                    match (method.as_str(), path) {
+                        ("GET", "/ilink/bot/get_bot_qrcode") => {
+                            write_mock_http_json(
+                                &mut sock,
+                                "200 OK",
+                                &json!({
+                                    "qrcode": "qr_rust_e2e_1",
+                                    "qrcode_img_content": "https://weixin.qq.com/qr/rust_e2e_1"
+                                }),
+                            )
+                            .await;
+                        }
+                        ("GET", "/ilink/bot/get_qrcode_status") => {
+                            let n = qr_calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                write_mock_http_json(&mut sock, "200 OK", &json!({ "status": "scaned" })).await;
+                            } else {
+                                write_mock_http_json(
+                                    &mut sock,
+                                    "200 OK",
+                                    &json!({
+                                        "status": "confirmed",
+                                        "bot_token": "ilink_e2e_secret_tok",
+                                        "ilink_bot_id": "wx_bot_e2e",
+                                        "ilink_user_id": "wx_owner_e2e",
+                                        "baseurl": burl
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        ("POST", "/ilink/bot/getupdates") => {
+                            let n = upd_calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                // First call is `--check-config`
+                                write_mock_http_json(
+                                    &mut sock,
+                                    "200 OK",
+                                    &json!({ "ret": 0, "msgs": [], "get_updates_buf": "buf_0" }),
+                                )
+                                .await;
+                            } else if n == 1 {
+                                // First live runtime poll delivers inbound owner message with context_token
+                                write_mock_http_json(
+                                    &mut sock,
+                                    "200 OK",
+                                    &json!({
+                                        "ret": 0,
+                                        "msgs": [{
+                                            "message_id": 1001,
+                                            "from_user_id": "wx_owner_e2e",
+                                            "message_type": 1,
+                                            "context_token": "ctx_wx_e2e_1",
+                                            "item_list": [{ "type": 1, "text_item": { "text": "Check prod health" } }]
+                                        }],
+                                        "get_updates_buf": "buf_1"
+                                    }),
+                                )
+                                .await;
+                            } else {
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                write_mock_http_json(
+                                    &mut sock,
+                                    "200 OK",
+                                    &json!({ "ret": 0, "msgs": [], "get_updates_buf": "buf_1" }),
+                                )
+                                .await;
+                            }
+                        }
+                        ("POST", "/ilink/bot/getconfig") => {
+                            write_mock_http_json(&mut sock, "200 OK", &json!({ "ret": 0, "typing_ticket": "tt_e2e" }))
+                                .await;
+                        }
+                        ("POST", "/ilink/bot/sendtyping") => {
+                            write_mock_http_json(&mut sock, "200 OK", &json!({ "ret": 0 })).await;
+                        }
+                        ("POST", "/ilink/bot/sendmessage") => {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                                sent.lock().unwrap().push(v);
+                            }
+                            write_mock_http_json(&mut sock, "200 OK", &json!({ "ret": 0 })).await;
+                        }
+                        _ => {
+                            write_mock_http_json(&mut sock, "404 Not Found", &json!({ "ret": -1 })).await;
+                        }
+                    }
+                });
+            }
+        }));
+    }
+
+    // 2. Interactive QR auth flow for bundled `wechat-ilink`, followed by read-only `connectors.test` and `connectors.create`.
+    let wx_dir = manifest_dir_for("wechat-ilink");
+    let wx_auth_start = engine
+        .command(
+            "connectors.auth",
+            json!({
+                "action": "start",
+                "manifestId": "wechat-ilink",
+                "manifestDir": &wx_dir,
+                "config": { "baseUrl": &wx_base_url, "sendTyping": false }
+            }),
+        )
+        .await
+        .unwrap();
+    let wx_auth_sid = wx_auth_start["authSessionId"].as_str().unwrap().to_string();
+    let mut wx_snap = wx_auth_start;
+    for _ in 0..80 {
+        if wx_snap["status"] == "confirmed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wx_snap = engine
+            .command("connectors.auth", json!({ "action": "poll", "authSessionId": &wx_auth_sid }))
+            .await
+            .unwrap();
+    }
+    assert_eq!(wx_snap["status"], json!("confirmed"), "wechat-ilink QR auth must confirm: {wx_snap}");
+    assert!(wx_snap.get("configPatch").is_none(), "wechat-ilink botToken must never leak to UI");
+    assert_eq!(wx_snap["ownerHint"]["id"], json!("wx_owner_e2e"));
+
+    let wx_test = engine
+        .command(
+            "connectors.test",
+            json!({
+                "manifestId": "wechat-ilink",
+                "manifestDir": &wx_dir,
+                "config": { "baseUrl": &wx_base_url, "sendTyping": false },
+                "authSessionId": &wx_auth_sid
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wx_test["ok"], json!(true), "wechat-ilink check-config failed: {wx_test}");
+
+    engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_e2e_wechat",
+                "name": "WeChat E2E",
+                "mode": "managed",
+                "enabled": true,
+                "command": ["python3", "main.py"],
+                "cwd": &wx_dir,
+                "manifestId": "wechat-ilink",
+                "manifestDir": &wx_dir,
+                "config": { "baseUrl": &wx_base_url, "sendTyping": false, "pollTimeoutSec": 5 },
+                "authSessionId": &wx_auth_sid,
+                "claimOwnerFromAuth": true,
+                "bindings": [{ "botId": &bot.id, "enabled": true }]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(engine.store.bot(&bot.id).unwrap().config.is_owner_sender("ext_e2e_wechat", "wx_owner_e2e"));
+
+    // 3. Test & create the other 4 bundled connectors (`webhook`, `email`, `gitlab`, `jira`).
+    let wh_dir = manifest_dir_for("webhook");
+    let wh_cfg = json!({
+        "listenEnabled": true,
+        "listenHost": "127.0.0.1",
+        "listenPort": wh_in_port,
+        "listenPath": "/webhook",
+        "inboundSecret": "whsec_rust_e2e",
+        "outboundUrl": format!("http://127.0.0.1:{wh_out_port}/out"),
+        "outboundPreset": "generic_json",
+        "allowPrivateOutbound": true
+    });
+    let wh_test = engine
+        .command(
+            "connectors.test",
+            json!({ "manifestId": "webhook", "manifestDir": &wh_dir, "config": &wh_cfg }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wh_test["ok"], json!(true), "webhook check-config failed: {wh_test}");
+
+    let email_dir = manifest_dir_for("email");
+    let email_cfg = json!({
+        "emailAddress": "bot@example.com",
+        "imapHost": "127.0.0.1",
+        "imapPort": imap_port,
+        "imapSecurity": "none",
+        "smtpHost": "127.0.0.1",
+        "smtpPort": smtp_port,
+        "smtpSecurity": "none",
+        "password": "app_pass_e2e",
+        "folder": "INBOX",
+        "useIdle": true,
+        "markSeen": false
+    });
+    let email_test = engine
+        .command(
+            "connectors.test",
+            json!({ "manifestId": "email", "manifestDir": &email_dir, "config": &email_cfg }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(email_test["ok"], json!(true), "email check-config failed: {email_test}");
+
+    let gl_dir = manifest_dir_for("gitlab");
+    let gl_cfg = json!({
+        "baseUrl": format!("http://127.0.0.1:{gl_port}"),
+        "token": "glpat-rust-e2e-token",
+        "projects": "",
+        "watchTodos": true,
+        "watchComments": false,
+        "watchPipelines": false,
+        "pollIntervalSec": 10
+    });
+    let gl_test = engine
+        .command(
+            "connectors.test",
+            json!({ "manifestId": "gitlab", "manifestDir": &gl_dir, "config": &gl_cfg }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gl_test["ok"], json!(true), "gitlab check-config failed: {gl_test}");
+
+    let jira_dir = manifest_dir_for("jira");
+    let jira_cfg = json!({
+        "baseUrl": format!("http://127.0.0.1:{jira_port}"),
+        "authMode": "cloud_basic",
+        "email": "bot@example.com",
+        "apiToken": "jira_e2e_secret_tok",
+        "watchComments": false,
+        "pollIntervalSec": 15
+    });
+    let jira_test = engine
+        .command(
+            "connectors.test",
+            json!({ "manifestId": "jira", "manifestDir": &jira_dir, "config": &jira_cfg }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(jira_test["ok"], json!(true), "jira check-config failed: {jira_test}");
+
+    for (cid, name, mid, mdir, cfg) in [
+        ("ext_e2e_webhook", "Webhook E2E", "webhook", &wh_dir, &wh_cfg),
+        ("ext_e2e_email", "Email E2E", "email", &email_dir, &email_cfg),
+        ("ext_e2e_gitlab", "GitLab E2E", "gitlab", &gl_dir, &gl_cfg),
+        ("ext_e2e_jira", "Jira E2E", "jira", &jira_dir, &jira_cfg),
+    ] {
+        engine
+            .command(
+                "connectors.create",
+                json!({
+                    "id": cid,
+                    "name": name,
+                    "mode": "managed",
+                    "enabled": true,
+                    "command": ["python3", "main.py"],
+                    "cwd": mdir,
+                    "manifestId": mid,
+                    "manifestDir": mdir,
+                    "config": cfg,
+                    "bindings": [{ "botId": &bot.id, "enabled": true }]
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    // 4. Wait until ALL 5 managed Stdio connectors handshake and report online.
+    let expected_cids = [
+        "ext_e2e_wechat",
+        "ext_e2e_webhook",
+        "ext_e2e_email",
+        "ext_e2e_gitlab",
+        "ext_e2e_jira",
+    ];
+    let mut all_online = false;
+    for _ in 0..100 {
+        let ov = engine.command("connectors.list", json!({})).await.unwrap();
+        let exts = ov["external"].as_array().cloned().unwrap_or_default();
+        let online_count = expected_cids
+            .iter()
+            .filter(|cid| {
+                exts.iter()
+                    .find(|e| e["connector"]["id"].as_str() == Some(**cid))
+                    .and_then(|e| e["live"]["online"].as_bool())
+                    .unwrap_or(false)
+            })
+            .count();
+        if online_count == expected_cids.len() {
+            all_online = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(all_online, "all 5 bundled Managed Stdio connectors must come online");
+
+    // 5. Trigger inbound webhook HTTP POST to the live webhook connector.
+    let sentry_body = serde_json::to_vec(&json!({
+        "action": "created",
+        "data": {
+            "issue": {
+                "id": "9901",
+                "shortId": "API-99",
+                "title": "ZeroDivisionError in checkout",
+                "level": "error",
+                "project": { "slug": "checkout-api" },
+                "permalink": "https://sentry.example/issues/9901"
+            }
+        }
+    }))
+    .unwrap();
+    let mut wh_posted = false;
+    for _ in 0..40 {
+        if let Ok(mut sock) = tokio::net::TcpStream::connect(("127.0.0.1", wh_in_port)).await {
+            let req = format!(
+                "POST /webhook HTTP/1.1\r\nHost: 127.0.0.1:{wh_in_port}\r\nAuthorization: Bearer whsec_rust_e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                sentry_body.len()
+            );
+            let _ = sock.write_all(req.as_bytes()).await;
+            let _ = sock.write_all(&sentry_body).await;
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp).await;
+            if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
+                wh_posted = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(wh_posted, "live webhook connector HTTP listener must accept authenticated Sentry POST");
+
+    // 6. Wait for fast inbound events (`webhook`, `wechat-ilink`, `email` via IDLE) to land in bots.db.
+    let mut email_thread_id: Option<String> = None;
+    for _ in 0..80 {
+        let evs = engine.store.events(&bot.id, None, 100, None).unwrap();
+        let has_wh = evs.iter().any(|e| e.connector_id == "ext_e2e_webhook" && e.text.contains("ZeroDivisionError"));
+        let has_wx = evs.iter().any(|e| e.connector_id == "ext_e2e_wechat" && e.text.contains("Check prod health"));
+        let email_ev = evs.iter().find(|e| e.connector_id == "ext_e2e_email" && e.text.contains("Disk 95% full"));
+        if has_wh && has_wx {
+            if let Some(ev) = email_ev {
+                email_thread_id = Some(ev.thread.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let email_thread = email_thread_id.expect("webhook, wechat-ilink, and email IDLE inbound events must be ingested");
+
+    // 7. Enqueue Outbox replies/sends across ALL 5 connectors and verify real delivery + ack.
+    let now = now_ms();
+    let outbox_specs = [
+        (
+            "ob-e2e-webhook",
+            "ext_e2e_webhook",
+            "send",
+            crate::ycp::protocol::OutboxTarget::default(),
+            "Alert acknowledged",
+        ),
+        (
+            "ob-e2e-email",
+            "ext_e2e_email",
+            "reply",
+            crate::ycp::protocol::OutboxTarget {
+                thread_id: Some(email_thread),
+                channel_id: Some("alice@example.com".into()),
+                ..Default::default()
+            },
+            "Investigating disk alert now",
+        ),
+        (
+            "ob-e2e-gitlab",
+            "ext_e2e_gitlab",
+            "reply",
+            crate::ycp::protocol::OutboxTarget {
+                thread_id: Some("gitlab:org%2Frepo:mr:7".into()),
+                ..Default::default()
+            },
+            "LGTM from Yi Bot",
+        ),
+        (
+            "ob-e2e-jira",
+            "ext_e2e_jira",
+            "reply",
+            crate::ycp::protocol::OutboxTarget {
+                thread_id: Some("jira:OPS-42".into()),
+                ..Default::default()
+            },
+            "Triaged latency spike",
+        ),
+        (
+            "ob-e2e-wechat",
+            "ext_e2e_wechat",
+            "reply",
+            crate::ycp::protocol::OutboxTarget {
+                channel_id: Some("wx_owner_e2e".into()),
+                ..Default::default()
+            },
+            "Prod is healthy",
+        ),
+    ];
+    let mut ob_ids = Vec::new();
+    for (ikey, cid, action, target, text) in outbox_specs {
+        let row = engine
+            .enqueue_outbox(crate::store::OutboxRow {
+                id: String::new(),
+                idempotency_key: ikey.into(),
+                connector_id: cid.into(),
+                bot_id: Some(bot.id.clone()),
+                action: action.into(),
+                target,
+                payload: crate::ycp::protocol::OutboxPayload {
+                    text: text.into(),
+                    ..Default::default()
+                },
+                next_at: now,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            })
+            .await;
+        ob_ids.push((cid, row.id));
+    }
+
+    let mut all_sent = false;
+    for _ in 0..80 {
+        if ob_ids.iter().all(|(_, oid)| engine.store.outbox_get(oid).map(|r| r.state == "sent").unwrap_or(false)) {
+            all_sent = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        all_sent,
+        "all 5 connector outbox rows must reach sent: {:?}",
+        ob_ids
+            .iter()
+            .map(|(c, oid)| (*c, engine.store.outbox_get(oid).ok().map(|r| (r.state, r.error))))
+            .collect::<Vec<_>>()
+    );
+    assert!(webhook_out_received.lock().unwrap().iter().any(|b| b.contains("Alert acknowledged")));
+    assert!(smtp_sent.lock().unwrap().iter().any(|b| b.contains("Investigating disk alert now")));
+    assert!(gitlab_comments.lock().unwrap().iter().any(|b| b.contains("LGTM from Yi Bot")));
+    assert!(jira_comments.lock().unwrap().iter().any(|b| b.contains("Triaged latency spike")));
+    assert!(
+        wx_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v["msg"]["context_token"] == json!("ctx_wx_e2e_1")),
+        "wechat-ilink outbox must echo cached context_token"
+    );
+
+    // 8. Verify `yi_mcp` progressive disclosure (`mcp_guide` + read-only `mcp_call`) on ALL 5 connectors!
+    let guide_root = engine.mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({})).await.unwrap();
+    let guide_txt = guide_root["content"][0]["text"].as_str().unwrap_or("");
+    for srv in ["webhook", "email", "gitlab", "jira", "wechat"] {
+        assert!(guide_txt.contains(srv), "mcp_guide() missing server `{srv}`: {guide_txt}");
+    }
+
+    for (srv, tool, args, expected_marker) in [
+        ("webhook", "webhook_status", json!({}), "/webhook"),
+        ("email", "email_list_folders", json!({}), "INBOX"),
+        ("gitlab", "gitlab_list_projects", json!({}), "org/repo"),
+        ("jira", "jira_search", json!({ "jql": "project = OPS" }), "OPS-42"),
+        ("wechat", "wechat_session_status", json!({}), "wx_bot_e2e"),
+    ] {
+        let call = engine
+            .mcp_call(
+                &bot_sid,
+                EXT_MCP_SERVER,
+                "mcp_call",
+                json!({ "server": srv, "tool": tool, "arguments": args }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(call["isError"], json!(false), "mcp_call {srv}:{tool} failed: {call}");
+        let out_txt = call["content"][0]["text"].as_str().unwrap_or("");
+        let inner: Value = serde_json::from_str(out_txt).unwrap_or_else(|e| {
+            panic!("mcp_call {srv}:{tool} did not return valid JSON wrapper ({e}): {out_txt}")
+        });
+        assert_ne!(inner["isError"], json!(true), "inner MCP tool {srv}:{tool} returned error: {inner}");
+        assert!(
+            out_txt.contains(expected_marker),
+            "mcp_call {srv}:{tool} missing expected marker `{expected_marker}`: {out_txt}"
+        );
+        assert!(
+            !out_txt.contains("whsec_rust_e2e")
+                && !out_txt.contains("app_pass_e2e")
+                && !out_txt.contains("glpat-rust-e2e-token")
+                && !out_txt.contains("jira_e2e_secret_tok")
+                && !out_txt.contains("ilink_e2e_secret_tok"),
+            "mcp_call {srv}:{tool} leaked secret: {out_txt}"
+        );
+    }
+
+    // 9. Wait for scheduled polling cycles on GitLab (10s) and Jira (15s) to push inbound events into bots.db.
+    let mut polled_gl = false;
+    let mut polled_jira = false;
+    for _ in 0..300 {
+        let evs = engine.store.events(&bot.id, None, 100, None).unwrap();
+        polled_gl = evs.iter().any(|e| e.connector_id == "ext_e2e_gitlab" && e.text.contains("Fix race condition"));
+        polled_jira = evs.iter().any(|e| e.connector_id == "ext_e2e_jira" && e.text.contains("OPS-42"));
+        if polled_gl && polled_jira {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(polled_gl, "gitlab live Managed Stdio connector must ingest Todo event into bots.db");
+    assert!(polled_jira, "jira live Managed Stdio connector must ingest Cloud /search/jql issue event into bots.db");
+    assert!(!jira_legacy_hit.load(Ordering::SeqCst), "jira Cloud must never call removed /rest/api/3/search");
+
+    engine.shutdown();
+    for h in mock_handles {
+        h.abort();
+    }
+}
+
+

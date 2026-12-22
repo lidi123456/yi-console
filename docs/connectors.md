@@ -71,13 +71,22 @@ asyncio.run(conn.run())
    - `"icon"`（内置图标键，或扩展目录内相对路径如 `"./icon.svg"` / `"./icon.png"`，≤ 64 KiB）
    - `"group"` / `"groupName"`（将同一应用的不同接入方式合并展示为一张卡片）
    - `"developerOnly": true`（仅在连接器「开发者模式」下展示，避免干扰普通用户）
-   - `"setup"`（分步获取凭证引导 `steps`、`docsUrl`、`recommended`、`experimental`、`supportsOwnerClaim`）
+   - `"setup"`（分步获取凭证引导 `steps`、`docsUrl`、`recommended`、`experimental`、`supportsOwnerClaim`、`authType`: `credentials` / `oauth` / `bridge` / `qrcode` / `interactive`）
+   - `"configSchema"` 支持字段级 `"x-secret": true`（密文输入与脱敏存储）和 `"x-advanced": true`（折叠至「高级设置」区块）
    - 实现 `--check-config` CLI 参数（读取 `YCP_CONFIG_JSON` 并输出 `{"ok": true/false, "detail"/"error": "..."}`），用户点击「测试连接」即可当场校验凭证。
+   - 若 `"authType"` 为 `"qrcode"` 或 `"interactive"`，实现单进程 JSON-Lines `--auth` 会话协议（详见 [`protocol/ycp-v1/SPEC.md`](../protocol/ycp-v1/SPEC.md) §2.1），支持二维码扫码、Device Flow、2FA 补录及编辑页重新扫码刷新凭证（凭证仅由守护进程在内存中原子合并，不下发浏览器）。
 
 ## 官方开箱连接器
 
-- [`extensions/connectors/example-echo/`](../extensions/connectors/example-echo/README.md)：最小参考模板与测试工具。
-- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md)：飞书 / Lark 开放平台长连接机器人（零外部依赖、支持富文本/附件、互动卡片双向确认、飞书工具）。
+所有官方零依赖 Python 连接器已随 `yi-agentd` 内嵌打包并在首次启动时自动释放到 `~/.yi-console/bundled-extensions/`（用户在 `~/.yi-console/extensions/connectors/` 下的同名扩展始终优先覆盖）：
+
+- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md)：飞书 / Lark 开放平台长连接机器人（零外部依赖、支持富文本/附件、互动卡片双向确认、飞书 MCP 工具）。
+- [`extensions/connectors/wechat-ilink/`](../extensions/connectors/wechat-ilink/README.md)：个人微信（ClawBot / iLink 长轮询协议，二维码扫码登录与编辑重扫、文本与附件元信息摘要、`context_token` 回复路由、防误触纯文本审批、微信 MCP 工具）。
+- [`extensions/connectors/webhook/`](../extensions/connectors/webhook/README.md)：通用 Webhook 网关（支持 Sentry / Alertmanager / Grafana / GitHub / GitLab / 通用 JSON 入站验签，7 种出站预设与连接级 SSRF 防护、MCP 工具）。
+- [`extensions/connectors/email/`](../extensions/connectors/email/README.md)：通用邮箱连接器（IMAP IDLE 推送 / 轮询隔离连接、SMTP 线程回复与防 Header 注入、`context/read` 与 `media/fetch` 附件拉取、4 个邮箱 MCP 工具）。
+- [`extensions/connectors/gitlab/`](../extensions/connectors/gitlab/README.md)：GitLab Cloud 与私有部署（监控 Todos、MR/Issue 评论、失败流水线、线程回复与上下文阅读、7 个 GitLab MCP 工具）。
+- [`extensions/connectors/jira/`](../extensions/connectors/jira/README.md)：Jira Cloud（REST v3 `/rest/api/3/search/jql` + ADF）与 Server / Data Center（REST v2 + PAT），支持工单与评论监控、出站评论、上下文读取与 6 个 Jira MCP 工具。
+- [`extensions/connectors/example-echo/`](../extensions/connectors/example-echo/README.md)：最小参考模板与规则/卡片沙盒测试工具。
 
 ## 合规验证
 

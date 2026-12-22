@@ -1,0 +1,128 @@
+{
+  "id": "webhook",
+  "name": "Universal Webhook Gateway",
+  "version": "1.0.0",
+  "category": "automation",
+  "icon": "webhook",
+  "group": "webhook",
+  "groupName": "Webhook",
+  "setup": {
+    "modeLabel": "Inbound & Outbound Webhook",
+    "recommended": true,
+    "authType": "credentials",
+    "summary": "Receive alerts and events from Sentry, Alertmanager, Grafana, GitHub, GitLab, or any HTTP webhook, and deliver outbound notifications with SSRF-protected presets.",
+    "steps": [
+      "Enable the inbound HTTP listener and optionally set an Inbound Secret for Bearer, X-Webhook-Token, or HMAC-SHA256 verification.",
+      "Optionally configure an Outbound Webhook URL and payload preset (Generic JSON, Feishu, WeCom, DingTalk, Slack, Bark, or ntfy).",
+      "Test the configuration, save, and bind this connector to one or more Bots."
+    ]
+  },
+  "description": "Zero-dependency universal HTTP webhook gateway supporting inbound alert/event ingestion (Sentry, Prometheus Alertmanager, Grafana, GitHub, GitLab, generic JSON/text), SSRF-protected outbound delivery presets, and standard MCP tools.",
+  "language": "python",
+  "capabilities": ["inbox", "outbox", "mcp"],
+  "command": ["python3", "main.py"],
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "listenEnabled": {
+        "type": "boolean",
+        "title": "Enable Inbound HTTP Listener",
+        "default": true,
+        "description": "Start a local HTTP server to receive incoming webhooks and forward them to bound Bots."
+      },
+      "listenPort": {
+        "type": "integer",
+        "title": "Inbound Listen Port",
+        "default": 19880,
+        "minimum": 1,
+        "maximum": 65535,
+        "description": "TCP port for the inbound webhook HTTP listener (1-65535)."
+      },
+      "inboundSecret": {
+        "type": "string",
+        "title": "Inbound Auth Secret",
+        "x-secret": true,
+        "description": "Optional shared secret verified via Authorization: Bearer, X-Webhook-Token, or HMAC-SHA256 signature headers."
+      },
+      "outboundUrl": {
+        "type": "string",
+        "title": "Outbound Webhook URL",
+        "description": "Target HTTP(S) URL for outbound Bot replies, notifications, and webhook_send MCP calls."
+      },
+      "outboundPreset": {
+        "type": "string",
+        "title": "Outbound Payload Preset",
+        "enum": [
+          "generic_json",
+          "feishu_webhook",
+          "wecom_webhook",
+          "dingtalk_webhook",
+          "slack_webhook",
+          "bark",
+          "ntfy"
+        ],
+        "default": "generic_json",
+        "description": "Payload format and signing scheme used for outbound webhook delivery."
+      },
+      "listenHost": {
+        "type": "string",
+        "title": "Inbound Listen Host",
+        "default": "127.0.0.1",
+        "x-advanced": true,
+        "description": "Bind address for the inbound HTTP listener (use 127.0.0.1 for local or reverse-proxied access)."
+      },
+      "listenPath": {
+        "type": "string",
+        "title": "Inbound Endpoint Path",
+        "default": "/webhook",
+        "x-advanced": true,
+        "description": "HTTP path accepting incoming webhook POST requests (must start with /)."
+      },
+      "payloadPreset": {
+        "type": "string",
+        "title": "Inbound Payload Preset",
+        "enum": [
+          "auto",
+          "generic",
+          "sentry",
+          "alertmanager",
+          "grafana",
+          "github",
+          "gitlab"
+        ],
+        "default": "auto",
+        "x-advanced": true,
+        "description": "Parser used for inbound payloads; auto detects Sentry, Alertmanager, Grafana, GitHub, GitLab, or generic payloads."
+      },
+      "outboundSecret": {
+        "type": "string",
+        "title": "Outbound Signing Secret / Token",
+        "x-secret": true,
+        "x-advanced": true,
+        "description": "Optional secret used for Bearer auth (generic_json, bark, ntfy) or HMAC-SHA256 signing (Feishu, DingTalk)."
+      },
+      "outboundHeadersJson": {
+        "type": "string",
+        "title": "Extra Outbound Headers (JSON)",
+        "x-advanced": true,
+        "description": "Optional JSON object of additional HTTP headers sent with outbound requests to the configured outboundUrl."
+      },
+      "allowPrivateOutbound": {
+        "type": "boolean",
+        "title": "Allow Private / Loopback Outbound URLs",
+        "default": false,
+        "x-advanced": true,
+        "description": "Permit outbound requests to loopback, RFC1918 private, CGNAT, link-local, or ULA IP addresses."
+      },
+      "maxBodyBytes": {
+        "type": "integer",
+        "title": "Max Inbound Body Size (Bytes)",
+        "default": 1048576,
+        "minimum": 4096,
+        "maximum": 4194304,
+        "x-advanced": true,
+        "description": "Maximum allowed inbound HTTP body size in bytes (clamped to 4096-4194304)."
+      }
+    }
+  }
+}

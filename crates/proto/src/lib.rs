@@ -3575,6 +3575,7 @@ pub mod methods {
     pub const CONNECTORS_TOOLS: &str = "connectors.tools";
     pub const CONNECTORS_CALL_TOOL: &str = "connectors.callTool";
     pub const CONNECTORS_TEST: &str = "connectors.test";
+    pub const CONNECTORS_AUTH: &str = "connectors.auth";
     pub const CONNECTORS_INSTALL: &str = "connectors.install";
 
     /// Host personal long-term memory (`yi_memory`)
@@ -3799,6 +3800,7 @@ pub mod methods {
                 | CONNECTORS_TOOLS
                 | CONNECTORS_CALL_TOOL
                 | CONNECTORS_TEST
+                | CONNECTORS_AUTH
                 | CONNECTORS_INSTALL
         )
     }

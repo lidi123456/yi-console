@@ -91,7 +91,7 @@ pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 /// discarding excess bytes until `\n` (or EOF) and decoding lossily as UTF-8.
 /// Never returns `InvalidData` on oversized lines or non-UTF-8 bytes so draining subprocess stderr
 /// never breaks and closes the pipe.
-async fn read_lossy_bounded_line<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_lossy_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> std::io::Result<Option<String>> {

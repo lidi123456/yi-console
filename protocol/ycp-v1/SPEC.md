@@ -22,6 +22,10 @@ Yi Connector Protocol（YCP）是 Yi Console 守护进程（`yi-agentd`）与外
 
 托管模式下 `yi-agentd` 自动注入环境变量：`YCP_TRANSPORT=stdio`、`YCP_TOKEN`、`YCP_CONNECTOR_ID`、`YCP_GATEWAY_URL`、`YCP_CONFIG_JSON`。
 
+### 2.1 交互式认证会话（`authType: "qrcode" | "interactive"`）
+
+对于支持扫码登录、Device Code 或多步交互鉴权的托管连接器，可在 `manifest.json` 的 `setup.authType` 中声明 `"qrcode"` 或 `"interactive"`，并实现 `--auth` 命令行模式。守护进程通过 `connectors.auth`（`start` / `poll` / `submit` / `cancel`）托管单个短生命周期子进程：连接器向 `stdout` 逐行输出标准 JSON-Lines 事件（`qr`、`status`、`input_required`、`confirmed`、`expired`、`cancelled`、`error`），并从 `stdin` 读取用户提交的多步输入。认证成功后返回的 `configPatch` 仅保存在守护进程内存态 `authSessionId` 中（不下发明文给浏览器），在创建或更新连接器时由守护进程服务端原子合并。
+
 ## 3. 鉴权与多 Bot 识别
 
 1. 连接建立后 **10 秒内**，连接器必须先发送 `initialize` 请求并携带桌面端签发的凭证 `token`（格式 `ycp_v1_<id>.<secret>`）。未认证前任何其他方法均返回 `-32008`（Unauthorized）。

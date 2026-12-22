@@ -47,7 +47,6 @@ import {
 } from './ConnectorIcons';
 import {
   ConnectAppModal,
-  SchemaField,
   TokenRevealModal,
   appGroupName,
   appGroupValue,
@@ -55,6 +54,8 @@ import {
   schemaDefaults,
   type ConnectRevealInfo,
 } from './ConnectAppModal';
+import { SchemaField } from './ConnectorSchemaField';
+import { ConnectorAuthPanel, type ConfirmedAuthState } from './ConnectorAuthPanel';
 
 const t = getT('bots');
 const ALL_SCOPES = ['inbox:write', 'outbox:write', 'mcp:expose', 'interactions:resolve', 'resources:read'] as const;
@@ -82,10 +83,14 @@ function capLabel(c: string): string {
       return t('capMcp');
     case 'tools':
       return t('capTools');
+    case 'resources.context':
     case 'context.read':
       return t('capContext');
+    case 'resources.media':
     case 'media.fetch':
       return t('capMedia');
+    case 'interactions':
+      return t('capInteractive');
     default:
       return c;
   }
@@ -818,6 +823,10 @@ function CustomConnectorModal({
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
   const [selectedBots, setSelectedBots] = useState<string[]>(() => (!isEdit && bots.length === 1 ? [bots[0].id] : []));
   const [busy, setBusy] = useState(false);
+  const [authState, setAuthState] = useState<ConfirmedAuthState | null>(null);
+  const [claimOwnerFromAuth, setClaimOwnerFromAuth] = useState(true);
+  const isInteractiveAuth =
+    manifest?.setup?.authType === 'qrcode' || manifest?.setup?.authType === 'interactive';
 
   const toggleBot = (bid: string) =>
     setSelectedBots((prev) => (prev.includes(bid) ? prev.filter((x) => x !== bid) : [...prev, bid]));
@@ -855,6 +864,8 @@ function CustomConnectorModal({
           command,
           cwd: cwd.trim(),
           config: parsedConfig,
+          authSessionId: authState?.authSessionId,
+          claimOwnerFromAuth: authState ? claimOwnerFromAuth : undefined,
         });
         if (mode === 'standalone' && res?.token) {
           onSaved({
@@ -880,7 +891,10 @@ function CustomConnectorModal({
           command,
           cwd: cwd.trim(),
           config: parsedConfig,
+          manifestId: manifest?.id,
           manifestDir: manifest?.dir ?? '',
+          authSessionId: authState?.authSessionId,
+          claimOwnerFromAuth: authState ? claimOwnerFromAuth : undefined,
           bindings: selectedBots.map((botId) => ({ botId, enabled: true })),
         });
         if (mode === 'standalone') {
@@ -945,6 +959,29 @@ function CustomConnectorModal({
                 <label>{t('managedCwd')}</label>
                 <input className="mono" value={cwd} onChange={(e) => setCwd(e.target.value)} />
               </div>
+            </>
+          )}
+          {isInteractiveAuth && mode === 'managed' && (
+            <>
+              <ConnectorAuthPanel
+                connectorId={isEdit ? initial?.id : undefined}
+                manifestId={!isEdit ? manifest?.id : undefined}
+                manifestDir={!isEdit ? manifest?.dir : undefined}
+                config={cfgObj}
+                isReauth={isEdit}
+                onConfirmed={(st) => setAuthState(st)}
+                onCleared={() => setAuthState(null)}
+              />
+              {authState?.ownerHint?.id && (
+                <label className="row check small conn-auth-owner-check">
+                  <input
+                    type="checkbox"
+                    checked={claimOwnerFromAuth}
+                    onChange={(e) => setClaimOwnerFromAuth(e.target.checked)}
+                  />
+                  <span>{t('authClaimOwnerCheck')}</span>
+                </label>
+              )}
             </>
           )}
           <div className="field">
@@ -1402,6 +1439,20 @@ export function ConnectorsView() {
     return () => window.removeEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src]);
+
+  // Gently poll while any enabled connector is still connecting so tiles flip to Online automatically.
+  const hasConnectingExternal = useMemo(
+    () => (data?.external ?? []).some((e) => e.connector.enabled && !e.live?.online),
+    [data],
+  );
+  useEffect(() => {
+    if (!hasConnectingExternal) return;
+    const id = window.setInterval(() => {
+      void load();
+    }, 1500);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src, hasConnectingExternal]);
 
   const toggleDevMode = () => {
     const next = !devMode;
