@@ -428,9 +428,12 @@ fn apply_auth_event(state: &Arc<Mutex<AuthSessionState>>, msg: &Value) -> bool {
             if let Some(ah) = msg.get("accountHint").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                 st.account_hint = Some(ah.to_string());
             }
-            if let Some(m) = msg.get("message").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                st.message = Some(m.to_string());
-            }
+            st.message = msg
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             false
         }
         "input_required" => {

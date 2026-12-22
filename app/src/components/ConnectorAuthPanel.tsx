@@ -119,11 +119,12 @@ export function ConnectorAuthPanel({
     onClearedRef.current();
   }, [connectorId, manifestId, manifestDir, cancelSession]);
 
-  // Clear previous step form values whenever a new multi-step prompt arrives.
+  // Clear previous step form values whenever a new multi-step prompt arrives (including retry prompts).
   const inputFieldsKey = snap?.inputFields ? JSON.stringify(snap.inputFields) : '';
+  const inputPromptKey = snap?.status === 'input_required' ? `${snap.inputPrompt ?? ''}:${snap.updatedAt ?? ''}` : '';
   useEffect(() => {
     setStepInput({});
-  }, [inputFieldsKey]);
+  }, [inputFieldsKey, inputPromptKey]);
 
   // Render QR data URL whenever primitive QR payload values change (never cancel in-flight render on poll re-renders).
   const qrImageDataUrl = snap?.qr?.qrImageDataUrl?.trim() || '';
@@ -149,7 +150,7 @@ export function ConnectorAuthPanel({
     if (content === lastQrKeyRef.current) return;
     lastQrKeyRef.current = content;
     let alive = true;
-    QRCode.toDataURL(content, { margin: 1, width: 220 })
+    QRCode.toDataURL(content, { margin: 3, width: 260, errorCorrectionLevel: 'M' })
       .then((url) => {
         if (alive && mountedRef.current) setQrImg(url);
       })
@@ -419,7 +420,15 @@ export function ConnectorAuthPanel({
           )}
 
           {snap.status === 'input_required' && inputEntries.length > 0 && (
-            <div className="form conn-qr-step-form">
+            <div
+              className="form conn-qr-step-form"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !submitting) {
+                  e.preventDefault();
+                  void submitStep();
+                }
+              }}
+            >
               {inputEntries.map(([k, prop]) => (
                 <SchemaField
                   key={k}

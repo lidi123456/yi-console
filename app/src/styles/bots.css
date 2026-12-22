@@ -3979,15 +3979,16 @@ button.link-btn.bot-approval-heading:hover {
 .conn-qr-img-wrap {
   position: relative;
   align-self: center;
-  padding: 8px;
+  padding: 10px;
   border-radius: 10px;
   background: #ffffff;
   border: 1px solid var(--border);
 }
 .conn-qr-img {
   display: block;
-  width: 184px;
-  height: 184px;
+  width: 220px;
+  height: 220px;
+  image-rendering: pixelated;
 }
 .conn-qr-overlay {
   position: absolute;

@@ -111,24 +111,12 @@ class MockILinkServer:
                     self._send_json(200, {"ok": True})
                     return
 
-                if parsed.path == "/ilink/bot/get_bot_qrcode":
-                    with parent.lock:
-                        parent.qr_fetch_calls.append({"query": qs, "headers": hdrs})
-                        if "authorization" in hdrs or "x-wechat-uin" in hdrs:
-                            parent.auth_header_violations.append("get_bot_qrcode received forbidden auth/UIN headers")
-                        resp = {"qrcode": parent.qr_code, "qrcode_img_content": parent.qr_img_content}
-                    if qs.get("bot_type") != ["3"]:
-                        self._send_json(400, {"errcode": -1, "errmsg": "expected bot_type=3"})
-                        return
-                    self._send_json(200, resp)
-                    return
-
                 if parsed.path == "/ilink/bot/get_qrcode_status":
                     with parent.lock:
                         parent.qr_status_calls.append({"query": qs, "headers": hdrs})
                         if "authorization" in hdrs or "authorizationtype" in hdrs or "x-wechat-uin" in hdrs:
                             parent.auth_header_violations.append("get_qrcode_status received forbidden auth/UIN headers")
-                        if hdrs.get("ilink-app-id") != "bot" or hdrs.get("ilink-app-clientversion") != "196608":
+                        if hdrs.get("ilink-app-id") != "bot" or hdrs.get("ilink-app-clientversion") != "132106":
                             parent.auth_header_violations.append("get_qrcode_status missing required iLink-App headers")
                         if parent.qr_status_sequence:
                             item = parent.qr_status_sequence.pop(0)
@@ -141,8 +129,36 @@ class MockILinkServer:
 
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
                 hdrs = self._headers_lower()
                 body = self._read_json()
+
+                if parsed.path == "/ilink/bot/get_bot_qrcode":
+                    with parent.lock:
+                        call_num = len(parent.qr_fetch_calls) + 1
+                        parent.qr_fetch_calls.append({"query": qs, "headers": hdrs, "body": body})
+                        if "authorization" in hdrs:
+                            parent.auth_header_violations.append("get_bot_qrcode received unexpected Authorization header")
+                        if hdrs.get("authorizationtype") != "ilink_bot_token":
+                            parent.auth_header_violations.append("get_bot_qrcode missing AuthorizationType header")
+                        if not hdrs.get("x-wechat-uin"):
+                            parent.auth_header_violations.append("get_bot_qrcode missing X-WECHAT-UIN header")
+                        if hdrs.get("ilink-app-id") != "bot" or hdrs.get("ilink-app-clientversion") != "132106":
+                            parent.auth_header_violations.append("get_bot_qrcode missing required iLink-App headers")
+                        if not isinstance(body.get("local_token_list"), list):
+                            parent.auth_header_violations.append("get_bot_qrcode missing local_token_list array body")
+                        if call_num == 1:
+                            resp = {"qrcode": parent.qr_code, "qrcode_img_content": parent.qr_img_content}
+                        else:
+                            resp = {
+                                "qrcode": f"{parent.qr_code}_r{call_num}",
+                                "qrcode_img_content": f"{parent.qr_img_content}&refresh={call_num}",
+                            }
+                    if qs.get("bot_type") != ["3"]:
+                        self._send_json(400, {"errcode": -1, "errmsg": "expected bot_type=3"})
+                        return
+                    self._send_json(200, resp)
+                    return
 
                 if parsed.path == "/redirect-target":
                     with parent.lock:
@@ -306,6 +322,30 @@ class TestWeChatILinkStaticAndManifest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Expected rejection for {bad!r}"):
                 wx.validate_ilink_base_url(bad)
 
+    def test_resolve_redirect_base_url_validation(self) -> None:
+        self.assertEqual(
+            wx.resolve_redirect_base_url("sz-ilinkai.weixin.qq.com", allow_loopback_http=False),
+            "https://sz-ilinkai.weixin.qq.com",
+        )
+        self.assertEqual(
+            wx.resolve_redirect_base_url("https://sh-ilinkai.weixin.qq.com:8443/", allow_loopback_http=False),
+            "https://sh-ilinkai.weixin.qq.com:8443",
+        )
+        self.assertEqual(
+            wx.resolve_redirect_base_url("127.0.0.1:18080", allow_loopback_http=True),
+            "http://127.0.0.1:18080",
+        )
+        for bad in (
+            "",
+            "127.0.0.1:8080",
+            "localhost",
+            "https://127.0.0.1:8443",
+            "http://evil.example.com",
+            "evil.example.com/steal",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected redirect rejection for {bad!r}"):
+                wx.resolve_redirect_base_url(bad, allow_loopback_http=False)
+
     def test_extract_message_id_skips_proto3_zero(self) -> None:
         # Proto3 default 0 / "0" must be skipped in favor of client_id or content hash
         self.assertEqual(
@@ -443,12 +483,137 @@ class TestWeChatILinkSubprocessCli(unittest.TestCase):
         self.assertNotIn("botId", patch_obj)
         self.assertNotIn("ownerUserId", patch_obj)
 
-    def test_auth_subprocess_expired(self) -> None:
-        self.srv.qr_status_sequence = [{"status": "wait"}, {"status": "expired"}]
+    def test_auth_subprocess_expired_refreshes_up_to_limit(self) -> None:
+        self.srv.qr_status_sequence = [
+            {"status": "wait"},
+            {"status": "expired"},
+            {"status": "expired"},
+            {"status": "expired"},
+        ]
         proc = self._run_cli("--auth", {"baseUrl": self.srv.base_url})
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
         events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual([e["event"] for e in events], ["qr", "expired"])
+        self.assertEqual([e["event"] for e in events], ["qr", "qr", "qr", "expired"])
+        self.assertEqual(len(self.srv.qr_fetch_calls), 3)
+        self.assertEqual(events[0]["qrContent"], self.srv.qr_img_content)
+        self.assertIn("refresh=2", events[1]["qrContent"])
+        self.assertIn("refresh=3", events[2]["qrContent"])
+
+    def test_auth_subprocess_scaned_but_redirect_switches_host(self) -> None:
+        redirect_srv = MockILinkServer()
+        try:
+            self.srv.qr_status_sequence = [
+                {"status": "wait"},
+                {"status": "scaned_but_redirect", "redirect_host": f"127.0.0.1:{redirect_srv.port}"},
+            ]
+            redirect_srv.qr_status_sequence = [
+                {"status": "scaned"},
+                {
+                    "status": "confirmed",
+                    "bot_token": "tok_redirected_ok",
+                    "ilink_bot_id": "bot_idc@im.bot",
+                    "ilink_user_id": "wx_idc_owner@im.wechat",
+                },
+            ]
+            proc = self._run_cli("--auth", {"baseUrl": self.srv.base_url})
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
+            events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+            self.assertEqual([e["event"] for e in events], ["qr", "status", "confirmed"])
+            self.assertEqual(events[1]["status"], "scanned")
+            confirmed = events[2]
+            self.assertEqual(confirmed["configPatch"]["botToken"], "tok_redirected_ok")
+            # When server omits `baseurl`, connector preserves the redirected IDC origin.
+            self.assertEqual(confirmed["configPatch"]["baseUrl"], redirect_srv.base_url)
+            self.assertEqual(len(self.srv.qr_status_calls), 2)
+            self.assertEqual(len(redirect_srv.qr_status_calls), 2)
+            self.assertEqual(redirect_srv.qr_status_calls[0]["query"].get("qrcode"), [self.srv.qr_code])
+            self.assertEqual(self.srv.auth_header_violations, [])
+            self.assertEqual(redirect_srv.auth_header_violations, [])
+        finally:
+            redirect_srv.close()
+
+    def test_auth_subprocess_need_verifycode_retry_and_confirm(self) -> None:
+        self.srv.qr_status_sequence = [
+            {"status": "scaned"},
+            {"status": "need_verifycode"},
+            {"status": "need_verifycode"},  # wrong first code triggers mismatch prompt
+            {"status": "scaned"},           # code accepted -> transitions back to scanned and clears verify_code
+            {
+                "status": "confirmed",
+                "bot_token": "tok_verified_8888",
+                "ilink_bot_id": "bot_vc@im.bot",
+                "ilink_user_id": "wx_vc@im.wechat",
+            },
+        ]
+        env = dict(os.environ)
+        env["YCP_CONFIG_JSON"] = json.dumps({"baseUrl": self.srv.base_url})
+        env["PYTHONUNBUFFERED"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, str(MAIN_PY), "--auth"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert proc.stdin and proc.stdout
+        events: List[Dict[str, Any]] = []
+        submitted = 0
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                ev = json.loads(line)
+                events.append(ev)
+                if ev.get("event") == "input_required":
+                    submitted += 1
+                    code = "1111" if submitted == 1 else "8888"
+                    proc.stdin.write(json.dumps({"action": "submit", "input": {"verifyCode": code}}) + "\n")
+                    proc.stdin.flush()
+                elif ev.get("event") in ("confirmed", "expired", "cancelled", "error"):
+                    break
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            proc.stdin.close()
+            proc.stdout.close()
+            stderr_text = proc.stderr.read() if proc.stderr else ""
+            if proc.stderr:
+                proc.stderr.close()
+
+        self.assertEqual(proc.returncode, 0, f"stderr={stderr_text}")
+        self.assertEqual(
+            [e["event"] for e in events],
+            ["qr", "status", "input_required", "status", "input_required", "status", "status", "confirmed"],
+        )
+        self.assertEqual(events[1]["status"], "scanned")
+        self.assertIn("Enter the verification number", events[2]["prompt"])
+        self.assertEqual(events[3]["status"], "working")
+        self.assertIn("did not match", events[4]["prompt"])
+        self.assertEqual(events[5]["status"], "working")
+        self.assertEqual(events[6]["status"], "scanned")
+        self.assertEqual(events[7]["configPatch"]["botToken"], "tok_verified_8888")
+
+        # Verify query params carried submitted verify_code and cleared after scaned.
+        self.assertIsNone(self.srv.qr_status_calls[0]["query"].get("verify_code"))
+        self.assertEqual(self.srv.qr_status_calls[2]["query"].get("verify_code"), ["1111"])
+        self.assertEqual(self.srv.qr_status_calls[3]["query"].get("verify_code"), ["8888"])
+        self.assertIsNone(self.srv.qr_status_calls[4]["query"].get("verify_code"))
+
+    def test_auth_subprocess_verify_code_blocked_and_binded_redirect(self) -> None:
+        self.srv.qr_status_sequence = [
+            {"status": "verify_code_blocked"},
+            {"status": "binded_redirect"},
+        ]
+        proc = self._run_cli("--auth", {"baseUrl": self.srv.base_url})
+        self.assertEqual(proc.returncode, 1, f"stderr={proc.stderr}")
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([e["event"] for e in events], ["qr", "qr", "error"])
+        self.assertIn("refresh=2", events[1]["qrContent"])
+        self.assertIn("already connected", events[2]["message"])
 
     def test_check_config_valid_and_expired(self) -> None:
         self.srv.updates_responses = [{"ret": 0, "msgs": [], "get_updates_buf": "buf_0"}]
@@ -465,7 +630,7 @@ class TestWeChatILinkSubprocessCli(unittest.TestCase):
         self.assertEqual(hdrs.get("authorizationtype"), "ilink_bot_token")
         self.assertEqual(hdrs.get("authorization"), "Bearer tok_valid_123")
         self.assertEqual(hdrs.get("ilink-app-id"), "bot")
-        self.assertEqual(hdrs.get("ilink-app-clientversion"), "196608")
+        self.assertEqual(hdrs.get("ilink-app-clientversion"), "132106")
         self.assertEqual(hdrs.get("skroutetag"), "tag-1")
         uin_decoded = base64.b64decode(hdrs["x-wechat-uin"]).decode("ascii")
         self.assertTrue(uin_decoded.isdigit())

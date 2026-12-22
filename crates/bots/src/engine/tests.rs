@@ -9872,7 +9872,7 @@ async fn bundled_five_connectors_managed_stdio_e2e() {
                     };
                     let path = target.split('?').next().unwrap_or(&target);
                     match (method.as_str(), path) {
-                        ("GET", "/ilink/bot/get_bot_qrcode") => {
+                        ("POST" | "GET", "/ilink/bot/get_bot_qrcode") => {
                             write_mock_http_json(
                                 &mut sock,
                                 "200 OK",
@@ -9886,6 +9886,13 @@ async fn bundled_five_connectors_managed_stdio_e2e() {
                         ("GET", "/ilink/bot/get_qrcode_status") => {
                             let n = qr_calls.fetch_add(1, Ordering::SeqCst);
                             if n == 0 {
+                                write_mock_http_json(
+                                    &mut sock,
+                                    "200 OK",
+                                    &json!({ "status": "scaned_but_redirect", "redirect_host": format!("127.0.0.1:{wx_port}") }),
+                                )
+                                .await;
+                            } else if n == 1 {
                                 write_mock_http_json(&mut sock, "200 OK", &json!({ "status": "scaned" })).await;
                             } else {
                                 write_mock_http_json(

@@ -41,11 +41,12 @@ from yi_connector import AuthChannel, OutboxError, YcpConnector  # noqa: E402
 
 DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
 ILINK_APP_ID = "bot"
-ILINK_APP_CLIENT_VERSION = "196608"
+ILINK_APP_CLIENT_VERSION = "132106"
 ILINK_AUTH_TYPE = "ilink_bot_token"
 ILINK_BOT_TYPE = "3"
-ILINK_CHANNEL_VERSION = "1.0.0"
+ILINK_CHANNEL_VERSION = "2.4.10"
 ILINK_SESSION_EXPIRED_ERRCODE = -14
+MAX_QR_REFRESH_COUNT = 3
 
 DEFAULT_POLL_TIMEOUT_SEC = 35
 MIN_POLL_TIMEOUT_SEC = 5
@@ -266,6 +267,26 @@ def validate_ilink_base_url(url: str, *, allow_loopback_http: bool = True) -> st
     return f"{scheme}://{host_fmt}" + (f":{port}" if port is not None else "")
 
 
+def resolve_redirect_base_url(raw_host: str, *, allow_loopback_http: bool = False) -> str:
+    """Resolve an iLink `redirect_host` value (bare host[:port] or full URL) into a validated origin."""
+    raw = str(raw_host or "").strip()
+    if not raw:
+        raise ValueError("Empty redirect_host")
+    if "://" in raw:
+        candidate = raw
+    else:
+        parsed_probe = urllib.parse.urlparse(f"http://{raw}")
+        host = (parsed_probe.hostname or "").lower()
+        scheme = "http" if (allow_loopback_http and host in LOOPBACK_HOSTS) else "https"
+        candidate = f"{scheme}://{raw}"
+    resolved = validate_ilink_base_url(candidate, allow_loopback_http=allow_loopback_http)
+    if not allow_loopback_http:
+        host = (urllib.parse.urlparse(resolved).hostname or "").lower()
+        if host in LOOPBACK_HOSTS:
+            raise ValueError("Refusing loopback redirect_host for remote iLink session")
+    return resolved
+
+
 def cfg_str(key: str, env_key: str = "", default: str = "") -> str:
     cfg = conn.config if isinstance(conn.config, dict) else {}
     val = cfg.get(key)
@@ -472,16 +493,17 @@ class ILinkClient:
             return "<invalid>"
 
     def auth_headers(self, token: Optional[str] = None, sk_route_tag: Optional[str] = None) -> Dict[str, str]:
-        tok = token if token is not None else self.bot_token
+        tok = (token if token is not None else self.bot_token).strip()
         tag = sk_route_tag if sk_route_tag is not None else self.sk_route_tag
         headers = {
             "Content-Type": "application/json",
             "AuthorizationType": ILINK_AUTH_TYPE,
-            "Authorization": f"Bearer {tok}",
             "X-WECHAT-UIN": generate_wechat_uin(),
             "iLink-App-Id": ILINK_APP_ID,
             "iLink-App-ClientVersion": ILINK_APP_CLIENT_VERSION,
         }
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
         if tag:
             headers["SKRouteTag"] = tag
         return headers
@@ -571,11 +593,20 @@ class ILinkClient:
         *,
         base_url: Optional[str] = None,
         sk_route_tag: Optional[str] = None,
+        local_token_list: Optional[List[str]] = None,
         timeout: float = 15.0,
     ) -> Dict[str, Any]:
         burl = base_url or self.base_url
         url = f"{burl}/ilink/bot/get_bot_qrcode?bot_type={ILINK_BOT_TYPE}"
-        resp = self._http_json_sync("GET", url, headers=self.qr_headers(sk_route_tag), timeout=timeout)
+        body = {"local_token_list": list(local_token_list or [])}
+        resp = self._http_json_sync(
+            "POST",
+            url,
+            body=body,
+            headers=self.auth_headers(token="", sk_route_tag=sk_route_tag),
+            timeout=timeout,
+            secrets_to_redact=list(local_token_list or []),
+        )
         self._check_api_error(resp)
         return resp
 
@@ -585,12 +616,22 @@ class ILinkClient:
         *,
         base_url: Optional[str] = None,
         sk_route_tag: Optional[str] = None,
+        verify_code: Optional[str] = None,
         timeout: float = DEFAULT_AUTH_POLL_TIMEOUT_SEC,
     ) -> Dict[str, Any]:
         burl = base_url or self.base_url
         enc = urllib.parse.quote(qrcode, safe="")
         url = f"{burl}/ilink/bot/get_qrcode_status?qrcode={enc}"
-        resp = self._http_json_sync("GET", url, headers=self.qr_headers(sk_route_tag), timeout=timeout)
+        clean_code = str(verify_code or "").strip()
+        if clean_code:
+            url += f"&verify_code={urllib.parse.quote(clean_code, safe='')}"
+        resp = self._http_json_sync(
+            "GET",
+            url,
+            headers=self.qr_headers(sk_route_tag),
+            timeout=timeout,
+            secrets_to_redact=[clean_code] if clean_code else None,
+        )
         self._check_api_error(resp)
         return resp
 
@@ -1895,8 +1936,35 @@ def run_auth(
     )
 
     deadline = time.monotonic() + total_cap
+    current_base_url = base_url
     scanned_emitted = False
+    pending_verify_code = ""
+    qr_refresh_count = 1
     consecutive_errors = 0
+
+    def _refresh_qr(hint_text: str) -> bool:
+        nonlocal qrcode, qr_img_content, current_base_url, scanned_emitted, pending_verify_code
+        try:
+            refreshed = client.get_bot_qrcode_sync(base_url=base_url, sk_route_tag=sk_route_tag, timeout=15.0)
+        except Exception as exc:
+            ch.emit_error(
+                f"Failed to refresh WeChat login QR code: {redact_sensitive_text(str(exc))}",
+                retryable=True,
+            )
+            return False
+        new_qr = str(refreshed.get("qrcode") or "").strip()
+        new_img = str(refreshed.get("qrcode_img_content") or "").strip()
+        if not new_qr or not new_img:
+            ch.emit_error("WeChat iLink returned an incomplete refreshed QR code response", retryable=True)
+            return False
+        qrcode = new_qr
+        qr_img_content = new_img
+        current_base_url = base_url
+        scanned_emitted = False
+        pending_verify_code = ""
+        rem_sec = max(1, int(deadline - time.monotonic()))
+        ch.emit_qr(qr_content=qr_img_content, expires_in_sec=rem_sec, hint=hint_text)
+        return True
 
     while True:
         remaining = deadline - time.monotonic()
@@ -1909,8 +1977,9 @@ def run_auth(
         try:
             status_resp = client.get_qrcode_status_sync(
                 qrcode,
-                base_url=base_url,
+                base_url=current_base_url,
                 sk_route_tag=sk_route_tag,
+                verify_code=pending_verify_code or None,
                 timeout=req_timeout,
             )
         except Exception as exc:
@@ -1922,8 +1991,9 @@ def run_auth(
             if isinstance(exc, ILinkHttpError) and 300 <= exc.status_code < 500 and exc.status_code not in (408, 429):
                 ch.emit_error(redact_sensitive_text(str(exc)), retryable=True)
                 return 1
+            # Gateway timeout (e.g., 524/504/502) or transient network blip: keep retrying cleanly.
             consecutive_errors += 1
-            if consecutive_errors >= 3:
+            if consecutive_errors >= 5:
                 ch.emit_error(
                     f"WeChat QR status polling failed: {redact_sensitive_text(str(exc))}",
                     retryable=True,
@@ -1940,7 +2010,27 @@ def run_auth(
                 sleep_fn(0.05)
             continue
 
+        if status == "scaned_but_redirect":
+            redirect_host = str(status_resp.get("redirect_host") or "").strip()
+            if redirect_host:
+                try:
+                    current_base_url = resolve_redirect_base_url(
+                        redirect_host,
+                        allow_loopback_http=allow_loopback_http,
+                    )
+                    sys.stderr.write(f"[wechat-ilink auth] IDC redirect -> {current_base_url}\n")
+                    sys.stderr.flush()
+                except ValueError as exc:
+                    sys.stderr.write(f"[wechat-ilink auth] ignoring invalid redirect_host: {exc}\n")
+                    sys.stderr.flush()
+            if not scanned_emitted:
+                scanned_emitted = True
+                ch.emit_status("scanned")
+            continue
+
         if status in ("scaned", "scanned"):
+            if pending_verify_code:
+                pending_verify_code = ""
             if not scanned_emitted:
                 scanned_emitted = True
                 ch.emit_status("scanned")
@@ -1948,9 +2038,64 @@ def run_auth(
                 sleep_fn(0.05)
             continue
 
+        if status == "need_verifycode":
+            prompt = (
+                "The verification code did not match. Please re-enter the number shown in WeChat:"
+                if pending_verify_code
+                else "Enter the verification number shown in WeChat on your phone to continue:"
+            )
+            ch.request_input(
+                prompt,
+                {
+                    "required": ["verifyCode"],
+                    "properties": {
+                        "verifyCode": {
+                            "type": "string",
+                            "title": "WeChat Verification Code",
+                        }
+                    },
+                },
+            )
+            submitted = ch.read_input()
+            if submitted is None:
+                ch.emit_cancelled("WeChat QR verification cancelled")
+                return 0
+            code = str(submitted.get("verifyCode") or "").strip()
+            if not code:
+                continue
+            pending_verify_code = code
+            scanned_emitted = False
+            ch.emit_status("working", message="Verifying WeChat pairing code...")
+            continue
+
+        if status == "verify_code_blocked":
+            pending_verify_code = ""
+            qr_refresh_count += 1
+            if qr_refresh_count > MAX_QR_REFRESH_COUNT:
+                ch.emit_error(
+                    "Too many incorrect verification code attempts; please refresh QR code and retry.",
+                    retryable=True,
+                )
+                return 1
+            if not _refresh_qr("Verification code blocked; scan the refreshed QR code in WeChat"):
+                return 1
+            continue
+
+        if status == "binded_redirect":
+            ch.emit_error(
+                "This WeChat bot is already connected elsewhere; reuse the existing connector or unlink and retry.",
+                retryable=True,
+            )
+            return 1
+
         if status == "expired":
-            ch.emit_expired("WeChat QR code expired")
-            return 0
+            qr_refresh_count += 1
+            if qr_refresh_count > MAX_QR_REFRESH_COUNT:
+                ch.emit_expired("WeChat QR code expired")
+                return 0
+            if not _refresh_qr("QR code refreshed; scan the new code with WeChat on your phone"):
+                return 1
+            continue
 
         if status == "confirmed":
             bot_token = str(status_resp.get("bot_token") or "").strip()
@@ -1961,15 +2106,18 @@ def run_auth(
             owner_id = str(status_resp.get("ilink_user_id") or "").strip()
             returned_base = str(status_resp.get("baseurl") or "").strip()
 
-            effective_base = base_url
+            effective_base = current_base_url
             if returned_base:
                 try:
-                    effective_base = validate_ilink_base_url(
+                    validated = validate_ilink_base_url(
                         returned_base,
                         allow_loopback_http=allow_loopback_http,
                     )
+                    ret_host = (urllib.parse.urlparse(validated).hostname or "").lower()
+                    if allow_loopback_http or ret_host not in LOOPBACK_HOSTS:
+                        effective_base = validated
                 except ValueError:
-                    effective_base = base_url
+                    effective_base = current_base_url
 
             config_patch: Dict[str, Any] = {
                 "botToken": bot_token,
@@ -1988,7 +2136,9 @@ def run_auth(
             )
             return 0
 
-        # Unknown transient status: avoid tight spin.
+        # Unknown transient status: log sanitized state and avoid tight spin.
+        sys.stderr.write(f"[wechat-ilink auth] ignoring unknown status={status!r}\n")
+        sys.stderr.flush()
         sleep_fn(0.2)
 
 
