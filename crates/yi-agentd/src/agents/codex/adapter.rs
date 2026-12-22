@@ -78,6 +78,9 @@ struct State {
     rate_limits: Value,
     /// This turn's error was usageLimitExceeded
     usage_limited: bool,
+    /// Terminal error message already emitted by an `error` notification (`willRetry: false`)
+    /// during the active turn, used to suppress the duplicate message in `turn/completed`.
+    turn_error_emitted: Option<String>,
     /// Subagent threads (multi_agent `spawn_agent`), by thread id. app-server streams their notifications on this
     /// connection with their own threadId. Running ones are the session's background tasks
     subs: HashMap<String, SubThread>,
@@ -707,6 +710,7 @@ fn start_turn(st: &mut State, prompt: &Prompt) -> Value {
     let tid = st.thread_id.clone().unwrap_or_default();
     // Reserve the slot first, so another message arriving before turn/started doesn't start a second turn
     st.turn_id = Some(String::new());
+    st.turn_error_emitted = None;
     let text = prompt.text.trim();
     let (cmd, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     match cmd {
@@ -977,6 +981,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
             if kind == Pending::Thread {
                 let had_turn = !st.queue.is_empty() || st.turn_id.take().is_some();
                 st.queue.clear();
+                st.turn_error_emitted = None;
                 if had_turn {
                     em.event(EventBody::TurnEnd {
                         stop_reason: Some("error".into()),
@@ -993,6 +998,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 }
                 st.turn_id = None;
                 st.manual_compact = false;
+                st.turn_error_emitted = None;
                 em.event(EventBody::TurnEnd {
                     stop_reason: Some("error".into()),
                     model: None,
@@ -1304,6 +1310,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
         }
         "turn/started" => {
             st.usage_limited = false;
+            st.turn_error_emitted = None;
             if let Some(t) = params["turn"]["id"].as_str() {
                 st.turn_id = Some(t.to_string());
             }
@@ -1312,10 +1319,11 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
         "turn/completed" => {
             st.turn_id = None;
             st.manual_compact = false;
+            let emitted_err = st.turn_error_emitted.take();
             let turn = &params["turn"];
             if turn["status"] == "failed" {
                 let msg = turn["error"]["message"].as_str().unwrap_or("");
-                if !msg.is_empty() {
+                if !msg.is_empty() && emitted_err.as_deref() != Some(msg) {
                     em.event(EventBody::error(msg));
                 }
                 if std::mem::take(&mut st.usage_limited) || is_usage_limit(&turn["error"]) || crate::adapters::is_usage_limit_text(msg) {
@@ -1378,11 +1386,15 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
         }
         "account/rateLimits/updated" => st.rate_limits = params["rateLimits"].clone(),
         "error" => {
-            if is_usage_limit(&params["error"]) && !params["willRetry"].as_bool().unwrap_or(false) {
+            let will_retry = params["willRetry"].as_bool().unwrap_or(false);
+            if is_usage_limit(&params["error"]) && !will_retry {
                 st.usage_limited = true;
             }
-            if !params["willRetry"].as_bool().unwrap_or(false) {
-                if let Some(m) = params["error"]["message"].as_str() {
+            if !will_retry {
+                if let Some(m) = params["error"]["message"].as_str().filter(|m| !m.is_empty()) {
+                    if st.turn_id.is_some() {
+                        st.turn_error_emitted = Some(m.to_string());
+                    }
                     em.event(EventBody::error(m));
                 }
             }
@@ -2946,5 +2958,167 @@ mod tests {
         assert!(!main_evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id.contains("call_nested"))));
         let parent_sub = hub.task_events("s", "sub_late", None).unwrap();
         assert!(parent_sub.events.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error: false } if id == "call_nested" && output == "CHILD-DONE")));
+    }
+
+    #[test]
+    fn turn_error_deduplicates_matching_error_and_turn_completed() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let mut st = State { thread_id: Some("main".into()), ..Default::default() };
+
+        let errors = || -> Vec<String> {
+            hub.store
+                .events_since("s", 0, 100)
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    EventBody::Error { message, .. } => Some(message),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1) error(willRetry: false, X) -> turn/completed(failed, X): emits X once
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t1"}})), &em);
+        handle(
+            &mut st,
+            &sp,
+            &note("error", "main", json!({"willRetry": false, "error": {"message": "workspace routing discovery timed out"}})),
+            &em,
+        );
+        handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t1", "status": "failed", "error": {"message": "workspace routing discovery timed out"}}})),
+            &em,
+        );
+        assert_eq!(errors(), vec!["workspace routing discovery timed out"]);
+        assert_eq!(st.turn_error_emitted, None);
+
+        // 2) error(willRetry: true, X) -> turn/completed(failed, X): retriable error was not emitted, so turn/completed emits X
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t2"}})), &em);
+        handle(
+            &mut st,
+            &sp,
+            &note("error", "main", json!({"willRetry": true, "error": {"message": "transient retry error"}})),
+            &em,
+        );
+        handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t2", "status": "failed", "error": {"message": "transient retry error"}}})),
+            &em,
+        );
+        assert_eq!(
+            errors(),
+            vec!["workspace routing discovery timed out", "transient retry error"]
+        );
+
+        // 3a) turn/completed(failed, Y) alone -> emits Y
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t3"}})), &em);
+        handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t3", "status": "failed", "error": {"message": "standalone failure"}}})),
+            &em,
+        );
+        // 3b) error(willRetry: false, A) -> turn/completed(failed, B): distinct messages both emitted
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t4"}})), &em);
+        handle(
+            &mut st,
+            &sp,
+            &note("error", "main", json!({"willRetry": false, "error": {"message": "error A"}})),
+            &em,
+        );
+        handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t4", "status": "failed", "error": {"message": "error B"}}})),
+            &em,
+        );
+        assert_eq!(
+            errors(),
+            vec![
+                "workspace routing discovery timed out",
+                "transient retry error",
+                "standalone failure",
+                "error A",
+                "error B",
+            ]
+        );
+    }
+
+    #[test]
+    fn turn_error_dedup_resets_across_turns_out_of_turn_errors_and_rpc_failures() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let mut st = State { thread_id: Some("main".into()), ..Default::default() };
+
+        let errors = || -> Vec<String> {
+            hub.store
+                .events_since("s", 0, 100)
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    EventBody::Error { message, .. } => Some(message),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Consecutive turns failing with identical error X emit once per turn (2 total)
+        for tid in ["t1", "t2"] {
+            handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": tid}})), &em);
+            handle(
+                &mut st,
+                &sp,
+                &note("error", "main", json!({"willRetry": false, "error": {"message": "same error"}})),
+                &em,
+            );
+            handle(
+                &mut st,
+                &sp,
+                &note("turn/completed", "main", json!({"turn": {"id": tid, "status": "failed", "error": {"message": "same error"}}})),
+                &em,
+            );
+        }
+        assert_eq!(errors(), vec!["same error", "same error"]);
+
+        // Out-of-turn error (turn_id is None) must not suppress the next turn's identical turn/completed failure
+        assert!(st.turn_id.is_none());
+        handle(
+            &mut st,
+            &sp,
+            &note("error", "main", json!({"willRetry": false, "error": {"message": "out of turn"}})),
+            &em,
+        );
+        assert_eq!(st.turn_error_emitted, None);
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t3"}})), &em);
+        handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t3", "status": "failed", "error": {"message": "out of turn"}}})),
+            &em,
+        );
+        assert_eq!(errors(), vec!["same error", "same error", "out of turn", "out of turn"]);
+
+        // Pending::Turn RPC error clears any recorded turn_error_emitted
+        let req = start_turn(&mut st, &Prompt { text: "hello".into(), images: vec![] });
+        let req_id = req["id"].as_u64().unwrap();
+        handle(
+            &mut st,
+            &sp,
+            &note("error", "main", json!({"willRetry": false, "error": {"message": "pre-rpc error"}})),
+            &em,
+        );
+        assert_eq!(st.turn_error_emitted.as_deref(), Some("pre-rpc error"));
+        handle(
+            &mut st,
+            &sp,
+            &json!({"id": req_id, "error": {"code": -32603, "message": "rpc failed"}}),
+            &em,
+        );
+        assert_eq!(st.turn_error_emitted, None);
+        assert!(st.turn_id.is_none());
     }
 }

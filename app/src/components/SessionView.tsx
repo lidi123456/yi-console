@@ -22,6 +22,7 @@ import { AI_PREFIX } from './AiBrowser';
 import { beginWidthDrag, FilePanel } from './FilePanel';
 import { openWorktreeSpaceModal } from './WorktreeSpaceModal';
 import { SideChatsMenu, sideTabPath, startSideChat } from './SideChatTab';
+import { useSessionPrewarm } from './useSessionPrewarm';
 import { TermPanel } from './TermPanel';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { PlanDock } from './PlanDock';
@@ -331,19 +332,8 @@ export function SessionView({
     });
   };
 
-  // When the session has exited, start the tool process as soon as the user starts typing (resuming takes 1–4 s), so it's mostly ready by send time
-  const warmed = useRef('');
-  useEffect(() => {
-    if (info?.status !== 'exited' && info?.status !== 'error') warmed.current = '';
-  }, [info?.status]);
-  const prewarm = () => {
-    if (!info || !connected || info.mode === 'terminal' || warmed.current === key) return;
-    if (info.status !== 'exited' && info.status !== 'error') return;
-    warmed.current = key;
-    rpc(hostId, 'session.resume', { sessionId }).catch(() => {
-      warmed.current = '';
-    });
-  };
+  // When the session has exited, start the tool process as soon as the user starts typing/pasting (resuming takes 1–4 s), so it's mostly ready by send time
+  const prewarm = useSessionPrewarm(hostId, info, connected);
 
   const isChatMode = !!info && info.tool !== 'files' && info.tool !== 'shell' && info.tool !== 'browser' && info.mode === 'structured';
   const prevLoadCtxRef = useRef('');

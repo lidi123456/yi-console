@@ -910,6 +910,7 @@ export function Composer({
   const attach = (fs: Iterable<File>) => {
     const list = Array.from(fs);
     if (!list.length) return;
+    onPrewarm?.();
     const from = key;
     const hId = hostId;
     const sid = info.id;
@@ -1044,6 +1045,7 @@ export function Composer({
   /** Attach disk paths picked via Tauri's native `pick_files` sheet on macOS/Linux local sessions. */
   const attachLocalDiskPaths = (paths: string[], focusIntent?: FocusIntent) => {
     if (!paths.length) return;
+    onPrewarm?.();
     const from = key;
     const hId = hostId;
     const inlineImages = info.mode !== 'terminal';
@@ -1504,6 +1506,7 @@ export function Composer({
           e.preventDefault();
           setDrag(false);
           if (!connected) return;
+          onPrewarm?.();
           // Dragged in from the file panel: insert @relative-path
           if (ref) {
             focusGuard.beginFocusIntent({ activateWindow: false });
@@ -1662,6 +1665,7 @@ export function Composer({
               const isMacLocalDesktop = hostKind === 'local' && isTauri && !isMobilePlatform() && isMacPlatform();
               if (fs.length || (isMacLocalDesktop && types.includes('Files'))) {
                 e.preventDefault();
+                onPrewarm?.();
                 void pasteFiles(fs, plain);
                 return;
               }
@@ -1669,12 +1673,14 @@ export function Composer({
               const copied = getCopiedRef();
               if (copied && plain === copied.plain) {
                 e.preventDefault();
+                onPrewarm?.();
                 insertAtCaret(copied.ref);
                 return;
               }
               // macOS Finder fallback when WKWebView omits 'Files' from types and exposes only bare filename(s) in text/plain
               if (isMacLocalDesktop && plain && looksLikeFinderFilenamePaste(plain)) {
                 e.preventDefault();
+                onPrewarm?.();
                 const from = key;
                 const hId = hostId;
                 const inlineImages = info.mode !== 'terminal';
@@ -1696,6 +1702,7 @@ export function Composer({
                 const isSingleUrl = lines.length === 1 && /^https?:\/\/\S+$/i.test(trimmedPlain);
                 if (!isSingleUrl && (lines.length >= 15 || plain.length >= 1200)) {
                   e.preventDefault();
+                  onPrewarm?.();
                   const refId = nextContextRefId();
                   const pasteRef: ContextRef = {
                     id: refId,

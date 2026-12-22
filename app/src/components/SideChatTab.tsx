@@ -27,6 +27,7 @@ import { PlanDock } from './PlanDock';
 import { deleteReviewMeta, getReviewMeta, ReviewSidePane } from './ReviewTab';
 import { StatusLine } from './StatusLine';
 import { MobileSubagentDrawer } from './SubagentTab';
+import { useSessionPrewarm } from './useSessionPrewarm';
 
 export * from '../sideChat';
 
@@ -519,6 +520,7 @@ function RegularSideChatPane({
   const acpAgents = hostHello?.acpAgents;
   const infoToolLabel = info ? sessionToolLabel(info, acpAgents, hostHello?.agents) : '';
   const connected = hostState === 'connected';
+  const prewarm = useSessionPrewarm(hostId, info, connected);
   const prevLoadCtxRef = useRef('');
 
   useEffect(() => {
@@ -724,6 +726,7 @@ function RegularSideChatPane({
               <PlanDock events={data.events} busy={busy} alive={connected && alive} />
             </>
           }
+          onPrewarm={prewarm}
           onInterrupt={stop}
           onRename={rename}
           placeholder={tx('sideChatPlaceholder')}

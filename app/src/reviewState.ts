@@ -3,6 +3,8 @@ import { onReviewUpdated } from './store';
 import { rpc } from './transport';
 import type { HubEvent, ReviewFindingsResponse, ReviewSessionMeta, SessionInfo, ToolKind } from './types';
 
+export { isReviewSessionBusy } from './sessionPrewarm';
+
 export type ReviewSeverity = 'high' | 'medium' | 'low';
 export type FindingDisposition = 'open' | 'adopted' | 'dismissed';
 

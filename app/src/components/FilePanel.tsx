@@ -33,6 +33,7 @@ import {
   getActiveReviewId,
   getAllDispositions,
   getFindingDisposition,
+  isReviewSessionBusy,
   mergeReviewSnapshot,
   normalizeReviewPath,
   resolveReviewMeta,
@@ -589,7 +590,7 @@ export function FilePanel({
   const activeReviewId = activeReviewInfo?.id ?? null;
   const activeReviewData = useSessionData(activeReviewId ? skey(hostId, activeReviewId) : '');
   const activeReviewMeta = resolveReviewMeta(activeReviewInfo, activeReviewId ? getReviewMeta(activeReviewId) : null);
-  const activeReviewBusy = activeReviewInfo?.status === 'running' || activeReviewInfo?.status === 'starting';
+  const activeReviewBusy = isReviewSessionBusy(activeReviewInfo);
 
   useEffect(() => {
     if (

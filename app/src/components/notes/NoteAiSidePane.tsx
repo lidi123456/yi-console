@@ -56,6 +56,7 @@ import { lsGet, lsSet } from '../../util';
 import { extractDroppedEntries, hasExternalFiles, resolveDroppedLocalPaths, supportsLocalDropPaths } from '../../dropFiles';
 import { computeCaretInsertion } from '../../composerFocus';
 import { useComposerFocusGuard, useImeInsertQueue } from '../useComposerFocusGuard';
+import { useSessionPrewarm } from '../useSessionPrewarm';
 import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../../agentAuthMenu';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from '../AgentAuthMenu';
 import { AgentPicker } from '../AgentPicker';
@@ -330,6 +331,7 @@ export function NoteAiSidePane({
   const connected = activeRef
     ? hosts.some((h) => h.config.id === activeRef.hostId && h.status.status === 'connected')
     : connectedHosts.length > 0;
+  const prewarm = useSessionPrewarm(activeRef?.hostId, activeInfo, connected);
   const notesMcpSpec = useNotesState((s) => s.bootstrap?.mcpSpec ?? null);
 
   useEffect(() => {
@@ -1118,6 +1120,7 @@ export function NoteAiSidePane({
                 </>
               }
               placeholder={t('aiSidePlaceholder')}
+              onPrewarm={prewarm}
               onInterrupt={() =>
                 rpc(activeRef.hostId, 'session.interrupt', { sessionId: activeRef.sessionId }).catch(errorToast)
               }

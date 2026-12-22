@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { recordAgentUse, resolveHostAgentCatalog, type AgentCatalogItem } from '../agentCatalog';
 import { useBack } from '../back';
 import { AgentPicker } from './AgentPicker';
+import { useSessionPrewarm } from './useSessionPrewarm';
 import {
   deleteChatScrollState,
   deleteReviewPaneState,
@@ -20,6 +21,7 @@ import {
   getActiveReviewId,
   getAllDispositions,
   getFindingDisposition,
+  isReviewSessionBusy,
   mergeReviewSnapshot,
   parseReviewIssues,
   resolveReviewMeta,
@@ -1769,6 +1771,7 @@ export function ReviewSidePane({
   const hasInfo = !!info;
   const [, lang] = useLang();
   const connected = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
+  const prewarm = useSessionPrewarm(hostId, info, connected);
   const inMemMeta = getReviewMeta(reviewSessionId);
   const meta = resolveReviewMeta(info, inMemMeta);
 
@@ -1822,7 +1825,7 @@ export function ReviewSidePane({
 
   useEffect(() => (visible ? registerVisibleChildSession(hostId, reviewSessionId) : undefined), [hostId, reviewSessionId, visible]);
 
-  const busy = info?.status === 'running' || info?.status === 'starting';
+  const busy = isReviewSessionBusy(info);
   const alive = !!info && info.status !== 'exited' && info.status !== 'error';
   const tool: ToolKind = inMemMeta?.tool ?? info?.tool ?? 'claude';
   const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
@@ -2483,6 +2486,7 @@ export function ReviewSidePane({
                 <PlanDock events={data.events} busy={busy} alive={connected && alive} />
               </>
             }
+            onPrewarm={prewarm}
             onInterrupt={stop}
             onRename={rename}
             placeholder={tx('reviewFollowUpPlaceholder')}
