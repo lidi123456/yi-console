@@ -56,6 +56,12 @@ import {
 } from './ConnectAppModal';
 import { SchemaField } from './ConnectorSchemaField';
 import { ConnectorAuthPanel, type ConfirmedAuthState } from './ConnectorAuthPanel';
+import {
+  areStringSetsEqual,
+  isConnectorConfigDirty,
+  isPrimaryBackdropPointerDown,
+  shouldCloseModalOnBackdrop,
+} from '../connectorModalGuard';
 
 const t = getT('bots');
 const ALL_SCOPES = ['inbox:write', 'outbox:write', 'mcp:expose', 'interactions:resolve', 'resources:read'] as const;
@@ -506,10 +512,12 @@ function BindingsTabPanel({
   entry,
   bots,
   onSaved,
+  onStateChange,
 }: {
   entry: ExternalConnectorEntry;
   bots: { id: string; name: string }[];
   onSaved: () => void;
+  onStateChange?: (state: { dirty: boolean; busy: boolean }) => void;
 }) {
   const botCall = useBotCall();
   type Draft = { botId: string; bound: boolean; enabled: boolean; scopes: string[]; metaStr: string };
@@ -526,16 +534,33 @@ function BindingsTabPanel({
     });
 
   const dirtyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
   const prevConnectorIdRef = useRef(entry.connector.id);
   const [drafts, setDrafts] = useState<Draft[]>(() => buildDrafts(bots, entry.bindings));
   const [showScopes, setShowScopes] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onStateChangeRef.current?.({ dirty: false, busy: false });
+    };
+  }, []);
+
+  useEffect(() => {
+    onStateChangeRef.current?.({ dirty, busy });
+  }, [dirty, busy]);
 
   useEffect(() => {
     const switched = prevConnectorIdRef.current !== entry.connector.id;
     if (switched) {
       prevConnectorIdRef.current = entry.connector.id;
       dirtyRef.current = false;
+      setDirty(false);
     }
     if (switched || !dirtyRef.current) {
       setDrafts(buildDrafts(bots, entry.bindings));
@@ -544,6 +569,7 @@ function BindingsTabPanel({
 
   const patch = (botId: string, fn: (d: Draft) => Draft) => {
     dirtyRef.current = true;
+    setDirty(true);
     setDrafts((prev) => prev.map((d) => (d.botId === botId ? fn(d) : d)));
   };
 
@@ -561,13 +587,15 @@ function BindingsTabPanel({
     setBusy(true);
     try {
       await botCall('connectors.saveBindings', { connectorId: entry.connector.id, bindings: payload });
+      if (!mountedRef.current) return;
       dirtyRef.current = false;
+      setDirty(false);
       toast(t('saved'), 'info');
       onSaved();
     } catch (e) {
       errorToast(e);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -666,8 +694,33 @@ function GatewayModal({
   onClose: () => void;
 }) {
   useBack(true, onClose);
+  const backdropDownRef = useRef(false);
+  const backdropUpRef = useRef(false);
   return (
-    <div className="modal-bg" onClick={onClose}>
+    <div
+      className="modal-bg"
+      onPointerDown={(e) => {
+        backdropDownRef.current = isPrimaryBackdropPointerDown(e);
+        backdropUpRef.current = false;
+      }}
+      onPointerUp={(e) => {
+        if (e.isPrimary === false) return;
+        backdropUpRef.current = e.target === e.currentTarget;
+      }}
+      onPointerCancel={() => {
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+      }}
+      onClick={() => {
+        const startedOnBackdrop = backdropDownRef.current;
+        const endedOnBackdrop = backdropUpRef.current;
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+        if (shouldCloseModalOnBackdrop({ startedOnBackdrop, endedOnBackdrop })) {
+          onClose();
+        }
+      }}
+    >
       <div className="modal conn-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="bot-ref-head">
           <div className="row">
@@ -716,10 +769,24 @@ function InstallExtensionModal({
   onInstalled: () => void;
   onClose: () => void;
 }) {
-  useBack(true, onClose);
   const botCall = useBotCall();
   const [source, setSource] = useState('');
   const [busy, setBusy] = useState(false);
+  const backdropDownRef = useRef(false);
+  const backdropUpRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useBack(true, () => {
+    if (busy) return false;
+    onClose();
+  });
 
   const install = async () => {
     const src = source.trim();
@@ -729,20 +796,51 @@ function InstallExtensionModal({
       const res = await botCall<{ manifest?: { name?: string; id?: string } }>('connectors.install', {
         source: src,
       });
+      if (!mountedRef.current) return;
       toast(t('installExtensionOk', { name: res.manifest?.name || res.manifest?.id || src }), 'info');
       onInstalled();
     } catch (e) {
       errorToast(e);
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   return (
-    <div className="modal-bg" onClick={onClose}>
+    <div
+      className="modal-bg"
+      onPointerDown={(e) => {
+        backdropDownRef.current = isPrimaryBackdropPointerDown(e);
+        backdropUpRef.current = false;
+      }}
+      onPointerUp={(e) => {
+        if (e.isPrimary === false) return;
+        backdropUpRef.current = e.target === e.currentTarget;
+      }}
+      onPointerCancel={() => {
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+      }}
+      onClick={() => {
+        const startedOnBackdrop = backdropDownRef.current;
+        const endedOnBackdrop = backdropUpRef.current;
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+        if (
+          shouldCloseModalOnBackdrop({
+            startedOnBackdrop,
+            endedOnBackdrop,
+            busy,
+            dirty: source.trim().length > 0,
+          })
+        ) {
+          onClose();
+        }
+      }}
+    >
       <div className="modal conn-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="bot-ref-head">
           <strong>{t('installExtensionTitle')}</strong>
-          <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
+          <button type="button" className="icon-btn" title={t('close')} disabled={busy} onClick={onClose}>
             <Icon name="x" size={16} />
           </button>
         </div>
@@ -760,7 +858,7 @@ function InstallExtensionModal({
         </div>
         <div className="row">
           <span className="bot-bar-fill" />
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>
             {t('cancel')}
           </button>
           <button type="button" className="btn primary" disabled={busy || !source.trim()} onClick={() => void install()}>
@@ -786,7 +884,6 @@ function CustomConnectorModal({
   onSaved: (reveal?: ConnectRevealInfo) => void;
   onClose: () => void;
 }) {
-  useBack(true, onClose);
   const botCall = useBotCall();
   const isEdit = !!initial;
 
@@ -821,12 +918,68 @@ function CustomConnectorModal({
   const [configStr, setConfigStr] = useState(() => JSON.stringify(initialConfig, null, 2));
   const [rawJson, setRawJson] = useState(() => schemaProps.length === 0);
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
-  const [selectedBots, setSelectedBots] = useState<string[]>(() => (!isEdit && bots.length === 1 ? [bots[0].id] : []));
+  const initialSelectedBotsRef = useRef<string[]>(!isEdit && bots.length === 1 ? [bots[0].id] : []);
+  const [selectedBots, setSelectedBots] = useState<string[]>(() => initialSelectedBotsRef.current);
   const [busy, setBusy] = useState(false);
   const [authState, setAuthState] = useState<ConfirmedAuthState | null>(null);
+  const [authActive, setAuthActive] = useState(false);
   const [claimOwnerFromAuth, setClaimOwnerFromAuth] = useState(true);
+  const backdropDownRef = useRef(false);
+  const backdropUpRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useBack(true, () => {
+    if (busy) return false;
+    onClose();
+  });
+
   const isInteractiveAuth =
     manifest?.setup?.authType === 'qrcode' || manifest?.setup?.authType === 'interactive';
+  const initialName = initial?.name ?? manifest?.name ?? '';
+  const initialId = initial?.id ?? '';
+  const initialMode: 'standalone' | 'managed' =
+    (initial?.mode as 'standalone' | 'managed') ?? (manifest ? 'managed' : 'standalone');
+  const initialCommandStr = formatCommandArgv(initial?.command ?? manifest?.command ?? []);
+  const initialCwd = initial?.cwd ?? manifest?.dir ?? '';
+  const initialEnabled = initial?.enabled ?? true;
+  const initialConfigStr = useMemo(() => JSON.stringify(initialConfig, null, 2), [initialConfig]);
+  const isCustomDirty = useMemo(() => {
+    if (authActive || authState) return true;
+    if (name !== initialName || id !== initialId || mode !== initialMode || enabled !== initialEnabled) return true;
+    if (commandStr !== initialCommandStr || cwd !== initialCwd) return true;
+    if (!isEdit && !areStringSetsEqual(selectedBots, initialSelectedBotsRef.current)) return true;
+    if (rawJson) return configStr.trim() !== initialConfigStr.trim();
+    return isConnectorConfigDirty(cfgObj, initialConfig);
+  }, [
+    authActive,
+    authState,
+    name,
+    initialName,
+    id,
+    initialId,
+    mode,
+    initialMode,
+    enabled,
+    initialEnabled,
+    commandStr,
+    initialCommandStr,
+    cwd,
+    initialCwd,
+    isEdit,
+    selectedBots,
+    rawJson,
+    configStr,
+    initialConfigStr,
+    cfgObj,
+    initialConfig,
+  ]);
 
   const toggleBot = (bid: string) =>
     setSelectedBots((prev) => (prev.includes(bid) ? prev.filter((x) => x !== bid) : [...prev, bid]));
@@ -867,6 +1020,7 @@ function CustomConnectorModal({
           authSessionId: authState?.authSessionId,
           claimOwnerFromAuth: authState ? claimOwnerFromAuth : undefined,
         });
+        if (!mountedRef.current) return;
         if (mode === 'standalone' && res?.token) {
           onSaved({
             connectorId: initial.id,
@@ -897,6 +1051,7 @@ function CustomConnectorModal({
           claimOwnerFromAuth: authState ? claimOwnerFromAuth : undefined,
           bindings: selectedBots.map((botId) => ({ botId, enabled: true })),
         });
+        if (!mountedRef.current) return;
         if (mode === 'standalone') {
           onSaved({
             connectorId: res.connector.id,
@@ -911,16 +1066,46 @@ function CustomConnectorModal({
       }
     } catch (e) {
       errorToast(e);
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   return (
-    <div className="modal-bg" onClick={onClose}>
+    <div
+      className="modal-bg"
+      onPointerDown={(e) => {
+        backdropDownRef.current = isPrimaryBackdropPointerDown(e);
+        backdropUpRef.current = false;
+      }}
+      onPointerUp={(e) => {
+        if (e.isPrimary === false) return;
+        backdropUpRef.current = e.target === e.currentTarget;
+      }}
+      onPointerCancel={() => {
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+      }}
+      onClick={() => {
+        const startedOnBackdrop = backdropDownRef.current;
+        const endedOnBackdrop = backdropUpRef.current;
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+        if (
+          shouldCloseModalOnBackdrop({
+            startedOnBackdrop,
+            endedOnBackdrop,
+            busy: busy || authActive,
+            dirty: isCustomDirty,
+          })
+        ) {
+          onClose();
+        }
+      }}
+    >
       <div className="modal conn-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="bot-ref-head">
           <strong>{isEdit ? t('editConnectorTitle') : t('newCustomConnector')}</strong>
-          <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
+          <button type="button" className="icon-btn" title={t('close')} disabled={busy} onClick={onClose}>
             <Icon name="x" size={16} />
           </button>
         </div>
@@ -971,6 +1156,7 @@ function CustomConnectorModal({
                 isReauth={isEdit}
                 onConfirmed={(st) => setAuthState(st)}
                 onCleared={() => setAuthState(null)}
+                onActiveChange={setAuthActive}
               />
               {authState?.ownerHint?.id && (
                 <label className="row check small conn-auth-owner-check">
@@ -1055,7 +1241,7 @@ function CustomConnectorModal({
 
         <div className="row">
           <span className="bot-bar-fill" />
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>
             {t('cancel')}
           </button>
           <button type="button" className="btn primary" disabled={busy || !name.trim()} onClick={submit}>
@@ -1126,10 +1312,17 @@ function ExternalDetailModal({
   onAddAccount?: (groupId: string) => void;
   onClose: () => void;
 }) {
-  useBack(true, onClose);
   const botCall = useBotCall();
   const [activeId, setActiveId] = useState(initialId);
   const [tab, setTab] = useState<'overview' | 'capabilities' | 'bindings' | 'deliveries'>('overview');
+  const [bindingsState, setBindingsState] = useState({ dirty: false, busy: false });
+  const backdropDownRef = useRef(false);
+  const backdropUpRef = useRef(false);
+
+  useBack(true, () => {
+    if (bindingsState.busy) return false;
+    onClose();
+  });
 
   const entry = useMemo(
     () => entries.find((e) => e.connector.id === activeId) ?? entries[0],
@@ -1144,7 +1337,37 @@ function ExternalDetailModal({
   const botNameOf = (bid: string) => bots.find((b) => b.config.id === bid)?.config.name ?? bid;
 
   return (
-    <div className="modal-bg" onClick={onClose}>
+    <div
+      className="modal-bg"
+      onPointerDown={(e) => {
+        backdropDownRef.current = isPrimaryBackdropPointerDown(e);
+        backdropUpRef.current = false;
+      }}
+      onPointerUp={(e) => {
+        if (e.isPrimary === false) return;
+        backdropUpRef.current = e.target === e.currentTarget;
+      }}
+      onPointerCancel={() => {
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+      }}
+      onClick={() => {
+        const startedOnBackdrop = backdropDownRef.current;
+        const endedOnBackdrop = backdropUpRef.current;
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+        if (
+          shouldCloseModalOnBackdrop({
+            startedOnBackdrop,
+            endedOnBackdrop,
+            busy: bindingsState.busy,
+            dirty: bindingsState.dirty,
+          })
+        ) {
+          onClose();
+        }
+      }}
+    >
       <div className="modal conn-modal conn-detail-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="conn-detail-head">
           <ConnectorAppIcon iconKey={iconKey} iconData={iconData} size="sm" />
@@ -1164,7 +1387,7 @@ function ExternalDetailModal({
           <button type="button" className="btn small" onClick={() => onEdit(entry)}>
             <Icon name="edit" size={12} /> {t('edit')}
           </button>
-          <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
+          <button type="button" className="icon-btn" title={t('close')} disabled={bindingsState.busy} onClick={onClose}>
             <Icon name="x" size={16} />
           </button>
         </div>
@@ -1348,7 +1571,15 @@ function ExternalDetailModal({
           )}
 
           {tab === 'capabilities' && <CapabilitiesPanel key={c.id} entry={entry} bots={bots} src={src} devMode={devMode} />}
-          {tab === 'bindings' && <BindingsTabPanel key={c.id} entry={entry} bots={botChoices} onSaved={onReload} />}
+          {tab === 'bindings' && (
+            <BindingsTabPanel
+              key={c.id}
+              entry={entry}
+              bots={botChoices}
+              onSaved={onReload}
+              onStateChange={setBindingsState}
+            />
+          )}
           {tab === 'deliveries' && <DeliveriesPanel key={c.id} connectorId={c.id} />}
         </div>
       </div>

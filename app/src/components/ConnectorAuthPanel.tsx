@@ -6,6 +6,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { getT, useLang } from '../i18n';
 import { writeClipboard } from '../clipboard';
+import { isImeComposing } from '../keyboard';
+import { areRequiredFieldsFilled } from '../connectorModalGuard';
 import { toast } from '../store';
 import {
   useBotCall,
@@ -53,6 +55,7 @@ export function ConnectorAuthPanel({
   isReauth = false,
   onConfirmed,
   onCleared,
+  onActiveChange,
 }: {
   connectorId?: string;
   manifestId?: string;
@@ -61,6 +64,7 @@ export function ConnectorAuthPanel({
   isReauth?: boolean;
   onConfirmed: (state: ConfirmedAuthState) => void;
   onCleared: () => void;
+  onActiveChange?: (active: boolean) => void;
 }) {
   useLang();
   const botCall = useBotCall();
@@ -78,9 +82,11 @@ export function ConnectorAuthPanel({
   const botCallRef = useRef(botCall);
   const onConfirmedRef = useRef(onConfirmed);
   const onClearedRef = useRef(onCleared);
+  const onActiveChangeRef = useRef(onActiveChange);
   botCallRef.current = botCall;
   onConfirmedRef.current = onConfirmed;
   onClearedRef.current = onCleared;
+  onActiveChangeRef.current = onActiveChange;
 
   const cancelSession = useCallback(async (sid: string | null) => {
     if (!sid) return;
@@ -96,6 +102,7 @@ export function ConnectorAuthPanel({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      onActiveChangeRef.current?.(false);
       const sid = activeSessionRef.current;
       if (sid && !confirmedRef.current) {
         activeSessionRef.current = null;
@@ -150,7 +157,7 @@ export function ConnectorAuthPanel({
     if (content === lastQrKeyRef.current) return;
     lastQrKeyRef.current = content;
     let alive = true;
-    QRCode.toDataURL(content, { margin: 3, width: 260, errorCorrectionLevel: 'M' })
+    QRCode.toDataURL(content, { margin: 3, width: 440, errorCorrectionLevel: 'M' })
       .then((url) => {
         if (alive && mountedRef.current) setQrImg(url);
       })
@@ -164,6 +171,10 @@ export function ConnectorAuthPanel({
 
   // Countdown tick while a QR with expiresAt is displayed.
   const isActiveStatus = !!snap && ACTIVE_STATUSES.has(snap.status);
+  const isAuthInProgress = busy || submitting || isActiveStatus || snap?.status === 'input_required';
+  useEffect(() => {
+    onActiveChangeRef.current?.(isAuthInProgress);
+  }, [isAuthInProgress]);
   useEffect(() => {
     if (!snap?.qr?.expiresAt || !isActiveStatus) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -270,8 +281,14 @@ export function ConnectorAuthPanel({
     }
   };
 
+  const inputEntries = snap?.inputFields?.properties
+    ? (Object.entries(snap.inputFields.properties) as [string, SchemaProp][])
+    : [];
+  const inputReqSet = new Set(snap?.inputFields?.required ?? []);
+  const canSubmitInput = areRequiredFieldsFilled(stepInput, inputReqSet);
+
   const submitStep = async () => {
-    if (!snap?.authSessionId) return;
+    if (!snap?.authSessionId || submitting || !canSubmitInput) return;
     setSubmitting(true);
     try {
       const res = await botCall<ConnectorAuthSnapshot>('connectors.auth', {
@@ -334,10 +351,6 @@ export function ConnectorAuthPanel({
     }
   })();
 
-  const inputEntries = snap?.inputFields?.properties
-    ? (Object.entries(snap.inputFields.properties) as [string, SchemaProp][])
-    : [];
-  const inputReqSet = new Set(snap?.inputFields?.required ?? []);
   const safeVerificationUrl = safeHttpUrl(snap?.qr?.verificationUrl);
 
   return (
@@ -423,7 +436,18 @@ export function ConnectorAuthPanel({
             <div
               className="form conn-qr-step-form"
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !submitting) {
+                if (
+                  e.key === 'Enter' &&
+                  !submitting &&
+                  canSubmitInput &&
+                  !isImeComposing(e) &&
+                  !e.shiftKey &&
+                  !e.ctrlKey &&
+                  !e.metaKey &&
+                  !e.altKey &&
+                  !(e.target instanceof HTMLTextAreaElement) &&
+                  !(e.target instanceof HTMLSelectElement)
+                ) {
                   e.preventDefault();
                   void submitStep();
                 }
@@ -451,7 +475,7 @@ export function ConnectorAuthPanel({
                 <button
                   type="button"
                   className="btn small primary"
-                  disabled={submitting}
+                  disabled={submitting || !canSubmitInput}
                   onClick={() => void submitStep()}
                 >
                   {submitting ? t('authSubmittingBtn') : t('authSubmitStepBtn')}

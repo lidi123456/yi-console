@@ -80,7 +80,15 @@ BOT_HEADER_NAME = "X-Yi-Console-Bot"
 BOT_HEADER_VALUE = "1"
 IMAP_IDLE_RENEW_SEC = 20 * 60  # RFC 2177 recommends re-issuing IDLE before 29 min.
 DEFAULT_IO_TIMEOUT_SEC = 20.0
-CHECK_CONFIG_TIMEOUT_SEC = 10.0
+# Keep total `--check-config` time comfortably below daemon's 12s `connectors.test` timeout
+# even when validating both IMAP and SMTP sequentially.
+CHECK_CONFIG_TOTAL_TIMEOUT_SEC = 9.5
+CHECK_CONFIG_IMAP_ONLY_TIMEOUT_SEC = 8.5
+CHECK_CONFIG_STEP_TIMEOUT_SEC = 4.5
+CHECK_CONFIG_SMTP_MAX_TIMEOUT_SEC = 5.0
+CHECK_CONFIG_MIN_SMTP_TIMEOUT_SEC = 0.8
+CHECK_CONFIG_LOGOUT_TIMEOUT_SEC = 0.5
+CHECK_CONFIG_TIMEOUT_SEC = CHECK_CONFIG_IMAP_ONLY_TIMEOUT_SEC
 
 MAX_SENT_IDS = 200
 MAX_THREAD_ENTRIES = 120
@@ -1230,6 +1238,33 @@ class _UnbufferedIMAP4_SSL(_UnbufferedImapReadMixin, imaplib.IMAP4_SSL):
         self.file = self.sock.makefile("rb", buffering=0)
 
 
+def _clamp_socket_timeout(conn_obj: Any, deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("timed out")
+    sock = getattr(conn_obj, "sock", None)
+    if sock is not None:
+        with contextlib.suppress(Exception):
+            sock.settimeout(max(0.2, remaining))
+    return remaining
+
+
+def force_close_imap(imap: Optional[imaplib.IMAP4]) -> None:
+    """Close an IMAP connection immediately without blocking on LOGOUT."""
+    if imap is None:
+        return
+    with contextlib.suppress(Exception):
+        sock = getattr(imap, "sock", None)
+        if sock is not None:
+            sock.settimeout(0.1)
+    with contextlib.suppress(Exception):
+        imap.shutdown()
+    with contextlib.suppress(Exception):
+        sock = getattr(imap, "sock", None)
+        if sock is not None:
+            sock.close()
+
+
 def open_imap_connection(
     cfg: EmailConfig,
     *,
@@ -1238,6 +1273,7 @@ def open_imap_connection(
 ) -> imaplib.IMAP4:
     """Open, secure, and authenticate a fresh isolated IMAP connection."""
     ssl_ctx = build_ssl_context(cfg.ca_bundle_path) if cfg.imap_security in ("ssl", "starttls") else None
+    phase_deadline = time.monotonic() + max(0.2, float(timeout))
     imap: Optional[imaplib.IMAP4] = None
     try:
         if cfg.imap_security == "ssl":
@@ -1247,14 +1283,15 @@ def open_imap_connection(
             cls_plain = _UnbufferedIMAP4 if unbuffered else imaplib.IMAP4
             imap = cls_plain(cfg.imap_host, cfg.imap_port, timeout=timeout)
             if cfg.imap_security == "starttls":
+                _clamp_socket_timeout(imap, phase_deadline)
                 imap.starttls(ssl_context=ssl_ctx)
+        _clamp_socket_timeout(imap, phase_deadline)
         typ, _dat = imap.login(cfg.username, cfg.password)
         if typ != "OK":
             raise imaplib.IMAP4.error("IMAP login failed")
         return imap
     except Exception as exc:
-        if imap is not None:
-            close_imap_quietly(imap)
+        force_close_imap(imap)
         safe_msg = _format_exc_redacted(exc, cfg.password)
         if isinstance(exc, imaplib.IMAP4.abort):
             raise imaplib.IMAP4.abort(safe_msg) from None
@@ -1265,18 +1302,17 @@ def open_imap_connection(
         raise
 
 
-def close_imap_quietly(imap: Optional[imaplib.IMAP4]) -> None:
+def close_imap_quietly(imap: Optional[imaplib.IMAP4], *, logout_timeout: float = 2.0) -> None:
     if imap is None:
         return
     try:
         sock = getattr(imap, "sock", None)
         if sock is not None:
             with contextlib.suppress(Exception):
-                sock.settimeout(3.0)
+                sock.settimeout(max(0.1, logout_timeout))
         imap.logout()
     except Exception:
-        with contextlib.suppress(Exception):
-            imap.shutdown()
+        force_close_imap(imap)
 
 
 def imap_supports_idle(imap: imaplib.IMAP4) -> bool:
@@ -1789,35 +1825,57 @@ def _classify_smtp_error(exc: Exception, password: str) -> OutboxError:
     return OutboxError(f"SMTP delivery failed: {msg}", disposition="retryable")
 
 
+def force_close_smtp(smtp: Optional[smtplib.SMTP]) -> None:
+    """Close an SMTP connection immediately without blocking on QUIT."""
+    if smtp is None:
+        return
+    with contextlib.suppress(Exception):
+        sock = getattr(smtp, "sock", None)
+        if sock is not None:
+            sock.settimeout(0.1)
+    with contextlib.suppress(Exception):
+        smtp.close()
+
+
 def _open_smtp_connection(cfg: EmailConfig, *, timeout: float = DEFAULT_IO_TIMEOUT_SEC) -> smtplib.SMTP:
     ssl_ctx = build_ssl_context(cfg.ca_bundle_path) if cfg.smtp_security in ("ssl", "starttls") else None
+    phase_deadline = time.monotonic() + max(0.2, float(timeout))
     smtp: Optional[smtplib.SMTP] = None
     try:
         if cfg.smtp_security == "ssl":
-            smtp = smtplib.SMTP_SSL(cfg.smtp_host, cfg.smtp_port, timeout=timeout, context=ssl_ctx)
-            smtp.ehlo()
+            smtp = smtplib.SMTP_SSL(timeout=timeout, context=ssl_ctx)
         else:
-            smtp = smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=timeout)
+            smtp = smtplib.SMTP(timeout=timeout)
+        smtp._host = cfg.smtp_host
+        code, msg = smtp.connect(cfg.smtp_host, cfg.smtp_port)
+        if code != 220:
+            raise smtplib.SMTPConnectError(code, msg)
+        _clamp_socket_timeout(smtp, phase_deadline)
+        smtp.ehlo()
+        if cfg.smtp_security == "starttls":
+            _clamp_socket_timeout(smtp, phase_deadline)
+            smtp.starttls(context=ssl_ctx)
+            _clamp_socket_timeout(smtp, phase_deadline)
             smtp.ehlo()
-            if cfg.smtp_security == "starttls":
-                smtp.starttls(context=ssl_ctx)
-                smtp.ehlo()
+        _clamp_socket_timeout(smtp, phase_deadline)
         smtp.login(cfg.username, cfg.password)
         return smtp
     except Exception:
-        if smtp is not None:
-            close_smtp_quietly(smtp)
+        force_close_smtp(smtp)
         raise
 
 
-def close_smtp_quietly(smtp: Optional[smtplib.SMTP]) -> None:
+def close_smtp_quietly(smtp: Optional[smtplib.SMTP], *, quit_timeout: float = 2.0) -> None:
     if smtp is None:
         return
     try:
+        sock = getattr(smtp, "sock", None)
+        if sock is not None:
+            with contextlib.suppress(Exception):
+                sock.settimeout(max(0.1, quit_timeout))
         smtp.quit()
     except Exception:
-        with contextlib.suppress(Exception):
-            smtp.close()
+        force_close_smtp(smtp)
 
 
 def _send_smtp_blocking(
@@ -2684,6 +2742,47 @@ async def on_ready() -> None:
     poller.start()
 
 
+def _compute_check_config_imap_timeout(has_smtp: bool) -> float:
+    return CHECK_CONFIG_STEP_TIMEOUT_SEC if has_smtp else CHECK_CONFIG_IMAP_ONLY_TIMEOUT_SEC
+
+
+def _compute_check_config_smtp_timeout(remaining_sec: float) -> Optional[float]:
+    if remaining_sec < CHECK_CONFIG_MIN_SMTP_TIMEOUT_SEC:
+        return None
+    return min(CHECK_CONFIG_SMTP_MAX_TIMEOUT_SEC, remaining_sec)
+
+
+def _run_phase_with_wall_clock_budget(
+    fn: Any,
+    *,
+    budget_sec: float,
+    on_timeout: Optional[Any] = None,
+) -> Any:
+    """Run a blocking probe step under a strict wall-clock ceiling (guards multi-IP DNS & stalled handshakes)."""
+    result_box: List[Any] = []
+    error_box: List[BaseException] = []
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            result_box.append(fn())
+        except BaseException as exc:
+            error_box.append(exc)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    if not done.wait(timeout=max(0.1, float(budget_sec))):
+        if on_timeout is not None:
+            with contextlib.suppress(Exception):
+                on_timeout()
+        raise TimeoutError("timed out")
+    if error_box:
+        raise error_box[0]
+    return result_box[0] if result_box else None
+
+
 def check_config_dict(raw_cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
     """Validate config and verify live IMAP (+ optional SMTP) authentication without leaking secrets."""
     cfg_dict = raw_cfg if isinstance(raw_cfg, dict) else (conn.config if isinstance(conn.config, dict) else {})
@@ -2693,25 +2792,67 @@ def check_config_dict(raw_cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, Di
     except ValueError as exc:
         return 1, {"ok": False, "error": redact_secret(str(exc), raw_password)}
 
-    imap: Optional[imaplib.IMAP4] = None
+    deadline = time.monotonic() + CHECK_CONFIG_TOTAL_TIMEOUT_SEC
+    imap_budget = _compute_check_config_imap_timeout(bool(cfg.smtp_host))
+    imap_deadline = time.monotonic() + imap_budget
+    active_imap: List[Optional[imaplib.IMAP4]] = [None]
+
+    def _probe_imap() -> None:
+        imap: Optional[imaplib.IMAP4] = None
+        try:
+            imap = open_imap_connection(cfg, timeout=imap_budget)
+            active_imap[0] = imap
+            _clamp_socket_timeout(imap, imap_deadline)
+            imap_select_folder(imap, cfg.folder, readonly=not cfg.mark_seen)
+        except Exception:
+            force_close_imap(imap)
+            active_imap[0] = None
+            raise
+        else:
+            active_imap[0] = None
+            close_imap_quietly(imap, logout_timeout=CHECK_CONFIG_LOGOUT_TIMEOUT_SEC)
+
     try:
-        imap = open_imap_connection(cfg, timeout=CHECK_CONFIG_TIMEOUT_SEC)
-        imap_select_folder(imap, cfg.folder, readonly=not cfg.mark_seen)
+        _run_phase_with_wall_clock_budget(
+            _probe_imap,
+            budget_sec=imap_budget,
+            on_timeout=lambda: force_close_imap(active_imap[0]),
+        )
     except Exception as exc:
         err = _format_exc_redacted(exc, cfg.password)
         return 1, {"ok": False, "error": f"IMAP connection or authentication failed: {err}"}
-    finally:
-        close_imap_quietly(imap)
 
     if cfg.smtp_host:
-        smtp: Optional[smtplib.SMTP] = None
+        smtp_budget = _compute_check_config_smtp_timeout(deadline - time.monotonic())
+        if smtp_budget is None:
+            return 1, {
+                "ok": False,
+                "error": "SMTP connection or authentication failed: timed out (IMAP verification consumed the check timeout budget)",
+            }
+        active_smtp: List[Optional[smtplib.SMTP]] = [None]
+
+        def _probe_smtp() -> None:
+            smtp: Optional[smtplib.SMTP] = None
+            try:
+                smtp = _open_smtp_connection(cfg, timeout=smtp_budget)
+                active_smtp[0] = smtp
+            except Exception:
+                force_close_smtp(smtp)
+                active_smtp[0] = None
+                raise
+            else:
+                active_smtp[0] = None
+                close_smtp_quietly(smtp, quit_timeout=CHECK_CONFIG_LOGOUT_TIMEOUT_SEC)
+
         try:
-            smtp = _open_smtp_connection(cfg, timeout=CHECK_CONFIG_TIMEOUT_SEC)
+            _run_phase_with_wall_clock_budget(
+                _probe_smtp,
+                budget_sec=smtp_budget,
+                on_timeout=lambda: force_close_smtp(active_smtp[0]),
+            )
         except Exception as exc:
             err = _format_exc_redacted(exc, cfg.password)
             return 1, {"ok": False, "error": f"SMTP connection or authentication failed: {err}"}
-        finally:
-            close_smtp_quietly(smtp)
         return 0, {
             "ok": True,
             "detail": f"IMAP ({cfg.imap_host}, folder={cfg.folder}) and SMTP ({cfg.smtp_host}) credentials verified",

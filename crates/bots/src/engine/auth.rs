@@ -414,6 +414,9 @@ fn apply_auth_event(state: &Arc<Mutex<AuthSessionState>>, msg: &Value) -> bool {
             }
             st.status = "pending".into();
             st.qr = Some(Value::Object(qr_obj));
+            st.account_hint = None;
+            st.input_prompt = None;
+            st.input_fields = None;
             st.message = msg.get("message").and_then(Value::as_str).map(str::to_string);
             st.retryable = None;
             false

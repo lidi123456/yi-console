@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import email
 import email.header
 import email.mime.application
@@ -974,6 +975,156 @@ class TestEmailConnectorE2E(unittest.TestCase):
         code_missing, res_missing = email_mod.check_config_dict({"emailAddress": "bot@example.com"})
         self.assertEqual(code_missing, 1)
         self.assertFalse(res_missing["ok"])
+
+        # 6) Timeout split: IMAP-only vs IMAP+SMTP stays comfortably within daemon's 12s connectors.test budget
+        self.assertEqual(email_mod._compute_check_config_imap_timeout(False), email_mod.CHECK_CONFIG_IMAP_ONLY_TIMEOUT_SEC)
+        self.assertEqual(email_mod._compute_check_config_imap_timeout(True), email_mod.CHECK_CONFIG_STEP_TIMEOUT_SEC)
+        self.assertLessEqual(
+            email_mod.CHECK_CONFIG_STEP_TIMEOUT_SEC + email_mod.CHECK_CONFIG_SMTP_MAX_TIMEOUT_SEC,
+            10.0,
+        )
+        self.assertEqual(email_mod._compute_check_config_smtp_timeout(9.0), email_mod.CHECK_CONFIG_SMTP_MAX_TIMEOUT_SEC)
+        self.assertEqual(email_mod._compute_check_config_smtp_timeout(3.2), 3.2)
+        self.assertIsNone(email_mod._compute_check_config_smtp_timeout(0.2))
+        self.assertIsNone(email_mod._compute_check_config_smtp_timeout(-1.0))
+
+        seen_timeouts: List[Tuple[str, float]] = []
+        orig_imap = email_mod.open_imap_connection
+        orig_smtp = email_mod._open_smtp_connection
+        self.smtp.password = "app-secret-1234"
+
+        def tracked_imap(c: Any, *, timeout: float = 0.0, unbuffered: bool = False) -> Any:
+            seen_timeouts.append(("imap", timeout))
+            return orig_imap(c, timeout=timeout, unbuffered=unbuffered)
+
+        def tracked_smtp(c: Any, *, timeout: float = 0.0) -> Any:
+            seen_timeouts.append(("smtp", timeout))
+            return orig_smtp(c, timeout=timeout)
+
+        with patch.object(email_mod, "open_imap_connection", side_effect=tracked_imap), patch.object(
+            email_mod, "_open_smtp_connection", side_effect=tracked_smtp
+        ):
+            code_both, res_both = email_mod.check_config_dict(self._make_config())
+            self.assertEqual(code_both, 0, res_both)
+            code_only, res_only = email_mod.check_config_dict(self._make_config(smtpHost=""))
+            self.assertEqual(code_only, 0, res_only)
+
+        self.assertEqual(seen_timeouts[0][0], "imap")
+        self.assertEqual(seen_timeouts[0][1], email_mod.CHECK_CONFIG_STEP_TIMEOUT_SEC)
+        self.assertEqual(seen_timeouts[1][0], "smtp")
+        self.assertLessEqual(seen_timeouts[1][1], email_mod.CHECK_CONFIG_SMTP_MAX_TIMEOUT_SEC)
+        self.assertGreaterEqual(seen_timeouts[1][1], email_mod.CHECK_CONFIG_MIN_SMTP_TIMEOUT_SEC)
+        self.assertEqual(seen_timeouts[2], ("imap", email_mod.CHECK_CONFIG_IMAP_ONLY_TIMEOUT_SEC))
+
+        # 7) Real hanging blackhole socket wall-clock watchdog: fails fast within phase budget with exact phase error
+        blackhole = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blackhole.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blackhole.bind(("127.0.0.1", 0))
+        blackhole.listen(4)
+        bh_port = blackhole.getsockname()[1]
+        accepted_conns: List[socket.socket] = []
+
+        def _accept_and_stall() -> None:
+            blackhole.settimeout(0.2)
+            while not bh_stop.is_set():
+                try:
+                    c, _ = blackhole.accept()
+                    accepted_conns.append(c)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        bh_stop = threading.Event()
+        bh_thread = threading.Thread(target=_accept_and_stall, daemon=True)
+        bh_thread.start()
+        try:
+            with patch.object(email_mod, "CHECK_CONFIG_TOTAL_TIMEOUT_SEC", 1.2), patch.object(
+                email_mod, "CHECK_CONFIG_STEP_TIMEOUT_SEC", 0.4
+            ), patch.object(email_mod, "CHECK_CONFIG_SMTP_MAX_TIMEOUT_SEC", 0.5), patch.object(
+                email_mod, "CHECK_CONFIG_MIN_SMTP_TIMEOUT_SEC", 0.2
+            ):
+                # 7a) IMAP ok, SMTP hangs -> finishes well under total budget and blames SMTP specifically
+                t0 = time.monotonic()
+                code_bh_smtp, res_bh_smtp = email_mod.check_config_dict(
+                    self._make_config(smtpPort=bh_port, smtpSecurity="none")
+                )
+                elapsed_smtp = time.monotonic() - t0
+                self.assertEqual(code_bh_smtp, 1)
+                self.assertFalse(res_bh_smtp["ok"])
+                self.assertIn("SMTP", res_bh_smtp["error"])
+                self.assertIn("timed out", res_bh_smtp["error"].lower())
+                self.assertLess(elapsed_smtp, 1.5)
+
+                # 7b) IMAP hangs -> finishes well under budget and blames IMAP specifically
+                t1 = time.monotonic()
+                code_bh_imap, res_bh_imap = email_mod.check_config_dict(
+                    self._make_config(imapPort=bh_port, imapSecurity="none")
+                )
+                elapsed_imap = time.monotonic() - t1
+                self.assertEqual(code_bh_imap, 1)
+                self.assertFalse(res_bh_imap["ok"])
+                self.assertIn("IMAP", res_bh_imap["error"])
+                self.assertIn("timed out", res_bh_imap["error"].lower())
+                self.assertLess(elapsed_imap, 1.5)
+
+            # 7c) Exhausted total budget after IMAP finishes -> fails fast before starting SMTP
+            smtp_called = []
+
+            def slow_imap_ok(c: Any, *, timeout: float = 0.0, unbuffered: bool = False) -> Any:
+                time.sleep(0.25)
+                return orig_imap(c, timeout=timeout, unbuffered=unbuffered)
+
+            def spy_smtp(c: Any, *, timeout: float = 0.0) -> Any:
+                smtp_called.append(timeout)
+                return orig_smtp(c, timeout=timeout)
+
+            with patch.object(email_mod, "CHECK_CONFIG_TOTAL_TIMEOUT_SEC", 0.3), patch.object(
+                email_mod, "CHECK_CONFIG_STEP_TIMEOUT_SEC", 1.0
+            ), patch.object(email_mod, "CHECK_CONFIG_MIN_SMTP_TIMEOUT_SEC", 0.2), patch.object(
+                email_mod, "open_imap_connection", side_effect=slow_imap_ok
+            ), patch.object(email_mod, "_open_smtp_connection", side_effect=spy_smtp):
+                code_exh, res_exh = email_mod.check_config_dict(self._make_config())
+                self.assertEqual(code_exh, 1)
+                self.assertFalse(res_exh["ok"])
+                self.assertIn("SMTP", res_exh["error"])
+                self.assertIn("budget", res_exh["error"].lower())
+                self.assertEqual(smtp_called, [])
+
+            # 7d) Non-220 SMTP connect banner (e.g. 421 Service unavailable) raises SMTPConnectError with banner text
+            reject_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            reject_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            reject_srv.bind(("127.0.0.1", 0))
+            reject_srv.listen(2)
+            reject_port = reject_srv.getsockname()[1]
+
+            def _send_421() -> None:
+                reject_srv.settimeout(2.0)
+                with contextlib.suppress(Exception):
+                    c, _ = reject_srv.accept()
+                    with c:
+                        c.sendall(b"421 Service temporarily rejected by policy\r\n")
+
+            rej_thread = threading.Thread(target=_send_421, daemon=True)
+            rej_thread.start()
+            try:
+                code_421, res_421 = email_mod.check_config_dict(
+                    self._make_config(smtpPort=reject_port, smtpSecurity="none")
+                )
+                self.assertEqual(code_421, 1)
+                self.assertFalse(res_421["ok"])
+                self.assertIn("SMTP", res_421["error"])
+                self.assertIn("421", res_421["error"])
+            finally:
+                reject_srv.close()
+                rej_thread.join(timeout=2.0)
+        finally:
+            bh_stop.set()
+            blackhole.close()
+            for sc in accepted_conns:
+                with contextlib.suppress(Exception):
+                    sc.close()
+            bh_thread.join(timeout=2.0)
 
     # ---------- First-Start Baseline, UIDVALIDITY Reset, MIME, Threading, Self-Loop, Attachments ----------
 

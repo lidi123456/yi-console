@@ -2364,10 +2364,20 @@ button.link-btn.bot-approval-heading:hover {
 }
 .conn-test-banner {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   padding: 7px 10px;
   border-radius: 8px;
+  flex: none;
+  user-select: text;
+  -webkit-user-select: text;
+  word-break: break-word;
+  max-height: 96px;
+  overflow-y: auto;
+}
+.conn-test-banner > svg {
+  flex: none;
+  margin-top: 2px;
 }
 .conn-test-banner.ok {
   background: color-mix(in srgb, var(--ok, #16a34a) 12%, transparent);
@@ -3988,7 +3998,6 @@ button.link-btn.bot-approval-heading:hover {
   display: block;
   width: 220px;
   height: 220px;
-  image-rendering: pixelated;
 }
 .conn-qr-overlay {
   position: absolute;

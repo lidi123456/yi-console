@@ -20,6 +20,12 @@ import {
 import { ConnectorAppIcon, groupManifests, type ManifestAppGroup } from './ConnectorIcons';
 import { ConnectorAuthPanel, type ConfirmedAuthState } from './ConnectorAuthPanel';
 import { SchemaField } from './ConnectorSchemaField';
+import {
+  areStringSetsEqual,
+  isConnectorConfigDirty,
+  isPrimaryBackdropPointerDown,
+  shouldCloseModalOnBackdrop,
+} from '../connectorModalGuard';
 import { Icon } from './Icon';
 import { BotAvatar } from './BotAvatar';
 import { openUrl } from './PortsView';
@@ -147,9 +153,10 @@ export function TokenRevealModal({ info, onClose }: { info: ConnectRevealInfo; o
     null,
     2,
   );
+  // One-time irrecoverable secret: require explicit Done / close button instead of backdrop click.
   return (
-    <div className="modal-bg" onClick={onClose}>
-      <div className="modal conn-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-bg">
+      <div className="modal conn-modal" role="dialog" aria-modal="true">
         <div className="bot-ref-head">
           <strong>{t('tokenRevealTitle', { name: info.name })}</strong>
           <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
@@ -207,7 +214,6 @@ export function ConnectAppModal({
   onOpenGlobal?: () => void;
   onClose: () => void;
 }) {
-  useBack(true, onClose);
   const [, lang] = useLang();
   const botCall = useBotCall();
 
@@ -258,15 +264,65 @@ export function ConnectAppModal({
   const [configStr, setConfigStr] = useState('{}');
   const [showGuide, setShowGuide] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [selectedBots, setSelectedBots] = useState<string[]>(() => {
-    if (botId) return [botId];
-    return bots.length === 1 ? [bots[0].id] : [];
-  });
+  const initialSelectedBotsRef = useRef<string[]>(
+    botId ? [botId] : bots.length === 1 ? [bots[0].id] : [],
+  );
+  const [selectedBots, setSelectedBots] = useState<string[]>(() => initialSelectedBotsRef.current);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [authState, setAuthState] = useState<ConfirmedAuthState | null>(null);
+  const [authActive, setAuthActive] = useState(false);
   const [claimOwnerFromAuth, setClaimOwnerFromAuth] = useState(true);
+  const backdropDownRef = useRef(false);
+  const backdropUpRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useBack(true, () => {
+    if (busy || testing) return false;
+    onClose();
+  });
+
+  const defaultConfig = useMemo(() => schemaDefaults(activeManifest ?? undefined), [activeManifest]);
+  const defaultAccountName = activeGroup ? appGroupName(activeGroup) : activeManifest?.name ?? '';
+  const defaultCommandStr = formatCommandArgv(activeManifest?.command ?? []);
+  const defaultCwd = activeManifest?.dir ?? '';
+  const isFormDirty = useMemo(() => {
+    if (!activeManifest) return false;
+    if (authActive || authState || testResult) return true;
+    if (rawJson && configStr.trim() !== JSON.stringify(defaultConfig, null, 2).trim()) return true;
+    if (isConnectorConfigDirty(cfgObj, defaultConfig)) return true;
+    if (accountName.trim() !== '' && accountName !== defaultAccountName) return true;
+    if (mode !== 'managed') return true;
+    if (commandStr !== defaultCommandStr || cwd !== defaultCwd) return true;
+    if (!botId && !areStringSetsEqual(selectedBots, initialSelectedBotsRef.current)) return true;
+    return false;
+  }, [
+    activeManifest,
+    authActive,
+    authState,
+    testResult,
+    rawJson,
+    configStr,
+    defaultConfig,
+    cfgObj,
+    accountName,
+    defaultAccountName,
+    mode,
+    commandStr,
+    defaultCommandStr,
+    cwd,
+    defaultCwd,
+    botId,
+    selectedBots,
+  ]);
 
   // Existing connected count per app group (for subtle badge on cards)
   const connectedCountByGroup = useMemo(() => {
@@ -304,6 +360,7 @@ export function ConnectAppModal({
     setShowAdvanced(false);
     setTestResult(null);
     setAuthState(null);
+    setAuthActive(false);
     setClaimOwnerFromAuth(true);
   }, [activeManifestId]);
 
@@ -374,6 +431,7 @@ export function ConnectAppModal({
         config: cfg,
         authSessionId: authState?.authSessionId,
       });
+      if (!mountedRef.current) return false;
       if (res.ok) {
         setTestResult({ ok: true, msg: res.detail || t('connectTestOk') });
         return true;
@@ -384,10 +442,12 @@ export function ConnectAppModal({
       setTestResult({ ok: false, msg: errMsg });
       return false;
     } catch (e) {
-      setTestResult({ ok: false, msg: String((e as Error)?.message ?? e) });
+      if (mountedRef.current) {
+        setTestResult({ ok: false, msg: String((e as Error)?.message ?? e) });
+      }
       return false;
     } finally {
-      setTesting(false);
+      if (mountedRef.current) setTesting(false);
     }
   };
 
@@ -405,11 +465,13 @@ export function ConnectAppModal({
       // Validate credentials/schema first when managed so broken credentials are caught immediately
       if (mode === 'managed' && !testResult?.ok) {
         const ok = await runTest();
+        if (!mountedRef.current) return;
         if (!ok) {
           setBusy(false);
           return;
         }
       }
+      if (!mountedRef.current) return;
       const label = accountName.trim() || appGroupName(activeGroup);
       const targetBots = botId ? [botId] : selectedBots;
       const res = await botCall<{
@@ -429,6 +491,7 @@ export function ConnectAppModal({
         claimOwnerFromAuth: authState ? claimOwnerFromAuth : undefined,
         bindings: targetBots.map((id) => ({ botId: id, enabled: true })),
       });
+      if (!mountedRef.current) return;
       // Managed connectors authenticate automatically via daemon stdio/env — never confuse normal users with a raw Token popup!
       if (mode === 'standalone') {
         onConnected({
@@ -448,7 +511,7 @@ export function ConnectAppModal({
       }
     } catch (e) {
       errorToast(e);
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -482,7 +545,37 @@ export function ConnectAppModal({
   );
 
   return (
-    <div className="modal-bg" onClick={onClose}>
+    <div
+      className="modal-bg"
+      onPointerDown={(e) => {
+        backdropDownRef.current = isPrimaryBackdropPointerDown(e);
+        backdropUpRef.current = false;
+      }}
+      onPointerUp={(e) => {
+        if (e.isPrimary === false) return;
+        backdropUpRef.current = e.target === e.currentTarget;
+      }}
+      onPointerCancel={() => {
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+      }}
+      onClick={() => {
+        const startedOnBackdrop = backdropDownRef.current;
+        const endedOnBackdrop = backdropUpRef.current;
+        backdropDownRef.current = false;
+        backdropUpRef.current = false;
+        if (
+          shouldCloseModalOnBackdrop({
+            startedOnBackdrop,
+            endedOnBackdrop,
+            busy: testing || busy || authActive,
+            dirty: isFormDirty,
+          })
+        ) {
+          onClose();
+        }
+      }}
+    >
       <div
         className="modal conn-modal conn-connect-modal"
         role="dialog"
@@ -494,7 +587,7 @@ export function ConnectAppModal({
             <Icon name="plug" size={15} />
             <strong>{botName ? t('connectAppToBotTitle', { name: botName }) : t('connectAppTitle')}</strong>
           </div>
-          <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
+          <button type="button" className="icon-btn" title={t('close')} disabled={busy || testing} onClick={onClose}>
             <Icon name="x" size={16} />
           </button>
         </div>
@@ -633,6 +726,7 @@ export function ConnectAppModal({
                 onCleared={() => {
                   setAuthState(null);
                 }}
+                onActiveChange={setAuthActive}
               />
             )}
 
@@ -767,46 +861,51 @@ export function ConnectAppModal({
                 </div>
               )}
 
-              {/* Live credential check feedback */}
-              {testResult && (
-                <div className={`conn-test-banner small ${testResult.ok ? 'ok' : 'err'}`}>
-                  <Icon name={testResult.ok ? 'check' : 'alert'} size={13} />
-                  <span>{testResult.msg}</span>
-                </div>
-              )}
             </div>
           </div>
           )}
         </div>
 
         {activeGroup && activeManifest && (
-          <div className="row wrap conn-auth-actions conn-connect-actions">
-            <button
-              type="button"
-              className="btn small"
-              disabled={testing || busy}
-              onClick={() => void runTest()}
-            >
-              {testing ? t('testingConnection') : t('testConnectionBtn')}
-            </button>
-            <span className="bot-bar-fill" />
-            <button type="button" className="btn small" onClick={onClose}>
-              {t('cancel')}
-            </button>
-            <button
-              type="button"
-              className="btn small primary"
-              disabled={busy || testing}
-              onClick={() => void submit()}
-            >
-              {busy ? t('connectingApp') : t('verifyAndConnectBtn')}
-            </button>
-          </div>
+          <>
+            {/* Live credential check feedback pinned above footer actions so failures are never hidden below scroll fold */}
+            {testResult && (
+              <div
+                className={`conn-test-banner small ${testResult.ok ? 'ok' : 'err'}`}
+                role={testResult.ok ? 'status' : 'alert'}
+              >
+                <Icon name={testResult.ok ? 'check' : 'alert'} size={13} />
+                <span>{testResult.msg}</span>
+              </div>
+            )}
+            <div className="row wrap conn-auth-actions conn-connect-actions">
+              <button
+                type="button"
+                className="btn small"
+                disabled={testing || busy}
+                onClick={() => void runTest()}
+              >
+                {testing ? t('testingConnection') : t('testConnectionBtn')}
+              </button>
+              <span className="bot-bar-fill" />
+              <button type="button" className="btn small" disabled={busy || testing} onClick={onClose}>
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn small primary"
+                disabled={busy || testing}
+                onClick={() => void submit()}
+              >
+                {busy ? t('connectingApp') : t('verifyAndConnectBtn')}
+              </button>
+            </div>
+          </>
         )}
 
         {onOpenGlobal && (
           <div className="conn-connect-foot">
-            <button type="button" className="link-btn small" onClick={onOpenGlobal}>
+            <button type="button" className="link-btn small" disabled={busy || testing} onClick={onOpenGlobal}>
               {t('manageAllConnectorsLink')} →
             </button>
           </div>

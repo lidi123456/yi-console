@@ -338,8 +338,20 @@ class TestWeChatILinkStaticAndManifest(unittest.TestCase):
         for bad in (
             "",
             "127.0.0.1:8080",
+            "127.0.0.2:8443",
             "localhost",
+            "localhost.:8443",
+            "sub.localhost:8443",
             "https://127.0.0.1:8443",
+            "https://127.0.0.2:8443",
+            "https://[0:0:0:0:0:0:0:1]:8443",
+            "https://[::ffff:127.0.0.1]:8443",
+            "https://0.0.0.0:8443",
+            "https://169.254.169.254",
+            "[0:0:0:0:0:0:0:1]:8443",
+            "[::ffff:127.0.0.1]:8443",
+            "0.0.0.0:8443",
+            "169.254.169.254",
             "http://evil.example.com",
             "evil.example.com/steal",
         ):
@@ -568,7 +580,8 @@ class TestWeChatILinkSubprocessCli(unittest.TestCase):
                 events.append(ev)
                 if ev.get("event") == "input_required":
                     submitted += 1
-                    code = "1111" if submitted == 1 else "8888"
+                    # 1st: wrong code -> 2nd: blank whitespace (must re-prompt locally, NEVER re-send 1111!) -> 3rd: right code
+                    code = "1111" if submitted == 1 else ("   " if submitted == 2 else "8888")
                     proc.stdin.write(json.dumps({"action": "submit", "input": {"verifyCode": code}}) + "\n")
                     proc.stdin.flush()
                 elif ev.get("event") in ("confirmed", "expired", "cancelled", "error"):
@@ -587,17 +600,19 @@ class TestWeChatILinkSubprocessCli(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"stderr={stderr_text}")
         self.assertEqual(
             [e["event"] for e in events],
-            ["qr", "status", "input_required", "status", "input_required", "status", "status", "confirmed"],
+            ["qr", "status", "input_required", "status", "input_required", "input_required", "status", "status", "confirmed"],
         )
         self.assertEqual(events[1]["status"], "scanned")
         self.assertIn("Enter the verification number", events[2]["prompt"])
         self.assertEqual(events[3]["status"], "working")
         self.assertIn("did not match", events[4]["prompt"])
-        self.assertEqual(events[5]["status"], "working")
-        self.assertEqual(events[6]["status"], "scanned")
-        self.assertEqual(events[7]["configPatch"]["botToken"], "tok_verified_8888")
+        self.assertIn("cannot be empty", events[5]["prompt"])
+        self.assertEqual(events[6]["status"], "working")
+        self.assertEqual(events[7]["status"], "scanned")
+        self.assertEqual(events[8]["configPatch"]["botToken"], "tok_verified_8888")
 
-        # Verify query params carried submitted verify_code and cleared after scaned.
+        # Verify query params carried submitted verify_code (1111 once, NEVER re-sent on blank submit!) and cleared after scaned.
+        self.assertEqual(len(self.srv.qr_status_calls), 5)
         self.assertIsNone(self.srv.qr_status_calls[0]["query"].get("verify_code"))
         self.assertEqual(self.srv.qr_status_calls[2]["query"].get("verify_code"), ["1111"])
         self.assertEqual(self.srv.qr_status_calls[3]["query"].get("verify_code"), ["8888"])

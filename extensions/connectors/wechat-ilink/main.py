@@ -18,6 +18,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -267,6 +268,29 @@ def validate_ilink_base_url(url: str, *, allow_loopback_http: bool = True) -> st
     return f"{scheme}://{host_fmt}" + (f":{port}" if port is not None else "")
 
 
+def is_restricted_redirect_host(host: str) -> bool:
+    """Return True if host is loopback, unspecified, link-local, or localhost (including IPv6/mapped forms)."""
+    raw = str(host or "").strip().lower()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    stripped_dot = raw.rstrip(".")
+    if not stripped_dot or stripped_dot == "localhost" or stripped_dot.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(stripped_dot)
+    except ValueError:
+        return False
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        mapped = ip.ipv4_mapped
+        if mapped.is_loopback or mapped.is_unspecified or mapped.is_link_local:
+            return True
+    return False
+
+
 def resolve_redirect_base_url(raw_host: str, *, allow_loopback_http: bool = False) -> str:
     """Resolve an iLink `redirect_host` value (bare host[:port] or full URL) into a validated origin."""
     raw = str(raw_host or "").strip()
@@ -282,8 +306,8 @@ def resolve_redirect_base_url(raw_host: str, *, allow_loopback_http: bool = Fals
     resolved = validate_ilink_base_url(candidate, allow_loopback_http=allow_loopback_http)
     if not allow_loopback_http:
         host = (urllib.parse.urlparse(resolved).hostname or "").lower()
-        if host in LOOPBACK_HOSTS:
-            raise ValueError("Refusing loopback redirect_host for remote iLink session")
+        if is_restricted_redirect_host(host):
+            raise ValueError("Refusing loopback or local redirect_host for remote iLink session")
     return resolved
 
 
@@ -1985,17 +2009,18 @@ def run_auth(
         except Exception as exc:
             if _is_timeout_error(exc):
                 continue
+            extra_secrets = [pending_verify_code] if pending_verify_code else None
             if isinstance(exc, ILinkSessionExpiredError):
-                ch.emit_error(redact_sensitive_text(str(exc)), retryable=True)
+                ch.emit_error(redact_sensitive_text(str(exc), extra_secrets), retryable=True)
                 return 1
             if isinstance(exc, ILinkHttpError) and 300 <= exc.status_code < 500 and exc.status_code not in (408, 429):
-                ch.emit_error(redact_sensitive_text(str(exc)), retryable=True)
+                ch.emit_error(redact_sensitive_text(str(exc), extra_secrets), retryable=True)
                 return 1
             # Gateway timeout (e.g., 524/504/502) or transient network blip: keep retrying cleanly.
             consecutive_errors += 1
             if consecutive_errors >= 5:
                 ch.emit_error(
-                    f"WeChat QR status polling failed: {redact_sensitive_text(str(exc))}",
+                    f"WeChat QR status polling failed: {redact_sensitive_text(str(exc), extra_secrets)}",
                     retryable=True,
                 )
                 return 1
@@ -2011,6 +2036,7 @@ def run_auth(
             continue
 
         if status == "scaned_but_redirect":
+            prev_base = current_base_url
             redirect_host = str(status_resp.get("redirect_host") or "").strip()
             if redirect_host:
                 try:
@@ -2018,14 +2044,18 @@ def run_auth(
                         redirect_host,
                         allow_loopback_http=allow_loopback_http,
                     )
-                    sys.stderr.write(f"[wechat-ilink auth] IDC redirect -> {current_base_url}\n")
-                    sys.stderr.flush()
+                    if current_base_url != prev_base:
+                        sys.stderr.write(f"[wechat-ilink auth] IDC redirect -> {current_base_url}\n")
+                        sys.stderr.flush()
                 except ValueError as exc:
                     sys.stderr.write(f"[wechat-ilink auth] ignoring invalid redirect_host: {exc}\n")
                     sys.stderr.flush()
             if not scanned_emitted:
                 scanned_emitted = True
                 ch.emit_status("scanned")
+            # Throttle if redirect_host was missing, rejected, or unchanged so a misbehaving server cannot hot-spin.
+            if current_base_url == prev_base and time.monotonic() - t0 < 0.05:
+                sleep_fn(0.2)
             continue
 
         if status in ("scaned", "scanned"):
@@ -2039,33 +2069,37 @@ def run_auth(
             continue
 
         if status == "need_verifycode":
+            verify_schema = {
+                "required": ["verifyCode"],
+                "properties": {
+                    "verifyCode": {
+                        "type": "string",
+                        "title": "WeChat Verification Code",
+                    }
+                },
+            }
             prompt = (
                 "The verification code did not match. Please re-enter the number shown in WeChat:"
                 if pending_verify_code
                 else "Enter the verification number shown in WeChat on your phone to continue:"
             )
-            ch.request_input(
-                prompt,
-                {
-                    "required": ["verifyCode"],
-                    "properties": {
-                        "verifyCode": {
-                            "type": "string",
-                            "title": "WeChat Verification Code",
-                        }
-                    },
-                },
-            )
-            submitted = ch.read_input()
-            if submitted is None:
-                ch.emit_cancelled("WeChat QR verification cancelled")
-                return 0
-            code = str(submitted.get("verifyCode") or "").strip()
-            if not code:
-                continue
-            pending_verify_code = code
-            scanned_emitted = False
-            ch.emit_status("working", message="Verifying WeChat pairing code...")
+            while True:
+                if time.monotonic() >= deadline:
+                    ch.emit_expired("WeChat QR code expired")
+                    return 0
+                ch.request_input(prompt, verify_schema)
+                submitted = ch.read_input()
+                if submitted is None:
+                    ch.emit_cancelled("WeChat QR verification cancelled")
+                    return 0
+                code = str(submitted.get("verifyCode") or "").strip()
+                if code:
+                    pending_verify_code = code
+                    scanned_emitted = False
+                    ch.emit_status("working", message="Verifying WeChat pairing code...")
+                    break
+                # Empty submission: re-prompt immediately without polling or re-sending any previous wrong code.
+                prompt = "Verification code cannot be empty. Please enter the number shown in WeChat:"
             continue
 
         if status == "verify_code_blocked":
@@ -2114,7 +2148,7 @@ def run_auth(
                         allow_loopback_http=allow_loopback_http,
                     )
                     ret_host = (urllib.parse.urlparse(validated).hostname or "").lower()
-                    if allow_loopback_http or ret_host not in LOOPBACK_HOSTS:
+                    if allow_loopback_http or not is_restricted_redirect_host(ret_host):
                         effective_base = validated
                 except ValueError:
                     effective_base = current_base_url
