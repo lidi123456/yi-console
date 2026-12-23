@@ -31,6 +31,7 @@ import re
 import shutil
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -189,7 +190,9 @@ MAX_DESCRIPTION_EVENT_CHARS = 1500
 MAX_COMMENT_EVENT_CHARS = 4000
 MAX_LOOKBACK_MINUTES = 60 * 24 * 30  # 30 days
 
-_OPENER_CACHE: Dict[Tuple[str, int], urllib.request.OpenerDirector] = {}
+_OPENER_CACHE: "OrderedDict[Tuple[str, int], urllib.request.OpenerDirector]" = OrderedDict()
+_OPENER_CACHE_LOCK = threading.Lock()
+_MAX_OPENER_CACHE_ENTRIES = 16
 
 
 # ---------- Redaction, SSL & Validation Helpers ----------
@@ -449,16 +452,25 @@ def _get_opener(ca_bundle_path: str = "") -> urllib.request.OpenerDirector:
             raise ValueError(f"Configured caBundlePath does not exist or is not a file: {path!r}")
         mtime_ns = os.stat(path).st_mtime_ns
     cache_key = (path, mtime_ns)
-    cached = _OPENER_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    with _OPENER_CACHE_LOCK:
+        cached = _OPENER_CACHE.get(cache_key)
+        if cached is not None:
+            _OPENER_CACHE.move_to_end(cache_key)
+            return cached
     ctx = _build_ssl_context(path)
     opener = urllib.request.build_opener(
         NoRedirectHandler,
         urllib.request.HTTPSHandler(context=ctx),
     )
-    _OPENER_CACHE[cache_key] = opener
-    return opener
+    with _OPENER_CACHE_LOCK:
+        existing = _OPENER_CACHE.get(cache_key)
+        if existing is not None:
+            _OPENER_CACHE.move_to_end(cache_key)
+            return existing
+        _OPENER_CACHE[cache_key] = opener
+        while len(_OPENER_CACHE) > _MAX_OPENER_CACHE_ENTRIES:
+            _OPENER_CACHE.popitem(last=False)
+        return opener
 
 
 # ---------- JQL Utilities ----------
@@ -504,6 +516,7 @@ def build_effective_jql(
     *,
     projects: Optional[List[str]] = None,
     updated_lookback_minutes: Optional[int] = None,
+    order_by_override: Optional[str] = None,
 ) -> str:
     """Compose project filter, user JQL filter, optional incremental window, and ORDER BY safely."""
     raw = (base_jql or "").strip() or DEFAULT_JQL
@@ -519,7 +532,8 @@ def build_effective_jql(
         mins = max(1, min(MAX_LOOKBACK_MINUTES, int(updated_lookback_minutes)))
         clauses.append(f'updated >= "-{mins}m"')
     combined = " AND ".join(clauses)
-    effective_order = order_part or "ORDER BY updated DESC"
+    override_clean = (order_by_override or "").strip()
+    effective_order = override_clean or order_part or "ORDER BY updated DESC"
     if combined:
         return f"{combined} {effective_order}".strip()
     return effective_order
@@ -1478,6 +1492,7 @@ class JiraClient:
         *,
         max_issues: int = DEFAULT_MAX_ISSUES_PER_POLL,
         fields: Optional[List[str]] = None,
+        skip_issue: Optional[Callable[[Dict[str, Any]], bool]] = None,
     ) -> List[Dict[str, Any]]:
         """Execute a paginated JQL search using the correct endpoint for Cloud v3 vs Server v2.
 
@@ -1488,11 +1503,13 @@ class JiraClient:
         limit = max(1, min(MAX_MAX_ISSUES_PER_POLL, int(max_issues)))
         req_fields = list(fields) if fields is not None else list(SEARCH_FIELDS)
         collected: List[Dict[str, Any]] = []
+        max_scanned = max(limit * 5, 500)
+        scanned = 0
 
         if cfg.is_cloud:
             next_token: Optional[str] = None
             seen_tokens: Set[str] = set()
-            while len(collected) < limit:
+            while len(collected) < limit and scanned < max_scanned:
                 remaining = limit - len(collected)
                 payload: Dict[str, Any] = {
                     "jql": jql,
@@ -1508,7 +1525,10 @@ class JiraClient:
                 if not isinstance(batch, list) or not batch:
                     break
                 for item in batch:
+                    scanned += 1
                     if isinstance(item, dict):
+                        if skip_issue is not None and skip_issue(item):
+                            continue
                         collected.append(item)
                         if len(collected) >= limit:
                             break
@@ -1523,7 +1543,7 @@ class JiraClient:
 
         # Jira Server / Data Center v2
         start_at = 0
-        while len(collected) < limit:
+        while len(collected) < limit and scanned < max_scanned:
             remaining = limit - len(collected)
             payload = {
                 "jql": jql,
@@ -1538,7 +1558,10 @@ class JiraClient:
             if not isinstance(batch, list) or not batch:
                 break
             for item in batch:
+                scanned += 1
                 if isinstance(item, dict):
+                    if skip_issue is not None and skip_issue(item):
+                        continue
                     collected.append(item)
                     if len(collected) >= limit:
                         break
@@ -2135,6 +2158,7 @@ class JiraPoller:
                 projects=rules.projects,
                 updated_lookback_minutes=None,
             )
+            issues = await self._client.search_issues(jql, max_issues=cfg.max_issues_per_poll)
         else:
             if self.state.last_updated_ms > 0 and current_ms >= self.state.last_updated_ms:
                 elapsed_min = max(1, int(math.ceil((current_ms - self.state.last_updated_ms) / 60000.0)))
@@ -2146,8 +2170,32 @@ class JiraPoller:
                 rules.jql,
                 projects=rules.projects,
                 updated_lookback_minutes=lookback_min,
+                order_by_override="ORDER BY updated ASC",
             )
-        issues = await self._client.search_issues(jql, max_issues=cfg.max_issues_per_poll)
+
+            def _is_unchanged_tracked(item: Dict[str, Any]) -> bool:
+                raw_k = item.get("key")
+                if not isinstance(raw_k, str) or not ISSUE_KEY_RE.fullmatch(raw_k):
+                    return False
+                prev_snap = self.state.get_issue(raw_k)
+                if prev_snap is None:
+                    return False
+                flds = item.get("fields") if isinstance(item.get("fields"), dict) else {}
+                upd = str(flds.get("updated") or "")
+                if not upd or upd != prev_snap.get("updated", ""):
+                    return False
+                st_obj = flds.get("status") if isinstance(flds.get("status"), dict) else {}
+                if str(st_obj.get("name") or "") != prev_snap.get("status", ""):
+                    return False
+                if _extract_user_id(flds.get("assignee")) != prev_snap.get("assignee", ""):
+                    return False
+                return True
+
+            issues = await self._client.search_issues(
+                jql,
+                max_issues=cfg.max_issues_per_poll,
+                skip_issue=_is_unchanged_tracked,
+            )
 
         # Process oldest-updated first so events arrive in chronological order.
         ordered_issues = sorted(
@@ -2159,54 +2207,94 @@ class JiraPoller:
 
         emitted = 0
         state_dirty = False
-        for issue in ordered_issues:
-            raw_key = issue.get("key")
-            if not isinstance(raw_key, str) or not ISSUE_KEY_RE.fullmatch(raw_key):
-                continue
-            fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
-            project_obj = fields.get("project") if isinstance(fields.get("project"), dict) else {}
-            project_key = str(project_obj.get("key") or raw_key.split("-", 1)[0])
-            project_name = str(project_obj.get("name") or project_key)
-            summary = str(fields.get("summary") or "(no summary)").strip()
-            status_obj = fields.get("status") if isinstance(fields.get("status"), dict) else {}
-            status_name = str(status_obj.get("name") or "")
-            issue_type_obj = fields.get("issuetype") if isinstance(fields.get("issuetype"), dict) else {}
-            issue_type_name = str(issue_type_obj.get("name") or "")
-            priority_obj = fields.get("priority") if isinstance(fields.get("priority"), dict) else {}
-            priority_name = str(priority_obj.get("name") or "")
-            ycp_priority, severity = map_jira_priority(priority_name)
+        had_error = False
+        try:
+            for issue in ordered_issues:
+                raw_key = issue.get("key")
+                if not isinstance(raw_key, str) or not ISSUE_KEY_RE.fullmatch(raw_key):
+                    continue
+                fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
+                project_obj = fields.get("project") if isinstance(fields.get("project"), dict) else {}
+                project_key = str(project_obj.get("key") or raw_key.split("-", 1)[0])
+                project_name = str(project_obj.get("name") or project_key)
+                summary = str(fields.get("summary") or "(no summary)").strip()
+                status_obj = fields.get("status") if isinstance(fields.get("status"), dict) else {}
+                status_name = str(status_obj.get("name") or "")
+                issue_type_obj = fields.get("issuetype") if isinstance(fields.get("issuetype"), dict) else {}
+                issue_type_name = str(issue_type_obj.get("name") or "")
+                priority_obj = fields.get("priority") if isinstance(fields.get("priority"), dict) else {}
+                priority_name = str(priority_obj.get("name") or "")
+                ycp_priority, severity = map_jira_priority(priority_name)
 
-            assignee_obj = fields.get("assignee") if isinstance(fields.get("assignee"), dict) else None
-            assignee_id = _extract_user_id(assignee_obj)
-            assignee_name = _extract_user_name(assignee_obj)
-            reporter_obj = fields.get("reporter") if isinstance(fields.get("reporter"), dict) else None
-            reporter_id = _extract_user_id(reporter_obj)
-            reporter_name = _extract_user_name(reporter_obj)
+                assignee_obj = fields.get("assignee") if isinstance(fields.get("assignee"), dict) else None
+                assignee_id = _extract_user_id(assignee_obj)
+                assignee_name = _extract_user_name(assignee_obj)
+                reporter_obj = fields.get("reporter") if isinstance(fields.get("reporter"), dict) else None
+                reporter_id = _extract_user_id(reporter_obj)
+                reporter_name = _extract_user_name(reporter_obj)
 
-            updated_str = str(fields.get("updated") or "")
-            updated_ms = parse_jira_timestamp_ms(updated_str) or current_ms
-            issue_url = f"{cfg.base_url}/browse/{raw_key}"
-            thread_id = f"jira:{raw_key}"
-            prev = self.state.get_issue(raw_key)
+                updated_str = str(fields.get("updated") or "")
+                updated_ms = parse_jira_timestamp_ms(updated_str) or current_ms
+                issue_url = f"{cfg.base_url}/browse/{raw_key}"
+                thread_id = f"jira:{raw_key}"
+                prev = self.state.get_issue(raw_key)
 
-            base_meta: Dict[str, Any] = {
-                "issueKey": raw_key,
-                "projectKey": project_key,
-                "status": status_name,
-                "issueType": issue_type_name,
-                "priority": priority_name,
-                "severity": severity,
-                "assignee": assignee_name or assignee_id,
-            }
+                base_meta: Dict[str, Any] = {
+                    "issueKey": raw_key,
+                    "projectKey": project_key,
+                    "status": status_name,
+                    "issueType": issue_type_name,
+                    "priority": priority_name,
+                    "severity": severity,
+                    "assignee": assignee_name or assignee_id,
+                }
 
-            if prev is None:
-                comments = await self._latest_comments_for_issue(
-                    raw_key, fields, fetch_if_truncated=rules.watch_comments
-                )
-                last_cid = str(comments[-1].get("id") or "") if comments else ""
-                if seed_only:
-                    # Rule-change incremental seed-only baseline: record newly discovered historical
-                    # issues silently without flooding inbound events.
+                if prev is None:
+                    comments = await self._latest_comments_for_issue(
+                        raw_key, fields, fetch_if_truncated=rules.watch_comments
+                    )
+                    last_cid = str(comments[-1].get("id") or "") if comments else ""
+                    if seed_only:
+                        # Rule-change incremental seed-only baseline: record newly discovered historical
+                        # issues silently without flooding inbound events.
+                        self.state.put_issue(
+                            raw_key,
+                            status=status_name,
+                            assignee=assignee_id,
+                            last_comment_id=last_cid,
+                            updated=updated_str,
+                        )
+                        self.state.last_updated_ms = max(self.state.last_updated_ms, updated_ms)
+                        state_dirty = True
+                        continue
+                    assigned_to_self = self._client.is_self_id(assignee_id)
+                    ev_type = "jira.issue.assigned" if assigned_to_self else "jira.issue.updated"
+                    desc_text = adf_to_text(fields.get("description"))
+                    text = _format_issue_summary_text(
+                        raw_key, summary, issue_type_name, status_name, priority_name, assignee_name, desc_text
+                    )
+                    sender_id = reporter_id or assignee_id or "jira-system"
+                    sender_name = reporter_name or assignee_name or "Jira"
+                    sender_role = "user" if (reporter_id or assignee_id) else "system"
+                    await self._conn.push_event(
+                        event_id=f"jira:{raw_key}:new:{updated_ms}",
+                        event_type=ev_type,
+                        thread_id=thread_id,
+                        channel_id=project_key,
+                        channel_type="ticket",
+                        channel_name=project_name,
+                        is_thread_scoped=True,
+                        sender_id=sender_id,
+                        sender_name=sender_name,
+                        sender_role=sender_role,
+                        addressed=assigned_to_self,
+                        priority=ycp_priority,
+                        text=text,
+                        url=issue_url,
+                        occurred_at=updated_ms,
+                        meta=base_meta,
+                    )
+                    emitted += 1
                     self.state.put_issue(
                         raw_key,
                         status=status_name,
@@ -2217,219 +2305,188 @@ class JiraPoller:
                     self.state.last_updated_ms = max(self.state.last_updated_ms, updated_ms)
                     state_dirty = True
                     continue
-                assigned_to_self = self._client.is_self_id(assignee_id)
-                ev_type = "jira.issue.assigned" if assigned_to_self else "jira.issue.updated"
-                desc_text = adf_to_text(fields.get("description"))
-                text = _format_issue_summary_text(
-                    raw_key, summary, issue_type_name, status_name, priority_name, assignee_name, desc_text
-                )
-                sender_id = reporter_id or assignee_id or "jira-system"
-                sender_name = reporter_name or assignee_name or "Jira"
-                sender_role = "user" if (reporter_id or assignee_id) else "system"
-                await self._conn.push_event(
-                    event_id=f"jira:{raw_key}:new:{updated_ms}",
-                    event_type=ev_type,
-                    thread_id=thread_id,
-                    channel_id=project_key,
-                    channel_type="ticket",
-                    channel_name=project_name,
-                    is_thread_scoped=True,
-                    sender_id=sender_id,
-                    sender_name=sender_name,
-                    sender_role=sender_role,
-                    addressed=assigned_to_self,
-                    priority=ycp_priority,
-                    text=text,
-                    url=issue_url,
-                    occurred_at=updated_ms,
-                    meta=base_meta,
-                )
-                emitted += 1
-                self.state.put_issue(
+
+                # Existing tracked issue: compute targeted deltas (even during a seed-only poll cycle!).
+                prev_status = prev.get("status", "")
+                prev_assignee = prev.get("assignee", "")
+                prev_comment_id = prev.get("last_comment_id", "")
+                prev_updated = prev.get("updated", "")
+
+                issue_changed_ts = bool(updated_str and updated_str != prev_updated)
+                comments = await self._latest_comments_for_issue(
                     raw_key,
-                    status=status_name,
-                    assignee=assignee_id,
-                    last_comment_id=last_cid,
-                    updated=updated_str,
+                    fields,
+                    fetch_if_truncated=(rules.watch_comments and issue_changed_ts),
                 )
-                self.state.last_updated_ms = max(self.state.last_updated_ms, updated_ms)
-                state_dirty = True
-                continue
+                newest_cid = prev_comment_id
+                issue_emitted = 0
+                saw_suppressed_comment = False
 
-            # Existing tracked issue: compute targeted deltas (even during a seed-only poll cycle!).
-            prev_status = prev.get("status", "")
-            prev_assignee = prev.get("assignee", "")
-            prev_comment_id = prev.get("last_comment_id", "")
-            prev_updated = prev.get("updated", "")
-
-            issue_changed_ts = bool(updated_str and updated_str != prev_updated)
-            comments = await self._latest_comments_for_issue(
-                raw_key,
-                fields,
-                fetch_if_truncated=(rules.watch_comments and issue_changed_ts),
-            )
-            newest_cid = prev_comment_id
-            issue_emitted = 0
-            saw_suppressed_comment = False
-
-            # 1. Assignee change
-            if assignee_id and assignee_id != prev_assignee:
-                assigned_to_self = self._client.is_self_id(assignee_id)
-                meta = dict(base_meta)
-                meta["previousAssignee"] = prev_assignee
-                text = (
-                    f"[{raw_key}] {summary}\n"
-                    f"Assigned to {assignee_name or assignee_id}"
-                    f" (Status: {status_name or 'Unknown'}, Priority: {priority_name or 'Normal'})"
-                )
-                await self._conn.push_event(
-                    event_id=f"jira:{raw_key}:assigned:{assignee_id}:{updated_ms}",
-                    event_type="jira.issue.assigned",
-                    thread_id=thread_id,
-                    channel_id=project_key,
-                    channel_type="ticket",
-                    channel_name=project_name,
-                    is_thread_scoped=True,
-                    sender_id=reporter_id or assignee_id or "jira-system",
-                    sender_name=reporter_name or assignee_name or "Jira",
-                    sender_role="user" if (reporter_id or assignee_id) else "system",
-                    addressed=assigned_to_self,
-                    priority=ycp_priority,
-                    text=text,
-                    url=issue_url,
-                    occurred_at=updated_ms,
-                    meta=meta,
-                )
-                issue_emitted += 1
-                emitted += 1
-
-            # 2. Status transition
-            if status_name and status_name != prev_status:
-                meta = dict(base_meta)
-                meta["previousStatus"] = prev_status
-                text = (
-                    f"[{raw_key}] {summary}\n"
-                    f"Status changed: {prev_status or '(none)'} -> {status_name}"
-                    f" (Priority: {priority_name or 'Normal'})"
-                )
-                await self._conn.push_event(
-                    event_id=f"jira:{raw_key}:status:{prev_status}->{status_name}:{updated_ms}",
-                    event_type="jira.issue.status_changed",
-                    thread_id=thread_id,
-                    channel_id=project_key,
-                    channel_type="ticket",
-                    channel_name=project_name,
-                    is_thread_scoped=True,
-                    sender_id=assignee_id or reporter_id or "jira-system",
-                    sender_name=assignee_name or reporter_name or "Jira",
-                    sender_role="user" if (assignee_id or reporter_id) else "system",
-                    addressed=self._client.is_self_id(assignee_id),
-                    priority=ycp_priority,
-                    text=text,
-                    url=issue_url,
-                    occurred_at=updated_ms,
-                    meta=meta,
-                )
-                issue_emitted += 1
-                emitted += 1
-
-            # 3. New comments (filtered against self-authored comments to prevent loops)
-            new_comments = _find_new_comments(comments, prev_comment_id, prev_updated)
-            if new_comments:
-                for comment in new_comments:
-                    cid = str(comment.get("id") or "").strip()
-                    if cid:
-                        newest_cid = cid
-                    c_author = comment.get("author") if isinstance(comment.get("author"), dict) else None
-                    if self._client.is_self_author(c_author):
-                        saw_suppressed_comment = True
-                        continue
-                    if not rules.watch_comments:
-                        saw_suppressed_comment = True
-                        continue
-                    body_text = adf_to_text(comment.get("body")).strip()
-                    if len(body_text) > MAX_COMMENT_EVENT_CHARS:
-                        body_text = body_text[:MAX_COMMENT_EVENT_CHARS].rstrip() + "..."
-                    c_sender_id = _extract_user_id(c_author) or "jira-user"
-                    c_sender_name = _extract_user_name(c_author) or "Jira User"
-                    c_ts = parse_jira_timestamp_ms(comment.get("created") or comment.get("updated")) or updated_ms
-                    mentioned_self = bool(
-                        self._client.self_display_name
-                        and f"@{self._client.self_display_name}".lower() in body_text.lower()
+                # 1. Assignee change
+                if assignee_id and assignee_id != prev_assignee:
+                    assigned_to_self = self._client.is_self_id(assignee_id)
+                    meta = dict(base_meta)
+                    meta["previousAssignee"] = prev_assignee
+                    text = (
+                        f"[{raw_key}] {summary}\n"
+                        f"Assigned to {assignee_name or assignee_id}"
+                        f" (Status: {status_name or 'Unknown'}, Priority: {priority_name or 'Normal'})"
                     )
-                    c_meta = dict(base_meta)
-                    c_meta["commentId"] = cid
-                    c_url = f"{issue_url}?focusedCommentId={urllib.parse.quote(cid, safe='')}" if cid else issue_url
                     await self._conn.push_event(
-                        event_id=f"jira:{raw_key}:comment:{cid or c_ts}",
-                        event_type="jira.comment.created",
+                        event_id=f"jira:{raw_key}:assigned:{assignee_id}:{updated_ms}",
+                        event_type="jira.issue.assigned",
                         thread_id=thread_id,
                         channel_id=project_key,
                         channel_type="ticket",
                         channel_name=project_name,
-                        reply_to_id=cid or None,
                         is_thread_scoped=True,
-                        sender_id=c_sender_id,
-                        sender_name=c_sender_name,
-                        sender_role="user",
-                        addressed=(self._client.is_self_id(assignee_id) or mentioned_self),
+                        sender_id=reporter_id or assignee_id or "jira-system",
+                        sender_name=reporter_name or assignee_name or "Jira",
+                        sender_role="user" if (reporter_id or assignee_id) else "system",
+                        addressed=assigned_to_self,
                         priority=ycp_priority,
-                        text=f"[{raw_key}] {summary}\nComment by {c_sender_name}:\n{body_text}",
-                        url=c_url,
-                        occurred_at=c_ts,
-                        meta=c_meta,
+                        text=text,
+                        url=issue_url,
+                        occurred_at=updated_ms,
+                        meta=meta,
                     )
                     issue_emitted += 1
                     emitted += 1
 
-            # 4. General ticket field update (skip if the only activity was a filtered/self comment)
-            if issue_changed_ts and issue_emitted == 0 and not saw_suppressed_comment:
-                desc_text = adf_to_text(fields.get("description"))
-                text = _format_issue_summary_text(
-                    raw_key, summary, issue_type_name, status_name, priority_name, assignee_name, desc_text
-                )
-                await self._conn.push_event(
-                    event_id=f"jira:{raw_key}:updated:{updated_ms}",
-                    event_type="jira.issue.updated",
-                    thread_id=thread_id,
-                    channel_id=project_key,
-                    channel_type="ticket",
-                    channel_name=project_name,
-                    is_thread_scoped=True,
-                    sender_id=assignee_id or reporter_id or "jira-system",
-                    sender_name=assignee_name or reporter_name or "Jira",
-                    sender_role="user" if (assignee_id or reporter_id) else "system",
-                    addressed=self._client.is_self_id(assignee_id),
-                    priority=ycp_priority,
-                    text=text,
-                    url=issue_url,
-                    occurred_at=updated_ms,
-                    meta=base_meta,
-                )
-                emitted += 1
+                # 2. Status transition
+                if status_name and status_name != prev_status:
+                    meta = dict(base_meta)
+                    meta["previousStatus"] = prev_status
+                    text = (
+                        f"[{raw_key}] {summary}\n"
+                        f"Status changed: {prev_status or '(none)'} -> {status_name}"
+                        f" (Priority: {priority_name or 'Normal'})"
+                    )
+                    await self._conn.push_event(
+                        event_id=f"jira:{raw_key}:status:{prev_status}->{status_name}:{updated_ms}",
+                        event_type="jira.issue.status_changed",
+                        thread_id=thread_id,
+                        channel_id=project_key,
+                        channel_type="ticket",
+                        channel_name=project_name,
+                        is_thread_scoped=True,
+                        sender_id=assignee_id or reporter_id or "jira-system",
+                        sender_name=assignee_name or reporter_name or "Jira",
+                        sender_role="user" if (assignee_id or reporter_id) else "system",
+                        addressed=self._client.is_self_id(assignee_id),
+                        priority=ycp_priority,
+                        text=text,
+                        url=issue_url,
+                        occurred_at=updated_ms,
+                        meta=meta,
+                    )
+                    issue_emitted += 1
+                    emitted += 1
 
-            if (
-                issue_changed_ts
-                or status_name != prev_status
-                or assignee_id != prev_assignee
-                or newest_cid != prev_comment_id
-            ):
-                self.state.put_issue(
-                    raw_key,
-                    status=status_name,
-                    assignee=assignee_id,
-                    last_comment_id=newest_cid,
-                    updated=updated_str,
-                )
-                self.state.last_updated_ms = max(self.state.last_updated_ms, updated_ms)
+                # 3. New comments (filtered against self-authored comments to prevent loops)
+                new_comments = _find_new_comments(comments, prev_comment_id, prev_updated)
+                if new_comments:
+                    for comment in new_comments:
+                        cid = str(comment.get("id") or "").strip()
+                        if cid:
+                            newest_cid = cid
+                        c_author = comment.get("author") if isinstance(comment.get("author"), dict) else None
+                        if self._client.is_self_author(c_author):
+                            saw_suppressed_comment = True
+                            continue
+                        if not rules.watch_comments:
+                            saw_suppressed_comment = True
+                            continue
+                        body_text = adf_to_text(comment.get("body")).strip()
+                        if len(body_text) > MAX_COMMENT_EVENT_CHARS:
+                            body_text = body_text[:MAX_COMMENT_EVENT_CHARS].rstrip() + "..."
+                        c_sender_id = _extract_user_id(c_author) or "jira-user"
+                        c_sender_name = _extract_user_name(c_author) or "Jira User"
+                        c_ts = parse_jira_timestamp_ms(comment.get("created") or comment.get("updated")) or updated_ms
+                        mentioned_self = bool(
+                            self._client.self_display_name
+                            and f"@{self._client.self_display_name}".lower() in body_text.lower()
+                        )
+                        c_meta = dict(base_meta)
+                        c_meta["commentId"] = cid
+                        c_url = f"{issue_url}?focusedCommentId={urllib.parse.quote(cid, safe='')}" if cid else issue_url
+                        await self._conn.push_event(
+                            event_id=f"jira:{raw_key}:comment:{cid or c_ts}",
+                            event_type="jira.comment.created",
+                            thread_id=thread_id,
+                            channel_id=project_key,
+                            channel_type="ticket",
+                            channel_name=project_name,
+                            reply_to_id=cid or None,
+                            is_thread_scoped=True,
+                            sender_id=c_sender_id,
+                            sender_name=c_sender_name,
+                            sender_role="user",
+                            addressed=(self._client.is_self_id(assignee_id) or mentioned_self),
+                            priority=ycp_priority,
+                            text=f"[{raw_key}] {summary}\nComment by {c_sender_name}:\n{body_text}",
+                            url=c_url,
+                            occurred_at=c_ts,
+                            meta=c_meta,
+                        )
+                        issue_emitted += 1
+                        emitted += 1
+
+                # 4. General ticket field update (skip if the only activity was a filtered/self comment)
+                if issue_changed_ts and issue_emitted == 0 and not saw_suppressed_comment:
+                    desc_text = adf_to_text(fields.get("description"))
+                    text = _format_issue_summary_text(
+                        raw_key, summary, issue_type_name, status_name, priority_name, assignee_name, desc_text
+                    )
+                    await self._conn.push_event(
+                        event_id=f"jira:{raw_key}:updated:{updated_ms}",
+                        event_type="jira.issue.updated",
+                        thread_id=thread_id,
+                        channel_id=project_key,
+                        channel_type="ticket",
+                        channel_name=project_name,
+                        is_thread_scoped=True,
+                        sender_id=assignee_id or reporter_id or "jira-system",
+                        sender_name=assignee_name or reporter_name or "Jira",
+                        sender_role="user" if (assignee_id or reporter_id) else "system",
+                        addressed=self._client.is_self_id(assignee_id),
+                        priority=ycp_priority,
+                        text=text,
+                        url=issue_url,
+                        occurred_at=updated_ms,
+                        meta=base_meta,
+                    )
+                    emitted += 1
+
+                if (
+                    issue_changed_ts
+                    or status_name != prev_status
+                    or assignee_id != prev_assignee
+                    or newest_cid != prev_comment_id
+                ):
+                    self.state.put_issue(
+                        raw_key,
+                        status=status_name,
+                        assignee=assignee_id,
+                        last_comment_id=newest_cid,
+                        updated=updated_str,
+                    )
+                    self.state.last_updated_ms = max(self.state.last_updated_ms, updated_ms)
+                    state_dirty = True
+
+            if seed_only and self._seed_generation == captured_seed_gen:
+                self.state.seed_new_issues_once = False
                 state_dirty = True
-
-        if seed_only and self._seed_generation == captured_seed_gen:
-            self.state.seed_new_issues_once = False
-            state_dirty = True
-
-        if state_dirty:
-            await self.save_state()
+        except BaseException:
+            had_error = True
+            raise
+        finally:
+            if state_dirty:
+                if had_error:
+                    with contextlib.suppress(Exception):
+                        await self.save_state()
+                else:
+                    await self.save_state()
         return emitted
 
 
@@ -2455,6 +2512,12 @@ def _resolve_target_issue_key(target: Dict[str, Any], bmeta: Optional[Dict[str, 
 
 @conn.on_outbox
 async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
+    action = str(env.get("action") or "reply").strip().lower()
+    if action not in ("reply", "send", "notify", "confirm"):
+        raise OutboxError(
+            f"Jira connector does not support outbox action {action!r}",
+            disposition="permanent",
+        )
     target = env.get("target") if isinstance(env.get("target"), dict) else {}
     payload = env.get("payload") if isinstance(env.get("payload"), dict) else {}
     bmeta = env.get("bindingMeta") if isinstance(env.get("bindingMeta"), dict) else {}
@@ -3457,7 +3520,23 @@ async def on_ready() -> None:
         bridge_manager.start_background(bridge_cfg, bridge_factory)
     if _poll_task is not None and not _poll_task.done():
         return
-    _poll_task = asyncio.create_task(jira_poll_loop())
+    _poll_task = conn._spawn_task(jira_poll_loop())
+
+
+@conn.on_shutdown
+async def on_shutdown() -> None:
+    global _poll_task
+    task = _poll_task
+    _poll_task = None
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+    stop_fn = getattr(bridge_manager, "stop", None)
+    if callable(stop_fn):
+        await stop_fn()
+    else:
+        await bridge_manager.close()
 
 
 # ---------- CLI Credential Verification (--check-config) ----------
@@ -3478,7 +3557,21 @@ def _check_config(cfg_override: Optional[Dict[str, Any]] = None) -> Tuple[int, D
                 parse_cli_args(cfg.external_mcp_args, "externalMcpArgs")
             except ValueError as exc:
                 return 1, {"ok": False, "error": str(exc)}
-        found = cmd if (os.path.isabs(cmd) and os.path.isfile(cmd)) else shutil.which(cmd)
+        if os.path.isabs(cmd):
+            if not os.path.isfile(cmd):
+                found = None
+            elif os.name != "nt" and not os.access(cmd, os.X_OK):
+                return 1, {
+                    "ok": False,
+                    "error": (
+                        f"External MCP executable {cmd!r} is not executable (missing execute permission). "
+                        "Grant execute permission (chmod +x) or switch mcpMode to 'builtin'."
+                    ),
+                }
+            else:
+                found = cmd
+        else:
+            found = shutil.which(cmd)
         if not found:
             hint = (
                 " Install uv (https://docs.astral.sh/uv/) or configure externalMcpCommand / switch mcpMode to 'builtin'."

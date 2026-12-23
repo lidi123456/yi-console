@@ -358,30 +358,70 @@ pub struct VaultIndex {
     /// All non-hidden, non-attachment subdirectories in the vault (including empty folders).
     pub folders: BTreeSet<String>,
     pub backlinks: HashMap<String, Vec<BacklinkHit>>,
-    /// Lightweight fingerprint map for external change detection: `rel_path -> (size, mtime_ms)`
-    pub fingerprint: HashMap<String, (u64, i64)>,
+    /// Lightweight fingerprint map for external change detection: `rel_path -> (size, mtime_ns)`
+    pub fingerprint: HashMap<String, (u64, i128)>,
+    /// Canonical vault root directory from which this index was built (guards incremental cache reuse).
+    pub canon_root: Option<PathBuf>,
+    /// Precomputed O(1) lookup maps rebuilt alongside links.
+    by_rel_lower: HashMap<String, String>,
+    by_title_lower: HashMap<String, String>,
+    by_suffix_lower: HashMap<String, String>,
+    lookup_ready: bool,
+    lookup_note_count: usize,
 }
 
 impl VaultIndex {
     /// Scan an entire vault from disk and rebuild metadata, wikilink resolution, and backlinks.
     pub fn scan(vault: &VaultConfig) -> Result<Self> {
+        Self::scan_incremental(vault, None, &[])
+    }
+
+    /// Incrementally scan a vault from disk, reusing cached `IndexedNote` / trashed `NoteMeta`
+    /// entries from `prev` whenever `canon_root` and `(len, mtime_ns)` are unchanged and the path
+    /// is not in `force_reparse`. Always rebuilds O(1) wikilink lookup maps and backlinks.
+    pub fn scan_incremental(
+        vault: &VaultConfig,
+        prev: Option<&VaultIndex>,
+        force_reparse: &[&str],
+    ) -> Result<Self> {
         let root = Path::new(&vault.root_path);
         if !root.is_dir() {
             return Ok(Self::default());
         }
         let canon_root = std::fs::canonicalize(root)?;
         let mut idx = Self::default();
-        walk_vault_dir(&canon_root, &canon_root, &vault.id, &vault.attachment_folder, false, &mut idx)?;
+        idx.canon_root = Some(canon_root.clone());
+        let prev_scoped = prev.filter(|p| p.canon_root.as_deref() == Some(canon_root.as_path()));
+        let force_lower: HashSet<String> = force_reparse.iter().map(|p| nfc_lower(p)).collect();
+        walk_vault_dir(
+            &canon_root,
+            &canon_root,
+            &vault.id,
+            &vault.attachment_folder,
+            false,
+            prev_scoped,
+            &force_lower,
+            &mut idx,
+        )?;
         let trash_dir = canon_root.join(".trash");
         if trash_dir.is_dir() {
-            walk_vault_dir(&canon_root, &trash_dir, &vault.id, &vault.attachment_folder, true, &mut idx)?;
+            walk_vault_dir(
+                &canon_root,
+                &trash_dir,
+                &vault.id,
+                &vault.attachment_folder,
+                true,
+                prev_scoped,
+                &force_lower,
+                &mut idx,
+            )?;
         }
         idx.rebuild_links();
         Ok(idx)
     }
 
     /// Re-scan lightweight filesystem metadata only to check whether external changes happened.
-    pub fn disk_fingerprint(vault: &VaultConfig) -> HashMap<String, (u64, i64)> {
+    pub fn disk_fingerprint(vault: &VaultConfig) -> HashMap<String, (u64, i128)> {
         let mut fp = HashMap::new();
         let root = Path::new(&vault.root_path);
         let Ok(canon_root) = std::fs::canonicalize(root) else {
@@ -395,8 +435,62 @@ impl VaultIndex {
         fp
     }
 
+    /// Rebuild precomputed O(1) wikilink lookup maps from `self.notes`.
+    pub fn rebuild_lookup_maps(&mut self) {
+        self.by_rel_lower.clear();
+        self.by_title_lower.clear();
+        self.by_suffix_lower.clear();
+        self.by_rel_lower.reserve(self.notes.len());
+        self.by_title_lower.reserve(self.notes.len());
+
+        // Sort keys once so case/NFC collisions pick a deterministic canonical key.
+        let mut keys: Vec<&String> = self.notes.keys().collect();
+        keys.sort();
+
+        for k in keys {
+            let k_low = nfc_lower(k);
+            self.by_rel_lower
+                .entry(k_low.clone())
+                .or_insert_with(|| k.clone());
+
+            if let Some(note) = self.notes.get(k) {
+                let k_rank = (k.matches('/').count(), k.len(), k.as_str());
+                if let Some(existing) = self.by_title_lower.get_mut(&note.title_lower) {
+                    let better =
+                        k_rank < (existing.matches('/').count(), existing.len(), existing.as_str());
+                    if better {
+                        *existing = k.clone();
+                    }
+                } else {
+                    self.by_title_lower
+                        .insert(note.title_lower.clone(), k.clone());
+                }
+            }
+
+            // Index every proper `/`-delimited suffix of `k_low` (e.g. `a/b/c.md` -> `b/c.md`, `c.md`)
+            // selecting the shortest path by `(len, path)` to match exact suffix tie-breaking.
+            for (slash_pos, _) in k_low.match_indices('/') {
+                let suffix = &k_low[slash_pos + 1..];
+                if suffix.is_empty() {
+                    continue;
+                }
+                if let Some(existing) = self.by_suffix_lower.get_mut(suffix) {
+                    let better = (k.len(), k.as_str()) < (existing.len(), existing.as_str());
+                    if better {
+                        *existing = k.clone();
+                    }
+                } else {
+                    self.by_suffix_lower.insert(suffix.to_string(), k.clone());
+                }
+            }
+        }
+
+        self.lookup_ready = true;
+        self.lookup_note_count = self.notes.len();
+    }
+
     /// Resolve a `[[target]]` reference using Obsidian's shortest-name + path convention
-    /// across both `.md` notes and `.ipynb` notebooks.
+    /// across `.md` notes, `.ipynb` notebooks, and `.html`/`.htm` artifacts.
     pub fn resolve_wikilink(&self, target: &str) -> Option<String> {
         let clean = target.trim().replace('\\', "/");
         let clean = clean.trim_matches('/');
@@ -414,47 +508,67 @@ impl VaultIndex {
                 format!("{clean}.htm"),
             ]
         };
+        let use_maps = self.lookup_ready && self.lookup_note_count == self.notes.len();
+
         // 1. Exact relative path match
         for cand in &candidates {
             if self.notes.contains_key(cand) {
                 return Some(cand.clone());
             }
             let cand_low = nfc_lower(cand);
-            if let Some((k, _)) = self.notes.iter().find(|(k, _)| nfc_lower(k) == cand_low) {
+            if use_maps {
+                if let Some(k) = self.by_rel_lower.get(&cand_low) {
+                    return Some(k.clone());
+                }
+            } else if let Some((k, _)) = self.notes.iter().find(|(k, _)| nfc_lower(k) == cand_low) {
                 return Some(k.clone());
             }
         }
         // 2. Basename (title) match if target has no slash, preferring shortest path
         if !clean.contains('/') {
             let target_stem = nfc_lower(strip_note_ext(clean));
-            let mut matches: Vec<&String> = self
-                .notes
-                .iter()
-                .filter(|(_, n)| n.title_lower == target_stem)
-                .map(|(k, _)| k)
-                .collect();
-            matches.sort_by_key(|p| (p.matches('/').count(), p.len(), (*p).clone()));
-            if let Some(first) = matches.first() {
-                return Some((*first).clone());
+            if use_maps {
+                if let Some(k) = self.by_title_lower.get(&target_stem) {
+                    return Some(k.clone());
+                }
+            } else {
+                let mut matches: Vec<&String> = self
+                    .notes
+                    .iter()
+                    .filter(|(_, n)| n.title_lower == target_stem)
+                    .map(|(k, _)| k)
+                    .collect();
+                matches.sort_by_key(|p| (p.matches('/').count(), p.len(), (*p).clone()));
+                if let Some(first) = matches.first() {
+                    return Some((*first).clone());
+                }
             }
         }
         // 3. Suffix path match (e.g. `Specs/Auth` matches `yi-console/Specs/Auth.md` or `.ipynb`)
         for cand in &candidates {
-            let suffix = format!("/{}", nfc_lower(cand));
-            let mut suffix_matches: Vec<&String> = self
-                .notes
-                .keys()
-                .filter(|k| nfc_lower(k).ends_with(&suffix))
-                .collect();
-            suffix_matches.sort_by_key(|p| (p.len(), (*p).clone()));
-            if let Some(first) = suffix_matches.first() {
-                return Some((*first).clone());
+            let cand_low = nfc_lower(cand);
+            if use_maps {
+                if let Some(k) = self.by_suffix_lower.get(&cand_low) {
+                    return Some(k.clone());
+                }
+            } else {
+                let suffix = format!("/{cand_low}");
+                let mut suffix_matches: Vec<&String> = self
+                    .notes
+                    .keys()
+                    .filter(|k| nfc_lower(k).ends_with(&suffix))
+                    .collect();
+                suffix_matches.sort_by_key(|p| (p.len(), (*p).clone()));
+                if let Some(first) = suffix_matches.first() {
+                    return Some((*first).clone());
+                }
             }
         }
         None
     }
 
     pub fn rebuild_links(&mut self) {
+        self.rebuild_lookup_maps();
         // Resolve every note's outlinks first
         let keys: Vec<String> = self.notes.keys().cloned().collect();
         let mut resolved_map: HashMap<String, Vec<Option<String>>> = HashMap::new();
@@ -629,6 +743,9 @@ impl VaultIndex {
             return Some(k.as_str());
         }
         let target_low = nfc_lower(rel_path);
+        if self.lookup_ready && self.lookup_note_count == self.notes.len() {
+            return self.by_rel_lower.get(&target_low).map(String::as_str);
+        }
         self.notes
             .keys()
             .find(|k| nfc_lower(k) == target_low)
@@ -637,11 +754,8 @@ impl VaultIndex {
 
     fn backlinks_for_path(&self, target_path: &str) -> Option<&Vec<BacklinkHit>> {
         self.backlinks.get(target_path).or_else(|| {
-            let target_low = nfc_lower(target_path);
-            self.backlinks
-                .iter()
-                .find(|(k, _)| nfc_lower(k) == target_low)
-                .map(|(_, v)| v)
+            self.canonical_note_key(target_path)
+                .and_then(|canon| self.backlinks.get(canon))
         })
     }
 
@@ -1099,6 +1213,8 @@ fn walk_vault_dir(
     vault_id: &str,
     attachment_folder: &str,
     in_trash: bool,
+    prev: Option<&VaultIndex>,
+    force_lower: &HashSet<String>,
     idx: &mut VaultIndex,
 ) -> Result<()> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1130,7 +1246,16 @@ fn walk_vault_dir(
                     }
                 }
             }
-            walk_vault_dir(canon_root, &path, vault_id, attachment_folder, in_trash, idx)?;
+            walk_vault_dir(
+                canon_root,
+                &path,
+                vault_id,
+                attachment_folder,
+                in_trash,
+                prev,
+                force_lower,
+                idx,
+            )?;
         } else if ft.is_file() && is_note_file_name(&name) {
             let is_nb = crate::notebook::is_notebook_path(&name);
             let max_bytes = if is_nb {
@@ -1145,7 +1270,37 @@ fn walk_vault_dir(
             let Ok(rel_os) = path.strip_prefix(canon_root) else { continue };
             let rel = rel_os.to_string_lossy().replace('\\', "/");
             let mtime_ms = meta_mtime_ms(&md);
-            idx.fingerprint.insert(rel.clone(), (md.len(), mtime_ms));
+            let mtime_ns = meta_mtime_ns(&md);
+            let fp = (md.len(), mtime_ns);
+            idx.fingerprint.insert(rel.clone(), fp);
+
+            let forced = !force_lower.is_empty() && force_lower.contains(&nfc_lower(&rel));
+            if !forced {
+                let prev_hit = prev.filter(|p| {
+                    p.canon_root.as_deref() == Some(canon_root)
+                        && p.fingerprint.get(&rel) == Some(&fp)
+                });
+                if in_trash {
+                    if let Some(cached_meta) = prev_hit
+                        .and_then(|p| p.trash.get(&rel))
+                        .filter(|m| m.vault_id == vault_id)
+                    {
+                        idx.trash.insert(rel, cached_meta.clone());
+                        continue;
+                    }
+                } else if let Some(cached) = prev_hit
+                    .and_then(|p| p.notes.get(&rel))
+                    .filter(|n| {
+                        n.raw_len == md.len()
+                            && n.mtime_ms == mtime_ms
+                            && n.meta.vault_id == vault_id
+                    })
+                {
+                    idx.notes.insert(rel, cached.clone());
+                    continue;
+                }
+            }
+
             let Ok(bytes) = std::fs::read(&path) else { continue };
             let raw = String::from_utf8_lossy(&bytes);
             let indexed = index_note_from_raw(vault_id, &rel, &raw, &md, in_trash);
@@ -1164,7 +1319,7 @@ fn walk_fingerprint(
     dir: &Path,
     attachment_folder: &str,
     in_trash: bool,
-    fp: &mut HashMap<String, (u64, i64)>,
+    fp: &mut HashMap<String, (u64, i128)>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1204,7 +1359,7 @@ fn walk_fingerprint(
             }
             if let Ok(rel_os) = path.strip_prefix(canon_root) {
                 let rel = rel_os.to_string_lossy().replace('\\', "/");
-                fp.insert(rel, (md.len(), meta_mtime_ms(&md)));
+                fp.insert(rel, (md.len(), meta_mtime_ns(&md)));
             }
         }
     }
@@ -1337,6 +1492,14 @@ pub fn meta_mtime_ms(md: &std::fs::Metadata) -> i64 {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn meta_mtime_ns(md: &std::fs::Metadata) -> i128 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
         .unwrap_or(0)
 }
 

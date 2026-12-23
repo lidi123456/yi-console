@@ -1,4 +1,4 @@
-// Zero-dependency TypeScript / Node.js 22+ SDK for the Yi Connector Protocol (YCP v1.0).
+// Zero-dependency TypeScript / Node.js 22.18+ SDK for the Yi Connector Protocol (YCP v1.0).
 // Supports BOTH Managed Stdio (`YCP_TRANSPORT=stdio`) and Standalone Loopback WebSocket (`ws`).
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -7,14 +7,32 @@ import { createServer, type Server } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
+import type { Readable, Writable } from 'node:stream';
 
 export const PROTOCOL_VERSION = '1.0';
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
+export const DEFAULT_WS_CONNECT_TIMEOUT_MS = 15_000;
 
 export type McpTransport = 'http' | 'stdio';
 export type McpMount = 'bot_and_tasks' | 'bot_only' | 'tasks_only';
 export type McpRisk = 'read' | 'write' | 'destructive';
 export type McpSource = 'builtin' | 'external' | 'native' | (string & {});
+export type OutboxDisposition = 'retryable' | 'permanent' | 'gone';
+
+const CAPABILITY_ALIASES: Record<string, string> = {
+  'context.read': 'resources.context',
+  'media.fetch': 'resources.media',
+};
+
+const TERMINAL_DISCONNECT_KEYWORDS = [
+  'revoked',
+  'disabled',
+  'deleted',
+  'token rotated',
+  'superseded',
+];
+
+const MAX_TRACKED_MCP_SESSIONS = 1024;
 
 export interface McpServerRef {
   name: string;
@@ -37,7 +55,48 @@ export interface McpToolSpec {
   readOnly?: boolean;
   destructive?: boolean;
   inputSchema?: Record<string, unknown>;
+  annotations?: Record<string, unknown>;
+  domain?: string;
   handler: (args: Record<string, unknown>) => Promise<unknown> | unknown;
+}
+
+export interface OutboxErrorOptions {
+  disposition?: OutboxDisposition;
+  retryAfterSec?: number;
+}
+
+/**
+ * Typed outbox delivery error specifying YCP `outbox/nack` disposition
+ * (`retryable`, `permanent`, or `gone`) and optional retry backoff seconds.
+ */
+export class OutboxError extends Error {
+  readonly disposition: OutboxDisposition;
+  readonly retryAfterSec?: number;
+
+  constructor(
+    message: string,
+    dispositionOrOpts: OutboxDisposition | OutboxErrorOptions = 'retryable',
+    retryAfterSec?: number,
+  ) {
+    super(message);
+    this.name = 'OutboxError';
+    let rawDisp: OutboxDisposition | undefined;
+    let rawRetry: number | undefined;
+    if (typeof dispositionOrOpts === 'string') {
+      rawDisp = dispositionOrOpts;
+      rawRetry = retryAfterSec;
+    } else if (isPlainObject(dispositionOrOpts)) {
+      rawDisp = dispositionOrOpts.disposition;
+      rawRetry = dispositionOrOpts.retryAfterSec;
+    }
+    this.disposition =
+      rawDisp === 'retryable' || rawDisp === 'permanent' || rawDisp === 'gone'
+        ? rawDisp
+        : 'retryable';
+    if (typeof rawRetry === 'number' && Number.isFinite(rawRetry)) {
+      this.retryAfterSec = Math.max(1, Math.trunc(rawRetry));
+    }
+  }
 }
 
 export interface ConnectorOptions {
@@ -48,6 +107,10 @@ export interface ConnectorOptions {
   token?: string;
   gatewayUrl?: string;
   transport?: 'ws' | 'stdio';
+  wsConnectTimeoutMs?: number;
+  initialBackoffMs?: number;
+  stdioInput?: Readable;
+  stdioOutput?: Writable;
 }
 
 function safeEqualString(a: string, b: string): boolean {
@@ -61,6 +124,48 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isValidMcpSessionId(raw: string | string[] | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  if (raw.length === 0 || raw.length > 512) return null;
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) return null;
+  }
+  return raw;
+}
+
+function isTerminalDisconnectReason(reason: string): boolean {
+  const lower = reason.trim().toLowerCase();
+  if (!lower) return false;
+  return TERMINAL_DISCONNECT_KEYWORDS.some((kw) => lower.includes(kw));
+}
+
+function normalizeCapabilities(rawCaps?: string[]): string[] {
+  const source = rawCaps ? [...rawCaps] : ['inbox', 'outbox'];
+  const out: string[] = [];
+  for (const cap of source) {
+    const canon = CAPABILITY_ALIASES[cap] ?? cap;
+    if (!out.includes(canon)) out.push(canon);
+  }
+  return out;
+}
+
+function formatToolAnnotations(spec: McpToolSpec): Record<string, unknown> {
+  const merged: Record<string, unknown> = isPlainObject(spec.annotations)
+    ? { ...spec.annotations }
+    : {};
+  const trimmedDomain = typeof spec.domain === 'string' ? spec.domain.trim() : '';
+  if (trimmedDomain) {
+    const existing = merged.yiDomain;
+    if (typeof existing !== 'string' || !existing.trim()) {
+      merged.yiDomain = trimmedDomain;
+    }
+  }
+  if (!('readOnlyHint' in merged)) merged.readOnlyHint = spec.readOnly ?? true;
+  if (!('destructiveHint' in merged)) merged.destructiveHint = spec.destructive ?? false;
+  return merged;
+}
+
 function sanitizeMcpServerName(raw: string): string {
   const cleaned = String(raw ?? '')
     .trim()
@@ -68,6 +173,13 @@ function sanitizeMcpServerName(raw: string): string {
     .replace(/^_+|_+$/g, '')
     .slice(0, 64);
   return cleaned && /[A-Za-z0-9]/.test(cleaned) ? cleaned : 'connector';
+}
+
+/** Apply +/-25% random jitter to a reconnect backoff delay in milliseconds. */
+export function jitteredDelay(baseMs: number, random: () => number = Math.random): number {
+  const r = Math.min(1, Math.max(0, random()));
+  const factor = 0.75 + r * 0.5;
+  return Math.max(1, Math.round(baseMs * factor));
 }
 
 export function discoverGatewayUrl(): string {
@@ -104,20 +216,29 @@ export class YcpConnector {
   readonly gatewayUrl: string;
   readonly transport: 'ws' | 'stdio';
   readonly config: Record<string, unknown>;
+  readonly wsConnectTimeoutMs: number;
+  readonly initialBackoffMs: number;
 
   connectorId = process.env.YCP_CONNECTOR_ID ?? '';
   sessionId = '';
   bindings: Record<string, unknown>[] = [];
   heartbeatMs = 30_000;
 
+  private readonly stdioInput?: Readable;
+  private readonly stdioOutput?: Writable;
   private mcpServers: McpServerRef[] = [];
   private localMcpTools = new Map<string, McpToolSpec>();
   private localMcpHttp?: { server: Server; ref: McpServerRef };
+  private localMcpHttpPromise?: Promise<McpServerRef | null>;
   private outboxHandler?: (env: Record<string, unknown>) => Promise<string | void> | string | void;
+  private streamHandler?: (params: Record<string, unknown>) => Promise<void> | void;
+  private reactHandler?: (params: Record<string, unknown>) => Promise<void> | void;
+  private authUpdatedHandler?: (params: Record<string, unknown>) => Promise<void> | void;
   private contextHandler?: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
   private mediaHandler?: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
   private bindingsHandler?: (bindings: Record<string, unknown>[]) => Promise<void> | void;
   private readyHandler?: () => Promise<void> | void;
+  private shutdownHandlers: Array<() => Promise<void> | void> = [];
 
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
@@ -125,6 +246,7 @@ export class YcpConnector {
   private stopped = false;
   private activeRl?: Interface;
   private activeWs?: WebSocket;
+  private activeWsAbort?: () => void;
   private activeHb?: ReturnType<typeof setInterval>;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectWake?: () => void;
@@ -132,12 +254,24 @@ export class YcpConnector {
   constructor(opts: ConnectorOptions) {
     this.name = opts.name;
     this.version = opts.version ?? '1.0.0';
-    this.capabilities = opts.capabilities ? [...opts.capabilities] : ['inbox', 'outbox'];
+    this.capabilities = normalizeCapabilities(opts.capabilities);
     this.promptHint = opts.promptHint;
     this.token = opts.token ?? process.env.YCP_TOKEN?.trim() ?? '';
     this.gatewayUrl = opts.gatewayUrl ?? discoverGatewayUrl();
-    this.transport = opts.transport ?? (process.env.YCP_TRANSPORT === 'stdio' ? 'stdio' : 'ws');
+    const envTransport = (process.env.YCP_TRANSPORT ?? '').trim().toLowerCase();
+    const rawTransport = opts.transport ?? (envTransport === 'stdio' ? 'stdio' : 'ws');
+    this.transport = rawTransport.trim().toLowerCase() === 'stdio' ? 'stdio' : 'ws';
     this.config = loadInjectedConfig();
+    this.wsConnectTimeoutMs =
+      typeof opts.wsConnectTimeoutMs === 'number' && Number.isFinite(opts.wsConnectTimeoutMs) && opts.wsConnectTimeoutMs > 0
+        ? opts.wsConnectTimeoutMs
+        : DEFAULT_WS_CONNECT_TIMEOUT_MS;
+    this.initialBackoffMs =
+      typeof opts.initialBackoffMs === 'number' && Number.isFinite(opts.initialBackoffMs) && opts.initialBackoffMs > 0
+        ? opts.initialBackoffMs
+        : 1000;
+    this.stdioInput = opts.stdioInput;
+    this.stdioOutput = opts.stdioOutput;
   }
 
   onReady(fn: () => Promise<void> | void): this {
@@ -147,6 +281,23 @@ export class YcpConnector {
 
   onOutbox(fn: (env: Record<string, unknown>) => Promise<string | void> | string | void): this {
     this.outboxHandler = fn;
+    return this;
+  }
+
+  onStream(fn: (params: Record<string, unknown>) => Promise<void> | void): this {
+    this.streamHandler = fn;
+    if (!this.capabilities.includes('outbox.stream')) this.capabilities.push('outbox.stream');
+    return this;
+  }
+
+  onReact(fn: (params: Record<string, unknown>) => Promise<void> | void): this {
+    this.reactHandler = fn;
+    if (!this.capabilities.includes('outbox.react')) this.capabilities.push('outbox.react');
+    return this;
+  }
+
+  onAuthUpdated(fn: (params: Record<string, unknown>) => Promise<void> | void): this {
+    this.authUpdatedHandler = fn;
     return this;
   }
 
@@ -167,6 +318,11 @@ export class YcpConnector {
     return this;
   }
 
+  onShutdown(fn: () => Promise<void> | void): this {
+    this.shutdownHandlers.push(fn);
+    return this;
+  }
+
   /** Declare an external standard MCP server (http / stdio) to expose via YCP. */
   exposeMcpServer(spec: McpServerRef): this {
     const normalizedSource = typeof spec.source === 'string' ? spec.source.trim() : '';
@@ -182,23 +338,55 @@ export class YcpConnector {
     return this;
   }
 
-  private async ensureLocalMcpServer(): Promise<McpServerRef | null> {
-    if (this.localMcpTools.size === 0) return null;
-    if (this.localMcpHttp) return this.localMcpHttp.ref;
+  private ensureLocalMcpServer(): Promise<McpServerRef | null> {
+    if (this.localMcpTools.size === 0) return Promise.resolve(null);
+    if (this.localMcpHttp) return Promise.resolve(this.localMcpHttp.ref);
+    if (this.localMcpHttpPromise) return this.localMcpHttpPromise;
+    const startPromise = this.startLocalMcpServer().finally(() => {
+      if (this.localMcpHttpPromise === startPromise) {
+        this.localMcpHttpPromise = undefined;
+      }
+    });
+    this.localMcpHttpPromise = startPromise;
+    return startPromise;
+  }
+
+  private async startLocalMcpServer(): Promise<McpServerRef | null> {
     const secret = randomBytes(24).toString('hex');
     const serverName = sanitizeMcpServerName(this.name);
+    const activeSessions = new Set<string>();
     const server = createServer((req, res) => {
       if (req.headers.origin !== undefined) {
+        req.resume();
         res.writeHead(403, { 'Content-Type': 'application/json' }).end('{"error":"Forbidden: Origin header not allowed"}');
         return;
       }
-      if (req.method !== 'POST' || (req.url ?? '').split('?')[0] !== '/mcp') {
+      const reqPath = (req.url ?? '').split('?')[0];
+      if (reqPath !== '/mcp') {
+        req.resume();
         res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"error":"Not found"}');
         return;
       }
       const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
       if (!safeEqualString(authHeader, `Bearer ${secret}`)) {
+        req.resume();
         res.writeHead(401, { 'Content-Type': 'application/json' }).end('{"error":"Unauthorized"}');
+        return;
+      }
+      if (req.method === 'DELETE') {
+        req.resume();
+        const sessionId = isValidMcpSessionId(req.headers['mcp-session-id']);
+        if (!sessionId) {
+          res.writeHead(400, { 'Content-Type': 'application/json' }).end('{"error":"Missing or invalid Mcp-Session-Id header"}');
+          return;
+        }
+        activeSessions.delete(sessionId);
+        res.writeHead(204).end();
+        return;
+      }
+      if (req.method !== 'POST') {
+        req.resume();
+        res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, DELETE' }).end('{"error":"Method not allowed"}');
         return;
       }
       const chunks: Buffer[] = [];
@@ -248,7 +436,7 @@ export class YcpConnector {
           }
           const rawParams = rpc.params;
           let rpcParams: Record<string, unknown>;
-          if (rawParams === undefined) {
+          if (rawParams === undefined || rawParams === null) {
             rpcParams = {};
           } else if (isPlainObject(rawParams)) {
             rpcParams = rawParams;
@@ -261,6 +449,12 @@ export class YcpConnector {
               typeof rpcParams.protocolVersion === 'string' && rpcParams.protocolVersion
                 ? rpcParams.protocolVersion
                 : MCP_PROTOCOL_VERSION;
+            const sessionId = randomBytes(8).toString('hex');
+            if (activeSessions.size >= MAX_TRACKED_MCP_SESSIONS) {
+              const oldest = activeSessions.values().next().value;
+              if (oldest !== undefined) activeSessions.delete(oldest);
+            }
+            activeSessions.add(sessionId);
             reply(
               {
                 jsonrpc: '2.0',
@@ -271,7 +465,7 @@ export class YcpConnector {
                   serverInfo: { name: serverName, version: this.version },
                 },
               },
-              { 'Mcp-Session-Id': randomBytes(8).toString('hex') },
+              { 'Mcp-Session-Id': sessionId },
             );
             return;
           }
@@ -288,7 +482,7 @@ export class YcpConnector {
                   name: t.name,
                   description: t.description,
                   inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
-                  annotations: { readOnlyHint: t.readOnly ?? true, destructiveHint: t.destructive ?? false },
+                  annotations: formatToolAnnotations(t),
                 })),
               },
             });
@@ -302,7 +496,7 @@ export class YcpConnector {
             }
             const rawArgs = rpcParams.arguments;
             let toolArgs: Record<string, unknown>;
-            if (rawArgs === undefined) {
+            if (rawArgs === undefined || rawArgs === null) {
               toolArgs = {};
             } else if (isPlainObject(rawArgs)) {
               toolArgs = rawArgs;
@@ -337,13 +531,37 @@ export class YcpConnector {
         });
       });
     });
-    const port = await new Promise<number>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, '127.0.0.1', () => {
-        const addr = server.address();
-        resolve(typeof addr === 'object' && addr ? addr.port : 0);
+
+    let port: number;
+    try {
+      port = await new Promise<number>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          server.removeListener('error', reject);
+          const addr = server.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : 0);
+        });
       });
-    });
+    } catch (err) {
+      try {
+        server.closeAllConnections?.();
+        server.close();
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    if (this.stopped) {
+      try {
+        server.closeAllConnections?.();
+        server.close();
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+
     const ref: McpServerRef = {
       name: serverName,
       description: `MCP server exposed by ${this.name}`,
@@ -409,6 +627,67 @@ export class YcpConnector {
     return this.call('interactions/resolve', params);
   }
 
+  abortStream(params: {
+    streamId: string;
+    botId: string;
+    actor: { id: string; name?: string; role?: string };
+    reason?: string;
+  }) {
+    const actor: Record<string, unknown> = {
+      id: params.actor.id,
+      role: params.actor.role ?? 'owner',
+    };
+    if (params.actor.name) actor.name = params.actor.name;
+    const payload: Record<string, unknown> = {
+      streamId: params.streamId,
+      botId: params.botId,
+      actor,
+    };
+    if (params.reason) payload.reason = params.reason;
+    return this.call<{ status: string }>('stream/abort', payload);
+  }
+
+  outboxPull(opts: { botId?: string; limit?: number; leaseSec?: number } = {}) {
+    const params: Record<string, unknown> = {};
+    if (opts.botId) params.botId = opts.botId;
+    if (opts.limit !== undefined) params.limit = opts.limit;
+    if (opts.leaseSec !== undefined) params.leaseSec = opts.leaseSec;
+    return this.call<{ items: Record<string, unknown>[] }>('outbox/pull', params);
+  }
+
+  outboxAck(outboxId: string, leaseToken: string, externalMessageId?: string) {
+    const params: Record<string, unknown> = { outboxId, leaseToken };
+    if (externalMessageId) params.externalMessageId = externalMessageId;
+    return this.call<{ ok: boolean }>('outbox/ack', params);
+  }
+
+  outboxNack(
+    outboxId: string,
+    leaseToken: string,
+    error: string,
+    disposition: OutboxDisposition = 'retryable',
+    retryAfterSec?: number,
+  ) {
+    const params: Record<string, unknown> = {
+      outboxId,
+      leaseToken,
+      disposition,
+      error: error.trim() || 'Delivery failed',
+    };
+    if (typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec)) {
+      params.retryAfterSec = Math.max(1, Math.trunc(retryAfterSec));
+    }
+    return this.call<{ ok: boolean }>('outbox/nack', params);
+  }
+
+  outboxExtend(outboxId: string, leaseToken: string, leaseSec = 60) {
+    return this.call<{ leaseExpiresAt: number }>('outbox/extend', {
+      outboxId,
+      leaseToken,
+      leaseSec,
+    });
+  }
+
   kvGet(key: string): Promise<string | null> {
     return this.call<{ value: string | null }>('kv/get', { key }).then((r) => r?.value ?? null);
   }
@@ -418,8 +697,12 @@ export class YcpConnector {
     return this.call('kv/set', { key, value }).then(() => undefined);
   }
 
-  reportStatus(state: 'ok' | 'degraded' | 'error', detail = '', metrics: Record<string, unknown> = {}) {
-    return this.call('status/report', { state, detail, metrics });
+  reportStatus(state: 'ok' | 'degraded' | 'error', detail = '', metrics?: Record<string, unknown>) {
+    const params: Record<string, unknown> = { state, detail };
+    if (metrics !== undefined) {
+      params.metrics = metrics;
+    }
+    return this.call('status/report', params);
   }
 
   private invokeReady(): void {
@@ -444,6 +727,21 @@ export class YcpConnector {
     }
   }
 
+  private invokeNotificationHandler(
+    label: string,
+    handler: ((params: Record<string, unknown>) => Promise<void> | void) | undefined,
+    params: Record<string, unknown>,
+  ): void {
+    if (!handler) return;
+    try {
+      void Promise.resolve(handler(params)).catch((err) => {
+        process.stderr.write(`[${this.name}] ${label} handler error: ${err}\n`);
+      });
+    } catch (err) {
+      process.stderr.write(`[${this.name}] ${label} handler error: ${err}\n`);
+    }
+  }
+
   private failAllPending(reason: string): void {
     const err = new Error(reason);
     for (const p of this.pending.values()) p.reject(err);
@@ -463,13 +761,20 @@ export class YcpConnector {
   }
 
   private closeLocalMcpServer(): void {
+    this.localMcpHttpPromise = undefined;
     if (this.localMcpHttp) {
+      const { server } = this.localMcpHttp;
+      this.localMcpHttp = undefined;
       try {
-        this.localMcpHttp.server.close();
+        server.closeAllConnections?.();
+      } catch {
+        // ignore closeAllConnections errors
+      }
+      try {
+        server.close();
       } catch {
         // ignore close errors
       }
-      this.localMcpHttp = undefined;
     }
   }
 
@@ -487,7 +792,11 @@ export class YcpConnector {
       }
       this.activeRl = undefined;
     }
-    if (this.activeWs) {
+    if (this.activeWsAbort) {
+      const abort = this.activeWsAbort;
+      this.activeWsAbort = undefined;
+      abort();
+    } else if (this.activeWs) {
       try {
         this.activeWs.close();
       } catch {
@@ -554,7 +863,7 @@ export class YcpConnector {
 
     const rawParams = msg.params;
     let params: Record<string, unknown>;
-    if (rawParams === undefined) {
+    if (rawParams === undefined || rawParams === null) {
       params = {};
     } else if (isPlainObject(rawParams)) {
       params = rawParams;
@@ -574,9 +883,21 @@ export class YcpConnector {
         void this.handleOutbox(params).catch((err) => {
           process.stderr.write(`[${this.name}] outbox handler error: ${err}\n`);
         });
+      } else if (method === 'notifications/outbox/stream') {
+        this.invokeNotificationHandler('stream', this.streamHandler, params);
+      } else if (method === 'notifications/outbox/react') {
+        this.invokeNotificationHandler('react', this.reactHandler, params);
+      } else if (method === 'notifications/auth/updated') {
+        this.invokeNotificationHandler('auth updated', this.authUpdatedHandler, params);
       } else if (method === 'notifications/bindings/updated') {
         this.bindings = Array.isArray(params.bindings) ? (params.bindings as Record<string, unknown>[]) : [];
         this.invokeBindingsUpdated(this.bindings);
+      } else if (method === 'notifications/disconnect') {
+        const reason = typeof params.reason === 'string' ? params.reason : '';
+        process.stderr.write(`[${this.name}] disconnected by daemon: ${reason}\n`);
+        if (isTerminalDisconnectReason(reason)) {
+          this.stop();
+        }
       }
       return;
     }
@@ -624,19 +945,30 @@ export class YcpConnector {
     const outboxId = String(env.outboxId ?? '');
     const leaseToken = String(env.leaseToken ?? '');
     if (!this.outboxHandler) {
-      await this.call('outbox/nack', { outboxId, leaseToken, disposition: 'permanent', error: 'No outbox handler' }).catch(() => {});
+      await this.outboxNack(outboxId, leaseToken, 'No outbox handler', 'permanent').catch(() => {});
       return;
     }
     let extId: string | void;
     try {
       extId = await this.outboxHandler(env);
-    } catch (e: any) {
-      await this.call('outbox/nack', { outboxId, leaseToken, disposition: 'retryable', error: String(e?.message ?? e) }).catch(() => {});
+    } catch (e: unknown) {
+      const errMsg = e instanceof Error ? e.message : String(e);
+      if (e instanceof OutboxError) {
+        await this.outboxNack(
+          outboxId,
+          leaseToken,
+          errMsg || 'Delivery failed',
+          e.disposition,
+          e.retryAfterSec,
+        ).catch(() => {});
+      } else {
+        await this.outboxNack(outboxId, leaseToken, errMsg || 'Delivery failed', 'retryable').catch(() => {});
+      }
       return;
     }
     // Delivery already succeeded; never call outbox/nack if outbox/ack fails.
     try {
-      await this.call('outbox/ack', { outboxId, leaseToken, ...(extId ? { externalMessageId: extId } : {}) });
+      await this.outboxAck(outboxId, leaseToken, typeof extId === 'string' && extId ? extId : undefined);
     } catch (e: any) {
       process.stderr.write(`[${this.name}] warning: outbox/ack failed after delivery for ${outboxId}: ${String(e?.message ?? e)}\n`);
     }
@@ -649,12 +981,17 @@ export class YcpConnector {
     const init: Record<string, unknown> = {
       protocolVersion: PROTOCOL_VERSION,
       token: this.token,
-      clientInfo: { name: this.name, version: this.version, language: 'typescript' },
+      clientInfo: {
+        name: this.name,
+        version: this.version,
+        language: 'typescript',
+        pid: process.pid,
+      },
       capabilities: this.capabilities,
       mcpServers: mcpList,
     };
     if (this.promptHint) init.promptHint = this.promptHint;
-    const res = await this.call<any>('initialize', init, 15_000);
+    const res = await this.call<any>('initialize', init, this.wsConnectTimeoutMs);
     this.connectorId = res.connectorId ?? this.connectorId;
     this.sessionId = res.sessionId ?? '';
     this.bindings = res.bindings ?? [];
@@ -666,8 +1003,12 @@ export class YcpConnector {
     if (this.stopped) return;
     try {
       if (this.transport === 'stdio') {
-        this.sendFn = (frame) => process.stdout.write(`${frame}\n`);
-        const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+        const input = this.stdioInput ?? process.stdin;
+        const output = this.stdioOutput ?? process.stdout;
+        this.sendFn = (frame) => {
+          output.write(`${frame}\n`);
+        };
+        const rl = createInterface({ input, crlfDelay: Infinity });
         this.activeRl = rl;
         let closed = false;
         const closedPromise = new Promise<void>((resolve) => {
@@ -710,85 +1051,164 @@ export class YcpConnector {
         return;
       }
 
-      let backoff = 1000;
+      let backoff = this.initialBackoffMs;
       while (!this.stopped) {
         try {
           await new Promise<void>((resolve, reject) => {
             const ws = new WebSocket(this.gatewayUrl);
             this.activeWs = ws;
             let hb: ReturnType<typeof setInterval> | null = null;
-            ws.addEventListener('open', () => {
-              if (this.stopped || this.activeWs !== ws) {
-                ws.close();
-                return;
+            let settled = false;
+            let connectTimer: ReturnType<typeof setTimeout> | undefined;
+
+            const cleanupAttempt = (reason: string) => {
+              if (connectTimer !== undefined) {
+                clearTimeout(connectTimer);
+                connectTimer = undefined;
               }
-              this.sendFn = (frame) => ws.send(frame);
-              void (async () => {
-                try {
-                  await this.handshake();
-                  if (this.stopped || this.activeWs !== ws) {
-                    ws.close();
-                    return;
-                  }
-                  backoff = 1000;
-                  hb = setInterval(() => {
-                    void this.call('ping', {}, 10_000).catch((err) => {
-                      process.stderr.write(`[${this.name}] WS heartbeat failed: ${err}\n`);
-                      ws.close();
-                    });
-                  }, this.heartbeatMs);
-                  this.activeHb = hb;
-                  this.invokeReady();
-                } catch (err) {
-                  if (this.activeWs === ws) {
-                    this.activeWs = undefined;
-                    this.sendFn = undefined;
-                    this.failAllPending('Handshake failed');
-                  }
-                  ws.close();
-                  reject(err);
-                }
-              })();
-            });
-            ws.addEventListener('message', (ev) => {
-              if (this.activeWs === ws && typeof ev.data === 'string') {
-                void this.handleFrame(ev.data).catch((err) => {
-                  process.stderr.write(`[${this.name}] frame handler error: ${err}\n`);
-                });
-              }
-            });
-            ws.addEventListener('close', () => {
               if (hb) {
                 clearInterval(hb);
                 if (this.activeHb === hb) this.activeHb = undefined;
                 hb = null;
               }
+              if (this.activeWsAbort === abortAttempt) {
+                this.activeWsAbort = undefined;
+              }
               if (this.activeWs === ws) {
                 this.activeWs = undefined;
                 this.sendFn = undefined;
-                this.failAllPending('Disconnected');
+                this.failAllPending(reason);
               }
+            };
+
+            const finishResolve = (reason = 'Disconnected') => {
+              if (settled) return;
+              settled = true;
+              cleanupAttempt(reason);
               resolve();
+            };
+
+            const finishReject = (err: Error, reason = err.message) => {
+              if (settled) return;
+              settled = true;
+              cleanupAttempt(reason);
+              reject(err);
+            };
+
+            const abortAttempt = () => {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+              finishResolve('Connector stopped');
+            };
+            this.activeWsAbort = abortAttempt;
+
+            connectTimer = setTimeout(() => {
+              connectTimer = undefined;
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+              finishReject(
+                new Error(`WebSocket connect timed out after ${this.wsConnectTimeoutMs}ms`),
+                'Connect timed out',
+              );
+            }, this.wsConnectTimeoutMs);
+
+            ws.addEventListener('open', () => {
+              if (settled || this.stopped || this.activeWs !== ws) {
+                try {
+                  ws.close();
+                } catch {
+                  // ignore
+                }
+                finishResolve('Connector stopped');
+                return;
+              }
+              if (connectTimer !== undefined) {
+                clearTimeout(connectTimer);
+                connectTimer = undefined;
+              }
+              this.sendFn = (frame) => ws.send(frame);
+              void (async () => {
+                try {
+                  await this.handshake();
+                  if (settled || this.stopped || this.activeWs !== ws) {
+                    try {
+                      ws.close();
+                    } catch {
+                      // ignore
+                    }
+                    finishResolve('Connector stopped');
+                    return;
+                  }
+                  backoff = this.initialBackoffMs;
+                  hb = setInterval(() => {
+                    void this.call('ping', {}, 10_000).catch((err) => {
+                      process.stderr.write(`[${this.name}] WS heartbeat failed: ${err}\n`);
+                      try {
+                        ws.close();
+                      } catch {
+                        // ignore
+                      }
+                    });
+                  }, this.heartbeatMs);
+                  this.activeHb = hb;
+                  this.invokeReady();
+                } catch (err) {
+                  try {
+                    ws.close();
+                  } catch {
+                    // ignore
+                  }
+                  finishReject(err instanceof Error ? err : new Error(String(err)), 'Handshake failed');
+                }
+              })();
             });
+
+            ws.addEventListener('message', (ev) => {
+              if (!settled && this.activeWs === ws && typeof ev.data === 'string') {
+                void this.handleFrame(ev.data).catch((err) => {
+                  process.stderr.write(`[${this.name}] frame handler error: ${err}\n`);
+                });
+              }
+            });
+
+            ws.addEventListener('close', () => {
+              finishResolve('Disconnected');
+            });
+
             ws.addEventListener('error', () => {
-              // close event follows
+              // close event follows (or timeout/abort already settled)
             });
           });
         } catch (err) {
           process.stderr.write(`[${this.name}] WS error: ${err}\n`);
         }
         if (this.stopped) break;
+        const sleepMs = jitteredDelay(backoff);
         await new Promise<void>((resolve) => {
           this.reconnectWake = resolve;
           this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = undefined;
             this.reconnectWake = undefined;
             resolve();
-          }, backoff);
+          }, sleepMs);
         });
         backoff = Math.min(backoff * 2, 30_000);
       }
     } finally {
+      this.stopped = true;
+      for (const fn of [...this.shutdownHandlers]) {
+        try {
+          await fn();
+        } catch (err) {
+          process.stderr.write(`[${this.name}] shutdown handler error: ${err}\n`);
+        }
+      }
       this.cleanupResources();
     }
   }

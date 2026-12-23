@@ -136,7 +136,7 @@ export function addOptions(
   const out: AddOption[] = [];
 
   if (schema) {
-    for (const flow of schema.loginFlows) {
+    for (const flow of schema.loginFlows ?? []) {
       if (flow.localOnly && !isLocal) continue;
       if (flow.dialogKind === 'terminal') {
         out.push({
@@ -169,8 +169,9 @@ export function addOptions(
   }
 
   // Agents whose only interactive flow is a terminal guide already end in a capture; offer direct capture once logged in.
+  const loginFlows = schema?.loginFlows ?? [];
   const terminalOnlyFlows =
-    !!schema && schema.loginFlows.length > 0 && schema.loginFlows.every((f) => f.dialogKind === 'terminal');
+    !!schema && loginFlows.length > 0 && loginFlows.every((f) => f.dialogKind === 'terminal');
   if (!terminalOnlyFlows || ns?.loggedIn) out.push(capture);
   if (ns?.actual && ns.hasLocalOauth)
     out.push({
@@ -684,7 +685,7 @@ export function TerminalGuide({
   const [checking, setChecking] = useState(false);
   const ns = summary?.nativeStatus;
   const matched = ns?.matchedAccountId ? summary?.accounts.find((a) => a.id === ns.matchedAccountId) : undefined;
-  const terminalFlow = summary?.authSchema?.loginFlows.find((f) => f.dialogKind === 'terminal');
+  const terminalFlow = (summary?.authSchema?.loginFlows ?? []).find((f) => f.dialogKind === 'terminal');
   const cmd = terminalFlow?.terminalCommand || `${tool} login`;
   const titleKey = terminalFlow?.terminalTitleKey || 'terminalTitleCodebuddy';
   const stepKey = terminalFlow?.terminalStepKey || 'terminalStep2Codebuddy';

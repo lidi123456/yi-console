@@ -183,6 +183,74 @@ def assert_eq(actual, expected, label: str) -> None:
         raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
 
 
+def _verify_inbox_push_and_dedupe(rpc: RpcSession, target_bot: str, ev_id: str | None = None) -> str:
+    """Execute Test 6 (inbox/push isolation + idempotent deduplication) and return a status message."""
+    eid = ev_id or f"conf_{int(time.time() * 1000)}"
+    push1 = rpc.call(
+        "inbox/push",
+        {
+            "events": [
+                {
+                    "eventId": eid,
+                    "type": "im.message.created",
+                    "botId": target_bot,
+                    "thread": {"id": "conf:dm:1", "channelType": "dm", "channelName": "Conformance DM", "isThreadScoped": False},
+                    "sender": {"id": "u_test", "name": "Tester", "role": "user"},
+                    "routing": {"addressed": True, "priority": "normal"},
+                    "content": {"text": "conformance ping"},
+                },
+                {
+                    "eventId": eid + "_unauth",
+                    "type": "im.message.created",
+                    "botId": "bot_does_not_exist_999",
+                    "thread": {"id": "conf:dm:2", "channelType": "dm"},
+                    "sender": {"id": "u_test", "role": "user"},
+                    "content": {"text": "should reject"},
+                },
+            ]
+        },
+    )
+    assert "result" in push1, f"inbox/push failed: {push1}"
+    results_by_id = {x["eventId"]: x for x in push1["result"]["results"]}
+    first_res = results_by_id[eid]
+    first_status = first_res["status"]
+    assert first_status in ("accepted", "filtered", "held"), f"unexpected status: {results_by_id}"
+    assert_eq(results_by_id[eid + "_unauth"]["status"], "rejected", "unauthorized bot must be rejected")
+
+    # Duplicate push must return duplicate when persisted (accepted/held, or L1-filtered with yiEventId).
+    # Disabled bots short-circuit before persistence and consistently return "filtered" without yiEventId.
+    push2 = rpc.call(
+        "inbox/push",
+        {
+            "events": [
+                {
+                    "eventId": eid,
+                    "type": "im.message.created",
+                    "botId": target_bot,
+                    "thread": {"id": "conf:dm:1", "channelType": "dm"},
+                    "sender": {"id": "u_test", "role": "user"},
+                    "content": {"text": "conformance ping"},
+                }
+            ]
+        },
+    )
+    assert "result" in push2, f"duplicate inbox/push failed: {push2}"
+    second_status = push2["result"]["results"][0]["status"]
+    if first_status == "filtered" and not first_res.get("yiEventId"):
+        assert_eq(
+            second_status,
+            "filtered",
+            "filtered event for disabled bot must consistently return filtered",
+        )
+        reason = first_res.get("reason") or "bot disabled or filtered before persistence"
+        return (
+            f"[PASS] 6. Inbox push & bot isolation "
+            f"(dedupe skipped: target bot {target_bot!r} returned filtered: {reason})"
+        )
+    assert_eq(second_status, "duplicate", "duplicate eventId must deduplicate")
+    return "[PASS] 6. Inbox push, bot isolation & idempotent deduplication"
+
+
 def run_conformance(url: str, token: str, bot_id: str | None) -> None:
     # 1. Browser Origin header must be rejected
     origin_rejected = False
@@ -265,55 +333,8 @@ def run_conformance(url: str, token: str, bot_id: str | None) -> None:
 
     # 6. Inbox push + idempotent dedupe + unauthorized bot rejection
     target_bot = bot_id or (r["bindings"][0]["botId"] if r["bindings"] else None)
-    ev_id = f"conf_{int(time.time() * 1000)}"
     if target_bot:
-        push1 = rpc.call(
-            "inbox/push",
-            {
-                "events": [
-                    {
-                        "eventId": ev_id,
-                        "type": "im.message.created",
-                        "botId": target_bot,
-                        "thread": {"id": "conf:dm:1", "channelType": "dm", "channelName": "Conformance DM", "isThreadScoped": False},
-                        "sender": {"id": "u_test", "name": "Tester", "role": "user"},
-                        "routing": {"addressed": True, "priority": "normal"},
-                        "content": {"text": "conformance ping"},
-                    },
-                    {
-                        "eventId": ev_id + "_unauth",
-                        "type": "im.message.created",
-                        "botId": "bot_does_not_exist_999",
-                        "thread": {"id": "conf:dm:2", "channelType": "dm"},
-                        "sender": {"id": "u_test", "role": "user"},
-                        "content": {"text": "should reject"},
-                    },
-                ]
-            },
-        )
-        assert "result" in push1, f"inbox/push failed: {push1}"
-        statuses = {x["eventId"]: x["status"] for x in push1["result"]["results"]}
-        assert statuses[ev_id] in ("accepted", "filtered", "held"), f"unexpected status: {statuses}"
-        assert_eq(statuses[ev_id + "_unauth"], "rejected", "unauthorized bot must be rejected")
-
-        # Duplicate push must return duplicate (when previously accepted/filtered/held)
-        push2 = rpc.call(
-            "inbox/push",
-            {
-                "events": [
-                    {
-                        "eventId": ev_id,
-                        "type": "im.message.created",
-                        "botId": target_bot,
-                        "thread": {"id": "conf:dm:1", "channelType": "dm"},
-                        "sender": {"id": "u_test", "role": "user"},
-                        "content": {"text": "conformance ping"},
-                    }
-                ]
-            },
-        )
-        assert_eq(push2["result"]["results"][0]["status"], "duplicate", "duplicate eventId must deduplicate")
-        print("[PASS] 6. Inbox push, bot isolation & idempotent deduplication")
+        print(_verify_inbox_push_and_dedupe(rpc, target_bot))
     else:
         print("[SKIP] 6. No bound Bot on this connector; skipped inbox delivery check")
 

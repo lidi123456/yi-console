@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import secrets
 import struct
@@ -42,8 +43,20 @@ _CAPABILITY_ALIASES = {
     "context.read": "resources.context",
     "media.fetch": "resources.media",
 }
+_TERMINAL_DISCONNECT_TOKENS = ("revoked", "disabled", "deleted", "rotated", "superseded", "switched to managed")
 _MCP_SERVER_NAME_BAD_RE = re.compile(r"[^A-Za-z0-9_-]+")
 WS_CONNECT_TIMEOUT_SEC = 15.0
+
+
+def _is_terminal_disconnect_reason(reason: str) -> bool:
+    """Return True when a daemon disconnect reason indicates a terminal auth/config shutdown."""
+    low = str(reason or "").strip().lower()
+    return bool(low) and any(tok in low for tok in _TERMINAL_DISCONNECT_TOKENS)
+
+
+def _jittered_backoff(backoff: float) -> float:
+    """Apply +-25% uniform random jitter to a reconnect backoff duration in seconds."""
+    return backoff * random.uniform(0.75, 1.25)
 
 
 def _sanitize_mcp_server_name(raw: Optional[str], fallback: str = "connector") -> str:
@@ -733,7 +746,13 @@ class _StdlibWsClient:
                 await writer.drain()
                 header_blob = await reader.readuntil(b"\r\n\r\n")
                 status_line = header_blob.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
-                if "101" not in status_line:
+                status_parts = status_line.split(" ", 2)
+                if (
+                    " 101 " not in status_line
+                    or len(status_parts) < 2
+                    or not status_parts[0].startswith("HTTP/")
+                    or status_parts[1] != "101"
+                ):
                     raise ConnectionError(f"WebSocket handshake failed: {status_line}")
                 expected_accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()).decode("ascii")
                 if expected_accept.encode("ascii") not in header_blob:
@@ -914,6 +933,7 @@ class YcpConnector:
         self._pending: Dict[int, asyncio.Future] = {}
         self._send_fn: Optional[Callable[[str], Awaitable[None]]] = None
         self._stop = asyncio.Event()
+        self._terminal_disconnect_reason: Optional[str] = None
         self._running = False
         self._active_ws: Optional[_StdlibWsClient] = None
         self._reader_task: Optional[asyncio.Task[Any]] = None
@@ -1243,6 +1263,36 @@ class YcpConnector:
             params["reason"] = reason
         return await self.call("stream/abort", params)
 
+    async def outbox_pull(
+        self,
+        bot_id: Optional[str] = None,
+        limit: int = 20,
+        lease_sec: int = 60,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "limit": max(1, min(50, int(limit))),
+            "leaseSec": max(5, min(600, int(lease_sec))),
+        }
+        if bot_id and str(bot_id).strip():
+            params["botId"] = str(bot_id).strip()
+        return await self.call("outbox/pull", params)
+
+    async def outbox_extend(
+        self,
+        outbox_id: str,
+        lease_token: str,
+        extend_sec: int = 60,
+        *,
+        lease_sec: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        sec = lease_sec if lease_sec is not None else extend_sec
+        params: Dict[str, Any] = {
+            "outboxId": outbox_id,
+            "leaseToken": lease_token,
+            "leaseSec": max(5, min(600, int(sec))),
+        }
+        return await self.call("outbox/extend", params)
+
     async def outbox_ack(self, outbox_id: str, lease_token: str, external_message_id: Optional[str] = None) -> Dict[str, Any]:
         params: Dict[str, Any] = {"outboxId": outbox_id, "leaseToken": lease_token}
         if external_message_id:
@@ -1270,7 +1320,10 @@ class YcpConnector:
 
     async def report_status(self, state: str = "ok", detail: str = "", metrics: Optional[Dict[str, Any]] = None) -> None:
         norm = "ok" if state == "healthy" else state
-        await self.call("status/report", {"state": norm, "detail": detail, "metrics": metrics or {}})
+        params: Dict[str, Any] = {"state": norm, "detail": detail}
+        if metrics is not None:
+            params["metrics"] = metrics
+        await self.call("status/report", params)
 
     async def kv_get(self, key: str) -> Optional[str]:
         res = await self.call("kv/get", {"key": key})
@@ -1402,8 +1455,17 @@ class YcpConnector:
                 if self._bindings_handler:
                     self._spawn_task(self._bindings_handler(self.bindings))
             elif method == "notifications/disconnect":
-                sys.stderr.write(f"[{self.name}] disconnected by daemon: {params.get('reason', '')}\n")
-                sys.stderr.flush()
+                reason = str(params.get("reason", "") or "")
+                if _is_terminal_disconnect_reason(reason):
+                    self._terminal_disconnect_reason = reason
+                    sys.stderr.write(
+                        f"[{self.name}] terminal disconnect from daemon ({reason}); stopping reconnect loop\n"
+                    )
+                    sys.stderr.flush()
+                    self._stop.set()
+                else:
+                    sys.stderr.write(f"[{self.name}] disconnected by daemon: {reason}\n")
+                    sys.stderr.flush()
             return
 
         # Daemon -> Connector request: dispatch as a task so handlers invoking YCP RPCs never deadlock read_loop
@@ -1465,7 +1527,7 @@ class YcpConnector:
         init_params: Dict[str, Any] = {
             "protocolVersion": PROTOCOL_VERSION,
             "token": self.token,
-            "clientInfo": {"name": self.name, "version": self.version, "language": "python"},
+            "clientInfo": {"name": self.name, "version": self.version, "language": "python", "pid": os.getpid()},
             "capabilities": self.capabilities,
             "mcpServers": mcp_servers,
         }
@@ -1657,10 +1719,11 @@ class YcpConnector:
                 self._fail_pending(ConnectionError("Disconnected"))
                 if ws is not None:
                     await ws.close()
-            if self._stop.is_set():
+            if self._stop.is_set() or self._terminal_disconnect_reason is not None:
                 break
+            delay = _jittered_backoff(backoff)
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=backoff)
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
                 break
             except asyncio.TimeoutError:
                 pass

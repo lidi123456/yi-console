@@ -769,7 +769,7 @@ where
                         | methods::GIT_WORKTREE_RUN_HOOK
                         | methods::GIT_WORKTREE_DISK_USAGE
                         | methods::GIT_PR_CREATE
-                ) || req.method.starts_with("relay.")
+                ) || methods::is_relay_rpc(&req.method)
                     || methods::is_agent_account_rpc(&req.method))
             {
                 // AI tools and their subprocesses must go through `yi_console` MCP gateway, never direct admin/approval RPCs
@@ -4070,8 +4070,8 @@ async fn dispatch_inner(
             }
             serde_json::to_value(crate::mcp::redact(new))?
         }
-        "relay.pairing" => tokio::task::spawn_blocking(crate::relay::pairing_info).await??,
-        "relay.configure" => {
+        RELAY_PAIRING => tokio::task::spawn_blocking(crate::relay::pairing_info).await??,
+        RELAY_CONFIGURE => {
             let url = p["url"].as_str().unwrap_or("").to_string();
             let fp = p["fp"].as_str().map(str::to_string);
             let invite = p["invite"].as_str().map(str::to_string);
@@ -4082,19 +4082,19 @@ async fn dispatch_inner(
             })
             .await??
         }
-        "relay.pairStart" => tokio::task::spawn_blocking(crate::relay::pair_start).await??,
-        "relay.clients" => tokio::task::spawn_blocking(crate::relay::clients).await??,
-        "relay.revoke" => {
+        RELAY_PAIR_START => tokio::task::spawn_blocking(crate::relay::pair_start).await??,
+        RELAY_CLIENTS => tokio::task::spawn_blocking(crate::relay::clients).await??,
+        RELAY_REVOKE => {
             let id = s(&p, "id")?.to_string();
             tokio::task::spawn_blocking(move || crate::relay::revoke(&id)).await??
         }
-        "relay.renameClient" => {
+        RELAY_RENAME_CLIENT => {
             let id = s(&p, "id")?.to_string();
             let name = s(&p, "name")?.to_string();
             tokio::task::spawn_blocking(move || crate::relay::rename_client(&id, &name)).await??
         }
-        "relay.reset" => tokio::task::spawn_blocking(crate::relay::reset).await??,
-        "relay.invite" => crate::relay::invite().await?,
+        RELAY_RESET => tokio::task::spawn_blocking(crate::relay::reset).await??,
+        RELAY_INVITE => crate::relay::invite().await?,
         DAEMON_SHUTDOWN => {
             hub.shutdown.notify_waiters();
             Value::Null

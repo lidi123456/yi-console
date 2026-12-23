@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Deque, Dict
 
 SDK_DIR = Path(__file__).resolve().parents[2] / "sdks" / "python"
 if str(SDK_DIR) not in sys.path:
@@ -24,7 +25,10 @@ conn = YcpConnector(
     mcp_description="Echo sandbox MCP server (ping and synthetic inbound event simulator)",
 )
 
-HISTORY: List[Dict[str, Any]] = []
+MAX_HISTORY = 500
+SUPPORTED_CHANNEL_TYPES = ("dm", "group", "topic", "email", "ticket", "webhook", "system")
+
+HISTORY: Deque[Dict[str, Any]] = deque(maxlen=MAX_HISTORY)
 
 
 @conn.on_ready
@@ -51,8 +55,8 @@ async def on_outbox(env: Dict[str, Any]) -> str:
 
 @conn.on_context
 async def on_context(params: Dict[str, Any]) -> Dict[str, Any]:
-    limit = int(params.get("limit") or 20)
-    return {"messages": HISTORY[-limit:]}
+    limit = max(1, int(params.get("limit") or 20))
+    return {"messages": list(HISTORY)[-limit:]}
 
 
 @conn.mcp_tool(
@@ -81,10 +85,11 @@ async def tool_echo_ping(inp: Dict[str, Any]) -> Dict[str, Any]:
         "type": "object",
         "properties": {
             "text": {"type": "string"},
+            "threadId": {"type": "string"},
             "senderId": {"type": "string"},
             "senderName": {"type": "string"},
             "senderRole": {"type": "string", "enum": ["user", "owner", "bot"]},
-            "channelType": {"type": "string", "enum": ["dm", "group"]},
+            "channelType": {"type": "string", "enum": list(SUPPORTED_CHANNEL_TYPES)},
             "addressed": {"type": "boolean"},
             "botId": {"type": "string"},
         },
@@ -94,7 +99,7 @@ async def tool_echo_ping(inp: Dict[str, Any]) -> Dict[str, Any]:
 async def tool_simulate_event(inp: Dict[str, Any]) -> Dict[str, Any]:
     ev_id = f"sim_{int(time.time() * 1000)}"
     raw_channel_type = str(inp.get("channelType") or "group")
-    channel_type = raw_channel_type if raw_channel_type in ("dm", "group", "topic", "email", "ticket", "webhook", "system") else "group"
+    channel_type = raw_channel_type if raw_channel_type in SUPPORTED_CHANNEL_TYPES else "group"
     res = await conn.push_event(
         event_id=ev_id,
         bot_id=inp.get("botId") or None,

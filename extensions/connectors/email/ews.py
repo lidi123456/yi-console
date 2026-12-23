@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import email.utils
 import hashlib
+import math
 import mimetypes
 import re
 import ssl
@@ -72,10 +73,42 @@ _EWS_AUTH_CODES = frozenset({
 class EwsError(Exception):
     """Base error for EWS SOAP operations."""
 
-    def __init__(self, message: str, *, code: str = "", permanent: bool = False):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "",
+        permanent: bool = False,
+        retry_after_sec: Optional[int] = None,
+    ):
         super().__init__(message)
         self.code = code
         self.permanent = permanent
+        self.retry_after_sec = max(1, int(retry_after_sec)) if retry_after_sec is not None else None
+
+
+def _parse_retry_after_sec(raw: Optional[str]) -> Optional[int]:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date) into bounded positive seconds."""
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    try:
+        secs = float(val)
+        if math.isfinite(secs) and secs > 0:
+            return max(1, min(86400, int(math.ceil(secs))))
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+        if math.isfinite(delta) and delta > 0:
+            return max(1, min(86400, int(math.ceil(delta))))
+    except Exception:
+        pass
+    return None
 
 
 class EwsAuthError(EwsError):
@@ -382,9 +415,19 @@ class EwsClient:
         if status == 401 or status == 403:
             raise EwsAuthError(f"Exchange EWS HTTP {status} authentication failed", code=f"HTTP_{status}")
         if status < 200 or status >= 300:
+            retry_after = (
+                _parse_retry_after_sec(headers.get("retry-after"))
+                if status in (429, 503)
+                else None
+            )
             # Parse SOAP Fault if present for better diagnostics.
             fcode, fault = self._try_extract_fault(raw)
-            self._raise_soap_fault(fault or f"Exchange EWS HTTP {status}", code=fcode or f"HTTP_{status}", status=status)
+            self._raise_soap_fault(
+                fault or f"Exchange EWS HTTP {status}",
+                code=fcode or f"HTTP_{status}",
+                status=status,
+                retry_after_sec=retry_after,
+            )
 
         root = safe_xml_fromstring(raw, max_bytes=max_bytes)
         fault_el = root.find(".//s:Fault", NS_MAP)
@@ -393,12 +436,24 @@ class EwsClient:
             self._raise_soap_fault(fmsg or "EWS SOAP Fault: unknown error", code=fcode, status=200)
         return root, headers
 
-    def _raise_soap_fault(self, msg: str, *, code: str, status: int = 200) -> None:
+    def _raise_soap_fault(
+        self,
+        msg: str,
+        *,
+        code: str,
+        status: int = 200,
+        retry_after_sec: Optional[int] = None,
+    ) -> None:
         safe_msg = self._redact(msg)
         if code in _EWS_AUTH_CODES:
             raise EwsAuthError(safe_msg, code=code)
         is_permanent_http = 400 <= status < 500 and status not in (408, 429)
-        raise EwsError(safe_msg, code=code, permanent=(is_permanent_http or code in _EWS_PERMANENT_CODES))
+        raise EwsError(
+            safe_msg,
+            code=code,
+            permanent=(is_permanent_http or code in _EWS_PERMANENT_CODES),
+            retry_after_sec=retry_after_sec,
+        )
 
     @staticmethod
     def _format_fault_element(fault_el: ET.Element) -> Tuple[str, str]:
@@ -901,6 +956,10 @@ class EwsClient:
         subject = _t_text(item, "t:Subject") or "(No Subject)"
         from_name, from_addr = _extract_mailbox(item.find("t:From", NS_MAP))
         to_addrs = _extract_mailboxes(item.find("t:ToRecipients", NS_MAP))
+        if not to_addrs:
+            display_to = _t_text(item, "t:DisplayTo")
+            if display_to:
+                to_addrs = [entry.strip() for entry in display_to.split(";") if entry.strip()]
         cc_addrs = _extract_mailboxes(item.find("t:CcRecipients", NS_MAP))
         reply_to_list = _extract_mailboxes(item.find("t:ReplyTo", NS_MAP))
         reply_to_addr = reply_to_list[0] if reply_to_list else from_addr

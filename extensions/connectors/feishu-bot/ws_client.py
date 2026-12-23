@@ -74,7 +74,8 @@ class BinaryWsClient:
             await asyncio.wait_for(writer.drain(), timeout=timeout)
             hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
             status = hdr.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
-            if "101" not in status:
+            status_parts = status.split()
+            if len(status_parts) < 2 or status_parts[1] != "101":
                 raise ConnectionError(f"Feishu WS handshake failed: {status}")
             expected = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()).decode("ascii")
             if expected.encode("ascii") not in hdr:
@@ -109,13 +110,20 @@ class BinaryWsClient:
     async def recv_message(self) -> Optional[Tuple[int, bytes]]:
         chunks: List[bytes] = []
         total = 0
-        first_op = 0x2
+        first_op: Optional[int] = None
         while True:
             hdr = await self._reader.readexactly(2)
             fin = (hdr[0] & 0x80) != 0
             opcode = hdr[0] & 0x0F
             masked = (hdr[1] & 0x80) != 0
             length = hdr[1] & 0x7F
+            if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+                raise ValueError(f"Feishu WS unsupported opcode: {opcode:#x}")
+            if opcode >= 0x8:
+                if not fin:
+                    raise ValueError(f"Feishu WS fragmented control frame (opcode {opcode:#x})")
+                if length > 125:
+                    raise ValueError(f"Feishu WS control frame payload exceeds 125 bytes (len indicator {length})")
             if length == 126:
                 length = struct.unpack("!H", await self._reader.readexactly(2))[0]
             elif length == 127:
@@ -133,7 +141,14 @@ class BinaryWsClient:
                 continue
             if opcode == 0xA:
                 continue
-            if opcode in (0x1, 0x2):
+            if opcode == 0x0:
+                if first_op is None:
+                    raise ValueError("Feishu WS unexpected continuation frame without initial data frame")
+            else:
+                if first_op is not None:
+                    raise ValueError(
+                        f"Feishu WS unexpected data frame (opcode {opcode:#x}) during fragmented message"
+                    )
                 first_op = opcode
             chunks.append(data)
             total += len(data)

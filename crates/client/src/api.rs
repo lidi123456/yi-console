@@ -2395,7 +2395,7 @@ impl ClientHub {
                     c.bump_agents_ver();
                 }
             }
-            ("acp.agents" | "agents.custom.list", _) => {
+            ("acp.agents", _) => {
                 let mut st = c.status.lock().unwrap();
                 if st["hello"].is_object() {
                     st["hello"]["acpAgents"] = r.clone();

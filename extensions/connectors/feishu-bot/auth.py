@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -36,9 +37,14 @@ from scopes import (
 from token_store import UatTokenStore, mask_token
 
 FATAL_REFRESH_CODES = frozenset({20026, 20037, 20064, 20073})
+FATAL_REFRESH_ERRORS = frozenset({"invalid_grant", "invalid_token", "expired_token"})
 TRANSIENT_REFRESH_CODES = frozenset({20050})
 REFRESH_EARLY_SEC = 300
 AUTO_AUTH_COOLDOWN_SEC = 30.0
+
+
+class UatTransientRefreshError(RuntimeError):
+    """Raised when a Feishu UAT refresh fails transiently without invalidating the stored token."""
 
 
 def build_app_scope_card(app_id: str, missing_scopes: Sequence[str], permission_url: str, *, note: str = "") -> Dict[str, Any]:
@@ -174,6 +180,10 @@ class UatAuthManager:
         self._refresh_locks_loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_card_sent: Dict[str, Tuple[float, str]] = {}  # key -> (ts, message_id)
         self._bg_tasks: Set[asyncio.Task[Any]] = set()
+        self._device_poll_tasks: Dict[str, asyncio.Task[Any]] = {}
+        self._active_device_auth: Dict[str, Dict[str, Any]] = {}
+        self._device_auth_locks: Dict[str, asyncio.Lock] = {}
+        self._device_auth_locks_loop: Optional[asyncio.AbstractEventLoop] = None
         self._active_chat_id: str = ""
         self._active_user_open_id: str = ""
 
@@ -238,6 +248,31 @@ class UatAuthManager:
             lock = asyncio.Lock()
             self._refresh_locks[key] = lock
         return lock
+
+    def _get_device_auth_lock(self, key: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._device_auth_locks_loop is not loop:
+            self._device_auth_locks.clear()
+            self._device_auth_locks_loop = loop
+        lock = self._device_auth_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._device_auth_locks[key] = lock
+        return lock
+
+    async def shutdown(self) -> None:
+        tasks = list(self._bg_tasks)
+        for t in list(self._device_poll_tasks.values()):
+            if t not in tasks:
+                tasks.append(t)
+        self._device_poll_tasks.clear()
+        self._active_device_auth.clear()
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._bg_tasks.clear()
 
     def clear_memory_cache(self) -> None:
         self._mem_cache.clear()
@@ -419,43 +454,68 @@ class UatAuthManager:
                 "client_id": app_id,
                 "client_secret": self.feishu.app_secret,
             }
-            last_err: Optional[Exception] = None
-            for attempt in range(2):
+            # Single-attempt refresh: Feishu refresh_token is single-use rotating, so never
+            # blindly replay it on ambiguous/transient failures or wipe the stored token.
+            http_status: Optional[int] = None
+            try:
+                res = await asyncio.to_thread(self.feishu._http_sync, "POST", url, body, None, False, None, 15.0)
+            except FeishuHttpError as exc:
+                http_status = exc.status_code
                 try:
-                    res = await asyncio.to_thread(self.feishu._http_sync, "POST", url, body, None, False, None, 15.0)
-                except FeishuHttpError as exc:
-                    try:
-                        res = json.loads(exc.body)
-                    except Exception:
-                        last_err = exc
-                        continue
-                code = res.get("code", 0) if isinstance(res, dict) else -1
-                if isinstance(res, dict) and res.get("access_token"):
-                    now2 = int(time.time())
-                    updated = dict(rec)
-                    updated["accessToken"] = str(res["access_token"])
-                    if res.get("refresh_token"):
-                        updated["refreshToken"] = str(res["refresh_token"])
-                    if res.get("scope"):
-                        updated["scope"] = str(res["scope"])
-                    updated["expiresAt"] = now2 + int(res.get("expires_in") or 7200)
-                    if res.get("refresh_token_expires_in"):
-                        updated["refreshExpiresAt"] = now2 + int(res["refresh_token_expires_in"])
-                    self.store.save_token(cid, app_id, user_open_id, updated)
-                    self._mem_cache[key] = updated
-                    return updated
-                if code in TRANSIENT_REFRESH_CODES and attempt == 0:
-                    await asyncio.sleep(0.3)
-                    continue
-                if code in FATAL_REFRESH_CODES or str(res.get("error") or "") == "invalid_grant":
+                    res = json.loads(exc.body)
+                except Exception:
+                    res = None
+                if isinstance(res, dict) and res.get("code") in TRANSIENT_REFRESH_CODES:
+                    msg = f"Transient Feishu UAT refresh error (code {res.get('code')}): {res.get('msg') or res.get('error') or ''}"
+                    sys.stderr.write(f"[feishu-bot] {msg}\n")
+                    raise UatTransientRefreshError(msg) from exc
+                if http_status >= 500 or http_status in (408, 429):
+                    msg = f"Transient Feishu UAT refresh HTTP {http_status}"
+                    sys.stderr.write(f"[feishu-bot] {msg} for {user_open_id}\n")
+                    raise UatTransientRefreshError(msg) from exc
+                err_str = str(res.get("error") or "").strip().lower() if isinstance(res, dict) else ""
+                code = res.get("code") if isinstance(res, dict) else None
+                if code in FATAL_REFRESH_CODES or err_str in FATAL_REFRESH_ERRORS:
                     self.store.delete_token(cid, app_id, user_open_id)
                     self._mem_cache.pop(key, None)
                     return None
-                last_err = RuntimeError(f"UAT refresh failed ({code}): {res.get('msg') or res.get('error')}")
-                break
-            if last_err:
-                sys.stderr.write(f"[feishu-bot] UAT refresh error for {user_open_id}: {last_err}\n")
-            return None
+                msg = f"Transient Feishu UAT refresh HTTP {http_status}"
+                sys.stderr.write(f"[feishu-bot] {msg} for {user_open_id}\n")
+                raise UatTransientRefreshError(msg) from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                msg = f"Transient network error refreshing Feishu UAT: {redact_urls_in_text(str(exc))}"
+                sys.stderr.write(f"[feishu-bot] {msg}\n")
+                raise UatTransientRefreshError(msg) from exc
+
+            if isinstance(res, dict) and res.get("access_token"):
+                now2 = int(time.time())
+                updated = dict(rec)
+                updated["accessToken"] = str(res["access_token"])
+                if res.get("refresh_token"):
+                    updated["refreshToken"] = str(res["refresh_token"])
+                if res.get("scope"):
+                    updated["scope"] = str(res["scope"])
+                updated["expiresAt"] = now2 + int(res.get("expires_in") or 7200)
+                if res.get("refresh_token_expires_in"):
+                    updated["refreshExpiresAt"] = now2 + int(res["refresh_token_expires_in"])
+                self.store.save_token(cid, app_id, user_open_id, updated)
+                self._mem_cache[key] = updated
+                return updated
+
+            if isinstance(res, dict):
+                code = res.get("code", 0)
+                err_str = str(res.get("error") or "").strip().lower()
+                if code in FATAL_REFRESH_CODES or err_str in FATAL_REFRESH_ERRORS:
+                    self.store.delete_token(cid, app_id, user_open_id)
+                    self._mem_cache.pop(key, None)
+                    return None
+                msg = f"Transient UAT refresh failure ({code}): {res.get('msg') or res.get('error') or 'unknown'}"
+                sys.stderr.write(f"[feishu-bot] {msg} for {user_open_id}\n")
+                raise UatTransientRefreshError(msg)
+
+            msg = "Transient UAT refresh failure: unexpected non-object response"
+            sys.stderr.write(f"[feishu-bot] {msg} for {user_open_id}\n")
+            raise UatTransientRefreshError(msg)
 
     async def get_valid_uat(self, user_open_id: Optional[str] = None, *, force_refresh: bool = False) -> Tuple[Optional[str], str, List[str]]:
         """Return `(access_token_or_None, resolved_user_open_id, granted_scopes)`."""
@@ -517,119 +577,162 @@ class UatAuthManager:
         Never blocks MCP tool execution for 55s+, and never sends OAuth cards to group chats.
         """
         target_uid = self.default_user_open_id(user_open_id)
-        clean_scopes = list(dict.fromkeys(s for s in scopes if s))
+        clean_scopes = list(
+            dict.fromkeys(
+                str(s).strip()
+                for s in scopes
+                if str(s).strip() and str(s).strip() != "offline_access"
+            )
+        )
         if not clean_scopes:
             clean_scopes = all_unique_user_scopes(include_sensitive=False)
 
-        dev = await self.request_device_authorization(clean_scopes)
-        card_sent = False
-        card_msg_id = patch_message_id or ""
-        card = build_oauth_device_card(
-            dev["verificationUriComplete"],
-            dev["userCode"],
-            dev["requestedScopes"],
-            dev["expiresIn"],
-        )
-
-        # M2 security invariant: only deliver auth cards to a verified Owner open_id or confirmed Owner DM chat.
-        # When no Owner DM target exists, return `cardSent: False` so the owner authorizes via Desktop UI.
         target_chat = self._resolve_owner_dm_chat(chat_id)
-        if send_card and self.feishu.cfg_bool("autoAuthCard", True) and (target_uid or target_chat or card_msg_id):
-            cooldown_key = f"oauth:{target_uid or target_chat}"
-            now = time.monotonic()
-            prev = self._last_card_sent.get(cooldown_key)
-            if card_msg_id:
-                try:
-                    await self.feishu.update_card(card_msg_id, card)
-                    card_sent = True
-                except Exception:
-                    card_msg_id = ""
-            if not card_sent and prev and (now - prev[0]) < AUTO_AUTH_COOLDOWN_SEC and prev[1]:
-                try:
-                    await self.feishu.update_card(prev[1], card)
-                    card_msg_id = prev[1]
-                    card_sent = True
-                except Exception:
-                    card_msg_id = ""
-            if not card_sent:
-                try:
-                    if target_uid:
-                        card_msg_id = await self.feishu.send_message("open_id", target_uid, "interactive", card)
-                        card_sent = bool(card_msg_id)
-                    elif target_chat:
-                        card_msg_id = await self.feishu.send_message("chat_id", target_chat, "interactive", card)
-                        card_sent = bool(card_msg_id)
-                except Exception as exc:
-                    sys.stderr.write(f"[feishu-bot] failed to send OAuth card: {exc}\n")
-            if card_sent and card_msg_id:
-                self._last_card_sent[cooldown_key] = (now, card_msg_id)
+        poll_key = target_uid or target_chat or "__default__"
 
-        async def _poll_loop() -> None:
-            interval = float(poll_interval_override if poll_interval_override is not None else dev["interval"])
-            deadline = time.monotonic() + float(dev["expiresIn"])
-            while time.monotonic() < deadline:
-                await asyncio.sleep(interval)
-                try:
-                    res = await self.poll_device_token_once(dev["deviceCode"])
-                except Exception:
-                    continue
-                st = res.get("status")
-                if st == "authorization_pending":
-                    continue
-                if st == "slow_down":
-                    interval = min(interval + 5.0, 60.0)
-                    continue
-                if st == "ok":
+        async with self._get_device_auth_lock(poll_key):
+            existing_task = self._device_poll_tasks.get(poll_key)
+            existing_info = self._active_device_auth.get(poll_key)
+            if existing_task is not None and not existing_task.done():
+                if (
+                    existing_info is not None
+                    and not patch_message_id
+                    and time.monotonic() < float(existing_info.get("_deadline") or 0.0)
+                    and set(clean_scopes).issubset(set(existing_info.get("requestedScopes") or []))
+                ):
+                    return {k: v for k, v in existing_info.items() if not k.startswith("_")}
+                # Cancel superseded poller before spawning a replacement so only 1 poller runs per user
+                existing_task.cancel()
+                self._device_poll_tasks.pop(poll_key, None)
+                self._active_device_auth.pop(poll_key, None)
+
+            dev = await self.request_device_authorization(clean_scopes)
+            card_sent = False
+            card_msg_id = patch_message_id or ""
+            card = build_oauth_device_card(
+                dev["verificationUriComplete"],
+                dev["userCode"],
+                dev["requestedScopes"],
+                dev["expiresIn"],
+            )
+
+            # M2 security invariant: only deliver auth cards to a verified Owner open_id or confirmed Owner DM chat.
+            # When no Owner DM target exists, return `cardSent: False` so the owner authorizes via Desktop UI.
+            if send_card and self.feishu.cfg_bool("autoAuthCard", True) and (target_uid or target_chat or card_msg_id):
+                cooldown_key = f"oauth:{target_uid or target_chat}"
+                now = time.monotonic()
+                prev = self._last_card_sent.get(cooldown_key)
+                if card_msg_id:
                     try:
-                        rec = await self.persist_new_token(res["token"], expected_open_id=target_uid or None)
-                        if card_msg_id:
-                            await self.feishu.update_card(
-                                card_msg_id,
-                                build_oauth_result_card(
-                                    "success",
-                                    f"Authorized user **{rec.get('userName') or rec['userOpenId']}** (`{rec['userOpenId']}`). "
-                                    "You can now retry your request.",
-                                ),
-                            )
-                        await self.push_status_metrics("ok", f"UAT authorized ({rec['userOpenId']})")
-                    except PermissionError as mismatch:
-                        if card_msg_id:
-                            await self.feishu.update_card(
-                                card_msg_id,
-                                build_oauth_result_card("mismatch", str(mismatch)),
-                            )
+                        await self.feishu.update_card(card_msg_id, card)
+                        card_sent = True
+                    except Exception:
+                        card_msg_id = ""
+                if not card_sent and prev and (now - prev[0]) < AUTO_AUTH_COOLDOWN_SEC and prev[1]:
+                    try:
+                        await self.feishu.update_card(prev[1], card)
+                        card_msg_id = prev[1]
+                        card_sent = True
+                    except Exception:
+                        card_msg_id = ""
+                if not card_sent:
+                    try:
+                        if target_uid:
+                            card_msg_id = await self.feishu.send_message("open_id", target_uid, "interactive", card)
+                            card_sent = bool(card_msg_id)
+                        elif target_chat:
+                            card_msg_id = await self.feishu.send_message("chat_id", target_chat, "interactive", card)
+                            card_sent = bool(card_msg_id)
                     except Exception as exc:
-                        if card_msg_id:
-                            await self.feishu.update_card(
-                                card_msg_id,
-                                build_oauth_result_card("error", f"Failed to save token: {exc}"),
-                            )
-                    return
-                if st in ("access_denied", "expired_token", "invalid_grant", "error"):
+                        sys.stderr.write(f"[feishu-bot] failed to send OAuth card: {exc}\n")
+                if card_sent and card_msg_id:
+                    self._last_card_sent[cooldown_key] = (now, card_msg_id)
+
+            deadline_ts = time.monotonic() + float(dev["expiresIn"])
+            result_info: Dict[str, Any] = {
+                "status": "authorization_pending",
+                "verificationUrl": dev["verificationUriComplete"],
+                "userCode": dev["userCode"],
+                "expiresIn": dev["expiresIn"],
+                "requestedScopes": dev["requestedScopes"],
+                "cardSent": card_sent,
+                "cardMessageId": card_msg_id or None,
+                "message": "User authorization started. Open the verification URL or click Authorize Now in Feishu, then retry.",
+            }
+
+            async def _poll_loop() -> None:
+                interval = float(poll_interval_override if poll_interval_override is not None else dev["interval"])
+                try:
+                    while time.monotonic() < deadline_ts:
+                        await asyncio.sleep(interval)
+                        try:
+                            res = await self.poll_device_token_once(dev["deviceCode"])
+                        except Exception:
+                            continue
+                        st = res.get("status")
+                        if st == "authorization_pending":
+                            continue
+                        if st == "slow_down":
+                            interval = min(interval + 5.0, 60.0)
+                            continue
+                        if st == "ok":
+                            try:
+                                rec = await self.persist_new_token(res["token"], expected_open_id=target_uid or None)
+                                if card_msg_id:
+                                    await self.feishu.update_card(
+                                        card_msg_id,
+                                        build_oauth_result_card(
+                                            "success",
+                                            f"Authorized user **{rec.get('userName') or rec['userOpenId']}** (`{rec['userOpenId']}`). "
+                                            "You can now retry your request.",
+                                        ),
+                                    )
+                                await self.push_status_metrics("ok", f"UAT authorized ({rec['userOpenId']})")
+                            except PermissionError as mismatch:
+                                if card_msg_id:
+                                    await self.feishu.update_card(
+                                        card_msg_id,
+                                        build_oauth_result_card("mismatch", str(mismatch)),
+                                    )
+                            except Exception as exc:
+                                if card_msg_id:
+                                    await self.feishu.update_card(
+                                        card_msg_id,
+                                        build_oauth_result_card("error", f"Failed to save token: {exc}"),
+                                    )
+                            return
+                        if st in ("access_denied", "expired_token", "invalid_grant", "error"):
+                            if card_msg_id:
+                                state_name = "expired" if st == "expired_token" else "error"
+                                await self.feishu.update_card(
+                                    card_msg_id,
+                                    build_oauth_result_card(state_name, f"Authorization stopped: {res.get('description') or st}"),
+                                )
+                            return
                     if card_msg_id:
-                        state_name = "expired" if st == "expired_token" else "error"
                         await self.feishu.update_card(
                             card_msg_id,
-                            build_oauth_result_card(state_name, f"Authorization stopped: {res.get('description') or st}"),
+                            build_oauth_result_card("expired", "The authorization request expired. Trigger it again when ready."),
                         )
-                    return
-            if card_msg_id:
-                await self.feishu.update_card(
-                    card_msg_id,
-                    build_oauth_result_card("expired", "The authorization request expired. Trigger it again when ready."),
-                )
+                finally:
+                    cur = asyncio.current_task()
+                    if cur is not None and self._device_poll_tasks.get(poll_key) is cur:
+                        self._device_poll_tasks.pop(poll_key, None)
+                        self._active_device_auth.pop(poll_key, None)
 
-        self._spawn_bg(_poll_loop())
-        return {
-            "status": "authorization_pending",
-            "verificationUrl": dev["verificationUriComplete"],
-            "userCode": dev["userCode"],
-            "expiresIn": dev["expiresIn"],
-            "requestedScopes": dev["requestedScopes"],
-            "cardSent": card_sent,
-            "cardMessageId": card_msg_id or None,
-            "message": "User authorization started. Open the verification URL or click Authorize Now in Feishu, then retry.",
-        }
+            task = self._spawn_bg(_poll_loop())
+            if isinstance(task, asyncio.Task):
+                self._device_poll_tasks[poll_key] = task
+                self._active_device_auth[poll_key] = {**result_info, "_deadline": deadline_ts}
+
+                def _cleanup_poll(t: asyncio.Task[Any]) -> None:
+                    if self._device_poll_tasks.get(poll_key) is t:
+                        self._device_poll_tasks.pop(poll_key, None)
+                        self._active_device_auth.pop(poll_key, None)
+
+                task.add_done_callback(_cleanup_poll)
+
+            return result_info
 
     async def handle_app_scope_missing(
         self,

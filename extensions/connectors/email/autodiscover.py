@@ -362,9 +362,25 @@ def provider_auth_hint_for(email_address: str, *, host: str = "", protocol: str 
 
 # ---------- SSRF & URL Validation for Auto-Discovered Endpoints ----------
 
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+# Explicit hosted Microsoft Exchange / Office 365 domains permitted for cross-domain EwsUrl.
+_TRUSTED_HOSTED_EWS_DOMAINS: Tuple[str, ...] = (
+    "outlook.office365.com",
+    "outlook.office.com",
+    "outlook.live.com",
+    "partner.outlook.cn",
+    "outlook.com",
+    "office365.com",
+    "outlook.cn",
+    "partner.outlook.com",
+    "office365.us",
+    "outlook.office365.us",
+)
+
 
 def is_blocked_discovered_ip(ip_str: str) -> bool:
-    """Block loopback, link-local/metadata, unspecified, and multicast; allow RFC 1918 intranet IPs."""
+    """Block loopback, link-local/metadata, unspecified, multicast, CGNAT, 6to4, and Teredo; allow RFC 1918 intranet IPs."""
     raw = str(ip_str or "").strip().lower()
     if raw.startswith("[") and raw.endswith("]"):
         raw = raw[1:-1]
@@ -374,8 +390,13 @@ def is_blocked_discovered_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(raw)
     except ValueError:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None or ip.teredo is not None:
+            return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
+        return True
     return bool(ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast)
 
 
@@ -412,6 +433,7 @@ def validate_discovered_https_url(
     url: str,
     *,
     require_same_domain: Optional[str] = None,
+    allowed_domains: Optional[Sequence[str]] = None,
     check_dns: bool = True,
 ) -> str:
     """Validate an auto-discovered HTTPS endpoint (no credentials, no query/fragment, no blocked IPs)."""
@@ -428,8 +450,12 @@ def validate_discovered_https_url(
     host = (parsed.hostname or "").lower()
     if not host or is_blocked_discovered_host(host):
         raise ValueError(f"Blocked discovered host: {host!r}")
-    if require_same_domain and not is_same_or_subdomain(host, require_same_domain):
-        raise ValueError(f"Discovered host {host!r} is outside domain {require_same_domain!r}")
+    if require_same_domain:
+        permitted = is_same_or_subdomain(host, require_same_domain)
+        if not permitted and allowed_domains:
+            permitted = any(is_same_or_subdomain(host, dom) for dom in allowed_domains)
+        if not permitted:
+            raise ValueError(f"Discovered host {host!r} is outside domain {require_same_domain!r}")
     if check_dns and _host_resolves_to_blocked_ip(host):
         raise ValueError(f"Discovered host {host!r} resolves to a blocked IP address")
     port = parsed.port
@@ -622,10 +648,21 @@ def parse_autodiscover_xml(raw: bytes, *, email_domain: str = "", check_dns: boo
 
     chosen = expr_ews or exch_ews
     out: Dict[str, str] = {}
+    domain_bound = str(email_domain or "").strip().lower().rstrip(".") or None
     if chosen:
-        out["ewsUrl"] = validate_discovered_https_url(chosen, check_dns=check_dns)
+        out["ewsUrl"] = validate_discovered_https_url(
+            chosen,
+            require_same_domain=domain_bound,
+            allowed_domains=_TRUSTED_HOSTED_EWS_DOMAINS if domain_bound else None,
+            check_dns=check_dns,
+        )
     if redirect_url:
-        out["redirectUrl"] = validate_discovered_https_url(redirect_url, check_dns=check_dns)
+        out["redirectUrl"] = validate_discovered_https_url(
+            redirect_url,
+            require_same_domain=domain_bound,
+            allowed_domains=_TRUSTED_HOSTED_EWS_DOMAINS if domain_bound else None,
+            check_dns=check_dns,
+        )
     if redirect_addr and "@" in redirect_addr:
         out["redirectAddr"] = redirect_addr
     return out
@@ -1044,8 +1081,15 @@ def fetch_autodiscover_ews_url(
     """Perform an authenticated Exchange POX Autodiscover POST and return the validated EWS URL."""
     if _depth >= 3:
         return None
-    autodiscover_url = validate_discovered_https_url(autodiscover_url, check_dns=True)
     email_domain = email_address.rsplit("@", 1)[1].strip().lower() if "@" in email_address else ""
+    domain_bound = email_domain.rstrip(".") or None
+    hosted_allowlist = _TRUSTED_HOSTED_EWS_DOMAINS if domain_bound else None
+    autodiscover_url = validate_discovered_https_url(
+        autodiscover_url,
+        require_same_domain=domain_bound,
+        allowed_domains=hosted_allowlist,
+        check_dns=True,
+    )
     req_xml = (
         '<?xml version="1.0" encoding="utf-8"?>'
         '<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006">'
@@ -1075,7 +1119,12 @@ def fetch_autodiscover_ews_url(
             if parsed.get("ewsUrl"):
                 return parsed["ewsUrl"]
             if parsed.get("redirectUrl"):
-                target = validate_discovered_https_url(parsed["redirectUrl"], require_same_domain=email_domain)
+                target = validate_discovered_https_url(
+                    parsed["redirectUrl"],
+                    require_same_domain=domain_bound,
+                    allowed_domains=hosted_allowlist,
+                    check_dns=True,
+                )
                 return fetch_autodiscover_ews_url(
                     target,
                     email_address=email_address,
@@ -1089,7 +1138,12 @@ def fetch_autodiscover_ews_url(
         elif status in (301, 302, 307, 308):
             loc = headers.get("location", "")
             if loc:
-                target = validate_discovered_https_url(loc, require_same_domain=email_domain)
+                target = validate_discovered_https_url(
+                    loc,
+                    require_same_domain=domain_bound,
+                    allowed_domains=hosted_allowlist,
+                    check_dns=True,
+                )
                 return fetch_autodiscover_ews_url(
                     target,
                     email_address=email_address,

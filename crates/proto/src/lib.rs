@@ -763,21 +763,21 @@ pub struct SidebarOrder {
     #[serde(default)]
     pub rev: u64,
     /// Custom order of pinned session IDs (shared across directory and time layouts).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub pinned: Vec<String>,
     /// Custom order of normalized directory keys (`normDirPath(projectDir)`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub dirs: Vec<String>,
     /// Custom order of Web Browser session IDs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub browsers: Vec<String>,
     /// Custom flat session ID order for ungrouped flat layout (retains pinned and folded sessions
     /// so unpinning and folding preserve exact slots).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub flat: Vec<String>,
     /// Custom flat session ID order per normalized directory key (retains pinned and folded sessions
     /// so unpinning and folding preserve exact slots; worktree cards derive position from their topmost member).
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(default)]
     pub groups: std::collections::BTreeMap<String, Vec<String>>,
 }
 
@@ -3335,6 +3335,15 @@ pub mod methods {
     pub const STATS_USAGE: &str = "stats.usage";
     pub const SETTINGS_GET: &str = "settings.get";
     pub const SETTINGS_SET: &str = "settings.set";
+    /// Relay pairing & management (refused from daemon-spawned AI agent processes)
+    pub const RELAY_PAIRING: &str = "relay.pairing";
+    pub const RELAY_CONFIGURE: &str = "relay.configure";
+    pub const RELAY_PAIR_START: &str = "relay.pairStart";
+    pub const RELAY_CLIENTS: &str = "relay.clients";
+    pub const RELAY_REVOKE: &str = "relay.revoke";
+    pub const RELAY_RENAME_CLIENT: &str = "relay.renameClient";
+    pub const RELAY_RESET: &str = "relay.reset";
+    pub const RELAY_INVITE: &str = "relay.invite";
     pub const DAEMON_SHUTDOWN: &str = "daemon.shutdown";
     /// Models available to a session {sessionId} -> {current, models}
     pub const SESSION_MODELS: &str = "session.models";
@@ -3816,8 +3825,6 @@ pub mod methods {
     pub const EV_REVIEW_UPDATED: &str = "review.updated";
     /// {sessionId, confirmId, status}: a pending `yi_console` confirmation changed state
     pub const EV_CONSOLE_CONFIRM_UPDATED: &str = "console.confirmUpdated";
-    /// Design Mode picked element payload from a CDP browser view
-    pub const EV_BROWSER_INSPECT_PICKED: &str = "browser.inspect.picked";
     /// {agents: Vec<AcpAgentInfo>}: host-configured custom ACP agents changed
     pub const EV_ACP_AGENTS_UPDATED: &str = "acp.agentsUpdated";
     /// SidebarOrder: host-wide manual sidebar order changed on this daemon
@@ -3828,6 +3835,21 @@ pub mod methods {
     /// Returns true if `method` is a privileged account / provider-auth RPC (v2 `agents.accounts.*` or v1 `tools.accounts.*`).
     pub fn is_agent_account_rpc(method: &str) -> bool {
         method.starts_with("agents.accounts.") || method.starts_with("tools.accounts.")
+    }
+
+    /// Returns true if `method` belongs to the relay pairing / management control plane.
+    pub fn is_relay_rpc(method: &str) -> bool {
+        matches!(
+            method,
+            RELAY_PAIRING
+                | RELAY_CONFIGURE
+                | RELAY_PAIR_START
+                | RELAY_CLIENTS
+                | RELAY_REVOKE
+                | RELAY_RENAME_CLIENT
+                | RELAY_RESET
+                | RELAY_INVITE
+        )
     }
 
     /// Map a legacy `tools.*` / `acp.*` method name to its canonical v2 `agents.*` equivalent,

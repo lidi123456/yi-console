@@ -95,6 +95,7 @@ export function onLangChange(f: () => void): () => void {
 }
 
 const RPC_CODE_KEYS: Record<number, string> = {
+  [RPC_ERR.INTERNAL]: 'rpc.internal',
   [RPC_ERR.METHOD_NOT_FOUND]: 'rpc.methodNotFound',
   [RPC_ERR.INVALID_PARAMS]: 'rpc.invalidParams',
   [RPC_ERR.CONFLICT]: 'rpc.conflict',

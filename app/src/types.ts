@@ -118,7 +118,7 @@ export interface AgentLoginFlowSpec {
   dialogKind: LoginDialogKind;
   titleKey: string;
   subtitleKey?: string | null;
-  icon: string;
+  icon?: string;
   localOnly: boolean;
   terminalCommand?: string | null;
   terminalTitleKey?: string | null;
@@ -151,7 +151,7 @@ export interface AgentAuthSchema {
   oauthLabelKey: string;
   apiKeyLabelKey: string;
   isolationChipKey?: string | null;
-  loginFlows: AgentLoginFlowSpec[];
+  loginFlows?: AgentLoginFlowSpec[];
   reloginMode?: string | null;
   apiKeyForm?: ApiKeyFormSpec | null;
   supportsConvert: boolean;
@@ -463,6 +463,7 @@ export interface GitStatus {
   ahead: number;
   behind: number;
   changed: number;
+  detached?: boolean;
 }
 
 export interface AutoResume {
@@ -606,7 +607,10 @@ export interface SearchHit {
   ts: number;
   kind: 'user' | 'assistant';
   title: string;
+  agent?: AgentId;
   tool: ToolKind;
+  acpAgentId?: string | null;
+  acpAgentName?: string | null;
   cwd: string;
   snippet: string;
 }
@@ -666,6 +670,7 @@ export interface QuotaWindow {
 }
 
 export interface Quota {
+  agent?: AgentId;
   tool: ToolKind;
   accountId?: string | null;
   accountLabel?: string | null;
@@ -852,9 +857,9 @@ export interface PlanEntry {
   status: string;
 }
 
-export type ComputerUseEvent = { kind: 'computer_use'; actionId: string; tool: string; status: string; message: string; durationMs: number; images: ImageRef[] };
+export type ComputerUseEvent = { kind: 'computer_use'; actionId: string; tool: string; status: string; message: string; durationMs: number; images?: ImageRef[] };
 /** An AI browser (`yi_browser`) action; `url` is the page it ended on */
-export type BrowserUseEvent = { kind: 'browser_use'; actionId: string; tool: string; status: string; message: string; durationMs: number; url?: string; images: ImageRef[] };
+export type BrowserUseEvent = { kind: 'browser_use'; actionId: string; tool: string; status: string; message: string; durationMs: number; url?: string; images?: ImageRef[] };
 /** Inline Connect card emitted by a Bot (`yi_bot.offer_connector`) */
 export type ConnectorOfferEvent = {
   kind: 'connector_offer';
@@ -961,8 +966,10 @@ export type EventBody =
   | { kind: 'assistant_text'; id: string; text: string }
   /** Questions on the reply `id` that don't block the turn (Codex request_user_input_async); answered with an ordinary message */
   | { kind: 'async_question'; id: string; questions: Question[] }
+  /** `deltaSeqStart` is injected by Tauri event batch coalescing (`app/src-tauri/src/hub_events.rs`), not emitted by `yi-agentd` */
   | { kind: 'assistant_delta'; id: string; delta: string; deltaSeq?: number; deltaSeqStart?: number; afterSeq?: number }
   | { kind: 'thinking'; id: string; text: string }
+  /** `deltaSeqStart` is injected by Tauri event batch coalescing (`app/src-tauri/src/hub_events.rs`), not emitted by `yi-agentd` */
   | { kind: 'thinking_delta'; id: string; delta: string; deltaSeq?: number; deltaSeqStart?: number; afterSeq?: number }
   | { kind: 'tool_call'; id: string; name: string; title: string; input?: unknown; diffs?: FileDiff[] }
   | { kind: 'tool_result'; id: string; output: string; isError: boolean }
@@ -1178,7 +1185,7 @@ export interface AcpTestResult {
 
 export interface Hello {
   protocol: number;
-  protocolVersion?: number;
+  buildTime?: number;
   daemonVersion: string;
   hostname: string;
   os: string;
@@ -1325,10 +1332,12 @@ export interface StatusLineSettings {
   useClaude: boolean;
 }
 
+export type McpTransport = 'stdio' | 'http';
+
 export interface McpServerConfig {
   name: string;
   enabled: boolean;
-  transport: 'stdio' | 'http';
+  transport: McpTransport;
   command: string;
   args: string[];
   env: Record<string, string>;
@@ -1421,6 +1430,10 @@ export interface ReviewFinding {
   line?: number | null;
   summary: string;
   suggestion?: string | null;
+}
+
+/** Enriched finding returned inside `review.findings.get` (`review_service::snapshot_to_json`). */
+export interface ReviewFindingView extends ReviewFinding {
   status?: 'open' | 'adopted' | 'dismissed' | string;
   note?: string;
   updatedBy?: string;
@@ -1440,6 +1453,7 @@ export interface ReviewFindingsResponse {
   sessionId: string;
   parentSessionId?: string | null;
   status: SessionStatus;
+  agent?: AgentId;
   tool: ToolKind;
   model?: string | null;
   round: number;
@@ -1458,7 +1472,7 @@ export interface ReviewFindingsResponse {
     adopted: number;
     dismissed: number;
   };
-  findings: ReviewFinding[];
+  findings: ReviewFindingView[];
   dispositions: Record<string, ReviewFindingDisposition>;
   threads: Record<string, unknown[]>;
 }

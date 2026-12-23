@@ -10,12 +10,14 @@ import asyncio
 import json
 import time
 import urllib.parse
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from client import FeishuClient, validate_feishu_id
 
 MERGE_FORWARD_MAX_DEPTH = 10
 QUOTED_FETCH_TIMEOUT_SEC = 3.0
+SUBMITTED_FORMS_MAX_ENTRIES = 2000
 
 
 # ---------- Recursive Interactive Card Text Extraction ----------
@@ -547,7 +549,7 @@ class FeishuEventProcessor:
         self.auth_mgr = auth_mgr
         self.stream_mgr = stream_mgr
         self._spawn_bg = spawn_bg
-        self._submitted_forms: Set[str] = set()
+        self._submitted_forms: "OrderedDict[str, float]" = OrderedDict()
 
     def _configured_owner_open_id(self, bot_id: str) -> str:
         owner_open = self.feishu.cfg_str("ownerOpenId", "FEISHU_OWNER_OPEN_ID")
@@ -701,10 +703,11 @@ class FeishuEventProcessor:
             if not req_id:
                 return {"toast": {"type": "warning", "content": "Missing form requestId."}}
             if req_id in self._submitted_forms:
+                self._submitted_forms.move_to_end(req_id)
                 return {"toast": {"type": "info", "content": "Response already submitted."}}
-            self._submitted_forms.add(req_id)
-            if len(self._submitted_forms) > 2000:
-                self._submitted_forms.clear()
+            self._submitted_forms[req_id] = time.monotonic()
+            while len(self._submitted_forms) > SUBMITTED_FORMS_MAX_ENTRIES:
+                self._submitted_forms.popitem(last=False)
             form_val = action.get("form_value")
             answers = form_val if isinstance(form_val, dict) else {}
 
@@ -796,7 +799,7 @@ class FeishuEventProcessor:
             is_thread_scoped = False
 
         if chat_id:
-            self.feishu._chat_type_cache[chat_id] = channel_type
+            self.feishu.cache_chat_type(chat_id, channel_type)
             # M2: only track active DM context for verified Owners so auth cards never target group chats
             if channel_type == "dm" and self.auth_mgr.is_owner(sender_open_id):
                 self.auth_mgr.set_active_context(chat_id=chat_id, user_open_id=sender_open_id)

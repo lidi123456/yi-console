@@ -361,11 +361,32 @@ class TestWeChatILinkStaticAndManifest(unittest.TestCase):
             "[::ffff:127.0.0.1]:8443",
             "0.0.0.0:8443",
             "169.254.169.254",
+            "https://10.0.0.1",
+            "10.0.0.1:8443",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://100.64.0.1",
+            "100.100.100.200:8443",
+            "https://[::ffff:10.0.0.1]:8443",
+            "https://[::ffff:100.64.0.1]:8443",
+            "https://[fc00::1]:8443",
+            "https://[64:ff9b::10.0.0.1]:8443",
+            "https://127.1",
+            "127.1:8443",
+            "https://0177.0.0.1",
+            "https://2130706433",
+            "https://0x7f000001",
+            "https://10.1",
+            "https://100.64.1",
             "http://evil.example.com",
             "evil.example.com/steal",
         ):
             with self.assertRaises(ValueError, msg=f"Expected redirect rejection for {bad!r}"):
                 wx.resolve_redirect_base_url(bad, allow_loopback_http=False)
+        for non_canon in ("127.1", "0177.0.0.1", "2130706433", "0x7f000001", "10.1", "100.64.1", "fe80::1%eth0"):
+            self.assertTrue(wx.is_restricted_redirect_host(non_canon), f"Must restrict {non_canon!r}")
+        self.assertFalse(wx.is_restricted_redirect_host("8.8.8.8"))
+        self.assertFalse(wx.is_restricted_redirect_host("sz-ilinkai.weixin.qq.com"))
 
     def test_extract_message_id_skips_proto3_zero(self) -> None:
         # Proto3 default 0 / "0" must be skipped in favor of client_id or content hash
@@ -1701,6 +1722,271 @@ class TestWeChatILinkRuntimeE2E(unittest.TestCase):
                 self.assertEqual(len(status_res["activeUsers"]), 2)
 
         asyncio.run(_run())
+
+    def test_kv_load_transient_failure_preserves_state_and_does_not_mark_loaded(self) -> None:
+        async def _run() -> None:
+            pushed: List[Dict[str, Any]] = []
+            statuses: List[Any] = []
+            kv_set_calls: List[Any] = []
+            self.kv_store[wx.KV_CONTEXT_TOKENS] = json.dumps({
+                "owner_alice@im.wechat": {"token": "ctx_saved_ok", "updated_at": 500},
+            })
+            self.kv_store[wx.KV_PENDING_CONFIRMATIONS] = json.dumps({
+                "int_keep_1": {
+                    "interactionId": "int_keep_1",
+                    "botId": "bot_yi_1",
+                    "targetUserId": "owner_alice@im.wechat",
+                    "options": [{"index": 1, "id": "allow_once", "label": "Approve"}],
+                    "createdAt": time.time(),
+                }
+            })
+
+            fail_once = {"fail": True}
+
+            async def flaky_kv_get(key: str) -> Optional[str]:
+                if fail_once["fail"]:
+                    raise RuntimeError("transient kv outage")
+                return self.kv_store.get(key)
+
+            async def spy_kv_set(key: str, value: Optional[str]) -> None:
+                kv_set_calls.append((key, value))
+                if value is None:
+                    self.kv_store.pop(key, None)
+                else:
+                    self.kv_store[key] = value
+
+            _, _, p3, p4, p5 = self._patch_ycp(pushed=pushed, statuses=statuses)
+            with patch.object(wx.conn, "kv_get", new=AsyncMock(side_effect=flaky_kv_get)), \
+                 patch.object(wx.conn, "kv_set", new=AsyncMock(side_effect=spy_kv_set)), p3, p4, p5:
+                with self.assertRaises(RuntimeError):
+                    await wx.state.load_from_kv()
+                self.assertFalse(wx.state.kv_loaded)
+                self.assertEqual(kv_set_calls, [])
+
+                # Outbox during KV outage raises retryable OutboxError and does NOT wipe KV
+                with self.assertRaises(OutboxError) as ob_ctx:
+                    await wx.handle_outbox({
+                        "action": "reply",
+                        "bot": {"id": "bot_yi_1", "name": "Yi Assistant"},
+                        "target": {"channelId": "owner_alice@im.wechat"},
+                        "payload": {"text": "wait for kv"},
+                    })
+                self.assertEqual(ob_ctx.exception.disposition, "retryable")
+                self.assertFalse(wx.state.kv_loaded)
+                self.assertEqual(kv_set_calls, [])
+
+                # Once KV recovers, full persisted state is loaded cleanly
+                fail_once["fail"] = False
+                await wx.state.load_from_kv()
+                self.assertTrue(wx.state.kv_loaded)
+                self.assertEqual(wx.state.get_context_token("owner_alice@im.wechat"), "ctx_saved_ok")
+                self.assertIsNotNone(wx.state.get_pending_confirmation("int_keep_1"))
+
+        asyncio.run(_run())
+
+    def test_poll_loop_does_not_advance_updates_buf_on_inbound_error(self) -> None:
+        async def _run() -> None:
+            pushed: List[Dict[str, Any]] = []
+            statuses: List[Any] = []
+            attempts = {"m_fail": 0}
+
+            async def flaky_push(**kwargs: Any) -> Dict[str, Any]:
+                if kwargs.get("event_id") == "m_fail":
+                    attempts["m_fail"] += 1
+                    if attempts["m_fail"] == 1:
+                        raise RuntimeError("transient inbox/push error")
+                pushed.append(kwargs)
+                return {"results": [{"status": "accepted"}]}
+
+            batch = {
+                "ret": 0,
+                "get_updates_buf": "cursor_after_batch",
+                "msgs": [
+                    {
+                        "msg_id": "m_ok",
+                        "from_user_id": "owner_alice@im.wechat",
+                        "message_type": 1,
+                        "context_token": "ctx_1",
+                        "item_list": [{"type": 1, "text_item": {"text": "first"}}],
+                    },
+                    {
+                        "msg_id": "m_fail",
+                        "from_user_id": "owner_alice@im.wechat",
+                        "message_type": 1,
+                        "context_token": "ctx_1",
+                        "item_list": [{"type": 1, "text_item": {"text": "second"}}],
+                    },
+                ],
+            }
+            self.srv.updates_responses = [dict(batch), dict(batch)]
+
+            p1, p2, _, p4, p5 = self._patch_ycp(pushed=pushed, statuses=statuses)
+            with p1, p2, patch.object(wx.conn, "push_event", new=AsyncMock(side_effect=flaky_push)), p4, p5:
+                stop_ev = asyncio.Event()
+                # Cycle 1 fails on m_fail -> updates_buf MUST NOT advance!
+                await wx.ilink_poll_loop(stop_event=stop_ev, max_cycles=1)
+                self.assertEqual(wx.state.updates_buf, "")
+                self.assertNotIn(wx.KV_UPDATES_BUF, self.kv_store)
+                self.assertEqual([p["event_id"] for p in pushed], ["m_ok"])
+
+                # Cycle 2 retries with same empty buf -> m_ok deduplicated, m_fail succeeds, cursor advances!
+                await wx.ilink_poll_loop(stop_event=stop_ev, max_cycles=1)
+                self.assertEqual(self.srv.updates_calls[1]["body"]["get_updates_buf"], "")
+                self.assertEqual([p["event_id"] for p in pushed], ["m_ok", "m_fail"])
+                self.assertEqual(wx.state.updates_buf, "cursor_after_batch")
+                self.assertEqual(self.kv_store[wx.KV_UPDATES_BUF], "cursor_after_batch")
+
+        asyncio.run(_run())
+
+    def test_poll_task_spawned_via_conn_and_cancelled_on_shutdown(self) -> None:
+        async def _run() -> None:
+            pushed: List[Dict[str, Any]] = []
+            statuses: List[Any] = []
+            orig_stop = wx.conn._stop
+            poll_entered = asyncio.Event()
+            poll_cancelled = False
+
+            async def slow_get_updates(buf: str, *, timeout: Optional[float] = None) -> Dict[str, Any]:
+                nonlocal poll_cancelled
+                poll_entered.set()
+                try:
+                    await asyncio.sleep(30.0)
+                    return {"ret": 0, "msgs": [], "get_updates_buf": buf}
+                except asyncio.CancelledError:
+                    poll_cancelled = True
+                    raise
+
+            p1, p2, p3, p4, p5 = self._patch_ycp(pushed=pushed, statuses=statuses)
+            try:
+                wx.conn._stop = asyncio.Event()
+                with p1, p2, p3, p4, p5, patch.object(wx.client, "get_updates", side_effect=slow_get_updates):
+                    await wx.on_ready()
+                    self.assertIsNotNone(wx._poll_task)
+                    self.assertIn(wx._poll_task, wx.conn._bg_tasks)
+                    await asyncio.wait_for(poll_entered.wait(), timeout=2.0)
+
+                    t0 = time.monotonic()
+                    wx.conn.stop()
+                    await asyncio.wait_for(wx.on_shutdown(), timeout=2.0)
+                    await asyncio.sleep(0)
+                    self.assertLess(time.monotonic() - t0, 1.5)
+                    self.assertIsNone(wx._poll_task)
+                    self.assertTrue(poll_cancelled, "poll_fut must be cancelled on stop/shutdown")
+
+                # Verify direct cancellation of ilink_poll_loop also cancels poll_fut
+                poll_entered.clear()
+                poll_cancelled = False
+                wx.conn._stop = asyncio.Event()
+                with p1, p2, p3, p4, p5, patch.object(wx.client, "get_updates", side_effect=slow_get_updates):
+                    t_direct = asyncio.create_task(wx.ilink_poll_loop(stop_event=asyncio.Event()))
+                    await asyncio.wait_for(poll_entered.wait(), timeout=2.0)
+                    t_direct.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t_direct
+                    await asyncio.sleep(0)
+                    self.assertTrue(poll_cancelled, "poll_fut must be cancelled when ilink_poll_loop is cancelled")
+
+                # Verify same-turn exception on poll_fut alongside stop_ev does NOT leak unretrieved exception
+                loop = asyncio.get_running_loop()
+                loop_errors: List[Dict[str, Any]] = []
+                prev_handler = loop.get_exception_handler()
+                loop.set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+                try:
+                    stop_ev = asyncio.Event()
+                    wx.conn._stop = asyncio.Event()
+                    fail_fut: asyncio.Future[Any] = loop.create_future()
+
+                    def fail_get_updates(_buf: str, *, timeout: Optional[float] = None) -> asyncio.Future[Any]:
+                        # Complete both stop_ev and fail_fut with an exception in the same tick after wait starts
+                        async def _trigger() -> None:
+                            await asyncio.sleep(0)
+                            stop_ev.set()
+                            fail_fut.set_exception(RuntimeError("same-turn boom"))
+
+                        loop.create_task(_trigger())
+                        return fail_fut
+
+                    with p1, p2, p3, p4, p5, patch.object(wx.client, "get_updates", new=fail_get_updates):
+                        await asyncio.wait_for(wx.ilink_poll_loop(stop_event=stop_ev), timeout=2.0)
+                    del fail_fut
+                    await asyncio.sleep(0)
+                    import gc
+                    gc.collect()
+                    self.assertEqual(loop_errors, [], f"Unexpected unretrieved Future exceptions: {loop_errors}")
+                finally:
+                    loop.set_exception_handler(prev_handler)
+            finally:
+                wx.conn._stop = orig_stop
+                wx._poll_task = None
+
+        asyncio.run(_run())
+
+    def test_http_error_closed_typing_tickets_thread_safe_and_auth_read_input_timeout(self) -> None:
+        import io
+        import urllib.error
+
+        # 1. HTTPError.close() called in _http_json_sync
+        closed = []
+
+        class _SpyHTTPError(urllib.error.HTTPError):
+            def close(self):
+                closed.append(True)
+                super().close()
+
+        err = _SpyHTTPError(
+            f"{self.srv.base_url}/ilink/bot/sendmessage",
+            500,
+            "Internal Error",
+            {},
+            io.BytesIO(b'{"errmsg":"boom"}'),
+        )
+        with patch.object(wx._NO_REDIRECT_OPENER, "open", side_effect=err):
+            with self.assertRaises(wx.ILinkHttpError):
+                wx.client._http_json_sync("POST", f"{self.srv.base_url}/ilink/bot/sendmessage", body={})
+        self.assertEqual(closed, [True])
+
+        # 2. Concurrent typing ticket access is thread-safe
+        errors: List[Exception] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                for j in range(10):
+                    t = wx.client.get_typing_ticket_sync(f"user_{idx}_{j}@im.wechat", f"ctx_{idx}")
+                    self.assertEqual(t, "ticket_mock_001")
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10.0)
+        self.assertEqual(errors, [])
+
+        # 3. run_auth need_verifycode enforces remaining deadline timeout on read_input
+        self.srv.qr_status_sequence = [{"status": "need_verifycode"}]
+        emitted: List[Dict[str, Any]] = []
+        unblock_stdin = threading.Event()
+
+        class _BlockingChannel(wx.AuthChannel):
+            def _emit(self, payload: Dict[str, Any]) -> None:
+                emitted.append(payload)
+
+            def read_input(self) -> Optional[Dict[str, Any]]:
+                unblock_stdin.wait(timeout=5.0)
+                return None
+
+        try:
+            t0 = time.monotonic()
+            rc = wx.run_auth(channel=_BlockingChannel(), total_timeout_sec=0.25, poll_timeout_sec=1.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 0)
+            self.assertLess(elapsed, 1.5)
+            event_names = [e["event"] for e in emitted]
+            self.assertIn("input_required", event_names)
+            self.assertEqual(event_names[-1], "expired")
+        finally:
+            unblock_stdin.set()
 
 
 if __name__ == "__main__":

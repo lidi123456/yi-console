@@ -495,6 +495,334 @@ class TestAll22MessageConvertersAnd10WsEvents(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_handle_outbox_maps_feishu_errors_to_typed_outbox_errors(self):
+        from yi_connector import OutboxError
+        from client import FeishuHttpError
+
+        async def _run():
+            orig_cfg = dict(feishu_main.conn.config)
+            try:
+                feishu_main.conn.config = {"appId": "cli_1", "appSecret": "sec_1"}
+
+                # Missing target -> permanent OutboxError
+                with self.assertRaises(OutboxError) as ctx_miss:
+                    await feishu_main.handle_outbox({"action": "send", "target": {}, "payload": {"text": "hi"}})
+                self.assertEqual(ctx_miss.exception.disposition, "permanent")
+
+                # 230011 / 231003 -> gone OutboxError
+                for code in (230011, 231003):
+                    with patch.object(
+                        feishu_main.feishu,
+                        "reply_message",
+                        new=AsyncMock(side_effect=FeishuApiError(code, "message withdrawn", "/reply")),
+                    ):
+                        with self.assertRaises(OutboxError) as ctx_gone:
+                            await feishu_main.handle_outbox({
+                                "action": "reply",
+                                "target": {"replyToId": "om_gone_1"},
+                                "payload": {"text": "hello"},
+                            })
+                        self.assertEqual(ctx_gone.exception.disposition, "gone")
+
+                # Permanent HTTP 400 -> permanent OutboxError
+                with patch.object(
+                    feishu_main.feishu,
+                    "send_message",
+                    new=AsyncMock(side_effect=FeishuHttpError(400, "bad request")),
+                ):
+                    with self.assertRaises(OutboxError) as ctx_400:
+                        await feishu_main.handle_outbox({
+                            "action": "send",
+                            "target": {"channelId": "oc_bad"},
+                            "payload": {"text": "hello"},
+                        })
+                    self.assertEqual(ctx_400.exception.disposition, "permanent")
+
+                # HTTP 429 with Retry-After -> retryable with retry_after_sec
+                with patch.object(
+                    feishu_main.feishu,
+                    "send_message",
+                    new=AsyncMock(side_effect=FeishuHttpError(429, "rate limit", retry_after_sec=9)),
+                ):
+                    with self.assertRaises(OutboxError) as ctx_429:
+                        await feishu_main.handle_outbox({
+                            "action": "send",
+                            "target": {"channelId": "oc_1"},
+                            "payload": {"text": "hello"},
+                        })
+                    self.assertEqual(ctx_429.exception.disposition, "retryable")
+                    self.assertEqual(ctx_429.exception.retry_after_sec, 9)
+
+                # Feishu API 230020 rate limit -> retryable with retry_after_sec
+                with patch.object(
+                    feishu_main.feishu,
+                    "send_message",
+                    new=AsyncMock(side_effect=FeishuApiError(230020, "rate limit", "/messages")),
+                ):
+                    with self.assertRaises(OutboxError) as ctx_rl:
+                        await feishu_main.handle_outbox({
+                            "action": "send",
+                            "target": {"channelId": "oc_1"},
+                            "payload": {"text": "hello"},
+                        })
+                    self.assertEqual(ctx_rl.exception.disposition, "retryable")
+                    self.assertGreaterEqual(ctx_rl.exception.retry_after_sec or 0, 1)
+            finally:
+                feishu_main.conn.config = orig_cfg
+
+        asyncio.run(_run())
+
+    def test_feishu_ws_loop_spawns_via_conn_and_shutdown_cleans_all_tasks(self):
+        async def _run():
+            orig_cfg = dict(feishu_main.conn.config)
+            orig_stop = feishu_main.conn._stop
+            ws_closed = False
+            recv_entered = asyncio.Event()
+            recv_cancelled = False
+
+            class _FakeWs:
+                async def recv_message(self):
+                    nonlocal recv_cancelled
+                    recv_entered.set()
+                    try:
+                        await asyncio.sleep(30)
+                        return None
+                    except asyncio.CancelledError:
+                        recv_cancelled = True
+                        raise
+
+                async def send_binary(self, data):
+                    return None
+
+                async def close(self):
+                    nonlocal ws_closed
+                    ws_closed = True
+
+            try:
+                feishu_main.conn._stop = asyncio.Event()
+                feishu_main.conn.config = {"appId": "cli_ws", "appSecret": "sec_ws", "domain": "https://open.feishu.cn"}
+                feishu_main.feishu.bot_open_id = "ou_bot_ws"
+                ws_connected = asyncio.Event()
+
+                async def fake_connect(url, **kwargs):
+                    ws_connected.set()
+                    return _FakeWs()
+
+                with patch.object(
+                    feishu_main.feishu,
+                    "fetch_ws_endpoint",
+                    new=AsyncMock(return_value={"URL": "wss://open.feishu.cn/ws?service_id=1", "ClientConfig": {"PingInterval": 60}}),
+                ), patch.object(feishu_main.BinaryWsClient, "connect", side_effect=fake_connect), \
+                   patch.object(feishu_main.conn, "report_status", new=AsyncMock()):
+                    await feishu_main.on_ready()
+                    self.assertIsNotNone(feishu_main._ws_loop_task)
+                    self.assertIn(feishu_main._ws_loop_task, feishu_main.conn._bg_tasks)
+                    await asyncio.wait_for(ws_connected.wait(), timeout=2.0)
+                    await asyncio.wait_for(recv_entered.wait(), timeout=2.0)
+
+                    # Also ensure auxiliary tasks get cancelled on shutdown
+                    evt_task = feishu_main._spawn_supervised(asyncio.sleep(30), "dummy_evt")
+                    feishu_main.stream_mgr.ensure_watchdog()
+                    wd_task = feishu_main.stream_mgr._watchdog_task
+                    auth_task = feishu_main.auth_mgr._spawn_bg(asyncio.sleep(30))
+
+                    # Directly cancelling _ws_loop_task (as on_shutdown does) must cancel & await recv_task!
+                    ws_task_ref = feishu_main._ws_loop_task
+                    await asyncio.wait_for(feishu_main.on_shutdown(), timeout=2.0)
+                    feishu_main.conn.stop()
+
+                    self.assertTrue(ws_closed)
+                    self.assertTrue(recv_cancelled, "recv_task must be cancelled and awaited in finally on cancellation")
+                    self.assertTrue(ws_task_ref is not None and ws_task_ref.done())
+                    self.assertTrue(evt_task.done())
+                    self.assertTrue(wd_task is None or wd_task.done())
+                    self.assertTrue(auth_task.done())
+                    self.assertEqual(len(feishu_main._event_tasks), 0)
+            finally:
+                feishu_main.conn._stop = orig_stop
+                feishu_main.conn.config = orig_cfg
+                feishu_main._ws_loop_task = None
+
+        asyncio.run(_run())
+
+    def test_finalize_propagates_230011_as_gone_and_deferred_tool_flush_runs(self):
+        from yi_connector import OutboxError
+
+        async def _run():
+            # 1. 230011 on finalize propagates OutboxError(disposition="gone")
+            client = FeishuClient(config_getter=lambda: {"appId": "cli_1", "appSecret": "sec_1", "streamingCard": True})
+            mgr = feishu_streaming.StreamingManager(client)
+
+            async def fake_api_gone(method, path, body=None, **kwargs):
+                if path == "/open-apis/cardkit/v1/cards":
+                    return {"code": 0, "data": {"card_id": "card_gone_fin"}}
+                if path.startswith("/open-apis/im/v1/messages"):
+                    return {"code": 0, "data": {"message_id": "om_gone_fin"}}
+                if path.endswith("/settings"):
+                    raise FeishuApiError(230011, "card deleted", path, {"code": 230011})
+                return {"code": 0, "data": {}}
+
+            with patch.object(client, "api", side_effect=fake_api_gone):
+                try:
+                    await mgr.handle_stream_notification({"streamId": "str_fin_gone", "phase": "start", "target": {"channelId": "oc_1"}})
+                    mgr._sessions["str_fin_gone"].started_at -= 1.0
+                    await mgr.handle_stream_notification({"streamId": "str_fin_gone", "phase": "thinking", "thinking": "x", "target": {"channelId": "oc_1"}})
+                    with self.assertRaises(OutboxError) as ctx:
+                        await mgr.finalize_outbox_reply({"payload": {"text": "Final", "meta": {"streamId": "str_fin_gone"}}})
+                    self.assertEqual(ctx.exception.disposition, "gone")
+                finally:
+                    await mgr.shutdown()
+
+            # 2. Throttled tool_panel_dirty schedules a single deferred flush timer
+            put_bodies = []
+            mgr2 = feishu_streaming.StreamingManager(client)
+
+            async def fake_api_defer(method, path, body=None, **kwargs):
+                if path == "/open-apis/cardkit/v1/cards":
+                    return {"code": 0, "data": {"card_id": "card_def_1"}}
+                if path.startswith("/open-apis/im/v1/messages"):
+                    return {"code": 0, "data": {"message_id": "om_def_1"}}
+                if method == "PUT" and path == "/open-apis/cardkit/v1/cards/card_def_1":
+                    put_bodies.append(body)
+                return {"code": 0, "data": {}}
+
+            with patch.object(client, "api", side_effect=fake_api_defer), \
+                 patch.object(feishu_streaming, "TOOL_PANEL_THROTTLE_SEC", 0.08):
+                try:
+                    target = {"channelId": "oc_1"}
+                    await mgr2.handle_stream_notification({"streamId": "str_def", "phase": "start", "target": target})
+                    mgr2._sessions["str_def"].started_at -= 1.0
+                    await mgr2.handle_stream_notification({
+                        "streamId": "str_def",
+                        "phase": "tool",
+                        "toolStep": {"id": "t1", "name": "step_one", "title": "Step One", "status": "running"},
+                        "target": target,
+                    })
+                    # Immediately emit two more tool steps inside throttle window
+                    await mgr2.handle_stream_notification({
+                        "streamId": "str_def",
+                        "phase": "tool",
+                        "toolStep": {"id": "t2", "name": "step_two", "title": "Step Two", "status": "running"},
+                        "target": target,
+                    })
+                    t_first = mgr2._sessions["str_def"].deferred_flush_task
+                    self.assertIsNotNone(t_first)
+                    await mgr2.handle_stream_notification({
+                        "streamId": "str_def",
+                        "phase": "tool",
+                        "toolStep": {"id": "t2", "name": "step_two", "title": "Step Two", "status": "done"},
+                        "target": target,
+                    })
+                    # Single deferred task reused (no duplicate timer spawned)
+                    self.assertIs(mgr2._sessions["str_def"].deferred_flush_task, t_first)
+                    self.assertEqual(len(put_bodies), 0)
+
+                    # Wait past throttle interval with NO further events -> deferred flush runs!
+                    await asyncio.sleep(0.18)
+                    self.assertEqual(len(put_bodies), 1)
+                    self.assertIn("Step Two", json.dumps(put_bodies[0]))
+                    self.assertFalse(mgr2._sessions["str_def"].tool_panel_dirty)
+                finally:
+                    await mgr2.shutdown()
+
+        asyncio.run(_run())
+
+    def test_submitted_forms_bounded_lru_and_ws_rfc6455_validation(self):
+        import struct
+
+        async def _run():
+            # FEISHU-10: _submitted_forms evicts oldest (LRU 2000), never .clear()-all
+            class _NoopConn:
+                config = {"appId": "cli_lru"}
+                bindings = []
+
+                async def push_event(self, **kwargs):
+                    return {}
+
+            cli = FeishuClient(config_getter=lambda: {"appId": "cli_lru"})
+            proc = feishu_messaging.FeishuEventProcessor(
+                cli,
+                _NoopConn(),
+                None,
+                None,
+                lambda coro, _lbl="bg": coro.close(),
+            )
+            for i in range(2001):
+                res = await proc.handle_event({
+                    "header": {"event_type": "card.action.trigger", "app_id": "cli_lru"},
+                    "event": {
+                        "operator": {"open_id": "ou_1"},
+                        "context": {"open_chat_id": "oc_1", "open_message_id": "om_1"},
+                        "action": {"value": {"yiCardKind": "ask_user_submit", "requestId": f"req_{i}"}},
+                    },
+                })
+                self.assertEqual(res["toast"]["type"], "success")
+            self.assertEqual(len(proc._submitted_forms), feishu_messaging.SUBMITTED_FORMS_MAX_ENTRIES)
+            self.assertNotIn("req_0", proc._submitted_forms)
+            self.assertIn("req_2000", proc._submitted_forms)
+            self.assertIn("req_1999", proc._submitted_forms)
+
+            # Re-submitting req_2000 is still deduplicated!
+            dup_res = await proc.handle_event({
+                "header": {"event_type": "card.action.trigger", "app_id": "cli_lru"},
+                "event": {
+                    "operator": {"open_id": "ou_1"},
+                    "context": {"open_chat_id": "oc_1", "open_message_id": "om_1"},
+                    "action": {"value": {"yiCardKind": "ask_user_submit", "requestId": "req_2000"}},
+                },
+            })
+            self.assertIn("already submitted", dup_res["toast"]["content"].lower())
+
+            # FEISHU-10: BinaryWsClient RFC 6455 continuation & control frame checks
+            class _DummyWriter:
+                def __init__(self):
+                    self.written = []
+
+                def write(self, data):
+                    self.written.append(data)
+
+                async def drain(self):
+                    return None
+
+            def _make_ws(raw_bytes: bytes):
+                reader = asyncio.StreamReader()
+                reader.feed_data(raw_bytes)
+                reader.feed_eof()
+                return feishu_ws.BinaryWsClient(reader, _DummyWriter())
+
+            # 1. Unexpected continuation frame (opcode=0x0) without initial frame
+            ws1 = _make_ws(bytes([0x80, 0x02]) + b"hi")
+            with self.assertRaises(ValueError):
+                await ws1.recv_message()
+
+            # 2. Data frame (opcode=0x2) mid-fragment
+            ws2 = _make_ws(bytes([0x02, 0x02]) + b"ab" + bytes([0x82, 0x02]) + b"cd")
+            with self.assertRaises(ValueError):
+                await ws2.recv_message()
+
+            # 3. Control frame (ping 0x9) with payload length > 125 (len=126)
+            ws3 = _make_ws(bytes([0x89, 126]) + struct.pack("!H", 126) + b"x" * 126)
+            with self.assertRaises(ValueError):
+                await ws3.recv_message()
+
+            # 4. Fragmented control frame (fin=0, ping 0x9)
+            ws4 = _make_ws(bytes([0x09, 0x01]) + b"p")
+            with self.assertRaises(ValueError):
+                await ws4.recv_message()
+
+            # 5. Valid fragmented binary message with interleaved ping control frame succeeds
+            valid_stream = (
+                bytes([0x02, 0x03]) + b"hel"
+                + bytes([0x89, 0x02]) + b"ok"
+                + bytes([0x80, 0x02]) + b"lo"
+            )
+            ws5 = _make_ws(valid_stream)
+            op, payload = await ws5.recv_message()
+            self.assertEqual(op, 0x2)
+            self.assertEqual(payload, b"hello")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

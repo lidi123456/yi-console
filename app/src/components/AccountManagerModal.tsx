@@ -66,7 +66,7 @@ function authChip(_tool: AgentId, acc: AccountProfileView, summary?: ToolAccount
   const schema = summary?.authSchema;
   if (acc.authKind === 'apiKey') {
     if (schema?.apiKeyLabelKey) {
-      return schema.apiKeyLabelKey === 'CURSOR_API_KEY' ? 'CURSOR_API_KEY' : String(tx(schema.apiKeyLabelKey as never));
+      return String(tx(schema.apiKeyLabelKey as never));
     }
     return tx('authApiKey');
   }
@@ -543,7 +543,7 @@ export function AccountManagerModal({
   };
 
   // Agents with an external terminal-only identity (e.g. non-Builder-ID Kiro workspaces) should not be overwritten by in-app device login.
-  const hasMixedTerminalFlow = !!summary?.authSchema?.loginFlows.some((f) => f.dialogKind === 'terminal');
+  const hasMixedTerminalFlow = (summary?.authSchema?.loginFlows ?? []).some((f) => f.dialogKind === 'terminal');
   const canRelogin = (acc: AccountProfileView) =>
     acc.authKind === 'oauth' &&
     canLogin &&

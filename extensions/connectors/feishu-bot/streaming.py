@@ -17,6 +17,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+from yi_connector import OutboxError
+
 from client import FeishuApiError, FeishuClient, validate_feishu_id
 
 CARDKIT_THROTTLE_SEC = 0.10
@@ -214,6 +216,7 @@ class _StreamState:
     last_flush_at: float = 0.0
     last_full_put_at: float = 0.0
     last_activity_at: float = field(default_factory=time.monotonic)
+    deferred_flush_task: Optional[asyncio.Task[Any]] = None
 
 
 class StreamingManager:
@@ -243,6 +246,60 @@ class StreamingManager:
         except RuntimeError:
             pass
 
+    @staticmethod
+    def _cancel_deferred_flush(s: _StreamState) -> None:
+        task = s.deferred_flush_task
+        s.deferred_flush_task = None
+        if task is not None and not task.done():
+            try:
+                cur = asyncio.current_task()
+            except RuntimeError:
+                cur = None
+            if task is not cur:
+                task.cancel()
+
+    def _schedule_deferred_flush(self, s: _StreamState, delay_sec: float) -> None:
+        if s.deferred_flush_task is not None and not s.deferred_flush_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _deferred() -> None:
+            try:
+                await asyncio.sleep(max(0.01, delay_sec))
+                async with s.lock:
+                    if s.deferred_flush_task is asyncio.current_task():
+                        s.deferred_flush_task = None
+                    if s.stream_id in self._closed_streams or s.state != "streaming":
+                        return
+                    if not s.tool_panel_dirty:
+                        return
+                    await self._flush_progress_locked(s, trigger="tool")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        s.deferred_flush_task = loop.create_task(_deferred())
+
+    async def shutdown(self) -> None:
+        tasks: List[asyncio.Task[Any]] = []
+        if self._watchdog_task is not None:
+            if not self._watchdog_task.done():
+                self._watchdog_task.cancel()
+                tasks.append(self._watchdog_task)
+            self._watchdog_task = None
+        for s in list(self._sessions.values()):
+            task = s.deferred_flush_task
+            s.deferred_flush_task = None
+            if task is not None and not task.done():
+                task.cancel()
+                tasks.append(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _watchdog_loop(self) -> None:
         while True:
             await asyncio.sleep(WATCHDOG_INTERVAL_SEC)
@@ -257,6 +314,7 @@ class StreamingManager:
                 if s is None:
                     continue
                 async with s.lock:
+                    self._cancel_deferred_flush(s)
                     if s.state in ("streaming", "creating") and s.card_id:
                         try:
                             await self._close_cardkit_streaming(s, status_badge="Timed out")
@@ -403,7 +461,9 @@ class StreamingManager:
             if s.mode == "cardkit" and s.card_id:
                 if s.tool_panel_dirty and show_tools:
                     # Full-card PUT is strictly throttled by TOOL_PANEL_THROTTLE_SEC (1.5s)
-                    if (now - s.last_full_put_at) >= TOOL_PANEL_THROTTLE_SEC:
+                    elapsed_put = now - s.last_full_put_at
+                    if elapsed_put >= TOOL_PANEL_THROTTLE_SEC:
+                        self._cancel_deferred_flush(s)
                         card = build_streaming_card_v2(
                             stream_id=s.stream_id,
                             bot_id=s.bot_id,
@@ -420,6 +480,7 @@ class StreamingManager:
                         s.last_full_put_at = now
                         s.last_flush_at = now
                         return
+                    self._schedule_deferred_flush(s, TOOL_PANEL_THROTTLE_SEC - elapsed_put)
                 if (now - s.last_flush_at) < CARDKIT_THROTTLE_SEC:
                     return
                 if trigger == "thinking" and s.thinking.strip():
@@ -436,8 +497,12 @@ class StreamingManager:
                     )
                     s.last_flush_at = now
             elif s.mode == "im_patch" and s.message_id:
-                if (now - s.last_flush_at) < IM_PATCH_THROTTLE_SEC:
+                elapsed_patch = now - s.last_flush_at
+                if elapsed_patch < IM_PATCH_THROTTLE_SEC:
+                    if s.tool_panel_dirty and show_tools:
+                        self._schedule_deferred_flush(s, IM_PATCH_THROTTLE_SEC - elapsed_patch)
                     return
+                self._cancel_deferred_flush(s)
                 card = build_streaming_card_v2(
                     stream_id=s.stream_id,
                     bot_id=s.bot_id,
@@ -456,6 +521,7 @@ class StreamingManager:
             if exc.code == RATE_LIMIT_CODE:
                 return  # Skip frame, preserve stream channel
             if exc.code in UNAVAILABLE_MSG_CODES:
+                self._cancel_deferred_flush(s)
                 s.state = "terminated"
                 return
             if _is_table_limit_error(exc) and s.mode == "cardkit":
@@ -508,7 +574,7 @@ class StreamingManager:
             except FeishuApiError as exc:
                 if exc.code in UNAVAILABLE_MSG_CODES:
                     s.state = "terminated"
-                    return
+                    raise
             except Exception:
                 pass
             try:
@@ -528,10 +594,17 @@ class StreamingManager:
                         show_tool_use=show_tools,
                     )
                     await self._cardkit_update_full(s, card2)
-                elif exc.code not in UNAVAILABLE_MSG_CODES:
+                else:
+                    if exc.code in UNAVAILABLE_MSG_CODES:
+                        s.state = "terminated"
                     raise
         elif s.mode == "im_patch" and s.message_id:
-            await self.feishu.update_card(s.message_id, card)
+            try:
+                await self.feishu.update_card(s.message_id, card)
+            except FeishuApiError as exc:
+                if exc.code in UNAVAILABLE_MSG_CODES:
+                    s.state = "terminated"
+                raise
 
     async def handle_stream_notification(self, params: Dict[str, Any]) -> None:
         if not self.feishu.cfg_bool("streamingCard", True):
@@ -602,6 +675,7 @@ class StreamingManager:
             if phase in ("abort", "error"):
                 reason = str(params.get("reason") or ("Error occurred" if phase == "error" else "Stopped"))
                 self._mark_closed(stream_id)
+                self._cancel_deferred_flush(s)
                 if s.state == "streaming":
                     if not s.body_text and phase == "abort" and reason == "Ignored" and s.message_id:
                         try:
@@ -634,7 +708,13 @@ class StreamingManager:
 
         async with s.lock:
             self._sessions.pop(stream_id, None)
-            if s.state in ("completed", "terminated", "creation_failed"):
+            self._cancel_deferred_flush(s)
+            if s.state == "terminated":
+                raise OutboxError(
+                    f"Feishu streaming card/message for stream {stream_id} is unavailable or deleted",
+                    disposition="gone",
+                )
+            if s.state in ("completed", "creation_failed"):
                 return None
             if s.state == "idle":
                 # Lazy card was never created -> mark completed and let caller send a single normal message!
@@ -655,6 +735,16 @@ class StreamingManager:
                 )
                 s.state = "completed"
                 return s.message_id or None
+            except FeishuApiError as exc:
+                if exc.code in UNAVAILABLE_MSG_CODES:
+                    s.state = "terminated"
+                    raise OutboxError(
+                        f"Feishu streaming card/message unavailable (code {exc.code}): {exc.msg}",
+                        disposition="gone",
+                    ) from exc
+                sys.stderr.write(f"[feishu-bot] failed to finalize streaming card {stream_id}: {exc}\n")
+                s.state = "completed"
+                return None
             except Exception as exc:
                 sys.stderr.write(f"[feishu-bot] failed to finalize streaming card {stream_id}: {exc}\n")
                 s.state = "completed"

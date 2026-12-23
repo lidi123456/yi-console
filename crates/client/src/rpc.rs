@@ -120,7 +120,6 @@ pub(crate) fn rpc_timeout_secs(method: &str) -> u64 {
         | "session.create"
         | "hello"
         | "agents.detect"
-        | "agents.custom.list"
         | "agents.custom.test"
         | "agents.models"
         | "agents.modelConfig"

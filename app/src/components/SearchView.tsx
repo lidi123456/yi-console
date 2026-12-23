@@ -15,7 +15,10 @@ interface Group {
   hostName: string;
   sessionId: string;
   title: string;
+  agent?: SearchHit['agent'];
   tool: SearchHit['tool'];
+  acpAgentId?: string | null;
+  acpAgentName?: string | null;
   cwd: string;
   hits: SearchHit[];
 }
@@ -80,7 +83,18 @@ export function SearchView({ initial }: { initial?: string }) {
         const k = `${h.config.id}::${hit.sessionId}`;
         let g = map.get(k);
         if (!g) {
-          g = { hostId: h.config.id, hostName: h.config.name, sessionId: hit.sessionId, title: hit.title, tool: hit.tool, cwd: hit.cwd, hits: [] };
+          g = {
+            hostId: h.config.id,
+            hostName: h.config.name,
+            sessionId: hit.sessionId,
+            title: hit.title,
+            agent: hit.agent,
+            tool: hit.tool,
+            acpAgentId: hit.acpAgentId,
+            acpAgentName: hit.acpAgentName,
+            cwd: hit.cwd,
+            hits: [],
+          };
           map.set(k, g);
         }
         g.hits.push(hit);
@@ -186,15 +200,21 @@ export function SearchView({ initial }: { initial?: string }) {
         const sess = (allSessions[g.hostId] ?? []).find((s) => s.id === g.sessionId);
         const hostAgentsList = hostObj?.status.hello?.agents;
         const acpAgents = hostObj?.status.hello?.acpAgents;
+        const fallbackAgent = g.agent ?? (g.acpAgentId ? `acp:${g.acpAgentId}` : g.tool);
+        const fallbackDisplay = sess ? null : resolveAgentDisplay(fallbackAgent, hostAgentsList, acpAgents);
+        const fallbackLabel = fallbackDisplay
+          ? (g.acpAgentName && fallbackDisplay.label === g.acpAgentId ? g.acpAgentName : fallbackDisplay.label)
+          : '';
         const badge = sess
           ? resolveSessionBadge(sess, hostAgentsList, acpAgents)
-          : (() => {
-              const d = resolveAgentDisplay(g.tool, hostAgentsList, acpAgents);
-              return { tool: g.tool, label: d.label, color: d.color };
-            })();
+          : {
+              tool: fallbackAgent.startsWith('acp:') ? 'acp' : fallbackAgent,
+              label: fallbackLabel,
+              color: fallbackDisplay!.color,
+            };
         const toolLabel = sess
           ? sessionToolLabel(sess, acpAgents, hostAgentsList)
-          : resolveAgentDisplay(g.tool, hostAgentsList, acpAgents).label;
+          : fallbackLabel;
         return (
         <div key={g.hostId + g.sessionId} className="card search-group">
           <button className="search-session" onClick={() => navigate({ kind: 'session', hostId: g.hostId, sessionId: g.sessionId })}>

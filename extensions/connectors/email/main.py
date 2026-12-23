@@ -31,6 +31,7 @@ import email.message
 import email.utils
 import hashlib
 import imaplib
+import io
 import ipaddress
 import json
 import mimetypes
@@ -2516,6 +2517,14 @@ def imap_idle_wait(
                 raise ConnectionError("IMAP server sent BYE before IDLE started")
 
         # Now idling: watch socket cleanly without poisoning SocketIO with socket timeouts.
+        # Probe 1 byte non-blockingly on unbuffered sockets before calling blocking readline()
+        # so TLS 1.3 post-handshake frames (e.g. NewSessionTicket) continue the select loop
+        # cleanly instead of stalling 20s and tearing down IDLE.
+        can_nonblock_probe = (
+            isinstance(getattr(imap, "file", None), io.RawIOBase)
+            and callable(getattr(sock, "recv", None))
+            and callable(getattr(sock, "setblocking", None))
+        )
         deadline = time.monotonic() + max(1.0, float(renew_sec))
         while (
             not stop_event.is_set()
@@ -2532,9 +2541,40 @@ def imap_idle_wait(
                 readable, _, _ = select.select([sock], [], [], wait_slice)
                 if not readable:
                     continue
-            line = imap.readline()
-            if not line:
-                raise ConnectionError("IMAP IDLE connection closed by server")
+            first_byte = b""
+            if can_nonblock_probe:
+                try:
+                    sock.setblocking(False)
+                    first_byte = sock.recv(1)
+                except ssl.SSLWantWriteError:
+                    with contextlib.suppress(Exception):
+                        select.select([], [sock], [], min(0.05, max(0.01, remaining)))
+                    continue
+                except (ssl.SSLWantReadError, BlockingIOError):
+                    continue
+                finally:
+                    with contextlib.suppress(Exception):
+                        sock.settimeout(DEFAULT_IO_TIMEOUT_SEC)
+                if not first_byte:
+                    raise ConnectionError("IMAP IDLE connection closed by server")
+            if first_byte == b"\n":
+                line = first_byte
+            else:
+                try:
+                    rest = imap.readline()
+                except ssl.SSLWantWriteError:
+                    if first_byte:
+                        raise
+                    with contextlib.suppress(Exception):
+                        select.select([], [sock], [], min(0.05, max(0.01, remaining)))
+                    continue
+                except (ssl.SSLWantReadError, BlockingIOError):
+                    if first_byte:
+                        raise
+                    continue
+                if not rest:
+                    raise ConnectionError("IMAP IDLE connection closed by server")
+                line = first_byte + rest
             upper_line = line.upper()
             if b" EXISTS" in upper_line or b" RECENT" in upper_line:
                 saw_activity = True
@@ -2802,85 +2842,86 @@ class ImapPoller:
             cur_last_uid = saved_last_uid
             dirty = False
 
-            for uid, raw_bytes in messages:
-                parsed = parse_email_message(
-                    raw_bytes,
-                    uid=uid,
-                    uidvalidity=uv,
-                    folder=folder,
-                    default_folder=cfg.folder,
-                    max_body_chars=cfg.max_body_chars,
-                )
-
-                # Self-loop protection:
-                # 1) Message-ID matches our recently sent LRU -> skip.
-                # 2) Sender is our own address AND carries X-Yi-Console-Bot header -> skip.
-                # 3) Owner emailing themselves from a normal mail client (no X-Yi-Console-Bot) -> allowed & addressed=True!
-                is_self_sender = bool(parsed.from_addr) and (parsed.from_addr.lower() == cfg.email_address.lower())
-                skip_self_loop = self._store.has_sent_message_id(parsed.message_id) or (
-                    is_self_sender and parsed.is_bot_message
-                )
-
-                if not skip_self_loop:
-                    to_lower = {a.lower() for a in parsed.to_addrs}
-                    addressed = is_self_sender or (cfg.email_address.lower() in to_lower)
-                    channel_id = parsed.reply_to_addr or parsed.from_addr or cfg.email_address
-                    channel_name = (parsed.subject or "(No Subject)")[:200]
-
-                    self._store.record_thread(
-                        thread_id=parsed.thread_id,
-                        root_id=parsed.root_id,
-                        message_id=parsed.message_id,
-                        references=parsed.references,
-                        subject=parsed.subject,
-                        reply_to=channel_id,
-                        sender=parsed.from_addr,
+            try:
+                for uid, raw_bytes in messages:
+                    parsed = parse_email_message(
+                        raw_bytes,
                         uid=uid,
+                        uidvalidity=uv,
                         folder=folder,
+                        default_folder=cfg.folder,
+                        max_body_chars=cfg.max_body_chars,
                     )
 
-                    await self._conn.push_event(
-                        event_id=parsed.event_id,
-                        event_type="email.received",
-                        thread_id=parsed.thread_id,
-                        channel_id=channel_id,
-                        channel_type="email",
-                        channel_name=channel_name,
-                        reply_to_id=parsed.in_reply_to,
-                        is_thread_scoped=True,
-                        sender_id=parsed.from_addr or "unknown",
-                        sender_name=parsed.from_name or parsed.from_addr or "unknown",
-                        sender_role="user",
-                        addressed=addressed,
-                        priority=parsed.priority,
-                        text=parsed.formatted_text,
-                        attachments=parsed.attachments,
-                        occurred_at=parsed.occurred_at_ms,
-                        meta={
-                            "uid": uid,
-                            "uidvalidity": uv,
-                            "folder": folder,
-                            "messageId": parsed.message_id,
-                            "inReplyTo": parsed.in_reply_to,
-                            "references": parsed.references,
-                            "subject": parsed.subject,
-                            "from": parsed.from_addr,
-                            "replyTo": parsed.reply_to_addr,
-                            "to": parsed.to_addrs,
-                            "cc": parsed.cc_addrs,
-                            "date": parsed.raw_date,
-                        },
+                    # Self-loop protection:
+                    # 1) Message-ID matches our recently sent LRU -> skip.
+                    # 2) Sender is our own address AND carries X-Yi-Console-Bot header -> skip.
+                    # 3) Owner emailing themselves from a normal mail client (no X-Yi-Console-Bot) -> allowed & addressed=True!
+                    is_self_sender = bool(parsed.from_addr) and (parsed.from_addr.lower() == cfg.email_address.lower())
+                    skip_self_loop = self._store.has_sent_message_id(parsed.message_id) or (
+                        is_self_sender and parsed.is_bot_message
                     )
-                    if cfg.mark_seen:
-                        await asyncio.to_thread(imap_mark_seen, imap, uid)
 
-                if uid > cur_last_uid:
-                    cur_last_uid = uid
-                    dirty = True
+                    if not skip_self_loop:
+                        to_lower = {a.lower() for a in parsed.to_addrs}
+                        addressed = is_self_sender or (cfg.email_address.lower() in to_lower)
+                        channel_id = parsed.reply_to_addr or parsed.from_addr or cfg.email_address
+                        channel_name = (parsed.subject or "(No Subject)")[:200]
 
-            if dirty:
-                self._store.set_imap_cursor(folder, uv, cur_last_uid, is_primary=is_primary)
-                await self._store.save(self._conn)
+                        self._store.record_thread(
+                            thread_id=parsed.thread_id,
+                            root_id=parsed.root_id,
+                            message_id=parsed.message_id,
+                            references=parsed.references,
+                            subject=parsed.subject,
+                            reply_to=channel_id,
+                            sender=parsed.from_addr,
+                            uid=uid,
+                            folder=folder,
+                        )
+
+                        await self._conn.push_event(
+                            event_id=parsed.event_id,
+                            event_type="email.received",
+                            thread_id=parsed.thread_id,
+                            channel_id=channel_id,
+                            channel_type="email",
+                            channel_name=channel_name,
+                            reply_to_id=parsed.in_reply_to,
+                            is_thread_scoped=True,
+                            sender_id=parsed.from_addr or "unknown",
+                            sender_name=parsed.from_name or parsed.from_addr or "unknown",
+                            sender_role="user",
+                            addressed=addressed,
+                            priority=parsed.priority,
+                            text=parsed.formatted_text,
+                            attachments=parsed.attachments,
+                            occurred_at=parsed.occurred_at_ms,
+                            meta={
+                                "uid": uid,
+                                "uidvalidity": uv,
+                                "folder": folder,
+                                "messageId": parsed.message_id,
+                                "inReplyTo": parsed.in_reply_to,
+                                "references": parsed.references,
+                                "subject": parsed.subject,
+                                "from": parsed.from_addr,
+                                "replyTo": parsed.reply_to_addr,
+                                "to": parsed.to_addrs,
+                                "cc": parsed.cc_addrs,
+                                "date": parsed.raw_date,
+                            },
+                        )
+                        if cfg.mark_seen:
+                            await asyncio.to_thread(imap_mark_seen, imap, uid)
+
+                    if uid > cur_last_uid:
+                        cur_last_uid = uid
+                        dirty = True
+            finally:
+                if dirty:
+                    self._store.set_imap_cursor(folder, uv, cur_last_uid, is_primary=is_primary)
+                    await self._store.save(self._conn)
             if res.get("has_more"):
                 any_has_more = True
 
@@ -3240,91 +3281,92 @@ class EwsPoller:
         fetched_ids = set()
         dirty = False
 
-        for msg in messages:
-            fetched_ids.add(msg.item_id)
-            is_self_sender = bool(msg.from_addr) and (msg.from_addr.lower() == cfg.email_address.lower())
-            skip_self_loop = (
-                self._store.has_sent_message_id(msg.message_id)
-                or self._store.has_sent_message_id(msg.bot_msg_id)
-                or (is_self_sender and msg.is_bot_message)
-            )
-            if not skip_self_loop:
-                to_lower = {a.lower() for a in msg.to_addrs}
-                addressed = is_self_sender or (cfg.email_address.lower() in to_lower)
-                channel_id = msg.reply_to_addr or msg.from_addr or cfg.email_address
-                channel_name = (msg.subject or "(No Subject)")[:200]
-
-                self._store.record_thread(
-                    thread_id=msg.thread_id,
-                    root_id=msg.root_id,
-                    message_id=msg.message_id,
-                    references=msg.references,
-                    subject=msg.subject,
-                    reply_to=channel_id,
-                    sender=msg.from_addr,
-                    ews_item_id=msg.item_id,
-                    conversation_id=msg.conversation_id,
-                    folder=folder,
+        try:
+            for msg in messages:
+                fetched_ids.add(msg.item_id)
+                is_self_sender = bool(msg.from_addr) and (msg.from_addr.lower() == cfg.email_address.lower())
+                skip_self_loop = (
+                    self._store.has_sent_message_id(msg.message_id)
+                    or self._store.has_sent_message_id(msg.bot_msg_id)
+                    or (is_self_sender and msg.is_bot_message)
                 )
+                if not skip_self_loop:
+                    to_lower = {a.lower() for a in msg.to_addrs}
+                    addressed = is_self_sender or (cfg.email_address.lower() in to_lower)
+                    channel_id = msg.reply_to_addr or msg.from_addr or cfg.email_address
+                    channel_name = (msg.subject or "(No Subject)")[:200]
 
-                await self._conn.push_event(
-                    event_id=msg.event_id,
-                    event_type="email.received",
-                    thread_id=msg.thread_id,
-                    channel_id=channel_id,
-                    channel_type="email",
-                    channel_name=channel_name,
-                    reply_to_id=msg.in_reply_to or None,
-                    is_thread_scoped=True,
-                    sender_id=msg.from_addr or "unknown",
-                    sender_name=msg.from_name or msg.from_addr or "unknown",
-                    sender_role="user",
-                    addressed=addressed,
-                    priority=msg.priority,
-                    text=msg.formatted_text,
-                    attachments=msg.attachments,
-                    occurred_at=msg.occurred_at_ms,
-                    meta={
-                        "itemId": msg.item_id,
-                        "protocol": "ews",
-                        "folder": folder,
-                        "conversationId": msg.conversation_id,
-                        "messageId": msg.message_id,
-                        "inReplyTo": msg.in_reply_to,
-                        "references": msg.references,
-                        "subject": msg.subject,
-                        "from": msg.from_addr,
-                        "replyTo": msg.reply_to_addr,
-                        "to": msg.to_addrs,
-                        "cc": msg.cc_addrs,
-                        "date": msg.raw_date,
-                    },
-                )
-                if cfg.mark_seen and not msg.is_read:
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(client.mark_read, msg.item_id, msg.change_key, timeout=10.0)
+                    self._store.record_thread(
+                        thread_id=msg.thread_id,
+                        root_id=msg.root_id,
+                        message_id=msg.message_id,
+                        references=msg.references,
+                        subject=msg.subject,
+                        reply_to=channel_id,
+                        sender=msg.from_addr,
+                        ews_item_id=msg.item_id,
+                        conversation_id=msg.conversation_id,
+                        folder=folder,
+                    )
 
-            self._store.record_ews_seen(msg.item_id)
-            msg_dt = parse_ews_datetime(msg.raw_date)
-            if msg_dt is not None and (cur_wm_dt is None or msg_dt > cur_wm_dt):
-                cur_wm_dt = msg_dt
-                cur_wm_iso = format_ews_datetime(msg_dt)
-            dirty = True
+                    await self._conn.push_event(
+                        event_id=msg.event_id,
+                        event_type="email.received",
+                        thread_id=msg.thread_id,
+                        channel_id=channel_id,
+                        channel_type="email",
+                        channel_name=channel_name,
+                        reply_to_id=msg.in_reply_to or None,
+                        is_thread_scoped=True,
+                        sender_id=msg.from_addr or "unknown",
+                        sender_name=msg.from_name or msg.from_addr or "unknown",
+                        sender_role="user",
+                        addressed=addressed,
+                        priority=msg.priority,
+                        text=msg.formatted_text,
+                        attachments=msg.attachments,
+                        occurred_at=msg.occurred_at_ms,
+                        meta={
+                            "itemId": msg.item_id,
+                            "protocol": "ews",
+                            "folder": folder,
+                            "conversationId": msg.conversation_id,
+                            "messageId": msg.message_id,
+                            "inReplyTo": msg.in_reply_to,
+                            "references": msg.references,
+                            "subject": msg.subject,
+                            "from": msg.from_addr,
+                            "replyTo": msg.reply_to_addr,
+                            "to": msg.to_addrs,
+                            "cc": msg.cc_addrs,
+                            "date": msg.raw_date,
+                        },
+                    )
+                    if cfg.mark_seen and not msg.is_read:
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(client.mark_read, msg.item_id, msg.change_key, timeout=10.0)
 
-        # Mark any skipped/non-message candidates as seen so we never loop over them.
-        for cand in unseen_candidates:
-            cid = cand["id"]
-            if cid not in fetched_ids:
-                self._store.record_ews_seen(cid)
-                cdt = parse_ews_datetime(cand.get("receivedAt", ""))
-                if cdt is not None and (cur_wm_dt is None or cdt > cur_wm_dt):
-                    cur_wm_dt = cdt
-                    cur_wm_iso = format_ews_datetime(cdt)
+                self._store.record_ews_seen(msg.item_id)
+                msg_dt = parse_ews_datetime(msg.raw_date)
+                if msg_dt is not None and (cur_wm_dt is None or msg_dt > cur_wm_dt):
+                    cur_wm_dt = msg_dt
+                    cur_wm_iso = format_ews_datetime(msg_dt)
                 dirty = True
 
-        if dirty:
-            self._store.set_ews_cursor(folder, cur_wm_iso, is_primary=is_primary)
-            await self._store.save(self._conn)
+            # Mark any skipped/non-message candidates as seen so we never loop over them.
+            for cand in unseen_candidates:
+                cid = cand["id"]
+                if cid not in fetched_ids:
+                    self._store.record_ews_seen(cid)
+                    cdt = parse_ews_datetime(cand.get("receivedAt", ""))
+                    if cdt is not None and (cur_wm_dt is None or cdt > cur_wm_dt):
+                        cur_wm_dt = cdt
+                        cur_wm_iso = format_ews_datetime(cdt)
+                    dirty = True
+        finally:
+            if dirty:
+                self._store.set_ews_cursor(folder, cur_wm_iso, is_primary=is_primary)
+                await self._store.save(self._conn)
         return bool(has_more)
 
     async def sync_once_with_client(self, client: EwsClient, cfg: EmailConfig) -> bool:
@@ -3455,7 +3497,9 @@ class EwsPoller:
                     last_status_folders = None
                     self._catalog_cache = None
                     client.invalidate_folder_cache()
-                    consecutive_net_errors += 1
+                    is_rate_limited = isinstance(exc, EwsError) and exc.code == "HTTP_429"
+                    if not is_rate_limited:
+                        consecutive_net_errors += 1
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(client.close)
                     with contextlib.suppress(Exception):
@@ -3464,11 +3508,14 @@ class EwsPoller:
                         return "rediscover"
                     if self._stop_event.is_set():
                         break
+                    sleep_sec = backoff
+                    if isinstance(exc, EwsError) and exc.retry_after_sec is not None:
+                        sleep_sec = max(backoff, min(float(exc.retry_after_sec), 300.0))
                     wait_res = await _wait_stop_or_wake(
                         self._async_stop,
                         self._async_wake,
                         self._stop_event,
-                        backoff,
+                        sleep_sec,
                     )
                     if wait_res == "stop":
                         break
@@ -4060,7 +4107,10 @@ class MailRuntimePoller:
             return self._task
         self._stop_event.clear()
         self._async_stop = asyncio.Event()
-        self._task = asyncio.create_task(self.run_loop())
+        if hasattr(self._conn, "_spawn_task"):
+            self._task = self._conn._spawn_task(self.run_loop())
+        else:
+            self._task = asyncio.create_task(self.run_loop())
         return self._task
 
     async def _wait_until_stopped(self) -> None:
@@ -4395,6 +4445,7 @@ async def send_email_outbound(
         raise OutboxError(
             f"Exchange EWS delivery failed: {safe_msg}",
             disposition="permanent" if ews_exc.permanent else "retryable",
+            retry_after_sec=ews_exc.retry_after_sec,
         ) from None
     except smtplib.SMTPAuthenticationError as smtp_auth:
         state_store.remove_sent_message_id(msg_id)
@@ -4413,17 +4464,41 @@ async def send_email_outbound(
     if thread_id:
         existing_thread = state_store.get_thread(thread_id)
         existing_folder = str((existing_thread or {}).get("folder") or "").strip()
-        state_store.record_thread(
-            thread_id=thread_id,
-            root_id=root_id or (clean_refs[0] if clean_refs else msg_id),
-            message_id=msg_id,
-            references=clean_refs,
-            subject=clean_subject,
-            reply_to=clean_to[0],
-            folder="" if existing_folder else cfg.folder,
-        )
+        if is_ews:
+            # Exchange generates the real RFC 5322 InternetMessageId server-side;
+            # keep `msg_id` strictly in `sent_ids` for self-loop detection so
+            # follow-up EWS replies thread against the real inbound Message-ID.
+            state_store.record_thread(
+                thread_id=thread_id,
+                root_id=root_id or (clean_refs[0] if clean_refs else ""),
+                message_id="",
+                references=clean_refs,
+                subject=clean_subject,
+                reply_to=clean_to[0],
+                folder="" if existing_folder else cfg.folder,
+            )
+        else:
+            state_store.record_thread(
+                thread_id=thread_id,
+                root_id=root_id or (clean_refs[0] if clean_refs else msg_id),
+                message_id=msg_id,
+                references=clean_refs,
+                subject=clean_subject,
+                reply_to=clean_to[0],
+                folder="" if existing_folder else cfg.folder,
+            )
     await state_store.save(conn)
     return msg_id
+
+
+def _has_meta_recipients(raw: Any) -> bool:
+    if raw is None:
+        return False
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    if isinstance(raw, (list, tuple)):
+        return any(str(item).strip() for item in raw if item is not None)
+    return bool(str(raw).strip())
 
 
 def _ensure_re_subject(subject: str) -> str:
@@ -4531,7 +4606,7 @@ async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
 
     if action == "reply":
         try:
-            if raw_meta_to is not None and str(raw_meta_to).strip():
+            if _has_meta_recipients(raw_meta_to):
                 to_addrs = parse_recipient_list(raw_meta_to, "to", required=True)
             elif raw_channel_id:
                 to_addrs = parse_recipient_list(raw_channel_id, "channelId", required=True)
@@ -4593,7 +4668,7 @@ async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
 
     # action in ("send", "notify", "confirm")
     try:
-        if raw_meta_to is not None and str(raw_meta_to).strip():
+        if _has_meta_recipients(raw_meta_to):
             to_addrs = parse_recipient_list(raw_meta_to, "to", required=True)
         elif raw_channel_id:
             if action == "send" or "@" in raw_channel_id or "<" in raw_channel_id or "," in raw_channel_id:
@@ -5717,6 +5792,16 @@ async def tool_send_email(inp: Dict[str, Any]) -> Dict[str, Any]:
 @conn.on_ready
 async def on_ready() -> None:
     poller.start()
+
+
+@conn.on_shutdown
+async def on_shutdown() -> None:
+    poller.stop()
+    task = poller._task
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(task, timeout=2.0)
 
 
 def _compute_check_config_imap_timeout(has_smtp: bool) -> float:

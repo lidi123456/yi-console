@@ -900,13 +900,42 @@ class GitLabRawResponse:
     headers: Dict[str, str]
     total_bytes: int
     hit_download_cap: bool = False
+    range_start: int = 0
 
 
-def _slice_utf8_tail(raw: bytes, max_bytes: int, *, end_clipped: bool = False) -> Tuple[str, int, bool]:
+_CONTENT_RANGE_RE = re.compile(
+    r"\Abytes\s+(?:(\d+)-(\d+)|\*)/(\d+|\*)\Z",
+    re.IGNORECASE,
+)
+
+
+def _parse_content_range(header_val: Optional[str]) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """Parse HTTP Content-Range into (start, end, total), using None for unknown/wildcard parts."""
+    raw = str(header_val or "").strip()
+    if not raw:
+        return None, None, None
+    m = _CONTENT_RANGE_RE.match(raw)
+    if not m:
+        return None, None, None
+    s_str, e_str, t_str = m.groups()
+    start = int(s_str) if s_str is not None else None
+    end = int(e_str) if e_str is not None else None
+    total = int(t_str) if t_str != "*" else None
+    return start, end, total
+
+
+def _slice_utf8_tail(
+    raw: bytes,
+    max_bytes: int,
+    *,
+    head_clipped: bool = False,
+    end_clipped: bool = False,
+) -> Tuple[str, int, bool]:
     """Slice at most `max_bytes` from the tail of `raw` without splitting UTF-8 code points."""
-    truncated = end_clipped or (len(raw) > max_bytes)
-    tail = raw[-max_bytes:] if len(raw) > max_bytes else raw
-    if len(raw) > max_bytes and tail:
+    sliced_head = len(raw) > max_bytes
+    truncated = head_clipped or end_clipped or sliced_head
+    tail = raw[-max_bytes:] if sliced_head else raw
+    if (sliced_head or head_clipped) and tail:
         start = 0
         n = len(tail)
         while start < n and (tail[start] & 0xC0) == 0x80:
@@ -1192,13 +1221,21 @@ class GitLabClient:
                     chunks.append(chunk)
                     downloaded += len(chunk)
                 raw = b"".join(chunks)
+                range_start = 0
                 total_bytes = max(downloaded, cl_int) if cl_int is not None else downloaded
+                if resp.status == 206:
+                    cr_start, _cr_end, cr_total = _parse_content_range(resp_headers.get("content-range"))
+                    if cr_start is not None:
+                        range_start = cr_start
+                    if cr_total is not None:
+                        total_bytes = max(downloaded, cr_total)
                 return GitLabRawResponse(
                     status=resp.status,
                     data=raw,
                     headers=resp_headers,
                     total_bytes=total_bytes,
                     hit_download_cap=hit_cap,
+                    range_start=range_start,
                 )
         except urllib.error.HTTPError as exc:
             try:
@@ -1564,13 +1601,15 @@ class GitLabPoller:
         raw_secrets = _raw_secrets_from_cfg(self.client._config_override)
         try:
             raw = await self.connector.kv_get(KV_STATE_KEY)
-            self.state = PollState.from_json(raw)
         except Exception as exc:
             sys.stderr.write(
                 f"[gitlab] warning: failed to load kv state: {redact_sensitive(str(exc), raw_secrets)}\n"
             )
             sys.stderr.flush()
-            self.state = PollState()
+            # Do NOT mark _state_loaded=True or reset self.state on transient KV errors,
+            # otherwise subsequent saves would clobber persisted cursors and ETags.
+            raise
+        self.state = PollState.from_json(raw)
         self._state_loaded = True
 
     async def load_watch_rules(
@@ -1685,11 +1724,13 @@ class GitLabPoller:
         if self.self_user_id is None and not self.self_username:
             await self.load_identity()
 
-        rules, _source = self.effective_watch_rules(cfg)
-        # Only prune inactive cursors when watch rules were successfully loaded; otherwise a transient
-        # KV failure on startup would prematurely erase persisted dynamic-project cursors.
-        if self._watch_rules_loaded:
-            self._prune_inactive_cursors(rules)
+        async with _get_watch_rules_lock():
+            rules, _source = self.effective_watch_rules(cfg)
+            watch_rules_loaded = self._watch_rules_loaded
+            # Only prune inactive cursors when watch rules were successfully loaded; otherwise a transient
+            # KV failure on startup would prematurely erase persisted dynamic-project cursors.
+            if watch_rules_loaded:
+                self._prune_inactive_cursors(rules)
 
         stats = {
             "todosEmitted": 0,
@@ -3235,13 +3276,51 @@ async def tool_get_job_trace(inp: Dict[str, Any]) -> Dict[str, Any]:
         max_bytes = max(MIN_JOB_TRACE_MAX_BYTES, min(MAX_JOB_TRACE_MAX_BYTES, raw_max_bytes))
 
     cfg = gitlab.load_config()
-    raw_resp = await gitlab.get_raw(
-        f"/projects/{proj_enc}/jobs/{job_id}/trace",
-        max_download_bytes=MAX_JOB_TRACE_DOWNLOAD_BYTES,
-    )
+    trace_path = f"/projects/{proj_enc}/jobs/{job_id}/trace"
+    range_bytes = max(1024, min(MAX_JOB_TRACE_DOWNLOAD_BYTES, max(max_bytes + 4096, 65536)))
+    raw_resp: Optional[GitLabRawResponse] = None
+    try:
+        raw_resp = await gitlab.get_raw(
+            trace_path,
+            extra_headers={"Range": f"bytes=-{range_bytes}"},
+            max_download_bytes=MAX_JOB_TRACE_DOWNLOAD_BYTES,
+        )
+    except GitLabHttpError as exc:
+        if exc.status_code != 416:
+            raise
+        _cr_start, _cr_end, cr_total = _parse_content_range(exc.headers.get("content-range"))
+        if cr_total == 0:
+            raw_resp = GitLabRawResponse(
+                status=200,
+                data=b"",
+                headers=exc.headers,
+                total_bytes=0,
+                hit_download_cap=False,
+                range_start=0,
+            )
+        elif cr_total is not None and cr_total > 0:
+            start_off = max(0, cr_total - range_bytes)
+            try:
+                raw_resp = await gitlab.get_raw(
+                    trace_path,
+                    extra_headers={"Range": f"bytes={start_off}-{cr_total - 1}"},
+                    max_download_bytes=MAX_JOB_TRACE_DOWNLOAD_BYTES,
+                )
+            except GitLabHttpError as exc2:
+                if exc2.status_code != 416:
+                    raise
+                raw_resp = None
+        if raw_resp is None:
+            raw_resp = await gitlab.get_raw(
+                trace_path,
+                max_download_bytes=MAX_JOB_TRACE_DOWNLOAD_BYTES,
+            )
+
+    head_clipped = raw_resp.status == 206 and raw_resp.range_start > 0
     text, _tail_bytes, truncated = _slice_utf8_tail(
         raw_resp.data,
         max_bytes,
+        head_clipped=head_clipped,
         end_clipped=raw_resp.hit_download_cap,
     )
     safe_trace = redact_sensitive(text, cfg.secrets())

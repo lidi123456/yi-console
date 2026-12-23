@@ -21,11 +21,13 @@ import hashlib
 import ipaddress
 import json
 import os
+import queue
 import re
 import secrets
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -268,27 +270,53 @@ def validate_ilink_base_url(url: str, *, allow_loopback_http: bool = True) -> st
     return f"{scheme}://{host_fmt}" + (f":{port}" if port is not None else "")
 
 
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_NAT64_NETS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
+
+
+def _is_restricted_ip(ip: Any) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_restricted_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None or ip.teredo is not None:
+            return True
+        if any(ip in net for net in _NAT64_NETS):
+            return True
+    elif isinstance(ip, ipaddress.IPv4Address):
+        if ip in _CGNAT_NET:
+            return True
+    return bool(
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_unspecified
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+    )
+
+
 def is_restricted_redirect_host(host: str) -> bool:
-    """Return True if host is loopback, unspecified, link-local, or localhost (including IPv6/mapped forms)."""
+    """Return True if host is localhost or a non-public IP (loopback, RFC 1918 private, CGNAT, link-local, etc.)."""
     raw = str(host or "").strip().lower()
     if raw.startswith("[") and raw.endswith("]"):
         raw = raw[1:-1]
     if "%" in raw:
-        raw = raw.split("%", 1)[0]
+        return True
     stripped_dot = raw.rstrip(".")
     if not stripped_dot or stripped_dot == "localhost" or stripped_dot.endswith(".localhost"):
         return True
     try:
         ip = ipaddress.ip_address(stripped_dot)
     except ValueError:
-        return False
-    if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
-        return True
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        mapped = ip.ipv4_mapped
-        if mapped.is_loopback or mapped.is_unspecified or mapped.is_link_local:
-            return True
-    return False
+        try:
+            ip = ipaddress.IPv4Address(socket.inet_aton(stripped_dot))
+        except OSError:
+            return False
+    return _is_restricted_ip(ip)
 
 
 def resolve_redirect_base_url(raw_host: str, *, allow_loopback_http: bool = False) -> str:
@@ -461,9 +489,11 @@ class ILinkClient:
 
     def __init__(self) -> None:
         self._typing_tickets: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._typing_tickets_lock = threading.Lock()
 
     def clear_typing_tickets(self) -> None:
-        self._typing_tickets.clear()
+        with self._typing_tickets_lock:
+            self._typing_tickets.clear()
 
     @property
     def bot_token(self) -> str:
@@ -573,21 +603,25 @@ class ILinkClient:
                     raise ILinkHttpError(502, "WeChat iLink returned a non-object JSON response")
                 return parsed
         except urllib.error.HTTPError as exc:
-            err_body = ""
             try:
-                if exc.fp is not None:
-                    err_body = exc.read(4096).decode("utf-8", errors="replace")
-            except Exception:
                 err_body = ""
-            safe_body = redact_sensitive_text(err_body.strip()[:300], secrets_list)
-            retry_after = _parse_retry_after(exc.headers)
-            if exc.code in (401, 403):
-                raise ILinkSessionExpiredError(
-                    f"WeChat authentication rejected (HTTP {exc.code}); please re-scan QR code in Connector settings.",
-                    errcode=ILINK_SESSION_EXPIRED_ERRCODE,
-                ) from exc
-            detail = f"WeChat iLink HTTP {exc.code}: {safe_body or redact_sensitive_text(str(exc.reason or ''), secrets_list)}"
-            raise ILinkHttpError(exc.code, detail, retry_after_sec=retry_after, body=safe_body) from exc
+                try:
+                    if exc.fp is not None:
+                        err_body = exc.read(4096).decode("utf-8", errors="replace")
+                except Exception:
+                    err_body = ""
+                safe_body = redact_sensitive_text(err_body.strip()[:300], secrets_list)
+                retry_after = _parse_retry_after(exc.headers)
+                if exc.code in (401, 403):
+                    raise ILinkSessionExpiredError(
+                        f"WeChat authentication rejected (HTTP {exc.code}); please re-scan QR code in Connector settings.",
+                        errcode=ILINK_SESSION_EXPIRED_ERRCODE,
+                    ) from exc
+                detail = f"WeChat iLink HTTP {exc.code}: {safe_body or redact_sensitive_text(str(exc.reason or ''), secrets_list)}"
+                raise ILinkHttpError(exc.code, detail, retry_after_sec=retry_after, body=safe_body) from exc
+            finally:
+                with contextlib.suppress(Exception):
+                    exc.close()
 
     @staticmethod
     def _check_api_error(resp: Dict[str, Any]) -> None:
@@ -692,11 +726,12 @@ class ILinkClient:
 
     def get_typing_ticket_sync(self, to_user_id: str, context_token: str) -> Optional[str]:
         now = time.monotonic()
-        cached = self._typing_tickets.get(to_user_id)
-        if cached and now < float(cached.get("expires_at") or 0):
-            self._typing_tickets.move_to_end(to_user_id)
-            ticket = str(cached.get("ticket") or "").strip()
-            return ticket or None
+        with self._typing_tickets_lock:
+            cached = self._typing_tickets.get(to_user_id)
+            if cached and now < float(cached.get("expires_at") or 0):
+                self._typing_tickets.move_to_end(to_user_id)
+                ticket = str(cached.get("ticket") or "").strip()
+                return ticket or None
 
         burl = self.base_url
         tok = self.bot_token
@@ -718,13 +753,14 @@ class ILinkClient:
         ticket = str(resp.get("typing_ticket") or "").strip()
         if not ticket:
             return None
-        self._typing_tickets.pop(to_user_id, None)
-        self._typing_tickets[to_user_id] = {
-            "ticket": ticket,
-            "expires_at": now + TYPING_TICKET_TTL_SEC,
-        }
-        while len(self._typing_tickets) > MAX_CONTEXT_TOKENS:
-            self._typing_tickets.popitem(last=False)
+        with self._typing_tickets_lock:
+            self._typing_tickets.pop(to_user_id, None)
+            self._typing_tickets[to_user_id] = {
+                "ticket": ticket,
+                "expires_at": time.monotonic() + TYPING_TICKET_TTL_SEC,
+            }
+            while len(self._typing_tickets) > MAX_CONTEXT_TOKENS:
+                self._typing_tickets.popitem(last=False)
         return ticket
 
     def send_typing_sync(self, to_user_id: str, context_token: str) -> None:
@@ -874,70 +910,70 @@ class WeChatState:
         async with self._get_load_lock():
             if self.kv_loaded:
                 return
-            try:
-                buf = await conn.kv_get(KV_UPDATES_BUF)
-                if isinstance(buf, str) and buf and not self.updates_buf:
-                    self.updates_buf = buf
-            except Exception:
-                pass
-            try:
-                raw_ct = await conn.kv_get(KV_CONTEXT_TOKENS)
-                if raw_ct:
+            # Propagate transient kv_get failures WITHOUT marking kv_loaded = True so subsequent
+            # operations retry loading instead of overwriting persisted KV state with empty dicts.
+            buf = await conn.kv_get(KV_UPDATES_BUF)
+            raw_ct = await conn.kv_get(KV_CONTEXT_TOKENS)
+            raw_seen = await conn.kv_get(KV_SEEN_MSG_IDS)
+            raw_pending = await conn.kv_get(KV_PENDING_CONFIRMATIONS)
+
+            if isinstance(buf, str) and buf and not self.updates_buf:
+                self.updates_buf = buf
+            if raw_ct:
+                try:
                     parsed = json.loads(raw_ct)
-                    if isinstance(parsed, dict):
-                        merged_ct: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
-                        for uid, entry in parsed.items():
-                            if isinstance(uid, str) and isinstance(entry, dict) and isinstance(entry.get("token"), str):
-                                tok = entry["token"].strip()
-                                if tok:
-                                    updated = int(entry.get("updated_at") or 0)
-                                    merged_ct[uid] = {"token": tok, "updated_at": updated}
-                        for uid, mem_entry in self.context_tokens.items():
-                            kv_entry = merged_ct.get(uid)
-                            if kv_entry is None or int(mem_entry.get("updated_at") or 0) >= int(kv_entry.get("updated_at") or 0):
-                                merged_ct.pop(uid, None)
-                                merged_ct[uid] = mem_entry
-                        while len(merged_ct) > MAX_CONTEXT_TOKENS:
-                            merged_ct.popitem(last=False)
-                        self.context_tokens = merged_ct
-            except Exception:
-                pass
-            try:
-                raw_seen = await conn.kv_get(KV_SEEN_MSG_IDS)
-                if raw_seen:
+                except (ValueError, TypeError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    merged_ct: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+                    for uid, entry in parsed.items():
+                        if isinstance(uid, str) and isinstance(entry, dict) and isinstance(entry.get("token"), str):
+                            tok = entry["token"].strip()
+                            if tok:
+                                updated = int(entry.get("updated_at") or 0)
+                                merged_ct[uid] = {"token": tok, "updated_at": updated}
+                    for uid, mem_entry in self.context_tokens.items():
+                        kv_entry = merged_ct.get(uid)
+                        if kv_entry is None or int(mem_entry.get("updated_at") or 0) >= int(kv_entry.get("updated_at") or 0):
+                            merged_ct.pop(uid, None)
+                            merged_ct[uid] = mem_entry
+                    while len(merged_ct) > MAX_CONTEXT_TOKENS:
+                        merged_ct.popitem(last=False)
+                    self.context_tokens = merged_ct
+            if raw_seen:
+                try:
                     parsed = json.loads(raw_seen)
-                    now_i = int(self._time())
-                    if isinstance(parsed, list):
-                        merged_seen: "OrderedDict[str, int]" = OrderedDict()
-                        for mid in parsed:
-                            if isinstance(mid, str) and mid:
-                                merged_seen[mid] = now_i
-                        for mid, ts_val in self.seen_msg_ids.items():
-                            merged_seen.pop(mid, None)
-                            merged_seen[mid] = ts_val
-                        while len(merged_seen) > MAX_SEEN_MSG_IDS:
-                            merged_seen.popitem(last=False)
-                        self.seen_msg_ids = merged_seen
-            except Exception:
-                pass
-            try:
-                raw_pending = await conn.kv_get(KV_PENDING_CONFIRMATIONS)
-                if raw_pending:
+                except (ValueError, TypeError):
+                    parsed = None
+                now_i = int(self._time())
+                if isinstance(parsed, list):
+                    merged_seen: "OrderedDict[str, int]" = OrderedDict()
+                    for mid in parsed:
+                        if isinstance(mid, str) and mid:
+                            merged_seen[mid] = now_i
+                    for mid, ts_val in self.seen_msg_ids.items():
+                        merged_seen.pop(mid, None)
+                        merged_seen[mid] = ts_val
+                    while len(merged_seen) > MAX_SEEN_MSG_IDS:
+                        merged_seen.popitem(last=False)
+                    self.seen_msg_ids = merged_seen
+            if raw_pending:
+                try:
                     parsed = json.loads(raw_pending)
-                    if isinstance(parsed, dict):
-                        merged_pending: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
-                        for iid, entry in parsed.items():
-                            if isinstance(iid, str) and isinstance(entry, dict) and entry.get("interactionId"):
-                                merged_pending[iid] = entry
-                        for iid, mem_entry in self.pending_confirmations.items():
-                            kv_entry = merged_pending.get(iid)
-                            if kv_entry is None or float(mem_entry.get("createdAt") or 0) >= float(kv_entry.get("createdAt") or 0):
-                                merged_pending.pop(iid, None)
-                                merged_pending[iid] = mem_entry
-                        self.pending_confirmations = merged_pending
-                        self.prune_pending_confirmations()
-            except Exception:
-                pass
+                except (ValueError, TypeError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    merged_pending: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+                    for iid, entry in parsed.items():
+                        if isinstance(iid, str) and isinstance(entry, dict) and entry.get("interactionId"):
+                            merged_pending[iid] = entry
+                    for iid, mem_entry in self.pending_confirmations.items():
+                        kv_entry = merged_pending.get(iid)
+                        if kv_entry is None or float(mem_entry.get("createdAt") or 0) >= float(kv_entry.get("createdAt") or 0):
+                            merged_pending.pop(iid, None)
+                            merged_pending[iid] = mem_entry
+                    self.pending_confirmations = merged_pending
+                    self.prune_pending_confirmations()
             self.kv_loaded = True
 
     async def save_updates_buf(self, buf: str) -> None:
@@ -1637,7 +1673,11 @@ async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
         )
 
     if not state.kv_loaded:
-        await state.load_from_kv()
+        try:
+            await state.load_from_kv()
+        except Exception as exc:
+            safe = redact_sensitive_text(str(exc), [client.bot_token])
+            raise OutboxError(f"Failed to load WeChat KV state: {safe}", disposition="retryable") from exc
 
     to_user_id = _resolve_outbox_recipient(env)
     if not to_user_id:
@@ -1795,6 +1835,12 @@ async def mcp_wechat_send_text(args: Dict[str, Any]) -> Dict[str, Any]:
 _poll_task: Optional[asyncio.Task[None]] = None
 
 
+def _consume_detached_future(fut: asyncio.Future[Any]) -> None:
+    if not fut.cancelled():
+        with contextlib.suppress(Exception):
+            fut.exception()
+
+
 async def ilink_poll_loop(
     *,
     stop_event: Optional[asyncio.Event] = None,
@@ -1811,7 +1857,27 @@ async def ilink_poll_loop(
         await conn.report_status("error", str(exc))
         return
 
-    await state.load_from_kv()
+    backoff = 1.0
+    while not state.kv_loaded and not stop_ev.is_set() and not conn._stop.is_set():
+        try:
+            await state.load_from_kv()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            safe = redact_sensitive_text(str(exc), [client.bot_token])
+            sys.stderr.write(f"[wechat-ilink] KV load error: {safe}\n")
+            sys.stderr.flush()
+            with contextlib.suppress(Exception):
+                await conn.report_status("degraded", f"Waiting for KV state: {safe[:160]}")
+            try:
+                await asyncio.wait_for(stop_ev.wait(), timeout=backoff)
+                return
+            except asyncio.TimeoutError:
+                pass
+            backoff = min(backoff * 2.0, 30.0)
+
+    if stop_ev.is_set() or conn._stop.is_set():
+        return
     if state.session_expired:
         await conn.report_status(
             "error",
@@ -1824,13 +1890,31 @@ async def ilink_poll_loop(
 
     backoff = 1.0
     cycles = 0
-    while not stop_ev.is_set() and not state.session_expired:
+    while not stop_ev.is_set() and not conn._stop.is_set() and not state.session_expired:
         if max_cycles is not None and cycles >= max_cycles:
             break
         cycles += 1
+        poll_fut: Optional[asyncio.Future[Any]] = None
+        stop_wait: Optional[asyncio.Task[Any]] = None
         try:
-            resp = await client.get_updates(state.updates_buf, timeout=client.poll_timeout_sec)
+            poll_fut = asyncio.ensure_future(client.get_updates(state.updates_buf, timeout=client.poll_timeout_sec))
+            stop_wait = asyncio.create_task(stop_ev.wait())
+            done, _ = await asyncio.wait({poll_fut, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+            if stop_wait in done and stop_ev.is_set():
+                if not poll_fut.done():
+                    poll_fut.cancel()
+                else:
+                    _consume_detached_future(poll_fut)
+                poll_fut.add_done_callback(_consume_detached_future)
+                return
+            resp = poll_fut.result()
         except asyncio.CancelledError:
+            if poll_fut is not None:
+                if not poll_fut.done():
+                    poll_fut.cancel()
+                else:
+                    _consume_detached_future(poll_fut)
+                poll_fut.add_done_callback(_consume_detached_future)
             raise
         except ILinkSessionExpiredError:
             await _report_session_expired(
@@ -1850,15 +1934,20 @@ async def ilink_poll_loop(
                 await conn.report_status("degraded", f"WeChat polling error: {safe[:160]}")
             except Exception:
                 pass
-            try:
-                await asyncio.wait_for(stop_ev.wait(), timeout=backoff)
-                return
-            except asyncio.TimeoutError:
-                pass
-            backoff = min(backoff * 2.0, 30.0)
+            if max_cycles is None or cycles < max_cycles:
+                try:
+                    await asyncio.wait_for(stop_ev.wait(), timeout=backoff)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                backoff = min(backoff * 2.0, 30.0)
             continue
+        finally:
+            if stop_wait is not None:
+                stop_wait.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await stop_wait
 
-        backoff = 1.0
         if degraded:
             degraded = False
             try:
@@ -1867,17 +1956,34 @@ async def ilink_poll_loop(
                 pass
 
         msgs = resp.get("msgs")
+        batch_failed = False
         if isinstance(msgs, list):
             for msg in msgs:
                 if not isinstance(msg, dict):
                     continue
                 try:
                     await handle_inbound_message(msg)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
+                    batch_failed = True
                     safe = redact_sensitive_text(str(exc), [client.bot_token])
                     sys.stderr.write(f"[wechat-ilink] inbound message error: {safe}\n")
                     sys.stderr.flush()
+                    break
 
+        if batch_failed:
+            # Never advance updates_buf when an inbound message fails transiently so the batch is retried.
+            if max_cycles is None or cycles < max_cycles:
+                try:
+                    await asyncio.wait_for(stop_ev.wait(), timeout=backoff)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                backoff = min(backoff * 2.0, 30.0)
+            continue
+
+        backoff = 1.0
         new_buf = resp.get("get_updates_buf")
         if isinstance(new_buf, str) and new_buf and new_buf != state.updates_buf:
             await state.save_updates_buf(new_buf)
@@ -1895,7 +2001,18 @@ async def on_ready() -> None:
         return
     if _poll_task is not None and not _poll_task.done():
         return
-    _poll_task = asyncio.create_task(ilink_poll_loop())
+    _poll_task = conn._spawn_task(ilink_poll_loop())
+
+
+@conn.on_shutdown
+async def on_shutdown() -> None:
+    global _poll_task
+    task = _poll_task
+    _poll_task = None
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
 
 
 # ---------- CLI Modes: `--auth` & `--check-config` ----------
@@ -1909,6 +2026,46 @@ def _reconfigure_stdio_utf8() -> None:
                 reconf(encoding="utf-8", errors="replace")
 
 
+class _DeadlineInputReader:
+    """Portable (POSIX + Windows) bounded-timeout reader over `AuthChannel.read_input()`."""
+
+    def __init__(self, channel: AuthChannel) -> None:
+        self._ch = channel
+        self._req_q: "queue.Queue[None]" = queue.Queue()
+        self._res_q: "queue.Queue[Tuple[str, Optional[Dict[str, Any]]]]" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._inflight = False
+
+    def _worker(self) -> None:
+        while True:
+            self._req_q.get()
+            try:
+                item = self._ch.read_input()
+            except Exception:
+                self._res_q.put(("eof", None))
+                return
+            if item is None:
+                self._res_q.put(("eof", None))
+                return
+            self._res_q.put(("ok", item))
+
+    def read(self, timeout_sec: float) -> Tuple[str, Optional[Dict[str, Any]]]:
+        if timeout_sec <= 0:
+            return "timeout", None
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._worker, name="wechat-auth-stdin", daemon=True)
+            self._thread.start()
+        if not self._inflight:
+            self._inflight = True
+            self._req_q.put(None)
+        try:
+            kind, val = self._res_q.get(timeout=timeout_sec)
+            self._inflight = False
+            return kind, val
+        except queue.Empty:
+            return "timeout", None
+
+
 def run_auth(
     *,
     channel: Optional[AuthChannel] = None,
@@ -1919,6 +2076,7 @@ def run_auth(
     """Interactive QR code authentication flow for `--auth`."""
     _reconfigure_stdio_utf8()
     ch = channel if channel is not None else AuthChannel()
+    input_reader = _DeadlineInputReader(ch)
     raw_base_url = cfg_str("baseUrl", "WECHAT_ILINK_BASE_URL", DEFAULT_BASE_URL)
     sk_route_tag = cfg_str("skRouteTag", "WECHAT_ILINK_SK_ROUTE_TAG", "")
 
@@ -2086,12 +2244,16 @@ def run_auth(
                 else "Enter the verification number shown in WeChat on your phone to continue:"
             )
             while True:
-                if time.monotonic() >= deadline:
+                rem_input = deadline - time.monotonic()
+                if rem_input <= 0:
                     ch.emit_expired("WeChat QR code expired")
                     return 0
                 ch.request_input(prompt, verify_schema)
-                submitted = ch.read_input()
-                if submitted is None:
+                read_status, submitted = input_reader.read(rem_input)
+                if read_status == "timeout":
+                    ch.emit_expired("WeChat QR code expired")
+                    return 0
+                if read_status == "eof" or submitted is None:
                     ch.emit_cancelled("WeChat QR verification cancelled")
                     return 0
                 code = str(submitted.get("verifyCode") or "").strip()

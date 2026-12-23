@@ -92,6 +92,7 @@ class MockJiraState:
         self.user_search_requests: List[Dict[str, List[str]]] = []
         self.redirect_target_hits = 0
         self.filter_by_project_in_jql: bool = False
+        self.respect_order_by_updated: bool = False
         # Optional search comment shaping to simulate Jira truncation / omitted comment fields
         self.search_inline_comment_limit: Optional[int] = None
         self.omit_search_comments: bool = False
@@ -415,6 +416,21 @@ class MockJiraServer:
                                 for it in items
                                 if str((it.get("fields") or {}).get("project", {}).get("key") or "") in allowed
                             ]
+                    if state.respect_order_by_updated:
+                        m_ord = re.search(r"\bORDER\s+BY\s+updated\s+(ASC|DESC)\b", jql_s, re.IGNORECASE)
+                        if m_ord:
+                            reverse = m_ord.group(1).upper() == "DESC"
+                            items.sort(
+                                key=lambda it: (
+                                    jira_mod.parse_jira_timestamp_ms(
+                                        (it.get("fields") or {}).get("updated")
+                                        if isinstance(it.get("fields"), dict)
+                                        else ""
+                                    ),
+                                    str(it.get("key") or ""),
+                                ),
+                                reverse=reverse,
+                            )
                     return items
 
                 # Cloud v3 search/jql
@@ -1129,11 +1145,11 @@ class TestCloudAndServerE2E(unittest.TestCase):
                 state.search_requests.clear()
                 emitted_1 = await poller.poll_once(now_ms=1797902200000)
                 self.assertEqual(state.legacy_search_hits, 0)
-                # Verify incremental JQL includes project filter, updated window, and ORDER BY at end.
+                # Verify incremental JQL includes project filter, updated window, and ORDER BY updated ASC.
                 inc_jql = state.search_requests[0]["jql"]
                 self.assertIn("project IN (PROJ)", inc_jql)
                 self.assertIn('updated >= "-', inc_jql)
-                self.assertTrue(inc_jql.endswith("ORDER BY updated DESC"))
+                self.assertTrue(inc_jql.endswith("ORDER BY updated ASC"))
                 # Verify multi-page traversal (4 issues with page_size=2 -> 2 requests).
                 self.assertEqual(len(state.search_requests), 2)
 
@@ -3195,6 +3211,207 @@ class TestCheckConfigExternalBoundary(unittest.TestCase):
         }
         for name, dom in expected.items():
             self.assertEqual(jira_mod.resolve_jira_tool_domain(name), dom, f"{name} -> {dom}")
+
+    def test_wave1_jira_regressions_burst_asc_shutdown_opener_partial_save_xok_and_action(self) -> None:
+        # 1) JIRA-03: _OPENER_CACHE is locked and strictly bounded to 16 entries
+        with tempfile.TemporaryDirectory() as tmpdir:
+            jira_mod._OPENER_CACHE.clear()
+            with patch.object(jira_mod, "_build_ssl_context", return_value=jira_mod.ssl.create_default_context()):
+                for i in range(22):
+                    ca_file = Path(tmpdir) / f"ca_{i}.pem"
+                    ca_file.write_text("dummy", encoding="utf-8")
+                    jira_mod._get_opener(str(ca_file))
+                self.assertLessEqual(len(jira_mod._OPENER_CACHE), 16)
+            jira_mod._OPENER_CACHE.clear()
+
+        # 2) JIRA-04 (POSIX os.X_OK check in _check_config)
+        if os.name != "nt":
+            cloud_state = MockJiraState(mode="cloud")
+            with MockJiraServer(cloud_state) as srv, tempfile.TemporaryDirectory() as tmpdir:
+                non_exec = Path(tmpdir) / "non_exec_mcp.sh"
+                non_exec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+                os.chmod(non_exec, 0o644)
+                code_nx, res_nx = jira_mod._check_config(
+                    {
+                        "baseUrl": srv.base_url,
+                        "authMode": "cloud_basic",
+                        "email": "bot@example.com",
+                        "apiToken": "cloud-secret-token",
+                        "mcpMode": "external",
+                        "externalMcpCommand": str(non_exec),
+                    }
+                )
+                self.assertEqual(code_nx, 1)
+                self.assertFalse(res_nx["ok"])
+                self.assertIn("not executable", res_nx["error"].lower())
+
+        # 3) JIRA-01, JIRA-02, JIRA-03 (try/finally save), JIRA-04 (outbox action)
+        state = MockJiraState(mode="cloud", page_size=15)
+        state.respect_order_by_updated = True
+        state.add_issue(
+            "PROJ-0",
+            summary="Baseline seed",
+            status="Open",
+            updated="2026-12-22T01:00:00.000+0000",
+        )
+
+        with MockJiraServer(state) as srv:
+            cfg = jira_mod.JiraConfig.from_dict(
+                {
+                    "baseUrl": srv.base_url,
+                    "authMode": "cloud_basic",
+                    "email": "bot@example.com",
+                    "apiToken": "cloud-secret-token",
+                    "projects": "PROJ",
+                    "maxIssuesPerPoll": 30,
+                }
+            )
+            client = jira_mod.JiraClient(config=cfg)
+            kv_store: Dict[str, str] = {}
+            pushed: List[Dict[str, Any]] = []
+
+            async def _fake_kv_get(k: str) -> Optional[str]:
+                return kv_store.get(k)
+
+            async def _fake_kv_set(k: str, v: Optional[str]) -> None:
+                if v is None:
+                    kv_store.pop(k, None)
+                else:
+                    kv_store[k] = v
+
+            async def _fake_push(**kwargs: Any) -> Dict[str, Any]:
+                pushed.append(kwargs)
+                return {"results": [{"status": "accepted"}]}
+
+            async def _run() -> None:
+                # 3a) JIRA-04: Reject unsupported outbox action with permanent OutboxError
+                for bad_action in ("update", "react", "delete"):
+                    with self.assertRaises(OutboxError) as ctx_act:
+                        await jira_mod.handle_outbox(
+                            {
+                                "action": bad_action,
+                                "target": {"threadId": "jira:PROJ-0"},
+                                "payload": {"text": "test"},
+                            }
+                        )
+                    self.assertEqual(ctx_act.exception.disposition, "permanent")
+
+                # 3b) JIRA-01: 45 updated issues burst with maxIssuesPerPoll=30 -> 2 polls emit ALL 45!
+                poller = jira_mod.JiraPoller(jira_mod.conn, client)
+                with (
+                    patch.object(jira_mod.conn, "kv_get", side_effect=_fake_kv_get),
+                    patch.object(jira_mod.conn, "kv_set", side_effect=_fake_kv_set),
+                    patch.object(jira_mod.conn, "push_event", side_effect=_fake_push),
+                ):
+                    await poller.poll_once(now_ms=1797901200000)  # baseline at 01:00:00Z
+                    self.assertEqual(len(pushed), 0)
+
+                    # Add 45 newly updated issues across 01:01..01:45 (in reverse order to prove ASC sorting)
+                    for idx in range(45, 0, -1):
+                        mm = idx
+                        state.add_issue(
+                            f"PROJ-{idx}",
+                            summary=f"Burst issue #{idx}",
+                            status="Open",
+                            updated=f"2026-12-22T01:{mm:02d}:00.000+0000",
+                        )
+
+                    state.search_requests.clear()
+                    em1 = await poller.poll_once(now_ms=1797904000000)
+                    self.assertEqual(em1, 30)
+                    self.assertTrue(state.search_requests[0]["jql"].endswith("ORDER BY updated ASC"))
+                    wm_after_1 = poller.state.last_updated_ms
+                    self.assertEqual(
+                        wm_after_1,
+                        jira_mod.parse_jira_timestamp_ms("2026-12-22T01:30:00.000+0000"),
+                    )
+
+                    em2 = await poller.poll_once(now_ms=1797904000000)
+                    self.assertEqual(em2, 15)
+                    emitted_keys = {ev["meta"]["issueKey"] for ev in pushed}
+                    self.assertEqual(len(pushed), 45)
+                    self.assertEqual(emitted_keys, {f"PROJ-{i}" for i in range(1, 46)})
+
+                # 3c) JIRA-03: Mid-batch push_event failure still saves issue #1's state via finally
+                pushed.clear()
+                kv_store.clear()
+                state_partial = MockJiraState(mode="cloud", page_size=10)
+                state_partial.respect_order_by_updated = True
+                state_partial.add_issue("PROJ-10", summary="Base", updated="2026-12-22T02:00:00.000+0000")
+                with MockJiraServer(state_partial) as srv_p:
+                    cfg_p = jira_mod.JiraConfig.from_dict(
+                        {
+                            "baseUrl": srv_p.base_url,
+                            "authMode": "cloud_basic",
+                            "email": "bot@example.com",
+                            "apiToken": "cloud-secret-token",
+                            "projects": "PROJ",
+                        }
+                    )
+                    poller_p = jira_mod.JiraPoller(jira_mod.conn, jira_mod.JiraClient(config=cfg_p))
+                    with (
+                        patch.object(jira_mod.conn, "kv_get", side_effect=_fake_kv_get),
+                        patch.object(jira_mod.conn, "kv_set", side_effect=_fake_kv_set),
+                        patch.object(jira_mod.conn, "push_event", side_effect=_fake_push),
+                    ):
+                        await poller_p.poll_once(now_ms=1797904800000)
+                        for idx in (1, 2, 3):
+                            state_partial.add_issue(
+                                f"PROJ-2{idx}",
+                                summary=f"Partial {idx}",
+                                updated=f"2026-12-22T02:0{idx}:00.000+0000",
+                            )
+                        calls = {"n": 0}
+
+                        async def _flaky_push(**kwargs: Any) -> Dict[str, Any]:
+                            calls["n"] += 1
+                            if calls["n"] == 2:
+                                raise RuntimeError("transient push failure on issue 2")
+                            pushed.append(kwargs)
+                            return {"results": [{"status": "accepted"}]}
+
+                        with patch.object(jira_mod.conn, "push_event", side_effect=_flaky_push):
+                            with self.assertRaises(RuntimeError):
+                                await poller_p.poll_once(now_ms=1797905100000)
+
+                        # Issue #1 MUST be persisted in KV despite issue #2 failing!
+                        saved_state = jira_mod.JiraPollState.from_json(kv_store.get(jira_mod.STATE_KV_KEY))
+                        self.assertIsNotNone(saved_state.get_issue("PROJ-21"))
+                        self.assertIsNone(saved_state.get_issue("PROJ-22"))
+
+                # 3d) JIRA-02: _poll_task spawned via conn._spawn_task and @conn.on_shutdown cleans up
+                self.assertTrue(jira_mod.conn._shutdown_handlers, "Expected @conn.on_shutdown registered")
+                close_called = {"n": 0}
+
+                async def _mock_bridge_close() -> None:
+                    close_called["n"] += 1
+
+                async def _idle_poll() -> None:
+                    await asyncio.sleep(60.0)
+
+                jira_mod._poll_task = None
+                with (
+                    patch.object(jira_mod.conn, "config", {
+                        "baseUrl": srv.base_url,
+                        "authMode": "cloud_basic",
+                        "email": "bot@example.com",
+                        "apiToken": "cloud-secret-token",
+                    }),
+                    patch.object(jira_mod, "jira_poll_loop", side_effect=_idle_poll),
+                    patch.object(jira_mod.bridge_manager, "start_background"),
+                    patch.object(jira_mod.bridge_manager, "close", side_effect=_mock_bridge_close),
+                ):
+                    await jira_mod.on_ready()
+                    spawned = jira_mod._poll_task
+                    assert spawned is not None
+                    self.assertIn(spawned, jira_mod.conn._bg_tasks)
+                    for cb in list(jira_mod.conn._shutdown_handlers):
+                        await cb()
+                    self.assertTrue(spawned.done())
+                    self.assertIsNone(jira_mod._poll_task)
+                    self.assertEqual(close_called["n"], 1)
+
+            asyncio.run(_run())
 
 
 if __name__ == "__main__":

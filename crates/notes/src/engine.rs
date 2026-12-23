@@ -129,7 +129,7 @@ pub struct Engine {
     pub(crate) hub: Arc<ClientHub>,
     pub(crate) store: Store,
     pub(crate) identity: Identity,
-    indexes: RwLock<HashMap<String, VaultIndex>>,
+    pub(crate) indexes: RwLock<HashMap<String, Arc<VaultIndex>>>,
     sessions: Mutex<HashMap<(String, String), ObservedSession>>,
     session_policies: Mutex<HashMap<(String, String), String>>,
     connected_hosts: Mutex<HashSet<String>>,
@@ -366,7 +366,7 @@ impl Engine {
         });
     }
 
-    /// Compare lightweight `(len, mtime)` fingerprints on disk against the cached index without holding directory locks.
+    /// Compare lightweight `(len, mtime_ns)` fingerprints on disk against the cached index without holding directory locks.
     fn poll_external_changes(&self) -> Vec<String> {
         let Ok(vaults) = self.store.list_vaults() else {
             return vec![];
@@ -377,13 +377,20 @@ impl Engine {
                 continue;
             }
             let disk_fp = VaultIndex::disk_fingerprint(&v);
-            let same = {
+            let canon_root = std::fs::canonicalize(Path::new(&v.root_path)).ok();
+            let prev = {
                 let g = self.indexes.read().unwrap();
-                g.get(&v.id).is_some_and(|idx| idx.fingerprint == disk_fp)
+                g.get(&v.id).cloned()
             };
+            let same = prev.as_ref().is_some_and(|idx| {
+                idx.canon_root.as_deref() == canon_root.as_deref() && idx.fingerprint == disk_fp
+            });
             if !same {
-                if let Ok(fresh) = VaultIndex::scan(&v) {
-                    self.indexes.write().unwrap().insert(v.id.clone(), fresh);
+                if let Ok(fresh) = VaultIndex::scan_incremental(&v, prev.as_deref(), &[]) {
+                    self.indexes
+                        .write()
+                        .unwrap()
+                        .insert(v.id.clone(), Arc::new(fresh));
                     changed.push(v.id);
                 }
             }
@@ -393,11 +400,13 @@ impl Engine {
 
     pub fn refresh_all_indexes(&self) -> Result<()> {
         let vaults = self.store.list_vaults()?;
+        let existing: HashMap<String, Arc<VaultIndex>> = self.indexes.read().unwrap().clone();
         let mut map = HashMap::new();
         for v in vaults {
             if v.available {
-                if let Ok(idx) = VaultIndex::scan(&v) {
-                    map.insert(v.id, idx);
+                let prev = existing.get(&v.id).map(Arc::as_ref);
+                if let Ok(idx) = VaultIndex::scan_incremental(&v, prev, &[]) {
+                    map.insert(v.id, Arc::new(idx));
                 }
             }
         }
@@ -406,8 +415,33 @@ impl Engine {
     }
 
     pub(crate) fn refresh_vault(&self, vault: &VaultConfig) -> Result<()> {
+        self.refresh_vault_paths(vault, &[])
+    }
+
+    pub(crate) fn refresh_vault_paths(
+        &self,
+        vault: &VaultConfig,
+        force_reparse: &[&str],
+    ) -> Result<()> {
+        let prev = {
+            let g = self.indexes.read().unwrap();
+            g.get(&vault.id).cloned()
+        };
+        let idx = VaultIndex::scan_incremental(vault, prev.as_deref(), force_reparse)?;
+        self.indexes
+            .write()
+            .unwrap()
+            .insert(vault.id.clone(), Arc::new(idx));
+        Ok(())
+    }
+
+    /// Force a full disk rescan without reusing any cached `VaultIndex` entries.
+    pub(crate) fn refresh_vault_full(&self, vault: &VaultConfig) -> Result<()> {
         let idx = VaultIndex::scan(vault)?;
-        self.indexes.write().unwrap().insert(vault.id.clone(), idx);
+        self.indexes
+            .write()
+            .unwrap()
+            .insert(vault.id.clone(), Arc::new(idx));
         Ok(())
     }
 
@@ -808,7 +842,7 @@ impl Engine {
     pub(crate) fn cmd_list(&self, args: &Value) -> Result<Value> {
         let vault = self.resolve_vault(args["vaultId"].as_str())?;
         if args["refresh"].as_bool().unwrap_or(false) {
-            self.refresh_vault(&vault)?;
+            self.refresh_vault_full(&vault)?;
         }
         let links = self.store.links_for_vault(&vault.id)?;
         let mut links_by_path: HashMap<String, Vec<NoteSessionLink>> = HashMap::new();
@@ -934,9 +968,9 @@ impl Engine {
         let include_pending_create = args["includePendingCreate"].as_bool().unwrap_or(false);
         let sessions = self.store.links_for_note(&vault.id, &path)?;
         let detail_res = {
-            let g = self.indexes.read().unwrap();
+            let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
             let empty = VaultIndex::default();
-            let idx = g.get(&vault.id).unwrap_or(&empty);
+            let idx = idx_arc.as_deref().unwrap_or(&empty);
             idx.detail_with_options(&vault, &path, sessions, Some(max_inline))
         };
         match detail_res {
@@ -951,9 +985,9 @@ impl Engine {
                     }) {
                         let raw = pw.proposed_raw.as_deref().unwrap_or("");
                         let synth = {
-                            let g = self.indexes.read().unwrap();
+                            let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
                             let empty = VaultIndex::default();
-                            let idx = g.get(&vault.id).unwrap_or(&empty);
+                            let idx = idx_arc.as_deref().unwrap_or(&empty);
                             idx.synthetic_detail(
                                 &vault.id,
                                 &path,
@@ -1388,6 +1422,7 @@ impl Engine {
         self.store.rename_folder_links(&vault.id, &from_folder, &to_folder)?;
 
         let mut updated_links = 0usize;
+        let mut rewritten_paths: Vec<String> = Vec::new();
         if update_links && !moved_pairs.is_empty() {
             let moved_map: HashMap<&str, &str> = moved_pairs
                 .iter()
@@ -1418,13 +1453,18 @@ impl Engine {
                         }
                         if changed && atomic_write(&full_p, raw.as_bytes()).is_ok() {
                             updated_links += 1;
+                            rewritten_paths.push(cur_rel);
                         }
                     }
                 }
             }
         }
 
-        self.refresh_vault(&vault)?;
+        let mut force_refs: Vec<&str> = rewritten_paths.iter().map(String::as_str).collect();
+        for (_, new_p) in &moved_pairs {
+            force_refs.push(new_p.as_str());
+        }
+        self.refresh_vault_paths(&vault, &force_refs)?;
         self.emit_changed("folder", Some(&vault.id), Some(&to_folder));
         Ok(json!({
             "fromFolder": from_folder,
@@ -1531,9 +1571,9 @@ impl Engine {
             .transpose()?;
         let depth = args["depth"].as_u64().unwrap_or(1) as usize;
         let graph = {
-            let g = self.indexes.read().unwrap();
+            let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
             let empty = VaultIndex::default();
-            let idx = g.get(&vault.id).unwrap_or(&empty);
+            let idx = idx_arc.as_deref().unwrap_or(&empty);
             idx.graph(focus.as_deref(), depth)
         };
         Ok(serde_json::to_value(graph)?)
@@ -1907,6 +1947,7 @@ impl Engine {
         self.store.rename_note_links(&vault.id, &from_path, &to_path)?;
 
         let mut updated_links = 0usize;
+        let mut rewritten_paths: Vec<String> = Vec::new();
         if update_links {
             let all_paths: Vec<String> = {
                 let g = self.indexes.read().unwrap();
@@ -1924,6 +1965,7 @@ impl Engine {
                         if let Some(rewritten) = rewrite_wikilinks(&raw, &from_path, &to_path) {
                             if atomic_write(&full_p, rewritten.as_bytes()).is_ok() {
                                 updated_links += 1;
+                                rewritten_paths.push(cur_rel);
                             }
                         }
                     }
@@ -1932,7 +1974,15 @@ impl Engine {
         }
 
         let sessions = self.store.links_for_note(&vault.id, &to_path)?;
-        let detail = self.get_detail_after_refresh(&vault, &to_path, sessions)?;
+        let mut force_refs: Vec<&str> = rewritten_paths.iter().map(String::as_str).collect();
+        force_refs.push(to_path.as_str());
+        self.refresh_vault_paths(&vault, &force_refs)?;
+        let detail = {
+            let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
+            let empty = VaultIndex::default();
+            let idx = idx_arc.as_deref().unwrap_or(&empty);
+            idx.detail(&vault, &to_path, sessions)?
+        };
         self.emit_changed("note", Some(&vault.id), Some(&to_path));
         Ok(json!({ "note": detail, "updatedLinks": updated_links }))
     }
@@ -2009,7 +2059,7 @@ impl Engine {
             vault_id: vault.id.clone(),
             kind: "delete".into(),
             rel_path: path.clone(),
-            from_path: Some(trash_rel),
+            from_path: Some(trash_rel.clone()),
             before_raw,
             after_raw: None,
             asset_rel_path: None,
@@ -2018,7 +2068,7 @@ impl Engine {
             actor: actor.to_string(),
             created_at: now_ms(),
         });
-        self.refresh_vault(vault)?;
+        self.refresh_vault_paths(vault, &[trash_rel.as_str()])?;
         self.emit_changed("note", Some(&vault.id), Some(&path));
         Ok(json!({ "deleted": true, "undoId": undo_id }))
     }
@@ -2538,7 +2588,7 @@ impl Engine {
 
         self.emit_changed("asset", Some(&vault.id), Some(asset_rel));
         if let Some(ref np) = note_rel_clean {
-            let _ = self.refresh_vault(vault);
+            let _ = self.refresh_vault_paths(vault, &[np.as_str()]);
             self.emit_changed("note", Some(&vault.id), Some(np));
         }
         Ok(undo_id)
@@ -2880,7 +2930,7 @@ impl Engine {
 
                 if let Some((note_rel, note_full, prev_raw)) = note_restore_opt {
                     atomic_write(&note_full, prev_raw.as_bytes())?;
-                    self.refresh_vault(&vault)?;
+                    self.refresh_vault_paths(&vault, &[note_rel.as_str()])?;
                     self.emit_changed("note", Some(&vault.id), Some(&note_rel));
                 }
                 if let Some((asset_rel, asset_full)) = asset_remove_opt {
@@ -2972,7 +3022,11 @@ impl Engine {
             _ => {}
         }
         self.store.delete_history(&undo_id)?;
-        self.refresh_vault(&vault)?;
+        let mut force_refs: Vec<&str> = vec![rel_path.as_str()];
+        if let Some(ref fp) = entry.from_path {
+            force_refs.push(fp.as_str());
+        }
+        self.refresh_vault_paths(&vault, &force_refs)?;
         self.emit_changed("note", Some(&vault.id), Some(&entry.rel_path));
         Ok(json!({ "undone": true, "vaultId": vault.id, "path": entry.rel_path }))
     }
@@ -3129,7 +3183,7 @@ impl Engine {
                 }
                 self.emit_changed("asset", Some(&vault.id), Some(asset_rel));
                 if let Some(ref np) = note_rel_clean {
-                    let _ = self.refresh_vault(&vault);
+                    let _ = self.refresh_vault_paths(&vault, &[np.as_str()]);
                     self.emit_changed("note", Some(&vault.id), Some(np));
                 }
                 json!({ "relPath": asset_rel, "notePath": note_rel_clean, "undoId": undo_id })
@@ -3374,14 +3428,11 @@ impl Engine {
     }
 
     fn trim_notebook_history(&self, vault_id: &str, rel_path: &str) {
-        if let Ok(entries) = self.store.list_history_for_note(vault_id, rel_path, 50) {
-            for old in entries
-                .into_iter()
-                .skip(notebook::MAX_NOTEBOOK_HISTORY_PER_FILE)
-            {
-                let _ = self.store.delete_history(&old.undo_id);
-            }
-        }
+        let _ = self.store.trim_history_for_note(
+            vault_id,
+            rel_path,
+            notebook::MAX_NOTEBOOK_HISTORY_PER_FILE,
+        );
     }
 
     pub(crate) fn get_detail_after_refresh(
@@ -3390,10 +3441,10 @@ impl Engine {
         rel_path: &str,
         sessions: Vec<NoteSessionLink>,
     ) -> Result<NoteDetail> {
-        self.refresh_vault(vault)?;
-        let g = self.indexes.read().unwrap();
+        self.refresh_vault_paths(vault, &[rel_path])?;
+        let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
         let empty = VaultIndex::default();
-        let idx = g.get(&vault.id).unwrap_or(&empty);
+        let idx = idx_arc.as_deref().unwrap_or(&empty);
         idx.detail(vault, rel_path, sessions)
     }
 

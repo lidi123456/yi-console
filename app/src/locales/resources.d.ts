@@ -23,6 +23,7 @@ export default interface Resources {
     "allowFailoverLabel": "Can be switched to when other accounts run out of quota",
     "authApiKey": "API Key",
     "authChatgpt": "ChatGPT",
+    "authCursorApiKey": "CURSOR_API_KEY",
     "authGoogle": "Google",
     "authOauth": "Login",
     "autoFailover": "Switch when quota runs out",

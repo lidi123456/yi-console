@@ -243,6 +243,14 @@ export interface InteractionOption {
   style?: 'primary' | 'default' | 'danger' | string;
 }
 
+export interface ExternalCardRef {
+  connectorId: string;
+  outboxId: string;
+  channelId?: string | null;
+  threadId?: string | null;
+  externalMessageId?: string | null;
+}
+
 export interface InteractionRow {
   id: string;
   botId: string;
@@ -263,6 +271,7 @@ export interface InteractionRow {
   comment?: string | null;
   resolvedBy?: string | null;
   result?: string | null;
+  externalRefs?: ExternalCardRef[];
   createdAt: number;
   expiresAt?: number | null;
   resolvedAt?: number | null;
@@ -454,6 +463,16 @@ export interface BotEntry {
   tasks: TaskRow[];
 }
 
+export interface BotAttachment {
+  id: string;
+  kind: string;
+  name?: string | null;
+  mimeType?: string | null;
+  sizeBytes?: number | null;
+  fetchRef?: string | null;
+  url?: string | null;
+}
+
 export interface EventRow {
   id: string;
   connectorId: string;
@@ -464,12 +483,16 @@ export interface EventRow {
   channelId?: string;
   channelType?: string;
   channelName?: string;
+  replyToId?: string | null;
+  isThreadScoped?: boolean;
   sender: string;
   senderName: string;
   senderRole: string;
   addressed: boolean;
   text: string;
   url?: string | null;
+  attachments?: BotAttachment[];
+  meta?: Record<string, unknown>;
   at: number;
   disposition: string;
   matchedRuleId?: string | null;
@@ -487,6 +510,8 @@ export interface OutboxRow {
   target?: { threadId?: string | null; channelId?: string | null; replyToId?: string | null; externalMessageId?: string | null };
   payload: { text: string; format?: string; meta?: Record<string, unknown> };
   state: string;
+  leaseToken?: string | null;
+  leaseExpiresAt?: number | null;
   attempts: number;
   error?: string | null;
   externalMessageId?: string | null;
@@ -524,8 +549,11 @@ export interface McpServerRef {
   description?: string;
   transport: 'http' | 'sse' | 'stdio' | string;
   url?: string | null;
+  headers?: Record<string, string>;
   command?: string | null;
   args?: string[];
+  cwd?: string | null;
+  env?: Record<string, string>;
   mount?: 'bot_and_tasks' | 'bot_only' | 'tasks_only' | string;
   riskDefault?: 'read' | 'write' | 'destructive' | string;
   source?: 'builtin' | 'external' | 'native' | string;
@@ -656,7 +684,6 @@ export interface ConnectorAuthSnapshot {
 
 export interface BuiltinSpec {
   id: string;
-  version: string;
   name: { zh: string; en: string };
   description: { zh: string; en: string };
   category?: string;

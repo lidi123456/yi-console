@@ -240,10 +240,13 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
                 except Exception:
                     pass
 
+            if mode != "append":
+                raise RuntimeError(
+                    f"Document update mode `{mode}` requires Feishu Hosted Docs MCP "
+                    "(OAPI fallback only supports `append`)."
+                )
             obj_token, _ = await resolve_wiki_token_if_needed(feishu, tok, token, kind_hint)
             safe_id = validate_feishu_id(obj_token, "doc_id")
-            if mode == "delete_range":
-                return {"updated": False, "documentId": safe_id, "source": "oapi", "note": "Range deletion requires hosted MCP"}
             blocks = _markdown_to_simple_blocks(str(inp.get("markdown") or ""))
             if blocks:
                 await feishu.api(

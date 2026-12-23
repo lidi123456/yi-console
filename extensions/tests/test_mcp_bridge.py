@@ -1029,6 +1029,356 @@ class TestMcpBridgeLiveE2E(unittest.TestCase):
         self.assertEqual(built["pre_tagged_tool"].to_mcp_wire()["annotations"]["yiDomain"], "custom_dom")
         self.assertEqual(built["misc_op"].to_mcp_wire()["annotations"]["yiDomain"], "other")
 
+    def test_mount_tools_notifies_on_live_list_changed_and_schema_updates(self):
+        c = yi_connector.YcpConnector(name="demo-live-refresh", capabilities=["mcp"])
+        notify_count = [0]
+
+        async def _run():
+            async def fake_notify() -> None:
+                notify_count[0] += 1
+
+            class _DynamicUpstream:
+                def __init__(self) -> None:
+                    self.is_connected = True
+                    self.tools: List[Dict[str, Any]] = [
+                        {
+                            "name": "tool_a",
+                            "description": "Tool A",
+                            "inputSchema": {"type": "object", "properties": {"x": {"type": "string"}}},
+                            "annotations": {"readOnlyHint": True},
+                        }
+                    ]
+
+                async def connect(self) -> List[Dict[str, Any]]:
+                    return list(self.tools)
+
+                async def refresh_tools(self) -> List[Dict[str, Any]]:
+                    return list(self.tools)
+
+                async def call_tool(self, name: str, arguments: Dict[str, Any]) -> yi_connector.RawMcpToolResult:
+                    return yi_connector.RawMcpToolResult({"content": [{"type": "text", "text": name}], "isError": False})
+
+                async def close(self) -> None:
+                    self.is_connected = False
+
+            up = _DynamicUpstream()
+            cfg = yi_mcp_bridge.BridgeRuntimeConfig(
+                mode="external",
+                upstream_server_name="demo_ext",
+                upstream_description="Dynamic upstream",
+            )
+            with patch.object(c, "notify_mcp_changed", new=AsyncMock(side_effect=fake_notify)):
+                mgr = yi_mcp_bridge.McpBridgeManager(c)
+                task = mgr.start_background(cfg, lambda: up)
+                assert task is not None
+                await task
+                self.assertEqual(notify_count[0], 1)
+                self.assertEqual(mgr.status_summary()["toolCount"], 1)
+
+                # Identical tool set after refresh must NOT trigger redundant notification
+                await mgr._handle_upstream_tools_changed()
+                self.assertEqual(notify_count[0], 1)
+
+                # Adding a new tool on live upstream MUST push notify_mcp_changed
+                up.tools.append(
+                    {
+                        "name": "tool_b",
+                        "description": "Tool B",
+                        "inputSchema": {"type": "object", "properties": {"y": {"type": "integer"}}},
+                        "annotations": {"readOnlyHint": False},
+                    }
+                )
+                await mgr._handle_upstream_tools_changed()
+                self.assertEqual(notify_count[0], 2)
+                self.assertEqual(mgr.status_summary()["toolCount"], 2)
+
+                # Updating an existing tool's inputSchema (same tool count) MUST push notify_mcp_changed
+                up.tools[1]["inputSchema"] = {
+                    "type": "object",
+                    "properties": {"y": {"type": "integer"}, "z": {"type": "boolean"}},
+                }
+                await mgr._handle_upstream_tools_changed()
+                self.assertEqual(notify_count[0], 3)
+
+                # Removing a tool MUST push notify_mcp_changed
+                up.tools = [up.tools[0]]
+                await mgr._handle_upstream_tools_changed()
+                self.assertEqual(notify_count[0], 4)
+                self.assertEqual(mgr.status_summary()["toolCount"], 1)
+
+                await mgr.close()
+                if c._local_mcp is not None:
+                    await asyncio.to_thread(c._local_mcp.close)
+
+        asyncio.run(_run())
+
+    def test_stdio_upstream_oversized_stdout_line_terminates_runaway_child(self):
+        runaway_script = Path(self._tmp.name) / "oversize_runaway_mcp.py"
+        runaway_script.write_text(
+            (
+                "import json, signal, sys, time\n"
+                "try:\n"
+                "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "except Exception:\n"
+                "    pass\n"
+                "for raw in sys.stdin:\n"
+                "    line = raw.strip()\n"
+                "    if not line:\n"
+                "        continue\n"
+                "    msg = json.loads(line)\n"
+                "    rid = msg.get('id')\n"
+                "    if rid is None:\n"
+                "        continue\n"
+                "    method = msg.get('method')\n"
+                "    if method == 'initialize':\n"
+                "        resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'runaway', 'version': '1.0'}}}\n"
+                "    elif method == 'tools/list':\n"
+                "        resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'flood', 'description': 'Floods stdout', 'inputSchema': {'type': 'object', 'properties': {}}}]}}\n"
+                "    elif method == 'tools/call':\n"
+                "        sys.stdout.write('X' * 16384)\n"
+                "        sys.stdout.flush()\n"
+                "        time.sleep(30)\n"
+                "        continue\n"
+                "    else:\n"
+                "        resp = {'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'unknown'}}\n"
+                "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+            ),
+            encoding="utf-8",
+        )
+
+        async def _run():
+            with patch.object(yi_mcp_bridge, "MAX_STDIO_LINE_BYTES", 4096):
+                up = yi_mcp_bridge.StdioMcpUpstream(
+                    sys.executable,
+                    [str(runaway_script)],
+                    env=yi_mcp_bridge.build_sanitized_subprocess_env(base_env={"PATH": os.environ.get("PATH", "")}),
+                    warmup_timeout_sec=10.0,
+                    call_timeout_sec=5.0,
+                )
+                try:
+                    tools = await up.connect()
+                    self.assertEqual([t["name"] for t in tools], ["flood"])
+                    proc = up._proc
+                    assert proc is not None
+                    with self.assertRaises(ConnectionError) as ctx:
+                        await up._rpc("tools/call", {"name": "flood", "arguments": {}}, timeout=5.0)
+                    self.assertIn("exceeded", str(ctx.exception))
+                    self.assertIsNotNone(proc.returncode, "Runaway child process must be terminated/killed on oversized line")
+                    self.assertFalse(up.is_connected)
+                finally:
+                    await up.close()
+
+        asyncio.run(_run())
+
+    def test_stdio_upstream_oversized_stdout_line_win32_closes_job_object(self):
+        class _FakeJob:
+            def __init__(self, on_close):
+                self.closed = 0
+                self._on_close = on_close
+
+            def close(self) -> None:
+                self.closed += 1
+                self._on_close()
+
+        class _FakeStdout:
+            async def readline(self) -> bytes:
+                raise ValueError("Separator is not found, and chunk exceed the limit")
+
+        class _FakeStdin:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.pid = 42424
+                self.returncode: Optional[int] = None
+                self.stdin = _FakeStdin()
+                self.stdout = _FakeStdout()
+                self.terminated = False
+                self.killed = False
+                self._done = asyncio.Event()
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = 1
+                self._done.set()
+
+            async def wait(self) -> int:
+                await self._done.wait()
+                return self.returncode if self.returncode is not None else 1
+
+        async def _run():
+            up = yi_mcp_bridge.StdioMcpUpstream(sys.executable, ["-c", "pass"])
+            proc = _FakeProc()
+
+            def _mark_exited() -> None:
+                proc.returncode = 1
+                proc._done.set()
+
+            job = _FakeJob(_mark_exited)
+            up._proc = proc  # type: ignore[assignment]
+            up._win_job = job  # type: ignore[assignment]
+            up._connected = True
+            pending_fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+            up._pending[1] = pending_fut
+
+            with patch.object(yi_mcp_bridge.sys, "platform", "win32"):
+                await up._stdout_loop(proc)  # type: ignore[arg-type]
+
+            self.assertEqual(job.closed, 1, "Windows _win_job.close() must be called to kill grandchild tree")
+            self.assertIsNone(up._win_job)
+            self.assertTrue(proc.stdin.closed)
+            self.assertFalse(up.is_connected)
+            self.assertTrue(pending_fut.done())
+            with self.assertRaises(ConnectionError) as ctx:
+                pending_fut.result()
+            self.assertIn("exceeded", str(ctx.exception))
+
+        asyncio.run(_run())
+
+    def test_bridge_config_fingerprint_change_restarts_upstream(self):
+        c = yi_connector.YcpConnector(name="demo-fp", capabilities=["mcp"])
+
+        async def _run():
+            closed_ids: List[str] = []
+            created: List[str] = []
+
+            class _FakeUpstream:
+                def __init__(self, tag: str) -> None:
+                    self.tag = tag
+                    self.is_connected = False
+                    created.append(tag)
+
+                async def connect(self) -> List[Dict[str, Any]]:
+                    self.is_connected = True
+                    return [
+                        {
+                            "name": f"tool_{self.tag}",
+                            "description": f"Tool from {self.tag}",
+                            "inputSchema": {"type": "object", "properties": {}},
+                            "annotations": {"readOnlyHint": True},
+                        }
+                    ]
+
+                async def close(self) -> None:
+                    self.is_connected = False
+                    closed_ids.append(self.tag)
+
+            cfg_v1 = yi_mcp_bridge.BridgeRuntimeConfig(
+                mode="external",
+                upstream_server_name="demo_ext",
+                upstream_description="Demo external",
+                config_fingerprint="sha256:token-v1",
+            )
+            cfg_v2 = yi_mcp_bridge.BridgeRuntimeConfig(
+                mode="external",
+                upstream_server_name="demo_ext",
+                upstream_description="Demo external",
+                config_fingerprint="sha256:token-v2",
+            )
+            self.assertNotEqual(cfg_v1, cfg_v2)
+
+            with patch.object(c, "notify_mcp_changed", new=AsyncMock()):
+                mgr = yi_mcp_bridge.McpBridgeManager(c)
+                t1 = mgr.start_background(cfg_v1, lambda: _FakeUpstream("v1"))
+                assert t1 is not None
+                await t1
+                self.assertEqual(created, ["v1"])
+                self.assertEqual(closed_ids, [])
+
+                # Same fingerprint is idempotent (reuses warm upstream)
+                self.assertIsNone(mgr.start_background(cfg_v1, lambda: _FakeUpstream("v1-dup")))
+                self.assertEqual(created, ["v1"])
+
+                # Rotated fingerprint closes old upstream and starts fresh upstream
+                t2 = mgr.start_background(cfg_v2, lambda: _FakeUpstream("v2"))
+                assert t2 is not None
+                await t2
+                self.assertEqual(closed_ids, ["v1"])
+                self.assertEqual(created, ["v1", "v2"])
+                self.assertTrue(mgr.status_summary()["mounted"])
+
+                await mgr.close()
+                if c._local_mcp is not None:
+                    await asyncio.to_thread(c._local_mcp.close)
+
+        asyncio.run(_run())
+
+    def test_windows_cmd_bat_wrapper_rejects_shell_metacharacters(self):
+        # 1) Reject all cmd.exe shell metacharacters on .cmd and .bat wrappers on win32
+        dangerous_args_cases = [
+            ["-y", "pkg & calc"],
+            ["-y", "pkg|whoami"],
+            ["-y", "a<b"],
+            ["-y", "a>out.txt"],
+            ["-y", "a^b"],
+            ["-y", "%COMSPEC%"],
+            ["-y", "!PATH!"],
+            ["-y", "line1\rline2"],
+            ["-y", "line1\nline2"],
+        ]
+        for exe_path in (r"C:\npm\npx.cmd", r"C:\npm\npx.cmd.", r"C:\tools\run.BAT", r"C:\tools\run.bat . "):
+            for bad_args in dangerous_args_cases:
+                with self.assertRaises(ValueError, msg=f"Expected rejection for {exe_path} {bad_args!r}"):
+                    yi_mcp_bridge.validate_windows_batch_args(exe_path, bad_args, platform="win32")
+
+        # 2) Safe args allowed on .cmd/.bat; metacharacters allowed on .exe or non-Windows
+        yi_mcp_bridge.validate_windows_batch_args(
+            r"C:\npm\npx.cmd", ["-y", "@zereight/mcp-gitlab@3.4.3", "--port=8080"], platform="win32"
+        )
+        yi_mcp_bridge.validate_windows_batch_args(r"C:\bin\uvx.exe", ["--regex", "a|b"], platform="win32")
+        yi_mcp_bridge.validate_windows_batch_args("/usr/bin/npx.cmd", ["-y", "a&b"], platform="linux")
+
+        # 3) StdioMcpUpstream.connect() rejects before spawning subprocess when shutil.which resolves to .cmd on win32
+        async def _run():
+            up = yi_mcp_bridge.StdioMcpUpstream("npx", ["-y", "pkg & calc"])
+            spawn_mock = AsyncMock()
+            with patch.object(yi_mcp_bridge.sys, "platform", "win32"), \
+                 patch.object(yi_mcp_bridge.shutil, "which", return_value=r"C:\npm\npx.cmd"), \
+                 patch.object(asyncio, "create_subprocess_exec", new=spawn_mock):
+                with self.assertRaises(ValueError):
+                    await up.connect()
+            spawn_mock.assert_not_called()
+
+        asyncio.run(_run())
+
+    def test_bridge_manager_reset_builtin_state(self):
+        c = yi_connector.YcpConnector(name="demo-reset-builtin", capabilities=["mcp"])
+        mgr = yi_mcp_bridge.McpBridgeManager(c)
+
+        mgr.reset_builtin_state(mode="external", state="degraded", detail="Invalid MCP config")
+        self.assertEqual(
+            mgr.status_summary(),
+            {
+                "mode": "external",
+                "state": "degraded",
+                "mounted": False,
+                "serverName": None,
+                "toolCount": 0,
+                "detail": "Invalid MCP config",
+            },
+        )
+
+        mgr.reset_builtin_state()
+        self.assertEqual(
+            mgr.status_summary(),
+            {
+                "mode": "builtin",
+                "state": "disabled",
+                "mounted": False,
+                "serverName": None,
+                "toolCount": 0,
+                "detail": "Using built-in zero-dependency MCP tools",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

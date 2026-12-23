@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import time
 import urllib.parse
 import zlib
@@ -16,6 +17,8 @@ from tools_common import ASYNC_TOOL_BUDGET_SEC
 
 UPLOAD_ALL_LIMIT_BYTES = 20 * 1024 * 1024
 CHUNK_SIZE_BYTES = 4 * 1024 * 1024
+MAX_BASE64_UPLOAD_RAW_BYTES = 30 * 1024 * 1024
+MAX_BASE64_UPLOAD_ENCODED_BYTES = 40 * 1024 * 1024
 
 
 def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager) -> Dict[str, Any]:
@@ -427,8 +430,23 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
                     raw, name, _kind, mime = await load_outbound_media_bytes(
                         conn, file_path=str(inp["file_path"]), file_name=inp.get("name")
                     )
-                elif inp.get("file_content_base64"):
-                    raw = base64.b64decode(str(inp["file_content_base64"]))
+                elif inp.get("file_content_base64") is not None:
+                    b64_raw = inp["file_content_base64"]
+                    if not isinstance(b64_raw, str) or not b64_raw.strip():
+                        raise ValueError("file_content_base64 must be a non-empty base64 string")
+                    if len(b64_raw) > MAX_BASE64_UPLOAD_ENCODED_BYTES:
+                        raise ValueError(
+                            f"file_content_base64 size ({len(b64_raw)} bytes) exceeds maximum allowed ({MAX_BASE64_UPLOAD_ENCODED_BYTES} bytes)"
+                        )
+                    b64_clean = "".join(b64_raw.split())
+                    try:
+                        raw = base64.b64decode(b64_clean, validate=True)
+                    except (binascii.Error, ValueError) as exc:
+                        raise ValueError(f"Invalid base64 in file_content_base64: {exc}") from exc
+                    if len(raw) > MAX_BASE64_UPLOAD_RAW_BYTES:
+                        raise ValueError(
+                            f"Decoded file_content_base64 size ({len(raw)} bytes) exceeds maximum allowed ({MAX_BASE64_UPLOAD_RAW_BYTES} bytes)"
+                        )
                     name = str(inp.get("name") or "upload.bin")
                     mime = "application/octet-stream"
                 else:
@@ -464,7 +482,9 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
                     token_override=tok,
                 )
                 pdata = prep.get("data") or {}
-                upload_id = str(pdata.get("upload_id") or "")
+                upload_id = str(pdata.get("upload_id") or "").strip()
+                if not upload_id:
+                    raise RuntimeError("Feishu Drive upload_prepare returned an empty upload_id")
                 block_size = int(pdata.get("block_size") or CHUNK_SIZE_BYTES)
                 block_num = int(pdata.get("block_num") or ((len(raw) + block_size - 1) // block_size))
                 for seq in range(block_num):

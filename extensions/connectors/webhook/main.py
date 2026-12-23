@@ -35,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict, deque
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import TimeoutError as ConcurrentTimeoutError
 from datetime import datetime, timezone
@@ -73,6 +74,10 @@ MAX_BODY_BYTES_CAP = 4194304
 MAX_OUTBOUND_RESPONSE_BYTES = 65536
 OUTBOUND_TIMEOUT_SEC = 15.0
 INBOUND_PUSH_TIMEOUT_SEC = 15.0
+INBOUND_REQUEST_DEADLINE_SEC = 15.0
+INBOUND_MAX_CONCURRENT_REQUESTS = 64
+INBOUND_RATE_LIMIT_MAX_REQUESTS = 120
+INBOUND_RATE_LIMIT_WINDOW_SEC = 60.0
 INBOX_PUSH_BATCH_SIZE = 50
 MAX_CHUNK_LINE_BYTES = 256
 MAX_CHUNK_TRAILER_LINES = 32
@@ -1681,7 +1686,11 @@ def parse_inbound_webhook(
             json_parse_error = exc
 
     effective = preset.strip().lower() if preset else "auto"
+    media_type = content_type.split(";", 1)[0].strip()
+    explicit_json_ct = media_type == "application/json" or media_type.endswith("+json")
     if effective == "auto":
+        if explicit_json_ct and json_parse_error is not None:
+            raise ValueError(f"Malformed JSON payload: {json_parse_error}")
         effective = detect_payload_preset(hdrs, parsed_json)
 
     if effective in ("sentry", "alertmanager", "grafana", "github", "gitlab"):
@@ -1865,11 +1874,178 @@ def _normalize_endpoint_path(path: str) -> str:
     return clean.rstrip("/") or "/"
 
 
+class _RequestTimeoutError(Exception):
+    pass
+
+
+class _DeadlineReader:
+    """Wrap an HTTP rfile stream to enforce a strict total wall-clock read deadline (Slowloris guard)."""
+
+    def __init__(self, raw_rfile: Any, sock: Any, deadline: float) -> None:
+        self._rfile = raw_rfile
+        self._sock = sock
+        self._deadline = deadline
+        self._buf = bytearray()
+
+    def reset_deadline(self, deadline: float) -> None:
+        self._deadline = deadline
+
+    def _clamp(self) -> None:
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise _RequestTimeoutError("Request read deadline exceeded")
+        if self._sock is not None:
+            with contextlib.suppress(Exception):
+                self._sock.settimeout(max(0.01, rem))
+
+    def _pull_chunk(self, max_bytes: int = 16384) -> bytes:
+        self._clamp()
+        want = max(1, min(16384, int(max_bytes)))
+        try:
+            chunk = self._rfile.read1(want) if hasattr(self._rfile, "read1") else self._rfile.read(want)
+        except (TimeoutError, socket.timeout) as exc:
+            raise _RequestTimeoutError("Request read deadline exceeded") from exc
+        if time.monotonic() >= self._deadline:
+            raise _RequestTimeoutError("Request read deadline exceeded")
+        return chunk or b""
+
+    def readline(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        limit = size if size > 0 else None
+        while True:
+            search_end = len(self._buf) if limit is None else min(len(self._buf), limit)
+            nl_idx = self._buf.find(b"\n", 0, search_end)
+            if nl_idx != -1:
+                take = nl_idx + 1
+                out = bytes(self._buf[:take])
+                del self._buf[:take]
+                return out
+            if limit is not None and len(self._buf) >= limit:
+                out = bytes(self._buf[:limit])
+                del self._buf[:limit]
+                return out
+            chunk = self._pull_chunk(8192)
+            if not chunk:
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+            self._buf.extend(chunk)
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if size < 0:
+            while True:
+                chunk = self._pull_chunk(16384)
+                if not chunk:
+                    break
+                self._buf.extend(chunk)
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        while len(self._buf) < size:
+            want = min(16384, size - len(self._buf))
+            chunk = self._pull_chunk(want)
+            if not chunk:
+                break
+            self._buf.extend(chunk)
+        take = min(size, len(self._buf))
+        out = bytes(self._buf[:take])
+        del self._buf[:take]
+        return out
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._rfile.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._rfile, name)
+
+
+class _PerIpRateLimiter:
+    """Lightweight thread-safe per-IP sliding-window rate limiter with bounded IP table."""
+
+    def __init__(
+        self,
+        *,
+        max_requests: int = INBOUND_RATE_LIMIT_MAX_REQUESTS,
+        window_sec: float = INBOUND_RATE_LIMIT_WINDOW_SEC,
+        max_ips: int = 4096,
+    ) -> None:
+        self.max_requests = max(1, int(max_requests))
+        self.window_sec = max(0.1, float(window_sec))
+        self.max_ips = max(64, int(max_ips))
+        self._lock = threading.Lock()
+        self._windows: "OrderedDict[str, deque[float]]" = OrderedDict()
+
+    def allow(self, client_ip: str, *, now: Optional[float] = None) -> Tuple[bool, int]:
+        ts = time.monotonic() if now is None else float(now)
+        cutoff = ts - self.window_sec
+        key = (client_ip or "unknown").strip() or "unknown"
+        with self._lock:
+            dq = self._windows.get(key)
+            if dq is None:
+                dq = deque()
+                self._windows[key] = dq
+            else:
+                self._windows.move_to_end(key)
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_requests:
+                retry_after = max(1, int(math.ceil(dq[0] + self.window_sec - ts)))
+                return False, retry_after
+            dq.append(ts)
+            while len(self._windows) > self.max_ips:
+                self._windows.popitem(last=False)
+            return True, 0
+
+
 class _InboundThreadingHTTPServerV4(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     block_on_close = False
     timeout = 1.0
+    _concurrency_sem: Optional[threading.BoundedSemaphore] = None
+    _stats: Optional[GatewayStats] = None
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        sem = self._concurrency_sem
+        if sem is not None and not sem.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                body = b'{"ok":false,"error":"Too many concurrent webhook requests"}'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    b"Retry-After: 1\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                request.sendall(resp)
+            except Exception:
+                pass
+            finally:
+                self.shutdown_request(request)
+            if self._stats is not None:
+                self._stats.inc("inbound_errors")
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            if sem is not None:
+                sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        sem = self._concurrency_sem
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if sem is not None:
+                sem.release()
 
 
 class _InboundThreadingHTTPServerV6(_InboundThreadingHTTPServerV4):
@@ -1900,6 +2076,10 @@ class InboundWebhookServer:
         max_body_bytes: int,
         push_events_fn: Callable[[List[Dict[str, Any]]], Any],
         stats: Optional[GatewayStats] = None,
+        max_concurrent_requests: int = INBOUND_MAX_CONCURRENT_REQUESTS,
+        request_deadline_sec: float = INBOUND_REQUEST_DEADLINE_SEC,
+        rate_limit_max_requests: int = INBOUND_RATE_LIMIT_MAX_REQUESTS,
+        rate_limit_window_sec: float = INBOUND_RATE_LIMIT_WINDOW_SEC,
     ) -> None:
         self.host = host
         self.requested_port = port
@@ -1908,6 +2088,12 @@ class InboundWebhookServer:
         self.secret = secret
         self.payload_preset = payload_preset
         self.max_body_bytes = max(MIN_BODY_BYTES, min(MAX_BODY_BYTES_CAP, max_body_bytes))
+        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
+        self.request_deadline_sec = max(0.05, min(INBOUND_REQUEST_DEADLINE_SEC, float(request_deadline_sec)))
+        self._rate_limiter = _PerIpRateLimiter(
+            max_requests=rate_limit_max_requests,
+            window_sec=rate_limit_window_sec,
+        )
         self._push_events_fn = push_events_fn
         self._stats = stats or STATS
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -1937,7 +2123,37 @@ class InboundWebhookServer:
             parent = self
 
             class _WebhookHandler(BaseHTTPRequestHandler):
-                timeout = 15.0
+                timeout = parent.request_deadline_sec
+
+                def setup(self) -> None:
+                    super().setup()
+                    self.request_version = self.protocol_version
+                    self.requestline = ""
+                    self._deadline_reader = _DeadlineReader(
+                        self.rfile,
+                        self.connection,
+                        time.monotonic() + parent.request_deadline_sec,
+                    )
+                    self.rfile = self._deadline_reader  # type: ignore[assignment]
+
+                def handle_one_request(self) -> None:
+                    if hasattr(self, "_deadline_reader"):
+                        self._deadline_reader.reset_deadline(time.monotonic() + parent.request_deadline_sec)
+                    try:
+                        super().handle_one_request()
+                    except _RequestTimeoutError:
+                        self.close_connection = True
+                        if not hasattr(self, "request_version"):
+                            self.request_version = self.protocol_version
+                        if not hasattr(self, "requestline"):
+                            self.requestline = ""
+                        parent._stats.inc("inbound_errors")
+                        with contextlib.suppress(Exception):
+                            self._send_json(
+                                408,
+                                {"ok": False, "error": "Request read deadline exceeded"},
+                                {"Connection": "close"},
+                            )
 
                 def log_message(self, fmt: str, *args: Any) -> None:
                     return  # Never write to stdout/stderr noise per request
@@ -1979,6 +2195,17 @@ class InboundWebhookServer:
 
                 def do_POST(self) -> None:
                     parent._stats.inc("inbound_requests")
+                    client_ip = self.client_address[0] if self.client_address else "unknown"
+                    allowed, retry_after = parent._rate_limiter.allow(str(client_ip))
+                    if not allowed:
+                        self.close_connection = True
+                        parent._stats.inc("inbound_errors")
+                        self._send_json(
+                            429,
+                            {"ok": False, "error": "Rate limit exceeded"},
+                            {"Retry-After": str(retry_after), "Connection": "close"},
+                        )
+                        return
                     if self._reject_browser_origin():
                         return
                     req_path = _normalize_endpoint_path(self.path)
@@ -1988,6 +2215,11 @@ class InboundWebhookServer:
 
                     try:
                         raw_body = _read_bounded_body(self, parent.max_body_bytes)
+                    except _RequestTimeoutError as exc:
+                        self.close_connection = True
+                        parent._stats.inc("inbound_errors")
+                        self._send_json(408, {"ok": False, "error": str(exc)}, {"Connection": "close"})
+                        return
                     except _PayloadTooLargeError as exc:
                         self.close_connection = True
                         parent._stats.inc("inbound_rejected_size")
@@ -2084,6 +2316,8 @@ class InboundWebhookServer:
             bind_host = self.host[1:-1] if (self.host.startswith("[") and self.host.endswith("]")) else self.host
             srv_cls = _InboundThreadingHTTPServerV6 if _is_ipv6_bind_host(bind_host) else _InboundThreadingHTTPServerV4
             httpd = srv_cls((bind_host, self.requested_port), _WebhookHandler)
+            httpd._concurrency_sem = threading.BoundedSemaphore(self.max_concurrent_requests)
+            httpd._stats = self._stats
             httpd.socket.settimeout(1.0)
             self._httpd = httpd
             self.port = int(httpd.server_address[1])
@@ -2354,36 +2588,40 @@ def send_outbound_http_sync(
     except OutboxError:
         raise
     except urllib.error.HTTPError as exc:
-        code = int(exc.code)
-        err_body = ""
         try:
-            if exc.fp is not None:
-                err_body = exc.fp.read(4096).decode("utf-8", errors="replace").strip()
-        except Exception:
+            code = int(exc.code)
             err_body = ""
-        snippet = redact_secrets(err_body[:300] or str(exc.reason or ""), secrets_to_scrub)
-        if code == 429:
-            retry_after_hdr = exc.headers.get("Retry-After") if exc.headers else None
-            retry_after = _parse_retry_after(retry_after_hdr)
+            try:
+                if exc.fp is not None:
+                    err_body = exc.fp.read(4096).decode("utf-8", errors="replace").strip()
+            except Exception:
+                err_body = ""
+            snippet = redact_secrets(err_body[:300] or str(exc.reason or ""), secrets_to_scrub)
+            if code == 429:
+                retry_after_hdr = exc.headers.get("Retry-After") if exc.headers else None
+                retry_after = _parse_retry_after(retry_after_hdr)
+                raise OutboxError(
+                    f"Outbound webhook rate limited (HTTP 429): {snippet}",
+                    disposition="retryable",
+                    retry_after_sec=retry_after,
+                ) from exc
+            if code == 408 or 500 <= code <= 599:
+                raise OutboxError(
+                    f"Outbound webhook server error (HTTP {code}): {snippet}",
+                    disposition="retryable",
+                ) from exc
+            if 300 <= code < 400:
+                raise OutboxError(
+                    f"Outbound HTTP redirect ({code}) is not allowed",
+                    disposition="permanent",
+                ) from exc
             raise OutboxError(
-                f"Outbound webhook rate limited (HTTP 429): {snippet}",
-                disposition="retryable",
-                retry_after_sec=retry_after,
-            ) from exc
-        if code == 408 or 500 <= code <= 599:
-            raise OutboxError(
-                f"Outbound webhook server error (HTTP {code}): {snippet}",
-                disposition="retryable",
-            ) from exc
-        if 300 <= code < 400:
-            raise OutboxError(
-                f"Outbound HTTP redirect ({code}) is not allowed",
+                f"Outbound webhook rejected request (HTTP {code}): {snippet}",
                 disposition="permanent",
             ) from exc
-        raise OutboxError(
-            f"Outbound webhook rejected request (HTTP {code}): {snippet}",
-            disposition="permanent",
-        ) from exc
+        finally:
+            with contextlib.suppress(Exception):
+                exc.close()
     except urllib.error.URLError as exc:
         reason = exc.reason
         if isinstance(reason, SsrfBlockedError):
@@ -2499,6 +2737,11 @@ def _stop_inbound_server() -> None:
     _inbound_server = None
     if srv is not None:
         srv.stop()
+
+
+@conn.on_shutdown
+async def on_shutdown() -> None:
+    await asyncio.to_thread(_stop_inbound_server)
 
 
 @conn.on_ready

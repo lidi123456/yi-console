@@ -241,6 +241,8 @@ class MockGitLabState:
         self.job_traces: Dict[Tuple[str, int], bytes] = {
             ("org/sub/repo", 9001): b"Running tests...\nERROR: assertion failed in test_auth.py\n",
         }
+        self.support_job_trace_range: bool = False
+        self.trace_range_headers: List[Optional[str]] = []
         self.native_mcp_token: str = "glft-native-mcp-secret-9999"
         self.mcp_requests: List[Dict[str, Any]] = []
         self._next_id = 8000
@@ -711,6 +713,48 @@ def _start_mock_gitlab_server(state: MockGitLabState) -> Tuple[ThreadingHTTPServ
                     if trace_bytes is None:
                         self._send_json(404, {"message": "404 Job Not Found"})
                         return
+                    range_hdr = self.headers.get("Range")
+                    state.trace_range_headers.append(range_hdr)
+                    if state.support_job_trace_range and range_hdr:
+                        total = len(trace_bytes)
+                        m_suf = re.match(r"^bytes=-(\d+)$", range_hdr.strip())
+                        m_abs = re.match(r"^bytes=(\d+)-(\d*)$", range_hdr.strip())
+                        if total == 0:
+                            self.send_response(416)
+                            self.send_header("Content-Range", "bytes */0")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        if m_suf:
+                            n = int(m_suf.group(1))
+                            start = max(0, total - n)
+                            end = total - 1
+                            part = trace_bytes[start : end + 1]
+                            self.send_response(206)
+                            self.send_header("Content-Type", "text/plain; charset=utf-8")
+                            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                            self.send_header("Content-Length", str(len(part)))
+                            self.end_headers()
+                            self.wfile.write(part)
+                            return
+                        if m_abs:
+                            start = int(m_abs.group(1))
+                            end = int(m_abs.group(2)) if m_abs.group(2) else (total - 1)
+                            if start >= total or end < start:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{total}")
+                                self.send_header("Content-Length", "0")
+                                self.end_headers()
+                                return
+                            end = min(end, total - 1)
+                            part = trace_bytes[start : end + 1]
+                            self.send_response(206)
+                            self.send_header("Content-Type", "text/plain; charset=utf-8")
+                            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                            self.send_header("Content-Length", str(len(part)))
+                            self.end_headers()
+                            self.wfile.write(part)
+                            return
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
                     self.send_header("Content-Length", str(len(trace_bytes)))
@@ -3431,6 +3475,125 @@ for raw in sys.stdin:
         }
         for name, dom in expected.items():
             self.assertEqual(gitlab_mod.resolve_gitlab_tool_domain(name), dom, f"{name} -> {dom}")
+
+    def test_wave1_gitlab_regressions_load_state_range_tail_and_watch_rules_lock(self):
+        async def _run():
+            # 1) GITLAB-01: Transient kv_get failure in load_state MUST NOT mark _state_loaded=True
+            #    or overwrite persisted KV cursors/ETags with a blank PollState()!
+            persisted = gitlab_mod.PollState()
+            persisted.todos_initialized = True
+            persisted.etags["todos"] = self.mock_state.todos_etag
+            persisted.set_cursor("mr:org/sub/repo", "2026-05-01T10:00:00Z", boundary_ids=[1])
+            persisted_json = persisted.to_json()
+            kv_store: Dict[str, str] = {gitlab_mod.KV_STATE_KEY: persisted_json}
+            kv_set_calls: List[Tuple[str, Optional[str]]] = []
+            fail_state_get = {"remaining": 1}
+
+            async def _kv_get(key: str) -> Optional[str]:
+                if key == gitlab_mod.KV_STATE_KEY and fail_state_get["remaining"] > 0:
+                    fail_state_get["remaining"] -= 1
+                    raise RuntimeError("transient kv_get error")
+                return kv_store.get(key)
+
+            async def _kv_set(key: str, val: Optional[str]) -> None:
+                kv_set_calls.append((key, val))
+                if val is None:
+                    kv_store.pop(key, None)
+                else:
+                    kv_store[key] = val
+
+            with (
+                patch.object(gitlab_mod.conn, "kv_get", new=AsyncMock(side_effect=_kv_get)),
+                patch.object(gitlab_mod.conn, "kv_set", new=AsyncMock(side_effect=_kv_set)),
+                patch.object(gitlab_mod.conn, "push_event", new=AsyncMock(return_value={"results": []})),
+            ):
+                p = gitlab_mod.GitLabPoller(
+                    gitlab_mod.conn,
+                    gitlab_mod.GitLabClient(config_override=gitlab_mod.conn.config),
+                )
+                with self.assertRaises(RuntimeError):
+                    await p.poll_once()
+                self.assertFalse(p._state_loaded, "load_state failure must leave _state_loaded=False")
+                self.assertEqual(kv_set_calls, [], "Failed load_state must NEVER overwrite KV with blank state")
+                self.assertEqual(kv_store[gitlab_mod.KV_STATE_KEY], persisted_json)
+
+                # Subsequent poll succeeds and preserves prior ETag (triggering 304) & cursors!
+                await p.poll_once()
+                self.assertTrue(p._state_loaded)
+                self.assertEqual(p.state.etags.get("todos"), self.mock_state.todos_etag)
+                self.assertIn("mr:org/sub/repo", p.state.updated_after)
+
+            # 2) GITLAB-02: gitlab_get_job_trace fetches real tail of >2 MiB log via HTTP Range: bytes=-<N>
+            #    and handles 0-byte 416 + mid-UTF-8 boundary cleanly!
+            tail_marker = b"\nFATAL ERROR AT EOF: exit status 1\n"
+            # Construct >3 MiB trace with multi-byte UTF-8 emojis right before the tail
+            huge_trace = (b"LOG_LINE_PADDING_" * 190000) + ("\U0001F680" * 200).encode("utf-8") + tail_marker
+            self.assertGreater(len(huge_trace), 3 * 1024 * 1024)
+            with self.mock_state.lock:
+                self.mock_state.job_traces[("org/sub/repo", 9100)] = huge_trace
+                self.mock_state.job_traces[("org/sub/repo", 9101)] = b""
+                self.mock_state.support_job_trace_range = True
+                self.mock_state.trace_range_headers.clear()
+            try:
+                res_huge = await gitlab_mod.tool_get_job_trace(
+                    {"project": "org/sub/repo", "jobId": 9100, "maxBytes": 4096}
+                )
+                self.assertTrue(res_huge["truncated"])
+                self.assertFalse(res_huge["downloadCapReached"])
+                self.assertEqual(res_huge["totalBytes"], len(huge_trace))
+                self.assertIn("FATAL ERROR AT EOF: exit status 1", res_huge["trace"])
+                self.assertNotIn("\ufffd", res_huge["trace"])
+                self.assertTrue(
+                    any(h and h.startswith("bytes=-") for h in self.mock_state.trace_range_headers),
+                    "Expected Range: bytes=-<N> header on job trace fetch",
+                )
+
+                # Empty 0-byte trace returning HTTP 416 with Content-Range: bytes */0 resolves cleanly!
+                res_empty = await gitlab_mod.tool_get_job_trace(
+                    {"project": "org/sub/repo", "jobId": 9101, "maxBytes": 1024}
+                )
+                self.assertEqual(res_empty["trace"], "")
+                self.assertEqual(res_empty["totalBytes"], 0)
+                self.assertFalse(res_empty["truncated"])
+            finally:
+                with self.mock_state.lock:
+                    self.mock_state.support_job_trace_range = False
+
+            # 3) GITLAB-03: poll_once snapshots watch_rules under _get_watch_rules_lock()
+            lock = gitlab_mod._get_watch_rules_lock()
+            p3 = gitlab_mod.GitLabPoller(
+                gitlab_mod.conn,
+                gitlab_mod.GitLabClient(config_override=gitlab_mod.conn.config),
+            )
+            p3._state_loaded = True
+            p3._watch_rules_loaded = True
+            p3.self_user_id = 10
+            p3.self_username = "bot_user"
+
+            with (
+                patch.object(gitlab_mod.conn, "kv_set", new=AsyncMock()),
+                patch.object(gitlab_mod.conn, "push_event", new=AsyncMock(return_value={"results": []})),
+            ):
+                await lock.acquire()
+                try:
+                    poll_task = asyncio.create_task(p3.poll_once())
+                    await asyncio.sleep(0.03)
+                    # poll_once MUST wait for _get_watch_rules_lock before snapshotting watch_rules!
+                    self.assertFalse(poll_task.done())
+                    p3.apply_watch_rules_override(
+                        gitlab_mod.WatchRules(
+                            projects=["org/sub/repo", "team/other"],
+                            watch_todos=False,
+                            watch_comments=False,
+                            watch_pipelines=False,
+                        )
+                    )
+                finally:
+                    lock.release()
+                stats_snap = await asyncio.wait_for(poll_task, timeout=5.0)
+                self.assertEqual(stats_snap["projectsWatched"], 2)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

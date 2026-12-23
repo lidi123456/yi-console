@@ -383,6 +383,205 @@ class TestHostedMcpAndDocsDriveWikiTools(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_oapi_fallback_rejects_non_append_update_modes(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as td:
+                with patch.dict(os.environ, {"YCP_DATA_DIR": td, "YCP_CONNECTOR_ID": "ext_docs_fb"}):
+                    conn = YcpConnector(name="t-docs-fb", version="1.0.0", capabilities=["mcp"])
+                    # Custom domain disables Hosted Docs MCP so OAPI fallback is exercised directly
+                    conn.config = {
+                        "appId": "cli_fb",
+                        "appSecret": "sec_fb",
+                        "domain": "https://open.custom-corp.example.com",
+                        "ownerOpenId": "ou_1",
+                    }
+                    feishu = feishu_client.FeishuClient(config_getter=lambda: conn.config)
+                    auth_mgr = feishu_auth.UatAuthManager(feishu, conn)
+                    auth_mgr.store.save_token("ext_docs_fb", "cli_fb", "ou_1", {
+                        "accessToken": "u-ok",
+                        "refreshToken": "ur-ok",
+                        "expiresAt": int(time.time()) + 3600,
+                        "scope": " ".join(feishu_scopes.all_unique_user_scopes()),
+                        "userOpenId": "ou_1",
+                    })
+                    register_docs_tools(conn, feishu, auth_mgr)
+
+                    api_calls = []
+
+                    async def fake_api(method, path, body=None, **kwargs):
+                        api_calls.append((method, path, body))
+                        return {"code": 0, "data": {}}
+
+                    with patch.object(feishu, "api", side_effect=fake_api):
+                        # Destructive overwrite & delete_range MUST fail explicitly in OAPI fallback
+                        for dmode in ("overwrite", "delete_range"):
+                            with self.assertRaises(RuntimeError) as ctx:
+                                await conn._mcp_tools["feishu_doc_overwrite_or_delete"].handler({
+                                    "doc_id": "doxcn12345678",
+                                    "mode": dmode,
+                                    "markdown": "new content",
+                                })
+                            self.assertIn("Hosted Docs MCP", str(ctx.exception))
+
+                        # Non-append update modes MUST fail explicitly instead of silently appending
+                        for umode in ("insert_before", "insert_after", "replace_range", "replace_all"):
+                            with self.assertRaises(RuntimeError) as ctx:
+                                await conn._mcp_tools["feishu_update_doc"].handler({
+                                    "doc_id": "doxcn12345678",
+                                    "mode": umode,
+                                    "markdown": "replacement",
+                                })
+                            self.assertIn("Hosted Docs MCP", str(ctx.exception))
+
+                        self.assertEqual(api_calls, [], "No OAPI block append calls may occur for unsupported modes")
+
+                        # `append` continues to work via OAPI fallback
+                        res_append = await conn._mcp_tools["feishu_update_doc"].handler({
+                            "doc_id": "doxcn12345678",
+                            "mode": "append",
+                            "markdown": "Appended paragraph",
+                        })
+                        self.assertTrue(res_append["updated"])
+                        self.assertEqual(res_append["source"], "oapi")
+                        self.assertEqual(len(api_calls), 1)
+
+        asyncio.run(_run())
+
+
+class TestUatRefreshHardeningAndPollerDedup(unittest.TestCase):
+    def test_transient_503_refresh_preserves_uat_and_does_not_spam_auth_card(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as td:
+                with patch.dict(os.environ, {"YCP_DATA_DIR": td, "YCP_CONNECTOR_ID": "ext_ref_503"}):
+                    conn = YcpConnector(name="t-ref-503", version="1.0.0", capabilities=["mcp"])
+                    conn.config = {"appId": "cli_503", "appSecret": "sec_503", "ownerOpenId": "ou_1"}
+                    feishu = feishu_client.FeishuClient(config_getter=lambda: conn.config)
+                    mgr = feishu_auth.UatAuthManager(feishu, conn)
+                    mgr.store.save_token("ext_ref_503", "cli_503", "ou_1", {
+                        "accessToken": "u-expired",
+                        "refreshToken": "ur-single-use",
+                        "expiresAt": int(time.time()) - 10,
+                        "scope": "docx:document:readonly",
+                        "userOpenId": "ou_1",
+                    })
+                    http_calls = 0
+
+                    def fake_503(*args, **kwargs):
+                        nonlocal http_calls
+                        http_calls += 1
+                        raise feishu_client.FeishuHttpError(503, "Service Unavailable")
+
+                    start_df_mock = AsyncMock()
+                    with patch.object(feishu, "_http_sync", side_effect=fake_503), \
+                         patch.object(mgr, "start_device_auth_nonblocking", new=start_df_mock):
+                        with self.assertRaises(feishu_auth.UatTransientRefreshError):
+                            await mgr.invoke_with_auth(
+                                auth_mode="uat",
+                                required_scopes=["docx:document:readonly"],
+                                fn=AsyncMock(),
+                                user_open_id="ou_1",
+                            )
+                        # Must NEVER blindly retry single-use rotating refresh_token
+                        self.assertEqual(http_calls, 1)
+                        # Must NEVER wipe stored UAT or trigger Device Flow card on transient 503
+                        stored = mgr.store.load_token("ext_ref_503", "cli_503", "ou_1")
+                        self.assertIsNotNone(stored)
+                        self.assertEqual(stored["refreshToken"], "ur-single-use")
+                        start_df_mock.assert_not_awaited()
+
+                    # Non-fatal HTTP 400/401 responses MUST raise transient error and preserve stored UAT
+                    for status_code, body_text in (
+                        (400, json.dumps({"error": "temporarily_unavailable"})),
+                        (401, json.dumps({"error": "invalid_client"})),
+                        (400, "<html>Bad Gateway Proxy</html>"),
+                    ):
+                        def fake_nonfatal(*args, _sc=status_code, _bt=body_text, **kwargs):
+                            raise feishu_client.FeishuHttpError(_sc, _bt)
+
+                        with patch.object(feishu, "_http_sync", side_effect=fake_nonfatal):
+                            with self.assertRaises(feishu_auth.UatTransientRefreshError):
+                                await mgr.refresh_token_locked("ou_1")
+                            kept = mgr.store.load_token("ext_ref_503", "cli_503", "ou_1")
+                            self.assertIsNotNone(kept, f"Non-fatal HTTP {status_code} ({body_text}) must not wipe UAT")
+                            self.assertEqual(kept["refreshToken"], "ur-single-use")
+
+                    # Permanent invalid_grant (400) DOES clear token and returns None
+                    def fake_invalid_grant(*args, **kwargs):
+                        raise feishu_client.FeishuHttpError(400, json.dumps({"error": "invalid_grant"}))
+
+                    with patch.object(feishu, "_http_sync", side_effect=fake_invalid_grant):
+                        res = await mgr.refresh_token_locked("ou_1")
+                        self.assertIsNone(res)
+                        self.assertIsNone(mgr.store.load_token("ext_ref_503", "cli_503", "ou_1"))
+
+        asyncio.run(_run())
+
+    def test_concurrent_device_auth_deduplicates_pollers_per_user(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as td:
+                with patch.dict(os.environ, {"YCP_DATA_DIR": td, "YCP_CONNECTOR_ID": "ext_dedup_poll"}):
+                    conn = YcpConnector(name="t-dedup-poll", version="1.0.0", capabilities=["mcp"])
+                    conn.config = {"appId": "cli_dp", "appSecret": "sec_dp", "ownerOpenId": "ou_dp"}
+                    feishu = feishu_client.FeishuClient(config_getter=lambda: conn.config)
+                    mgr = feishu_auth.UatAuthManager(feishu, conn)
+                    dev_calls = 0
+
+                    async def fake_dev_auth(scopes):
+                        nonlocal dev_calls
+                        dev_calls += 1
+                        await asyncio.sleep(0.02)
+                        clean_no_offline = [s for s in scopes if s != "offline_access"]
+                        return {
+                            "deviceCode": f"dev_{dev_calls}",
+                            "userCode": f"CODE-{dev_calls}",
+                            "verificationUri": "https://accounts.feishu.cn/verify",
+                            "verificationUriComplete": f"https://accounts.feishu.cn/verify?code={dev_calls}",
+                            "requestedScopes": clean_no_offline,
+                            "expiresIn": 120,
+                            "interval": 5,
+                        }
+
+                    async def fake_poll(_dc):
+                        return {"status": "authorization_pending"}
+
+                    with patch.object(mgr, "request_device_authorization", side_effect=fake_dev_auth), \
+                         patch.object(mgr, "poll_device_token_once", side_effect=fake_poll), \
+                         patch.object(feishu, "send_message", new=AsyncMock(return_value="om_card_dp")):
+                        try:
+                            r1, r2 = await asyncio.gather(
+                                mgr.start_device_auth_nonblocking(
+                                    ["offline_access", "docx:document:readonly", "bitable:app"],
+                                    user_open_id="ou_dp",
+                                    poll_interval_override=1.0,
+                                ),
+                                mgr.start_device_auth_nonblocking(
+                                    ["offline_access", "docx:document:readonly"],
+                                    user_open_id="ou_dp",
+                                    poll_interval_override=1.0,
+                                ),
+                            )
+                            self.assertEqual(dev_calls, 1)
+                            self.assertEqual(r1["userCode"], r2["userCode"])
+                            self.assertEqual(len(mgr._device_poll_tasks), 1)
+                            self.assertEqual(len(mgr._bg_tasks), 1)
+                            first_poller = mgr._device_poll_tasks["ou_dp"]
+
+                            # Incremental caller passing offline_access + subset scope still reuses active poller
+                            r3 = await mgr.start_device_auth_nonblocking(
+                                ["offline_access", "bitable:app"],
+                                user_open_id="ou_dp",
+                                poll_interval_override=1.0,
+                            )
+                            self.assertEqual(dev_calls, 1)
+                            self.assertEqual(r3["userCode"], r1["userCode"])
+                            self.assertIs(mgr._device_poll_tasks["ou_dp"], first_poller)
+                        finally:
+                            await mgr.shutdown()
+                            self.assertEqual(len(mgr._device_poll_tasks), 0)
+                            self.assertEqual(len(mgr._bg_tasks), 0)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@ import { BrowserUsePanel } from './BrowserUsePanel';
 import { canUseComputer } from '../computerUse';
 import { resolveBrowserEngine } from '../browserEngine';
 import { canUseBrowser } from '../browserUse';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
@@ -24,7 +24,7 @@ import { openWorktreeSpaceModal } from './WorktreeSpaceModal';
 import { SideChatsMenu, sideTabPath, startSideChat } from './SideChatTab';
 import { useSessionPrewarm } from './useSessionPrewarm';
 import { TermPanel } from './TermPanel';
-import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
+import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard, type UserReeditTarget } from './ChatView';
 import { PlanDock } from './PlanDock';
 import { LimitDock } from './LimitDock';
 import { ScheduleDock } from './ScheduleDock';
@@ -603,6 +603,50 @@ export function SessionView({
     });
   };
 
+  const answer = useCallback(
+    async (requestId: string, optionId: string, answers?: QuestionAnswer[]) => {
+      try {
+        await rpc(hostId, 'session.permission', { sessionId, requestId, optionId, answers });
+      } catch (e) {
+        errorToast(e);
+      }
+    },
+    [hostId, sessionId],
+  );
+  const handleRetrySync = useCallback(() => {
+    void retrySessionSync(hostId, sessionId);
+  }, [hostId, sessionId]);
+  const handleLoadOlder = useCallback(
+    (targetSeq?: number) => {
+      loadOlder(hostId, sessionId, targetSeq).catch(errorToast);
+    },
+    [hostId, sessionId],
+  );
+  const handleJumpDone = useCallback(() => {
+    setJumpingSeq(null);
+  }, []);
+  const handlePromptScrollState = useCallback(
+    (st: { activeSeq: number | null; stickyVisible: boolean }) => {
+      if (stepAnchorRef.current && st.activeSeq === stepAnchorRef.current.seq) {
+        stepAnchorRef.current = null;
+      }
+      setPromptScroll(st);
+    },
+    [],
+  );
+  const handleOpenTurnDiff = useCallback(
+    (turn: number) => {
+      showTurnDiff(hostId, sessionId, turn);
+    },
+    [hostId, sessionId],
+  );
+  const handleReedit = useCallback(
+    (msg: UserReeditTarget) => {
+      startReeditToComposer(hostId, sessionId, msg);
+    },
+    [hostId, sessionId],
+  );
+
   if (!info) {
     return (
       <div className="center-msg">
@@ -618,14 +662,6 @@ export function SessionView({
   }
 
   const alive = info.status !== 'exited' && info.status !== 'error';
-
-  const answer = async (requestId: string, optionId: string, answers?: QuestionAnswer[]) => {
-    try {
-      await rpc(hostId, 'session.permission', { sessionId, requestId, optionId, answers });
-    } catch (e) {
-      errorToast(e);
-    }
-  };
 
   const sendText = async (text: string) => {
     try {
@@ -1181,23 +1217,18 @@ export function SessionView({
                 contiguousSeq={data.contiguousSeq}
                 maxSeq={data.maxSeq}
                 syncError={data.syncError}
-                onRetrySync={() => void retrySessionSync(hostId, sessionId)}
-                onLoadOlder={(targetSeq) => loadOlder(hostId, sessionId, targetSeq).catch(errorToast)}
+                onRetrySync={handleRetrySync}
+                onLoadOlder={handleLoadOlder}
                 focusSeq={seq}
                 focusNonce={focusNonce}
                 jumpReq={jumpReq}
-                onJumpDone={() => setJumpingSeq(null)}
+                onJumpDone={handleJumpDone}
                 promptSeqs={promptSeqs}
-                onPromptScrollState={(st) => {
-                  if (stepAnchorRef.current && st.activeSeq === stepAnchorRef.current.seq) {
-                    stepAnchorRef.current = null;
-                  }
-                  setPromptScroll(st);
-                }}
+                onPromptScrollState={handlePromptScrollState}
                 pendingOutside
                 skippedAsks={skippedAsks}
-                onOpenTurnDiff={connected ? (turn) => showTurnDiff(hostId, sessionId, turn) : undefined}
-                onReedit={(msg) => startReeditToComposer(hostId, sessionId, msg)}
+                onOpenTurnDiff={connected ? handleOpenTurnDiff : undefined}
+                onReedit={handleReedit}
               />
             </div>
             <div className="composer-wrap">

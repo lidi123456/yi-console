@@ -286,6 +286,8 @@ class MockExchangeServer:
         self.get_item_error_code: Optional[str] = None
         self.soap_fault_code: Optional[str] = None
         self.forced_http_status: Optional[int] = None
+        self.forced_http_headers: Dict[str, str] = {}
+        self.find_item_display_to_only: bool = False
         self.last_aqs_query: str = ""
         self.return_xxe: bool = False
         self.oversized_body_size: int = 0
@@ -446,7 +448,9 @@ class MockExchangeServer:
                     self._send_bytes(200, b"A" * parent.oversized_body_size, {"Content-Type": "text/xml; charset=utf-8"})
                     return
                 if parent.forced_http_status is not None:
-                    self._send_bytes(parent.forced_http_status, b"rate limited or bad request", {"Content-Type": "text/plain"})
+                    hdrs = {"Content-Type": "text/plain"}
+                    hdrs.update(parent.forced_http_headers)
+                    self._send_bytes(parent.forced_http_status, b"rate limited or bad request", hdrs)
                     return
                 if parent.soap_fault_code:
                     fc = ews.sanitize_xml_text(parent.soap_fault_code)
@@ -472,10 +476,21 @@ class MockExchangeServer:
                     f"<s:Body>{inner}</s:Body></s:Envelope>"
                 )
 
-            def _render_msg_xml(self, m: MockEwsMessage, *, include_body: bool = True) -> str:
+            def _render_msg_xml(
+                self,
+                m: MockEwsMessage,
+                *,
+                include_body: bool = True,
+                display_to_only: bool = False,
+            ) -> str:
                 to_xml = "".join(
                     f"<t:Mailbox><t:EmailAddress>{ews.sanitize_xml_text(a)}</t:EmailAddress></t:Mailbox>"
                     for a in m.to_addrs
+                )
+                display_to_xml = (
+                    f"<t:DisplayTo>{ews.sanitize_xml_text('; '.join(m.to_addrs))}</t:DisplayTo>"
+                    if m.to_addrs
+                    else ""
                 )
                 cc_xml = "".join(
                     f"<t:Mailbox><t:EmailAddress>{ews.sanitize_xml_text(a)}</t:EmailAddress></t:Mailbox>"
@@ -516,7 +531,7 @@ class MockExchangeServer:
                     f"<t:Name>{ews.sanitize_xml_text(m.from_name)}</t:Name>"
                     f"<t:EmailAddress>{ews.sanitize_xml_text(m.from_addr)}</t:EmailAddress>"
                     "</t:Mailbox></t:From>"
-                    f"<t:ToRecipients>{to_xml}</t:ToRecipients>"
+                    + (display_to_xml if display_to_only else f"<t:ToRecipients>{to_xml}</t:ToRecipients>")
                     + (f"<t:CcRecipients>{cc_xml}</t:CcRecipients>" if cc_xml else "")
                     + f"<t:InternetMessageId>{ews.sanitize_xml_text(m.message_id)}</t:InternetMessageId>"
                     + (f"<t:InReplyTo>{ews.sanitize_xml_text(m.in_reply_to)}</t:InReplyTo>" if m.in_reply_to else "")
@@ -781,7 +796,14 @@ class MockExchangeServer:
                     total = len(items)
                     sliced = items[offset : offset + max_ret]
                     includes_last = "true" if (offset + max_ret) >= len(items) else "false"
-                    items_xml = "".join(self._render_msg_xml(m, include_body=False) for m in sliced)
+                    items_xml = "".join(
+                        self._render_msg_xml(
+                            m,
+                            include_body=False,
+                            display_to_only=parent.find_item_display_to_only,
+                        )
+                        for m in sliced
+                    )
                     return 200, self._wrap_soap(
                         "<m:FindItemResponse><m:ResponseMessages>"
                         '<m:FindItemResponseMessage ResponseClass="Success">'
@@ -1064,6 +1086,48 @@ class TestNtlmCryptoAndAutoDiscovery(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 autodiscover.validate_discovered_https_url(bad_url, check_dns=False)
+
+        # Blocklist also covers CGNAT (100.64.0.0/10), 6to4 (2002::/16), and Teredo (2001::/32).
+        for extra_blocked in (
+            "100.64.0.1",
+            "100.100.100.200",
+            "::ffff:100.64.0.1",
+            "2002:a9fe:a9fe::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        ):
+            self.assertTrue(
+                autodiscover.is_blocked_discovered_ip(extra_blocked),
+                f"{extra_blocked} must be blocked",
+            )
+
+        # Autodiscover XML domain boundary: rejects third-party EwsUrl, allows same-domain & hosted Exchange.
+        evil_ad_xml = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">'
+            b'<Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">'
+            b"<Account><Protocol><Type>EXPR</Type><EwsUrl>https://evil.example.net/EWS/Exchange.asmx</EwsUrl></Protocol></Account>"
+            b"</Response></Autodiscover>"
+        )
+        with self.assertRaises(ValueError):
+            autodiscover.parse_autodiscover_xml(evil_ad_xml, email_domain="corp.example.com", check_dns=False)
+
+        for allowed_url in (
+            "https://webmail.corp.example.com/EWS/Exchange.asmx",
+            "https://outlook.office365.com/EWS/Exchange.asmx",
+            "https://outlook.office.com/EWS/Exchange.asmx",
+            "https://outlook.live.com/EWS/Exchange.asmx",
+            "https://partner.outlook.cn/EWS/Exchange.asmx",
+            "https://pod51.outlook.com/EWS/Exchange.asmx",
+        ):
+            ok_xml = (
+                b'<?xml version="1.0" encoding="utf-8"?>'
+                b'<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">'
+                b'<Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">'
+                + f"<Account><Protocol><Type>EXPR</Type><EwsUrl>{allowed_url}</EwsUrl></Protocol></Account>".encode("utf-8")
+                + b"</Response></Autodiscover>"
+            )
+            parsed_ok = autodiscover.parse_autodiscover_xml(ok_xml, email_domain="corp.example.com", check_dns=False)
+            self.assertEqual(parsed_ok["ewsUrl"], allowed_url)
 
         # Autodiscover XML: prefers EXPR over EXCH, rejects XXE
         ad_xml = (
@@ -2228,6 +2292,251 @@ class TestExchangeEwsE2E(unittest.TestCase):
                     self.assertEqual(th.get("folder"), "Security")
                 finally:
                     client.close()
+
+        asyncio.run(_run())
+
+    def test_wave1_ews_regressions_display_to_threading_cursor_retry_after_and_autodiscover_boundary(self):
+        # 1) EMAIL-01: EWS FindItem returning <t:DisplayTo> (without <t:ToRecipients>) populates "to"
+        self.ews_srv.add_message(
+            MockEwsMessage(
+                item_id="ITEM-DISP",
+                subject="DisplayTo Search Check",
+                body="Checking DisplayTo parsing",
+                from_name="Sender",
+                from_addr="sender@corp.example.com",
+                to_addrs=["Alice", "Bob"],
+                received_at="2026-12-22T02:00:00Z",
+                message_id="<disp-1@corp.example.com>",
+            )
+        )
+
+        # 2) EMAIL-03: Real validate_discovered_https_url enforces domain boundary & hosted Exchange redirects
+        evil_xml = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">'
+            b'<Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">'
+            b"<Account><Protocol><Type>EXPR</Type><EwsUrl>https://evil.example.net/EWS/Exchange.asmx</EwsUrl></Protocol></Account>"
+            b"</Response></Autodiscover>"
+        )
+        redirect_hosted_xml = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">'
+            b'<Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">'
+            b"<Account><Action>redirectUrl</Action>"
+            b"<RedirectUrl>https://autodiscover-s.outlook.com/autodiscover/autodiscover.xml</RedirectUrl>"
+            b"</Account></Response></Autodiscover>"
+        )
+        hosted_ews_xml = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">'
+            b'<Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">'
+            b"<Account><Protocol><Type>EXPR</Type><EwsUrl>https://outlook.office365.com/EWS/Exchange.asmx</EwsUrl></Protocol></Account>"
+            b"</Response></Autodiscover>"
+        )
+        with patch.object(autodiscover, "_host_resolves_to_blocked_ip", return_value=False):
+            # 2a) Third-party EwsUrl rejected by real validate_discovered_https_url
+            with patch.object(autodiscover.NtlmHttpClient, "request", return_value=(200, {}, evil_xml)):
+                with self.assertRaises(ValueError):
+                    autodiscover.fetch_autodiscover_ews_url(
+                        "https://autodiscover.corp.example.com/autodiscover/autodiscover.xml",
+                        email_address="alice@corp.example.com",
+                        username="alice@corp.example.com",
+                        password="secret",
+                    )
+
+            # 2b) Hosted Exchange XML <RedirectUrl> to autodiscover-s.outlook.com is followed cleanly!
+            requested_hosts: List[str] = []
+
+            def _fake_redirect_req(self_client: Any, *args: Any, **kwargs: Any) -> Tuple[int, Dict[str, str], bytes]:
+                requested_hosts.append(self_client.hostname)
+                if len(requested_hosts) == 1:
+                    return 200, {}, redirect_hosted_xml
+                return 200, {}, hosted_ews_xml
+
+            with patch.object(autodiscover.NtlmHttpClient, "request", autospec=True, side_effect=_fake_redirect_req):
+                resolved = autodiscover.fetch_autodiscover_ews_url(
+                    "https://autodiscover.corp.example.com/autodiscover/autodiscover.xml",
+                    email_address="alice@corp.example.com",
+                    username="alice@corp.example.com",
+                    password="secret",
+                )
+            self.assertEqual(resolved, "https://outlook.office365.com/EWS/Exchange.asmx")
+            self.assertEqual(requested_hosts, ["autodiscover.corp.example.com", "autodiscover-s.outlook.com"])
+
+            # 2c) Hosted Exchange HTTP 302 redirect is accepted, while third-party HTTP 302 is rejected!
+            requested_hosts.clear()
+
+            def _fake_302_hosted(self_client: Any, *args: Any, **kwargs: Any) -> Tuple[int, Dict[str, str], bytes]:
+                requested_hosts.append(self_client.hostname)
+                if len(requested_hosts) == 1:
+                    return 302, {"location": "https://autodiscover-s.outlook.com/autodiscover/autodiscover.xml"}, b""
+                return 200, {}, hosted_ews_xml
+
+            with patch.object(autodiscover.NtlmHttpClient, "request", autospec=True, side_effect=_fake_302_hosted):
+                resolved_302 = autodiscover.fetch_autodiscover_ews_url(
+                    "https://autodiscover.corp.example.com/autodiscover/autodiscover.xml",
+                    email_address="alice@corp.example.com",
+                    username="alice@corp.example.com",
+                    password="secret",
+                )
+            self.assertEqual(resolved_302, "https://outlook.office365.com/EWS/Exchange.asmx")
+            self.assertEqual(requested_hosts, ["autodiscover.corp.example.com", "autodiscover-s.outlook.com"])
+
+            with patch.object(
+                autodiscover.NtlmHttpClient,
+                "request",
+                return_value=(302, {"location": "https://evil.example.net/autodiscover/autodiscover.xml"}, b""),
+            ):
+                with self.assertRaises(ValueError):
+                    autodiscover.fetch_autodiscover_ews_url(
+                        "https://autodiscover.corp.example.com/autodiscover/autodiscover.xml",
+                        email_address="alice@corp.example.com",
+                        username="alice@corp.example.com",
+                        password="secret",
+                    )
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                self.ews_srv.find_item_display_to_only = True
+                try:
+                    sr = await email_mod.tool_search_emails({"subject": "DisplayTo Search Check"})
+                    self.assertEqual(len(sr["messages"]), 1)
+                    self.assertEqual(sr["messages"][0]["to"], ["Alice", "Bob"])
+                finally:
+                    self.ews_srv.find_item_display_to_only = False
+
+                # 3) EMAIL-02: Consecutive EWS replies preserve real inbound InternetMessageId threading
+                email_mod.state_store.load_from_json(None)
+                email_mod.state_store.record_thread(
+                    thread_id="email:disp-1@corp.example.com",
+                    root_id="<disp-1@corp.example.com>",
+                    message_id="<disp-1@corp.example.com>",
+                    references=["<disp-1@corp.example.com>"],
+                    subject="DisplayTo Search Check",
+                    reply_to="sender@corp.example.com",
+                    ews_item_id="ITEM-DISP",
+                    folder="INBOX",
+                )
+                self.ews_srv.sent_create_items.clear()
+                mid1 = await email_mod.handle_outbox({
+                    "action": "reply",
+                    "bot": {"id": "bot1", "name": "OpsBot"},
+                    "target": {"threadId": "email:disp-1@corp.example.com", "channelId": "sender@corp.example.com"},
+                    "payload": {"text": "First reply"},
+                })
+                assert mid1 is not None
+                self.assertTrue(email_mod.state_store.has_sent_message_id(mid1))
+                th_after_1 = email_mod.state_store.get_thread("email:disp-1@corp.example.com")
+                assert th_after_1 is not None
+                self.assertEqual(th_after_1.get("lastMessageId"), "<disp-1@corp.example.com>")
+                self.assertNotIn(mid1, th_after_1.get("references", []))
+
+                mid2 = await email_mod.handle_outbox({
+                    "action": "reply",
+                    "bot": {"id": "bot1", "name": "OpsBot"},
+                    "target": {"threadId": "email:disp-1@corp.example.com", "channelId": "sender@corp.example.com"},
+                    "payload": {"text": "Second consecutive reply"},
+                })
+                assert mid2 is not None
+                self.assertEqual(len(self.ews_srv.sent_create_items), 2)
+                self.assertEqual(self.ews_srv.sent_create_items[1]["in_reply_to"], "<disp-1@corp.example.com>")
+                self.assertNotIn(mid1, self.ews_srv.sent_create_items[1]["references"])
+
+                # 4) EMAIL-06: EWS 429 & 503 Retry-After forwarded onto OutboxError.retry_after_sec
+                for status_code, ra_val in ((429, "12"), (503, "7")):
+                    self.ews_srv.forced_http_status = status_code
+                    self.ews_srv.forced_http_headers = {"Retry-After": ra_val}
+                    try:
+                        with self.assertRaises(OutboxError) as ctx_ra:
+                            await email_mod.handle_outbox({
+                                "action": "send",
+                                "target": {"channelId": "sender@corp.example.com"},
+                                "payload": {"text": "throttled"},
+                            })
+                        self.assertEqual(ctx_ra.exception.disposition, "retryable")
+                        self.assertEqual(ctx_ra.exception.retry_after_sec, int(ra_val))
+                    finally:
+                        self.ews_srv.forced_http_status = None
+                        self.ews_srv.forced_http_headers = {}
+
+                # 5) EMAIL-05 (EWS): Mid-batch push_event failure still persists cursor progress for item #1
+                email_mod.state_store.reset_for_tests()
+                self.kv_store.clear()
+                self.pushed_events.clear()
+                cfg = email_mod.load_active_config()
+                poller = email_mod.EwsPoller(email_mod.conn, email_mod.state_store)
+                await poller.sync_once_isolated(cfg)  # baseline at 02:00:00Z
+
+                for idx, ts in ((1, "2026-12-22T02:01:00Z"), (2, "2026-12-22T02:02:00Z"), (3, "2026-12-22T02:03:00Z")):
+                    self.ews_srv.add_message(
+                        MockEwsMessage(
+                            item_id=f"PARTIAL-{idx}",
+                            subject=f"Partial {idx}",
+                            body=f"Body {idx}",
+                            received_at=ts,
+                            message_id=f"<partial-{idx}@corp.example.com>",
+                        )
+                    )
+
+                call_count = {"n": 0}
+
+                async def flaky_push(**kwargs: Any) -> Dict[str, Any]:
+                    call_count["n"] += 1
+                    if call_count["n"] == 2:
+                        raise RuntimeError("transient push failure on item 2")
+                    self.pushed_events.append(kwargs)
+                    return {"results": [{"status": "accepted"}]}
+
+                with patch.object(email_mod.conn, "push_event", new=AsyncMock(side_effect=flaky_push)):
+                    with self.assertRaises(RuntimeError):
+                        await poller.sync_once_isolated(cfg)
+
+                self.assertEqual([e["event_id"] for e in self.pushed_events], ["<partial-1@corp.example.com>"])
+                self.assertTrue(email_mod.state_store.has_ews_seen("PARTIAL-1"))
+                self.assertFalse(email_mod.state_store.has_ews_seen("PARTIAL-2"))
+                self.assertEqual(email_mod.state_store.ews_watermark_dt, "2026-12-22T02:01:00Z")
+                saved_raw = self.kv_store.get(email_mod.KV_STATE_KEY, "")
+                self.assertIn("2026-12-22T02:01:00Z", saved_raw)
+
+                # Recovery poll ingests #2 and #3 without duplicating #1!
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(
+                    [e["event_id"] for e in self.pushed_events],
+                    ["<partial-1@corp.example.com>", "<partial-2@corp.example.com>", "<partial-3@corp.example.com>"],
+                )
+
+                # 6) EwsPoller.run_loop respects EwsError.retry_after_sec on HTTP 429 (capped at 300s)
+                #    and does NOT increment consecutive_net_errors / trigger endpoint invalidation ("rediscover")!
+                sleeps: List[float] = []
+
+                async def _fake_wait(
+                    _async_stop: Any,
+                    _async_wake: Any,
+                    _stop_ev: Any,
+                    timeout_sec: float,
+                ) -> str:
+                    sleeps.append(timeout_sec)
+                    if len(sleeps) == 2:
+                        self.ews_srv.forced_http_headers = {"Retry-After": "999"}
+                    if len(sleeps) >= 3:
+                        return "stop"
+                    return "timeout"
+
+                self.ews_srv.forced_http_status = 429
+                self.ews_srv.forced_http_headers = {"Retry-After": "17"}
+                poller_429 = email_mod.EwsPoller(email_mod.conn, email_mod.state_store)
+                try:
+                    with patch.object(email_mod, "_wait_stop_or_wake", side_effect=_fake_wait):
+                        outcome = await poller_429.run_loop(
+                            cfg_override=cfg,
+                            max_consecutive_net_errors=2,
+                        )
+                    self.assertEqual(outcome, "stopped", "HTTP 429 must not trigger endpoint rediscover")
+                    self.assertEqual(sleeps, [17.0, 17.0, 300.0])
+                finally:
+                    self.ews_srv.forced_http_status = None
+                    self.ews_srv.forced_http_headers = {}
 
         asyncio.run(_run())
 

@@ -32,7 +32,7 @@ SDK_DIR = CONNECTOR_DIR.parents[1] / "sdks" / "python"
 if str(SDK_DIR) not in sys.path:
     sys.path.insert(0, str(SDK_DIR))
 
-from yi_connector import YcpConnector  # noqa: E402
+from yi_connector import OutboxError, YcpConnector  # noqa: E402
 
 from auth import UatAuthManager, run_cli_auth_flow, run_cli_revoke_uat  # noqa: E402
 from client import (  # noqa: E402
@@ -59,7 +59,12 @@ from messaging import (  # noqa: E402
     build_resolved_card,
     parse_feishu_message,
 )
-from streaming import StreamingManager, TypingReactionManager  # noqa: E402
+from streaming import (  # noqa: E402
+    RATE_LIMIT_CODE,
+    UNAVAILABLE_MSG_CODES,
+    StreamingManager,
+    TypingReactionManager,
+)
 from tools_bitable import register_bitable_tools  # noqa: E402
 from tools_calendar import register_calendar_tools  # noqa: E402
 from tools_common import register_common_tools  # noqa: E402
@@ -127,8 +132,10 @@ react_mgr = TypingReactionManager(feishu)
 event_dedup = EventDeduplicator()
 
 ASYNC_EVENT_ACK_BUDGET_SEC = 2.0
+_PERMANENT_OUTBOX_API_CODES = frozenset({230001, 230002, 230006, 230013, 99991672, 99991679})
 _event_tasks: Set[asyncio.Task[Any]] = set()
 _ws_loop_task: Optional[asyncio.Task[None]] = None
+_active_feishu_ws: Optional[BinaryWsClient] = None
 
 
 def cfg_str(key: str, env_key: str, default: str = "") -> str:
@@ -191,8 +198,46 @@ async def handle_auth_updated(params: Dict[str, Any]) -> None:
     await auth_mgr.handle_auth_updated_notification(params)
 
 
+def _map_outbox_error(exc: Exception) -> OutboxError:
+    if isinstance(exc, OutboxError):
+        return exc
+    safe_msg = redact_urls_in_text(str(exc))
+    if isinstance(exc, FeishuApiError):
+        if exc.code in UNAVAILABLE_MSG_CODES:
+            return OutboxError(safe_msg, disposition="gone")
+        if exc.code == RATE_LIMIT_CODE or exc.http_status == 429:
+            return OutboxError(safe_msg, disposition="retryable", retry_after_sec=exc.retry_after_sec or 5)
+        if exc.code in AUTH_EXPIRED_CODES:
+            return OutboxError(safe_msg, disposition="retryable")
+        if exc.code in _PERMANENT_OUTBOX_API_CODES or (
+            exc.http_status is not None and 400 <= exc.http_status < 500 and exc.http_status not in (408, 429)
+        ):
+            return OutboxError(safe_msg, disposition="permanent")
+        return OutboxError(safe_msg, disposition="retryable", retry_after_sec=exc.retry_after_sec)
+    if isinstance(exc, FeishuHttpError):
+        if exc.api_code in UNAVAILABLE_MSG_CODES:
+            return OutboxError(safe_msg, disposition="gone")
+        if exc.status_code == 429 or exc.api_code == RATE_LIMIT_CODE:
+            return OutboxError(safe_msg, disposition="retryable", retry_after_sec=exc.retry_after_sec or 5)
+        if 400 <= exc.status_code < 500 and exc.status_code not in (408, 429):
+            return OutboxError(safe_msg, disposition="permanent")
+        return OutboxError(safe_msg, disposition="retryable", retry_after_sec=exc.retry_after_sec)
+    if isinstance(exc, (ValueError, PermissionError)):
+        return OutboxError(safe_msg, disposition="permanent")
+    return OutboxError(safe_msg, disposition="retryable")
+
+
 @conn.on_outbox
 async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
+    try:
+        return await _handle_outbox_impl(env)
+    except OutboxError:
+        raise
+    except Exception as exc:
+        raise _map_outbox_error(exc) from exc
+
+
+async def _handle_outbox_impl(env: Dict[str, Any]) -> Optional[str]:
     action = str(env.get("action") or "send")
     target = env.get("target") or {}
     payload = env.get("payload") or {}
@@ -228,7 +273,10 @@ async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
             return await feishu.send_message("open_id", owner_open, "interactive", card)
         if chat_id:
             return await feishu.send_message("chat_id", chat_id, "interactive", card)
-        raise RuntimeError("Configure `ownerOpenId` or `defaultChatId` to deliver Feishu confirmation cards")
+        raise OutboxError(
+            "Configure `ownerOpenId` or `defaultChatId` to deliver Feishu confirmation cards",
+            disposition="permanent",
+        )
 
     # 1. If this reply matches an active CardKit streaming card, finalize that exact card in-place!
     finalized_mid = await stream_mgr.finalize_outbox_reply(env)
@@ -273,7 +321,10 @@ async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
         elif owner_open:
             sent_mid = await feishu.send_message("open_id", owner_open, msg_type, content)
         else:
-            raise RuntimeError("No target chatId or ownerOpenId available for Feishu outbound message")
+            raise OutboxError(
+                "No target chatId or ownerOpenId available for Feishu outbound message",
+                disposition="permanent",
+            )
 
     # 2. Send any validated outbound attachments (verified by Rust media_guard + Python media.py)
     att_reply_to = effective_reply_to if effective_reply_to.startswith("om_") else None
@@ -471,6 +522,7 @@ async def _dispatch_data_frame(ws: BinaryWsClient, frame: Frame, raw_payload: by
 
 
 async def feishu_ws_loop() -> None:
+    global _active_feishu_ws
     if not feishu.app_id or not feishu.app_secret:
         await conn.report_status(
             "degraded",
@@ -485,13 +537,17 @@ async def feishu_ws_loop() -> None:
         return
 
     backoff = 2.0
-    while True:
+    while not conn._stop.is_set():
         ws: Optional[BinaryWsClient] = None
         assembler = FrameAssembler(ttl_sec=30.0)
         try:
             if not feishu.bot_open_id:
                 await feishu.load_bot_info()
+            if conn._stop.is_set():
+                break
             ep = await feishu.fetch_ws_endpoint()
+            if conn._stop.is_set():
+                break
             ws_url = str(ep.get("URL") or "")
             parsed = urllib.parse.urlparse(ws_url)
             client_cfg = ep.get("ClientConfig") or {}
@@ -500,6 +556,9 @@ async def feishu_ws_loop() -> None:
             qs = urllib.parse.parse_qs(parsed.query)
             service_id = int((qs.get("service_id") or ["0"])[0])
             ws = await BinaryWsClient.connect(ws_url, max_size=WS_MAX_FRAME_BYTES)
+            if conn._stop.is_set():
+                break
+            _active_feishu_ws = ws
             backoff = 2.0
             await conn.report_status(
                 "ok",
@@ -509,23 +568,34 @@ async def feishu_ws_loop() -> None:
 
             async def pinger() -> None:
                 assert ws is not None
-                while True:
-                    await asyncio.sleep(ping_sec)
+                while not conn._stop.is_set():
+                    try:
+                        await asyncio.wait_for(conn._stop.wait(), timeout=ping_sec)
+                        return
+                    except asyncio.TimeoutError:
+                        pass
                     f = Frame(service=service_id, method=0, headers=[("type", "ping")])
                     await ws.send_binary(f.encode())
 
             ping_task = asyncio.create_task(pinger())
+            stop_task = asyncio.create_task(conn._stop.wait())
+            recv_task: Optional[asyncio.Task[Any]] = None
             try:
-                while True:
+                while not conn._stop.is_set():
                     recv_task = asyncio.create_task(asyncio.wait_for(ws.recv_message(), timeout=recv_timeout))
-                    done, _ = await asyncio.wait({recv_task, ping_task}, return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait(
+                        {recv_task, ping_task, stop_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if stop_task in done and conn._stop.is_set():
+                        break
                     if ping_task in done:
-                        recv_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await recv_task
+                        if conn._stop.is_set():
+                            break
                         exc = ping_task.exception() if not ping_task.cancelled() else None
                         raise exc or ConnectionError("Feishu WS ping task stopped unexpectedly")
                     pkt = recv_task.result()
+                    recv_task = None
                     if pkt is None:
                         break
                     _op, raw = pkt
@@ -547,10 +617,23 @@ async def feishu_ws_loop() -> None:
                             "dispatch_data_frame",
                         )
             finally:
+                if recv_task is not None:
+                    if not recv_task.done():
+                        recv_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await recv_task
+                    recv_task = None
+                stop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await stop_task
                 ping_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await ping_task
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
+            if conn._stop.is_set():
+                break
             safe_err = redact_urls_in_text(str(exc))
             sys.stderr.write(f"[feishu-bot] long-connection error: {safe_err}\n")
             sys.stderr.flush()
@@ -563,9 +646,18 @@ async def feishu_ws_loop() -> None:
             except Exception:
                 pass
         finally:
-            if ws:
-                await ws.close()
-        await asyncio.sleep(backoff)
+            if ws is not None:
+                if _active_feishu_ws is ws:
+                    _active_feishu_ws = None
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(ws.close(), timeout=1.0)
+        if conn._stop.is_set():
+            break
+        try:
+            await asyncio.wait_for(conn._stop.wait(), timeout=backoff)
+            break
+        except asyncio.TimeoutError:
+            pass
         backoff = min(backoff * 2.0, 30.0)
 
 
@@ -575,7 +667,32 @@ async def on_ready() -> None:
     await auth_mgr.push_status_metrics("ok", "Feishu connector starting")
     if _ws_loop_task is not None and not _ws_loop_task.done():
         return
-    _ws_loop_task = asyncio.create_task(feishu_ws_loop())
+    _ws_loop_task = conn._spawn_task(feishu_ws_loop())
+
+
+@conn.on_shutdown
+async def on_shutdown() -> None:
+    global _ws_loop_task, _active_feishu_ws
+    ws = _active_feishu_ws
+    _active_feishu_ws = None
+    if ws is not None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ws.close(), timeout=1.0)
+    ws_task = _ws_loop_task
+    _ws_loop_task = None
+    if ws_task is not None and not ws_task.done():
+        ws_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await ws_task
+    pending_events = list(_event_tasks)
+    for t in pending_events:
+        if not t.done():
+            t.cancel()
+    if pending_events:
+        await asyncio.gather(*pending_events, return_exceptions=True)
+    _event_tasks.clear()
+    await stream_mgr.shutdown()
+    await auth_mgr.shutdown()
 
 
 def _check_config() -> int:
@@ -610,28 +727,32 @@ def _check_config() -> int:
         print(json.dumps({"ok": False, "error": f"Feishu rejected credentials: {msg}"}))
         return 1
     except urllib.error.HTTPError as exc:
-        err_text = ""
         try:
-            if exc.fp is not None:
-                err_text = exc.read(4096).decode("utf-8", errors="replace")
-        except Exception:
             err_text = ""
-        err_obj: Any = None
-        if err_text.strip():
             try:
-                err_obj = json.loads(err_text)
+                if exc.fp is not None:
+                    err_text = exc.read(4096).decode("utf-8", errors="replace")
             except Exception:
-                err_obj = None
-        if isinstance(err_obj, dict) and (err_obj.get("code") is not None or err_obj.get("msg")):
-            code = err_obj.get("code")
-            msg = str(err_obj.get("msg") or "").strip()
-            detail = f"{msg} (code {code})" if (msg and code is not None) else (msg or f"code {code}")
-            prefix = "Feishu rejected credentials" if 400 <= exc.code < 500 else f"Feishu API error (HTTP {exc.code})"
-            print(json.dumps({"ok": False, "error": f"{prefix}: {detail}"}))
-        else:
-            snippet = redact_urls_in_text(err_text.strip()[:300]) or str(exc.reason or "")
-            print(json.dumps({"ok": False, "error": f"Feishu API returned HTTP {exc.code}: {snippet}"}))
-        return 1
+                err_text = ""
+            err_obj: Any = None
+            if err_text.strip():
+                try:
+                    err_obj = json.loads(err_text)
+                except Exception:
+                    err_obj = None
+            if isinstance(err_obj, dict) and (err_obj.get("code") is not None or err_obj.get("msg")):
+                code = err_obj.get("code")
+                msg = str(err_obj.get("msg") or "").strip()
+                detail = f"{msg} (code {code})" if (msg and code is not None) else (msg or f"code {code}")
+                prefix = "Feishu rejected credentials" if 400 <= exc.code < 500 else f"Feishu API error (HTTP {exc.code})"
+                print(json.dumps({"ok": False, "error": f"{prefix}: {detail}"}))
+            else:
+                snippet = redact_urls_in_text(err_text.strip()[:300]) or str(exc.reason or "")
+                print(json.dumps({"ok": False, "error": f"Feishu API returned HTTP {exc.code}: {snippet}"}))
+            return 1
+        finally:
+            with contextlib.suppress(Exception):
+                exc.close()
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"Unable to reach Feishu API: {redact_urls_in_text(str(exc))}"}))
         return 1

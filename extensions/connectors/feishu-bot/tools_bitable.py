@@ -192,14 +192,18 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     @conn.mcp_tool(
         name="feishu_bitable_table_write",
         domain="bitable",
-        description="Create or update Bitable tables or views (`table`|`view`: `create`|`batch_create`|`patch`).",
+        description="Create or update Bitable tables (`create`|`batch_create`|`patch`) or views (`create`|`patch`).",
         read_only=False,
         destructive=False,
         input_schema={
             "type": "object",
             "properties": {
                 "resource": {"type": "string", "enum": ["table", "view"], "default": "table"},
-                "action": {"type": "string", "enum": ["create", "batch_create", "patch"]},
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "batch_create", "patch"],
+                    "description": "Operation to perform (`batch_create` is supported for `table` only).",
+                },
                 "app_token": {"type": "string"},
                 "table_id": {"type": "string"},
                 "table": {"type": "object"},
@@ -269,6 +273,8 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
                         token_override=tok,
                     )
                     return res.get("data") or {}
+                if action == "batch_create":
+                    raise ValueError("`batch_create` is only supported for resource='table', not resource='view'")
             raise ValueError(f"Unsupported {resource}/{action}")
 
         return await auth_mgr.invoke_with_auth(

@@ -23,7 +23,9 @@ impl Store {
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "cache_size", -16000)?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS vaults (
@@ -64,6 +66,7 @@ impl Store {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_hist_ts ON history(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_hist_note ON history(vault_id, rel_path, created_at DESC);
 
             CREATE TABLE IF NOT EXISTS pending_writes (
                 pending_id TEXT PRIMARY KEY,
@@ -78,6 +81,7 @@ impl Store {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_pw_ts ON pending_writes(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_pw_note ON pending_writes(vault_id, rel_path);
 
             CREATE TABLE IF NOT EXISTS kv (
                 k TEXT PRIMARY KEY,
@@ -613,6 +617,24 @@ impl Store {
         let g = self.conn.lock().unwrap();
         g.execute("DELETE FROM history WHERE undo_id = ?1", params![undo_id])?;
         Ok(())
+    }
+
+    /// Delete older non-tombstone history rows for a single note beyond the newest `keep` snapshots
+    /// directly in SQLite without loading `before_raw` / `after_raw` / asset blobs into RAM.
+    pub fn trim_history_for_note(&self, vault_id: &str, rel_path: &str, keep: usize) -> Result<usize> {
+        let g = self.conn.lock().unwrap();
+        let n = g.execute(
+            "DELETE FROM history
+             WHERE vault_id = ?1 AND rel_path = ?2 AND kind != 'delete'
+               AND undo_id NOT IN (
+                   SELECT undo_id FROM history
+                   WHERE vault_id = ?1 AND rel_path = ?2 AND kind != 'delete'
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT ?3
+               )",
+            params![vault_id, rel_path, keep as i64],
+        )?;
+        Ok(n)
     }
 
     // ---- Pending AI writes ----

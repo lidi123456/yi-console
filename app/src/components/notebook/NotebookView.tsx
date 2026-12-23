@@ -52,12 +52,15 @@ import type { NotebookMarkdownLinkHandlers, ResolvedOutputEntry } from './Notebo
 
 const t = getT('notebook');
 const tNotes = getT('notes');
+const SOURCE_SERIALIZE_DEBOUNCE_MS = 250;
 
 export type NotebookViewMode = 'notebook' | 'raw';
 
 export interface NotebookViewHandle {
   openFind: () => void;
   closeFind: () => void;
+  flush: () => string | undefined;
+  isDirty: () => boolean;
 }
 
 export interface NotebookViewProps extends NotebookMarkdownLinkHandlers {
@@ -478,22 +481,59 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
   const rootRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
 
-  // Cache last self-serialized `(raw, doc)` so parent echo updates do not re-parse JSON on every keystroke
-  const lastSavedRef = useRef<{ raw: string; doc: NotebookDocument } | null>(null);
+  // Cache last self-serialized `(path, raw, doc, sig)` so exact & backend skinny-save echoes
+  // neither re-parse JSON needlessly nor wipe newer buffered cell keystrokes.
+  const lastSavedRef = useRef<{
+    path: string;
+    raw: string;
+    doc: NotebookDocument;
+    sig: string | null;
+  } | null>(null);
   const lastRawEditRef = useRef<string | null>(null);
   const lastRawEditSigRef = useRef<string | null>(null);
   const fullRawReqRef = useRef(0);
   const prevRawRef = useRef<string>(raw);
   const appliedJumpKeyRef = useRef<string | null>(null);
   const jumpFlashTimerRef = useRef<number | null>(null);
+  // Buffered cell-source draft for 250ms debounced serialization on keystrokes
+  const pendingDocRef = useRef<NotebookDocument | null>(null);
+  const pendingPathRef = useRef<string>(path);
+  const serializeTimerRef = useRef<number | null>(null);
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
+  const onOpenNoteLinkRef = useRef(onOpenNoteLink);
+  onOpenNoteLinkRef.current = onOpenNoteLink;
+  const onOpenWikilinkRef = useRef(onOpenWikilink);
+  onOpenWikilinkRef.current = onOpenWikilink;
+  const onOpenFileLinkRef = useRef(onOpenFileLink);
+  onOpenFileLinkRef.current = onOpenFileLink;
+  const onQuoteCellRef = useRef(onQuoteCell);
+  onQuoteCellRef.current = onQuoteCell;
+  const flushPendingDocRef = useRef<(updateUi?: boolean) => string | undefined>(() => undefined);
 
   const parsed = useMemo(() => {
-    if (lastSavedRef.current && lastSavedRef.current.raw === raw) {
-      return { doc: lastSavedRef.current.doc, error: null };
+    if (
+      lastSavedRef.current &&
+      lastSavedRef.current.path === path &&
+      lastSavedRef.current.raw === raw
+    ) {
+      return { doc: lastSavedRef.current.doc, error: null, isOwnEcho: true, isExactEcho: true };
     }
-    return parseNotebook(raw);
-  }, [raw]);
-  const doc = parsed.doc;
+    const res = parseNotebook(raw);
+    const isSigEcho = Boolean(
+      res.doc &&
+        lastSavedRef.current &&
+        lastSavedRef.current.path === path &&
+        lastSavedRef.current.sig !== null &&
+        buildNotebookStructuralSignature(res.doc) === lastSavedRef.current.sig,
+    );
+    return { doc: res.doc, error: res.error, isOwnEcho: isSigEcho, isExactEcho: false };
+  }, [raw, path]);
+  const isExternalRaw = raw !== prevRawRef.current && !parsed.isOwnEcho;
+  const doc =
+    !isExternalRaw && pendingDocRef.current && pendingPathRef.current === path
+      ? pendingDocRef.current
+      : parsed.doc;
 
   // Per-path resolved detached output cache (`refId:sha256` -> `{ value, mime }`)
   const resolvedCacheRef = useRef<Map<string, ResolvedOutputEntry>>(new Map());
@@ -506,10 +546,21 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
   const effectiveReadOnly = readOnly || Boolean(doc?._convertedFromV3) || !onChange;
   const isSkinny = Boolean(hasDetached || (doc && hasDetachedOutputs(doc)));
 
+  // Mirror `CodeEditor.tsx` committedRef: keep the active path's `onChange`/`readOnly` frozen
+  // across a `path` prop change until `useEffect([path])` cleanup flushes the previous document.
+  const latestPropsRef = useRef({ onChange, readOnly: effectiveReadOnly });
+  latestPropsRef.current = { onChange, readOnly: effectiveReadOnly };
+  const committedRef = useRef({ path, onChange, readOnly: effectiveReadOnly });
+  if (committedRef.current.path === path) {
+    committedRef.current.onChange = onChange;
+    committedRef.current.readOnly = effectiveReadOnly;
+  }
+
   const [internalViewMode, setInternalViewMode] = useState<NotebookViewMode>('notebook');
   const viewMode = controlledViewMode ?? internalViewMode;
   const setViewMode = useCallback(
     (next: NotebookViewMode) => {
+      if (next === 'raw') flushPendingDocRef.current();
       if (controlledViewMode === undefined) setInternalViewMode(next);
       onViewModeChange?.(next);
     },
@@ -551,13 +602,102 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
   const effectiveReadOnlyRef = useRef<boolean>(effectiveReadOnly);
   effectiveReadOnlyRef.current = effectiveReadOnly;
 
-  // Reset per-document transient UI state on path switch
+  const flushPendingDoc = useCallback((updateUi = true): string | undefined => {
+    if (serializeTimerRef.current !== null) {
+      window.clearTimeout(serializeTimerRef.current);
+      serializeTimerRef.current = null;
+    }
+    const pending = pendingDocRef.current;
+    if (!pending) return undefined;
+    pendingDocRef.current = null;
+    const {
+      path: committedPath,
+      onChange: committedOnChange,
+      readOnly: committedReadOnly,
+    } = committedRef.current;
+    if (!committedOnChange || committedReadOnly) return undefined;
+    const nextRaw = serializeNotebook(pending);
+    lastSavedRef.current = {
+      path: committedPath,
+      raw: nextRaw,
+      doc: pending,
+      sig: buildNotebookStructuralSignature(pending),
+    };
+    lastRawEditRef.current = null;
+    if (updateUi) {
+      setFullRaw(null);
+      setRawDraft(null);
+      setRawJsonError(null);
+    }
+    committedOnChange(nextRaw);
+    return nextRaw;
+  }, []);
+  flushPendingDocRef.current = flushPendingDoc;
+
+  const handleSave = useCallback(() => {
+    flushPendingDoc();
+    onSaveRef.current?.();
+  }, [flushPendingDoc]);
+
+  const handleOpenNoteLink = useCallback(
+    (vaultId: string, relPath: string, anchor?: string, opts?: { newView?: boolean }) => {
+      flushPendingDoc();
+      onOpenNoteLinkRef.current?.(vaultId, relPath, anchor, opts);
+    },
+    [flushPendingDoc],
+  );
+
+  const handleOpenWikilink = useCallback(
+    (target: string) => {
+      flushPendingDoc();
+      onOpenWikilinkRef.current?.(target);
+    },
+    [flushPendingDoc],
+  );
+
+  const handleOpenFileLink = useCallback(
+    (filePath: string, line?: number) => {
+      flushPendingDoc();
+      onOpenFileLinkRef.current?.(filePath, line);
+    },
+    [flushPendingDoc],
+  );
+
+  const handleQuoteCell = useCallback(
+    (cellIndex: number, text: string, cellType: string) => {
+      const liveText = docRef.current?.cells[cellIndex]?.source ?? text;
+      flushPendingDoc();
+      onQuoteCellRef.current?.(cellIndex, liveText, cellType);
+    },
+    [flushPendingDoc],
+  );
+
+  // Flush buffered source edits if a controlled parent switches to Raw JSON mode
   useEffect(() => {
+    if (viewMode === 'raw' && pendingDocRef.current) {
+      flushPendingDoc();
+    }
+  }, [viewMode, flushPendingDoc]);
+
+  // Flush previous document via committedRef on path switch or unmount, then reset transient UI state
+  useEffect(() => {
+    committedRef.current = {
+      path,
+      onChange: latestPropsRef.current.onChange,
+      readOnly: latestPropsRef.current.readOnly,
+    };
     fullRawReqRef.current += 1;
     appliedJumpKeyRef.current = null;
+    lastSavedRef.current = null;
     lastRawEditRef.current = null;
     lastRawEditSigRef.current = null;
     prevRawRef.current = raw;
+    if (serializeTimerRef.current !== null) {
+      window.clearTimeout(serializeTimerRef.current);
+      serializeTimerRef.current = null;
+    }
+    pendingDocRef.current = null;
+    pendingPathRef.current = path;
     if (jumpFlashTimerRef.current) {
       window.clearTimeout(jumpFlashTimerRef.current);
       jumpFlashTimerRef.current = null;
@@ -573,21 +713,22 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
     setRawJsonError(null);
     // Reset only uncontrolled internal mode so mount/remount never overrides a parent's controlled viewMode
     setInternalViewMode('notebook');
-  }, [path]);
 
-  useEffect(() => {
     return () => {
       fullRawReqRef.current += 1;
       if (jumpFlashTimerRef.current) {
         window.clearTimeout(jumpFlashTimerRef.current);
         jumpFlashTimerRef.current = null;
       }
+      flushPendingDoc(false);
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path, flushPendingDoc]);
 
   // Invalidate stale `fullRaw` / `rawDraft` whenever `raw` changes outside our own Raw JSON edits
   // (e.g. Notebook-mode edits or external AI/disk reloads), while preserving `fullRaw` when the
-  // backend echoes back a skinny re-detached snapshot of our own Raw JSON save.
+  // backend echoes back a skinny re-detached snapshot of our own Raw JSON save and preserving
+  // in-progress buffered cell typing across backend skinny-save echoes.
   useEffect(() => {
     if (raw === prevRawRef.current) return;
     prevRawRef.current = raw;
@@ -613,10 +754,27 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
     setLoadingFullRaw(false);
     setRawDraft(null);
     setRawJsonError(null);
-    if (!lastSavedRef.current || lastSavedRef.current.raw !== raw) {
-      setExternalReloadGen((g) => g + 1);
+    if (parsed.isOwnEcho) {
+      if (parsed.doc && lastSavedRef.current && lastSavedRef.current.path === path) {
+        lastSavedRef.current = {
+          path,
+          raw,
+          doc: parsed.doc,
+          // Keep `sig` across the immediate parent exact echo (while awaiting backend save),
+          // and consume it once the non-exact backend skinny-save echo arrives so later
+          // external detached-output updates or conflict reloads still bump `externalReloadGen`.
+          sig: parsed.isExactEcho ? lastSavedRef.current.sig : null,
+        };
+      }
+      return;
     }
-  }, [raw]);
+    if (serializeTimerRef.current !== null) {
+      window.clearTimeout(serializeTimerRef.current);
+      serializeTimerRef.current = null;
+    }
+    pendingDocRef.current = null;
+    setExternalReloadGen((g) => g + 1);
+  }, [raw, path, parsed]);
 
   // Default to Cell Diff view whenever a new pending AI proposal arrives
   useEffect(() => {
@@ -675,8 +833,14 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
       closeFind() {
         setFindOpen(false);
       },
+      flush() {
+        return flushPendingDoc(true);
+      },
+      isDirty() {
+        return Boolean(pendingDocRef.current) && !committedRef.current.readOnly;
+      },
     }),
-    [setViewMode],
+    [setViewMode, flushPendingDoc],
   );
 
   // Scoped Search matches
@@ -710,31 +874,56 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
     return { error: null, summary: diffNotebooks(doc, parsedPending.doc) };
   }, [pendingRaw, doc]);
 
-  const commitDoc = useCallback(
-    (nextDoc: NotebookDocument) => {
-      if (!onChange || effectiveReadOnlyRef.current) return;
-      const nextRaw = serializeNotebook(nextDoc);
-      lastSavedRef.current = { raw: nextRaw, doc: nextDoc };
-      lastRawEditRef.current = null;
-      setFullRaw(null);
-      setRawDraft(null);
-      setRawJsonError(null);
-      onChange(nextRaw);
-    },
-    [onChange],
-  );
+  const commitDoc = useCallback((nextDoc: NotebookDocument) => {
+    if (serializeTimerRef.current !== null) {
+      window.clearTimeout(serializeTimerRef.current);
+      serializeTimerRef.current = null;
+    }
+    pendingDocRef.current = null;
+    docRef.current = nextDoc;
+    const {
+      path: committedPath,
+      onChange: committedOnChange,
+      readOnly: committedReadOnly,
+    } = committedRef.current;
+    if (!committedOnChange || committedReadOnly) return;
+    const nextRaw = serializeNotebook(nextDoc);
+    lastSavedRef.current = {
+      path: committedPath,
+      raw: nextRaw,
+      doc: nextDoc,
+      sig: buildNotebookStructuralSignature(nextDoc),
+    };
+    lastRawEditRef.current = null;
+    setFullRaw(null);
+    setRawDraft(null);
+    setRawJsonError(null);
+    committedOnChange(nextRaw);
+  }, []);
 
   // Stable cell selection & mutation callbacks (read live state via refs to keep React.memo intact)
-  const handleSelectCell = useCallback((id: string) => {
-    setSelectedCellId(id);
-    setEditingCellId((cur) => (cur && cur !== id ? null : cur));
-  }, []);
+  const handleSelectCell = useCallback(
+    (id: string) => {
+      if (editingCellIdRef.current && editingCellIdRef.current !== id) {
+        flushPendingDoc();
+      }
+      setSelectedCellId(id);
+      setEditingCellId((cur) => (cur && cur !== id ? null : cur));
+    },
+    [flushPendingDoc],
+  );
 
-  const handleStartEditCell = useCallback((id: string) => {
-    if (effectiveReadOnlyRef.current) return;
-    setSelectedCellId(id);
-    setEditingCellId(id);
-  }, []);
+  const handleStartEditCell = useCallback(
+    (id: string) => {
+      if (effectiveReadOnlyRef.current) return;
+      if (editingCellIdRef.current && editingCellIdRef.current !== id) {
+        flushPendingDoc();
+      }
+      setSelectedCellId(id);
+      setEditingCellId(id);
+    },
+    [flushPendingDoc],
+  );
 
   const handleInsertCell = useCallback(
     (index: number, cellType: NotebookCellType) => {
@@ -757,12 +946,22 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
 
   const handleChangeSource = useCallback(
     (index: number, nextSource: string) => {
-      const cur = docRef.current;
-      if (!cur || effectiveReadOnlyRef.current) return;
+      const cur = pendingDocRef.current ?? docRef.current;
+      if (!cur || committedRef.current.readOnly) return;
       const next = updateCellSource(cur, index, nextSource);
-      if (next !== cur) commitDoc(next);
+      if (next === cur) return;
+      pendingDocRef.current = next;
+      pendingPathRef.current = committedRef.current.path;
+      docRef.current = next;
+      if (serializeTimerRef.current !== null) {
+        window.clearTimeout(serializeTimerRef.current);
+      }
+      serializeTimerRef.current = window.setTimeout(() => {
+        serializeTimerRef.current = null;
+        flushPendingDoc();
+      }, SOURCE_SERIALIZE_DEBOUNCE_MS);
     },
-    [commitDoc],
+    [flushPendingDoc],
   );
 
   const handleMoveCell = useCallback(
@@ -833,38 +1032,42 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
     [commitDoc],
   );
 
-  const handleFinishEdit = useCallback((advanceNext: boolean) => {
-    const cur = docRef.current;
-    const activeId = editingCellIdRef.current;
-    if (!cur) {
+  const handleFinishEdit = useCallback(
+    (advanceNext: boolean) => {
+      flushPendingDoc();
+      const cur = docRef.current;
+      const activeId = editingCellIdRef.current;
+      if (!cur) {
+        setEditingCellId(null);
+        window.requestAnimationFrame(() => {
+          rootRef.current?.focus({ preventScroll: true });
+        });
+        return;
+      }
+      const curIdx = activeId ? cur.cells.findIndex((c) => c.id === activeId) : -1;
+      let targetIdx = curIdx;
       setEditingCellId(null);
+      if (advanceNext && curIdx >= 0 && curIdx + 1 < cur.cells.length) {
+        targetIdx = curIdx + 1;
+        const nextCell = cur.cells[targetIdx];
+        setSelectedCellId(nextCell.id);
+      }
       window.requestAnimationFrame(() => {
+        if (targetIdx >= 0) {
+          const el = scrollerRef.current?.querySelector<HTMLElement>(
+            `[data-nb-cell-index="${targetIdx}"]`,
+          );
+          if (el) {
+            if (advanceNext) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            el.focus({ preventScroll: true });
+            return;
+          }
+        }
         rootRef.current?.focus({ preventScroll: true });
       });
-      return;
-    }
-    const curIdx = activeId ? cur.cells.findIndex((c) => c.id === activeId) : -1;
-    let targetIdx = curIdx;
-    setEditingCellId(null);
-    if (advanceNext && curIdx >= 0 && curIdx + 1 < cur.cells.length) {
-      targetIdx = curIdx + 1;
-      const nextCell = cur.cells[targetIdx];
-      setSelectedCellId(nextCell.id);
-    }
-    window.requestAnimationFrame(() => {
-      if (targetIdx >= 0) {
-        const el = scrollerRef.current?.querySelector<HTMLElement>(
-          `[data-nb-cell-index="${targetIdx}"]`,
-        );
-        if (el) {
-          if (advanceNext) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-          el.focus({ preventScroll: true });
-          return;
-        }
-      }
-      rootRef.current?.focus({ preventScroll: true });
-    });
-  }, []);
+    },
+    [flushPendingDoc],
+  );
 
   const handleClearAllOutputs = async () => {
     const cur = docRef.current;
@@ -883,13 +1086,15 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
   };
 
   const handleExportMd = () => {
+    flushPendingDoc();
     if (onExportMarkdown) {
       onExportMarkdown();
       return;
     }
-    if (!doc) return;
+    const cur = docRef.current;
+    if (!cur) return;
     const stem = basename(path).replace(/\.ipynb$/i, '') || 'notebook';
-    const md = notebookToMarkdown(doc, stem);
+    const md = notebookToMarkdown(cur, stem);
     void downloadText(`${stem}.md`, md, 'text/markdown').catch((e) => {
       toast(e instanceof Error ? e.message : String(e), 'error');
     });
@@ -897,7 +1102,9 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
 
   const handleLoadFullRaw = async () => {
     if (!onLoadFullRaw || loadingFullRaw) return;
-    if (dirty) {
+    const hadPending = Boolean(pendingDocRef.current);
+    flushPendingDoc();
+    if (dirty || hadPending) {
       const ok = await askConfirm({
         title: t('unsavedLoadFullTitle'),
         message: t('unsavedLoadFullMessage'),
@@ -941,9 +1148,10 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
       return;
     }
     setRawJsonError(null);
-    lastSavedRef.current = { raw: nextText, doc: check.doc };
+    const sig = buildNotebookStructuralSignature(check.doc);
+    lastSavedRef.current = { path: committedRef.current.path, raw: nextText, doc: check.doc, sig };
     lastRawEditRef.current = nextText;
-    lastRawEditSigRef.current = buildNotebookStructuralSignature(check.doc);
+    lastRawEditSigRef.current = sig;
     if (fullRaw !== null) setFullRaw(nextText);
     onChange?.(nextText);
   };
@@ -966,7 +1174,7 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
       if (onSave) {
         e.preventDefault();
         e.stopPropagation();
-        onSave();
+        handleSave();
       }
       return;
     }
@@ -1067,6 +1275,12 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
       ref={rootRef}
       tabIndex={-1}
       className={`nb-root ${compact ? 'is-compact' : ''} ${effectiveReadOnly ? 'is-readonly' : ''}`}
+      onBlur={(e) => {
+        if (!pendingDocRef.current) return;
+        const nextTarget = e.relatedTarget as HTMLElement | null;
+        if (nextTarget && e.currentTarget.contains(nextTarget) && nextTarget.closest('.cm-editor')) return;
+        flushPendingDoc();
+      }}
       onKeyDown={onRootKeyDown}
     >
       {/* Compact Pro IDE Sub-Toolbar (34px) */}
@@ -1587,11 +1801,11 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
                       onLoadOutput={onLoadOutput}
                       onConflictReload={onConflictReload}
                       onResolveImage={onResolveImage}
-                      onOpenNoteLink={onOpenNoteLink}
-                      onOpenWikilink={onOpenWikilink}
-                      onOpenFileLink={onOpenFileLink}
-                      onQuoteCell={onQuoteCell}
-                      onSave={onSave}
+                      onOpenNoteLink={onOpenNoteLink ? handleOpenNoteLink : undefined}
+                      onOpenWikilink={onOpenWikilink ? handleOpenWikilink : undefined}
+                      onOpenFileLink={onOpenFileLink ? handleOpenFileLink : undefined}
+                      onQuoteCell={onQuoteCell ? handleQuoteCell : undefined}
+                      onSave={onSave ? handleSave : undefined}
                     />
                   );
                 })

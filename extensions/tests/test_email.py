@@ -2497,6 +2497,200 @@ class TestEmailConnectorE2E(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave1_imap_regressions_idle_tls13_cursor_persist_empty_to_shutdown_and_manifest(self):
+        # 1) CONN-I18N-01: English setup.modeLabel exists in manifest.json
+        manifest = json.loads((EMAIL_DIR / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["setup"].get("modeLabel"), "Auto-Detect (Exchange / IMAP)")
+
+        # 2) EMAIL-06: @conn.on_shutdown hook is registered and stops poller
+        self.assertTrue(email_mod.conn._shutdown_handlers, "Expected @conn.on_shutdown handler registered")
+
+        # 3) EMAIL-04: imap_idle_wait handles ssl.SSLWantReadError & BlockingIOError without disconnecting
+        import ssl as _ssl
+
+        class _FakeSock:
+            def __init__(self) -> None:
+                self._timeout: Optional[float] = 10.0
+
+            def gettimeout(self) -> Optional[float]:
+                return self._timeout
+
+            def settimeout(self, t: Optional[float]) -> None:
+                self._timeout = t
+
+        class _FakeImap:
+            def __init__(self) -> None:
+                self.sock = _FakeSock()
+                self.file = None
+                self.tagged_commands: Dict[bytes, Any] = {}
+                self.sent: List[bytes] = []
+                self._steps = iter([
+                    b"+ idling\r\n",
+                    _ssl.SSLWantReadError("TLS 1.3 NewSessionTicket"),
+                    BlockingIOError("would block"),
+                    b"* 2 EXISTS\r\n",
+                    b"T1 OK IDLE terminated\r\n",
+                ])
+
+            def _new_tag(self) -> bytes:
+                return b"T1"
+
+            def socket(self) -> Any:
+                return self.sock
+
+            def send(self, data: bytes) -> None:
+                self.sent.append(data)
+
+            def readline(self) -> bytes:
+                nxt = next(self._steps)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+        fake_imap = _FakeImap()
+        stop_ev = threading.Event()
+        with patch.object(email_mod.select, "select", return_value=([fake_imap.sock], [], [])):
+            saw = email_mod.imap_idle_wait(fake_imap, stop_ev, renew_sec=5.0)
+        self.assertTrue(saw)
+        self.assertIn(b"DONE\r\n", fake_imap.sent)
+
+        # Also test non-blocking 1-byte probe on real unbuffered socketpair with split TCP frame
+        s_client, s_server = socket.socketpair()
+        try:
+            class _RealPairImap:
+                def __init__(self, sock: socket.socket) -> None:
+                    self.sock = sock
+                    self.file = sock.makefile("rb", buffering=0)
+                    self.tagged_commands: Dict[bytes, Any] = {}
+
+                def _new_tag(self) -> bytes:
+                    return b"T2"
+
+                def socket(self) -> socket.socket:
+                    return self.sock
+
+                def send(self, data: bytes) -> None:
+                    self.sock.sendall(data)
+
+                def readline(self) -> bytes:
+                    return self.file.readline(65536)
+
+            pair_imap = _RealPairImap(s_client)
+
+            def _server_script() -> None:
+                req = s_server.recv(64)
+                assert b"IDLE" in req
+                s_server.sendall(b"+ idling\r\n")
+                time.sleep(0.05)
+                s_server.sendall(b"* 5 ")
+                time.sleep(0.03)
+                s_server.sendall(b"EXISTS\r\n")
+                done_req = s_server.recv(64)
+                assert b"DONE" in done_req
+                s_server.sendall(b"T2 OK IDLE terminated\r\n")
+
+            srv_t = threading.Thread(target=_server_script, daemon=True)
+            srv_t.start()
+            try:
+                self.assertTrue(email_mod.imap_idle_wait(pair_imap, threading.Event(), renew_sec=5.0))
+            finally:
+                srv_t.join(timeout=3.0)
+                pair_imap.file.close()
+        finally:
+            s_client.close()
+            s_server.close()
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                # 4) EMAIL-06: handle_outbox treats empty list payload.meta.to == [] as unset
+                await email_mod.handle_outbox({
+                    "action": "send",
+                    "bot": {"id": "bot1", "name": "OpsBot"},
+                    "target": {"channelId": "alice@example.com"},
+                    "payload": {"text": "Empty to list fallback", "meta": {"to": []}},
+                })
+                self.assertEqual(self.smtp.sent_messages[-1]["rcpt_tos"], ["alice@example.com"])
+
+                await email_mod.handle_outbox({
+                    "action": "reply",
+                    "bot": {"id": "bot1", "name": "OpsBot"},
+                    "target": {"channelId": "bob@example.com"},
+                    "payload": {"text": "Reply empty to list fallback", "meta": {"to": []}},
+                })
+                self.assertEqual(self.smtp.sent_messages[-1]["rcpt_tos"], ["bob@example.com"])
+
+                # 5) EMAIL-05 (IMAP): Mid-batch push_event failure still persists cursor progress for UID #1
+                email_mod.state_store.reset_for_tests()
+                self.kv_store.clear()
+                self.pushed_events.clear()
+                cfg = email_mod.load_active_config()
+                poller = email_mod.ImapPoller(email_mod.conn, email_mod.state_store)
+                await poller.sync_once_isolated(cfg)  # baseline
+
+                uid1 = self.imap.add_message(
+                    build_raw_email(
+                        sender="alice@example.com",
+                        to="bot@example.com",
+                        subject="Batch 1",
+                        body_text="First",
+                        message_id="<imap-partial-1@example.com>",
+                    )
+                )
+                uid2 = self.imap.add_message(
+                    build_raw_email(
+                        sender="alice@example.com",
+                        to="bot@example.com",
+                        subject="Batch 2",
+                        body_text="Second",
+                        message_id="<imap-partial-2@example.com>",
+                    )
+                )
+                uid3 = self.imap.add_message(
+                    build_raw_email(
+                        sender="alice@example.com",
+                        to="bot@example.com",
+                        subject="Batch 3",
+                        body_text="Third",
+                        message_id="<imap-partial-3@example.com>",
+                    )
+                )
+
+                calls = {"n": 0}
+
+                async def flaky_push(**kwargs: Any) -> Dict[str, Any]:
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise RuntimeError("transient push failure on uid 2")
+                    self.pushed_events.append(kwargs)
+                    return {"results": [{"status": "accepted"}]}
+
+                with patch.object(email_mod.conn, "push_event", new=AsyncMock(side_effect=flaky_push)):
+                    with self.assertRaises(RuntimeError):
+                        await poller.sync_once_isolated(cfg)
+
+                self.assertEqual([e["event_id"] for e in self.pushed_events], ["<imap-partial-1@example.com>"])
+                self.assertEqual(email_mod.state_store.last_uid, uid1)
+                persisted = json.loads(self.kv_store[email_mod.KV_STATE_KEY])
+                self.assertEqual(persisted["last_uid"], uid1)
+
+                # Next sync resumes cleanly from uid2..uid3 with zero duplication of uid1
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(
+                    [e["event_id"] for e in self.pushed_events],
+                    ["<imap-partial-1@example.com>", "<imap-partial-2@example.com>", "<imap-partial-3@example.com>"],
+                )
+                self.assertEqual(email_mod.state_store.last_uid, uid3)
+                self.assertGreater(uid2, uid1)
+
+                # 6) Verify @conn.on_shutdown stops poller cleanly
+                email_mod.poller._stop_event.clear()
+                for cb in list(email_mod.conn._shutdown_handlers):
+                    await cb()
+                self.assertTrue(email_mod.poller._stop_event.is_set())
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

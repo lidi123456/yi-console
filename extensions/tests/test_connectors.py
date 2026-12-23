@@ -3,11 +3,13 @@
 
 import asyncio
 import base64
+import collections
 import contextlib
 import http.client
 import importlib.util
 import io
 import json
+import os
 import re
 import socket
 import struct
@@ -873,9 +875,50 @@ class TestYcpProtocolContracts(unittest.TestCase):
     def test_example_echo_uses_canonical_channel_types(self):
         tool = example_echo.conn._mcp_tools["echo_simulate_event"]
         self.assertEqual(tool.to_mcp_wire()["annotations"]["yiDomain"], "debug")
-        ch_enum = tool.input_schema["properties"]["channelType"]["enum"]
+        props = tool.input_schema["properties"]
+        self.assertIn("threadId", props)
+        self.assertEqual(props["threadId"]["type"], "string")
+        ch_enum = props["channelType"]["enum"]
         self.assertNotIn("channel", ch_enum)
-        self.assertEqual(ch_enum, ["dm", "group"])
+        self.assertEqual(ch_enum, ["dm", "group", "topic", "email", "ticket", "webhook", "system"])
+
+    def test_example_echo_history_bounded_deque_and_context_slicing(self):
+        orig_history = list(example_echo.HISTORY)
+        example_echo.HISTORY.clear()
+        try:
+            async def _run():
+                self.assertIsInstance(example_echo.HISTORY, collections.deque)
+                self.assertEqual(example_echo.HISTORY.maxlen, 500)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    for i in range(600):
+                        await example_echo.on_outbox({"action": "send", "payload": {"text": f"msg-{i}"}})
+                self.assertEqual(len(example_echo.HISTORY), 500)
+                self.assertIn("msg-100", example_echo.HISTORY[0]["text"])
+                self.assertIn("msg-599", example_echo.HISTORY[-1]["text"])
+
+                ctx = await example_echo.on_context({"limit": 10})
+                self.assertIsInstance(ctx["messages"], list)
+                self.assertEqual(len(ctx["messages"]), 10)
+                self.assertIn("msg-590", ctx["messages"][0]["text"])
+                self.assertIn("msg-599", ctx["messages"][-1]["text"])
+
+                captured = []
+
+                async def fake_push(**kwargs):
+                    captured.append(kwargs)
+                    return {"results": [{"status": "accepted"}]}
+
+                with patch.object(example_echo.conn, "push_event", new=AsyncMock(side_effect=fake_push)):
+                    await example_echo.tool_simulate_event(
+                        {"text": "ticket update", "threadId": "ticket_thread_42", "channelType": "ticket"}
+                    )
+                self.assertEqual(captured[-1]["thread_id"], "ticket_thread_42")
+                self.assertEqual(captured[-1]["channel_type"], "ticket")
+
+            asyncio.run(_run())
+        finally:
+            example_echo.HISTORY.clear()
+            example_echo.HISTORY.extend(orig_history)
 
     def test_all_official_connectors_declare_explicit_domains_on_mcp_tools(self):
         import ast
@@ -1472,6 +1515,410 @@ class TestYcpSdkPhase0Helpers(unittest.TestCase):
         self.assertEqual(lines[0]["qrContent"], "https://example.test/qr")
         self.assertEqual(lines[1]["accountHint"], "alice")
         self.assertEqual(lines[3]["configPatch"]["botToken"], "secret")
+
+
+class TestSdkAndConformanceWave1Fixes(unittest.TestCase):
+    def test_report_status_omits_metrics_when_none_and_sends_when_explicit(self):
+        from yi_connector import YcpConnector
+
+        async def _run():
+            c = YcpConnector(name="unit-status")
+            calls = []
+
+            async def fake_call(method, params=None, timeout=30.0):
+                calls.append((method, params))
+                return {"ok": True}
+
+            with patch.object(c, "call", new=AsyncMock(side_effect=fake_call)):
+                await c.report_status("ok", "polling active")
+                await c.report_status("healthy", "still good")
+                await c.report_status("ok", "with metrics", metrics={"uatAuthorized": True})
+                await c.report_status("ok", "clear metrics", metrics={})
+
+            self.assertEqual(calls[0], ("status/report", {"state": "ok", "detail": "polling active"}))
+            self.assertNotIn("metrics", calls[0][1])
+            self.assertEqual(calls[1], ("status/report", {"state": "ok", "detail": "still good"}))
+            self.assertNotIn("metrics", calls[1][1])
+            self.assertEqual(
+                calls[2],
+                ("status/report", {"state": "ok", "detail": "with metrics", "metrics": {"uatAuthorized": True}}),
+            )
+            self.assertEqual(calls[3], ("status/report", {"state": "ok", "detail": "clear metrics", "metrics": {}}))
+
+        asyncio.run(_run())
+
+    def test_handshake_includes_client_info_pid(self):
+        from yi_connector import YcpConnector
+
+        async def _run():
+            c = YcpConnector(name="unit-pid", version="2.3.4", token="ycp_v1_tok.secret")
+            captured = []
+
+            async def fake_call(method, params=None, timeout=30.0):
+                captured.append((method, params))
+                return {"connectorId": "conn_1", "sessionId": "sess_1", "bindings": [], "heartbeatMs": 30000}
+
+            c._send_fn = AsyncMock()
+            with patch.object(c, "call", new=AsyncMock(side_effect=fake_call)):
+                await c._handshake()
+
+            self.assertEqual(captured[0][0], "initialize")
+            ci = captured[0][1]["clientInfo"]
+            self.assertEqual(ci["name"], "unit-pid")
+            self.assertEqual(ci["version"], "2.3.4")
+            self.assertEqual(ci["language"], "python")
+            self.assertEqual(ci["pid"], os.getpid())
+
+        asyncio.run(_run())
+
+    def test_ws_handshake_strict_101_status_line(self):
+        import hashlib
+        from yi_connector import WS_MAGIC, _StdlibWsClient
+
+        async def _run():
+            responses = [
+                "HTTP/1.1 500 Internal Error 101",
+                "HTTP/1.1 500 Error 101 occurred",
+                "HTTP/1.1 1010 Weird Status",
+                "HTTP/1.1 101 Switching Protocols",
+            ]
+            idx = [0]
+
+            async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                try:
+                    hdr = await reader.readuntil(b"\r\n\r\n")
+                    key = ""
+                    for line in hdr.decode("latin1").split("\r\n"):
+                        if line.lower().startswith("sec-websocket-key:"):
+                            key = line.split(":", 1)[1].strip()
+                    accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()).decode("ascii")
+                    status_line = responses[idx[0]]
+                    idx[0] += 1
+                    writer.write(
+                        f"{status_line}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
+                    )
+                    await writer.drain()
+                    await asyncio.sleep(0.05)
+                finally:
+                    writer.close()
+                    with contextlib.suppress(Exception):
+                        await writer.wait_closed()
+
+            srv = await asyncio.start_server(handler, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            url = f"ws://127.0.0.1:{port}/ycp/v1"
+            try:
+                for _ in range(3):
+                    with self.assertRaises(ConnectionError):
+                        await _StdlibWsClient.connect(url, timeout=2.0)
+                ws = await _StdlibWsClient.connect(url, timeout=2.0)
+                await ws.close()
+            finally:
+                srv.close()
+                await srv.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_ws_backoff_jitter_and_terminal_disconnect_handling(self):
+        import hashlib
+        from yi_connector import WS_MAGIC, YcpConnector, _is_terminal_disconnect_reason, _jittered_backoff
+
+        # 1) Jitter bounds (+-25%) and variance
+        samples = [_jittered_backoff(4.0) for _ in range(100)]
+        self.assertTrue(all(3.0 <= s <= 5.0 for s in samples))
+        self.assertGreater(len(set(samples)), 10)
+
+        # 2) Terminal vs non-terminal disconnect classification
+        for reason in (
+            "revoked",
+            "token revoked",
+            "disabled",
+            "Connector disabled",
+            "Connector deleted",
+            "Connector token rotated",
+            "superseded",
+            "Superseded by a newer connection",
+            "switched to managed",
+            "Connector switched to managed mode",
+        ):
+            self.assertTrue(_is_terminal_disconnect_reason(reason), f"Expected terminal: {reason}")
+        for reason in ("", "Heartbeat timeout", "Daemon shutting down", "Disconnected by owner"):
+            self.assertFalse(_is_terminal_disconnect_reason(reason), f"Expected non-terminal: {reason}")
+
+        # 2b) Dispatching superseded / switched-to-managed disconnect notifications stops connector
+        async def _check_terminal_dispatch():
+            for term_reason in ("Superseded by a newer connection", "Switched to managed mode"):
+                c_chk = YcpConnector(name="unit-term-dispatch")
+                await c_chk._dispatch_frame(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/disconnect",
+                            "params": {"reason": term_reason},
+                        }
+                    )
+                )
+                self.assertTrue(c_chk._stop.is_set(), f"Expected stop on {term_reason!r}")
+                self.assertEqual(c_chk._terminal_disconnect_reason, term_reason)
+
+        asyncio.run(_check_terminal_dispatch())
+
+        def _srv_text_frame(obj: dict) -> bytes:
+            data = json.dumps(obj).encode("utf-8")
+            n = len(data)
+            if n < 126:
+                hdr = bytes([0x81, n])
+            else:
+                hdr = bytes([0x81, 126]) + struct.pack("!H", n)
+            return hdr + data
+
+        async def _read_masked_client_frame(reader: asyncio.StreamReader) -> dict:
+            hdr = await reader.readexactly(2)
+            masked = (hdr[1] & 0x80) != 0
+            length = hdr[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", await reader.readexactly(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", await reader.readexactly(8))[0]
+            mask = await reader.readexactly(4) if masked else b""
+            payload = await reader.readexactly(length)
+            if masked:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            return json.loads(payload.decode("utf-8"))
+
+        async def _run():
+            # 3) Terminal disconnect stops WS reconnect loop after 1 connection
+            conn_count_term = [0]
+
+            async def term_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                conn_count_term[0] += 1
+                try:
+                    hdr = await reader.readuntil(b"\r\n\r\n")
+                    key = ""
+                    for line in hdr.decode("latin1").split("\r\n"):
+                        if line.lower().startswith("sec-websocket-key:"):
+                            key = line.split(":", 1)[1].strip()
+                    accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()).decode("ascii")
+                    writer.write(
+                        f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
+                    )
+                    await writer.drain()
+                    init_req = await _read_masked_client_frame(reader)
+                    writer.write(
+                        _srv_text_frame(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": init_req["id"],
+                                "result": {"connectorId": "c1", "sessionId": "s1", "bindings": [], "heartbeatMs": 30000},
+                            }
+                        )
+                    )
+                    writer.write(
+                        _srv_text_frame(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/disconnect",
+                                "params": {"reason": "Connector disabled"},
+                            }
+                        )
+                    )
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    with contextlib.suppress(Exception):
+                        await writer.wait_closed()
+
+            srv1 = await asyncio.start_server(term_server, "127.0.0.1", 0)
+            p1 = srv1.sockets[0].getsockname()[1]
+            c_term = YcpConnector(name="unit-term", gateway_url=f"ws://127.0.0.1:{p1}/ycp/v1", transport="ws")
+            try:
+                await asyncio.wait_for(c_term.run(), timeout=3.0)
+                self.assertEqual(conn_count_term[0], 1)
+                self.assertEqual(c_term._terminal_disconnect_reason, "Connector disabled")
+            finally:
+                srv1.close()
+                await srv1.wait_closed()
+
+            # 4) Non-terminal disconnect reconnects using jittered backoff
+            conn_count_reconn = [0]
+            c_reconn_holder = []
+
+            async def reconn_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                conn_count_reconn[0] += 1
+                try:
+                    hdr = await reader.readuntil(b"\r\n\r\n")
+                    key = ""
+                    for line in hdr.decode("latin1").split("\r\n"):
+                        if line.lower().startswith("sec-websocket-key:"):
+                            key = line.split(":", 1)[1].strip()
+                    accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()).decode("ascii")
+                    writer.write(
+                        f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
+                    )
+                    await writer.drain()
+                    init_req = await _read_masked_client_frame(reader)
+                    writer.write(
+                        _srv_text_frame(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": init_req["id"],
+                                "result": {"connectorId": "c2", "sessionId": "s2", "bindings": [], "heartbeatMs": 30000},
+                            }
+                        )
+                    )
+                    if conn_count_reconn[0] == 1:
+                        writer.write(
+                            _srv_text_frame(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/disconnect",
+                                    "params": {"reason": "Daemon shutting down"},
+                                }
+                            )
+                        )
+                        await writer.drain()
+                    else:
+                        await writer.drain()
+                        await asyncio.sleep(0.02)
+                        c_reconn_holder[0].stop()
+                finally:
+                    writer.close()
+                    with contextlib.suppress(Exception):
+                        await writer.wait_closed()
+
+            srv2 = await asyncio.start_server(reconn_server, "127.0.0.1", 0)
+            p2 = srv2.sockets[0].getsockname()[1]
+            c_reconn = YcpConnector(name="unit-reconn", gateway_url=f"ws://127.0.0.1:{p2}/ycp/v1", transport="ws")
+            c_reconn_holder.append(c_reconn)
+            observed_delays = []
+
+            def fake_jitter(b: float) -> float:
+                observed_delays.append(b)
+                return 0.02
+
+            try:
+                with patch("yi_connector._jittered_backoff", side_effect=fake_jitter):
+                    await asyncio.wait_for(c_reconn.run(), timeout=3.0)
+                self.assertEqual(conn_count_reconn[0], 2)
+                self.assertEqual(observed_delays, [1.0])
+                self.assertIsNone(c_reconn._terminal_disconnect_reason)
+            finally:
+                srv2.close()
+                await srv2.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_outbox_pull_and_extend_helpers(self):
+        from yi_connector import YcpConnector
+
+        async def _run():
+            c = YcpConnector(name="unit-outbox-helpers")
+            calls = []
+
+            async def fake_call(method, params=None, timeout=30.0):
+                calls.append((method, params))
+                if method == "outbox/pull":
+                    return {"items": [{"outboxId": "ob_1"}]}
+                return {"leaseExpiresAt": 1700000999000}
+
+            with patch.object(c, "call", new=AsyncMock(side_effect=fake_call)):
+                res1 = await c.outbox_pull()
+                res2 = await c.outbox_pull(bot_id="bot_42", limit=100, lease_sec=1)
+                res3 = await c.outbox_extend("ob_1", "lt_1", extend_sec=120)
+                res4 = await c.outbox_extend("ob_1", "lt_1", 9999)
+                res5 = await c.outbox_extend("ob_1", "lt_1", lease_sec=15)
+
+            self.assertEqual(res1, {"items": [{"outboxId": "ob_1"}]})
+            self.assertEqual(res2, {"items": [{"outboxId": "ob_1"}]})
+            self.assertEqual(res3, {"leaseExpiresAt": 1700000999000})
+            self.assertEqual(res4, {"leaseExpiresAt": 1700000999000})
+            self.assertEqual(res5, {"leaseExpiresAt": 1700000999000})
+            self.assertEqual(calls[0], ("outbox/pull", {"limit": 20, "leaseSec": 60}))
+            self.assertEqual(calls[1], ("outbox/pull", {"botId": "bot_42", "limit": 50, "leaseSec": 5}))
+            self.assertEqual(calls[2], ("outbox/extend", {"outboxId": "ob_1", "leaseToken": "lt_1", "leaseSec": 120}))
+            self.assertEqual(calls[3], ("outbox/extend", {"outboxId": "ob_1", "leaseToken": "lt_1", "leaseSec": 600}))
+            self.assertEqual(calls[4], ("outbox/extend", {"outboxId": "ob_1", "leaseToken": "lt_1", "leaseSec": 15}))
+
+        asyncio.run(_run())
+
+    def test_conformance_test6_handles_filtered_disabled_bot_and_dedupe(self):
+        class _FakeRpc:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            def call(self, method, params=None):
+                assert method == "inbox/push"
+                return self._responses.pop(0)
+
+        # 1) Disabled bot: filtered without yiEventId on push1 -> filtered on push2 (no spurious duplicate failure)
+        rpc_disabled = _FakeRpc([
+            {
+                "result": {
+                    "results": [
+                        {"eventId": "ev_dis", "status": "filtered", "yiEventId": None, "reason": "Bot is disabled"},
+                        {"eventId": "ev_dis_unauth", "status": "rejected"},
+                    ]
+                }
+            },
+            {
+                "result": {
+                    "results": [
+                        {"eventId": "ev_dis", "status": "filtered", "yiEventId": None, "reason": "Bot is disabled"},
+                    ]
+                }
+            },
+        ])
+        msg_dis = conformance_mod._verify_inbox_push_and_dedupe(rpc_disabled, "bot_disabled", ev_id="ev_dis")
+        self.assertIn("dedupe skipped", msg_dis)
+        self.assertIn("Bot is disabled", msg_dis)
+
+        # 2) Enabled bot: accepted -> duplicate
+        rpc_enabled = _FakeRpc([
+            {
+                "result": {
+                    "results": [
+                        {"eventId": "ev_ok", "status": "accepted", "yiEventId": "yi_1"},
+                        {"eventId": "ev_ok_unauth", "status": "rejected"},
+                    ]
+                }
+            },
+            {"result": {"results": [{"eventId": "ev_ok", "status": "duplicate"}]}},
+        ])
+        msg_ok = conformance_mod._verify_inbox_push_and_dedupe(rpc_enabled, "bot_enabled", ev_id="ev_ok")
+        self.assertIn("idempotent deduplication", msg_ok)
+
+        # 3) Enabled bot with L1 Drop rule (persisted yiEventId): filtered -> duplicate
+        rpc_l1_drop = _FakeRpc([
+            {
+                "result": {
+                    "results": [
+                        {"eventId": "ev_l1", "status": "filtered", "yiEventId": "yi_2", "reason": "L1 drop"},
+                        {"eventId": "ev_l1_unauth", "status": "rejected"},
+                    ]
+                }
+            },
+            {"result": {"results": [{"eventId": "ev_l1", "status": "duplicate"}]}},
+        ])
+        msg_l1 = conformance_mod._verify_inbox_push_and_dedupe(rpc_l1_drop, "bot_enabled", ev_id="ev_l1")
+        self.assertIn("idempotent deduplication", msg_l1)
+
+        # 4) Inconsistent disabled-bot response (filtered -> accepted) still fails assertion
+        rpc_inconsistent = _FakeRpc([
+            {
+                "result": {
+                    "results": [
+                        {"eventId": "ev_bad", "status": "filtered", "yiEventId": None, "reason": "Bot is disabled"},
+                        {"eventId": "ev_bad_unauth", "status": "rejected"},
+                    ]
+                }
+            },
+            {"result": {"results": [{"eventId": "ev_bad", "status": "accepted"}]}},
+        ])
+        with self.assertRaises(AssertionError):
+            conformance_mod._verify_inbox_push_and_dedupe(rpc_inconsistent, "bot_disabled", ev_id="ev_bad")
 
 
 if __name__ == "__main__":

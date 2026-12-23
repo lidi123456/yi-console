@@ -1322,7 +1322,9 @@ impl Hub {
             drop(_persist);
             drop(_delivery);
             if let Some(ckpt) = prepared_ckpt {
-                crate::gitops::delete_refs(&ckpt.cwd, &[ckpt.base_ref, ckpt.end_ref]);
+                run_off_tokio_worker(|| {
+                    crate::gitops::delete_refs(&ckpt.cwd, &[ckpt.base_ref, ckpt.end_ref]);
+                });
             }
             return EmitUserCommit::default();
         }
@@ -1689,7 +1691,9 @@ impl Hub {
             drop(_persist);
             drop(_delivery);
             if let Some(ckpt) = prepared_ckpt {
-                crate::gitops::delete_refs(&ckpt.cwd, &[ckpt.base_ref, ckpt.end_ref]);
+                run_off_tokio_worker(|| {
+                    crate::gitops::delete_refs(&ckpt.cwd, &[ckpt.base_ref, ckpt.end_ref]);
+                });
             }
             return EmitUserCommit::default();
         }
@@ -1802,7 +1806,9 @@ impl Hub {
         }
         if !trimmed_refs.is_empty() {
             if let Some(ref ckpt) = prepared_ckpt {
-                crate::gitops::delete_refs(&ckpt.cwd, &trimmed_refs);
+                run_off_tokio_worker(|| {
+                    crate::gitops::delete_refs(&ckpt.cwd, &trimmed_refs);
+                });
             }
         }
         // In-app notifications: the client decides whether to show them based on its own preferences
@@ -1840,7 +1846,17 @@ impl Hub {
     }
 
     /// Capture the post-turn hidden git snapshot and compute per-turn diff stats before persisting `TurnEnd`.
+    /// Offloads the synchronous git subprocesses off Tokio multi-thread worker threads while preserving
+    /// strict ordering before `TurnEnd` / `Idle` is broadcast.
     fn prepare_turn_checkpoint(&self, rt: &Arc<SessionRt>, active: ActiveCheckpoint) -> Option<PreparedCheckpoint> {
+        run_off_tokio_worker(|| self.prepare_turn_checkpoint_blocking(rt, active))
+    }
+
+    fn prepare_turn_checkpoint_blocking(
+        &self,
+        rt: &Arc<SessionRt>,
+        active: ActiveCheckpoint,
+    ) -> Option<PreparedCheckpoint> {
         let (sid, cwd) = {
             let i = rt.info.lock().unwrap();
             (i.id.clone(), i.cwd.clone())
@@ -2190,4 +2206,18 @@ pub(super) fn checkpoint_worktree_key(cwd: &str) -> String {
     let base = crate::gitops::repo_root(&dir).unwrap_or(dir);
     let canon = base.canonicalize().unwrap_or(base);
     norm_cwd(&canon.to_string_lossy())
+}
+
+/// Run synchronous blocking work (such as git checkpoint subprocesses) off Tokio multi-thread
+/// worker threads via `block_in_place` so unrelated sessions never stall, while preserving exact
+/// causal ordering and avoiding panics on `current_thread` runtimes or non-Tokio threads.
+fn run_off_tokio_worker<R>(f: impl FnOnce() -> R) -> R {
+    if matches!(
+        tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+    ) {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
 }

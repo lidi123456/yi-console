@@ -378,6 +378,286 @@ class TestOfficeDomainTools(unittest.TestCase):
         with self.assertRaises(ValueError):
             tools_calendar._norm_calendar_time("not-a-timestamp")
 
+    def test_wave1_ssrf_http_close_caches_and_tool_fixes(self):
+        import io
+        import urllib.error
+
+        # FEISHU-08: _is_ip_public rejects CGNAT, NAT64, 6to4, Teredo, non-global, and %zone
+        for blocked_ip in (
+            "100.64.0.1",
+            "100.100.100.200",
+            "100.127.255.254",
+            "::ffff:100.64.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:1::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "fe80::1%eth0",
+            "2606:4700:4700::1111%eth0",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+        ):
+            self.assertFalse(feishu_client._is_ip_public(blocked_ip), f"Must reject non-public IP {blocked_ip}")
+        for public_ip in ("8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"):
+            self.assertTrue(feishu_client._is_ip_public(public_ip), f"Must allow public IP {public_ip}")
+
+        # FEISHU-03: HTTPError.close() called in client._http_sync and main._check_config
+        closed_flags = []
+
+        class _SpyHTTPError(urllib.error.HTTPError):
+            def close(self):
+                closed_flags.append(True)
+                super().close()
+
+        cli = feishu_client.FeishuClient(config_getter=lambda: {"appId": "cli_1", "appSecret": "sec_1"})
+        err_1 = _SpyHTTPError(
+            "https://open.feishu.cn/x",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "7"},
+            io.BytesIO(b'{"code":230020,"msg":"rate limited"}'),
+        )
+        with patch.object(feishu_client._NO_REDIRECT_OPENER, "open", side_effect=err_1):
+            with self.assertRaises(feishu_client.FeishuHttpError) as ctx:
+                cli._http_sync("GET", "https://open.feishu.cn/x")
+            self.assertEqual(ctx.exception.status_code, 429)
+            self.assertEqual(ctx.exception.retry_after_sec, 7)
+        self.assertEqual(len(closed_flags), 1)
+
+        err_2 = _SpyHTTPError(
+            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"code":10003,"msg":"invalid app"}'),
+        )
+        orig_cfg = dict(feishu_main.conn.config)
+        try:
+            feishu_main.conn.config = {"appId": "cli_1", "appSecret": "sec_1", "domain": "https://open.feishu.cn"}
+            with patch.object(feishu_main._NO_REDIRECT_OPENER, "open", side_effect=err_2), \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                rc = feishu_main._check_config()
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(closed_flags), 2)
+        finally:
+            feishu_main.conn.config = orig_cfg
+
+        # FEISHU-10: _name_cache and _chat_type_cache are LRU-bounded at 2000
+        for i in range(2050):
+            cli.cache_user_name(f"ou_{i}", f"User {i}")
+            cli.cache_chat_type(f"oc_{i}", "group")
+        self.assertEqual(len(cli._name_cache), feishu_client.NAME_CACHE_MAX_ENTRIES)
+        self.assertEqual(len(cli._chat_type_cache), feishu_client.CHAT_TYPE_CACHE_MAX_ENTRIES)
+        self.assertNotIn("ou_0", cli._name_cache)
+        self.assertIn("ou_2049", cli._name_cache)
+        self.assertNotIn("oc_0", cli._chat_type_cache)
+        self.assertIn("oc_2049", cli._chat_type_cache)
+
+        # FEISHU-05 & FEISHU-09 across IM, Calendar, Drive, Sheets, Tasks, and Bitable
+        async def _run():
+            with tempfile.TemporaryDirectory() as td:
+                with patch.dict(os.environ, {"YCP_DATA_DIR": td, "YCP_CONNECTOR_ID": "ext_wave1_tools"}):
+                    saved_cfg = dict(feishu_main.conn.config)
+                    feishu_main.conn.config = {"appId": "cli_w1", "appSecret": "sec_w1", "ownerOpenId": "ou_w1"}
+                    feishu_main.auth_mgr.store.save_token("ext_wave1_tools", "cli_w1", "ou_w1", {
+                        "accessToken": "u-w1",
+                        "refreshToken": "ur-w1",
+                        "expiresAt": int(time.time()) + 3600,
+                        "scope": " ".join(feishu_scopes.all_unique_user_scopes(include_sensitive=True)),
+                        "userOpenId": "ou_w1",
+                    })
+                    calls = []
+
+                    async def fake_api(method, path, body=None, query=None, **kwargs):
+                        calls.append((method, path, body, query))
+                        if path == "/open-apis/drive/v1/files/upload_prepare":
+                            return {"code": 0, "data": {"upload_id": ""}}
+                        if path == "/open-apis/sheets/v3/spreadsheets" and method == "POST":
+                            return {"code": 0, "data": {"spreadsheet": {"spreadsheet_token": "sht_created_1"}}}
+                        if path.endswith("/sheets/query"):
+                            return {"code": 0, "data": {"sheets": [{"sheet_id": "../evil"}]}}
+                        return {"code": 0, "data": {}}
+
+                    try:
+                        with patch.object(feishu_main.feishu, "api", side_effect=fake_api):
+                            # FEISHU-05: task comment/subtask action="patch" never sends POST create
+                            calls.clear()
+                            await feishu_main.conn._mcp_tools["feishu_task_write"].handler({
+                                "resource": "comment",
+                                "action": "patch",
+                                "comment_id": "cmt_42",
+                                "content": "Updated comment",
+                            })
+                            self.assertEqual(len(calls), 1)
+                            self.assertEqual(calls[0][0], "PATCH")
+                            self.assertIn("/task/v2/comments/cmt_42", calls[0][1])
+
+                            calls.clear()
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_task_write"].handler({
+                                    "resource": "comment",
+                                    "action": "patch",
+                                    "task_guid": "tsk_1",
+                                    "content": "Missing comment_id",
+                                })
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_task_write"].handler({
+                                    "resource": "subtask",
+                                    "action": "patch",
+                                    "task_guid": "tsk_parent",
+                                    "summary": "Missing subtask_guid",
+                                })
+                            self.assertEqual(calls, [], "No POST create may run for invalid comment/subtask patch")
+
+                            await feishu_main.conn._mcp_tools["feishu_task_write"].handler({
+                                "resource": "subtask",
+                                "action": "patch",
+                                "subtask_guid": "sub_99",
+                                "summary": "Renamed subtask",
+                            })
+                            self.assertEqual(len(calls), 1)
+                            self.assertEqual(calls[0][0], "PATCH")
+                            self.assertIn("/task/v2/tasks/sub_99", calls[0][1])
+
+                            # FEISHU-09: tools_im.py wraps plain text content in {"text": ...}
+                            calls.clear()
+                            await feishu_main.conn._mcp_tools["feishu_im_message_edit"].handler({
+                                "action": "update",
+                                "message_id": "om_edit_1",
+                                "content": "Plain updated text",
+                            })
+                            self.assertEqual(calls[-1][0], "PUT")
+                            self.assertEqual(json.loads(calls[-1][2]["content"]), {"text": "Plain updated text"})
+
+                            # Already-JSON string is preserved verbatim
+                            await feishu_main.conn._mcp_tools["feishu_im_message_edit"].handler({
+                                "action": "update",
+                                "message_id": "om_edit_2",
+                                "content": '{"text":"Already JSON"}',
+                            })
+                            self.assertEqual(calls[-1][2]["content"], '{"text":"Already JSON"}')
+
+                            # feishu_send_message works with replyToMessageId without receiveId
+                            calls.clear()
+                            await feishu_main.conn._mcp_tools["feishu_send_message"].handler({
+                                "replyToMessageId": "om_parent_1",
+                                "text": "Reply without receiveId",
+                            })
+                            self.assertEqual(calls[-1][0], "POST")
+                            self.assertIn("/messages/om_parent_1/reply", calls[-1][1])
+
+                            # FEISHU-09: tools_calendar.py normalizes ISO-8601 in read & validates freebusy
+                            calls.clear()
+                            await feishu_main.conn._mcp_tools["feishu_calendar_event_read"].handler({
+                                "action": "list",
+                                "calendar_id": "primary",
+                                "start_time": "2026-12-24T01:00:00Z",
+                                "end_time": "2026-12-24T02:00:00Z",
+                            })
+                            self.assertEqual(calls[-1][3]["start_time"], "1798074000")
+                            self.assertEqual(calls[-1][3]["end_time"], "1798077600")
+
+                            calls.clear()
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_calendar_read"].handler({"action": "freebusy"})
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_calendar_read"].handler({
+                                    "action": "freebusy",
+                                    "user_ids": ["ou_1"],
+                                    "time_min": "",
+                                    "time_max": "2026-12-24T02:00:00Z",
+                                })
+                            self.assertEqual(calls, [])
+
+                            # Calendar create with attendees pre-checks calendar:calendar.event:update scope
+                            seen_scopes = []
+                            orig_invoke = feishu_main.auth_mgr.invoke_with_auth
+
+                            async def spy_invoke(**kw):
+                                seen_scopes.append(list(kw.get("required_scopes") or []))
+                                return await orig_invoke(**kw)
+
+                            with patch.object(feishu_main.auth_mgr, "invoke_with_auth", side_effect=spy_invoke):
+                                await feishu_main.conn._mcp_tools["feishu_calendar_event_write"].handler({
+                                    "action": "create",
+                                    "calendar_id": "primary",
+                                    "summary": "With Attendees",
+                                    "attendees": [{"type": "user", "user_id": "ou_2"}],
+                                })
+                            self.assertIn("calendar:calendar.event:create", seen_scopes[-1])
+                            self.assertIn("calendar:calendar.event:update", seen_scopes[-1])
+
+                            # FEISHU-09: tools_drive_wiki.py base64 cap, binascii.Error, and empty upload_id
+                            calls.clear()
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_drive_file_write"].handler({
+                                    "action": "upload",
+                                    "file_content_base64": "%%%invalid-base64%%%",
+                                })
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_drive_file_write"].handler({
+                                    "action": "upload",
+                                    "file_content_base64": "A" * (40 * 1024 * 1024 + 4),
+                                })
+                            self.assertEqual(calls, [])
+
+                            # Empty upload_id on chunked upload raises RuntimeError cleanly
+                            import base64 as _b64
+                            with patch("tools_drive_wiki.UPLOAD_ALL_LIMIT_BYTES", 4):
+                                with self.assertRaises(RuntimeError) as up_ctx:
+                                    await feishu_main.conn._mcp_tools["feishu_drive_file_write"].handler({
+                                        "action": "upload",
+                                        "file_content_base64": _b64.b64encode(b"1234567890").decode("ascii"),
+                                    })
+                                self.assertIn("upload_id", str(up_ctx.exception))
+
+                            # FEISHU-09: tools_sheets.py caps headers + data <= 5000 before creating & validates sid
+                            calls.clear()
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_sheet_write"].handler({
+                                    "action": "create",
+                                    "title": "Too Big",
+                                    "headers": ["H1"],
+                                    "data": [[i] for i in range(5000)],
+                                })
+                            self.assertEqual(calls, [], "Sheet create must reject >5000 total rows before POST create")
+
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_sheet_write"].handler({
+                                    "action": "create",
+                                    "title": "Bad Sheet ID",
+                                    "headers": ["H1"],
+                                    "data": [[1]],
+                                })
+
+                            # FEISHU-09: tools_task.py validates required tasklist_guid on section list
+                            calls.clear()
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_task_read"].handler({
+                                    "resource": "section",
+                                    "action": "list",
+                                })
+                            self.assertEqual(calls, [])
+
+                            # FEISHU-09: tools_bitable.py rejects view/batch_create clearly
+                            with self.assertRaises(ValueError):
+                                await feishu_main.conn._mcp_tools["feishu_bitable_table_write"].handler({
+                                    "resource": "view",
+                                    "action": "batch_create",
+                                    "app_token": "app123",
+                                    "table_id": "tbl123",
+                                })
+                    finally:
+                        feishu_main.conn.config = saved_cfg
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

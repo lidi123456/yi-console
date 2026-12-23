@@ -34,6 +34,7 @@
   "authChatgpt": "ChatGPT",
   "authGoogle": "Google",
   "authApiKey": "API Key",
+  "authCursorApiKey": "CURSOR_API_KEY",
   "stateReady": "Ready",
   "stateNeedsLogin": "Sign in again",
   "stateLimited": "Limited",

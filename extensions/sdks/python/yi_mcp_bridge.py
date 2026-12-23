@@ -55,6 +55,7 @@ DEFAULT_HTTP_TIMEOUT_SEC = 30.0
 DEFAULT_MAX_TOOLS = 200
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_WINDOWS_CMD_META_RE = re.compile(r"[&|<>^%!\r\n]")
 _DESTRUCTIVE_TOOL_NAME_RE = re.compile(
     r"(?:^|[_-])(?:delete|remove|destroy|purge|drop|revoke|force[_-]?push|force[_-]?delete)(?:$|[_-])",
     re.IGNORECASE,
@@ -281,6 +282,27 @@ def validate_cli_command(raw: Any, field_name: str = "externalMcpCommand") -> st
     if _CONTROL_CHAR_RE.search(val):
         raise ValueError(f"{field_name} contains forbidden control characters")
     return val
+
+
+def validate_windows_batch_args(
+    executable: str,
+    args: Sequence[str],
+    *,
+    platform: Optional[str] = None,
+) -> None:
+    """Reject cmd.exe metacharacters when invoking `.cmd`/`.bat` wrappers on Windows (BatBadBut mitigation)."""
+    plat = sys.platform if platform is None else platform
+    if plat != "win32":
+        return
+    low = str(executable or "").strip().rstrip(". ").lower()
+    if not (low.endswith(".cmd") or low.endswith(".bat")):
+        return
+    exe_label = str(executable).replace("\\", "/").rsplit("/", 1)[-1]
+    for arg in args:
+        if _WINDOWS_CMD_META_RE.search(str(arg)):
+            raise ValueError(
+                f"Refusing to pass shell metacharacters to Windows batch wrapper {exe_label!r}"
+            )
 
 
 def parse_cli_args(raw: Any, field_name: str = "externalMcpArgs", *, is_windows: Optional[bool] = None) -> List[str]:
@@ -641,6 +663,7 @@ class StdioMcpUpstream:
             self._stderr_ring.clear()
 
             exe = self._resolve_executable()
+            validate_windows_batch_args(exe, self.args)
             kwargs: Dict[str, Any] = {
                 "stdin": asyncio.subprocess.PIPE,
                 "stdout": asyncio.subprocess.PIPE,
@@ -822,13 +845,15 @@ class StdioMcpUpstream:
         assert proc.stdout is not None
         exit_reason = "Stdio MCP subprocess stdout closed"
         cancelled = False
+        oversized_line = False
         try:
             while True:
                 try:
                     raw = await proc.stdout.readline()
                 except ValueError as line_exc:
-                    # Line exceeded 8 MiB limit -> fail safely and close connection.
+                    # Line exceeded 8 MiB limit -> fail safely and terminate runaway child process.
                     exit_reason = f"Stdio MCP line exceeded {MAX_STDIO_LINE_BYTES} bytes: {line_exc}"
+                    oversized_line = True
                     break
                 if not raw:
                     break
@@ -880,7 +905,35 @@ class StdioMcpUpstream:
         finally:
             if cancelled:
                 return
-            if proc.returncode is None:
+            if oversized_line and proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                if sys.platform == "win32":
+                    if self._proc is proc and self._win_job is not None:
+                        job = self._win_job
+                        self._win_job = None
+                        with contextlib.suppress(Exception):
+                            job.close()
+                    else:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError, Exception):
+                            proc.terminate()
+                else:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError, Exception):
+                        proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                except (asyncio.TimeoutError, Exception):
+                    if sys.platform != "win32":
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError, Exception):
+                        proc.kill()
+                    with contextlib.suppress(asyncio.TimeoutError, Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+            elif proc.returncode is None:
                 with contextlib.suppress(asyncio.TimeoutError, Exception):
                     await asyncio.wait_for(proc.wait(), timeout=0.5)
             # Yield briefly so _stderr_loop finishes draining final lines before composing error detail.
@@ -888,7 +941,9 @@ class StdioMcpUpstream:
             rc = proc.returncode
             tail = self.recent_stderr()
             suffix = f" ({tail[-240:]})" if tail else ""
-            if rc is not None:
+            if oversized_line:
+                exit_reason = _redact_secrets(f"{exit_reason}{suffix}", self._secrets)
+            elif rc is not None:
                 exit_reason = _redact_secrets(f"Stdio MCP subprocess exited with code {rc}{suffix}", self._secrets)
             elif suffix:
                 exit_reason = _redact_secrets(f"{exit_reason}{suffix}", self._secrets)
@@ -1341,6 +1396,7 @@ class BridgeRuntimeConfig:
     allow_tools: Optional[List[str]] = None
     deny_regex: Optional[str] = None
     max_tools: int = DEFAULT_MAX_TOOLS
+    config_fingerprint: str = ""
 
 
 class McpBridgeManager:
@@ -1374,6 +1430,7 @@ class McpBridgeManager:
         self._detail: str = ""
         self._tool_count: int = 0
         self._mounted: bool = False
+        self._mounted_tools_signature: Optional[str] = None
         self._task: Optional[asyncio.Task[Any]] = None
         self._recover_task: Optional[asyncio.Task[Any]] = None
         self._stopped: bool = False
@@ -1388,9 +1445,25 @@ class McpBridgeManager:
         self._detail = ""
         self._tool_count = 0
         self._mounted = False
+        self._mounted_tools_signature = None
         self._stopped = False
         self._task = None
         self._recover_task = None
+
+    def reset_builtin_state(
+        self,
+        mode: str = "builtin",
+        state: str = "disabled",
+        detail: str = "Using built-in zero-dependency MCP tools",
+    ) -> None:
+        """Reset manager status fields to a built-in (unmounted) state without mutating private fields."""
+        self._cfg = None
+        self._mode = mode
+        self._state = state
+        self._detail = detail
+        self._tool_count = 0
+        self._mounted = False
+        self._mounted_tools_signature = None
 
     def status_summary(self) -> Dict[str, Any]:
         return {
@@ -1439,6 +1512,7 @@ class McpBridgeManager:
         self._recover_task = None
         self._upstream = None
         self._mounted = False
+        self._mounted_tools_signature = None
 
         self._stopped = False
         self._cfg = cfg
@@ -1541,21 +1615,31 @@ class McpBridgeManager:
         specs = self._build_tool_specs(upstream, raw_tools, cfg)
         if not specs:
             raise RuntimeError(f"Upstream MCP server {cfg.upstream_server_name!r} exposed 0 usable tools")
+        source = cfg.mode if cfg.mode in ("builtin", "external", "native") else "external"
+        wire_snapshot = {
+            "serverName": cfg.upstream_server_name,
+            "description": cfg.upstream_description,
+            "source": source,
+            "tools": [specs[name].to_mcp_wire() for name in sorted(specs.keys())],
+        }
+        signature = json.dumps(wire_snapshot, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         was_mounted = self._mounted
+        tools_changed = (not was_mounted) or (signature != self._mounted_tools_signature)
         self._conn.mount_dynamic_mcp_route(
             cfg.route_path,
             server_name=cfg.upstream_server_name,
             description=cfg.upstream_description,
             tools=specs,
-            source=cfg.mode if cfg.mode in ("builtin", "external", "native") else "external",
+            source=source,
         )
         self._mounted = True
+        self._mounted_tools_signature = signature
         self._tool_count = len(specs)
         self._state = "ready"
         self._detail = f"{cfg.upstream_server_name} ready ({len(specs)} tools)"
         if self._status is not None:
             await self._status.set_component("bridge", "ok", self._detail)
-        if not was_mounted:
+        if tools_changed:
             with contextlib.suppress(Exception):
                 await self._conn.notify_mcp_changed()
 
@@ -1564,6 +1648,7 @@ class McpBridgeManager:
         if was_mounted:
             self._conn.unmount_dynamic_mcp_route(cfg.route_path)
             self._mounted = False
+        self._mounted_tools_signature = None
         self._tool_count = 0
         self._state = "degraded"
         self._detail = f"{cfg.upstream_server_name} unavailable ({reason[:160]}); using built-in tools"
@@ -1666,6 +1751,7 @@ class McpBridgeManager:
         if self._mounted and self._cfg is not None:
             self._conn.unmount_dynamic_mcp_route(self._cfg.route_path)
             self._mounted = False
+        self._mounted_tools_signature = None
         up = self._upstream
         self._upstream = None
         if up is not None:

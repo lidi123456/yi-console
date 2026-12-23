@@ -157,7 +157,7 @@ import { SubagentView } from './SubagentTab';
 import { effectiveNotesSrc } from '../notes';
 import { isNoteTab, noteTabLabel, noteTabPath, parseNoteTab } from '../noteTabPath';
 import { NoteTabPane } from './notes/NoteTabPane';
-import { NotebookView } from './notebook/NotebookView';
+import { NotebookView, type NotebookViewHandle } from './notebook/NotebookView';
 import { Breadcrumbs } from './filepanel/Breadcrumbs';
 import { TabBar } from './filepanel/TabBar';
 import { Rows } from './filepanel/TreeRows';
@@ -470,6 +470,7 @@ export function FilePanel({
   const mergeRef = useRef<MergeDiffHandle>(null);
   const [diffStats, setDiffStats] = useState<DiffRulerStats>({ activeIndex: -1, total: 0 });
   const codeRef = useRef<CodeEditorHandle>(null);
+  const notebookRef = useRef<NotebookViewHandle>(null);
   const [treeLoading, setTreeLoading] = useState(false);
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
   const [openingPath, setOpeningPath] = useState<string | null>(null);
@@ -670,6 +671,7 @@ export function FilePanel({
     if (!cur) return undefined;
     codeRef.current?.flush();
     if (mergeEditableRef.current) mergeRef.current?.flush();
+    notebookRef.current?.flush();
     const after = fileRef.current;
     return after && hasTextBuffer(after) ? after.draft : undefined;
   }, []);
@@ -682,7 +684,10 @@ export function FilePanel({
   );
 
   const hasUnsyncedEdits = useCallback(
-    () => !!codeRef.current?.isDirty() || (mergeEditableRef.current && !!mergeRef.current?.isDirty()),
+    () =>
+      !!codeRef.current?.isDirty() ||
+      (mergeEditableRef.current && !!mergeRef.current?.isDirty()) ||
+      !!notebookRef.current?.isDirty(),
     [],
   );
 
@@ -6095,6 +6100,7 @@ export function FilePanel({
     </div>
   ) : ipynb && hasTextBuffer(file) ? (
     <NotebookView
+      ref={notebookRef}
       key={`${file.path}#${file.rev}`}
       raw={file.draft}
       path={curDiskPath ?? file.path}

@@ -3094,24 +3094,50 @@ impl Store {
             _ => None,
         };
         let mut c = self.conn.lock().unwrap();
-        let tx = c.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO events(session_id, seq, ts, kind, body) VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![session_id, ev.seq, ev.ts, kind, body_json],
-        )?;
         if let Some((clean, lower)) = search_entry {
-            tx.execute(
-                "INSERT OR REPLACE INTO user_message_search(session_id, seq, ts, text, text_lower)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![session_id, ev.seq, ev.ts, clean, lower],
-            )?;
+            let tx = c.transaction()?;
+            {
+                let mut st = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO events(session_id, seq, ts, kind, body) VALUES(?1, ?2, ?3, ?4, ?5)",
+                )?;
+                st.execute(params![session_id, ev.seq, ev.ts, kind, body_json])?;
+            }
+            {
+                let mut st = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO user_message_search(session_id, seq, ts, text, text_lower)
+                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                )?;
+                st.execute(params![session_id, ev.seq, ev.ts, clean, lower])?;
+            }
+            tx.commit()?;
         } else {
-            tx.execute(
-                "DELETE FROM user_message_search WHERE session_id = ?1 AND seq = ?2",
-                params![session_id, ev.seq],
-            )?;
+            // Fast path for non-searchable events (95%+ of appends): attempt a fresh insert first
+            // so we avoid an explicit transaction and redundant `DELETE FROM user_message_search`.
+            // Only when `(session_id, seq)` already existed (overwrite) do we replace the row and
+            // clean any stale `user_message_search` entry atomically.
+            let inserted = {
+                let mut st = c.prepare_cached(
+                    "INSERT OR IGNORE INTO events(session_id, seq, ts, kind, body) VALUES(?1, ?2, ?3, ?4, ?5)",
+                )?;
+                st.execute(params![session_id, ev.seq, ev.ts, kind, body_json])?
+            };
+            if inserted == 0 {
+                let tx = c.transaction()?;
+                {
+                    let mut st = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO events(session_id, seq, ts, kind, body) VALUES(?1, ?2, ?3, ?4, ?5)",
+                    )?;
+                    st.execute(params![session_id, ev.seq, ev.ts, kind, body_json])?;
+                }
+                {
+                    let mut st = tx.prepare_cached(
+                        "DELETE FROM user_message_search WHERE session_id = ?1 AND seq = ?2",
+                    )?;
+                    st.execute(params![session_id, ev.seq])?;
+                }
+                tx.commit()?;
+            }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -5451,6 +5477,109 @@ mod tests {
                 .map(|r| (r.0.as_str(), r.1, r.4))
                 .collect::<Vec<_>>(),
             vec![("s2", 4, 2), ("s1", 3, 1)]
+        );
+    }
+
+    #[test]
+    fn append_event_fast_path_and_overwrite_search_consistency() {
+        let s = Store::open_memory().unwrap();
+        s.save_session(&info("s1")).unwrap();
+
+        // 1. Fresh user message gets indexed into user_message_search
+        s.append_event(
+            "s1",
+            &Event {
+                seq: 1,
+                ts: 100,
+                body: EventBody::UserMessage {
+                    text: "unique_fastpath_needle".into(),
+                    images: vec![],
+                    origin: None,
+                },
+            },
+        )
+        .unwrap();
+        // 2. Fresh non-user event takes INSERT OR IGNORE fast path without disturbing seq 1
+        s.append_event(
+            "s1",
+            &Event {
+                seq: 2,
+                ts: 200,
+                body: EventBody::AssistantText {
+                    id: "a1".into(),
+                    text: "reply".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(s.events_since("s1", 0, 10).unwrap().len(), 2);
+        let hits = s
+            .search_user_message_sessions("unique_fastpath_needle", SearchSessionScope::Host, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "s1");
+
+        // 3. Overwriting seq 1 with a non-user event must replace the event and purge stale search index row
+        s.append_event(
+            "s1",
+            &Event {
+                seq: 1,
+                ts: 300,
+                body: EventBody::AssistantText {
+                    id: "a0".into(),
+                    text: "overwritten".into(),
+                },
+            },
+        )
+        .unwrap();
+        let evs = s.events_since("s1", 0, 10).unwrap();
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(evs[0].body, EventBody::AssistantText { ref text, .. } if text == "overwritten"));
+        let hits_after = s
+            .search_user_message_sessions("unique_fastpath_needle", SearchSessionScope::Host, 10)
+            .unwrap();
+        assert!(
+            hits_after.is_empty(),
+            "overwriting an indexed user_message seq with a non-user event must clear user_message_search"
+        );
+
+        // 4. Overwriting seq 3 (user message) with a non-searchable user message (/compact) also purges it
+        s.append_event(
+            "s1",
+            &Event {
+                seq: 3,
+                ts: 400,
+                body: EventBody::UserMessage {
+                    text: "second_overwrite_needle".into(),
+                    images: vec![],
+                    origin: None,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.search_user_message_sessions("second_overwrite_needle", SearchSessionScope::Host, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        s.append_event(
+            "s1",
+            &Event {
+                seq: 3,
+                ts: 500,
+                body: EventBody::UserMessage {
+                    text: "/compact".into(),
+                    images: vec![],
+                    origin: None,
+                },
+            },
+        )
+        .unwrap();
+        assert!(
+            s.search_user_message_sessions("second_overwrite_needle", SearchSessionScope::Host, 10)
+                .unwrap()
+                .is_empty()
         );
     }
 }

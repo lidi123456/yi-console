@@ -585,7 +585,7 @@ pub fn builtin_auth_schema(id: &str) -> Option<AgentAuthSchema> {
         },
         Some(ToolKind::Cursor) => AgentAuthSchema {
             oauth_label_key: "authOauth".into(),
-            api_key_label_key: "CURSOR_API_KEY".into(),
+            api_key_label_key: "authCursorApiKey".into(),
             isolation_chip_key: None,
             login_flows: vec![AgentLoginFlowSpec {
                 id: "oauth".into(),
@@ -918,7 +918,6 @@ pub fn synthesize_agents(tools: Option<&Value>, acp_agents: Option<&Value>) -> V
 pub fn downgrade_method(method: &str) -> &str {
     match method {
         methods::AGENTS_DETECT => methods::TOOLS_DETECT,
-        "agents.custom.list" => methods::ACP_AGENTS,
         methods::AGENTS_CUSTOM_TEST => methods::ACP_TEST,
         methods::AGENTS_MODELS => methods::TOOLS_MODELS,
         methods::AGENTS_MODEL_CONFIG => methods::TOOLS_MODEL_CONFIG,
@@ -1413,6 +1412,10 @@ pub fn normalize_response_for_proto(
             }
             r
         }
+        methods::AGENTS_QUOTA | methods::TOOLS_QUOTA => {
+            ensure_agent_field(&mut r);
+            r
+        }
         methods::AGENTS_QUOTAS | methods::TOOLS_QUOTAS => {
             if let Some(obj) = r.as_object_mut() {
                 if !obj.contains_key("agents") || !obj["agents"].is_array() {
@@ -1427,6 +1430,24 @@ pub fn normalize_response_for_proto(
                         }
                     }
                 }
+            }
+            r
+        }
+        methods::SEARCH_MESSAGES => {
+            if let Some(arr) = r.as_array_mut() {
+                for hit in arr {
+                    ensure_agent_field(hit);
+                }
+            }
+            r
+        }
+        methods::REVIEW_FINDINGS_GET => {
+            ensure_agent_field(&mut r);
+            r
+        }
+        methods::REVIEW_START => {
+            if let Some(sess) = r.get_mut("session") {
+                ensure_agent_field(sess);
             }
             r
         }
@@ -2026,5 +2047,95 @@ mod tests {
         let v1 = normalize_response_for_proto(methods::SESSION_SUBSCRIBE, payload, 1, None);
         assert_eq!(v1["info"]["agent"], "claude");
         assert_eq!(v1["events"][0]["agent"], "codex");
+    }
+
+    #[test]
+    fn downgrade_and_canonical_are_bijective() {
+        let v1_methods = [
+            methods::TOOLS_DETECT,
+            methods::ACP_TEST,
+            methods::TOOLS_MODELS,
+            methods::TOOLS_MODEL_CONFIG,
+            methods::TOOLS_QUOTA,
+            methods::TOOLS_QUOTAS,
+            methods::TOOLS_LATEST,
+            methods::TOOLS_UPDATE,
+            methods::TOOLS_ACCOUNTS_LIST,
+            methods::TOOLS_ACCOUNTS_CAPTURE,
+            methods::TOOLS_ACCOUNTS_SAVE,
+            methods::TOOLS_ACCOUNTS_DELETE,
+            methods::TOOLS_ACCOUNTS_ACTIVATE,
+            methods::TOOLS_ACCOUNTS_SET_POLICY,
+            methods::TOOLS_ACCOUNTS_LOGIN_START,
+            methods::TOOLS_ACCOUNTS_LOGIN_INPUT,
+            methods::TOOLS_ACCOUNTS_LOGIN_CANCEL,
+            methods::TOOLS_ACCOUNTS_EXPORT,
+            methods::TOOLS_ACCOUNTS_REVEAL,
+            methods::TOOLS_ACCOUNTS_IMPORT,
+            methods::TOOLS_ACCOUNTS_CONVERT,
+            methods::TOOLS_ACCOUNTS_REORDER,
+            methods::TOOLS_ACCOUNTS_TEST,
+            methods::TOOLS_ACCOUNTS_PROVIDERS_LIST,
+            methods::TOOLS_ACCOUNTS_PROVIDERS_SAVE_KEY,
+            methods::TOOLS_ACCOUNTS_PROVIDERS_SWITCH,
+            methods::TOOLS_ACCOUNTS_PROVIDERS_REMOVE,
+            methods::TOOLS_ACCOUNTS_PROVIDERS_EXPORT,
+            methods::TOOLS_ACCOUNTS_PROVIDERS_IMPORT,
+            methods::TOOLS_ACCOUNTS_PROVIDERS_LOGIN_START,
+            methods::TOOLS_ACCOUNTS_PROVIDERS_LOGIN_CANCEL,
+        ];
+        for v1 in v1_methods {
+            let v2 = methods::canonical_agent_method(v1);
+            assert_ne!(v2, v1, "expected canonical v2 method for {v1}");
+            assert_eq!(
+                downgrade_method(v2),
+                v1,
+                "downgrade_method({v2}) must invert canonical_agent_method({v1})"
+            );
+            assert_eq!(methods::canonical_agent_method(v2), v2);
+            assert_eq!(downgrade_method(v1), v1);
+        }
+        assert_eq!(downgrade_method("agents.custom.list"), "agents.custom.list");
+        assert_eq!(methods::canonical_agent_method(methods::ACP_AGENTS), methods::ACP_AGENTS);
+    }
+
+    #[test]
+    fn normalize_response_upgrades_quota_search_and_review() {
+        let quota = normalize_response(
+            methods::AGENTS_QUOTA,
+            json!({"tool": "claude", "windows": [], "fetchedAt": 1}),
+        );
+        assert_eq!(quota["agent"], "claude");
+
+        let quota_v1 = normalize_response(
+            methods::TOOLS_QUOTA,
+            json!({"tool": "codex", "windows": [], "fetchedAt": 1}),
+        );
+        assert_eq!(quota_v1["agent"], "codex");
+
+        let hits = normalize_response(
+            methods::SEARCH_MESSAGES,
+            json!([
+                {"sessionId": "s1", "seq": 1, "ts": 10, "kind": "user", "title": "A", "tool": "claude", "cwd": "/repo", "snippet": "hi"},
+                {"sessionId": "s2", "seq": 2, "ts": 20, "kind": "assistant", "title": "B", "tool": "acp", "acpAgentId": "demo", "cwd": "/repo", "snippet": "yo"}
+            ]),
+        );
+        assert_eq!(hits[0]["agent"], "claude");
+        assert_eq!(hits[1]["agent"], "acp:demo");
+
+        let findings = normalize_response(
+            methods::REVIEW_FINDINGS_GET,
+            json!({"sessionId": "r1", "status": "idle", "tool": "codex", "round": 1}),
+        );
+        assert_eq!(findings["agent"], "codex");
+
+        let started = normalize_response(
+            methods::REVIEW_START,
+            json!({
+                "session": {"id": "r2", "tool": "acp", "acpAgentId": "reviewer"},
+                "reviewMeta": {"scope": "working"}
+            }),
+        );
+        assert_eq!(started["session"]["agent"], "acp:reviewer");
     }
 }

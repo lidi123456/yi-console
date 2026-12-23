@@ -233,29 +233,33 @@ def register_sheets_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMana
 
         async def _run(tok: Optional[str]) -> Dict[str, Any]:
             if action == "create":
+                init_rows: List[List[Any]] = []
+                if isinstance(inp.get("headers"), list) and inp["headers"]:
+                    init_rows.append(inp["headers"])
+                if isinstance(inp.get("data"), list):
+                    init_rows.extend(inp["data"])
+                if init_rows:
+                    _validate_matrix(init_rows)
                 body: Dict[str, Any] = {"title": str(inp.get("title") or "Untitled Sheet")}
                 if inp.get("folder_token"):
                     body["folder_token"] = validate_feishu_id(inp["folder_token"], "folder_token")
                 created = await feishu.api("POST", "/open-apis/sheets/v3/spreadsheets", body, token_override=tok)
                 sp = (created.get("data") or {}).get("spreadsheet") or {}
                 stoken = str(sp.get("spreadsheet_token") or "")
-                init_rows: List[List[Any]] = []
-                if isinstance(inp.get("headers"), list) and inp["headers"]:
-                    init_rows.append(inp["headers"])
-                if isinstance(inp.get("data"), list):
-                    init_rows.extend(_validate_matrix(inp["data"]))
                 if stoken and init_rows:
+                    safe_st = validate_feishu_id(stoken, "spreadsheet_token")
+                    enc_created_st = urllib.parse.quote(safe_st, safe="")
                     sheets = await feishu.api(
                         "GET",
-                        f"/open-apis/sheets/v3/spreadsheets/{urllib.parse.quote(stoken, safe='')}/sheets/query",
+                        f"/open-apis/sheets/v3/spreadsheets/{enc_created_st}/sheets/query",
                         token_override=tok,
                     )
                     slist = (sheets.get("data") or {}).get("sheets") or []
                     if slist:
-                        sid = str(slist[0].get("sheet_id") or "")
+                        sid = validate_feishu_id(slist[0].get("sheet_id"), "sheet_id")
                         await feishu.api(
                             "PUT",
-                            f"/open-apis/sheets/v2/spreadsheets/{urllib.parse.quote(stoken, safe='')}/values",
+                            f"/open-apis/sheets/v2/spreadsheets/{enc_created_st}/values",
                             {"valueRange": {"range": f"{sid}!A1", "values": init_rows}},
                             token_override=tok,
                         )

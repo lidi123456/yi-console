@@ -592,7 +592,7 @@ pub struct AgentAuthSchema {
     pub api_key_label_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_chip_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub login_flows: Vec<AgentLoginFlowSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relogin_mode: Option<String>,

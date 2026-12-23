@@ -1842,6 +1842,271 @@ class TestReviewFixesAndSecurityEdgeCases(unittest.TestCase):
         assert note is not None
         self.assertIn("already in use", note)
 
+    def test_wave1_webhook_regressions_concurrency_slowloris_ratelimit_httperror_close_shutdown_and_bad_json(self):
+        # 1) WEBHOOK-02: send_outbound_http_sync closes urllib.error.HTTPError in finally
+        import io as _io
+        import urllib.error as _uerr
+
+        for err_code, hdrs in ((429, {"Retry-After": "9"}), (400, {})):
+            closed_flag = {"closed": False}
+
+            class _SpyHttpError(_uerr.HTTPError):
+                def close(self_inner) -> None:
+                    closed_flag["closed"] = True
+                    super().close()
+
+            spy_err = _SpyHttpError(
+                "http://127.0.0.1/hook",
+                err_code,
+                "Err",
+                hdrs,
+                _io.BytesIO(b"error payload"),
+            )
+            fake_opener = MagicMock()
+            fake_opener.open.side_effect = spy_err
+            with patch.object(webhook, "_build_safe_opener", return_value=fake_opener):
+                with self.assertRaises(OutboxError) as ctx_he:
+                    webhook.send_outbound_http_sync(
+                        url="http://127.0.0.1/hook",
+                        body=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        allow_private=True,
+                    )
+            self.assertTrue(closed_flag["closed"], f"HTTPError({err_code}) must be closed in finally")
+            if err_code == 429:
+                self.assertEqual(ctx_he.exception.disposition, "retryable")
+                self.assertEqual(ctx_he.exception.retry_after_sec, 9)
+            else:
+                self.assertEqual(ctx_he.exception.disposition, "permanent")
+
+        # 2) WEBHOOK-03 (parse_inbound_webhook): malformed JSON with explicit application/json -> ValueError (400)
+        for ct in ("application/json", "application/json; charset=utf-8", "application/cloudevents+json"):
+            with self.assertRaises(ValueError):
+                webhook.parse_inbound_webhook(b"{bad json", {"Content-Type": ct}, preset="auto")
+        # Plain text under preset="auto" continues to succeed
+        used_txt, evs_txt = webhook.parse_inbound_webhook(b"{not json but text", {"Content-Type": "text/plain"}, preset="auto")
+        self.assertEqual(used_txt, "generic")
+        self.assertEqual(len(evs_txt), 1)
+
+        # 3) WEBHOOK-01 (per-IP sliding window unit check)
+        rl = webhook._PerIpRateLimiter(max_requests=2, window_sec=5.0)
+        self.assertEqual(rl.allow("10.0.0.1", now=100.0)[0], True)
+        self.assertEqual(rl.allow("10.0.0.1", now=101.0)[0], True)
+        ok3, ra3 = rl.allow("10.0.0.1", now=102.0)
+        self.assertFalse(ok3)
+        self.assertGreaterEqual(ra3, 1)
+        # Different IP is unaffected; original IP recovers once window slides past t=105.0
+        self.assertEqual(rl.allow("10.0.0.2", now=102.0)[0], True)
+        self.assertEqual(rl.allow("10.0.0.1", now=105.1)[0], True)
+
+        async def _run():
+            # 4) WEBHOOK-01: Bounded concurrency (503 on saturation) + Slowloris wall-clock deadline (408)
+            #    + per-IP rate limit (429) + malformed application/json -> HTTP 400
+            release_gate = asyncio.Event()
+            entered_count = {"n": 0}
+            two_entered = asyncio.Event()
+
+            async def _blocking_push(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+                entered_count["n"] += 1
+                if entered_count["n"] >= 2:
+                    two_entered.set()
+                await release_gate.wait()
+                return {"results": [{"status": "accepted"} for _ in events]}
+
+            srv_conc = webhook.InboundWebhookServer(
+                host="127.0.0.1",
+                port=0,
+                path="/webhook",
+                secret="",
+                payload_preset="auto",
+                max_body_bytes=4096,
+                push_events_fn=_blocking_push,
+                stats=webhook.GatewayStats(),
+                max_concurrent_requests=2,
+                request_deadline_sec=0.5,
+                rate_limit_max_requests=50,
+            )
+            port_conc = srv_conc.start(asyncio.get_running_loop())
+            try:
+                body_ok = json.dumps({"title": "Conc", "text": "hi"}).encode("utf-8")
+                t1 = asyncio.create_task(
+                    asyncio.to_thread(_http_request, port_conc, "POST", "/webhook", body_ok, {"Content-Type": "application/json"})
+                )
+                t2 = asyncio.create_task(
+                    asyncio.to_thread(_http_request, port_conc, "POST", "/webhook", body_ok, {"Content-Type": "application/json"})
+                )
+                await asyncio.wait_for(two_entered.wait(), timeout=5.0)
+
+                # 3rd concurrent request MUST immediately get HTTP 503!
+                def _raw_post_status(port: int) -> int:
+                    with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+                        req = (
+                            f"POST /webhook HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"Content-Length: {len(body_ok)}\r\n"
+                            f"Connection: close\r\n\r\n"
+                        ).encode("ascii") + body_ok
+                        with contextlib.suppress(OSError):
+                            s.sendall(req)
+                        data = s.recv(1024)
+                    first_line = data.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                    return int(first_line.split()[1])
+
+                code_sat = await asyncio.to_thread(_raw_post_status, port_conc)
+                self.assertEqual(code_sat, 503)
+
+                release_gate.set()
+                r1, r2 = await asyncio.gather(t1, t2)
+                self.assertEqual(r1[0], 200)
+                self.assertEqual(r2[0], 200)
+
+                # Malformed JSON with explicit Content-Type: application/json -> HTTP 400!
+                code_bad_json, _, _ = await asyncio.to_thread(
+                    _http_request,
+                    port_conc,
+                    "POST",
+                    "/webhook",
+                    b"{bad json",
+                    {"Content-Type": "application/json"},
+                )
+                self.assertEqual(code_bad_json, 400)
+
+                # Slowloris drip-feed body (1 byte every 0.08s, deadline=0.5s) -> terminates with HTTP 408!
+                def _slowloris_body(port: int) -> Tuple[int, float]:
+                    t0 = time.monotonic()
+                    with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+                        s.settimeout(3.0)
+                        s.sendall(
+                            f"POST /webhook HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Content-Type: text/plain\r\n"
+                            f"Content-Length: 100\r\n"
+                            f"Connection: close\r\n\r\n".encode("ascii")
+                        )
+                        for _ in range(25):
+                            try:
+                                s.sendall(b"x")
+                            except OSError:
+                                break
+                            time.sleep(0.08)
+                        resp_chunks: List[bytes] = []
+                        while True:
+                            try:
+                                chunk = s.recv(4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            resp_chunks.append(chunk)
+                    elapsed = time.monotonic() - t0
+                    raw = b"".join(resp_chunks)
+                    first_line = raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                    status = int(first_line.split()[1]) if len(first_line.split()) >= 2 else 0
+                    return status, elapsed
+
+                slow_status, slow_elapsed = await asyncio.to_thread(_slowloris_body, port_conc)
+                self.assertEqual(slow_status, 408)
+                self.assertLess(slow_elapsed, 2.5)
+
+                # Single-line Slowloris: request-line drip before parse_request() -> HTTP 408 (never silent drop!)
+                def _slowloris_single_line(port: int, prefix: bytes) -> Tuple[int, float]:
+                    t0 = time.monotonic()
+                    with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+                        s.settimeout(3.0)
+                        if prefix:
+                            s.sendall(prefix)
+                        for _ in range(25):
+                            try:
+                                s.sendall(b"a")
+                            except OSError:
+                                break
+                            time.sleep(0.08)
+                        resp_chunks: List[bytes] = []
+                        while True:
+                            try:
+                                chunk = s.recv(4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            resp_chunks.append(chunk)
+                    elapsed = time.monotonic() - t0
+                    raw = b"".join(resp_chunks)
+                    first_line = raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                    status = int(first_line.split()[1]) if len(first_line.split()) >= 2 else 0
+                    return status, elapsed
+
+                reqline_status, reqline_elapsed = await asyncio.to_thread(
+                    _slowloris_single_line, port_conc, b"POST /web"
+                )
+                self.assertEqual(reqline_status, 408)
+                self.assertLess(reqline_elapsed, 2.5)
+
+                hdrline_status, hdrline_elapsed = await asyncio.to_thread(
+                    _slowloris_single_line,
+                    port_conc,
+                    f"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1:{port_conc}\r\nX-Slow: ".encode("ascii"),
+                )
+                self.assertEqual(hdrline_status, 408)
+                self.assertLess(hdrline_elapsed, 2.5)
+            finally:
+                srv_conc.stop()
+
+            # Per-IP HTTP rate limiting -> 429 Too Many Requests with Retry-After
+            async def _fast_push(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+                return {"results": [{"status": "accepted"} for _ in events]}
+
+            srv_rl = webhook.InboundWebhookServer(
+                host="127.0.0.1",
+                port=0,
+                path="/webhook",
+                secret="",
+                payload_preset="auto",
+                max_body_bytes=4096,
+                push_events_fn=_fast_push,
+                stats=webhook.GatewayStats(),
+                rate_limit_max_requests=3,
+                rate_limit_window_sec=10.0,
+            )
+            port_rl = srv_rl.start(asyncio.get_running_loop())
+            try:
+                ok_body = json.dumps({"text": "ping"}).encode("utf-8")
+                for _ in range(3):
+                    c, _, _ = await asyncio.to_thread(
+                        _http_request, port_rl, "POST", "/webhook", ok_body, {"Content-Type": "application/json"}
+                    )
+                    self.assertEqual(c, 200)
+                c4, hdrs4, _ = await asyncio.to_thread(
+                    _http_request, port_rl, "POST", "/webhook", ok_body, {"Content-Type": "application/json"}
+                )
+                self.assertEqual(c4, 429)
+                self.assertIn("retry-after", {k.lower() for k in hdrs4.keys()})
+            finally:
+                srv_rl.stop()
+
+            # 5) WEBHOOK-03: @conn.on_shutdown stops the inbound HTTP server immediately
+            self.assertTrue(webhook.conn._shutdown_handlers, "Expected @conn.on_shutdown registered")
+            srv_sd = webhook.InboundWebhookServer(
+                host="127.0.0.1",
+                port=0,
+                path="/webhook",
+                secret="",
+                payload_preset="auto",
+                max_body_bytes=4096,
+                push_events_fn=_fast_push,
+                stats=webhook.GatewayStats(),
+            )
+            srv_sd.start(asyncio.get_running_loop())
+            webhook._inbound_server = srv_sd
+            self.assertTrue(srv_sd.running)
+            for cb in list(webhook.conn._shutdown_handlers):
+                await cb()
+            self.assertIsNone(webhook._inbound_server)
+            self.assertFalse(srv_sd.running)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

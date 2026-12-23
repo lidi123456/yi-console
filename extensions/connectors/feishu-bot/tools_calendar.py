@@ -51,6 +51,19 @@ def _norm_calendar_time(val: Any) -> Optional[Dict[str, Any]]:
     raise ValueError(f"Unsupported calendar time value: {val!r}")
 
 
+def _norm_calendar_query_time(val: Any) -> Optional[str]:
+    """Normalize Calendar v4 query parameter start_time/end_time into a Unix timestamp string."""
+    norm = _norm_calendar_time(val)
+    if norm is None:
+        return None
+    if "timestamp" in norm and norm["timestamp"] is not None:
+        return str(norm["timestamp"])
+    if "date" in norm and norm["date"]:
+        dt = datetime.datetime.fromisoformat(f"{norm['date']}T00:00:00+00:00")
+        return str(int(dt.timestamp()))
+    raise ValueError(f"Unsupported calendar query time value: {val!r}")
+
+
 def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager) -> Dict[str, Any]:
     """Register all 5 Calendar tools (2 read, 2 write, 1 destructive)."""
 
@@ -111,10 +124,19 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
                 )
                 return res.get("data") or {}
             if action == "freebusy":
-                uids = inp.get("user_ids") or []
+                raw_uids = inp.get("user_ids")
+                if not isinstance(raw_uids, list) or not raw_uids:
+                    raise ValueError("freebusy requires a non-empty `user_ids` array")
+                uids = [str(u).strip() for u in raw_uids if isinstance(u, str) and u.strip()]
+                if not uids:
+                    raise ValueError("freebusy requires at least one non-empty user ID in `user_ids`")
+                time_min = str(inp.get("time_min") or "").strip()
+                time_max = str(inp.get("time_max") or "").strip()
+                if not time_min or not time_max:
+                    raise ValueError("freebusy requires non-empty `time_min` and `time_max`")
                 body: Dict[str, Any] = {
-                    "time_min": str(inp.get("time_min") or ""),
-                    "time_max": str(inp.get("time_max") or ""),
+                    "time_min": time_min,
+                    "time_max": time_max,
                     "user_ids": uids,
                 }
                 res = await feishu.api(
@@ -164,13 +186,15 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
         async def _run(tok: Optional[str]) -> Dict[str, Any]:
             cid = await _resolve_calendar_id(inp, tok)
             enc_cid = urllib.parse.quote(cid, safe="")
+            norm_start = _norm_calendar_query_time(inp.get("start_time"))
+            norm_end = _norm_calendar_query_time(inp.get("end_time"))
             if action == "list":
                 res = await feishu.api(
                     "GET",
                     f"/open-apis/calendar/v4/calendars/{enc_cid}/events",
                     query={
-                        "start_time": inp.get("start_time"),
-                        "end_time": inp.get("end_time"),
+                        "start_time": norm_start,
+                        "end_time": norm_end,
                         "page_size": inp.get("page_size") or 50,
                         "page_token": inp.get("page_token"),
                     },
@@ -181,7 +205,7 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
                 res = await feishu.api(
                     "GET",
                     f"/open-apis/calendar/v4/calendars/{enc_cid}/events/instance_view",
-                    query={"start_time": inp.get("start_time"), "end_time": inp.get("end_time")},
+                    query={"start_time": norm_start, "end_time": norm_end},
                     token_override=tok,
                 )
                 return res.get("data") or {}
@@ -204,8 +228,8 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
                     "GET",
                     f"/open-apis/calendar/v4/calendars/{enc_cid}/events/{enc_eid}/instances",
                     query={
-                        "start_time": inp.get("start_time"),
-                        "end_time": inp.get("end_time"),
+                        "start_time": norm_start,
+                        "end_time": norm_end,
                         "page_size": inp.get("page_size") or 50,
                     },
                     token_override=tok,
@@ -304,9 +328,14 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
                 return res.get("data") or {}
             raise ValueError(f"Unsupported action `{action}`")
 
+        req_scopes = list(scopes_for_action(f"calendar.event.{action}"))
+        if action == "create" and isinstance(inp.get("attendees"), list) and inp["attendees"]:
+            for sc in scopes_for_action("calendar.attendee.create"):
+                if sc not in req_scopes:
+                    req_scopes.append(sc)
         return await auth_mgr.invoke_with_auth(
             auth_mode="uat",
-            required_scopes=scopes_for_action(f"calendar.event.{action}"),
+            required_scopes=req_scopes,
             fn=_run,
         )
 

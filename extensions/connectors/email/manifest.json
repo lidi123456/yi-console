@@ -9,6 +9,7 @@
   "setup": {
     "recommended": true,
     "authType": "credentials",
+    "modeLabel": "Auto-Detect (Exchange / IMAP)",
     "summary": "Enter your email address and password to connect automatically (supports Gmail, QQ, 163, iCloud, corporate Microsoft Exchange via EWS/NTLM, and standard IMAP/SMTP).",
     "steps": [
       "Enter your email address and password (use an app password or authorization code for Gmail, QQ, 163, or iCloud; use your domain password for corporate Exchange).",

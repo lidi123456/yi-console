@@ -412,7 +412,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
         input_schema={
             "type": "object",
             "properties": {
-                "receiveId": {"type": "string"},
+                "receiveId": {"type": "string", "description": "Target chat_id or open_id (optional when replyToMessageId is set)"},
                 "receiveIdType": {"type": "string", "enum": ["chat_id", "open_id"]},
                 "text": {"type": "string"},
                 "format": {"type": "string", "enum": ["plain", "markdown", "card"]},
@@ -420,16 +420,9 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
                 "replyInThread": {"type": "boolean"},
                 "card": {"type": "object"},
             },
-            "required": ["receiveId"],
         },
     )
     async def tool_send_message(inp: Dict[str, Any]) -> Dict[str, Any]:
-        rid = validate_feishu_id(inp.get("receiveId"), "receiveId")
-        raw_rtype = inp.get("receiveIdType")
-        rtype = validate_feishu_id(
-            raw_rtype if raw_rtype is not None else ("open_id" if rid.startswith("ou_") else "chat_id"),
-            "receiveIdType",
-        )
         fmt = str(inp.get("format") or "plain").lower()
         text = str(inp.get("text") or "")
         if fmt == "card" and isinstance(inp.get("card"), dict):
@@ -445,15 +438,22 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
             msg_type = "text"
             content = {"text": text}
 
-        reply_to = inp.get("replyToMessageId")
+        reply_to = inp.get("replyToMessageId") or inp.get("reply_to_message_id")
         if reply_to:
             mid = await feishu.reply_message(
                 validate_feishu_id(reply_to, "replyToMessageId"),
                 msg_type,
                 content,
-                reply_in_thread=bool(inp.get("replyInThread")),
+                reply_in_thread=bool(inp.get("replyInThread") if "replyInThread" in inp else inp.get("reply_in_thread")),
             )
         else:
+            raw_rid = inp.get("receiveId") if "receiveId" in inp else inp.get("receive_id")
+            rid = validate_feishu_id(raw_rid, "receiveId")
+            raw_rtype = inp.get("receiveIdType") if "receiveIdType" in inp else inp.get("receive_id_type")
+            rtype = validate_feishu_id(
+                raw_rtype if raw_rtype is not None else ("open_id" if rid.startswith("ou_") else "chat_id"),
+                "receiveIdType",
+            )
             mid = await feishu.send_message(rtype, rid, msg_type, content)
         return {"sent": True, "messageId": mid}
 
@@ -520,8 +520,20 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
 
         if action == "update":
             raw_content = inp.get("content")
-            content_str = raw_content if isinstance(raw_content, str) else json.dumps(raw_content or {}, ensure_ascii=False)
             mtype = str(inp.get("msg_type") or "text")
+            if isinstance(raw_content, str):
+                if mtype == "text":
+                    is_json_obj = False
+                    if raw_content.lstrip().startswith("{"):
+                        try:
+                            is_json_obj = isinstance(json.loads(raw_content), dict)
+                        except Exception:
+                            is_json_obj = False
+                    content_str = raw_content if is_json_obj else json.dumps({"text": raw_content}, ensure_ascii=False)
+                else:
+                    content_str = raw_content
+            else:
+                content_str = json.dumps(raw_content or {}, ensure_ascii=False)
             if mtype == "interactive":
                 await feishu.api("PATCH", f"/open-apis/im/v1/messages/{enc_mid}", {"content": content_str})
             else:

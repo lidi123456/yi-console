@@ -120,13 +120,14 @@ def register_task_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
                         token_override=tok,
                     )
                     return res.get("data") or {}
+                tl_guid = validate_feishu_id(inp.get("tasklist_guid"), "tasklist_guid")
                 res = await feishu.api(
                     "GET",
                     "/open-apis/task/v2/sections",
                     query={
                         **q,
                         "resource_type": "tasklist",
-                        "resource_id": inp.get("tasklist_guid"),
+                        "resource_id": tl_guid,
                     },
                     token_override=tok,
                 )
@@ -173,6 +174,8 @@ def register_task_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
                 "resource": {"type": "string", "enum": ["task", "subtask", "comment"], "default": "task"},
                 "action": {"type": "string", "enum": ["create", "patch", "add_members", "append_steps"]},
                 "task_guid": {"type": "string"},
+                "subtask_guid": {"type": "string"},
+                "comment_id": {"type": "string"},
                 "summary": {"type": "string"},
                 "description": {"type": "string"},
                 "due": {"type": "object"},
@@ -195,37 +198,74 @@ def register_task_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
 
         async def _run(tok: Optional[str]) -> Dict[str, Any]:
             if resource == "comment":
-                guid = validate_feishu_id(inp.get("task_guid"), "task_guid")
-                body: Dict[str, Any] = {
-                    "content": str(inp.get("content") or ""),
-                    "resource_type": "task",
-                    "resource_id": guid,
-                }
-                if inp.get("reply_to_comment_id"):
-                    body["reply_to_comment_id"] = str(inp["reply_to_comment_id"])
-                res = await feishu.api(
-                    "POST",
-                    "/open-apis/task/v2/comments",
-                    body,
-                    query={"user_id_type": "open_id"},
-                    token_override=tok,
-                )
-                return res.get("data") or {}
+                if action == "create":
+                    guid = validate_feishu_id(inp.get("task_guid"), "task_guid")
+                    body: Dict[str, Any] = {
+                        "content": str(inp.get("content") or ""),
+                        "resource_type": "task",
+                        "resource_id": guid,
+                    }
+                    if inp.get("reply_to_comment_id"):
+                        body["reply_to_comment_id"] = str(inp["reply_to_comment_id"])
+                    res = await feishu.api(
+                        "POST",
+                        "/open-apis/task/v2/comments",
+                        body,
+                        query={"user_id_type": "open_id"},
+                        token_override=tok,
+                    )
+                    return res.get("data") or {}
+                if action == "patch":
+                    cid = validate_feishu_id(inp.get("comment_id"), "comment_id")
+                    res = await feishu.api(
+                        "PATCH",
+                        f"/open-apis/task/v2/comments/{urllib.parse.quote(cid, safe='')}",
+                        {
+                            "comment": {"content": str(inp.get("content") or "")},
+                            "update_fields": ["content"],
+                        },
+                        query={"user_id_type": "open_id"},
+                        token_override=tok,
+                    )
+                    return res.get("data") or {}
+                raise ValueError(f"Unsupported action `{action}` for resource `comment`; expected create or patch")
 
             if resource == "subtask":
-                guid = validate_feishu_id(inp.get("task_guid"), "task_guid")
-                body = {"summary": str(inp.get("summary") or "Subtask")}
-                for k in ("description", "due", "start", "members"):
-                    if inp.get(k) is not None:
-                        body[k] = inp[k]
-                res = await feishu.api(
-                    "POST",
-                    f"/open-apis/task/v2/tasks/{urllib.parse.quote(guid, safe='')}/subtasks",
-                    body,
-                    query={"user_id_type": "open_id"},
-                    token_override=tok,
-                )
-                return res.get("data") or {}
+                if action == "create":
+                    guid = validate_feishu_id(inp.get("task_guid"), "task_guid")
+                    body = {"summary": str(inp.get("summary") or "Subtask")}
+                    for k in ("description", "due", "start", "members"):
+                        if inp.get(k) is not None:
+                            body[k] = inp[k]
+                    res = await feishu.api(
+                        "POST",
+                        f"/open-apis/task/v2/tasks/{urllib.parse.quote(guid, safe='')}/subtasks",
+                        body,
+                        query={"user_id_type": "open_id"},
+                        token_override=tok,
+                    )
+                    return res.get("data") or {}
+                if action == "patch":
+                    if not inp.get("subtask_guid"):
+                        raise ValueError(
+                            "Updating a subtask requires `subtask_guid` (or use resource='task', action='patch' with the subtask's task_guid)"
+                        )
+                    sub_guid = validate_feishu_id(inp.get("subtask_guid"), "subtask_guid")
+                    sub_patch: Dict[str, Any] = {}
+                    update_fields = []
+                    for k in ("summary", "description", "due", "start", "completed_at", "repeat_rule"):
+                        if inp.get(k) is not None:
+                            sub_patch[k] = inp[k]
+                            update_fields.append(k)
+                    res = await feishu.api(
+                        "PATCH",
+                        f"/open-apis/task/v2/tasks/{urllib.parse.quote(sub_guid, safe='')}",
+                        {"task": sub_patch, "update_fields": update_fields},
+                        query={"user_id_type": "open_id"},
+                        token_override=tok,
+                    )
+                    return res.get("data") or {}
+                raise ValueError(f"Unsupported action `{action}` for resource `subtask`; expected create or patch")
 
             # resource == "task"
             if action == "create":

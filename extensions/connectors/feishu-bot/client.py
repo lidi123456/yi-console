@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.client
 import ipaddress
 import json
@@ -26,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 FEISHU_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
@@ -41,6 +43,13 @@ DEFAULT_MAX_MEDIA_BYTES = MAX_INLINE_MEDIA_BYTES
 MAX_ALLOWED_MEDIA_BYTES = MAX_INLINE_MEDIA_BYTES
 NEGATIVE_NAME_CACHE_TTL_SEC = 600.0
 NEGATIVE_NAME_CACHE_MAX_ENTRIES = 500
+NAME_CACHE_MAX_ENTRIES = 2000
+CHAT_TYPE_CACHE_MAX_ENTRIES = 2000
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_NAT64_NETS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
 _URL_QUERY_RE = re.compile(r"((?:wss?|https?)://[^\s'\"<>?#]+)\?[^\s'\"<>#]+", re.IGNORECASE)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
@@ -197,16 +206,37 @@ def derive_hosted_mcp_url(domain: str) -> Optional[str]:
 
 
 def _is_ip_public(ip_str: str) -> bool:
-    ip = ipaddress.ip_address(ip_str)
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return not (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
+    if not isinstance(ip_str, str):
+        return False
+    raw = ip_str.strip()
+    if not raw or "%" in raw:
+        return False
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if getattr(ip, "scope_id", None):
+            return False
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        else:
+            if ip.sixtofour is not None or ip.teredo is not None:
+                return False
+            if any(ip in net for net in _NAT64_NETS):
+                return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return False
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
     )
 
 
@@ -345,10 +375,23 @@ def encode_multipart_form(
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
+def _parse_retry_after(headers: Any) -> Optional[int]:
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        return max(1, int(float(str(raw).strip())))
+    except (TypeError, ValueError):
+        return None
+
+
 class FeishuHttpError(RuntimeError):
-    def __init__(self, status_code: int, body: str) -> None:
+    def __init__(self, status_code: int, body: str, *, retry_after_sec: Optional[int] = None) -> None:
         self.status_code = status_code
         self.body = body
+        self.retry_after_sec = retry_after_sec
         self.api_code: Optional[int] = None
         self.api_msg: str = ""
         try:
@@ -371,11 +414,15 @@ class FeishuApiError(RuntimeError):
         raw: Optional[Dict[str, Any]] = None,
         *,
         missing_scopes: Optional[List[str]] = None,
+        http_status: Optional[int] = None,
+        retry_after_sec: Optional[int] = None,
     ) -> None:
         self.code = code
         self.msg = msg
         self.path = path
         self.raw = raw or {}
+        self.http_status = http_status
+        self.retry_after_sec = retry_after_sec
         self.missing_scopes = missing_scopes or _extract_scopes_from_error(raw or {}, msg)
         super().__init__(f"Feishu API {path} error {code}: {msg}")
 
@@ -488,9 +535,9 @@ class FeishuClient:
         self._token_lock: Optional[asyncio.Lock] = None
         self._token_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self.bot_open_id: str = ""
-        self._name_cache: Dict[str, str] = {}
+        self._name_cache: "OrderedDict[str, str]" = OrderedDict()
         self._name_neg_cache: Dict[str, float] = {}
-        self._chat_type_cache: Dict[str, str] = {}
+        self._chat_type_cache: "OrderedDict[str, str]" = OrderedDict()
 
     def bind_connector(self, conn: Any) -> None:
         self._config_getter = lambda: conn.config if isinstance(conn.config, dict) else {}
@@ -606,10 +653,20 @@ class FeishuClient:
                     return raw, ct
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as e:
-            err_body = e.read(4096).decode("utf-8", errors="replace") if e.fp is not None else ""
-            if not err_body.strip():
-                err_body = str(e.reason or "")
-            raise FeishuHttpError(e.code, err_body) from e
+            try:
+                err_body = ""
+                try:
+                    if e.fp is not None:
+                        err_body = e.read(4096).decode("utf-8", errors="replace")
+                except Exception:
+                    err_body = ""
+                if not err_body.strip():
+                    err_body = str(e.reason or "")
+                retry_after = _parse_retry_after(e.headers)
+                raise FeishuHttpError(e.code, err_body, retry_after_sec=retry_after) from e
+            finally:
+                with contextlib.suppress(Exception):
+                    e.close()
 
     async def tenant_token(self) -> str:
         now = time.time()
@@ -704,7 +761,14 @@ class FeishuClient:
                         raw = json.loads(exc.body)
                     except Exception:
                         pass
-                    raise FeishuApiError(exc.api_code, exc.api_msg or str(exc), full_path, raw) from exc
+                    raise FeishuApiError(
+                        exc.api_code,
+                        exc.api_msg or str(exc),
+                        full_path,
+                        raw,
+                        http_status=exc.status_code,
+                        retry_after_sec=exc.retry_after_sec,
+                    ) from exc
                 raise
             if isinstance(res, dict) and res.get("code", 0) != 0:
                 raise FeishuApiError(int(res.get("code") or -1), str(res.get("msg") or ""), full_path, res)
@@ -747,7 +811,14 @@ class FeishuClient:
                         raw = json.loads(exc.body)
                     except Exception:
                         pass
-                    raise FeishuApiError(exc.api_code, exc.api_msg or str(exc), full_path, raw) from exc
+                    raise FeishuApiError(
+                        exc.api_code,
+                        exc.api_msg or str(exc),
+                        full_path,
+                        raw,
+                        http_status=exc.status_code,
+                        retry_after_sec=exc.retry_after_sec,
+                    ) from exc
                 raise
             if isinstance(res, dict) and res.get("code", 0) != 0:
                 if attempt == 0 and res.get("code") in AUTH_EXPIRED_CODES:
@@ -786,7 +857,13 @@ class FeishuClient:
                 )
             except FeishuHttpError as exc:
                 if exc.api_code is not None:
-                    raise FeishuApiError(exc.api_code, exc.api_msg or str(exc), path) from exc
+                    raise FeishuApiError(
+                        exc.api_code,
+                        exc.api_msg or str(exc),
+                        path,
+                        http_status=exc.status_code,
+                        retry_after_sec=exc.retry_after_sec,
+                    ) from exc
                 raise
             if isinstance(res, dict) and res.get("code", 0) != 0:
                 raise FeishuApiError(int(res.get("code") or -1), str(res.get("msg") or ""), path, res)
@@ -810,7 +887,13 @@ class FeishuClient:
                     self.invalidate_token(tok)
                     continue
                 if exc.api_code is not None:
-                    raise FeishuApiError(exc.api_code, exc.api_msg or str(exc), path) from exc
+                    raise FeishuApiError(
+                        exc.api_code,
+                        exc.api_msg or str(exc),
+                        path,
+                        http_status=exc.status_code,
+                        retry_after_sec=exc.retry_after_sec,
+                    ) from exc
                 raise
             if isinstance(res, dict) and res.get("code", 0) != 0:
                 if attempt == 0 and res.get("code") in AUTH_EXPIRED_CODES:
@@ -844,7 +927,13 @@ class FeishuClient:
                 )
             except FeishuHttpError as exc:
                 if exc.api_code is not None:
-                    raise FeishuApiError(exc.api_code, exc.api_msg or str(exc), path) from exc
+                    raise FeishuApiError(
+                        exc.api_code,
+                        exc.api_msg or str(exc),
+                        path,
+                        http_status=exc.status_code,
+                        retry_after_sec=exc.retry_after_sec,
+                    ) from exc
                 raise
 
         for attempt in range(2):
@@ -865,7 +954,13 @@ class FeishuClient:
                     self.invalidate_token(tok)
                     continue
                 if exc.api_code is not None:
-                    raise FeishuApiError(exc.api_code, exc.api_msg or str(exc), path) from exc
+                    raise FeishuApiError(
+                        exc.api_code,
+                        exc.api_msg or str(exc),
+                        path,
+                        http_status=exc.status_code,
+                        retry_after_sec=exc.retry_after_sec,
+                    ) from exc
                 raise
         raise RuntimeError(f"Feishu raw download {path} failed after retry")
 
@@ -982,6 +1077,22 @@ class FeishuClient:
             self._name_neg_cache.pop(oldest, None)
         self._name_neg_cache[open_id] = now + NEGATIVE_NAME_CACHE_TTL_SEC
 
+    def cache_user_name(self, open_id: str, name: str) -> None:
+        if not open_id or not name:
+            return
+        self._name_cache[open_id] = name
+        self._name_cache.move_to_end(open_id)
+        while len(self._name_cache) > NAME_CACHE_MAX_ENTRIES:
+            self._name_cache.popitem(last=False)
+
+    def cache_chat_type(self, chat_id: str, channel_type: str) -> None:
+        if not chat_id or not channel_type:
+            return
+        self._chat_type_cache[chat_id] = channel_type
+        self._chat_type_cache.move_to_end(chat_id)
+        while len(self._chat_type_cache) > CHAT_TYPE_CACHE_MAX_ENTRIES:
+            self._chat_type_cache.popitem(last=False)
+
     async def resolve_user_name(self, open_id: str) -> str:
         if not open_id:
             return ""
@@ -990,6 +1101,7 @@ class FeishuClient:
         except ValueError:
             return open_id
         if safe_id in self._name_cache:
+            self._name_cache.move_to_end(safe_id)
             return self._name_cache[safe_id]
         now = time.monotonic()
         neg_exp = self._name_neg_cache.get(safe_id)
@@ -1001,7 +1113,7 @@ class FeishuClient:
             try:
                 cached = await self._kv_getter(f"user:{safe_id}")
                 if cached:
-                    self._name_cache[safe_id] = cached
+                    self.cache_user_name(safe_id, cached)
                     self._name_neg_cache.pop(safe_id, None)
                     return cached
             except Exception:
@@ -1014,7 +1126,7 @@ class FeishuClient:
             user = (res.get("data") or {}).get("user") or {}
             name = str(user.get("name") or user.get("en_name") or "")
             if name:
-                self._name_cache[safe_id] = name
+                self.cache_user_name(safe_id, name)
                 self._name_neg_cache.pop(safe_id, None)
                 if self._kv_setter is not None:
                     try:
@@ -1031,13 +1143,14 @@ class FeishuClient:
         if not chat_id:
             return "group"
         if chat_id in self._chat_type_cache:
+            self._chat_type_cache.move_to_end(chat_id)
             return self._chat_type_cache[chat_id]
         try:
             safe_cid = validate_feishu_id(chat_id, "chatId")
             res = await self.api("GET", f"/open-apis/im/v1/chats/{urllib.parse.quote(safe_cid, safe='')}")
             chat_mode = str((res.get("data") or {}).get("chat_mode") or "")
             ctype = "dm" if chat_mode == "p2p" else "group"
-            self._chat_type_cache[chat_id] = ctype
+            self.cache_chat_type(chat_id, ctype)
             return ctype
         except Exception:
             return "group"

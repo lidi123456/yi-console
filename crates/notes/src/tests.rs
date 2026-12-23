@@ -4453,3 +4453,431 @@ async fn inline_review_regression_security_html_notebook_and_wikilinks() {
     .unwrap();
     assert_eq!(idx.resolve_wikilink("LegacyPage").as_deref(), Some("LegacyPage.htm"));
 }
+
+#[test]
+fn trim_notebook_history_sql_retains_newest_n_and_preserves_unrelated_rows() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("notes-trim.db");
+    let store = crate::store::Store::open(&db_path).unwrap();
+
+    let make_entry = |undo_id: &str, vault_id: &str, kind: &str, rel_path: &str, before_raw: Option<&str>, created_at: i64| {
+        crate::types::HistoryEntry {
+            undo_id: undo_id.into(),
+            vault_id: vault_id.into(),
+            kind: kind.into(),
+            rel_path: rel_path.into(),
+            from_path: if kind == "delete" {
+                Some(format!(".trash/{rel_path}"))
+            } else {
+                None
+            },
+            before_raw: before_raw.map(str::to_string),
+            after_raw: Some(format!("{{\"id\":\"{undo_id}\"}}")),
+            asset_rel_path: None,
+            before_asset_base64: None,
+            after_asset_base64: None,
+            actor: "user".into(),
+            created_at,
+        }
+    };
+
+    // Oldest `create` snapshot + 25 `overwrite` snapshots (including equal-timestamp ties)
+    store
+        .push_history(&make_entry("u-create", "default", "create", "Nb.ipynb", None, 1000))
+        .unwrap();
+    for i in 1..=25 {
+        // Group consecutive pairs on the same timestamp to verify deterministic rowid tie-breaking
+        let ts = 1000 + ((i + 1) / 2) as i64;
+        store
+            .push_history(&make_entry(
+                &format!("u-{i:02}"),
+                "default",
+                "overwrite",
+                "Nb.ipynb",
+                Some(&format!("before-{i}")),
+                ts,
+            ))
+            .unwrap();
+    }
+    // Preserve delete tombstone, other notebooks in same vault, and same path in another vault
+    store
+        .push_history(&make_entry("u-del", "default", "delete", "Nb.ipynb", None, 900))
+        .unwrap();
+    store
+        .push_history(&make_entry("u-other", "default", "overwrite", "Other.ipynb", Some("other"), 950))
+        .unwrap();
+    store
+        .push_history(&make_entry("u-v2", "v2", "overwrite", "Nb.ipynb", Some("v2"), 950))
+        .unwrap();
+
+    let deleted = store
+        .trim_history_for_note("default", "Nb.ipynb", crate::notebook::MAX_NOTEBOOK_HISTORY_PER_FILE)
+        .unwrap();
+    assert_eq!(deleted, 6, "oldest create + 5 oldest overwrite rows must be deleted");
+
+    // Verify exact newest 20 snapshots remain (u-06..=u-25) and u-create + u-01..=u-05 are gone
+    assert!(store.get_history("u-create").unwrap().is_none());
+    for i in 1..=5 {
+        assert!(
+            store.get_history(&format!("u-{i:02}")).unwrap().is_none(),
+            "old snapshot u-{i:02} should be pruned"
+        );
+    }
+    for i in 6..=25 {
+        assert!(
+            store.get_history(&format!("u-{i:02}")).unwrap().is_some(),
+            "recent snapshot u-{i:02} must be retained"
+        );
+    }
+    let listed = store.list_history_for_note("default", "Nb.ipynb", 50).unwrap();
+    assert_eq!(listed.len(), crate::notebook::MAX_NOTEBOOK_HISTORY_PER_FILE);
+    assert_eq!(listed.first().unwrap().undo_id, "u-25");
+
+    // Unrelated rows and delete tombstone remain intact
+    assert!(store.get_history("u-del").unwrap().is_some());
+    assert!(store.get_history("u-other").unwrap().is_some());
+    assert!(store.get_history("u-v2").unwrap().is_some());
+}
+
+#[test]
+fn vault_index_incremental_scan_reuses_untouched_ipynb_and_reparses_on_change() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let vault = crate::types::VaultConfig {
+        id: "default".into(),
+        name: "Default".into(),
+        root_path: root.display().to_string(),
+        attachment_folder: "attachments".into(),
+        daily_folder: "Daily".into(),
+        daily_format: "YYYY-MM-DD".into(),
+        is_default: true,
+        is_obsidian: false,
+        available: true,
+        created_at: 0,
+    };
+
+    let nb_v1 = crate::notebook::build_notebook_json(
+        &[
+            json!({ "cellType": "markdown", "source": "# Initial Analysis\n\nBaseline summary." }),
+            json!({ "cellType": "code", "source": "x = 1\n" }),
+        ],
+        Some("python"),
+        None,
+    )
+    .unwrap();
+    std::fs::write(root.join("Note.md"), "# Note v1\n\nSee [[Analysis]].\n").unwrap();
+    std::fs::write(root.join("Analysis.ipynb"), &nb_v1).unwrap();
+
+    let mut idx1 = VaultIndex::scan(&vault).unwrap();
+    assert_eq!(idx1.notes["Analysis.ipynb"].meta.title, "Initial Analysis");
+    assert_eq!(idx1.notes["Analysis.ipynb"].meta.cell_count, Some(2));
+    assert_eq!(idx1.backlinks["Analysis.ipynb"].len(), 1);
+
+    // Inject an in-memory sentinel on the cached notebook without altering its (len, mtime_ms)
+    idx1.notes
+        .get_mut("Analysis.ipynb")
+        .unwrap()
+        .meta
+        .excerpt = "__CACHED_IPYNB_SENTINEL__".into();
+
+    // Modify ONLY Note.md (different length) and run incremental scan
+    std::fs::write(
+        root.join("Note.md"),
+        "# Note v2\n\nUpdated markdown content linking [[Analysis]] again.\n",
+    )
+    .unwrap();
+    let idx2 = VaultIndex::scan_incremental(&vault, Some(&idx1), &[]).unwrap();
+    assert!(
+        idx2.notes["Note.md"].body_lower.contains("updated markdown content"),
+        "modified markdown file must be re-parsed"
+    );
+    assert_eq!(
+        idx2.notes["Analysis.ipynb"].meta.excerpt, "__CACHED_IPYNB_SENTINEL__",
+        "untouched .ipynb file with matching (len, mtime_ms) must reuse cached IndexedNote"
+    );
+    assert_eq!(idx2.backlinks["Analysis.ipynb"].len(), 1);
+    assert_eq!(idx2.backlinks["Analysis.ipynb"][0].source_path, "Note.md");
+
+    // force_reparse bypasses the cache even when (len, mtime_ms) is unchanged
+    let idx_forced = VaultIndex::scan_incremental(&vault, Some(&idx2), &["Analysis.ipynb"]).unwrap();
+    assert_ne!(
+        idx_forced.notes["Analysis.ipynb"].meta.excerpt, "__CACHED_IPYNB_SENTINEL__",
+        "force_reparse must re-read and re-parse the specified file"
+    );
+
+    // Modifying Analysis.ipynb (new size/content) invalidates the cache automatically
+    let nb_v2 = crate::notebook::build_notebook_json(
+        &[
+            json!({ "cellType": "markdown", "source": "# Updated Analysis\n\nRefreshed findings with more details." }),
+            json!({ "cellType": "code", "source": "x = 2\n" }),
+            json!({ "cellType": "code", "source": "y = x * 10\n" }),
+        ],
+        Some("python"),
+        None,
+    )
+    .unwrap();
+    std::fs::write(root.join("Analysis.ipynb"), &nb_v2).unwrap();
+    let idx3 = VaultIndex::scan_incremental(&vault, Some(&idx2), &[]).unwrap();
+    assert_ne!(idx3.notes["Analysis.ipynb"].meta.excerpt, "__CACHED_IPYNB_SENTINEL__");
+    assert_eq!(idx3.notes["Analysis.ipynb"].meta.title, "Updated Analysis");
+    assert_eq!(idx3.notes["Analysis.ipynb"].meta.cell_count, Some(3));
+
+    // Removing Note.md drops it from notes and clears stale backlinks
+    std::fs::remove_file(root.join("Note.md")).unwrap();
+    let idx4 = VaultIndex::scan_incremental(&vault, Some(&idx3), &[]).unwrap();
+    assert!(!idx4.notes.contains_key("Note.md"));
+    assert!(idx4.backlinks.get("Analysis.ipynb").is_none());
+}
+
+#[test]
+fn vault_index_wikilink_o1_maps_match_exact_priority_rules() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let vault = crate::types::VaultConfig {
+        id: "default".into(),
+        name: "Default".into(),
+        root_path: root.display().to_string(),
+        attachment_folder: "attachments".into(),
+        daily_folder: "Daily".into(),
+        daily_format: "YYYY-MM-DD".into(),
+        is_default: true,
+        is_obsidian: false,
+        available: true,
+        created_at: 0,
+    };
+
+    let nb_json = crate::notebook::build_notebook_json(
+        &[json!({ "cellType": "code", "source": "pass" })],
+        Some("python"),
+        None,
+    )
+    .unwrap();
+
+    for sub in ["Sub", "Deep/Sub", "a", "b/c", "zz", "Docs", "long-prefix/Specs", "s/Specs"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    // Stage 1: extension priority (.md > .ipynb > .html > .htm) and exact path priority
+    std::fs::write(root.join("Dup.md"), "# Dup\n").unwrap();
+    std::fs::write(root.join("Dup.ipynb"), &nb_json).unwrap();
+    std::fs::write(root.join("Dup.html"), "<!doctype html><html><title>Dup</title><body>hi</body></html>").unwrap();
+    std::fs::write(root.join("Legacy.htm"), "<!doctype html><html><title>Legacy</title><body>hi</body></html>").unwrap();
+    std::fs::write(root.join("Sub/Target.md"), "# Target\n").unwrap();
+    std::fs::write(root.join("Deep/Sub/Target.md"), "# Target\n").unwrap();
+    // Stage 2: basename/title match preferring (depth, len, path) and custom frontmatter title
+    std::fs::write(root.join("a/Shared.md"), "# Shared\n").unwrap();
+    std::fs::write(root.join("b/c/Shared.md"), "# Shared\n").unwrap();
+    std::fs::write(root.join("zz/Shared.md"), "# Shared\n").unwrap();
+    std::fs::write(
+        root.join("Docs/internal-id.md"),
+        "---\ntitle: Custom Spec\n---\nBody text.\n",
+    )
+    .unwrap();
+    // Stage 3: suffix match preferring shortest (len, path) and extension priority
+    std::fs::write(root.join("long-prefix/Specs/Auth.md"), "# Long Auth\n").unwrap();
+    std::fs::write(root.join("s/Specs/Auth.md"), "# Short Auth\n").unwrap();
+    std::fs::write(root.join("s/Specs/Auth.ipynb"), &nb_json).unwrap();
+
+    let idx = VaultIndex::scan(&vault).unwrap();
+
+    // Build an unindexed copy (lookup_ready = false) to assert 100% parity with linear fallback
+    let mut unindexed = VaultIndex::default();
+    unindexed.notes = idx.notes.clone();
+
+    let cases: &[(&str, Option<&str>)] = &[
+        ("Dup", Some("Dup.md")),
+        ("Dup.ipynb", Some("Dup.ipynb")),
+        ("dup.ipynb", Some("Dup.ipynb")),
+        ("Dup.html", Some("Dup.html")),
+        ("Legacy", Some("Legacy.htm")),
+        ("Sub/Target", Some("Sub/Target.md")),
+        ("sub/target", Some("Sub/Target.md")),
+        ("Shared", Some("a/Shared.md")),
+        ("Custom Spec", Some("Docs/internal-id.md")),
+        ("custom spec", Some("Docs/internal-id.md")),
+        ("internal-id", Some("Docs/internal-id.md")),
+        ("Specs/Auth", Some("s/Specs/Auth.md")),
+        ("Specs/Auth.ipynb", Some("s/Specs/Auth.ipynb")),
+        ("   ", None),
+        ("DoesNotExist", None),
+    ];
+
+    for &(target, expected) in cases {
+        let got_fast = idx.resolve_wikilink(target);
+        let got_fallback = unindexed.resolve_wikilink(target);
+        assert_eq!(
+            got_fast.as_deref(),
+            expected,
+            "O(1) resolve_wikilink({target:?}) mismatch"
+        );
+        assert_eq!(
+            got_fast, got_fallback,
+            "O(1) map must match fallback scan exactly for {target:?}"
+        );
+    }
+}
+
+#[test]
+fn vault_index_incremental_scan_respects_nanosecond_mtime_and_canon_root() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let root_a = dir_a.path();
+    let root_b = dir_b.path();
+
+    let make_vault = |root: &std::path::Path| crate::types::VaultConfig {
+        id: "default".into(),
+        name: "Default".into(),
+        root_path: root.display().to_string(),
+        attachment_folder: "attachments".into(),
+        daily_folder: "Daily".into(),
+        daily_format: "YYYY-MM-DD".into(),
+        is_default: true,
+        is_obsidian: false,
+        available: true,
+        created_at: 0,
+    };
+
+    let vault_a = make_vault(root_a);
+    let vault_b = make_vault(root_b);
+    let t1 = UNIX_EPOCH + Duration::new(1_700_000_000, 100_000);
+    let t2 = UNIX_EPOCH + Duration::new(1_700_000_000, 600_000);
+
+    // 1. Nanosecond mtime sensitivity within the exact same millisecond and byte length
+    let file_a = root_a.join("SubMs.md");
+    std::fs::write(&file_a, "# SameLen A\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file_a)
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+    let md1 = std::fs::metadata(&file_a).unwrap();
+
+    let mut idx1 = VaultIndex::scan(&vault_a).unwrap();
+    assert_eq!(
+        idx1.canon_root.as_deref(),
+        Some(std::fs::canonicalize(root_a).unwrap().as_path())
+    );
+    idx1.notes.get_mut("SubMs.md").unwrap().meta.excerpt = "__SUBMS_SENTINEL__".into();
+
+    // Direct sub-millisecond fingerprint mismatch check (even on filesystems with coarse mtime)
+    let mut idx_ns_shifted = VaultIndex::scan(&vault_a).unwrap();
+    idx_ns_shifted
+        .notes
+        .get_mut("SubMs.md")
+        .unwrap()
+        .meta
+        .excerpt = "__NS_SHIFT_SENTINEL__".into();
+    let (orig_len, orig_ns) = idx_ns_shifted.fingerprint["SubMs.md"];
+    idx_ns_shifted
+        .fingerprint
+        .insert("SubMs.md".into(), (orig_len, orig_ns - 500));
+    let idx_ns_reparsed =
+        VaultIndex::scan_incremental(&vault_a, Some(&idx_ns_shifted), &[]).unwrap();
+    assert_ne!(
+        idx_ns_reparsed.notes["SubMs.md"].meta.excerpt,
+        "__NS_SHIFT_SENTINEL__",
+        "a 500ns mtime difference within the same millisecond must invalidate the cache"
+    );
+
+    // Real filesystem sub-millisecond mtime change with identical length and same millisecond
+    std::fs::write(&file_a, "# SameLen B\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file_a)
+        .unwrap()
+        .set_modified(t2)
+        .unwrap();
+    let md2 = std::fs::metadata(&file_a).unwrap();
+    if crate::vault::meta_mtime_ns(&md2) != crate::vault::meta_mtime_ns(&md1) {
+        assert_ne!(VaultIndex::disk_fingerprint(&vault_a), idx1.fingerprint);
+        let idx2 = VaultIndex::scan_incremental(&vault_a, Some(&idx1), &[]).unwrap();
+        assert_ne!(idx2.notes["SubMs.md"].meta.excerpt, "__SUBMS_SENTINEL__");
+        assert!(idx2.notes["SubMs.md"].body_lower.contains("samelen b"));
+    }
+
+    // 2. canon_root mismatch guard: same vault_id, rel_path, byte length, and exact mtime_ns on another root
+    let shared_a = root_a.join("Shared.md");
+    let shared_b = root_b.join("Shared.md");
+    std::fs::write(&shared_a, "# From Vault A\n").unwrap();
+    std::fs::write(&shared_b, "# From Vault B\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&shared_a)
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&shared_b)
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+
+    let idx_a = VaultIndex::scan(&vault_a).unwrap();
+    let idx_b = VaultIndex::scan_incremental(&vault_b, Some(&idx_a), &[]).unwrap();
+    assert_eq!(
+        idx_b.canon_root.as_deref(),
+        Some(std::fs::canonicalize(root_b).unwrap().as_path())
+    );
+    assert!(
+        idx_b.notes["Shared.md"].body_lower.contains("from vault b"),
+        "cache from a different canonical vault root must never be reused"
+    );
+}
+
+#[tokio::test]
+async fn notes_list_refresh_true_performs_full_rescan_bypassing_cache() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({ "title": "Doc", "body": "# Fresh Heading\n\nReal body content.\n" }),
+        )
+        .await
+        .unwrap();
+
+    let vault = notes.engine.resolve_vault(None).unwrap();
+    let mut poisoned = VaultIndex::scan(&vault).unwrap();
+    poisoned.notes.get_mut("Doc.md").unwrap().meta.excerpt = "__STALE_CACHE_SENTINEL__".into();
+    notes
+        .engine
+        .indexes
+        .write()
+        .unwrap()
+        .insert(vault.id.clone(), Arc::new(poisoned));
+
+    // Incremental refresh reuses cached entry while disk (canon_root, len, mtime_ns) is unchanged
+    notes.engine.refresh_vault(&vault).unwrap();
+    let cached_list = notes.engine.command("notes.list", json!({})).await.unwrap();
+    let cached_doc = cached_list["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["path"] == "Doc.md")
+        .unwrap();
+    assert_eq!(cached_doc["excerpt"], "__STALE_CACHE_SENTINEL__");
+
+    // Explicit `notes.list { refresh: true }` forces a full rescan and recovers fresh disk metadata
+    let refreshed_list = notes
+        .engine
+        .command("notes.list", json!({ "refresh": true }))
+        .await
+        .unwrap();
+    let refreshed_doc = refreshed_list["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["path"] == "Doc.md")
+        .unwrap();
+    assert_ne!(refreshed_doc["excerpt"], "__STALE_CACHE_SENTINEL__");
+    assert!(refreshed_doc["excerpt"]
+        .as_str()
+        .unwrap()
+        .contains("Real body content"));
+}

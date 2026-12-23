@@ -29,7 +29,7 @@ import { errorToast, getState, navigate, openFileInPanel, toast } from '../../st
 import { Icon } from '../Icon';
 import { openImage } from '../Lightbox';
 import { askChoice } from '../Overlay';
-import { NotebookView, type NotebookViewMode } from '../notebook/NotebookView';
+import { NotebookView, type NotebookViewHandle, type NotebookViewMode } from '../notebook/NotebookView';
 import { HtmlArtifactView, type HtmlArtifactMode } from './HtmlArtifactView';
 import {
   extractNotebookOutline,
@@ -308,6 +308,7 @@ export function NoteTabPane({
   const partialPendingEtagsRef = useRef<Record<string, string>>({});
   const activeKeyRef = useRef<string>(`${srcStr}::${vaultId}::${notePath}`);
   activeKeyRef.current = `${srcStr}::${vaultId}::${notePath}`;
+  const notebookRef = useRef<NotebookViewHandle>(null);
 
   const isNotebook = Boolean(
     detail?.meta.docKind === 'notebook' ||
@@ -429,6 +430,7 @@ export function NoteTabPane({
   );
 
   const flushPendingSaveAsync = useCallback(async (): Promise<NoteDetail | null> => {
+    notebookRef.current?.flush();
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -530,6 +532,9 @@ export function NoteTabPane({
 
         // Never clobber unsaved local edits while saving/dirty during background live sync
         if (!force && !stagedCreate) {
+          if (sameLoadedNote && notebookRef.current?.isDirty()) {
+            notebookRef.current.flush();
+          }
           const curDraft = draftRawRef.current;
           if (
             curDraft &&
@@ -858,6 +863,69 @@ export function NoteTabPane({
     [srcStr, commitSave],
   );
 
+  // Target-bound save router for debounced `NotebookView` flushes so switching tabs or unmounting
+  // always writes to the original `(srcStr, vaultId, path)` and never overwrites a different note.
+  const handleChangeRawForTarget = useCallback(
+    (target: { src: string; vaultId: string; path: string; etag: string }, nextRaw: string) => {
+      const targetKey = `${target.src}::${target.vaultId}::${target.path}`;
+      const curDetail = detailRef.current;
+      const matchesCurrent =
+        !pendingCreateRef.current &&
+        Boolean(curDetail) &&
+        activeKeyRef.current === targetKey &&
+        curDetail!.meta.vaultId === target.vaultId &&
+        curDetail!.meta.path === target.path;
+      if (!matchesCurrent) {
+        const prevDraft = draftRawRef.current;
+        const matchesPrevDraft = Boolean(
+          prevDraft &&
+            prevDraft.src === target.src &&
+            prevDraft.vaultId === target.vaultId &&
+            prevDraft.path === target.path,
+        );
+        const etag = matchesPrevDraft ? prevDraft!.etag : target.etag;
+        if (matchesPrevDraft) {
+          if (saveTimerRef.current !== null) {
+            window.clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+          }
+          draftRawRef.current = null;
+        }
+        const inFlight = inFlightSaveRef.current;
+        if (inFlight && inFlight.key === targetKey) {
+          void inFlight.promise.then((saved) => {
+            const nextEtag = saved?.meta.etag ?? etag;
+            void commitSave(target.path, nextRaw, nextEtag, target.vaultId, target.src);
+          });
+        } else {
+          void commitSave(target.path, nextRaw, etag, target.vaultId, target.src);
+        }
+        return;
+      }
+      handleChangeRaw(nextRaw);
+    },
+    [commitSave, handleChangeRaw],
+  );
+
+  const nbTargetVaultId = detail?.meta.vaultId ?? '';
+  const nbTargetPath = detail?.meta.path ?? '';
+  const nbTargetEtag = detail?.meta.etag ?? '';
+  const handleNotebookChange = useCallback(
+    (nextRaw: string) => {
+      if (!nbTargetVaultId || !nbTargetPath) return;
+      handleChangeRawForTarget(
+        {
+          src: srcStr,
+          vaultId: nbTargetVaultId,
+          path: nbTargetPath,
+          etag: nbTargetEtag,
+        },
+        nextRaw,
+      );
+    },
+    [handleChangeRawForTarget, srcStr, nbTargetVaultId, nbTargetPath, nbTargetEtag],
+  );
+
   const openInNotes = useCallback(() => {
     const cur = detailRef.current;
     const targetVault = cur?.meta.vaultId || vaultId || undefined;
@@ -965,6 +1033,7 @@ export function NoteTabPane({
     const cur = detailRef.current;
     if (!cur) return null;
     if (pendingCreateRef.current) return pendingCreateRef.current.proposedRaw ?? cur.raw;
+    notebookRef.current?.flush();
     const curDraft = draftRawRef.current;
     if (
       curDraft &&
@@ -993,14 +1062,17 @@ export function NoteTabPane({
   }, [flushPendingSaveAsync, srcStr]);
 
   const handleConflictReload = useCallback(() => {
+    const hasPendingNb = Boolean(notebookRef.current?.isDirty());
+    notebookRef.current?.flush();
     const cur = detailRef.current;
     const curDraft = draftRawRef.current;
     if (
-      cur &&
-      curDraft &&
-      curDraft.src === srcStr &&
-      curDraft.vaultId === cur.meta.vaultId &&
-      curDraft.path === cur.meta.path
+      hasPendingNb ||
+      (cur &&
+        curDraft &&
+        curDraft.src === srcStr &&
+        curDraft.vaultId === cur.meta.vaultId &&
+        curDraft.path === cur.meta.path)
     ) {
       setSaveState('conflict');
       return;
@@ -2017,6 +2089,7 @@ export function NoteTabPane({
       {isNotebook ? (
         <div className="ne-body-wrap">
           <NotebookView
+            ref={notebookRef}
             raw={effectiveNotebookRaw}
             path={detail.meta.path}
             readOnly={Boolean(pendingCreate)}
@@ -2040,7 +2113,7 @@ export function NoteTabPane({
                 ? () => void handleRejectAllPending()
                 : undefined
             }
-            onChange={pendingCreate ? undefined : handleChangeRaw}
+            onChange={pendingCreate ? undefined : handleNotebookChange}
             onSave={pendingCreate ? undefined : handleNotebookSave}
             onLoadOutput={pendingCreate ? undefined : handleLoadNotebookOutput}
             onLoadFullRaw={handleLoadFullRaw}

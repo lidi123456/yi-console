@@ -265,7 +265,7 @@ impl CursorAgent {
 fn auth_schema() -> AgentAuthSchema {
     AgentAuthSchema {
         oauth_label_key: "authOauth".into(),
-        api_key_label_key: "CURSOR_API_KEY".into(),
+        api_key_label_key: "authCursorApiKey".into(),
         isolation_chip_key: None,
         login_flows: vec![AgentLoginFlowSpec {
             id: "oauth".into(),

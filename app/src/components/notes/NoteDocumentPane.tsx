@@ -220,6 +220,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   const titleCommitRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
   const draftRawRef = useRef<{ src: string; vaultId: string; path: string; raw: string; etag: string } | null>(null);
+  const inFlightSaveRef = useRef<{ key: string; raw: string; promise: Promise<NoteDetail | null> } | null>(null);
   const loadSeqRef = useRef(0);
   const activeKeyRef = useRef<string>(`${src}::${vaultId}::${notePath ?? ''}`);
   activeKeyRef.current = `${src}::${vaultId}::${notePath ?? ''}`;
@@ -251,7 +252,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   }, [titleDraft, wideCanvas, isSplit, resizeTitleTextarea]);
 
   const commitSave = useCallback(
-    async (
+    (
       path: string,
       raw: string,
       expectedEtag?: string,
@@ -260,44 +261,63 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     ): Promise<NoteDetail | null> => {
       const reqKey = `${targetSrc}::${targetVaultId}::${path}`;
       if (activeKeyRef.current === reqKey) setSaveState('saving');
-      try {
-        const res = await notesCall<{ note: NoteDetail; undoId: string }>(
-          'notes.save',
-          { vaultId: targetVaultId, path, raw, expectedEtag },
-          targetSrc,
-        );
-        const curDraft = draftRawRef.current;
-        const sameDraft =
-          curDraft && curDraft.src === targetSrc && curDraft.vaultId === targetVaultId && curDraft.path === path;
-        if (sameDraft && curDraft.raw !== raw) {
-          draftRawRef.current = { ...curDraft, etag: res.note.meta.etag };
-          if (activeKeyRef.current === reqKey) {
-            setDetail((prev) => (prev && prev.meta.path === path ? { ...res.note, raw: curDraft.raw } : prev));
+      const promise = (async (): Promise<NoteDetail | null> => {
+        try {
+          const res = await notesCall<{ note: NoteDetail; undoId: string }>(
+            'notes.save',
+            { vaultId: targetVaultId, path, raw, expectedEtag },
+            targetSrc,
+          );
+          const curDraft = draftRawRef.current;
+          const sameDraft =
+            curDraft && curDraft.src === targetSrc && curDraft.vaultId === targetVaultId && curDraft.path === path;
+          if (sameDraft && curDraft.raw !== raw) {
+            draftRawRef.current = { ...curDraft, etag: res.note.meta.etag };
+            if (activeKeyRef.current === reqKey) {
+              setDetail((prev) => (prev && prev.meta.path === path ? { ...res.note, raw: curDraft.raw } : prev));
+            }
+            if (!saveTimerRef.current) {
+              saveTimerRef.current = window.setTimeout(() => {
+                saveTimerRef.current = null;
+                const next = draftRawRef.current;
+                if (next) void commitSave(next.path, next.raw, next.etag, next.vaultId, next.src);
+              }, 300);
+            }
+            return res.note;
           }
-          if (!saveTimerRef.current) {
-            saveTimerRef.current = window.setTimeout(() => {
-              saveTimerRef.current = null;
-              const next = draftRawRef.current;
-              if (next) void commitSave(next.path, next.raw, next.etag, next.vaultId, next.src);
-            }, 300);
+          if (sameDraft) draftRawRef.current = null;
+          if (activeKeyRef.current === reqKey) {
+            setDetail(res.note);
+            setSaveState('saved');
           }
           return res.note;
+        } catch (e: unknown) {
+          if (isConflictError(e)) {
+            if (activeKeyRef.current === reqKey) {
+              setSaveState('conflict');
+            } else {
+              // Drop stale background draft to avoid retrying a conflicted save and surface the error
+              const curDraft = draftRawRef.current;
+              if (curDraft && `${curDraft.src}::${curDraft.vaultId}::${curDraft.path}` === reqKey) {
+                draftRawRef.current = null;
+              }
+              errorToast(e);
+            }
+          } else {
+            if (activeKeyRef.current === reqKey) setSaveState('idle');
+            errorToast(e);
+          }
+          return null;
         }
-        if (sameDraft) draftRawRef.current = null;
-        if (activeKeyRef.current === reqKey) {
-          setDetail(res.note);
-          setSaveState('saved');
+      })();
+
+      inFlightSaveRef.current = { key: reqKey, raw, promise };
+      void promise.finally(() => {
+        if (inFlightSaveRef.current?.promise === promise) {
+          inFlightSaveRef.current = null;
         }
-        return res.note;
-      } catch (e: unknown) {
-        if (isConflictError(e)) {
-          if (activeKeyRef.current === reqKey) setSaveState('conflict');
-        } else {
-          if (activeKeyRef.current === reqKey) setSaveState('idle');
-          errorToast(e);
-        }
-        return null;
-      }
+      });
+      return promise;
     },
     [vaultId, src],
   );
@@ -334,13 +354,36 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   );
 
   const flushPendingSaveAsync = useCallback(async (): Promise<NoteDetail | null> => {
+    notebookRef.current?.flush();
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const d = draftRawRef.current;
-    if (!d) return null;
-    return commitSave(d.path, d.raw, d.etag, d.vaultId, d.src);
+    if (!d) {
+      return inFlightSaveRef.current ? inFlightSaveRef.current.promise : null;
+    }
+    const dKey = `${d.src}::${d.vaultId}::${d.path}`;
+    while (inFlightSaveRef.current && inFlightSaveRef.current.key === dKey) {
+      const curInFlight = inFlightSaveRef.current;
+      const curDraft = draftRawRef.current;
+      if (!curDraft || `${curDraft.src}::${curDraft.vaultId}::${curDraft.path}` !== dKey) {
+        return curInFlight.promise;
+      }
+      if (curInFlight.raw === curDraft.raw) {
+        return curInFlight.promise;
+      }
+      await curInFlight.promise;
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    }
+    const latest = draftRawRef.current;
+    if (!latest || `${latest.src}::${latest.vaultId}::${latest.path}` !== dKey) {
+      return null;
+    }
+    return commitSave(latest.path, latest.raw, latest.etag, latest.vaultId, latest.src);
   }, [commitSave]);
 
   const cancelPendingSave = useCallback((targetPath?: string) => {
@@ -371,6 +414,14 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
         const d = await notesCall<NoteDetail>('notes.get', { vaultId, path: targetPath }, src);
         if (seq !== loadSeqRef.current || activeKeyRef.current !== reqKey) return;
         if (!force) {
+          if (
+            detailRef.current &&
+            detailRef.current.meta.vaultId === vaultId &&
+            detailRef.current.meta.path === targetPath &&
+            notebookRef.current?.isDirty()
+          ) {
+            notebookRef.current.flush();
+          }
           const curDraft = draftRawRef.current;
           if (curDraft && curDraft.src === src && curDraft.vaultId === vaultId && curDraft.path === targetPath) {
             if (d.meta.etag !== curDraft.etag) setSaveState('conflict');
@@ -402,6 +453,14 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   useEffect(() => {
     if (!notePath || isDraftNotePath(notePath)) return;
     const reqKey = `${src}::${vaultId}::${notePath}`;
+    if (
+      detailRef.current &&
+      detailRef.current.meta.vaultId === vaultId &&
+      detailRef.current.meta.path === notePath &&
+      notebookRef.current?.isDirty()
+    ) {
+      notebookRef.current.flush();
+    }
     if (
       draftRawRef.current &&
       draftRawRef.current.src === src &&
@@ -634,6 +693,70 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       }, 480);
     },
     [src, commitSave, onUpdateDraft],
+  );
+
+  // Target-bound save router for debounced editors (`NotebookView`) so a late flush on switch or
+  // unmount always writes to the original `(src, vaultId, path)` and never corrupts the next note.
+  const handleChangeRawForTarget = useCallback(
+    (target: { src: string; vaultId: string; path: string; etag: string }, nextRaw: string) => {
+      const targetKey = `${target.src}::${target.vaultId}::${target.path}`;
+      const curDetail = detailRef.current;
+      const matchesCurrent =
+        Boolean(curDetail) &&
+        activeKeyRef.current === targetKey &&
+        curDetail!.meta.vaultId === target.vaultId &&
+        curDetail!.meta.path === target.path;
+      if (!matchesCurrent) {
+        const prevDraft = draftRawRef.current;
+        const matchesPrevDraft = Boolean(
+          prevDraft &&
+            prevDraft.src === target.src &&
+            prevDraft.vaultId === target.vaultId &&
+            prevDraft.path === target.path,
+        );
+        const etag = matchesPrevDraft ? prevDraft!.etag : target.etag;
+        if (matchesPrevDraft) {
+          if (saveTimerRef.current) {
+            window.clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+          }
+          draftRawRef.current = null;
+        }
+        const inFlight = inFlightSaveRef.current;
+        if (inFlight && inFlight.key === targetKey) {
+          if (inFlight.raw !== nextRaw) {
+            void inFlight.promise.then((saved) => {
+              const nextEtag = saved?.meta.etag ?? etag;
+              void commitSave(target.path, nextRaw, nextEtag, target.vaultId, target.src);
+            });
+          }
+        } else {
+          void commitSave(target.path, nextRaw, etag, target.vaultId, target.src);
+        }
+        return;
+      }
+      handleChangeRaw(nextRaw);
+    },
+    [commitSave, handleChangeRaw],
+  );
+
+  const nbTargetVaultId = activeDetail?.meta.vaultId ?? '';
+  const nbTargetPath = activeDetail?.meta.path ?? '';
+  const nbTargetEtag = activeDetail?.meta.etag ?? '';
+  const handleNotebookChange = useCallback(
+    (nextRaw: string) => {
+      if (!nbTargetVaultId || !nbTargetPath) return;
+      handleChangeRawForTarget(
+        {
+          src,
+          vaultId: nbTargetVaultId,
+          path: nbTargetPath,
+          etag: nbTargetEtag,
+        },
+        nextRaw,
+      );
+    },
+    [handleChangeRawForTarget, src, nbTargetVaultId, nbTargetPath, nbTargetEtag],
   );
 
   const handlePatchProperties = async (patch: Record<string, unknown>) => {
@@ -1301,11 +1424,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   hideModeToggle={notebookMode !== undefined}
                   backlinkCount={activeDetail.backlinks.length}
                   onClickBacklinks={onClickStatusBacklinks}
-                  onChange={handleChangeRaw}
+                  onChange={handleNotebookChange}
                   onSave={handleNotebookSave}
                   dirty={saveState === 'conflict'}
                   onLoadOutput={handleNotebookLoadOutput}
                   onLoadFullRaw={async () => {
+                    notebookRef.current?.flush();
                     const curDraft = draftRawRef.current;
                     if (
                       curDraft &&
@@ -1333,12 +1457,15 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                     return full.raw;
                   }}
                   onConflictReload={() => {
+                    const hasPendingNb = Boolean(notebookRef.current?.isDirty());
+                    notebookRef.current?.flush();
                     const curDraft = draftRawRef.current;
                     if (
-                      curDraft &&
-                      curDraft.src === src &&
-                      curDraft.vaultId === activeDetail.meta.vaultId &&
-                      curDraft.path === activeDetail.meta.path
+                      hasPendingNb ||
+                      (curDraft &&
+                        curDraft.src === src &&
+                        curDraft.vaultId === activeDetail.meta.vaultId &&
+                        curDraft.path === activeDetail.meta.path)
                     ) {
                       setSaveState('conflict');
                       return;
