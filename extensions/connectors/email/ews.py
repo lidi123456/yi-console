@@ -379,37 +379,77 @@ class EwsClient:
 
         if status == 401 or status == 403:
             raise EwsAuthError(f"Exchange EWS HTTP {status} authentication failed", code=f"HTTP_{status}")
-        if status == 429 or status >= 500:
-            # Parse SOAP Fault if present for better diagnostics.
-            fault = self._try_extract_fault(raw)
-            msg = fault or f"Exchange EWS HTTP {status}"
-            raise EwsError(self._redact(msg), code=f"HTTP_{status}", permanent=False)
         if status < 200 or status >= 300:
-            fault = self._try_extract_fault(raw)
-            msg = fault or f"Exchange EWS HTTP {status}"
-            raise EwsError(self._redact(msg), code=f"HTTP_{status}", permanent=(400 <= status < 500))
+            # Parse SOAP Fault if present for better diagnostics.
+            fcode, fault = self._try_extract_fault(raw)
+            self._raise_soap_fault(fault or f"Exchange EWS HTTP {status}", code=fcode or f"HTTP_{status}", status=status)
 
         root = safe_xml_fromstring(raw, max_bytes=max_bytes)
         fault_el = root.find(".//s:Fault", NS_MAP)
         if fault_el is not None:
-            fstr = (fault_el.findtext("faultstring") or fault_el.findtext("s:faultstring", namespaces=NS_MAP) or "").strip()
-            fcode = (fault_el.findtext("faultcode") or "").strip()
-            raise EwsError(self._redact(f"EWS SOAP Fault ({fcode}): {fstr or 'unknown error'}"), code=fcode)
+            fcode, fmsg = self._format_fault_element(fault_el)
+            self._raise_soap_fault(fmsg or "EWS SOAP Fault: unknown error", code=fcode, status=200)
         return root, headers
 
-    def _try_extract_fault(self, raw: bytes) -> str:
+    def _raise_soap_fault(self, msg: str, *, code: str, status: int = 200) -> None:
+        safe_msg = self._redact(msg)
+        if code in _EWS_AUTH_CODES:
+            raise EwsAuthError(safe_msg, code=code)
+        is_permanent_http = 400 <= status < 500 and status not in (408, 429)
+        raise EwsError(safe_msg, code=code, permanent=(is_permanent_http or code in _EWS_PERMANENT_CODES))
+
+    @staticmethod
+    def _format_fault_element(fault_el: ET.Element) -> Tuple[str, str]:
+        fcode = (fault_el.findtext("faultcode") or fault_el.findtext("s:faultcode", namespaces=NS_MAP) or "").strip()
+        if ":" in fcode:
+            fcode = fcode.rsplit(":", 1)[-1].strip()
+        fstr = (fault_el.findtext("faultstring") or fault_el.findtext("s:faultstring", namespaces=NS_MAP) or "").strip()
+
+        detail_code = ""
+        detail_msg = ""
+        violations: List[str] = []
+        detail_el = fault_el.find("detail")
+        if detail_el is None:
+            detail_el = fault_el.find("s:detail", NS_MAP)
+        if detail_el is not None:
+            for elem in detail_el.iter():
+                local = elem.tag.rsplit("}", 1)[-1]
+                txt = (elem.text or "").strip()
+                if not txt:
+                    continue
+                if local == "ResponseCode" and not detail_code:
+                    detail_code = txt
+                elif local == "Message" and not detail_msg:
+                    detail_msg = txt
+                elif local == "Violation" or (
+                    local == "Value" and (elem.attrib.get("Name") or "").lower() == "violation"
+                ):
+                    violations.append(txt)
+
+        code = detail_code or fcode
+        parts: List[str] = []
+        if code:
+            parts.append(code)
+        if fstr:
+            parts.append(fstr)
+        if detail_msg and detail_msg not in fstr:
+            parts.append(detail_msg)
+        for v in violations[:2]:
+            if v not in fstr and v not in detail_msg:
+                parts.append(v)
+        return code, (": ".join(parts))[:420]
+
+    def _try_extract_fault(self, raw: bytes) -> Tuple[str, str]:
         if not raw or len(raw) > 256 * 1024:
-            return ""
+            return "", ""
         try:
             root = safe_xml_fromstring(raw, max_bytes=256 * 1024)
             fault_el = root.find(".//s:Fault", NS_MAP)
             if fault_el is not None:
-                txt = (fault_el.findtext("faultstring") or "").strip()
-                if txt:
-                    return txt[:240]
+                return self._format_fault_element(fault_el)
         except Exception:
             pass
-        return ""
+        return "", ""
 
     @staticmethod
     def _check_response_message(msg_el: Optional[ET.Element]) -> None:
@@ -640,7 +680,7 @@ class EwsClient:
                 '<t:FieldURI FieldURI="message:ToRecipients"/>'
                 '<t:FieldURI FieldURI="message:CcRecipients"/>'
                 '<t:FieldURI FieldURI="message:InternetMessageId"/>'
-                '<t:FieldURI FieldURI="message:InReplyTo"/>'
+                '<t:FieldURI FieldURI="item:InReplyTo"/>'
                 '<t:FieldURI FieldURI="message:References"/>'
                 '<t:FieldURI FieldURI="message:IsRead"/>'
                 f'<t:ExtendedFieldURI DistinguishedPropertySetId="InternetHeaders" PropertyName="{BOT_HEADER_NAME}" PropertyType="String"/>'

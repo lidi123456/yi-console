@@ -284,6 +284,8 @@ class MockExchangeServer:
         self.reject_aqs: bool = False
         self.aqs_reject_code: str = "ErrorUnsupportedQueryFilter"
         self.get_item_error_code: Optional[str] = None
+        self.soap_fault_code: Optional[str] = None
+        self.forced_http_status: Optional[int] = None
         self.last_aqs_query: str = ""
         self.return_xxe: bool = False
         self.oversized_body_size: int = 0
@@ -440,8 +442,25 @@ class MockExchangeServer:
                 if parent.oversized_body_size > 0:
                     self._send_bytes(200, b"A" * parent.oversized_body_size, {"Content-Type": "text/xml; charset=utf-8"})
                     return
-                resp_xml = self._handle_soap(body)
-                self._send_bytes(200, resp_xml.encode("utf-8"), {"Content-Type": "text/xml; charset=utf-8"})
+                if parent.forced_http_status is not None:
+                    self._send_bytes(parent.forced_http_status, b"rate limited or bad request", {"Content-Type": "text/plain"})
+                    return
+                if parent.soap_fault_code:
+                    fc = ews.sanitize_xml_text(parent.soap_fault_code)
+                    fault_xml = self._wrap_soap(
+                        "<s:Fault>"
+                        f"<faultcode>a:{fc}</faultcode>"
+                        "<faultstring>Access denied or mailbox unavailable.</faultstring>"
+                        '<detail xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors">'
+                        f"<e:ResponseCode>{fc}</e:ResponseCode>"
+                        f"<e:Message>Forced SOAP fault {fc}</e:Message>"
+                        "</detail>"
+                        "</s:Fault>"
+                    )
+                    self._send_bytes(500, fault_xml.encode("utf-8"), {"Content-Type": "text/xml; charset=utf-8"})
+                    return
+                status, resp_xml = self._handle_soap(body)
+                self._send_bytes(status, resp_xml.encode("utf-8"), {"Content-Type": "text/xml; charset=utf-8"})
 
             def _wrap_soap(self, inner: str) -> str:
                 return (
@@ -503,7 +522,7 @@ class MockExchangeServer:
                     + "</t:Message>"
                 )
 
-            def _handle_soap(self, raw_body: bytes) -> str:
+            def _handle_soap(self, raw_body: bytes) -> Tuple[int, str]:
                 root = ET.fromstring(raw_body)
                 body_el = root.find("s:Body", NS_MAP)
                 assert body_el is not None
@@ -512,10 +531,51 @@ class MockExchangeServer:
                 with parent.lock:
                     parent.soap_ops.append(op)
 
+                # Mirror real Exchange types.xsd UnindexedFieldURIType schema validation!
+                valid_field_uris = {
+                    "item:Attachments",
+                    "item:Body",
+                    "item:ConversationId",
+                    "item:DateTimeReceived",
+                    "item:DateTimeSent",
+                    "item:DisplayTo",
+                    "item:Importance",
+                    "item:InReplyTo",
+                    "item:InternetMessageHeaders",
+                    "item:ItemClass",
+                    "item:Subject",
+                    "message:CcRecipients",
+                    "message:From",
+                    "message:InternetMessageId",
+                    "message:IsRead",
+                    "message:References",
+                    "message:ReplyTo",
+                    "message:ToRecipients",
+                }
+                for furi in op_el.findall(".//t:FieldURI", NS_MAP):
+                    fname = furi.attrib.get("FieldURI", "")
+                    if fname not in valid_field_uris:
+                        fault_xml = self._wrap_soap(
+                            "<s:Fault>"
+                            "<faultcode>a:ErrorSchemaValidation</faultcode>"
+                            "<faultstring>The request is invalid.</faultstring>"
+                            '<detail xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors">'
+                            "<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"
+                            "<e:Message>The request failed schema validation.</e:Message>"
+                            "<t:MessageXml>"
+                            "<t:LineNumber>1</t:LineNumber>"
+                            "<t:LinePosition>120</t:LinePosition>"
+                            f"<t:Violation>Invalid FieldURI {ews.sanitize_xml_text(fname)}</t:Violation>"
+                            "</t:MessageXml>"
+                            "</detail>"
+                            "</s:Fault>"
+                        )
+                        return 500, fault_xml
+
                 if op == "GetFolder":
                     with parent.lock:
                         cnt = len(parent.messages)
-                    return self._wrap_soap(
+                    return 200, self._wrap_soap(
                         "<m:GetFolderResponse><m:ResponseMessages>"
                         '<m:GetFolderResponseMessage ResponseClass="Success">'
                         "<m:ResponseCode>NoError</m:ResponseCode>"
@@ -536,7 +596,7 @@ class MockExchangeServer:
                         "</t:Folder>"
                         for fid, name in parent.custom_folders.items()
                     )
-                    return self._wrap_soap(
+                    return 200, self._wrap_soap(
                         "<m:FindFolderResponse><m:ResponseMessages>"
                         '<m:FindFolderResponseMessage ResponseClass="Success">'
                         "<m:ResponseCode>NoError</m:ResponseCode>"
@@ -557,7 +617,7 @@ class MockExchangeServer:
                     for furi in op_el.findall(".//t:FieldURI", NS_MAP):
                         fname = furi.attrib.get("FieldURI", "")
                         if fname in forbidden_find_props:
-                            return self._wrap_soap(
+                            return 200, self._wrap_soap(
                                 "<m:FindItemResponse><m:ResponseMessages>"
                                 '<m:FindItemResponseMessage ResponseClass="Error">'
                                 "<m:ResponseCode>ErrorInvalidPropertyRequest</m:ResponseCode>"
@@ -571,7 +631,7 @@ class MockExchangeServer:
                         with parent.lock:
                             parent.last_aqs_query = (qs_el.text or "").strip()
                         if parent.reject_aqs:
-                            return self._wrap_soap(
+                            return 200, self._wrap_soap(
                                 "<m:FindItemResponse><m:ResponseMessages>"
                                 '<m:FindItemResponseMessage ResponseClass="Error">'
                                 f"<m:ResponseCode>{ews.sanitize_xml_text(parent.aqs_reject_code)}</m:ResponseCode>"
@@ -638,7 +698,7 @@ class MockExchangeServer:
                     sliced = items[offset : offset + max_ret]
                     includes_last = "true" if (offset + max_ret) >= len(items) else "false"
                     items_xml = "".join(self._render_msg_xml(m, include_body=False) for m in sliced)
-                    return self._wrap_soap(
+                    return 200, self._wrap_soap(
                         "<m:FindItemResponse><m:ResponseMessages>"
                         '<m:FindItemResponseMessage ResponseClass="Success">'
                         "<m:ResponseCode>NoError</m:ResponseCode>"
@@ -678,7 +738,7 @@ class MockExchangeServer:
                                 f"<m:Items>{self._render_msg_xml(m, include_body=True)}</m:Items>"
                                 "</m:GetItemResponseMessage>"
                             )
-                    return self._wrap_soap(
+                    return 200, self._wrap_soap(
                         f"<m:GetItemResponse><m:ResponseMessages>{''.join(resp_msgs)}</m:ResponseMessages></m:GetItemResponse>"
                     )
 
@@ -688,7 +748,7 @@ class MockExchangeServer:
                         for m in parent.messages:
                             if m.item_id in req_ids:
                                 m.is_read = True
-                    return self._wrap_soap(
+                    return 200, self._wrap_soap(
                         "<m:UpdateItemResponse><m:ResponseMessages>"
                         '<m:UpdateItemResponseMessage ResponseClass="Success">'
                         "<m:ResponseCode>NoError</m:ResponseCode>"
@@ -712,7 +772,7 @@ class MockExchangeServer:
                     }
                     ranks = [xsd_rank[t] for t in child_tags if t in xsd_rank]
                     if ranks != sorted(ranks):
-                        return self._wrap_soap(
+                        return 200, self._wrap_soap(
                             "<m:CreateItemResponse><m:ResponseMessages>"
                             '<m:CreateItemResponseMessage ResponseClass="Error">'
                             "<m:ResponseCode>ErrorSchemaValidation</m:ResponseCode>"
@@ -742,7 +802,7 @@ class MockExchangeServer:
                             "cc": cc_list,
                             "ext_props": ext_props,
                         })
-                    return self._wrap_soap(
+                    return 200, self._wrap_soap(
                         "<m:CreateItemResponse><m:ResponseMessages>"
                         '<m:CreateItemResponseMessage ResponseClass="Success">'
                         "<m:ResponseCode>NoError</m:ResponseCode>"
@@ -756,7 +816,7 @@ class MockExchangeServer:
                     with parent.lock:
                         att = parent.attachments_by_id.get(aid)
                     if att is None:
-                        return self._wrap_soap(
+                        return 200, self._wrap_soap(
                             "<m:GetAttachmentResponse><m:ResponseMessages>"
                             '<m:GetAttachmentResponseMessage ResponseClass="Error">'
                             "<m:ResponseCode>ErrorItemNotFound</m:ResponseCode>"
@@ -764,7 +824,7 @@ class MockExchangeServer:
                             "</m:ResponseMessages></m:GetAttachmentResponse>"
                         )
                     b64 = base64.b64encode(att["data"]).decode("ascii")
-                    return self._wrap_soap(
+                    return 200, self._wrap_soap(
                         "<m:GetAttachmentResponse><m:ResponseMessages>"
                         '<m:GetAttachmentResponseMessage ResponseClass="Success">'
                         "<m:ResponseCode>NoError</m:ResponseCode>"
@@ -778,7 +838,7 @@ class MockExchangeServer:
                         "</m:ResponseMessages></m:GetAttachmentResponse>"
                     )
 
-                return self._wrap_soap(
+                return 200, self._wrap_soap(
                     f"<m:{op}Response><m:ResponseMessages>"
                     '<m:ResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorInvalidOperation</m:ResponseCode></m:ResponseMessage>'
                     f"</m:{op}Response>"
@@ -1384,6 +1444,19 @@ class TestExchangeEwsE2E(unittest.TestCase):
                     })
                 self.assertEqual(ctx_inj.exception.disposition, "permanent")
 
+                # HTTP 429 rate-limit during EWS outbox send MUST nack as retryable (never permanent!)
+                self.ews_srv.forced_http_status = 429
+                try:
+                    with self.assertRaises(OutboxError) as ctx_429:
+                        await email_mod.handle_outbox({
+                            "action": "send",
+                            "target": {"channelId": "alice@corp.example.com"},
+                            "payload": {"text": "throttled"},
+                        })
+                    self.assertEqual(ctx_429.exception.disposition, "retryable")
+                finally:
+                    self.ews_srv.forced_http_status = None
+
                 # email_send MCP tool works over EWS
                 send_res = await email_mod.tool_send_email({
                     "to": "alice@corp.example.com",
@@ -1465,6 +1538,58 @@ class TestExchangeEwsE2E(unittest.TestCase):
         self.assertEqual(extracted, "Body Text")
         self.assertNotIn("Secret Header Title", extracted)
         self.assertNotIn("NoJS", extracted)
+
+        # 1b) SOAP Fault detail extraction surfaces ResponseCode + direct <t:Violation> & <t:Value Name="Violation">
+        bad_client = ews.EwsClient(self.ews_srv.ews_url, username="bot@corp.example.com", password="CorpPass!2026")
+        try:
+            with self.assertRaises(ews.EwsError) as fault_ctx:
+                bad_client._soap_call(
+                    '<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>'
+                    '<t:AdditionalProperties><t:FieldURI FieldURI="message:InReplyTo"/></t:AdditionalProperties>'
+                    '</m:ItemShape><m:ItemIds><t:ItemId Id="ITEM-1"/></m:ItemIds></m:GetItem>'
+                )
+            self.assertEqual(fault_ctx.exception.code, "ErrorSchemaValidation")
+            self.assertTrue(fault_ctx.exception.permanent)
+            self.assertIn("message:InReplyTo", str(fault_ctx.exception))
+
+            # Also verify <t:Value Name="Violation"> variant parses cleanly
+            val_fault_xml = (
+                f'<s:Fault xmlns:s="{SOAP_NS}" xmlns:t="{T_NS}">'
+                "<faultcode>a:ErrorSchemaValidation</faultcode>"
+                "<faultstring>The request is invalid.</faultstring>"
+                '<detail xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors">'
+                "<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"
+                '<t:MessageXml><t:Value Name="Violation">Bad attr value</t:Value></t:MessageXml>'
+                "</detail></s:Fault>"
+            )
+            val_code, val_msg = ews.EwsClient._format_fault_element(ET.fromstring(val_fault_xml))
+            self.assertEqual(val_code, "ErrorSchemaValidation")
+            self.assertIn("Bad attr value", val_msg)
+
+            # 1c) HTTP 500 SOAP Fault with auth error codes MUST raise EwsAuthError (permanent=True)
+            for auth_code in ("ErrorAccessDenied", "ErrorImpersonationDenied", "ErrorNonExistentMailbox"):
+                self.ews_srv.soap_fault_code = auth_code
+                with self.assertRaises(ews.EwsAuthError) as auth_fault_ctx:
+                    bad_client.get_folder("INBOX")
+                self.assertEqual(auth_fault_ctx.exception.code, auth_code)
+                self.assertTrue(auth_fault_ctx.exception.permanent)
+            self.ews_srv.soap_fault_code = None
+
+            # 1d) HTTP 429/408 throttling/timeout MUST remain retryable (permanent=False), while HTTP 400 is permanent
+            for retry_status in (429, 408):
+                self.ews_srv.forced_http_status = retry_status
+                with self.assertRaises(ews.EwsError) as retry_ctx:
+                    bad_client.get_folder("INBOX")
+                self.assertEqual(retry_ctx.exception.code, f"HTTP_{retry_status}")
+                self.assertFalse(retry_ctx.exception.permanent, f"HTTP {retry_status} must be retryable")
+            self.ews_srv.forced_http_status = 400
+            with self.assertRaises(ews.EwsError) as bad_req_ctx:
+                bad_client.get_folder("INBOX")
+            self.assertTrue(bad_req_ctx.exception.permanent)
+        finally:
+            self.ews_srv.soap_fault_code = None
+            self.ews_srv.forced_http_status = None
+            bad_client.close()
 
         # 2) fetch_autodiscover_ews_url rejects plain HTTP / loopback at entry
         with self.assertRaises(ValueError):
