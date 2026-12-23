@@ -2,9 +2,10 @@ import { queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../a
 import { botCall, refreshBots, requestAdoptSession, requestEditBotAvatar, switchBotTool, type BotConfig } from '../bots';
 import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
-import { agentCapsOf, errorToast, getState, handleSessionsRemoved, hostAgents, hostStatus, loadSession, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
+import { agentCapsOf, errorToast, getState, handleSessionsRemoved, hostAgents, hostStatus, isSchedulesUnsupported, loadSession, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
-import { agentCaps, isAiSession, isHostSession, resolveAgentDisplay, resolveSessionBadge, sessionAgentId, sessionToolLabel, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
+import { agentCaps, isAiSession, isHostSession, isScheduleEligibleSession, resolveAgentDisplay, resolveSessionBadge, sessionAgentId, sessionToolLabel, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
+import { requestScheduleModal } from './ScheduleModal';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { markSeen, markUnread, unseenTurn } from '../overview';
@@ -784,6 +785,16 @@ export function sessionMenu(
       : []),
     ...(canHandoffSession(info, opts.promptCount, hostAgents(hostId))
       ? [{ label: tx('continueInAnotherTool'), icon: 'forward', run: () => handoffSession(hostId, info) }]
+      : []),
+    ...(isScheduleEligibleSession(info) && !isSchedulesUnsupported(hostId)
+      ? [
+          {
+            label: tx('scheduledTasks'),
+            icon: 'clock',
+            hint: info.activeScheduleCount ? String(info.activeScheduleCount) : undefined,
+            run: () => requestScheduleModal({ hostId, sessionId: sid }),
+          },
+        ]
       : []),
     ...(!info.bot && !info.parentId && info.mode === 'structured' && isAiSession(info) && agentCapsOf(hostId, info).mcp
       ? [

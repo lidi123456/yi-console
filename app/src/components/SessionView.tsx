@@ -27,6 +27,7 @@ import { TermPanel } from './TermPanel';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { PlanDock } from './PlanDock';
 import { LimitDock } from './LimitDock';
+import { ScheduleDock } from './ScheduleDock';
 import { WorktreeDock } from './WorktreeDock';
 import { Composer, FILE_MAX, startReeditToComposer, uploadChunked } from './Composer';
 import { extractDroppedEntries, hasExternalFiles, planChatDrop, resolveDroppedLocalPaths } from '../dropFiles';
@@ -1337,6 +1338,7 @@ export function SessionView({
                 sheets={
                   <>
                     <WorktreeDock hostId={hostId} info={info} connected={connected} />
+                    <ScheduleDock hostId={hostId} info={info} connected={connected} />
                     <BgTasks hostId={hostId} info={info} />
                     <PlanDock events={data.events} busy={info.status === 'running' || info.status === 'starting'} alive={connected && alive} />
                   </>

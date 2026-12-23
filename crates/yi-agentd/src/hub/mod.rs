@@ -412,6 +412,10 @@ struct TurnRt {
     next_checkpoint_ref: u64,
     /// Scoped path lists for recent rewind undo snapshots (`undo_ref -> only_paths`) so undo never overwrites sibling sessions
     undo_paths: HashMap<String, Option<Vec<String>>>,
+    /// Active scheduled task ID when the currently running turn was triggered by `origin == "schedule"`.
+    /// Cleared on turn end, interrupt, process exit, reset, or human message; used by `console_mcp`
+    /// to prevent unattended scheduled turns from creating or mutating schedules (allowing only self-stop).
+    active_schedule_id: Option<String>,
 }
 
 impl TurnRt {
@@ -439,6 +443,7 @@ impl TurnRt {
             next_checkpoint_turn: max_checkpoint_turn,
             next_checkpoint_ref: 0,
             undo_paths: HashMap::new(),
+            active_schedule_id: None,
         }
     }
 
@@ -466,7 +471,9 @@ impl TurnRt {
             next_checkpoint_turn,
             next_checkpoint_ref: _,
             undo_paths,
+            active_schedule_id,
         } = self;
+        *active_schedule_id = None;
         *resume_token += 1;
         *limited = false;
         *limit_probing = false;
@@ -727,6 +734,9 @@ struct Queued {
     /// when the queued item is actually delivered into `emit_user_message`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     human_takeover: bool,
+    /// Owning `SessionSchedule.id` when `origin == Some("schedule")`, used for per-schedule deduplication and cancel cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schedule_id: Option<String>,
 }
 
 impl Queued {
@@ -735,6 +745,8 @@ impl Queued {
             id: self.id.clone(),
             text: self.text.clone(),
             images: self.images.len() as u32,
+            origin: self.origin.clone(),
+            schedule_id: self.schedule_id.clone(),
         }
     }
 }
@@ -776,6 +788,8 @@ pub struct Hub {
     pub console_mcp: crate::console_mcp::ConsoleMcp,
     /// Multi-agent collaboration orchestration manager (`Run -> Task -> Attempt`)
     pub collab: crate::collab::CollabManager,
+    /// Daemon-hosted scheduled task runner for ordinary structured AI sessions
+    pub schedules: crate::scheduler::SessionScheduler,
     /// Daemon-hosted Bot/Task MCP gateway (`yi_bot` / `yi_task`)
     pub bot_mcp: crate::bot_mcp::BotMcp,
     /// Client MCP bridge (`yi_notes` and desktop remote control)
@@ -943,6 +957,7 @@ impl Hub {
             review_mcp: crate::review_mcp::ReviewMcp::default(),
             console_mcp: crate::console_mcp::ConsoleMcp::default(),
             collab: crate::collab::CollabManager::default(),
+            schedules: crate::scheduler::SessionScheduler::default(),
             bot_mcp: crate::bot_mcp::BotMcp::default(),
             clients: crate::clientmcp::Clients::default(),
             bots: std::sync::OnceLock::new(),
@@ -1012,6 +1027,7 @@ impl Hub {
             review_mcp: crate::review_mcp::ReviewMcp::default(),
             console_mcp: crate::console_mcp::ConsoleMcp::default(),
             collab: crate::collab::CollabManager::default(),
+            schedules: crate::scheduler::SessionScheduler::default(),
             bot_mcp: crate::bot_mcp::BotMcp::default(),
             clients: crate::clientmcp::Clients::default(),
             bots: std::sync::OnceLock::new(),
@@ -1048,10 +1064,16 @@ impl Hub {
             .into_iter()
             .filter_map(|(id, items)| serde_json::from_str(&items).ok().map(|q| (id, q)))
             .collect();
+        let active_schedule_counts = self
+            .store
+            .active_schedule_counts_by_session()
+            .unwrap_or_default();
         let mut interrupted = vec![];
         let mut map = self.sessions.lock().unwrap();
         let settings = self.settings.read().unwrap().clone();
         for mut info in list {
+            // Authoritative count always comes from `session_schedules`, never stale `sessions` JSON.
+            info.active_schedule_count = active_schedule_counts.get(&info.id).copied().unwrap_or(0);
             info.model_config_pending = false;
             // Sessions from before the parameter cache (or not started since) take cached parameters; an old
             // `model[k=v,…]` string becomes the base model once its values are populated.
@@ -1679,7 +1701,8 @@ impl Hub {
     }
 
     pub fn set_bot(&self, id: &str, bot: Option<BotLink>) -> Result<SessionInfo> {
-        self.update_launch(id, |info| {
+        let adopting = bot.is_some();
+        let info = self.update_launch(id, |info| {
             if bot.is_some()
                 && (info.mode != SessionMode::Structured || !self.session_supports_mcp(info))
             {
@@ -1697,7 +1720,67 @@ impl Hub {
             }
             info.bot = bot;
             Ok(false)
-        })
+        })?;
+        if adopting {
+            self.schedules.pause_for_bot_adoption(self, id);
+            return self.info(id);
+        }
+        Ok(info)
+    }
+
+    /// Active scheduled task ID if the session is currently executing an unattended scheduled turn.
+    pub fn active_schedule_id(&self, sid: &str) -> Option<String> {
+        self.get(sid)
+            .ok()
+            .and_then(|rt| rt.turn.lock().unwrap().active_schedule_id.clone())
+    }
+
+    /// Update in-memory `SessionInfo.active_schedule_count` (derived from `session_schedules`)
+    /// and broadcast `EV_SESSION_UPDATED` when changed.
+    pub fn set_active_schedule_count(&self, sid: &str, count: u32) {
+        let Ok(rt) = self.get(sid) else {
+            return;
+        };
+        let updated = {
+            let mut info = rt.info.lock().unwrap();
+            if info.active_schedule_count == count {
+                return;
+            }
+            info.active_schedule_count = count;
+            info.clone()
+        };
+        self.broadcast_updated(&updated);
+    }
+
+    /// Broadcast a global notification event to all non-tool connected clients.
+    pub fn publish_global(&self, method: &'static str, params: Value) {
+        self.publish(None, method, params);
+    }
+
+    /// Remove any queued scheduled trigger(s) from `sid`'s pending queue (e.g. when a schedule
+    /// is paused, deleted, or the session is adopted by a Bot).
+    pub fn remove_queued_schedule(&self, sid: &str, schedule_id: Option<&str>) {
+        let Ok(rt) = self.get(sid) else {
+            return;
+        };
+        let _delivery = rt.delivery_lock.lock().unwrap();
+        let removed = {
+            let mut q = rt.queue.lock().unwrap();
+            let before = q.len();
+            q.retain(|it| {
+                if it.origin.as_deref() != Some(crate::scheduler::SCHEDULE_ORIGIN) {
+                    return true;
+                }
+                match schedule_id {
+                    Some(target) => it.schedule_id.as_deref() != Some(target),
+                    None => false,
+                }
+            });
+            q.len() != before
+        };
+        if removed {
+            self.sync_queue(&rt);
+        }
     }
 
     pub fn info(&self, id: &str) -> Result<SessionInfo> {
@@ -2289,6 +2372,7 @@ impl Hub {
             acp_agent_name,
             ai_dispatched: p.ai_dispatched,
             user_taken_over: false,
+            active_schedule_count: 0,
         };
         if let Err(e) = self.store.save_session(&info) {
             if p.computer_use {
@@ -2416,7 +2500,13 @@ impl Hub {
     fn hand_over(self: &Arc<Self>, from: &str, frt: &Arc<SessionRt>, to: &SessionInfo) {
         self.cancel_resume(from, "handoff");
         self.clear_auto_resume_paused(from);
-        let items: Vec<Queued> = frt.queue.lock().unwrap().drain(..).collect();
+        let items: Vec<Queued> = frt
+            .queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter(|it| it.origin.as_deref() != Some(crate::scheduler::SCHEDULE_ORIGIN))
+            .collect();
         self.sync_queue(frt);
         if let (false, Ok(rt)) = (items.is_empty(), self.get(&to.id)) {
             let dst = uploads_dir(&to.id);
@@ -4976,6 +5066,7 @@ impl Hub {
             acp_agent_name: None,
             ai_dispatched: false,
             user_taken_over: false,
+            active_schedule_count: 0,
         };
 
         self.store.save_session_with_events(&info, &offline_evs, orig_ts)?;
@@ -6365,4 +6456,49 @@ pub(crate) fn test_emitter() -> (Arc<Hub>, Emitter, mpsc::UnboundedReceiver<Adap
     let rx = tests::live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
     let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
     (hub, em, rx)
+}
+
+#[cfg(test)]
+impl Hub {
+    pub(crate) fn test_insert_session(
+        &self,
+        info: SessionInfo,
+    ) -> Option<mpsc::UnboundedReceiver<AdapterCmd>> {
+        let id = info.id.clone();
+        let status = info.status;
+        let rt = Arc::new(new_rt(info));
+        self.sessions.lock().unwrap().insert(id.clone(), rt);
+        Some(test_attach_mock_adapter(self, &id, status))
+    }
+
+    pub(crate) fn test_clear_cmd(&self, id: &str) {
+        if let Ok(rt) = self.get(id) {
+            rt.proc.lock().unwrap().cmd = None;
+        }
+    }
+
+    pub(crate) fn test_take_held_launches(&self) -> Vec<mpsc::UnboundedReceiver<AdapterCmd>> {
+        self.held_launches
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn test_set_auto_resume(&self, id: &str, at: i64) {
+        if let Ok(rt) = self.get(id) {
+            rt.info.lock().unwrap().auto_resume = Some(AutoResume {
+                at,
+                resets_at: at - AUTO_RESUME_DELAY_MS,
+                limit: Some("five_hour".into()),
+            });
+        }
+    }
+
+    pub(crate) fn test_set_status(&self, id: &str, status: SessionStatus) {
+        if let Ok(rt) = self.get(id) {
+            rt.info.lock().unwrap().status = status;
+        }
+    }
 }

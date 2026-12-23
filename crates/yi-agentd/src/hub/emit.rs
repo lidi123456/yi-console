@@ -1101,6 +1101,17 @@ impl Hub {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_emit_user_message(
+        &self,
+        sid: &str,
+        text: String,
+        origin: Option<String>,
+        human_takeover: bool,
+    ) {
+        let _ = self.emit_user_message(sid, text, vec![], origin, human_takeover);
+    }
+
     /// Atomically seal any in-flight live thinking/text segments to SQLite before persisting a new
     /// mid-turn `UserMessage`, keeping event seqs and timestamps causally ordered.
     /// Caller MUST hold `rt.persist_lock`. Returns `false` if any seal write fails so the caller
@@ -1383,6 +1394,7 @@ impl Hub {
                     }
                     // The process is gone: so is the turn it was running (the next message starts a new one)
                     if matches!(status, SessionStatus::Exited | SessionStatus::Error) {
+                        rt.turn.lock().unwrap().active_schedule_id = None;
                         update_activity_time = false;
                         if *status == SessionStatus::Error {
                             info.last_process_error_at = Some(ts);
@@ -1477,9 +1489,22 @@ impl Hub {
                         .log_usage(sid, &usage_tool, ts, usage, proj_cwd, model, ext_id);
                     changed = true;
                 }
-                EventBody::UserMessage { text, .. } => {
+                EventBody::UserMessage { text, origin, .. } => {
                     if info.title.trim().is_empty() {
-                        info.title = truncate(text.lines().next().unwrap_or(""), 80);
+                        let fallback_line = if origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN) {
+                            crate::scheduler::parse_schedule_envelope(text)
+                                .map(|env| {
+                                    if !env.name.trim().is_empty() {
+                                        env.name
+                                    } else {
+                                        env.body.lines().next().unwrap_or("").to_string()
+                                    }
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            text.lines().next().unwrap_or("").to_string()
+                        };
+                        info.title = truncate(&fallback_line, 80);
                         if !info.title.trim().is_empty() {
                             info.title_auto = true;
                         }
@@ -1658,7 +1683,8 @@ impl Hub {
             let needs_turn_update = prepared_ckpt.is_some()
                 || matches!(
                     &ev.body,
-                    EventBody::Thinking { .. }
+                    EventBody::UserMessage { .. }
+                        | EventBody::Thinking { .. }
                         | EventBody::AssistantText { .. }
                         | EventBody::ToolCall { .. }
                         | EventBody::TurnEnd { .. }
@@ -1676,6 +1702,18 @@ impl Hub {
                     turn_rt.next_checkpoint_turn = turn_rt.next_checkpoint_turn.max(ckpt.turn);
                 }
                 match &ev.body {
+                    EventBody::UserMessage { text, origin, .. } => {
+                        if start_turn {
+                            if origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN) {
+                                turn_rt.active_schedule_id =
+                                    crate::scheduler::schedule_id_from_message(text);
+                            } else {
+                                turn_rt.active_schedule_id = None;
+                            }
+                        } else if origin.is_none() || human_takeover {
+                            turn_rt.active_schedule_id = None;
+                        }
+                    }
                     EventBody::Thinking { id, .. } => {
                         turn_rt.live_thinking.remove_matching(id);
                     }
@@ -1687,6 +1725,7 @@ impl Hub {
                         turn_rt.live_thinking.clear();
                     }
                     EventBody::TurnEnd { .. } => {
+                        turn_rt.active_schedule_id = None;
                         turn_rt.live_text.clear();
                         turn_rt.live_thinking.clear();
                         turn_rt.sealed_text.clear();
@@ -1700,6 +1739,7 @@ impl Hub {
                         status: SessionStatus::Exited | SessionStatus::Error,
                         ..
                     } => {
+                        turn_rt.active_schedule_id = None;
                         turn_rt.live_text.clear();
                         turn_rt.live_thinking.clear();
                         turn_rt.sealed_text.clear();

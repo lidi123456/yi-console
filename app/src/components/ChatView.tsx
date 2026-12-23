@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { isImeComposing, isPrimaryMod } from '../keyboard';
 import { ENGINE_ORIGIN, EngineNote, OWNER_SYNC_ORIGIN, splitLeadingEngineBlocks, summarizeEngineText } from './EngineNote';
+import { parseScheduleMessage, SCHEDULE_ORIGIN } from '../scheduleMessage';
 import { ContextRefBar } from './ContextRefBar';
 import { addContextRefToChat, parseContextMessage } from '../contextRefs';
 import { ChatSearchBar } from './ChatSearchBar';
@@ -232,8 +233,8 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
         break;
       }
       case 'user_message':
-        // The first message after an async question is its answer
-        if (openAsk && e.origin !== ENGINE_ORIGIN) {
+        // The first human message after an async question is its answer (never engine or unattended schedule triggers)
+        if (openAsk && e.origin !== ENGINE_ORIGIN && e.origin !== SCHEDULE_ORIGIN) {
           openAsk.answer = e.text;
           openAsk = null;
         }
@@ -1281,7 +1282,7 @@ export function openAsyncAsk(events: HubEvent[]): AsyncAsk | null {
   let open: AsyncAsk | null = null;
   for (const e of events) {
     if (e.kind === 'async_question') open = { id: e.id, questions: e.questions };
-    else if (e.kind === 'user_message' && e.origin !== ENGINE_ORIGIN) open = null;
+    else if (e.kind === 'user_message' && e.origin !== ENGINE_ORIGIN && e.origin !== SCHEDULE_ORIGIN) open = null;
   }
   return open;
 }
@@ -3803,6 +3804,33 @@ export const ChatView = memo(function ChatView({
                     <EngineNote text={it.text} />
                   </div>
                 );
+              if (it.origin === SCHEDULE_ORIGIN) {
+                const parsedSched = parseScheduleMessage(it.text);
+                const tSched = getT('schedule');
+                const title = parsedSched?.name?.trim() || tSched('triggerDefaultName');
+                const body = parsedSched?.body ?? it.text;
+                const triggerLabel = parsedSched?.expr
+                  ? parsedSched.expr
+                  : parsedSched?.trigger === 'once'
+                    ? tSched('kindOnce')
+                    : '';
+                return (
+                  <div key={it.key} data-key={it.key} data-seq={it.seq} data-prompt-seq={it.seq} className="msg-schedule">
+                    <div className="msg-schedule-card">
+                      <div className="msg-schedule-head">
+                        <Icon name="clock" size={13} />
+                        <span className="msg-schedule-badge">{tSched('triggerBadge')}</span>
+                        <strong className="msg-schedule-name truncate">{title}</strong>
+                        {triggerLabel && <code className="msg-schedule-expr">{triggerLabel}</code>}
+                        {parsedSched?.run != null && (
+                          <span className="muted small">#{parsedSched.run}</span>
+                        )}
+                      </div>
+                      <div className="msg-schedule-body">{body}</div>
+                    </div>
+                  </div>
+                );
+              }
               const ownerSplit = it.origin === OWNER_SYNC_ORIGIN ? splitLeadingEngineBlocks(it.text) : null;
               const userRawText = ownerSplit ? ownerSplit.body : it.text;
               const parsed = parseContextMessage(userRawText);

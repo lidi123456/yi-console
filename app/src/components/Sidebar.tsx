@@ -419,6 +419,15 @@ function SessionRow({
         )}
       </span>
       <span className="row-end">
+        {(s.activeScheduleCount ?? 0) > 0 && (
+          <span
+            className="row-sched"
+            title={tx('activeSchedulesTooltip', { count: s.activeScheduleCount! })}
+            aria-label={tx('activeSchedulesTooltip', { count: s.activeScheduleCount! })}
+          >
+            <Icon name="clock" size={11} />
+          </span>
+        )}
         {(s.queued?.length ?? 0) > 0 && (
           <span className="row-queued" title={tx('queuedMessages')}>
             +{s.queued!.length}
@@ -449,7 +458,7 @@ function SessionRow({
   const rowTitle =
     s.tool === 'browser' && s.browser
       ? `${s.title || tx('newSession')}\n${s.browser.profileName} · ${browserEngine === 'cdp' ? 'Chrome (CDP)' : tx('nativeWebviewEngine')}${s.browser.tabs?.length ? ` · ${tx('tabsCount', { count: s.browser.tabs.length })}` : ''}${sideTip ? `\n${sideTip}` : ''}`
-      : `${s.title || tx('newSession')}\n${s.cwd}\n${mainStateLabel}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
+      : `${s.title || tx('newSession')}\n${s.cwd}\n${mainStateLabel}${(s.activeScheduleCount ?? 0) > 0 ? `\n${tx('activeSchedulesTooltip', { count: s.activeScheduleCount! })}` : ''}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
 
   const menuOpts =
     reorderItems?.length || onSelectMultiple

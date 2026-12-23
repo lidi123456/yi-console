@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { parseContextMessage, serializeContextMessage, type ContextRef } from '../contextRefs';
+import { formatScheduleSingleLine, parseScheduleMessage, SCHEDULE_ORIGIN } from '../scheduleMessage';
 import { getT, useLang } from '../i18n';
 import { agentCapsOf, errorToast } from '../store';
 import { rpc } from '../transport';
@@ -42,9 +43,9 @@ export function QueueList({
       return null;
     }
   };
-  const recall = async (id: string) => {
+  const recall = async (id: string, isSched = false) => {
     const r = await act({ id, action: 'remove' });
-    if (r?.text != null) onRecall(r.text, r.images);
+    if (!isSched && r?.text != null) onRecall(r.text, r.images);
   };
   const saveEdit = async () => {
     if (!editing) return;
@@ -70,9 +71,11 @@ export function QueueList({
     }
   };
   const n = queued.length;
+  const userQueuedCount = queued.filter((q) => q.origin !== SCHEDULE_ORIGIN).length;
   const steerCap = agentCapsOf(hostId, info).midTurnSteer;
   const toolSupportsSteer = info.status === 'running' && steerCap.supported;
   const canSteerItem = (q: (typeof queued)[number]): boolean => {
+    if (q.origin === SCHEDULE_ORIGIN) return false;
     if (!toolSupportsSteer) return false;
     const plain = parseContextMessage(q.text).text;
     if (!steerCap.allowSlash && plain.trimStart().startsWith('/')) return false;
@@ -123,7 +126,7 @@ export function QueueList({
             <Icon name="clock" size={12} />
             <span>{t('queueHeaderStatus', { n })}</span>
           </span>
-          {n >= 2 && (
+          {userQueuedCount >= 2 && (
             <button type="button" className="btn small" onClick={() => act({ action: 'mergeAll' })} title={t('mergeAllQueuedHint')}>
               {t('mergeAllQueued')}
             </button>
@@ -131,8 +134,14 @@ export function QueueList({
         </div>
       )}
       {queued.map((q, i) => {
+        const isSched = q.origin === SCHEDULE_ORIGIN;
+        const parsedSched = isSched ? parseScheduleMessage(q.text) : null;
+        const schedSummary = isSched ? formatScheduleSingleLine(q.text) : '';
         const parsed = parseContextMessage(q.text);
-        const startEdit = () => setEditing({ id: q.id, text: parsed.text, refs: parsed.refs });
+        const startEdit = () => {
+          if (isSched) return;
+          setEditing({ id: q.id, text: parsed.text, refs: parsed.refs });
+        };
         return (
           <div
             key={q.id}
@@ -179,6 +188,11 @@ export function QueueList({
                   }
                 }}
               />
+            ) : isSched ? (
+              <span className="queue-text truncate queue-sched-text" title={parsedSched?.body || schedSummary}>
+                <Icon name="clock" size={12} />
+                <span>{schedSummary}</span>
+              </span>
             ) : (
               <span className="queue-text truncate" title={parsed.text || undefined} onDoubleClick={startEdit}>
                 {parsed.text || (parsed.refs.length ? t('contextRefCount', { count: parsed.refs.length }) : t('image'))}
@@ -207,10 +221,16 @@ export function QueueList({
                 <Icon name="pause" size={14} />
               </button>
             )}
-            <button className="icon-btn" title={t('editQueuedMessage')} onClick={startEdit}>
-              <Icon name="edit" size={14} />
-            </button>
-            <button className="icon-btn" title={t('recallToInputOrPress')} onClick={() => recall(q.id)}>
+            {!isSched && (
+              <button className="icon-btn" title={t('editQueuedMessage')} onClick={startEdit}>
+                <Icon name="edit" size={14} />
+              </button>
+            )}
+            <button
+              className="icon-btn"
+              title={isSched ? t('cancelQueuedScheduled') : t('recallToInputOrPress')}
+              onClick={() => recall(q.id, isSched)}
+            >
               <Icon name="x" size={14} />
             </button>
           </div>

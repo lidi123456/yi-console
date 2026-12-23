@@ -1,7 +1,7 @@
 //! SQLite persistence: session metadata, event log, usage records, queued messages.
 
 use anyhow::Result;
-use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ExternalMcpTier, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SearchMessageRole, SearchSessionScope, SessionInfo, SidebarOrder, SlashCommand, Usage, UserMessageSummary};
+use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ExternalMcpTier, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, ScheduleOverlapPolicy, SearchMessageRole, SearchSessionScope, SessionInfo, SessionSchedule, SessionScheduleKind, SessionScheduleRun, SidebarOrder, SlashCommand, Usage, UserMessageSummary};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 #[cfg(test)]
 use serde_json::value::RawValue;
@@ -207,8 +207,9 @@ pub(crate) fn clean_user_message_for_search(text: &str, origin: Option<&str>) ->
         "yi-rewind-context",
         "yi-session-naming",
         "yi-collab-notify",
+        "yi-schedule",
     ];
-    if matches!(origin, Some("bot-engine") | Some("collab")) {
+    if matches!(origin, Some("bot-engine") | Some("collab") | Some("schedule")) {
         return None;
     }
     let mut s = text;
@@ -878,7 +879,43 @@ impl Store {
                  created_at INTEGER NOT NULL,
                  answered_at INTEGER
              );
-             CREATE INDEX IF NOT EXISTS idx_collab_questions_run ON collab_questions(run_id, status, created_at ASC);",
+             CREATE INDEX IF NOT EXISTS idx_collab_questions_run ON collab_questions(run_id, status, created_at ASC);
+             CREATE TABLE IF NOT EXISTS session_schedules (
+                 id TEXT PRIMARY KEY,
+                 session_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 prompt TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 cron_expr TEXT,
+                 overlap_policy TEXT NOT NULL DEFAULT 'skip',
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 paused_reason TEXT,
+                 max_runs INTEGER,
+                 run_count INTEGER NOT NULL DEFAULT 0,
+                 consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                 expires_at INTEGER,
+                 next_run_at INTEGER,
+                 last_run_at INTEGER,
+                 last_status TEXT,
+                 last_error TEXT,
+                 created_by TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_session_schedules_session ON session_schedules(session_id, created_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_session_schedules_due ON session_schedules(enabled, next_run_at);
+             CREATE TABLE IF NOT EXISTS session_schedule_runs (
+                 id TEXT PRIMARY KEY,
+                 schedule_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 scheduled_at INTEGER NOT NULL,
+                 triggered_at INTEGER NOT NULL,
+                 status TEXT NOT NULL,
+                 reason TEXT,
+                 manual INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_session_schedule_runs_sched ON session_schedule_runs(schedule_id, triggered_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_session_schedule_runs_session ON session_schedule_runs(session_id);",
         )?;
         let usage_cols: std::collections::HashSet<String> = {
             let mut st = conn.prepare("PRAGMA table_info(usage_log)")?;
@@ -1854,6 +1891,8 @@ impl Store {
         tx.execute("DELETE FROM review_dispositions WHERE session_id = ?1", params![id])?;
         tx.execute("DELETE FROM review_submitted_findings WHERE session_id = ?1", params![id])?;
         tx.execute("DELETE FROM console_pending_confirms WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM session_schedule_runs WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM session_schedules WHERE session_id = ?1", params![id])?;
         tx.execute(
             "DELETE FROM external_principal_resources WHERE resource_kind = 'session' AND resource_id = ?1",
             params![id],
@@ -2660,6 +2699,227 @@ impl Store {
             params![attempt_id, now_ms],
         )?;
         Ok(())
+    }
+
+    // ---- Session Scheduled Tasks (`session_schedules` / `session_schedule_runs`) ----
+
+    pub fn save_session_schedule(&self, s: &SessionSchedule) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO session_schedules(
+                id, session_id, name, prompt, kind, cron_expr, overlap_policy,
+                enabled, paused_reason, max_runs, run_count, consecutive_errors,
+                expires_at, next_run_at, last_run_at, last_status, last_error,
+                created_by, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                prompt = excluded.prompt,
+                kind = excluded.kind,
+                cron_expr = excluded.cron_expr,
+                overlap_policy = excluded.overlap_policy,
+                enabled = excluded.enabled,
+                paused_reason = excluded.paused_reason,
+                max_runs = excluded.max_runs,
+                run_count = excluded.run_count,
+                consecutive_errors = excluded.consecutive_errors,
+                expires_at = excluded.expires_at,
+                next_run_at = excluded.next_run_at,
+                last_run_at = excluded.last_run_at,
+                last_status = excluded.last_status,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+            params![
+                s.id,
+                s.session_id,
+                s.name,
+                s.prompt,
+                s.kind.as_str(),
+                s.cron_expr,
+                s.overlap_policy.as_str(),
+                if s.enabled { 1i64 } else { 0i64 },
+                s.paused_reason,
+                s.max_runs.map(i64::from),
+                i64::from(s.run_count),
+                i64::from(s.consecutive_errors),
+                s.expires_at,
+                s.next_run_at,
+                s.last_run_at,
+                s.last_status,
+                s.last_error,
+                s.created_by,
+                s.created_at,
+                s.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session_schedule(&self, id: &str) -> Result<Option<SessionSchedule>> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
+                    enabled, paused_reason, max_runs, run_count, consecutive_errors,
+                    expires_at, next_run_at, last_run_at, last_status, last_error,
+                    created_by, created_at, updated_at
+             FROM session_schedules WHERE id = ?1",
+            params![id],
+            row_to_session_schedule,
+        )
+        .optional()?)
+    }
+
+    pub fn list_session_schedules(&self, session_id: Option<&str>) -> Result<Vec<SessionSchedule>> {
+        let c = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(sid) = session_id {
+            let mut st = c.prepare(
+                "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
+                        enabled, paused_reason, max_runs, run_count, consecutive_errors,
+                        expires_at, next_run_at, last_run_at, last_status, last_error,
+                        created_by, created_at, updated_at
+                 FROM session_schedules WHERE session_id = ?1
+                 ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, created_at ASC",
+            )?;
+            for row in st.query_map(params![sid], row_to_session_schedule)? {
+                out.push(row?);
+            }
+        } else {
+            let mut st = c.prepare(
+                "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
+                        enabled, paused_reason, max_runs, run_count, consecutive_errors,
+                        expires_at, next_run_at, last_run_at, last_status, last_error,
+                        created_by, created_at, updated_at
+                 FROM session_schedules
+                 ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, created_at ASC",
+            )?;
+            for row in st.query_map([], row_to_session_schedule)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_enabled_session_schedules(&self) -> Result<Vec<SessionSchedule>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
+                    enabled, paused_reason, max_runs, run_count, consecutive_errors,
+                    expires_at, next_run_at, last_run_at, last_status, last_error,
+                    created_by, created_at, updated_at
+             FROM session_schedules WHERE enabled = 1
+             ORDER BY COALESCE(next_run_at, 9223372036854775807) ASC, created_at ASC",
+        )?;
+        let mut out = Vec::new();
+        for row in st.query_map([], row_to_session_schedule)? {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_session_schedules(&self, session_id: Option<&str>) -> Result<usize> {
+        let c = self.conn.lock().unwrap();
+        let count: i64 = if let Some(sid) = session_id {
+            c.query_row(
+                "SELECT COUNT(*) FROM session_schedules WHERE session_id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )?
+        } else {
+            c.query_row("SELECT COUNT(*) FROM session_schedules", [], |r| r.get(0))?
+        };
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn active_schedule_counts_by_session(&self) -> Result<HashMap<String, u32>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT session_id, COUNT(*) FROM session_schedules WHERE enabled = 1 GROUP BY session_id",
+        )?;
+        let mut out = HashMap::new();
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (sid, n) = row?;
+            if n > 0 {
+                out.insert(sid, n.min(u32::MAX as i64) as u32);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_session_schedule(&self, id: &str) -> Result<bool> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM session_schedule_runs WHERE schedule_id = ?1", params![id])?;
+        let deleted = tx.execute("DELETE FROM session_schedules WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    pub fn insert_session_schedule_run(&self, run: &SessionScheduleRun, keep_max: usize) -> Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO session_schedule_runs(
+                id, schedule_id, session_id, scheduled_at, triggered_at, status, reason, manual
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                run.id,
+                run.schedule_id,
+                run.session_id,
+                run.scheduled_at,
+                run.triggered_at,
+                run.status,
+                run.reason,
+                if run.manual { 1i64 } else { 0i64 },
+            ],
+        )?;
+        if keep_max > 0 {
+            tx.execute(
+                "DELETE FROM session_schedule_runs
+                 WHERE schedule_id = ?1
+                   AND id NOT IN (
+                       SELECT id FROM session_schedule_runs
+                       WHERE schedule_id = ?1
+                       ORDER BY triggered_at DESC, rowid DESC
+                       LIMIT ?2
+                   )",
+                params![run.schedule_id, keep_max as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_session_schedule_runs(
+        &self,
+        schedule_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionScheduleRun>> {
+        let c = self.conn.lock().unwrap();
+        let lim = limit.clamp(1, 200) as i64;
+        let mut st = c.prepare(
+            "SELECT id, schedule_id, session_id, scheduled_at, triggered_at, status, reason, manual
+             FROM session_schedule_runs
+             WHERE schedule_id = ?1
+             ORDER BY triggered_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let mut out = Vec::new();
+        for row in st.query_map(params![schedule_id, lim], |r| {
+            let manual: i64 = r.get(7)?;
+            Ok(SessionScheduleRun {
+                id: r.get(0)?,
+                schedule_id: r.get(1)?,
+                session_id: r.get(2)?,
+                scheduled_at: r.get(3)?,
+                triggered_at: r.get(4)?,
+                status: r.get(5)?,
+                reason: r.get(6)?,
+                manual: manual != 0,
+            })
+        })? {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Persist a structured set of code-review findings submitted via `review.submit_findings`
@@ -3806,6 +4066,40 @@ fn row_to_collab_question(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::coll
     })
 }
 
+fn row_to_session_schedule(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSchedule> {
+    let kind_raw: String = r.get(4)?;
+    let overlap_raw: String = r.get(6)?;
+    let enabled: i64 = r.get(7)?;
+    let max_runs: Option<i64> = r.get(9)?;
+    let run_count: i64 = r.get(10)?;
+    let consecutive_errors: i64 = r.get(11)?;
+    let next_run_at: Option<i64> = r.get(13)?;
+    Ok(SessionSchedule {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        name: r.get(2)?,
+        prompt: r.get(3)?,
+        kind: SessionScheduleKind::parse(&kind_raw).unwrap_or(SessionScheduleKind::Cron),
+        cron_expr: r.get(5)?,
+        overlap_policy: ScheduleOverlapPolicy::parse(&overlap_raw).unwrap_or_default(),
+        enabled: enabled != 0,
+        paused_reason: r.get(8)?,
+        max_runs: max_runs.and_then(|v| u32::try_from(v).ok()),
+        run_count: run_count.max(0).min(u32::MAX as i64) as u32,
+        consecutive_errors: consecutive_errors.max(0).min(u32::MAX as i64) as u32,
+        expires_at: r.get(12)?,
+        next_run_at,
+        next_run_at_iso: next_run_at.and_then(yi_bots::builtin::cron::format_local_iso),
+        last_run_at: r.get(14)?,
+        last_status: r.get(15)?,
+        last_error: r.get(16)?,
+        created_by: r.get(17)?,
+        created_at: r.get(18)?,
+        updated_at: r.get(19)?,
+        host_timezone: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3881,6 +4175,7 @@ mod tests {
             acp_agent_name: None,
             ai_dispatched: false,
             user_taken_over: false,
+            active_schedule_count: 0,
         }
     }
 

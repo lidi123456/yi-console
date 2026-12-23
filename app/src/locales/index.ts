@@ -52,6 +52,7 @@ import zhPromptNav from './zh/promptNav.json';
 import zhQrScanner from './zh/qrScanner.json';
 import zhQuestionCard from './zh/questionCard.json';
 import zhQuickOpen from './zh/quickOpen.json';
+import zhSchedule from './zh/schedule.json';
 import zhSearchView from './zh/searchView.json';
 import zhSessionActions from './zh/sessionActions.json';
 import zhSessionView from './zh/sessionView.json';
@@ -118,6 +119,7 @@ import enPromptNav from './en/promptNav.json';
 import enQrScanner from './en/qrScanner.json';
 import enQuestionCard from './en/questionCard.json';
 import enQuickOpen from './en/quickOpen.json';
+import enSchedule from './en/schedule.json';
 import enSearchView from './en/searchView.json';
 import enSessionActions from './en/sessionActions.json';
 import enSessionView from './en/sessionView.json';
@@ -187,6 +189,7 @@ export const resources = {
     qrScanner: zhQrScanner,
     questionCard: zhQuestionCard,
     quickOpen: zhQuickOpen,
+    schedule: zhSchedule,
     searchView: zhSearchView,
     sessionActions: zhSessionActions,
     sessionView: zhSessionView,
@@ -255,6 +258,7 @@ export const resources = {
     qrScanner: enQrScanner,
     questionCard: enQuestionCard,
     quickOpen: enQuickOpen,
+    schedule: enSchedule,
     searchView: enSearchView,
     sessionActions: enSessionActions,
     sessionView: enSessionView,

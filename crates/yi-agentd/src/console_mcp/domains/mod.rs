@@ -10,6 +10,7 @@ pub mod git;
 pub mod host;
 pub mod memory;
 pub mod review;
+pub mod schedule;
 pub mod session;
 pub mod terminal;
 pub mod worktree;
@@ -82,6 +83,7 @@ pub static CONSOLE_DOMAINS: &[DomainEntry] = &[
     review::ENTRY,
     worktree::ENTRY,
     collab::ENTRY,
+    schedule::ENTRY,
     git::ENTRY,
     fs::ENTRY,
     terminal::ENTRY,
@@ -105,6 +107,7 @@ pub async fn call_immediate(ctx: &CallCtx<'_>, domain: &str, act: &'static Actio
         review::NAME => review::call(ctx, act, args).await,
         worktree::NAME => worktree::call(ctx, act, args).await,
         collab::NAME => collab::call(ctx, act, args).await,
+        schedule::NAME => schedule::call(ctx, act, args).await,
         git::NAME => git::call(ctx, act, args).await,
         fs::NAME => fs::call(ctx, act, args).await,
         terminal::NAME => terminal::call(ctx, act, args).await,

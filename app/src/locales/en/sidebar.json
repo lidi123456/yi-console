@@ -169,5 +169,7 @@
   "batchWarnPinnedOnly": "Includes {{pinned}} pinned session(s).",
   "batchWarnBusyAndPinned": "Includes {{busy}} running / waiting and {{pinned}} pinned session(s).",
   "batchCancel": "Cancel",
-  "batchDeleteBtn": "Delete ({{n}})"
+  "batchDeleteBtn": "Delete ({{n}})",
+  "activeSchedulesTooltip_one": "{{count}} active scheduled task",
+  "activeSchedulesTooltip_other": "{{count}} active scheduled tasks"
 }

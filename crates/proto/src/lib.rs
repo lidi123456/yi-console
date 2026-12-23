@@ -593,6 +593,10 @@ pub struct SessionInfo {
     /// unread tracking until handed back to a Bot task.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub user_taken_over: bool,
+    /// Number of enabled scheduled tasks (`session_schedules`) belonging to this session.
+    /// Derived from `session_schedules` on restore/mutation (never authoritative in `sessions` JSON).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub active_schedule_count: u32,
 }
 
 impl SessionInfo {
@@ -1221,6 +1225,132 @@ pub struct QueuedMessage {
     pub text: String,
     #[serde(default)]
     pub images: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+}
+
+/// Trigger kind for a session-scoped scheduled task
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionScheduleKind {
+    Cron,
+    Once,
+}
+
+impl SessionScheduleKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cron => "cron",
+            Self::Once => "once",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cron" => Some(Self::Cron),
+            "once" => Some(Self::Once),
+            _ => None,
+        }
+    }
+}
+
+/// Behavior when a scheduled task fires while its owning session is busy or paused
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleOverlapPolicy {
+    #[default]
+    Skip,
+    Queue,
+}
+
+impl ScheduleOverlapPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Queue => "queue",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "skip" => Some(Self::Skip),
+            "queue" => Some(Self::Queue),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent session-scoped scheduled task owned by `yi-agentd`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSchedule {
+    pub id: String,
+    pub session_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub kind: SessionScheduleKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_expr: Option<String>,
+    #[serde(default)]
+    pub overlap_policy: ScheduleOverlapPolicy,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u32>,
+    #[serde(default)]
+    pub run_count: u32,
+    #[serde(default)]
+    pub consecutive_errors: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at_iso: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_timezone: Option<String>,
+}
+
+/// Audit record of one scheduled task firing attempt
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionScheduleRun {
+    pub id: String,
+    pub schedule_id: String,
+    pub session_id: String,
+    pub scheduled_at: i64,
+    pub triggered_at: i64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub manual: bool,
+}
+
+/// Host-computed preview of upcoming trigger times for a cron or one-shot schedule
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulePreviewResult {
+    pub kind: SessionScheduleKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_expr: Option<String>,
+    pub next_runs: Vec<i64>,
+    pub next_runs_iso: Vec<String>,
+    pub host_timezone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gap_secs: Option<i64>,
 }
 
 /// Lightweight summary of a user message in a session, for prompt outline navigation
@@ -3465,6 +3595,20 @@ pub mod methods {
     pub const TOOLS_UPDATE: &str = "tools.update";
     /// Pending automatic continue after a usage limit {sessionId, action: cancel | now}
     pub const SESSION_AUTO_RESUME: &str = "session.autoResume";
+    /// List scheduled tasks for a session (or all sessions on host when `sessionId` is omitted)
+    pub const SESSION_SCHEDULES_LIST: &str = "session.schedules.list";
+    /// Create a session-scoped scheduled task (cron or one-shot)
+    pub const SESSION_SCHEDULES_CREATE: &str = "session.schedules.create";
+    /// Update a session-scoped scheduled task (enable/disable, edit cron/prompt/policy)
+    pub const SESSION_SCHEDULES_UPDATE: &str = "session.schedules.update";
+    /// Delete a session-scoped scheduled task
+    pub const SESSION_SCHEDULES_DELETE: &str = "session.schedules.delete";
+    /// Manually trigger a session-scoped scheduled task right away
+    pub const SESSION_SCHEDULES_RUN_NOW: &str = "session.schedules.runNow";
+    /// List recent execution history for a session-scoped scheduled task
+    pub const SESSION_SCHEDULES_RUNS: &str = "session.schedules.runs";
+    /// Validate and preview upcoming run timestamps in host local time
+    pub const SESSION_SCHEDULES_PREVIEW: &str = "session.schedules.preview";
     /// The client's UI language {lang: zh | en}, remembered for messages the daemon sends by itself
     pub const SETTINGS_UI_LANG: &str = "settings.uiLang";
 
@@ -3669,6 +3813,8 @@ pub mod methods {
     pub const EV_ACP_AGENTS_UPDATED: &str = "acp.agentsUpdated";
     /// SidebarOrder: host-wide manual sidebar order changed on this daemon
     pub const EV_SIDEBAR_ORDER_UPDATED: &str = "sidebar.orderUpdated";
+    /// {sessionId, schedules: Vec<SessionSchedule>}: scheduled tasks for a session changed
+    pub const EV_SCHEDULES_UPDATED: &str = "session.schedulesUpdated";
 
     /// Returns true if `method` is a privileged account / provider-auth RPC (v2 `agents.accounts.*` or v1 `tools.accounts.*`).
     pub fn is_agent_account_rpc(method: &str) -> bool {

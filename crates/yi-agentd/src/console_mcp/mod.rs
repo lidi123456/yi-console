@@ -70,6 +70,7 @@ fn domain_blurb(name: &str, is_bot: bool, is_worker: bool, is_review: bool) -> &
         "worktree" => "`worktree` (Yi Console managed Git worktrees)",
         "collab" if is_worker => "`collab` (Worker progress/completion `report` and blocking `ask` signals)",
         "collab" => "`collab` (multi-agent Run/Task/Attempt Worker orchestration, isolated worktree diffs, and 3-way apply)",
+        "schedule" => "`schedule` (persistent daemon-hosted cron & one-shot scheduled tasks for this session)",
         "git" => "`git` (repository inspection and confirmed commit/checkout)",
         "fs" => "`fs` (read-only authorized workspace inspection)",
         "terminal" => "`terminal` (shell/terminal inspection and confirmed execution)",
@@ -113,6 +114,7 @@ fn build_caller_surface(
     let can_collab = action_ok("collab", "spawn");
     let can_review = action_ok("review", "start");
     let can_side = action_ok("session", "spawn_side_chat");
+    let can_schedule = action_ok("schedule", "create");
 
     let mut subagent_clauses: Vec<&'static str> = Vec::new();
     let mut subagent_refs: Vec<&'static str> = Vec::new();
@@ -147,6 +149,12 @@ fn build_caller_surface(
             subagent_clauses.join(", ")
         ));
     }
+    if can_schedule {
+        instructions.push_str(
+            "When the user asks to set up recurring cron jobs, periodic checks, or delayed reminders/tasks for this session, \
+             PREFER `yi_console` (`schedule.*`) over built-in CLI timers or cron tools so Yi Console's daemon triggers them reliably even after idle tool processes stop or restart. ",
+        );
+    }
     if !domain_blurbs.is_empty() {
         instructions.push_str(&format!(
             "Available domains for this session include {}. ",
@@ -169,16 +177,21 @@ fn build_caller_surface(
     );
 
     let domains_list = allowed_domains.join(", ");
+    let schedule_guide_clause = if can_schedule {
+        " For recurring cron jobs or delayed tasks, prefer `schedule.*` over built-in CLI timers/cron so schedules survive idle process stops."
+    } else {
+        ""
+    };
     let guide_desc = if !subagent_refs.is_empty() {
         format!(
             "Discover available yi_console domains ({domains_list}), live session/worktree context, and full argument schemas for yi_call. \
-             When the user asks to spawn/call subagents, run parallel workers, get a code review, or open a side chat, prefer yi_console ({}) over built-in CLI subagents. \
+             When the user asks to spawn/call subagents, run parallel workers, get a code review, or open a side chat, prefer yi_console ({}) over built-in CLI subagents.{schedule_guide_clause} \
              Call with no arguments for domain overview, `domain` for actions in a domain, or `action` (\"<domain>.<action>\") for full inputSchema.",
             subagent_refs.join(", ")
         )
     } else if !domains_list.is_empty() {
         format!(
-            "Discover available yi_console domains ({domains_list}), live session context, and full argument schemas for yi_call. \
+            "Discover available yi_console domains ({domains_list}), live session context, and full argument schemas for yi_call.{schedule_guide_clause} \
              Call with no arguments for domain overview, `domain` for actions in a domain, or `action` (\"<domain>.<action>\") for full inputSchema."
         )
     } else {
@@ -188,7 +201,7 @@ fn build_caller_surface(
     let call_desc = if !subagent_clauses.is_empty() {
         format!(
             "Execute a yi_console action (action=\"<domain>.<action>\", args={{...}}). \
-             Prefer yi_console ({}) over built-in CLI subagents when the user asks to use subagents. \
+             Prefer yi_console ({}) over built-in CLI subagents when the user asks to use subagents.{schedule_guide_clause} \
              Call `yi_guide` if unsure of available actions or parameters.",
             subagent_clauses.join(", ")
         )
@@ -197,7 +210,7 @@ fn build_caller_surface(
     };
 
     const PREFERRED_DOMAINS: &[&str] = &[
-        "collab", "session", "review", "worktree", "memory", "host", "git", "fs", "terminal",
+        "collab", "schedule", "session", "review", "worktree", "memory", "host", "git", "fs", "terminal",
     ];
     let domain_examples: Vec<&'static str> = PREFERRED_DOMAINS
         .iter()
@@ -209,6 +222,7 @@ fn build_caller_surface(
     const PREFERRED_ACTIONS: &[(&str, &str, &str)] = &[
         ("collab", "spawn", "collab.spawn"),
         ("collab", "report", "collab.report"),
+        ("schedule", "create", "schedule.create"),
         ("review", "scope", "review.scope"),
         ("review", "diff", "review.diff"),
         ("review", "start", "review.start"),
@@ -881,6 +895,16 @@ impl ConsoleMcp {
         self.dispatch_mcp(hub, &caller, packet).await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn test_dispatch_mcp(
+        &self,
+        hub: &Arc<Hub>,
+        caller: &CallerContext,
+        packet: Value,
+    ) -> Result<Value> {
+        self.dispatch_mcp(hub, caller, packet).await
+    }
+
     async fn dispatch_mcp(
         &self,
         hub: &Arc<Hub>,
@@ -1197,6 +1221,9 @@ fn call_guide(hub: &Hub, caller: &CallerContext, args: &Value) -> Value {
                 "isBot": session.bot.is_some(),
                 "collab": session.collab,
                 "worktree": wt_ctx,
+                "activeScheduleCount": session.active_schedule_count,
+                "activeScheduleId": hub.active_schedule_id(&session.id),
+                "hostTimezone": yi_bots::builtin::cron::local_timezone_label(hub.schedules.now()),
                 "memoryEnabled": settings.memory.enabled,
                 "memoryWritePolicy": settings.memory.normalized_policy(),
                 "sessionAutoRename": crate::gitops::effective_session_auto_rename(&settings),
@@ -1414,7 +1441,7 @@ mod tests {
                 total_actions += 1;
             }
         }
-        assert_eq!(total_actions, 76);
+        assert_eq!(total_actions, 81);
     }
 
     #[test]

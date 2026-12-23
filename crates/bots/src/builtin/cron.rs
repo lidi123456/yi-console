@@ -264,6 +264,94 @@ impl Cron {
     pub fn next(&self, after: DateTime<Local>) -> Option<DateTime<Local>> {
         self.next_with(after, |n| Local.from_local_datetime(n))
     }
+
+    /// Next trigger time strictly after `after_ms` (Unix ms) in host local time.
+    pub fn next_ms(&self, after_ms: i64) -> Option<i64> {
+        let after = DateTime::from_timestamp_millis(after_ms)?.with_timezone(&Local);
+        self.next(after).map(|dt| dt.timestamp_millis())
+    }
+
+    /// Compute up to `count` upcoming trigger timestamps (Unix ms) strictly after `after_ms` in host local time.
+    pub fn preview_ms(&self, after_ms: i64, count: usize) -> Vec<i64> {
+        let mut out = Vec::with_capacity(count);
+        let mut cursor = after_ms;
+        for _ in 0..count {
+            let Some(next) = self.next_ms(cursor) else {
+                break;
+            };
+            out.push(next);
+            cursor = next;
+        }
+        out
+    }
+
+    /// Minimum interval in seconds across the next `samples` consecutive runs starting after `after_ms`.
+    pub fn min_gap_secs(&self, after_ms: i64, samples: usize) -> Option<i64> {
+        let times = self.preview_ms(after_ms, samples.max(2));
+        times
+            .windows(2)
+            .map(|w| (w[1] - w[0]) / 1000)
+            .min()
+    }
+}
+
+/// Format a Unix millisecond timestamp as RFC-3339 with the host's local UTC offset (seconds precision).
+pub fn format_local_iso(ms: i64) -> Option<String> {
+    DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.with_timezone(&Local).to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+}
+
+/// Human-readable host local timezone label at `at_ms` (e.g. `UTC+08:00` or `Asia/Shanghai (UTC+08:00)`).
+pub fn local_timezone_label(at_ms: i64) -> String {
+    let dt = DateTime::from_timestamp_millis(at_ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .with_timezone(&Local);
+    let secs = dt.offset().fix().local_minus_utc();
+    let sign = if secs >= 0 { '+' } else { '-' };
+    let abs = secs.unsigned_abs();
+    let hh = abs / 3600;
+    let mm = (abs % 3600) / 60;
+    let offset = format!("UTC{sign}{hh:02}:{mm:02}");
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim().trim_start_matches(':');
+        if !tz.is_empty()
+            && tz.len() <= 64
+            && tz
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+            && tz != offset
+        {
+            return format!("{tz} ({offset})");
+        }
+    }
+    offset
+}
+
+/// Parse an RFC-3339 timestamp (with timezone offset/`Z`) or a host-local wall-clock ISO timestamp
+/// (`YYYY-MM-DDTHH:MM[:SS]` or `YYYY-MM-DD HH:MM[:SS]`) into Unix milliseconds.
+pub fn parse_rfc3339_or_local_iso_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
+            return match Local.from_local_datetime(&naive) {
+                chrono::LocalResult::Single(dt) => Some(dt.timestamp_millis()),
+                chrono::LocalResult::Ambiguous(early, _) => Some(early.timestamp_millis()),
+                chrono::LocalResult::None => None,
+            };
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -406,5 +494,22 @@ mod tests {
         assert_eq!(second, late_off.from_local_datetime(&at("2026-11-01 01:30")).unwrap());
         let third = c_0130.next_with(second, resolve).unwrap();
         assert_eq!(third, late_off.from_local_datetime(&at("2026-11-02 01:30")).unwrap());
+    }
+
+    #[test]
+    fn preview_min_gap_iso_and_tz_helpers() {
+        let base_ms = 1_766_480_000_000i64;
+        let c = Cron::parse("*/15 * * * *").unwrap();
+        let preview = c.preview_ms(base_ms, 3);
+        assert_eq!(preview.len(), 3);
+        assert!(preview[0] > base_ms && preview[1] > preview[0] && preview[2] > preview[1]);
+        assert_eq!(c.min_gap_secs(base_ms, 6), Some(900));
+
+        let iso = format_local_iso(preview[0]).expect("iso");
+        assert_eq!(parse_rfc3339_or_local_iso_ms(&iso), Some(preview[0]));
+        assert!(parse_rfc3339_or_local_iso_ms("2026-12-23T09:00").is_some());
+        assert!(parse_rfc3339_or_local_iso_ms("not-a-date").is_none());
+        let tz = local_timezone_label(base_ms);
+        assert!(tz.contains("UTC"), "{tz}");
     }
 }

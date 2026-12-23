@@ -120,9 +120,13 @@ fn build_context_digest(tag: &str, intro: &str, events: &[Event]) -> Option<Stri
                 if origin.as_deref() == Some("bot-engine") {
                     continue;
                 }
-                let cleaned = strip_handoff_prefix(text).trim();
-                if !cleaned.is_empty() {
-                    lines.push(format!("User (seq {}): {}", ev.seq, truncate(cleaned, 1200)));
+                let cleaned_owned = if origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN) {
+                    crate::scheduler::summarize_schedule_envelope(text).unwrap_or_default()
+                } else {
+                    strip_handoff_prefix(text).trim().to_string()
+                };
+                if !cleaned_owned.is_empty() {
+                    lines.push(format!("User (seq {}): {}", ev.seq, truncate(&cleaned_owned, 1200)));
                 }
             }
             EventBody::AssistantText { text, .. } => {

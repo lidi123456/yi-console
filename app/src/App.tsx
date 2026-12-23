@@ -15,6 +15,7 @@ import { StatsView } from './components/StatsView';
 import { PortsView } from './components/PortsView';
 import { BotView } from './components/BotView';
 import { BotCreatingView, ConnectAppModalHost } from './components/BotsSection';
+import { ScheduleModalHost } from './components/ScheduleModal';
 import { ConnectorsView } from './components/ConnectorsView';
 import { BotEventsView } from './components/BotActivity';
 import { BotSource } from './bots';
@@ -224,6 +225,7 @@ export function App() {
       <WorktreeSpaceModalHost />
       <BatchDeleteModalHost />
       <ConnectAppModalHost />
+      <ScheduleModalHost />
       <Palette />
       <QuickCaptureHost />
       <NoteQuickSwitcherHost />

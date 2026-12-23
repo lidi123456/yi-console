@@ -16,6 +16,7 @@ import type { UserMessageSummary } from '../types';
 import { clock } from '../util';
 import { ContextRefBar } from './ContextRefBar';
 import { ENGINE_ORIGIN, OWNER_SYNC_ORIGIN, splitLeadingEngineBlocks } from './EngineNote';
+import { formatScheduleSingleLine, parseScheduleMessage, SCHEDULE_ORIGIN } from '../scheduleMessage';
 import { Icon } from './Icon';
 
 const t = getT('promptNav');
@@ -45,6 +46,23 @@ export function buildPromptEntries(
   const out: PromptEntry[] = [];
   for (const m of userMessages) {
     if (m.origin === ENGINE_ORIGIN) continue;
+    if (m.origin === SCHEDULE_ORIGIN) {
+      const parsedSched = parseScheduleMessage(m.text);
+      const displayText = parsedSched?.body.trim() || formatScheduleSingleLine(m.text);
+      const singleLine = formatScheduleSingleLine(m.text) || fallbackLabels.empty;
+      out.push({
+        index: out.length + 1,
+        seq: m.seq,
+        ts: m.ts,
+        rawText: displayText,
+        displayText,
+        singleLine,
+        refs: [],
+        images: 0,
+        loaded: loadedUserSeqs.has(m.seq),
+      });
+      continue;
+    }
     const ownerSplit = m.origin === OWNER_SYNC_ORIGIN ? splitLeadingEngineBlocks(m.text) : null;
     const rawText = ownerSplit ? ownerSplit.body : m.text;
     if (hideCompactCmd && rawText.trim() === '/compact') continue;

@@ -318,6 +318,8 @@ export interface SessionInfo {
   aiDispatched?: boolean;
   /** True once a human user took over an AI-dispatched or Bot-task session via client send */
   userTakenOver?: boolean;
+  /** Number of enabled daemon-hosted scheduled tasks belonging to this session */
+  activeScheduleCount?: number;
 }
 
 export interface ReviewSessionMeta {
@@ -392,6 +394,11 @@ export interface BotLink {
 /** Ordinary top-level host session: neither a bottom-panel terminal (`parentId`/`workspaceDir`) nor a Bot / Bot-task session (`bot`) */
 export function isHostSession(s: SessionInfo): boolean {
   return !s.parentId && !s.workspaceDir && !s.bot && !s.sideChat;
+}
+
+/** True when this session can own daemon-hosted scheduled tasks (`session.schedules.*` / `yi_console` `schedule.*`). */
+export function isScheduleEligibleSession(s: SessionInfo): boolean {
+  return isHostSession(s) && s.mode === 'structured' && isAiSession(s) && !s.review && !s.collab;
 }
 
 /** Hidden child side chat or AI code review session attached to a parent session */
@@ -518,6 +525,56 @@ export interface QueuedMessage {
   id: string;
   text: string;
   images: number;
+  origin?: string;
+  scheduleId?: string;
+}
+
+export type SessionScheduleKind = 'cron' | 'once';
+export type ScheduleOverlapPolicy = 'skip' | 'queue';
+
+export interface SessionSchedule {
+  id: string;
+  sessionId: string;
+  name: string;
+  prompt: string;
+  kind: SessionScheduleKind;
+  cronExpr?: string;
+  overlapPolicy: ScheduleOverlapPolicy;
+  enabled: boolean;
+  pausedReason?: string;
+  maxRuns?: number;
+  runCount: number;
+  consecutiveErrors: number;
+  expiresAt?: number;
+  nextRunAt?: number;
+  nextRunAtIso?: string;
+  lastRunAt?: number;
+  lastStatus?: string;
+  lastError?: string;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+  hostTimezone?: string;
+}
+
+export interface SessionScheduleRun {
+  id: string;
+  scheduleId: string;
+  sessionId: string;
+  scheduledAt: number;
+  triggeredAt: number;
+  status: string;
+  reason?: string;
+  manual: boolean;
+}
+
+export interface SchedulePreviewResult {
+  kind: SessionScheduleKind;
+  cronExpr?: string;
+  nextRuns: number[];
+  nextRunsIso: string[];
+  hostTimezone: string;
+  minGapSecs?: number;
 }
 
 export interface UserMessageSummary {

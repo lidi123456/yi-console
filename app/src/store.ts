@@ -91,6 +91,7 @@ import {
   type SessionCachePrefs,
   type SessionCacheStats,
   type SessionInfo,
+  type SessionSchedule,
   type SidebarOrder,
   type SidebarOrderSetParams,
   type Snippet,
@@ -1974,6 +1975,26 @@ export function onConsoleConfirmUpdated(
   return () => consoleConfirmListeners.delete(fn);
 }
 
+/** Session scheduled tasks changed (`session.schedulesUpdated`) */
+const schedulesListeners = new Set<
+  (hostId: string, sessionId: string, schedules: SessionSchedule[]) => void
+>();
+export function onSchedulesUpdated(
+  fn: (hostId: string, sessionId: string, schedules: SessionSchedule[]) => void,
+): () => void {
+  schedulesListeners.add(fn);
+  return () => schedulesListeners.delete(fn);
+}
+
+/** Hosts whose daemon returned `METHOD_NOT_FOUND` for `session.schedules.*` (cleared on reconnect) */
+const schedulesUnsupportedHosts = new Set<string>();
+export function isSchedulesUnsupported(hostId: string): boolean {
+  return schedulesUnsupportedHosts.has(hostId);
+}
+export function markSchedulesUnsupported(hostId: string): void {
+  schedulesUnsupportedHosts.add(hostId);
+}
+
 export function sessionInfo(hostId: string, sid: string): SessionInfo | undefined {
   return state.sessions[hostId]?.find((s) => s.id === sid);
 }
@@ -2813,6 +2834,7 @@ export function startEventLoop() {
           void refreshNotesBootstrap();
           notifyBotsTransportReconnected();
           botNotifyDeduper.clearAll();
+          schedulesUnsupportedHosts.clear();
         }
         break;
       case 'host.status': {
@@ -2823,6 +2845,7 @@ export function startEventLoop() {
           hosts: s.hosts.map((h) => (h.config.id === hostId ? { ...h, status } : h)),
         }));
         if (status.status === 'connected') {
+          schedulesUnsupportedHosts.delete(hostId);
           refreshSessions(hostId);
           refreshSidebarOrder(hostId);
           catchUpHost(hostId);
@@ -3115,6 +3138,12 @@ function onNotification(hostId: string, method: string, p: any) {
       break;
     case 'console.confirmUpdated':
       for (const fn of consoleConfirmListeners) fn(hostId, p ?? {});
+      break;
+    case 'session.schedulesUpdated':
+      if (p?.sessionId && Array.isArray(p?.schedules)) {
+        schedulesUnsupportedHosts.delete(hostId);
+        for (const fn of schedulesListeners) fn(hostId, p.sessionId, p.schedules as SessionSchedule[]);
+      }
       break;
     case 'agents.accountLogin':
     case 'tools.accountLogin':

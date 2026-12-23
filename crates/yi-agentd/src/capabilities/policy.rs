@@ -309,6 +309,7 @@ fn session_action_allowed(
                 "session" => "Code review side chats only support session.info / session.list_related / session.read".into(),
                 "review" => "Review side chats only support review.scope / review.diff / review.submit_findings".into(),
                 "worktree" => "Code review side chats cannot operate on worktrees".into(),
+                "schedule" => "Code review side chats cannot manage scheduled tasks".into(),
                 _ => format!("Code review side chats do not support action: {domain}.{}", action.name),
             },
             ActionRoles::WORKER => match domain {
@@ -317,12 +318,14 @@ fn session_action_allowed(
                 "session" => "Collaboration Workers only support `session.info`, `session.list_related`, and `session.read` (within their granted `readScope`)".into(),
                 "review" => "Collaboration Workers cannot start or manage code reviews".into(),
                 "worktree" => "Collaboration Workers cannot create, modify, or remove worktrees".into(),
+                "schedule" => "Collaboration Workers cannot manage scheduled tasks".into(),
                 _ => format!("Collaboration Workers do not support action: {domain}.{}", action.name),
             },
             ActionRoles::SIDE => match domain {
                 "session" => "Side chats cannot create nested sessions or hand off sessions".into(),
                 "review" => "Regular side chats cannot start or manage code reviews".into(),
                 "worktree" => "Side chats cannot modify or create worktrees".into(),
+                "schedule" => "Scheduled tasks are only supported on top-level structured AI sessions (not side chats)".into(),
                 _ => format!("Side chats do not support action: {domain}.{}", action.name),
             },
             _ => {
@@ -361,6 +364,10 @@ fn session_action_allowed(
 
     if domain == "worktree" && action.name == "rename" {
         check_worktree_rename_allowed(caller, settings)?;
+    }
+
+    if domain == "schedule" {
+        crate::scheduler::ensure_eligible_session(caller).map_err(|e| e.to_string())?;
     }
 
     if is_plan {
@@ -460,6 +467,19 @@ fn external_action_allowed(
             .info(anchor_sid)
             .map_err(|_| format!("Anchor session not found: {anchor_sid}"))?;
         check_worktree_rename_allowed(&anchor, settings)?;
+    }
+
+    if domain == "schedule" {
+        let Some(anchor_sid) = ext.anchor_session_id.as_deref() else {
+            return Err(format!(
+                "Action `{domain}.{}` requires a bound `--session <id>` anchor for external MCP clients",
+                action.name
+            ));
+        };
+        let anchor = hub
+            .info(anchor_sid)
+            .map_err(|_| format!("Anchor session not found: {anchor_sid}"))?;
+        crate::scheduler::ensure_eligible_session(&anchor).map_err(|e| e.to_string())?;
     }
 
     Ok(())

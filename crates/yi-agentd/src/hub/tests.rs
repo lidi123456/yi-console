@@ -834,6 +834,7 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         acp_agent_name: None,
         ai_dispatched: false,
         user_taken_over: false,
+        active_schedule_count: 0,
     };
     let rt = new_rt(info);
     let (tx, rx) = mpsc::unbounded_channel();
@@ -1106,7 +1107,7 @@ async fn auto_resume_flow() {
     );
     let mut rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
     let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
-    hub.get("s").unwrap().queue.lock().unwrap().push_back(Queued { id: "q".into(), text: "later".into(), images: vec![], now: false, origin: None, reads: vec![], human_takeover: false });
+    hub.get("s").unwrap().queue.lock().unwrap().push_back(Queued { id: "q".into(), text: "later".into(), images: vec![], now: false, origin: None, reads: vec![], human_takeover: false, schedule_id: None });
 
     // The turn fails on the limit: scheduled, the queue is held
     let resets = now_ms() + 3_600_000;
@@ -1273,6 +1274,7 @@ fn release_idle_covers_waiting_and_error() {
         origin: None,
         reads: vec![],
         human_takeover: false,
+        schedule_id: None,
     });
     hub.release_idle();
     assert!(killed(&mut idle) && killed(&mut asking) && killed(&mut err));
@@ -2755,6 +2757,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         acp_agent_name: None,
         ai_dispatched: false,
         user_taken_over: false,
+        active_schedule_count: 0,
     };
 
     // 1) Polluted exited session with prior turn
@@ -3831,6 +3834,7 @@ fn send_and_send_queued_reject_while_worktree_busy() {
         origin: None,
         reads: vec![],
         human_takeover: false,
+        schedule_id: None,
     };
     assert!(hub.send_queued(sid, item).is_err());
     assert_eq!(rt.queue.lock().unwrap().len(), 1);
@@ -3952,6 +3956,7 @@ async fn clear_and_set_mode_reject_concurrent_sends_and_resumes() {
         origin: None,
         reads: vec![],
         human_takeover: false,
+        schedule_id: None,
     });
     rt.turn.lock().unwrap().last_text = "leftover".into();
     rt.turn.lock().unwrap().pending.insert("req1".into());
@@ -4050,6 +4055,7 @@ fn queue_dispatch_failure_requeues_before_commit_and_pauses_after_turn() {
         origin: None,
         reads: vec![],
         human_takeover: false,
+        schedule_id: None,
     });
     hub.set_queue_paused(&rt, Some("user"));
     hub.sync_queue(&rt);
@@ -4130,6 +4136,7 @@ fn queue_dispatch_failure_requeues_before_commit_and_pauses_after_turn() {
         origin: None,
         reads: vec![],
         human_takeover: false,
+        schedule_id: None,
     });
     hub.sync_queue(&rt_b);
 
@@ -4263,6 +4270,7 @@ fn process_and_turn_rt_reset_clears_all_transient_fields_on_clear_and_mode_switc
         origin: None,
         reads: vec![],
         human_takeover: false,
+        schedule_id: None,
     });
     rt.term.lock().unwrap().extend(b"hello");
     rt.watch_active.store(true, Ordering::Relaxed);
@@ -6179,6 +6187,7 @@ async fn console_mcp_review_mixed_multi_round_and_crashed_queued_wait() {
             origin: None,
             reads: vec![],
             human_takeover: false,
+            schedule_id: None,
         });
         hub.sync_queue(&rt);
     }

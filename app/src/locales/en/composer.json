@@ -148,5 +148,6 @@
   "viewFilesModifiedInThis": "View files modified in this session",
   "viewWorkspaceChangesSameAs": "View workspace changes (same as /changes)",
   "waitingForReeditImages": "Loading previous images…",
-  "willSendAfterTheUpload": "Will send after the upload finishes"
+  "willSendAfterTheUpload": "Will send after the upload finishes",
+  "cancelQueuedScheduled": "Cancel queued scheduled trigger"
 }

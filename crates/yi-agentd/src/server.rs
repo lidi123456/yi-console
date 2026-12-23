@@ -1065,6 +1065,14 @@ fn is_bot_session_control_rpc(hub: &Hub, method: &str, p: &Value) -> bool {
                         .is_some_and(|sid| is_bot_session(hub, sid))
                 })
             }),
+        methods::SESSION_SCHEDULES_UPDATE
+        | methods::SESSION_SCHEDULES_DELETE
+        | methods::SESSION_SCHEDULES_RUN_NOW => p["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|id| hub.store.get_session_schedule(id).ok().flatten())
+            .is_some_and(|sched| is_bot_session(hub, &sched.session_id)),
         methods::SESSION_SEND
         | methods::SESSION_INTERRUPT
         | methods::SESSION_INTERRUPTED
@@ -1087,6 +1095,7 @@ fn is_bot_session_control_rpc(hub: &Hub, method: &str, p: &Value) -> bool {
         | methods::SESSION_SET_EFFORT
         | methods::SESSION_SWITCH_ACCOUNT
         | methods::SESSION_AUTO_RESUME
+        | methods::SESSION_SCHEDULES_CREATE
         | methods::SESSION_SET_CLIENT_MCP
         | methods::SESSION_SET_SYSTEM_PROMPT
         | methods::SESSION_ATTACH_FILE
@@ -2075,6 +2084,14 @@ async fn dispatch_inner(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or(yi_proto::SendDelivery::Auto);
             let origin = p["origin"].as_str().filter(|o| !o.is_empty()).map(|o| o.chars().take(32).collect::<String>());
+            if from_client_rpc && origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN) {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "schedule.reservedOrigin",
+                    "Reserved origin `schedule` cannot be set via session.send",
+                )
+                .into());
+            }
             let human_takeover = from_client_rpc && origin.is_none();
             let reads = read_sessions(&p);
             if hub.info(&sid).is_ok_and(|i| i.computer_use) {
@@ -2126,6 +2143,133 @@ async fn dispatch_inner(
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || hub2.auto_resume_action(&sid, &action)).await??;
             Value::Null
+        }
+        SESSION_SCHEDULES_LIST => {
+            let sid = p["sessionId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            let hub2 = hub.clone();
+            let list = tokio::task::spawn_blocking(move || {
+                hub2.schedules.list(&hub2, sid.as_deref())
+            })
+            .await??;
+            serde_json::to_value(list)?
+        }
+        SESSION_SCHEDULES_CREATE => {
+            let sid = s(&p, "sessionId")?.to_string();
+            let prompt = s(&p, "prompt")?.to_string();
+            let overlap = crate::scheduler::parse_overlap_policy(p["overlapPolicy"].as_str())?;
+            let max_runs = match p.get("maxRuns") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "schedule.invalidMaxRuns",
+                                "`maxRuns` must be a positive integer",
+                            )
+                        })?,
+                ),
+            };
+            let input = crate::scheduler::CreateScheduleInput {
+                session_id: sid,
+                name: p["name"].as_str().map(str::to_string),
+                prompt,
+                cron: p["cron"].as_str().map(str::to_string),
+                delay_seconds: p["delaySeconds"].as_i64(),
+                run_at: p.get("runAt").filter(|v| !v.is_null()).cloned(),
+                overlap_policy: overlap,
+                max_runs,
+                expires_at: p.get("expiresAt").filter(|v| !v.is_null()).cloned(),
+                enabled: p["enabled"].as_bool(),
+                created_by: "user".into(),
+            };
+            let hub2 = hub.clone();
+            let out = tokio::task::spawn_blocking(move || hub2.schedules.create(&hub2, input))
+                .await??;
+            json!({
+                "schedule": out.schedule,
+                "warnings": out.warnings,
+                "hostTimezone": out.host_timezone,
+            })
+        }
+        SESSION_SCHEDULES_UPDATE => {
+            let id = s(&p, "id")?.to_string();
+            let overlap = crate::scheduler::parse_overlap_policy(p["overlapPolicy"].as_str())?;
+            let max_runs = match p.get("maxRuns") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => Some(Some(
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "schedule.invalidMaxRuns",
+                                "`maxRuns` must be a positive integer or null",
+                            )
+                        })?,
+                )),
+            };
+            let expires_at = match p.get("expiresAt") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => Some(Some(v.clone())),
+            };
+            let input = crate::scheduler::UpdateScheduleInput {
+                id,
+                name: p["name"].as_str().map(str::to_string),
+                prompt: p["prompt"].as_str().map(str::to_string),
+                cron: p["cron"].as_str().map(str::to_string),
+                delay_seconds: p["delaySeconds"].as_i64(),
+                run_at: p.get("runAt").filter(|v| !v.is_null()).cloned(),
+                overlap_policy: overlap,
+                enabled: p["enabled"].as_bool(),
+                max_runs,
+                expires_at,
+            };
+            let hub2 = hub.clone();
+            let sched = tokio::task::spawn_blocking(move || hub2.schedules.update(&hub2, input))
+                .await??;
+            serde_json::to_value(sched)?
+        }
+        SESSION_SCHEDULES_DELETE => {
+            let id = s(&p, "id")?.to_string();
+            let hub2 = hub.clone();
+            let deleted = tokio::task::spawn_blocking(move || hub2.schedules.delete(&hub2, &id))
+                .await??;
+            serde_json::to_value(deleted)?
+        }
+        SESSION_SCHEDULES_RUN_NOW => {
+            let id = s(&p, "id")?.to_string();
+            let run = hub.schedules.run_now(&hub, &id).await?;
+            serde_json::to_value(run)?
+        }
+        SESSION_SCHEDULES_RUNS => {
+            let id = s(&p, "id")
+                .or_else(|_| s(&p, "scheduleId"))?
+                .to_string();
+            let limit = p["limit"].as_u64().unwrap_or(20).clamp(1, 200) as usize;
+            let hub2 = hub.clone();
+            let runs = tokio::task::spawn_blocking(move || hub2.schedules.runs(&hub2, &id, limit))
+                .await??;
+            serde_json::to_value(runs)?
+        }
+        SESSION_SCHEDULES_PREVIEW => {
+            let input = crate::scheduler::PreviewScheduleInput {
+                cron: p["cron"].as_str().map(str::to_string),
+                delay_seconds: p["delaySeconds"].as_i64(),
+                run_at: p.get("runAt").filter(|v| !v.is_null()).cloned(),
+                count: p["count"].as_u64().map(|n| n as usize),
+            };
+            let hub2 = hub.clone();
+            let preview = tokio::task::spawn_blocking(move || hub2.schedules.preview(input))
+                .await??;
+            serde_json::to_value(preview)?
         }
         SETTINGS_UI_LANG => {
             let lang = s(&p, "lang")?.to_string();
@@ -4398,6 +4542,53 @@ mod tests {
             methods::SESSION_CREATE,
             &json!({ "tool": "claude", "cwd": "/tmp" })
         ));
+
+        // Schedule RPCs taking schedule `id` (`sch_...`) must resolve owning session_id to enforce bot guard
+        let bot_sched = yi_proto::SessionSchedule {
+            id: "sch_bot_guard".into(),
+            session_id: "bot_sess_1".into(),
+            name: "Bot Sched".into(),
+            prompt: "ping".into(),
+            kind: yi_proto::SessionScheduleKind::Cron,
+            cron_expr: Some("0 * * * *".into()),
+            overlap_policy: yi_proto::ScheduleOverlapPolicy::Skip,
+            enabled: false,
+            paused_reason: Some("adopted_by_bot".into()),
+            max_runs: None,
+            run_count: 0,
+            consecutive_errors: 0,
+            expires_at: None,
+            next_run_at: None,
+            next_run_at_iso: None,
+            last_run_at: None,
+            last_status: None,
+            last_error: None,
+            created_by: "user".into(),
+            created_at: 1,
+            updated_at: 1,
+            host_timezone: None,
+        };
+        let norm_sched = yi_proto::SessionSchedule {
+            id: "sch_norm_guard".into(),
+            session_id: "norm_sess_1".into(),
+            ..bot_sched.clone()
+        };
+        hub.store.save_session_schedule(&bot_sched).unwrap();
+        hub.store.save_session_schedule(&norm_sched).unwrap();
+        for m in [
+            methods::SESSION_SCHEDULES_UPDATE,
+            methods::SESSION_SCHEDULES_DELETE,
+            methods::SESSION_SCHEDULES_RUN_NOW,
+        ] {
+            assert!(
+                is_bot_session_control_rpc(&hub, m, &json!({ "id": "sch_bot_guard" })),
+                "expected {m} targeting bot-owned schedule id to be blocked"
+            );
+            assert!(
+                !is_bot_session_control_rpc(&hub, m, &json!({ "id": "sch_norm_guard" })),
+                "expected {m} targeting normal session schedule id to be allowed"
+            );
+        }
     }
 
     #[tokio::test]

@@ -128,5 +128,6 @@
   "batchSkippedAllBusy_other": "Skipped {{count}} sessions that started running while confirming.",
   "batchResultDeletedWithSkipped": "Deleted {{deleted}} session(s); skipped {{skipped}} that started running.",
   "batchResultPartialWithSkipped": "Deleted {{deleted}} session(s), {{failed}} failed, {{skipped}} skipped (running).",
-  "batchFailedKeepCheckedHint": "{{failed}} session(s) failed to delete and remain checked below so you can retry."
+  "batchFailedKeepCheckedHint": "{{failed}} session(s) failed to delete and remain checked below so you can retry.",
+  "scheduledTasks": "Scheduled tasks"
 }

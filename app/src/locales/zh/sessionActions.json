@@ -123,5 +123,6 @@
   "batchSkippedAllBusy_other": "已跳过 {{count}} 个确认期间进入运行状态的会话。",
   "batchResultDeletedWithSkipped": "已删除 {{deleted}} 个会话，跳过 {{skipped}} 个刚进入运行状态的会话。",
   "batchResultPartialWithSkipped": "已删除 {{deleted}} 个会话，{{failed}} 个失败，{{skipped}} 个因运行中跳过。",
-  "batchFailedKeepCheckedHint": "有 {{failed}} 个会话删除失败，已为你保留勾选以便重试。"
+  "batchFailedKeepCheckedHint": "有 {{failed}} 个会话删除失败，已为你保留勾选以便重试。",
+  "scheduledTasks": "定时任务"
 }

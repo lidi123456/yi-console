@@ -893,9 +893,28 @@ pub(crate) async fn execute_confirm_with_detail(
                             crate::util::now_ms(),
                         );
                     }
+                    let active_schedules = anchor.active_schedule_count;
+                    let mut text = format!(
+                        "Handed off session {} to new {} session {}.",
+                        anchor.id,
+                        info.session_kind_str(),
+                        info.id
+                    );
+                    if active_schedules > 0 {
+                        text.push_str(&format!(
+                            " Note: original session {} still has {active_schedules} active scheduled task(s); pause or delete them if no longer needed.",
+                            anchor.id
+                        ));
+                    }
                     ConfirmExecResult::ok(
-                        &format!("Handed off session {} to new {} session {}.", anchor.id, info.session_kind_str(), info.id),
-                        json!({"newSessionId": info.id, "fromSessionId": anchor.id, "agent": info.session_kind_str(), "tool": info.tool.as_str()}),
+                        &text,
+                        json!({
+                            "newSessionId": info.id,
+                            "fromSessionId": anchor.id,
+                            "agent": info.session_kind_str(),
+                            "tool": info.tool.as_str(),
+                            "sourceActiveSchedules": active_schedules,
+                        }),
                         ErrorDetail::new("console.resultSessionHandedOff")
                             .param("fromSessionId", anchor.id.as_str())
                             .param("tool", info.session_kind_str())

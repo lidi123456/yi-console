@@ -901,6 +901,7 @@ pub(crate) fn test_session_info(
         acp_agent_name: None,
         ai_dispatched: false,
         user_taken_over: false,
+        active_schedule_count: 0,
     }
 }
 

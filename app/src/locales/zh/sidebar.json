@@ -167,5 +167,6 @@
   "batchWarnPinnedOnly": "包含 {{pinned}} 个置顶会话。",
   "batchWarnBusyAndPinned": "包含 {{busy}} 个运行中/待审批与 {{pinned}} 个置顶会话。",
   "batchCancel": "取消",
-  "batchDeleteBtn": "删除 ({{n}})"
+  "batchDeleteBtn": "删除 ({{n}})",
+  "activeSchedulesTooltip_other": "{{count}} 个运行中的定时任务"
 }

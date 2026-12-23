@@ -46,6 +46,7 @@ mod statusline;
 mod relay;
 mod review_mcp;
 mod review_service;
+mod scheduler;
 mod server;
 mod session_mcp;
 mod settings;
@@ -309,6 +310,7 @@ fn serve(foreground: bool) -> Result<()> {
         tokio::spawn(relay::run(hub.clone()));
         hub.reattach_terminals();
         hub.arm_pending_resumes();
+        scheduler::SessionScheduler::start(hub.clone());
         if hub.store.needs_kind_backfill() || hub.store.needs_user_search_backfill() {
             let hub_bf = hub.clone();
             tokio::spawn(async move {

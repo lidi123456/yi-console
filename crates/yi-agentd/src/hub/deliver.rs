@@ -235,12 +235,136 @@ impl Hub {
                 origin,
                 reads,
                 human_takeover,
+                schedule_id: None,
             });
             self.sync_queue(&rt);
             return Ok(());
         }
         self.deliver_with_reads_tracked(&rt, &info, text, refs, prompt_images, origin, &reads, human_takeover)
             .map_err(DeliverError::into_anyhow)
+    }
+
+    /// Dedicated delivery path for daemon-triggered scheduled tasks (`SessionScheduler`).
+    ///
+    /// Runs atomically under `rt.delivery_lock`, never cancels `auto_resume` or unpauses
+    /// user-paused desktop/browser controls, respects `queue_paused` / `restart_interrupted` /
+    /// `background_tasks` / `watch_active`, deduplicates queued triggers by `schedule_id`,
+    /// and returns an explicit outcome (`Sent | Queued | Skipped | Failed`).
+    pub fn deliver_scheduled(
+        self: &Arc<Self>,
+        id: &str,
+        schedule_id: &str,
+        text: &str,
+        overlap_policy: ScheduleOverlapPolicy,
+    ) -> crate::scheduler::ScheduledDeliverOutcome {
+        use crate::scheduler::{ScheduledDeliverOutcome, SCHEDULE_ORIGIN};
+
+        let Ok(rt) = self.get(id) else {
+            return ScheduledDeliverOutcome::Skipped("session_not_found".into());
+        };
+        if rt.busy_transition_error().is_some() {
+            return ScheduledDeliverOutcome::Skipped("busy_transition".into());
+        }
+        let _delivery = rt.delivery_lock.lock().unwrap();
+        if rt.deleted.load(Ordering::Acquire) {
+            return ScheduledDeliverOutcome::Skipped("session_not_found".into());
+        }
+        if rt.busy_transition_error().is_some() {
+            return ScheduledDeliverOutcome::Skipped("busy_transition".into());
+        }
+        let info = rt.info.lock().unwrap().clone();
+        if !info.tool.has_process()
+            || info.tool == ToolKind::Shell
+            || info.parent_id.is_some()
+            || info.side_chat
+            || info.workspace_dir.is_some()
+            || info.review.is_some()
+            || info.collab.is_some()
+        {
+            return ScheduledDeliverOutcome::Skipped("session_unsupported".into());
+        }
+        if info.bot.is_some() {
+            return ScheduledDeliverOutcome::Skipped("adopted_by_bot".into());
+        }
+        if info.mode != SessionMode::Structured {
+            return ScheduledDeliverOutcome::Skipped("terminal_mode".into());
+        }
+        if info.auto_resume.is_some() || info.auto_resume_paused.is_some() {
+            return ScheduledDeliverOutcome::Skipped("rate_limited".into());
+        }
+
+        let settings_snap = self.settings.read().unwrap().clone();
+        if let Some(agent) = self.agents.resolve_session(&info, &settings_snap) {
+            if let Err(e) = agent.pre_send_check(self, &info) {
+                return ScheduledDeliverOutcome::Failed(e.to_string());
+            }
+        } else if let Some(aid) = info.agent_id() {
+            return ScheduledDeliverOutcome::Failed(format!(
+                "AI agent is not registered or was removed: {}",
+                aid.as_str()
+            ));
+        }
+
+        let queue_non_empty = !rt.queue.lock().unwrap().is_empty();
+        let busy = matches!(
+            info.status,
+            SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting
+        ) || info.restart_interrupted
+            || info.queue_paused.is_some()
+            || !info.background_tasks.is_empty()
+            || rt.watch_active.load(Ordering::Relaxed)
+            || queue_non_empty;
+
+        if busy {
+            if overlap_policy == ScheduleOverlapPolicy::Skip {
+                return ScheduledDeliverOutcome::Skipped("session_busy".into());
+            }
+            {
+                let mut q = rt.queue.lock().unwrap();
+                if q.iter().any(|x| x.schedule_id.as_deref() == Some(schedule_id)) {
+                    return ScheduledDeliverOutcome::Skipped("already_queued".into());
+                }
+                q.push_back(Queued {
+                    id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+                    text: text.to_string(),
+                    images: vec![],
+                    now: false,
+                    origin: Some(SCHEDULE_ORIGIN.into()),
+                    reads: vec![],
+                    human_takeover: false,
+                    schedule_id: Some(schedule_id.to_string()),
+                });
+            }
+            self.sync_queue(&rt);
+            return ScheduledDeliverOutcome::Queued;
+        }
+
+        if self.running_tx(&rt).is_some() {
+            let desktop = info.computer_use && self.desktop.mcp_config(id).is_some();
+            let resolved = info
+                .agent_id()
+                .and_then(|aid| self.accounts.resolve(&aid, info.account_id.as_deref()));
+            let expected = self.session_launch_fingerprint(&settings_snap, &info, desktop, resolved.as_ref());
+            if rt.proc.lock().unwrap().mcp_fingerprint != expected {
+                if let Err(e) = self.relaunch(&rt) {
+                    return ScheduledDeliverOutcome::Failed(e.to_string());
+                }
+            }
+        }
+
+        match self.deliver_with_reads_tracked(
+            &rt,
+            &info,
+            text,
+            vec![],
+            vec![],
+            Some(SCHEDULE_ORIGIN.into()),
+            &[],
+            false,
+        ) {
+            Ok(()) => ScheduledDeliverOutcome::Sent,
+            Err(e) => ScheduledDeliverOutcome::Failed(e.into_anyhow().to_string()),
+        }
     }
 
     /// Grant the referenced sessions, deliver, and take back only the grants this call added if delivery fails.
@@ -309,9 +433,26 @@ impl Hub {
                 return Err(e);
             }
         };
-        self.cancel_resume(&id, "manual");
-        self.clear_auto_resume_paused_and_tripped(&id);
+        let is_scheduled = item.origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN);
         let info = rt.info.lock().unwrap().clone();
+        if is_scheduled {
+            if info.auto_resume.is_some() || info.auto_resume_paused.is_some() {
+                // Preserve the popped scheduled trigger at the front of the queue instead of dropping it
+                // while rate-limit auto-resume is active/paused.
+                self.requeue_front_locked(rt, item, None);
+                return Err(AppError::busy(
+                    "schedule.rateLimited",
+                    "Session is waiting on a usage-limit reset; queued scheduled message stays held",
+                )
+                .into());
+            }
+            if info.mode != SessionMode::Structured || info.bot.is_some() {
+                return Ok(());
+            }
+        } else {
+            self.cancel_resume(&id, "manual");
+            self.clear_auto_resume_paused_and_tripped(&id);
+        }
         match self.deliver_with_reads_tracked(
             rt,
             &info,
@@ -491,10 +632,12 @@ impl Hub {
                 | SWITCH_CONTINUE_ZH
                 | SWITCH_CONTINUE_EN
         );
+        let is_schedule_origin = origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN);
         let mut sent_title_hint = false;
         let mut sent_branch_hint = false;
         let naming_hint = if !is_control_slash
             && !is_sys_continue
+            && !is_schedule_origin
             && info.mode == SessionMode::Structured
             && (info.parent_id.is_none() || info.side_chat)
             && info.bot.is_none()
@@ -567,12 +710,21 @@ impl Hub {
         } else {
             None
         };
+        let schedule_ctx = if is_schedule_origin {
+            crate::scheduler::parse_schedule_envelope(text)
+                .map(|env| crate::scheduler::format_schedule_adapter_context(&env))
+        } else {
+            None
+        };
         let mut prefix_parts: Vec<&str> = Vec::new();
         let mut suffix_parts: Vec<&str> = Vec::new();
         if let Some(ref h) = handoff {
             if !h.is_empty() {
                 prefix_parts.push(h.as_str());
             }
+        }
+        if let Some(ref sc) = schedule_ctx {
+            prefix_parts.push(sc.as_str());
         }
         if let Some(ref dc) = desktop_ctx {
             if defer_handoff {
@@ -676,6 +828,9 @@ impl Hub {
                     crate::gitops::delete_ref(&info.cwd, &aborted.base_ref);
                 }
                 if commit.started_new_turn || commit.user_taken_over_changed {
+                    if commit.started_new_turn {
+                        rt.turn.lock().unwrap().active_schedule_id = None;
+                    }
                     self.persist_info_best_effort(rt, |i| {
                         let mut dirty = false;
                         if commit.started_new_turn {
@@ -699,7 +854,10 @@ impl Hub {
                 ));
             }
         }
-        if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) && !is_control_slash {
+        if !is_schedule_origin
+            && info.worktree.as_ref().is_some_and(|w| w.temporary_branch)
+            && !is_control_slash
+        {
             let clean = strip_handoff_prefix(text);
             if !clean.is_empty() {
                 self.maybe_auto_rename_worktree(id, clean);
@@ -912,18 +1070,30 @@ impl Hub {
                 }
                 let merged_count = {
                     let mut q = rt.queue.lock().unwrap();
-                    if q.len() < 2 {
-                        return Ok(json!({ "merged": q.len() }));
+                    let user_count = q
+                        .iter()
+                        .filter(|x| x.origin.as_deref() != Some(crate::scheduler::SCHEDULE_ORIGIN))
+                        .count();
+                    if user_count < 2 {
+                        return Ok(json!({ "merged": user_count }));
                     }
-                    let count = q.len();
                     let items: Vec<Queued> = q.drain(..).collect();
-                    let mut texts = Vec::with_capacity(items.len());
+                    let mut texts = Vec::with_capacity(user_count);
                     let mut images = Vec::new();
                     let mut reads = Vec::new();
                     let mut seen_reads = std::collections::HashSet::new();
                     let mut origin = None;
                     let mut human_takeover = false;
+                    let mut kept_schedules = Vec::new();
+                    let mut first_user_pos: Option<usize> = None;
                     for it in items {
+                        if it.origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN) {
+                            kept_schedules.push(it);
+                            continue;
+                        }
+                        if first_user_pos.is_none() {
+                            first_user_pos = Some(kept_schedules.len());
+                        }
                         if !it.text.trim().is_empty() {
                             texts.push(it.text);
                         }
@@ -938,7 +1108,7 @@ impl Hub {
                         }
                         human_takeover |= it.human_takeover;
                     }
-                    q.push_back(Queued {
+                    let merged = Queued {
                         id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
                         text: texts.join("\n\n"),
                         images,
@@ -946,8 +1116,12 @@ impl Hub {
                         origin,
                         reads,
                         human_takeover,
-                    });
-                    count
+                        schedule_id: None,
+                    };
+                    let insert_at = first_user_pos.unwrap_or(kept_schedules.len());
+                    kept_schedules.insert(insert_at, merged);
+                    q.extend(kept_schedules);
+                    user_count
                 };
                 self.sync_queue(&rt);
                 return Ok(json!({ "merged": merged_count }));
@@ -963,9 +1137,20 @@ impl Hub {
                     let mut q = rt.queue.lock().unwrap();
                     if let Some(qid) = qid_opt {
                         let pos = q.iter().position(|x| x.id == qid).ok_or_else(gone)?;
+                        if q[pos].origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN) {
+                            return Err(AppError::unsupported(
+                                "session.cannotSteerScheduled",
+                                "Scheduled messages cannot be steered mid-turn",
+                            )
+                            .into());
+                        }
                         q.remove(pos).unwrap()
                     } else {
-                        q.pop_front().ok_or_else(gone)?
+                        let pos = q
+                            .iter()
+                            .position(|x| x.origin.as_deref() != Some(crate::scheduler::SCHEDULE_ORIGIN))
+                            .ok_or_else(gone)?;
+                        q.remove(pos).unwrap()
                     }
                 };
                 let text = item.text.clone();
@@ -1009,6 +1194,13 @@ impl Hub {
                 {
                     let mut q = rt.queue.lock().unwrap();
                     let item = q.iter_mut().find(|x| x.id == qid).ok_or_else(gone)?;
+                    if item.origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN) {
+                        return Err(AppError::unsupported(
+                            "session.cannotEditScheduled",
+                            "Scheduled messages in the queue cannot be edited directly",
+                        )
+                        .into());
+                    }
                     if text.trim().is_empty() && item.images.is_empty() {
                         return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.messageEmpty", "Message cannot be empty").into());
                     }
@@ -1252,7 +1444,13 @@ impl Hub {
         limited: bool,
         was_interrupted: bool,
     ) -> Option<anyhow::Error> {
-        let paused = rt.info.lock().unwrap().queue_paused.is_some();
+        let (paused, rate_limited) = {
+            let info = rt.info.lock().unwrap();
+            (
+                info.queue_paused.is_some(),
+                info.auto_resume.is_some() || info.auto_resume_paused.is_some(),
+            )
+        };
         let (next, hold) = {
             let mut q = rt.queue.lock().unwrap();
             match q.front() {
@@ -1260,6 +1458,13 @@ impl Hub {
                 _ if limited => (None, false),
                 // "Send now" goes even while the queue is held
                 Some(f) if f.now => (q.pop_front(), false),
+                // Keep queued scheduled triggers held while usage-limit auto-resume is active/paused
+                Some(f)
+                    if rate_limited
+                        && f.origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN) =>
+                {
+                    (None, false)
+                }
                 Some(_) if paused => (None, false),
                 // The user interrupted: hold the rest until they resume it
                 Some(_) if was_interrupted => (None, true),

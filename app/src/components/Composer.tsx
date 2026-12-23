@@ -33,6 +33,7 @@ import {
   type Upload,
 } from '../composerState';
 import { clearSession, openFilesInPanel, showChanges } from './SessionActions';
+import { SCHEDULE_ORIGIN } from '../scheduleMessage';
 import { isTauri, rpc } from '../transport';
 import { agentCaps, isAiSession, sessionAgentId, sessionToolLabel, type ImageRef, type SendDelivery, type SessionInfo, type SlashCommand, type Snippet } from '../types';
 import { fuzzyScore, isMobile, toB64 as toB64Str } from '../util';
@@ -1303,7 +1304,7 @@ export function Composer({
   };
 
   const steerFirstQueued = async () => {
-    const first = queued[0];
+    const first = queued.find((q) => q.origin !== SCHEDULE_ORIGIN);
     if (!first) return;
     try {
       await rpc(hostId, 'session.queue', { sessionId: info.id, id: first.id, action: 'steer' });
@@ -1383,14 +1384,18 @@ export function Composer({
     if (e.key === 'ArrowUp' && (!text || histIdxRef.current >= 0)) {
       const el = ta.current;
       const atStart = !el || (el.selectionStart === 0 && el.selectionEnd === 0);
-      if (!text && queued.length > 0 && histIdxRef.current < 0) {
+      const lastRecallable =
+        !text && histIdxRef.current < 0
+          ? [...queued].reverse().find((q) => q.origin !== SCHEDULE_ORIGIN)
+          : undefined;
+      if (lastRecallable) {
         e.preventDefault();
-        recallQueued(queued[queued.length - 1].id);
+        recallQueued(lastRecallable.id);
         return;
       }
       if (atStart || histIdxRef.current >= 0) {
         const hist = (peekSession(key)?.userMessages ?? [])
-          .filter((m) => m.origin !== 'bot-engine')
+          .filter((m) => m.origin !== 'bot-engine' && m.origin !== SCHEDULE_ORIGIN)
           .map((m) => parseContextMessage(m.text).text.trim())
           .filter(Boolean);
         if (hist.length > 0) {
@@ -1413,7 +1418,7 @@ export function Composer({
     }
     if (e.key === 'ArrowDown' && histIdxRef.current >= 0) {
       const hist = (peekSession(key)?.userMessages ?? [])
-        .filter((m) => m.origin !== 'bot-engine')
+        .filter((m) => m.origin !== 'bot-engine' && m.origin !== SCHEDULE_ORIGIN)
         .map((m) => parseContextMessage(m.text).text.trim())
         .filter(Boolean);
       e.preventDefault();
@@ -1439,7 +1444,7 @@ export function Composer({
       if (busy && canSteer) {
         if (hasText) {
           void send('steer');
-        } else if (queued.length > 0) {
+        } else if (queued.some((q) => q.origin !== SCHEDULE_ORIGIN)) {
           void steerFirstQueued();
         }
       } else {
