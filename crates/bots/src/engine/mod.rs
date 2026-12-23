@@ -18,6 +18,8 @@ mod tick;
 mod tools;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod chaos_tests;
 
 pub use helpers::{fence_quoted_text, now_ms};
 

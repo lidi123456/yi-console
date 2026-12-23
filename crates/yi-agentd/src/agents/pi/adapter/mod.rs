@@ -120,6 +120,7 @@ impl State {
             && self.switching_model.is_none()
             && !self.clearing_queue
             && self.pending_steers.is_empty()
+            && !self.pending.values().any(|p| matches!(p, PendingCmd::Abort))
     }
 }
 
@@ -502,23 +503,9 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                     }
                 }
                 Some(AdapterCmd::Interrupt) => {
-                    st.queue.clear();
-                    st.pending_steers.clear();
-                    st.deferred_turn_end = None;
-                    st.turn_aborted = true;
-                    for (rid, _) in st.pending_ui.drain() {
-                        let _ = p.send(&json!({"type": "extension_ui_response", "id": rid, "cancelled": true})).await;
-                        em.event(EventBody::PermissionResolved {
-                            request_id: rid,
-                            option_id: "cancelled".into(),
-                            answers: vec![],
-                        });
+                    for out in handle_interrupt(&mut st, &em) {
+                        let _ = p.send(&out).await;
                     }
-                    st.clearing_queue = true;
-                    let clear = st.req(PendingCmd::ClearQueue, json!({"type": "clear_queue"}));
-                    let _ = p.send(&clear).await;
-                    let abort = st.req(PendingCmd::Abort, json!({"type": "abort"}));
-                    let _ = p.send(&abort).await;
                 }
                 Some(AdapterCmd::Kill) | None => {
                     killed = true;
@@ -535,11 +522,33 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     em.exited(msg);
 }
 
+fn handle_interrupt(st: &mut State, em: &Emitter) -> Vec<Value> {
+    let mut out = Vec::new();
+    st.queue.clear();
+    st.pending_steers.clear();
+    let deferred = st.deferred_turn_end.take();
+    st.turn_aborted = st.running;
+    cancel_pending_ui(st, em, &mut out);
+    st.clearing_queue = true;
+    out.push(st.req(PendingCmd::ClearQueue, json!({"type": "clear_queue"})));
+    out.push(st.req(PendingCmd::Abort, json!({"type": "abort"})));
+    if !st.running {
+        if let Some((_, model)) = deferred {
+            em.event(EventBody::TurnEnd {
+                stop_reason: Some("cancelled".into()),
+                model,
+            });
+        }
+    }
+    out
+}
+
 fn handle_send(st: &mut State, em: &Emitter, next: Prompt) -> Vec<Value> {
     let seq = st.next_send_seq();
     if st.running
         && !st.clearing_queue
         && st.pending_ui.is_empty()
+        && st.queue.is_empty()
         && !next.text.trim_start().starts_with('/')
     {
         let msg = rewrite_skill_prompt(&next.text, &st.skill_names);
@@ -620,14 +629,12 @@ fn settle_post_turn_steers(st: &mut State, em: &Emitter, out: &mut Vec<Value>) {
         return;
     }
     if !st.pending_steers.is_empty() {
-        st.deferred_turn_end = None;
         if let Some(clear) = recover_uninjected_steers(st) {
             out.push(clear);
         }
         return;
     }
-    if !st.queue.is_empty() {
-        st.deferred_turn_end = None;
+    if !st.queue.is_empty() || st.clearing_queue {
         return;
     }
     if let Some((stop_reason, model)) = st.deferred_turn_end.take() {
@@ -639,6 +646,7 @@ fn settle_post_turn_steers(st: &mut State, em: &Emitter, out: &mut Vec<Value>) {
 }
 
 fn start_prompt(st: &mut State, em: &Emitter, p: Prompt) -> Vec<Value> {
+    st.deferred_turn_end = None;
     if let Some(custom) = split_compact(&p.text) {
         let started = now_ms();
         st.compacting = Some(started);
@@ -932,13 +940,16 @@ fn handle_line(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec
                 } else if steer_in_flight {
                     st.deferred_turn_end = Some((stop_reason, model));
                 } else if !st.pending_steers.is_empty() {
+                    st.deferred_turn_end = Some((stop_reason, model));
                     if let Some(clear) = recover_uninjected_steers(st) {
                         out.push(clear);
                     }
                 } else if !st.queue.is_empty() {
-                    // Fallback steer prompts wait in `st.queue`: keep the turn open so `drain_queue`
-                    // starts them immediately without triggering premature Idle.
+                    // Fallback steer prompts wait in `st.queue`: hold TurnEnd until `drain_queue`
+                    // launches the next turn (or an Interrupt cancels the held turn cleanly).
+                    st.deferred_turn_end = Some((stop_reason, model));
                 } else {
+                    st.deferred_turn_end = None;
                     em.event(EventBody::TurnEnd {
                         stop_reason: Some(stop_reason),
                         model,
@@ -1093,8 +1104,16 @@ fn handle_response(
             settle_post_turn_steers(st, em, out);
         }
         PendingCmd::ClearQueue => {
-            st.clearing_queue = false;
-            if !st.running && st.queue.is_empty() && st.pending_steers.is_empty() {
+            st.clearing_queue = st
+                .pending
+                .values()
+                .any(|p| matches!(p, PendingCmd::ClearQueue));
+            if !st.clearing_queue
+                && !st.running
+                && st.queue.is_empty()
+                && st.pending_steers.is_empty()
+                && !st.pending.values().any(|p| matches!(p, PendingCmd::Steer))
+            {
                 if let Some((stop_reason, model)) = st.deferred_turn_end.take() {
                     em.event(EventBody::TurnEnd {
                         stop_reason: Some(stop_reason),
@@ -2125,5 +2144,973 @@ mod tests {
             &e.body,
             EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "cancelled"
         )));
+    }
+
+    struct PiChaosRng(u64);
+
+    impl PiChaosRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            debug_assert!(upper > 0);
+            (self.next_u64() % (upper as u64)) as usize
+        }
+
+        fn gen_bool(&mut self, num: u64, den: u64) -> bool {
+            (self.next_u64() % den) < num
+        }
+    }
+
+    struct PiChaosSim {
+        seed: u64,
+        hub: std::sync::Arc<crate::hub::Hub>,
+        em: Emitter,
+        _rx: mpsc::UnboundedReceiver<crate::adapters::AdapterCmd>,
+        spec: StartSpec,
+        st: State,
+        msg_seq: u64,
+        ui_seq: u64,
+        turn_started: bool,
+        turn_rejecting_steers: bool,
+        in_flight_prompts: std::collections::VecDeque<(String, String)>,
+        in_flight_steers: std::collections::VecDeque<(String, String)>,
+        in_flight_clears: std::collections::VecDeque<String>,
+        in_flight_aborts: std::collections::VecDeque<String>,
+        server_steering_queue: std::collections::VecDeque<String>,
+        open_ui_ids: Vec<String>,
+        committed: Vec<String>,
+        executed: Vec<String>,
+        settling_interrupt: bool,
+        // Coverage counters
+        prompts_ok: usize,
+        prompts_err: usize,
+        prompts_err_with_ui: usize,
+        steers_ok_running: usize,
+        steers_err_running: usize,
+        steers_err_idle: usize,
+        steers_consumed_queue_update: usize,
+        steers_recovered_clear_queue: usize,
+        interrupts_run: usize,
+        interrupts_with_ui: usize,
+        interrupts_during_deferred: usize,
+        interrupts_during_clear_queue: usize,
+        interrupts_during_prompt_rpc: usize,
+    }
+
+    impl PiChaosSim {
+        fn new(seed: u64) -> Self {
+            let (hub, em, _rx) = crate::hub::test_emitter();
+            let spec = test_spec();
+            let st = State {
+                perm: "default".into(),
+                ready: true,
+                ..Default::default()
+            };
+            Self {
+                seed,
+                hub,
+                em,
+                _rx,
+                spec,
+                st,
+                msg_seq: 0,
+                ui_seq: 0,
+                turn_started: false,
+                turn_rejecting_steers: false,
+                in_flight_prompts: std::collections::VecDeque::new(),
+                in_flight_steers: std::collections::VecDeque::new(),
+                in_flight_clears: std::collections::VecDeque::new(),
+                in_flight_aborts: std::collections::VecDeque::new(),
+                server_steering_queue: std::collections::VecDeque::new(),
+                open_ui_ids: Vec::new(),
+                committed: Vec::new(),
+                executed: Vec::new(),
+                settling_interrupt: false,
+                prompts_ok: 0,
+                prompts_err: 0,
+                prompts_err_with_ui: 0,
+                steers_ok_running: 0,
+                steers_err_running: 0,
+                steers_err_idle: 0,
+                steers_consumed_queue_update: 0,
+                steers_recovered_clear_queue: 0,
+                interrupts_run: 0,
+                interrupts_with_ui: 0,
+                interrupts_during_deferred: 0,
+                interrupts_during_clear_queue: 0,
+                interrupts_during_prompt_rpc: 0,
+            }
+        }
+
+        fn turn_end_count(&self) -> usize {
+            self.hub
+                .store
+                .events_since("s", 0, 10_000)
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::TurnEnd { .. }))
+                .count()
+        }
+
+        fn record_outgoing(&mut self, outs: &[Value]) {
+            for msg in outs {
+                match msg["type"].as_str() {
+                    Some("prompt") => {
+                        let id = msg["id"].as_str().expect("prompt id").to_string();
+                        let text = msg["message"].as_str().expect("prompt message").to_string();
+                        assert!(
+                            !self.settling_interrupt,
+                            "seed={}: ghost prompt {text:?} emitted while settling interrupt",
+                            self.seed
+                        );
+                        assert!(
+                            self.in_flight_prompts.is_empty() && !self.turn_started,
+                            "seed={}: overlapping prompt {text:?}",
+                            self.seed
+                        );
+                        self.turn_rejecting_steers = false;
+                        self.in_flight_prompts.push_back((id, text.clone()));
+                        self.executed.push(text);
+                    }
+                    Some("steer") => {
+                        let id = msg["id"].as_str().expect("steer id").to_string();
+                        let text = msg["message"].as_str().expect("steer message").to_string();
+                        self.in_flight_steers.push_back((id, text));
+                    }
+                    Some("clear_queue") => {
+                        let id = msg["id"].as_str().expect("clear_queue id").to_string();
+                        self.in_flight_clears.push_back(id);
+                    }
+                    Some("abort") => {
+                        let id = msg["id"].as_str().expect("abort id").to_string();
+                        self.in_flight_aborts.push_back(id);
+                    }
+                    Some("extension_ui_response") => {
+                        if let Some(uid) = msg["id"].as_str() {
+                            self.open_ui_ids.retain(|x| x != uid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn try_drain_queue(&mut self) {
+            if self.st.ready_to_prompt() && !self.st.queue.is_empty() {
+                let (_, next) = self.st.queue.remove(0);
+                self.em.status(SessionStatus::Running, None);
+                let outs = start_prompt(&mut self.st, &self.em, next);
+                self.record_outgoing(&outs);
+            }
+        }
+
+        fn check_invariants(&self) {
+            assert_eq!(
+                self.hub.info("s").unwrap().pending_permissions,
+                self.st.pending_ui.len() as u32,
+                "seed={}: hub pending_permissions out of sync with st.pending_ui",
+                self.seed
+            );
+            if !self.settling_interrupt {
+                assert!(
+                    self.executed.len() <= self.committed.len()
+                        && self.committed[..self.executed.len()] == self.executed[..],
+                    "seed={}: FIFO violation! executed={:?}, committed={:?}",
+                    self.seed,
+                    self.executed,
+                    self.committed
+                );
+            }
+        }
+
+        fn deliver(&mut self, v: Value, allow_aborted_turn_end: bool) {
+            let prev_ends = self.turn_end_count();
+            let outs = handle_line(&mut self.st, &self.spec, &v, &self.em);
+            let new_ends = self.turn_end_count();
+            assert!(
+                new_ends <= prev_ends + 1,
+                "seed={}: duplicate TurnEnd in single step ({prev_ends} -> {new_ends})",
+                self.seed
+            );
+            if new_ends > prev_ends && !allow_aborted_turn_end {
+                assert!(
+                    !self.st.running,
+                    "seed={}: TurnEnd emitted while st.running is true",
+                    self.seed
+                );
+                assert!(
+                    self.st.pending_steers.is_empty(),
+                    "seed={}: TurnEnd emitted with unresolved pending_steers",
+                    self.seed
+                );
+                assert!(
+                    !self.st.pending.values().any(|p| matches!(p, PendingCmd::Steer)),
+                    "seed={}: TurnEnd emitted while PendingCmd::Steer is still in flight",
+                    self.seed
+                );
+                assert!(
+                    self.st.deferred_turn_end.is_none(),
+                    "seed={}: deferred_turn_end leaked after TurnEnd",
+                    self.seed
+                );
+                assert!(
+                    self.st.pending_ui.is_empty(),
+                    "seed={}: pending_ui leaked after TurnEnd",
+                    self.seed
+                );
+                assert_eq!(self.hub.info("s").unwrap().pending_permissions, 0);
+            }
+            self.record_outgoing(&outs);
+            self.try_drain_queue();
+            self.check_invariants();
+        }
+
+        fn send_prompt(&mut self) {
+            self.msg_seq += 1;
+            let text = format!("pi-msg-{}", self.msg_seq);
+            self.committed.push(text.clone());
+            if self.st.pending_ui.is_empty() {
+                self.em.status(SessionStatus::Running, None);
+            }
+            let outs = handle_send(
+                &mut self.st,
+                &self.em,
+                Prompt {
+                    text,
+                    images: vec![],
+                },
+            );
+            self.record_outgoing(&outs);
+            self.try_drain_queue();
+            self.check_invariants();
+        }
+
+        fn open_ui(&mut self, rng: &mut PiChaosRng) {
+            if !self.st.running {
+                return;
+            }
+            self.ui_seq += 1;
+            let uid = format!("ui-{}", self.ui_seq);
+            let req = match rng.gen_range(3) {
+                0 => {
+                    let title = format!(
+                        "{PERM_TITLE_PREFIX}{}",
+                        json!({"toolCallId": format!("tc-{}", self.ui_seq), "toolName": "bash", "input": {"command": "echo hi"}})
+                    );
+                    json!({
+                        "type": "extension_ui_request",
+                        "id": &uid,
+                        "method": "confirm",
+                        "title": title,
+                        "message": "bash: echo hi"
+                    })
+                }
+                1 => json!({
+                    "type": "extension_ui_request",
+                    "id": &uid,
+                    "method": "select",
+                    "title": "Pick option",
+                    "options": ["A", "B"]
+                }),
+                _ => json!({
+                    "type": "extension_ui_request",
+                    "id": &uid,
+                    "method": "input",
+                    "title": "Enter value",
+                    "placeholder": "value"
+                }),
+            };
+            self.open_ui_ids.push(uid);
+            self.deliver(req, false);
+        }
+
+        fn resolve_one_ui(&mut self, rng: &mut PiChaosRng) {
+            if self.open_ui_ids.is_empty() {
+                return;
+            }
+            let idx = rng.gen_range(self.open_ui_ids.len());
+            let uid = self.open_ui_ids.remove(idx);
+            if let Some(kind) = self.st.pending_ui.remove(&uid) {
+                let option_id = match kind {
+                    PendingUiKind::Confirm { .. } => "allow_once".to_string(),
+                    PendingUiKind::Select | PendingUiKind::Input => "answer".to_string(),
+                };
+                let _resp = build_ui_response(&uid, &kind, &option_id, &[]);
+                self.em.event(EventBody::PermissionResolved {
+                    request_id: uid,
+                    option_id,
+                    answers: vec![],
+                });
+            }
+            self.check_invariants();
+        }
+
+        fn deliver_prompt_response(&mut self, rng: &mut PiChaosRng, allow_fail: bool) {
+            let Some((pid, _msg)) = self.in_flight_prompts.pop_front() else {
+                return;
+            };
+            let fail = allow_fail && rng.gen_bool(1, 3);
+            if !fail {
+                self.prompts_ok += 1;
+                self.turn_started = true;
+                self.deliver(
+                    json!({
+                        "id": pid,
+                        "type": "response",
+                        "command": "prompt",
+                        "success": true,
+                        "data": {"disposition": "started"}
+                    }),
+                    false,
+                );
+                return;
+            }
+
+            // Prompt !ok: verify all pending_ui are cancelled with PermissionResolved before TurnEnd(error),
+            // deferred_turn_end is cleared, and no stale turn state remains.
+            self.prompts_err += 1;
+            let mut ui_before: Vec<String> = self.st.pending_ui.keys().cloned().collect();
+            ui_before.sort();
+            if !ui_before.is_empty() {
+                self.prompts_err_with_ui += 1;
+            }
+            let cleared_steers: Vec<String> = self
+                .st
+                .pending_steers
+                .iter()
+                .map(|s| s.prompt.text.clone())
+                .collect();
+            for s in &cleared_steers {
+                if let Some(pos) = self.committed.iter().rposition(|c| c == s) {
+                    self.committed.remove(pos);
+                }
+            }
+            self.server_steering_queue.clear();
+            let prev_ev_len = self.hub.store.events_since("s", 0, 10_000).unwrap().len();
+
+            // Deliver Prompt !ok directly so we can assert pre-drain_queue state accurately.
+            let outs = handle_line(
+                &mut self.st,
+                &self.spec,
+                &json!({
+                    "id": pid,
+                    "type": "response",
+                    "command": "prompt",
+                    "success": false,
+                    "error": "provider rejected prompt"
+                }),
+                &self.em,
+            );
+
+            assert!(!self.st.running, "seed={}: st.running must be false after Prompt !ok", self.seed);
+            assert!(self.st.pending_ui.is_empty(), "seed={}: pending_ui must be empty after Prompt !ok", self.seed);
+            assert!(
+                self.st.pending_steers.is_empty(),
+                "seed={}: pending_steers must be empty after Prompt !ok",
+                self.seed
+            );
+            assert!(
+                self.st.deferred_turn_end.is_none(),
+                "seed={}: deferred_turn_end must be cleared after Prompt !ok",
+                self.seed
+            );
+            assert!(!self.st.turn_aborted, "seed={}: turn_aborted leaked after Prompt !ok", self.seed);
+            assert!(
+                self.st.last_turn_model.is_none(),
+                "seed={}: last_turn_model leaked after Prompt !ok",
+                self.seed
+            );
+            assert_eq!(
+                self.hub.info("s").unwrap().pending_permissions,
+                0,
+                "seed={}: pending_permissions must be 0 after Prompt !ok",
+                self.seed
+            );
+
+            let all_evs = self.hub.store.events_since("s", 0, 10_000).unwrap();
+            let new_evs = &all_evs[prev_ev_len..];
+            let turn_end_pos = new_evs
+                .iter()
+                .position(|e| matches!(&e.body, EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "error"))
+                .unwrap_or_else(|| panic!("seed={}: expected TurnEnd(error) on Prompt !ok", self.seed));
+            for uid in &ui_before {
+                assert!(
+                    outs.iter().any(|o| o["type"] == "extension_ui_response" && o["id"] == uid.as_str() && o["cancelled"] == true),
+                    "seed={}: missing cancelled extension_ui_response for {uid}",
+                    self.seed
+                );
+                let resolved_pos = new_evs
+                    .iter()
+                    .position(|e| matches!(&e.body, EventBody::PermissionResolved { request_id, option_id, .. } if request_id == uid && option_id == "cancelled"))
+                    .unwrap_or_else(|| panic!("seed={}: missing PermissionResolved for {uid}", self.seed));
+                assert!(
+                    resolved_pos < turn_end_pos,
+                    "seed={}: PermissionResolved for {uid} must precede TurnEnd(error)",
+                    self.seed
+                );
+            }
+
+            self.turn_started = false;
+            self.open_ui_ids.clear();
+            self.record_outgoing(&outs);
+            self.try_drain_queue();
+            self.check_invariants();
+        }
+
+        fn deliver_next_steer(&mut self, rng: &mut PiChaosRng) {
+            let Some((sid, msg)) = self.in_flight_steers.pop_front() else {
+                return;
+            };
+            let tracked = self.st.pending_steers.iter().any(|s| s.rpc_id == sid);
+            let running_now = self.st.running;
+            let force_reject = self.turn_rejecting_steers;
+
+            let mode = if force_reject {
+                0
+            } else if !running_now {
+                if rng.gen_bool(1, 2) { 0 } else { 1 }
+            } else {
+                match rng.gen_range(5) {
+                    0..=1 => 0, // transient !ok while running == true
+                    2..=3 => 1, // ok + disposition: queued
+                    _ if self.server_steering_queue.is_empty() && self.st.queue.is_empty() => 2, // ok + handled
+                    _ => 1,
+                }
+            };
+
+            match mode {
+                0 => {
+                    // Reject steer (!ok)
+                    self.turn_rejecting_steers = true;
+                    if tracked && !self.settling_interrupt && !self.st.turn_aborted {
+                        if running_now {
+                            self.steers_err_running += 1;
+                        } else {
+                            self.steers_err_idle += 1;
+                        }
+                    }
+                    let was_aborted = self.st.turn_aborted;
+                    let outs = handle_line(
+                        &mut self.st,
+                        &self.spec,
+                        &json!({
+                            "id": sid,
+                            "type": "response",
+                            "command": "steer",
+                            "success": false,
+                            "error": "not streaming"
+                        }),
+                        &self.em,
+                    );
+                    if tracked && !self.settling_interrupt && !was_aborted {
+                        assert!(
+                            self.st.queue.iter().any(|(_, p)| p.text == msg),
+                            "seed={}: rejected steer {msg:?} (running={running_now}) must be re-queued, never dropped",
+                            self.seed
+                        );
+                    }
+                    self.record_outgoing(&outs);
+                    self.try_drain_queue();
+                    self.check_invariants();
+                }
+                1 => {
+                    // Accepted into Pi steering queue (disposition: queued)
+                    if tracked && !self.settling_interrupt {
+                        if running_now {
+                            self.steers_ok_running += 1;
+                            self.server_steering_queue.push_back(msg);
+                        } else {
+                            self.steers_recovered_clear_queue += 1;
+                        }
+                    }
+                    self.deliver(
+                        json!({
+                            "id": sid,
+                            "type": "response",
+                            "command": "steer",
+                            "success": true,
+                            "data": {"disposition": "queued"}
+                        }),
+                        false,
+                    );
+                }
+                _ => {
+                    // Handled synchronously (disposition: handled)
+                    if tracked && !self.settling_interrupt {
+                        self.steers_ok_running += 1;
+                        self.executed.push(msg);
+                    }
+                    self.deliver(
+                        json!({
+                            "id": sid,
+                            "type": "response",
+                            "command": "steer",
+                            "success": true,
+                            "data": {"disposition": "handled"}
+                        }),
+                        false,
+                    );
+                }
+            }
+        }
+
+        fn deliver_queue_update_consume(&mut self) {
+            if !self.turn_started || !self.st.running || self.server_steering_queue.is_empty() {
+                return;
+            }
+            let acked = self.st.pending_steers.iter().filter(|s| s.acked).count();
+            if acked == 0 {
+                return;
+            }
+            let consumed = self.server_steering_queue.pop_front().unwrap();
+            self.steers_consumed_queue_update += 1;
+            self.executed.push(consumed);
+            let remaining: Vec<String> = self.server_steering_queue.iter().cloned().collect();
+            self.deliver(
+                json!({
+                    "type": "queue_update",
+                    "steering": remaining,
+                    "followUp": []
+                }),
+                false,
+            );
+        }
+
+        fn deliver_agent_settled(&mut self, aborted: bool) {
+            if !self.turn_started || !self.in_flight_prompts.is_empty() {
+                return;
+            }
+            let uninjected_acked = !aborted
+                && !self.st.pending_steers.is_empty()
+                && !self.st.pending.values().any(|p| matches!(p, PendingCmd::Steer));
+            if uninjected_acked {
+                self.steers_recovered_clear_queue += self.st.pending_steers.len();
+            }
+            self.turn_started = false;
+            self.open_ui_ids.clear();
+            self.deliver(
+                json!({"type": "agent_settled", "aborted": aborted}),
+                aborted,
+            );
+        }
+
+        fn deliver_clear_queue(&mut self) {
+            let Some(cid) = self.in_flight_clears.pop_front() else {
+                return;
+            };
+            self.server_steering_queue.clear();
+            self.deliver(
+                json!({
+                    "id": cid,
+                    "type": "response",
+                    "command": "clear_queue",
+                    "success": true,
+                    "data": {"steering": [], "followUp": []}
+                }),
+                false,
+            );
+        }
+
+        fn deliver_abort(&mut self) {
+            let Some(aid) = self.in_flight_aborts.pop_front() else {
+                return;
+            };
+            self.open_ui_ids.clear();
+            self.deliver(
+                json!({
+                    "id": aid,
+                    "type": "response",
+                    "command": "abort",
+                    "success": true,
+                    "data": {}
+                }),
+                true,
+            );
+        }
+
+        fn trigger_interrupt_and_settle(&mut self, rng: &mut PiChaosRng) {
+            self.interrupts_run += 1;
+            if !self.st.pending_ui.is_empty() {
+                self.interrupts_with_ui += 1;
+            }
+            if self.st.deferred_turn_end.is_some() {
+                self.interrupts_during_deferred += 1;
+            }
+            if self.st.clearing_queue {
+                self.interrupts_during_clear_queue += 1;
+            }
+            if !self.in_flight_prompts.is_empty() {
+                self.interrupts_during_prompt_rpc += 1;
+            }
+
+            let mut ui_before: Vec<String> = self.st.pending_ui.keys().cloned().collect();
+            ui_before.sort();
+            let expect_turn_end = self.st.running || self.st.deferred_turn_end.is_some();
+            let prev_ends = self.turn_end_count();
+            let prev_ev_len = self.hub.store.events_since("s", 0, 10_000).unwrap().len();
+            self.settling_interrupt = true;
+
+            let outs = handle_interrupt(&mut self.st, &self.em);
+            let all_evs = self.hub.store.events_since("s", 0, 10_000).unwrap();
+            let new_evs = &all_evs[prev_ev_len..];
+            for uid in &ui_before {
+                assert!(
+                    outs.iter().any(|o| o["type"] == "extension_ui_response" && o["id"] == uid.as_str() && o["cancelled"] == true),
+                    "seed={}: Interrupt must send cancelled extension_ui_response for {uid}",
+                    self.seed
+                );
+                assert!(
+                    new_evs.iter().any(|e| matches!(&e.body, EventBody::PermissionResolved { request_id, option_id, .. } if request_id == uid && option_id == "cancelled")),
+                    "seed={}: Interrupt must emit PermissionResolved(cancelled) for {uid}",
+                    self.seed
+                );
+            }
+            self.record_outgoing(&outs);
+            self.open_ui_ids.clear();
+            self.server_steering_queue.clear();
+
+            assert!(self.st.queue.is_empty(), "seed={}: queue must clear on interrupt", self.seed);
+            assert!(
+                self.st.pending_steers.is_empty(),
+                "seed={}: pending_steers must clear on interrupt",
+                self.seed
+            );
+            assert!(
+                self.st.pending_ui.is_empty(),
+                "seed={}: pending_ui must clear on interrupt",
+                self.seed
+            );
+            assert!(
+                self.st.deferred_turn_end.is_none(),
+                "seed={}: deferred_turn_end must clear on interrupt",
+                self.seed
+            );
+            assert_eq!(self.hub.info("s").unwrap().pending_permissions, 0);
+
+            // Settle any in-flight Prompt RPC first (FIFO stdin command order in Pi).
+            while !self.in_flight_prompts.is_empty() {
+                let (pid, _) = self.in_flight_prompts.pop_front().unwrap();
+                if rng.gen_bool(1, 3) {
+                    self.deliver(
+                        json!({
+                            "id": pid,
+                            "type": "response",
+                            "command": "prompt",
+                            "success": false,
+                            "error": "aborted"
+                        }),
+                        true,
+                    );
+                    self.turn_started = false;
+                } else {
+                    self.turn_started = true;
+                    self.deliver(
+                        json!({
+                            "id": pid,
+                            "type": "response",
+                            "command": "prompt",
+                            "success": true,
+                            "data": {"disposition": "started"}
+                        }),
+                        true,
+                    );
+                }
+            }
+
+            // Interleave late steers, clear_queue, abort, and agent_settled(aborted: true) randomly.
+            for _ in 0..128 {
+                let has_steer = !self.in_flight_steers.is_empty();
+                let has_clear = !self.in_flight_clears.is_empty();
+                let has_abort = !self.in_flight_aborts.is_empty();
+                let need_settled = self.turn_started;
+                if !has_steer && !has_clear && !has_abort && !need_settled {
+                    break;
+                }
+                match rng.gen_range(4) {
+                    0 if has_steer => self.deliver_next_steer(rng),
+                    1 if has_clear => self.deliver_clear_queue(),
+                    2 if has_abort => self.deliver_abort(),
+                    _ if need_settled => self.deliver_agent_settled(true),
+                    _ => {
+                        if has_steer {
+                            self.deliver_next_steer(rng);
+                        } else if has_clear {
+                            self.deliver_clear_queue();
+                        } else if has_abort {
+                            self.deliver_abort();
+                        } else if need_settled {
+                            self.deliver_agent_settled(true);
+                        }
+                    }
+                }
+            }
+
+            assert!(!self.st.running, "seed={}: st.running leaked after interrupt settle", self.seed);
+            assert!(self.st.queue.is_empty(), "seed={}: queue leaked after interrupt settle", self.seed);
+            assert!(
+                self.st.pending_steers.is_empty(),
+                "seed={}: pending_steers leaked after interrupt settle",
+                self.seed
+            );
+            assert!(
+                self.st.pending_ui.is_empty(),
+                "seed={}: pending_ui leaked after interrupt settle",
+                self.seed
+            );
+            assert!(
+                !self.st.clearing_queue,
+                "seed={}: clearing_queue stuck true after interrupt settle",
+                self.seed
+            );
+            assert!(
+                self.st.deferred_turn_end.is_none(),
+                "seed={}: deferred_turn_end leaked after interrupt settle",
+                self.seed
+            );
+            assert!(
+                !self.st.turn_aborted,
+                "seed={}: turn_aborted leaked after interrupt settle",
+                self.seed
+            );
+            assert_eq!(self.hub.info("s").unwrap().pending_permissions, 0);
+            assert_eq!(
+                self.turn_end_count(),
+                prev_ends + usize::from(expect_turn_end),
+                "seed={}: unexpected TurnEnd count after interrupt settle (expect_turn_end={expect_turn_end})",
+                self.seed
+            );
+
+            self.settling_interrupt = false;
+            self.turn_rejecting_steers = false;
+            self.committed.clear();
+            self.executed.clear();
+        }
+
+        fn drain_to_quiescence(&mut self, rng: &mut PiChaosRng) {
+            for _ in 0..256 {
+                if !self.st.running
+                    && !self.turn_started
+                    && self.in_flight_prompts.is_empty()
+                    && self.in_flight_steers.is_empty()
+                    && self.in_flight_clears.is_empty()
+                    && self.in_flight_aborts.is_empty()
+                    && self.st.queue.is_empty()
+                    && self.st.pending_steers.is_empty()
+                    && self.st.pending_ui.is_empty()
+                {
+                    break;
+                }
+                if !self.open_ui_ids.is_empty() && rng.gen_bool(1, 2) {
+                    self.resolve_one_ui(rng);
+                    continue;
+                }
+                if !self.in_flight_prompts.is_empty() {
+                    self.deliver_prompt_response(rng, false);
+                    continue;
+                }
+                if !self.in_flight_clears.is_empty() {
+                    self.deliver_clear_queue();
+                    continue;
+                }
+                if !self.in_flight_aborts.is_empty() {
+                    self.deliver_abort();
+                    continue;
+                }
+                if !self.in_flight_steers.is_empty() && (!self.turn_started || rng.gen_bool(1, 2)) {
+                    self.deliver_next_steer(rng);
+                    continue;
+                }
+                if self.turn_started {
+                    if !self.server_steering_queue.is_empty() && rng.gen_bool(1, 2) {
+                        self.deliver_queue_update_consume();
+                    } else {
+                        self.deliver_agent_settled(false);
+                    }
+                    continue;
+                }
+                panic!(
+                    "seed={}: Pi quiescence stall! running={} queue={} pending_steers={} clearing={} ui={}",
+                    self.seed,
+                    self.st.running,
+                    self.st.queue.len(),
+                    self.st.pending_steers.len(),
+                    self.st.clearing_queue,
+                    self.st.pending_ui.len()
+                );
+            }
+
+            assert!(!self.st.running, "seed={}: running still true at quiescence", self.seed);
+            assert!(self.st.queue.is_empty(), "seed={}: queue non-empty at quiescence", self.seed);
+            assert!(
+                self.st.pending_steers.is_empty(),
+                "seed={}: pending_steers non-empty at quiescence",
+                self.seed
+            );
+            assert!(
+                self.st.pending_ui.is_empty(),
+                "seed={}: pending_ui non-empty at quiescence",
+                self.seed
+            );
+            assert!(!self.st.clearing_queue, "seed={}: clearing_queue stuck", self.seed);
+            assert!(
+                self.st.deferred_turn_end.is_none(),
+                "seed={}: deferred_turn_end stuck",
+                self.seed
+            );
+            assert_eq!(self.hub.info("s").unwrap().pending_permissions, 0);
+            assert_eq!(
+                self.executed, self.committed,
+                "seed={}: committed prompts did not execute in strict FIFO order without drops",
+                self.seed
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chaos_pi_steer_prompt_error_fifo_64_seeds() {
+        let mut total_prompts_ok = 0usize;
+        let mut total_prompts_err = 0usize;
+        let mut total_prompts_err_with_ui = 0usize;
+        let mut total_steers_ok_running = 0usize;
+        let mut total_steers_err_running = 0usize;
+        let mut total_steers_err_idle = 0usize;
+        let mut total_consumed = 0usize;
+        let mut total_recovered = 0usize;
+
+        for seed in 0..64u64 {
+            let mut rng = PiChaosRng::new(seed ^ 0x5110_0001_5EED_F1F0);
+            let mut sim = PiChaosSim::new(seed);
+
+            for _ in 0..40 {
+                if sim.turn_started
+                    && !sim.server_steering_queue.is_empty()
+                    && rng.gen_bool(2, 3)
+                {
+                    sim.deliver_queue_update_consume();
+                    continue;
+                }
+                match rng.gen_range(12) {
+                    0..=3 => sim.send_prompt(),
+                    4..=5 => sim.deliver_prompt_response(&mut rng, true),
+                    6..=7 => sim.deliver_next_steer(&mut rng),
+                    8 => sim.deliver_queue_update_consume(),
+                    9 => sim.open_ui(&mut rng),
+                    10 => {
+                        if !sim.open_ui_ids.is_empty() && rng.gen_bool(1, 2) {
+                            sim.resolve_one_ui(&mut rng);
+                        } else {
+                            sim.deliver_agent_settled(false);
+                        }
+                    }
+                    _ => {
+                        if !sim.in_flight_clears.is_empty() {
+                            sim.deliver_clear_queue();
+                        } else {
+                            sim.deliver_agent_settled(false);
+                        }
+                    }
+                }
+            }
+            sim.drain_to_quiescence(&mut rng);
+
+            total_prompts_ok += sim.prompts_ok;
+            total_prompts_err += sim.prompts_err;
+            total_prompts_err_with_ui += sim.prompts_err_with_ui;
+            total_steers_ok_running += sim.steers_ok_running;
+            total_steers_err_running += sim.steers_err_running;
+            total_steers_err_idle += sim.steers_err_idle;
+            total_consumed += sim.steers_consumed_queue_update;
+            total_recovered += sim.steers_recovered_clear_queue;
+        }
+
+        assert!(total_prompts_ok > 0, "expected Prompt ok responses");
+        assert!(total_prompts_err > 0, "expected Prompt !ok responses");
+        assert!(
+            total_prompts_err_with_ui > 0,
+            "expected Prompt !ok while pending_ui was non-empty"
+        );
+        assert!(total_steers_ok_running > 0, "expected Steer ok while running");
+        assert!(
+            total_steers_err_running > 0,
+            "expected transient Steer !ok while running == true"
+        );
+        assert!(
+            total_steers_err_idle > 0,
+            "expected post-agent_settled Steer !ok while running == false"
+        );
+        assert!(
+            total_consumed >= 10,
+            "expected robust queue_update steer consumption coverage, got {total_consumed}"
+        );
+        assert!(
+            total_recovered > 0,
+            "expected uninjected steer recovery via clear_queue"
+        );
+    }
+
+    #[tokio::test]
+    async fn chaos_pi_interrupt_commutativity_64_seeds() {
+        let mut total_interrupts = 0usize;
+        let mut total_with_ui = 0usize;
+        let mut total_during_deferred = 0usize;
+        let mut total_during_clear_queue = 0usize;
+        let mut total_during_prompt_rpc = 0usize;
+
+        for seed in 0..64u64 {
+            let mut rng = PiChaosRng::new(seed ^ 0x5110_0002_147E_A807);
+            let mut sim = PiChaosSim::new(seed);
+
+            for _ in 0..38 {
+                if (sim.st.deferred_turn_end.is_some() || sim.st.clearing_queue)
+                    && rng.gen_bool(1, 2)
+                {
+                    sim.trigger_interrupt_and_settle(&mut rng);
+                    continue;
+                }
+                match rng.gen_range(12) {
+                    0..=2 => sim.send_prompt(),
+                    3 => sim.deliver_prompt_response(&mut rng, true),
+                    4..=5 => sim.deliver_next_steer(&mut rng),
+                    6 => sim.deliver_queue_update_consume(),
+                    7 => sim.open_ui(&mut rng),
+                    8 => sim.resolve_one_ui(&mut rng),
+                    9 => sim.deliver_agent_settled(false),
+                    10 => sim.deliver_clear_queue(),
+                    _ => sim.trigger_interrupt_and_settle(&mut rng),
+                }
+            }
+            sim.drain_to_quiescence(&mut rng);
+
+            total_interrupts += sim.interrupts_run;
+            total_with_ui += sim.interrupts_with_ui;
+            total_during_deferred += sim.interrupts_during_deferred;
+            total_during_clear_queue += sim.interrupts_during_clear_queue;
+            total_during_prompt_rpc += sim.interrupts_during_prompt_rpc;
+        }
+
+        assert!(total_interrupts >= 60, "expected interrupts to be exercised, got {total_interrupts}");
+        assert!(total_with_ui > 0, "expected interrupts with active pending_ui");
+        assert!(
+            total_during_deferred > 0,
+            "expected interrupts while deferred_turn_end was held"
+        );
+        assert!(
+            total_during_clear_queue > 0,
+            "expected interrupts while clear_queue steer recovery was in flight"
+        );
+        assert!(
+            total_during_prompt_rpc > 0,
+            "expected interrupts while PendingCmd::Prompt was still in flight"
+        );
     }
 }

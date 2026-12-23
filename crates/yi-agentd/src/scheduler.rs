@@ -3379,4 +3379,951 @@ mod tests {
         assert_eq!(after4.next_run_at, resched4.next_run_at);
         assert_eq!(after4.run_count, 0);
     }
+
+    /// Deterministic zero-dependency PRNG (`SplitMix64`) for seeded scheduler chaos tests.
+    struct ChaosRng(u64);
+
+    impl ChaosRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn next_usize(&mut self, bound: usize) -> usize {
+            debug_assert!(bound > 0);
+            (self.next_u64() % (bound as u64)) as usize
+        }
+
+        fn next_bool(&mut self) -> bool {
+            (self.next_u64() & 1) == 1
+        }
+    }
+
+    #[derive(Clone)]
+    enum InFlightEdit {
+        None,
+        MetadataOnly,
+        TimingChanged(SessionSchedule),
+        Disabled(SessionSchedule),
+        Deleted,
+    }
+
+    #[tokio::test]
+    async fn chaos_scheduler_in_flight_mutation_invariants() {
+        const SEEDS: u64 = 64;
+        const STEPS: usize = 45;
+        const CRON_POOL: [&str; 4] = ["*/5 * * * *", "*/7 * * * *", "*/11 * * * *", "0 * * * *"];
+
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(crate::accounts::test_manager(
+            tmp.path().join("base"),
+            tmp.path().join("home"),
+        ));
+        let mut base_settings = yi_proto::DaemonSettings {
+            session_auto_rename: Some(false),
+            ..Default::default()
+        };
+        base_settings.memory.enabled = false;
+        crate::hub::test_stub_agent_binaries(&mut base_settings);
+
+        let mut meta_once_hits = 0usize;
+        let mut meta_cron_hits = 0usize;
+        let mut meta_max_runs_disable_hits = 0usize;
+        let mut meta_expiry_disable_hits = 0usize;
+        let mut meta_cb_trip_hits = 0usize;
+        let mut timing_preserved_hits = 0usize;
+        let mut disabled_preserved_hits = 0usize;
+        let mut deleted_no_orphan_hits = 0usize;
+        let mut reclaim_blocked_hits = 0usize;
+
+        for seed in 0..SEEDS {
+            let mut rng = ChaosRng::new(0x6b6b_0000_0000_0000u64 ^ seed);
+            let hub = Hub::with_accounts(
+                crate::store::Store::open_memory().unwrap(),
+                base_settings.clone(),
+                accounts.clone(),
+            );
+            crate::hub::test_hold_launches(&hub);
+
+            let mut clock = 1_766_480_000_000i64 + (seed as i64) * 3_600_000;
+            hub.schedules.set_test_clock(Some(clock));
+            let _rx = seed_main_session(
+                &hub,
+                "s-chaos",
+                yi_proto::SessionStatus::Idle,
+                SessionMode::Structured,
+                Some("bypass"),
+            );
+
+            // 1) Cron with small max_runs (1..=3)
+            let s_max = hub
+                .schedules
+                .create(
+                    &hub,
+                    CreateScheduleInput {
+                        session_id: "s-chaos".into(),
+                        name: Some("Cron MaxRuns".into()),
+                        prompt: "Check max runs".into(),
+                        cron: Some("*/5 * * * *".into()),
+                        delay_seconds: None,
+                        run_at: None,
+                        overlap_policy: Some(ScheduleOverlapPolicy::Skip),
+                        max_runs: Some(1 + (rng.next_usize(3) as u32)),
+                        expires_at: None,
+                        enabled: Some(true),
+                        created_by: "user".into(),
+                    },
+                )
+                .unwrap()
+                .schedule;
+
+            // 2) Cron with tight expires_at (expires immediately after first run)
+            let exp_first_due = parse_cron("*/5 * * * *").unwrap().next_ms(clock).unwrap();
+            let s_exp = hub
+                .schedules
+                .create(
+                    &hub,
+                    CreateScheduleInput {
+                        session_id: "s-chaos".into(),
+                        name: Some("Cron Expiring".into()),
+                        prompt: "Check expiry".into(),
+                        cron: Some("*/5 * * * *".into()),
+                        delay_seconds: None,
+                        run_at: None,
+                        overlap_policy: Some(ScheduleOverlapPolicy::Queue),
+                        max_runs: None,
+                        expires_at: Some(json!(exp_first_due + 60_000)),
+                        enabled: Some(true),
+                        created_by: "user".into(),
+                    },
+                )
+                .unwrap()
+                .schedule;
+
+            // 3) Unlimited Cron (circuit-breaker + timing-change target)
+            let s_cron = hub
+                .schedules
+                .create(
+                    &hub,
+                    CreateScheduleInput {
+                        session_id: "s-chaos".into(),
+                        name: Some("Cron General".into()),
+                        prompt: "General check".into(),
+                        cron: Some("*/7 * * * *".into()),
+                        delay_seconds: None,
+                        run_at: None,
+                        overlap_policy: Some(ScheduleOverlapPolicy::Skip),
+                        max_runs: None,
+                        expires_at: None,
+                        enabled: Some(true),
+                        created_by: "user".into(),
+                    },
+                )
+                .unwrap()
+                .schedule;
+
+            // 4) One-shot schedule
+            let s_once = hub
+                .schedules
+                .create(
+                    &hub,
+                    CreateScheduleInput {
+                        session_id: "s-chaos".into(),
+                        name: Some("Once General".into()),
+                        prompt: "One-shot check".into(),
+                        cron: None,
+                        delay_seconds: Some(60),
+                        run_at: None,
+                        overlap_policy: Some(ScheduleOverlapPolicy::Queue),
+                        max_runs: None,
+                        expires_at: None,
+                        enabled: Some(true),
+                        created_by: "user".into(),
+                    },
+                )
+                .unwrap()
+                .schedule;
+
+            // Designate one circuit-breaker target per seed (alternating Cron & Once across seeds)
+            // so metadata-only in-flight edits consistently encounter 5-error circuit breaking.
+            let cb_target_id = if seed % 2 == 0 {
+                s_cron.id.clone()
+            } else {
+                s_once.id.clone()
+            };
+            let _ = (&s_max.id, &s_exp.id);
+
+            for step in 0..STEPS {
+                let all = hub.schedules.list(&hub, Some("s-chaos")).unwrap();
+                let enabled_now: Vec<SessionSchedule> =
+                    all.iter().filter(|s| s.enabled).cloned().collect();
+
+                // Keep the schedule pool populated so all 45 steps exercise rich concurrent mutations.
+                if enabled_now.len() < 2 {
+                    let disabled: Vec<SessionSchedule> =
+                        all.iter().filter(|s| !s.enabled).cloned().collect();
+                    if !disabled.is_empty()
+                        && (all.len() >= MAX_SCHEDULES_PER_SESSION || rng.next_bool())
+                    {
+                        let pick = &disabled[rng.next_usize(disabled.len())];
+                        let revive_input = match pick.kind {
+                            SessionScheduleKind::Once => UpdateScheduleInput {
+                                id: pick.id.clone(),
+                                delay_seconds: Some(60 + (rng.next_usize(180) as i64)),
+                                expires_at: Some(None),
+                                enabled: Some(true),
+                                ..Default::default()
+                            },
+                            SessionScheduleKind::Cron => UpdateScheduleInput {
+                                id: pick.id.clone(),
+                                expires_at: Some(None),
+                                enabled: Some(true),
+                                ..Default::default()
+                            },
+                        };
+                        let _ = hub.schedules.update(&hub, revive_input).unwrap();
+                    } else if all.len() < MAX_SCHEDULES_PER_SESSION {
+                        let create_in = match rng.next_usize(3) {
+                            0 => {
+                                let due = parse_cron("*/5 * * * *").unwrap().next_ms(clock).unwrap();
+                                CreateScheduleInput {
+                                    session_id: "s-chaos".into(),
+                                    name: Some(format!("Fresh Exp {step}")),
+                                    prompt: format!("Expire check {step}"),
+                                    cron: Some("*/5 * * * *".into()),
+                                    delay_seconds: None,
+                                    run_at: None,
+                                    overlap_policy: Some(ScheduleOverlapPolicy::Skip),
+                                    max_runs: None,
+                                    expires_at: Some(json!(due + 60_000)),
+                                    enabled: Some(true),
+                                    created_by: "user".into(),
+                                }
+                            }
+                            1 => CreateScheduleInput {
+                                session_id: "s-chaos".into(),
+                                name: Some(format!("Fresh Max {step}")),
+                                prompt: format!("Max check {step}"),
+                                cron: Some(CRON_POOL[rng.next_usize(CRON_POOL.len())].into()),
+                                delay_seconds: None,
+                                run_at: None,
+                                overlap_policy: Some(ScheduleOverlapPolicy::Queue),
+                                max_runs: Some(1 + (rng.next_usize(3) as u32)),
+                                expires_at: None,
+                                enabled: Some(true),
+                                created_by: "user".into(),
+                            },
+                            _ => CreateScheduleInput {
+                                session_id: "s-chaos".into(),
+                                name: Some(format!("Fresh Once {step}")),
+                                prompt: format!("Once check {step}"),
+                                cron: None,
+                                delay_seconds: Some(45 + (rng.next_usize(120) as i64)),
+                                run_at: None,
+                                overlap_policy: Some(ScheduleOverlapPolicy::Queue),
+                                max_runs: None,
+                                expires_at: None,
+                                enabled: Some(true),
+                                created_by: "user".into(),
+                            },
+                        };
+                        let _ = hub.schedules.create(&hub, create_in).unwrap();
+                    }
+                }
+
+                let refreshed = hub.schedules.list(&hub, Some("s-chaos")).unwrap();
+                let soonest = refreshed
+                    .iter()
+                    .filter(|s| s.enabled)
+                    .filter_map(|s| s.next_run_at)
+                    .min()
+                    .expect("at least one enabled schedule with next_run_at");
+
+                // Advance clock to due slot + tiny jitter (strictly within misfire grace).
+                clock = soonest.max(clock) + (rng.next_u64() % 1_500) as i64;
+                hub.schedules.set_test_clock(Some(clock));
+
+                let (claimed, _) = hub.schedules.claim_due(&hub);
+                assert!(
+                    !claimed.is_empty(),
+                    "seed={seed} step={step}: soonest due schedule must be claimed at clock={clock}"
+                );
+
+                // Concurrent `claim_due()` while items are still in-flight MUST NOT double-claim them.
+                let claimed_ids: HashSet<String> =
+                    claimed.iter().map(|c| c.schedule.id.clone()).collect();
+                let (reclaim, _) = hub.schedules.claim_due(&hub);
+                assert!(
+                    reclaim
+                        .iter()
+                        .all(|c| !claimed_ids.contains(&c.schedule.id)),
+                    "seed={seed} step={step}: in-flight schedule was double-claimed"
+                );
+                reclaim_blocked_hits += 1;
+                drop(reclaim);
+
+                // Advance clock to simulate delivery duration while in-flight.
+                clock += 500 + (rng.next_u64() % 1_000) as i64;
+                hub.schedules.set_test_clock(Some(clock));
+
+                for item in claimed {
+                    let id = item.schedule.id.clone();
+                    let cur = hub.schedules.get(&hub, &id).unwrap();
+                    let is_cb_focus = id == cb_target_id && step < 18;
+
+                    let edit = if is_cb_focus {
+                        // Force metadata-only in-flight edits during the circuit-breaker streak.
+                        let next_policy = if cur.overlap_policy == ScheduleOverlapPolicy::Skip {
+                            ScheduleOverlapPolicy::Queue
+                        } else {
+                            ScheduleOverlapPolicy::Skip
+                        };
+                        let _ = hub
+                            .schedules
+                            .update(
+                                &hub,
+                                UpdateScheduleInput {
+                                    id: id.clone(),
+                                    name: Some(format!("CB Meta {seed}-{step}")),
+                                    prompt: Some(format!("CB prompt {seed}-{step}")),
+                                    overlap_policy: Some(next_policy),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                        InFlightEdit::MetadataOnly
+                    } else {
+                        match rng.next_usize(10) {
+                            0..=1 => InFlightEdit::None,
+                            2..=5 => {
+                                // Metadata-only in-flight edit (`name`, `prompt`, `overlap_policy`,
+                                // and optionally tightening `max_runs` to `run_count + 1` on Cron).
+                                let next_policy =
+                                    if cur.overlap_policy == ScheduleOverlapPolicy::Skip {
+                                        ScheduleOverlapPolicy::Queue
+                                    } else {
+                                        ScheduleOverlapPolicy::Skip
+                                    };
+                                let tighten_max_runs = if cur.kind == SessionScheduleKind::Cron
+                                    && cur.max_runs.is_none()
+                                    && rng.next_usize(5) == 0
+                                {
+                                    Some(Some(cur.run_count + 1))
+                                } else {
+                                    None
+                                };
+                                let _ = hub
+                                    .schedules
+                                    .update(
+                                        &hub,
+                                        UpdateScheduleInput {
+                                            id: id.clone(),
+                                            name: Some(format!("Meta {seed}-{step}")),
+                                            prompt: Some(format!("Updated prompt {seed}-{step}")),
+                                            overlap_policy: Some(next_policy),
+                                            max_runs: tighten_max_runs,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .unwrap();
+                                InFlightEdit::MetadataOnly
+                            }
+                            6..=7 => {
+                                // Timing/trigger mutation in-flight (different cron, rescheduled once, or kind conversion)
+                                let upd_input = match (cur.kind, rng.next_usize(3)) {
+                                    (SessionScheduleKind::Cron, 0 | 1) => {
+                                        let cur_expr = cur.cron_expr.as_deref().unwrap_or("");
+                                        let new_expr = CRON_POOL
+                                            .iter()
+                                            .copied()
+                                            .find(|&e| e != cur_expr)
+                                            .unwrap();
+                                        UpdateScheduleInput {
+                                            id: id.clone(),
+                                            cron: Some(new_expr.into()),
+                                            expires_at: Some(None),
+                                            ..Default::default()
+                                        }
+                                    }
+                                    (SessionScheduleKind::Cron, _) => UpdateScheduleInput {
+                                        id: id.clone(),
+                                        delay_seconds: Some(180 + (rng.next_usize(300) as i64)),
+                                        expires_at: Some(None),
+                                        ..Default::default()
+                                    },
+                                    (SessionScheduleKind::Once, 0) => UpdateScheduleInput {
+                                        id: id.clone(),
+                                        delay_seconds: Some(180 + (rng.next_usize(300) as i64)),
+                                        expires_at: Some(None),
+                                        ..Default::default()
+                                    },
+                                    (SessionScheduleKind::Once, 1) => UpdateScheduleInput {
+                                        id: id.clone(),
+                                        run_at: Some(json!(clock + 240_000 + (rng.next_u64() % 120_000) as i64)),
+                                        expires_at: Some(None),
+                                        ..Default::default()
+                                    },
+                                    (SessionScheduleKind::Once, _) => UpdateScheduleInput {
+                                        id: id.clone(),
+                                        cron: Some(CRON_POOL[rng.next_usize(CRON_POOL.len())].into()),
+                                        expires_at: Some(None),
+                                        ..Default::default()
+                                    },
+                                };
+                                let snap = hub.schedules.update(&hub, upd_input).unwrap();
+                                InFlightEdit::TimingChanged(snap)
+                            }
+                            8 => {
+                                // Disable in-flight
+                                let snap = hub
+                                    .schedules
+                                    .update(
+                                        &hub,
+                                        UpdateScheduleInput {
+                                            id: id.clone(),
+                                            enabled: Some(false),
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .unwrap();
+                                InFlightEdit::Disabled(snap)
+                            }
+                            _ => {
+                                // Delete in-flight
+                                let _ = hub.schedules.delete(&hub, &id).unwrap();
+                                InFlightEdit::Deleted
+                            }
+                        }
+                    };
+
+                    let pre_finish = hub.schedules.get(&hub, &id).ok();
+                    let outcome = if is_cb_focus {
+                        ScheduledDeliverOutcome::Failed(format!("cb-err-{seed}-{step}"))
+                    } else {
+                        match rng.next_usize(6) {
+                            0 | 1 => ScheduledDeliverOutcome::Sent,
+                            2 => ScheduledDeliverOutcome::Queued,
+                            3 | 4 => ScheduledDeliverOutcome::Failed(format!("err-{seed}-{step}")),
+                            _ => {
+                                if rng.next_bool() {
+                                    ScheduledDeliverOutcome::Skipped("rate_limited".into())
+                                } else {
+                                    ScheduledDeliverOutcome::Skipped("session_busy".into())
+                                }
+                            }
+                        }
+                    };
+
+                    clock += 200;
+                    hub.schedules.set_test_clock(Some(clock));
+                    let run = hub.schedules.finish_dispatch(&hub, item, outcome.clone());
+
+                    match edit {
+                        InFlightEdit::Deleted => {
+                            assert!(
+                                hub.schedules.get(&hub, &id).is_err(),
+                                "seed={seed} step={step}: finish_dispatch resurrected deleted schedule {id}"
+                            );
+                            assert!(
+                                hub.store.list_session_schedule_runs(&id, 50).unwrap().is_empty(),
+                                "seed={seed} step={step}: finish_dispatch leaked orphan run row for deleted {id}"
+                            );
+                            deleted_no_orphan_hits += 1;
+                        }
+                        InFlightEdit::Disabled(snap) => {
+                            let after = hub.schedules.get(&hub, &id).unwrap();
+                            assert!(
+                                !after.enabled,
+                                "seed={seed} step={step}: stale dispatch re-enabled disabled schedule {id}"
+                            );
+                            assert_eq!(after.paused_reason, snap.paused_reason);
+                            assert_eq!(after.next_run_at, None);
+                            assert_eq!(after.run_count, snap.run_count);
+                            assert_eq!(after.consecutive_errors, snap.consecutive_errors);
+                            assert_eq!(after.name, snap.name);
+                            disabled_preserved_hits += 1;
+                        }
+                        InFlightEdit::TimingChanged(snap) => {
+                            let after = hub.schedules.get(&hub, &id).unwrap();
+                            assert_eq!(
+                                after.enabled, snap.enabled,
+                                "seed={seed} step={step}: stale dispatch clobbered enabled after timing edit"
+                            );
+                            assert_eq!(
+                                after.kind, snap.kind,
+                                "seed={seed} step={step}: stale dispatch clobbered kind after timing edit"
+                            );
+                            assert_eq!(
+                                after.cron_expr, snap.cron_expr,
+                                "seed={seed} step={step}: stale dispatch clobbered cron_expr"
+                            );
+                            assert_eq!(
+                                after.next_run_at, snap.next_run_at,
+                                "seed={seed} step={step}: stale dispatch clobbered next_run_at"
+                            );
+                            assert_eq!(after.max_runs, snap.max_runs);
+                            assert_eq!(after.run_count, snap.run_count);
+                            assert_eq!(after.consecutive_errors, snap.consecutive_errors);
+                            assert_eq!(after.name, snap.name);
+                            assert_eq!(after.prompt, snap.prompt);
+                            timing_preserved_hits += 1;
+                        }
+                        InFlightEdit::None | InFlightEdit::MetadataOnly => {
+                            let pre = pre_finish.expect("schedule must exist before finish");
+                            let after = hub.schedules.get(&hub, &id).unwrap();
+                            let is_meta = matches!(edit, InFlightEdit::MetadataOnly);
+                            if is_meta {
+                                match pre.kind {
+                                    SessionScheduleKind::Once => meta_once_hits += 1,
+                                    SessionScheduleKind::Cron => meta_cron_hits += 1,
+                                }
+                            }
+
+                            // Metadata edits must be preserved verbatim.
+                            assert_eq!(after.name, pre.name);
+                            assert_eq!(after.prompt, pre.prompt);
+                            assert_eq!(after.overlap_policy, pre.overlap_policy);
+
+                            // Run accounting must NEVER be skipped on metadata-only in-flight edits.
+                            assert_eq!(
+                                after.last_run_at,
+                                Some(clock),
+                                "seed={seed} step={step}: last_run_at skipped for {id}"
+                            );
+                            assert_eq!(
+                                after.last_status.as_deref(),
+                                Some(run.status.as_str()),
+                                "seed={seed} step={step}: last_status skipped for {id}"
+                            );
+
+                            match &outcome {
+                                ScheduledDeliverOutcome::Sent
+                                | ScheduledDeliverOutcome::Queued => {
+                                    assert_eq!(
+                                        after.run_count,
+                                        pre.run_count + 1,
+                                        "seed={seed} step={step}: run_count skipped for {id}"
+                                    );
+                                    assert_eq!(after.consecutive_errors, 0);
+                                    assert!(after.last_error.is_none());
+                                    match pre.kind {
+                                        SessionScheduleKind::Once => {
+                                            assert!(!after.enabled);
+                                            assert_eq!(
+                                                after.paused_reason.as_deref(),
+                                                Some("completed")
+                                            );
+                                            assert!(after.next_run_at.is_none());
+                                        }
+                                        SessionScheduleKind::Cron => {
+                                            if pre
+                                                .max_runs
+                                                .is_some_and(|mr| pre.run_count + 1 >= mr)
+                                            {
+                                                assert!(
+                                                    !after.enabled,
+                                                    "seed={seed} step={step}: max_runs disable skipped for {id}"
+                                                );
+                                                assert_eq!(
+                                                    after.paused_reason.as_deref(),
+                                                    Some("completed")
+                                                );
+                                                assert!(after.next_run_at.is_none());
+                                                if is_meta {
+                                                    meta_max_runs_disable_hits += 1;
+                                                }
+                                            } else if pre.next_run_at.is_none() {
+                                                assert!(
+                                                    !after.enabled,
+                                                    "seed={seed} step={step}: expiry/terminal disable skipped for {id}"
+                                                );
+                                                assert!(after.next_run_at.is_none());
+                                                if pre.expires_at.is_some() {
+                                                    assert_eq!(
+                                                        after.paused_reason.as_deref(),
+                                                        Some("expired")
+                                                    );
+                                                    if is_meta {
+                                                        meta_expiry_disable_hits += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                ScheduledDeliverOutcome::Failed(err_msg) => {
+                                    assert_eq!(after.run_count, pre.run_count);
+                                    assert_eq!(
+                                        after.consecutive_errors,
+                                        pre.consecutive_errors + 1,
+                                        "seed={seed} step={step}: consecutive_errors skipped for {id}"
+                                    );
+                                    assert_eq!(
+                                        after.last_error.as_deref(),
+                                        Some(err_msg.as_str())
+                                    );
+                                    if pre.consecutive_errors + 1 >= MAX_CONSECUTIVE_ERRORS {
+                                        assert!(
+                                            !after.enabled,
+                                            "seed={seed} step={step}: 5-error circuit breaker skipped for {id}"
+                                        );
+                                        assert_eq!(
+                                            after.paused_reason.as_deref(),
+                                            Some("consecutive_errors")
+                                        );
+                                        assert!(after.next_run_at.is_none());
+                                        if is_meta {
+                                            meta_cb_trip_hits += 1;
+                                        }
+                                    } else if pre.kind == SessionScheduleKind::Cron
+                                        && pre.next_run_at.is_none()
+                                    {
+                                        assert!(!after.enabled);
+                                        assert!(after.next_run_at.is_none());
+                                        if pre.expires_at.is_some() {
+                                            assert_eq!(
+                                                after.paused_reason.as_deref(),
+                                                Some("expired")
+                                            );
+                                            if is_meta {
+                                                meta_expiry_disable_hits += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                ScheduledDeliverOutcome::Skipped(reason) => {
+                                    assert_eq!(after.run_count, pre.run_count);
+                                    assert_eq!(after.consecutive_errors, pre.consecutive_errors);
+                                    assert!(after.last_error.is_none());
+                                    if pre.kind == SessionScheduleKind::Once
+                                        && !matches!(
+                                            reason.as_str(),
+                                            "rate_limited" | "busy_transition"
+                                        )
+                                    {
+                                        assert!(!after.enabled);
+                                        assert_eq!(after.paused_reason.as_deref(), Some("skipped"));
+                                        assert!(after.next_run_at.is_none());
+                                    } else if pre.kind == SessionScheduleKind::Cron
+                                        && pre.next_run_at.is_none()
+                                    {
+                                        assert!(!after.enabled);
+                                        assert!(after.next_run_at.is_none());
+                                        if pre.expires_at.is_some() {
+                                            assert_eq!(
+                                                after.paused_reason.as_deref(),
+                                                Some("expired")
+                                            );
+                                            if is_meta {
+                                                meta_expiry_disable_hits += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Global post-step invariant sweep across all schedules in the session.
+                assert!(
+                    hub.schedules.in_flight.lock().unwrap().is_empty(),
+                    "seed={seed} step={step}: in_flight set leaked after finish_dispatch"
+                );
+                let after_all = hub.schedules.list(&hub, Some("s-chaos")).unwrap();
+                let mut enabled_count = 0u32;
+                for s in &after_all {
+                    if s.enabled {
+                        enabled_count += 1;
+                    }
+                    if let Some(mr) = s.max_runs {
+                        assert!(
+                            s.run_count <= mr,
+                            "seed={seed} step={step}: schedule {} run_count {} exceeded max_runs {}",
+                            s.id,
+                            s.run_count,
+                            mr
+                        );
+                        if s.run_count >= mr {
+                            assert!(
+                                !s.enabled,
+                                "seed={seed} step={step}: schedule {} reached max_runs {} but stayed enabled",
+                                s.id, mr
+                            );
+                        }
+                    }
+                    if s.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                        assert!(
+                            !s.enabled,
+                            "seed={seed} step={step}: schedule {} hit {} errors but stayed enabled",
+                            s.id, s.consecutive_errors
+                        );
+                    }
+                }
+                assert_eq!(
+                    hub.info("s-chaos").unwrap().active_schedule_count,
+                    enabled_count,
+                    "seed={seed} step={step}: active_schedule_count diverged from SQLite"
+                );
+            }
+        }
+
+        // Verify the chaos suite actually covered every required state transition.
+        assert!(meta_once_hits > 0, "must hit metadata-only in-flight edits on Once");
+        assert!(meta_cron_hits > 0, "must hit metadata-only in-flight edits on Cron");
+        assert!(
+            meta_max_runs_disable_hits > 0,
+            "must hit max_runs disable after metadata-only in-flight edit"
+        );
+        assert!(
+            meta_expiry_disable_hits > 0,
+            "must hit expires_at disable after metadata-only in-flight edit"
+        );
+        assert!(
+            meta_cb_trip_hits > 0,
+            "must hit 5-error circuit breaker trip after metadata-only in-flight edit"
+        );
+        assert!(
+            timing_preserved_hits > 0,
+            "must hit timing-change preservation against stale dispatch"
+        );
+        assert!(
+            disabled_preserved_hits > 0,
+            "must hit disabled-schedule preservation against stale dispatch"
+        );
+        assert!(
+            deleted_no_orphan_hits > 0,
+            "must hit in-flight delete with zero orphan run rows"
+        );
+        assert!(reclaim_blocked_hits > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chaos_scheduler_concurrent_threads_in_flight_races() {
+        const SEEDS: u64 = 24;
+        const ROUNDS: usize = 16;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(crate::accounts::test_manager(
+            tmp.path().join("base"),
+            tmp.path().join("home"),
+        ));
+        let mut base_settings = yi_proto::DaemonSettings {
+            session_auto_rename: Some(false),
+            ..Default::default()
+        };
+        base_settings.memory.enabled = false;
+        crate::hub::test_stub_agent_binaries(&mut base_settings);
+
+        for seed in 0..SEEDS {
+            let mut rng = ChaosRng::new(0x7c7c_0000_0000_0000u64 ^ seed);
+            let hub = Hub::with_accounts(
+                crate::store::Store::open_memory().unwrap(),
+                base_settings.clone(),
+                accounts.clone(),
+            );
+            crate::hub::test_hold_launches(&hub);
+
+            let mut clock = 1_766_480_000_000i64 + (seed as i64) * 3_600_000;
+            hub.schedules.set_test_clock(Some(clock));
+            let _rx = seed_main_session(
+                &hub,
+                "s-conc",
+                yi_proto::SessionStatus::Idle,
+                SessionMode::Structured,
+                Some("bypass"),
+            );
+
+            let sched = hub
+                .schedules
+                .create(
+                    &hub,
+                    CreateScheduleInput {
+                        session_id: "s-conc".into(),
+                        name: Some("Concurrent Target".into()),
+                        prompt: "Check".into(),
+                        cron: if seed % 2 == 0 {
+                            Some("*/5 * * * *".into())
+                        } else {
+                            None
+                        },
+                        delay_seconds: if seed % 2 == 0 { None } else { Some(60) },
+                        run_at: None,
+                        overlap_policy: Some(ScheduleOverlapPolicy::Skip),
+                        max_runs: if seed % 2 == 0 { Some(3) } else { None },
+                        expires_at: None,
+                        enabled: Some(true),
+                        created_by: "user".into(),
+                    },
+                )
+                .unwrap()
+                .schedule;
+
+            for round in 0..ROUNDS {
+                let cur = hub.schedules.get(&hub, &sched.id).unwrap();
+                if !cur.enabled {
+                    let revive = match cur.kind {
+                        SessionScheduleKind::Once => UpdateScheduleInput {
+                            id: sched.id.clone(),
+                            delay_seconds: Some(60),
+                            enabled: Some(true),
+                            ..Default::default()
+                        },
+                        SessionScheduleKind::Cron => UpdateScheduleInput {
+                            id: sched.id.clone(),
+                            enabled: Some(true),
+                            ..Default::default()
+                        },
+                    };
+                    let _ = hub.schedules.update(&hub, revive).unwrap();
+                }
+
+                let cur = hub.schedules.get(&hub, &sched.id).unwrap();
+                let due = cur.next_run_at.expect("enabled schedule must have next_run_at");
+                clock = due.max(clock) + 500;
+                hub.schedules.set_test_clock(Some(clock));
+
+                let (claimed, _) = hub.schedules.claim_due(&hub);
+                assert_eq!(claimed.len(), 1, "seed={seed} round={round}: expected 1 claim");
+                let item = claimed.into_iter().next().unwrap();
+
+                clock += 500;
+                hub.schedules.set_test_clock(Some(clock));
+
+                let outcome = match rng.next_usize(3) {
+                    0 => ScheduledDeliverOutcome::Sent,
+                    1 => ScheduledDeliverOutcome::Queued,
+                    _ => ScheduledDeliverOutcome::Failed(format!("conc-err-{round}")),
+                };
+
+                let race_kind = rng.next_usize(4);
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let (h1, b1) = (hub.clone(), barrier.clone());
+                let (h2, b2) = (hub.clone(), barrier);
+                let sid_target = sched.id.clone();
+
+                let t_finish = tokio::task::spawn_blocking(move || {
+                    b1.wait();
+                    h1.schedules.finish_dispatch(&h1, item, outcome)
+                });
+                let t_race = tokio::task::spawn_blocking(move || {
+                    b2.wait();
+                    match race_kind {
+                        0 => {
+                            // Race finish_dispatch against metadata-only update
+                            let _ = h2
+                                .schedules
+                                .update(
+                                    &h2,
+                                    UpdateScheduleInput {
+                                        id: sid_target,
+                                        name: Some(format!("Conc Meta {seed}-{round}")),
+                                        ..Default::default()
+                                    },
+                                )
+                                .unwrap();
+                            0usize
+                        }
+                        1 => {
+                            // Race finish_dispatch against disable
+                            let _ = h2
+                                .schedules
+                                .update(
+                                    &h2,
+                                    UpdateScheduleInput {
+                                        id: sid_target,
+                                        enabled: Some(false),
+                                        ..Default::default()
+                                    },
+                                )
+                                .unwrap();
+                            0usize
+                        }
+                        2 => {
+                            // Race finish_dispatch against timing update
+                            let _ = h2
+                                .schedules
+                                .update(
+                                    &h2,
+                                    UpdateScheduleInput {
+                                        id: sid_target,
+                                        delay_seconds: Some(300),
+                                        ..Default::default()
+                                    },
+                                )
+                                .unwrap();
+                            0usize
+                        }
+                        _ => {
+                            // Race finish_dispatch against concurrent claim_due (must never double-claim)
+                            let (c2, _) = h2.schedules.claim_due(&h2);
+                            c2.len()
+                        }
+                    }
+                });
+
+                let (r_fin, r_race) = tokio::join!(t_finish, t_race);
+                let _ = r_fin.unwrap();
+                let double_claimed = r_race.unwrap();
+                assert_eq!(
+                    double_claimed, 0,
+                    "seed={seed} round={round}: concurrent claim_due double-claimed in-flight schedule"
+                );
+                assert!(
+                    hub.schedules.in_flight.lock().unwrap().is_empty(),
+                    "seed={seed} round={round}: in_flight leaked after concurrent finish"
+                );
+
+                let after = hub.schedules.get(&hub, &sched.id).unwrap();
+                if race_kind == 0 {
+                    assert_eq!(
+                        after.name,
+                        format!("Conc Meta {seed}-{round}"),
+                        "seed={seed} round={round}: finish_dispatch clobbered concurrent metadata name update"
+                    );
+                }
+                if race_kind == 1 {
+                    assert!(
+                        !after.enabled,
+                        "seed={seed} round={round}: finish_dispatch re-enabled concurrently disabled schedule"
+                    );
+                }
+                if race_kind == 2 {
+                    assert_eq!(
+                        after.kind,
+                        SessionScheduleKind::Once,
+                        "seed={seed} round={round}: finish_dispatch clobbered concurrent timing update to Once"
+                    );
+                }
+                if let Some(mr) = after.max_runs {
+                    assert!(
+                        after.run_count <= mr,
+                        "seed={seed} round={round}: run_count {} exceeded max_runs {}",
+                        after.run_count,
+                        mr
+                    );
+                    if after.run_count >= mr {
+                        assert!(!after.enabled);
+                    }
+                }
+                if after.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                    assert!(!after.enabled);
+                }
+                hub.schedules.sync_session_state(&hub, "s-conc");
+                let expected_active = if after.enabled { 1 } else { 0 };
+                assert_eq!(
+                    hub.info("s-conc").unwrap().active_schedule_count,
+                    expected_active,
+                    "seed={seed} round={round}: active_schedule_count mismatch after sync"
+                );
+            }
+        }
+    }
 }

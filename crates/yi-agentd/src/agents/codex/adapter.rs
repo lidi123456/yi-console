@@ -305,25 +305,8 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
             }
             cmd = rx.recv() => match cmd {
                 Some(AdapterCmd::Send(prompt)) => {
-                    em.status(SessionStatus::Running, None);
-                    if ready_for_turn(&st) {
-                        let m = start_turn(&mut st, &prompt);
+                    for m in handle_send(&mut st, &em, prompt) {
                         let _ = p.send(&m).await;
-                    } else if let (Some(tid), Some(turn)) = (st.thread_id.clone(), st.turn_id.clone().filter(|t| !t.is_empty() && !is_slash_command(&prompt.text))) {
-                        // Turn in progress: use turn/steer to insert the message into the current turn
-                        let m = st.req(Pending::Steer, "turn/steer", json!({"threadId":tid,"expectedTurnId":turn,
-                            "input":input_items(&st, &prompt)}));
-                        st.steers.insert(st.next_id, prompt);
-                        let _ = p.send(&m).await;
-                    } else {
-                        let needs_thread = st.thread_id.is_none()
-                            && !st.pending.values().any(|k| matches!(k, Pending::Init | Pending::ExtraRoots | Pending::Thread))
-                            && st.thread_params.is_object();
-                        st.queue.push(prompt);
-                        if needs_thread {
-                            let m = st.req(Pending::Thread, "thread/start", st.thread_params.clone());
-                            let _ = p.send(&m).await;
-                        }
                     }
                 }
                 Some(AdapterCmd::SetModel(model)) => {
@@ -372,6 +355,42 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     }
     let msg = p.finish(killed).await;
     em.exited(msg);
+}
+
+fn handle_send(st: &mut State, em: &Emitter, prompt: Prompt) -> Vec<Value> {
+    em.status(SessionStatus::Running, None);
+    if ready_for_turn(st) {
+        return vec![start_turn(st, &prompt)];
+    }
+    if st.queue.is_empty() && st.failed_steers.is_empty() {
+        if let (Some(tid), Some(turn)) = (
+            st.thread_id.clone(),
+            st.turn_id
+                .clone()
+                .filter(|t| !t.is_empty() && !is_slash_command(&prompt.text)),
+        ) {
+            // Turn in progress with no earlier queued or failed prompts waiting: steer mid-turn.
+            let input = input_items(st, &prompt);
+            let m = st.req(
+                Pending::Steer,
+                "turn/steer",
+                json!({"threadId": tid, "expectedTurnId": turn, "input": input}),
+            );
+            st.steers.insert(st.next_id, prompt);
+            return vec![m];
+        }
+    }
+    let needs_thread = st.thread_id.is_none()
+        && !st
+            .pending
+            .values()
+            .any(|k| matches!(k, Pending::Init | Pending::ExtraRoots | Pending::Thread))
+        && st.thread_params.is_object();
+    st.queue.push(prompt);
+    if needs_thread {
+        return vec![st.req(Pending::Thread, "thread/start", st.thread_params.clone())];
+    }
+    vec![]
 }
 
 fn flush_pending_interrupt(st: &mut State, out: &mut Vec<Value>) {
@@ -1095,6 +1114,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
             if kind == Pending::Turn {
                 if is_usage_limit(&err["data"]) || crate::adapters::is_usage_limit_text(&msg) {
                     em.event(crate::adapters::limit_hit(limit_reset(&st.rate_limits), None));
+                    st.queue.clear();
                 }
                 st.turn_id = None;
                 st.manual_compact = false;
@@ -3864,5 +3884,786 @@ mod tests {
             &e.body,
             EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "failed"
         )));
+    }
+
+    struct CodexChaosRng(u64);
+
+    impl CodexChaosRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            debug_assert!(upper > 0);
+            (self.next_u64() % (upper as u64)) as usize
+        }
+
+        fn gen_bool(&mut self, num: u64, den: u64) -> bool {
+            (self.next_u64() % den) < num
+        }
+    }
+
+    struct CodexChaosTurn {
+        rpc_id: u64,
+        turn_id: String,
+        rpc_replied: bool,
+        started_sent: bool,
+        interrupt_sent: bool,
+    }
+
+    struct CodexChaosSteer {
+        rpc_id: u64,
+        expected_turn_id: String,
+        prompt_text: String,
+    }
+
+    struct CodexChaosSim {
+        seed: u64,
+        hub: std::sync::Arc<crate::hub::Hub>,
+        em: Emitter,
+        _rx: mpsc::UnboundedReceiver<crate::adapters::AdapterCmd>,
+        spec: StartSpec,
+        st: State,
+        turn_seq: u64,
+        msg_seq: u64,
+        approval_seq: u64,
+        active_turn: Option<CodexChaosTurn>,
+        in_flight_steers: std::collections::VecDeque<CodexChaosSteer>,
+        rejected_turns: HashSet<String>,
+        open_approvals: Vec<String>,
+        committed: Vec<String>,
+        executed: Vec<String>,
+        settling_abort: bool,
+        // Coverage counters
+        steers_sent: usize,
+        steers_accepted_pre_end: usize,
+        steers_rejected_pre_end: usize,
+        steers_accepted_post_end: usize,
+        steers_rejected_post_end: usize,
+        approvals_opened: usize,
+        interrupts_run: usize,
+        interrupts_during_turn_start: usize,
+        interrupts_during_deferred_end: usize,
+        rate_limits_hit: usize,
+    }
+
+    impl CodexChaosSim {
+        fn new(seed: u64) -> Self {
+            let (hub, em, _rx) = crate::hub::test_emitter();
+            let spec = spec();
+            let st = State {
+                thread_id: Some("main".into()),
+                skills_loaded: true,
+                // Past reset timestamp keeps RateLimit handling deterministic with zero external probes.
+                rate_limits: json!({"primary": {"usedPercent": 100, "resetsAt": 1}}),
+                ..Default::default()
+            };
+            Self {
+                seed,
+                hub,
+                em,
+                _rx,
+                spec,
+                st,
+                turn_seq: 0,
+                msg_seq: 0,
+                approval_seq: 0,
+                active_turn: None,
+                in_flight_steers: std::collections::VecDeque::new(),
+                rejected_turns: HashSet::new(),
+                open_approvals: Vec::new(),
+                committed: Vec::new(),
+                executed: Vec::new(),
+                settling_abort: false,
+                steers_sent: 0,
+                steers_accepted_pre_end: 0,
+                steers_rejected_pre_end: 0,
+                steers_accepted_post_end: 0,
+                steers_rejected_post_end: 0,
+                approvals_opened: 0,
+                interrupts_run: 0,
+                interrupts_during_turn_start: 0,
+                interrupts_during_deferred_end: 0,
+                rate_limits_hit: 0,
+            }
+        }
+
+        fn turn_end_count(&self) -> usize {
+            self.hub
+                .store
+                .events_since("s", 0, 10_000)
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::TurnEnd { .. }))
+                .count()
+        }
+
+        fn record_outgoing(&mut self, outs: Vec<Value>) {
+            for msg in outs {
+                match msg["method"].as_str() {
+                    Some("turn/start") => {
+                        let rpc_id = msg["id"].as_u64().expect("turn/start id");
+                        let text = msg["params"]["input"][0]["text"]
+                            .as_str()
+                            .expect("turn/start input text")
+                            .to_string();
+                        assert!(
+                            !self.settling_abort,
+                            "seed={}: ghost turn/start emitted for {text:?} after abort/interrupt",
+                            self.seed
+                        );
+                        assert!(
+                            self.active_turn.is_none(),
+                            "seed={}: overlapping turn/start for {text:?}",
+                            self.seed
+                        );
+                        self.turn_seq += 1;
+                        self.active_turn = Some(CodexChaosTurn {
+                            rpc_id,
+                            turn_id: format!("t{}", self.turn_seq),
+                            rpc_replied: false,
+                            started_sent: false,
+                            interrupt_sent: false,
+                        });
+                        self.executed.push(text);
+                    }
+                    Some("turn/steer") => {
+                        let rpc_id = msg["id"].as_u64().expect("turn/steer id");
+                        let expected_turn_id = msg["params"]["expectedTurnId"]
+                            .as_str()
+                            .expect("expectedTurnId")
+                            .to_string();
+                        let prompt_text = msg["params"]["input"][0]["text"]
+                            .as_str()
+                            .expect("steer input text")
+                            .to_string();
+                        self.steers_sent += 1;
+                        self.in_flight_steers.push_back(CodexChaosSteer {
+                            rpc_id,
+                            expected_turn_id,
+                            prompt_text,
+                        });
+                    }
+                    Some("turn/interrupt") => {
+                        if let Some(t) = self.active_turn.as_mut() {
+                            if msg["params"]["turnId"].as_str() == Some(t.turn_id.as_str()) {
+                                assert!(
+                                    !t.interrupt_sent,
+                                    "seed={}: duplicate turn/interrupt for {}",
+                                    self.seed,
+                                    t.turn_id
+                                );
+                                t.interrupt_sent = true;
+                            }
+                        }
+                    }
+                    None if !msg["id"].is_null() => {
+                        let rid = msg["id"].to_string();
+                        self.open_approvals.retain(|x| x != &rid);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn check_invariants(&self) {
+            assert_eq!(
+                self.hub.info("s").unwrap().pending_permissions,
+                self.st.approvals.len() as u32,
+                "seed={}: hub pending_permissions out of sync with st.approvals",
+                self.seed
+            );
+            if !self.settling_abort {
+                assert!(
+                    self.executed.len() <= self.committed.len()
+                        && self.committed[..self.executed.len()] == self.executed[..],
+                    "seed={}: FIFO violation! executed={:?}, committed={:?}",
+                    self.seed,
+                    self.executed,
+                    self.committed
+                );
+            }
+        }
+
+        fn deliver(&mut self, v: Value, allow_aborted_turn_end: bool) {
+            let prev_ends = self.turn_end_count();
+            let outs = handle(&mut self.st, &self.spec, &v, &self.em);
+            self.record_outgoing(outs);
+            if ready_for_turn(&self.st) && !self.st.queue.is_empty() {
+                let prompt = self.st.queue.remove(0);
+                let m = start_turn(&mut self.st, &prompt);
+                self.record_outgoing(vec![m]);
+            }
+            let new_ends = self.turn_end_count();
+            assert!(
+                new_ends <= prev_ends + 1,
+                "seed={}: duplicate TurnEnd emitted in one step ({prev_ends} -> {new_ends})",
+                self.seed
+            );
+            if new_ends > prev_ends && !allow_aborted_turn_end {
+                assert!(
+                    self.st.steers.is_empty(),
+                    "seed={}: TurnEnd emitted while in-flight steers remain: {:?}",
+                    self.seed,
+                    self.st.steers.keys().collect::<Vec<_>>()
+                );
+                assert!(
+                    self.st.turn_id.is_none(),
+                    "seed={}: TurnEnd emitted with active turn_id {:?}",
+                    self.seed,
+                    self.st.turn_id
+                );
+                assert!(
+                    self.st.deferred_turn_end.is_none(),
+                    "seed={}: deferred_turn_end leaked after TurnEnd",
+                    self.seed
+                );
+            }
+            self.check_invariants();
+        }
+
+        fn send_prompt(&mut self) {
+            self.msg_seq += 1;
+            let text = format!("msg-{}", self.msg_seq);
+            self.committed.push(text.clone());
+            let outs = handle_send(
+                &mut self.st,
+                &self.em,
+                Prompt {
+                    text,
+                    images: vec![],
+                },
+            );
+            self.record_outgoing(outs);
+            self.check_invariants();
+        }
+
+        fn deliver_turn_rpc_ok(&mut self) {
+            let Some((rpc_id, turn_id)) = self
+                .active_turn
+                .as_mut()
+                .filter(|t| !t.rpc_replied)
+                .map(|t| {
+                    t.rpc_replied = true;
+                    (t.rpc_id, t.turn_id.clone())
+                })
+            else {
+                return;
+            };
+            self.deliver(
+                json!({"id": rpc_id, "result": {"turn": {"id": turn_id}}}),
+                false,
+            );
+        }
+
+        fn deliver_turn_started(&mut self) {
+            let Some(turn_id) = self
+                .active_turn
+                .as_mut()
+                .filter(|t| !t.started_sent)
+                .map(|t| {
+                    t.started_sent = true;
+                    t.turn_id.clone()
+                })
+            else {
+                return;
+            };
+            self.deliver(
+                note("turn/started", "main", json!({"turn": {"id": turn_id}})),
+                false,
+            );
+        }
+
+        fn deliver_turn_completed_ok(&mut self) {
+            let ready = self
+                .active_turn
+                .as_ref()
+                .is_some_and(|t| t.rpc_replied && t.started_sent);
+            if !ready {
+                return;
+            }
+            let turn = self.active_turn.take().unwrap();
+            self.open_approvals.clear();
+            self.deliver(
+                note(
+                    "turn/completed",
+                    "main",
+                    json!({"turn": {"id": turn.turn_id, "status": "completed"}}),
+                ),
+                false,
+            );
+        }
+
+        fn deliver_next_steer(&mut self, rng: &mut CodexChaosRng) {
+            let Some(steer) = self.in_flight_steers.pop_front() else {
+                return;
+            };
+            let tracked = self.st.steers.contains_key(&steer.rpc_id);
+            let turn_still_open = self.st.turn_id.is_some();
+            let already_rejected_turn = self.rejected_turns.contains(&steer.expected_turn_id);
+            let accept = !already_rejected_turn && rng.gen_bool(1, 2);
+
+            if accept {
+                if tracked && !self.settling_abort {
+                    if turn_still_open {
+                        self.steers_accepted_pre_end += 1;
+                    } else {
+                        self.steers_accepted_post_end += 1;
+                    }
+                    self.executed.push(steer.prompt_text.clone());
+                }
+                self.deliver(json!({"id": steer.rpc_id, "result": {}}), false);
+            } else {
+                self.rejected_turns.insert(steer.expected_turn_id.clone());
+                if tracked && !self.settling_abort {
+                    if turn_still_open {
+                        self.steers_rejected_pre_end += 1;
+                    } else {
+                        self.steers_rejected_post_end += 1;
+                    }
+                }
+                self.deliver(
+                    json!({
+                        "id": steer.rpc_id,
+                        "error": {"code": -32000, "message": "turn steer rejected"}
+                    }),
+                    false,
+                );
+            }
+        }
+
+        fn open_approval(&mut self, rng: &mut CodexChaosRng) {
+            if matches!(self.st.turn_id.as_deref(), None | Some("")) {
+                return;
+            }
+            self.approval_seq += 1;
+            let id_num = 10_000 + self.approval_seq;
+            let rid = id_num.to_string();
+            let req = match rng.gen_range(3) {
+                0 => json!({
+                    "id": id_num,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": "main", "command": format!("echo {id_num}")}
+                }),
+                1 => json!({
+                    "id": id_num,
+                    "method": "item/fileChange/requestApproval",
+                    "params": {"threadId": "main", "reason": "patch"}
+                }),
+                _ => json!({
+                    "id": id_num,
+                    "method": "item/tool/requestUserInput",
+                    "params": {
+                        "threadId": "main",
+                        "questions": [{"id": "q1", "question": "Proceed?", "options": [{"label": "Yes"}]}]
+                    }
+                }),
+            };
+            self.approvals_opened += 1;
+            self.open_approvals.push(rid);
+            self.deliver(req, false);
+        }
+
+        fn resolve_one_approval(&mut self, rng: &mut CodexChaosRng) {
+            if self.open_approvals.is_empty() {
+                return;
+            }
+            let idx = rng.gen_range(self.open_approvals.len());
+            let rid = self.open_approvals.remove(idx);
+            if rng.gen_bool(1, 2) {
+                // User answers via AdapterCmd::Permission path
+                if let Some(a) = self.st.approvals.remove(&rid) {
+                    let option_id = if a.method == "item/tool/requestUserInput" {
+                        QUESTION_ANSWER.to_string()
+                    } else {
+                        "accept".to_string()
+                    };
+                    self.em.event(EventBody::PermissionResolved {
+                        request_id: rid,
+                        option_id,
+                        answers: vec![],
+                    });
+                }
+                self.check_invariants();
+            } else {
+                // Server resolves via notification
+                let rpc_id: Value = rid
+                    .parse::<u64>()
+                    .map(|n| json!(n))
+                    .unwrap_or_else(|_| json!(rid));
+                self.deliver(
+                    note("serverRequest/resolved", "main", json!({"requestId": rpc_id})),
+                    false,
+                );
+            }
+        }
+
+        fn trigger_interrupt_and_settle(&mut self, rng: &mut CodexChaosRng) {
+            self.interrupts_run += 1;
+            if self.st.turn_id.as_deref() == Some("") {
+                self.interrupts_during_turn_start += 1;
+            }
+            if self.st.deferred_turn_end.is_some() {
+                self.interrupts_during_deferred_end += 1;
+            }
+
+            let expect_turn_end =
+                self.st.turn_id.is_some() || self.st.deferred_turn_end.is_some();
+            let prev_ends = self.turn_end_count();
+            self.settling_abort = true;
+
+            let outs = handle_interrupt(&mut self.st, &self.em);
+            self.record_outgoing(outs);
+            assert!(self.st.queue.is_empty(), "seed={}: queue must clear on interrupt", self.seed);
+            assert!(self.st.steers.is_empty(), "seed={}: steers must clear on interrupt", self.seed);
+            assert!(
+                self.st.failed_steers.is_empty(),
+                "seed={}: failed_steers must clear on interrupt",
+                self.seed
+            );
+            assert!(
+                self.st.approvals.is_empty(),
+                "seed={}: approvals must clear on interrupt",
+                self.seed
+            );
+            assert!(
+                self.st.deferred_turn_end.is_none(),
+                "seed={}: deferred_turn_end must clear on interrupt",
+                self.seed
+            );
+            assert_eq!(
+                self.hub.info("s").unwrap().pending_permissions,
+                0,
+                "seed={}: pending_permissions must be 0 immediately after interrupt",
+                self.seed
+            );
+            self.open_approvals.clear();
+
+            // Settle any in-flight turn/start and turn/steer responses in randomized order.
+            if let Some(t) = self.active_turn.as_ref() {
+                if !t.rpc_replied && !t.started_sent && rng.gen_bool(1, 3) {
+                    // Case A: turn/start itself rejects with RPC error.
+                    let rpc_id = t.rpc_id;
+                    self.active_turn = None;
+                    self.deliver(
+                        json!({"id": rpc_id, "error": {"code": -32000, "message": "interrupted"}}),
+                        true,
+                    );
+                } else {
+                    // Case B: randomize order of Pending::Turn result vs turn/started.
+                    if rng.gen_bool(1, 2) {
+                        self.deliver_turn_rpc_ok();
+                        self.deliver_turn_started();
+                    } else {
+                        self.deliver_turn_started();
+                        self.deliver_turn_rpc_ok();
+                    }
+                    assert!(
+                        self.active_turn.as_ref().is_some_and(|t| t.interrupt_sent),
+                        "seed={}: turn/interrupt must have fired once turn_id was known",
+                        self.seed
+                    );
+                    assert!(
+                        !self.st.pending_interrupt,
+                        "seed={}: pending_interrupt must clear once turn/interrupt fires",
+                        self.seed
+                    );
+
+                    // Deliver some late steers before turn/completed and the rest after.
+                    let split = if self.in_flight_steers.is_empty() {
+                        0
+                    } else {
+                        rng.gen_range(self.in_flight_steers.len() + 1)
+                    };
+                    for _ in 0..split {
+                        self.deliver_next_steer(rng);
+                    }
+                    let turn = self.active_turn.take().unwrap();
+                    let status = if rng.gen_bool(3, 4) {
+                        "interrupted"
+                    } else {
+                        "completed"
+                    };
+                    self.deliver(
+                        note(
+                            "turn/completed",
+                            "main",
+                            json!({"turn": {"id": turn.turn_id, "status": status}}),
+                        ),
+                        true,
+                    );
+                }
+            }
+            while !self.in_flight_steers.is_empty() {
+                self.deliver_next_steer(rng);
+            }
+
+            assert!(self.st.turn_id.is_none(), "seed={}: turn_id leaked after interrupt settle", self.seed);
+            assert!(self.st.queue.is_empty(), "seed={}: queue leaked after interrupt settle", self.seed);
+            assert!(self.st.steers.is_empty(), "seed={}: steers leaked after interrupt settle", self.seed);
+            assert!(
+                self.st.failed_steers.is_empty(),
+                "seed={}: failed_steers leaked after interrupt settle",
+                self.seed
+            );
+            assert!(
+                self.st.approvals.is_empty(),
+                "seed={}: approvals leaked after interrupt settle",
+                self.seed
+            );
+            assert!(
+                self.st.deferred_turn_end.is_none(),
+                "seed={}: deferred_turn_end leaked after interrupt settle",
+                self.seed
+            );
+            assert!(
+                !self.st.pending_interrupt,
+                "seed={}: pending_interrupt leaked after interrupt settle",
+                self.seed
+            );
+            assert_eq!(
+                self.hub.info("s").unwrap().pending_permissions,
+                0,
+                "seed={}: pending_permissions non-zero after interrupt settle",
+                self.seed
+            );
+            assert_eq!(
+                self.turn_end_count(),
+                prev_ends + usize::from(expect_turn_end),
+                "seed={}: unexpected TurnEnd count after interrupt settle (expect_turn_end={expect_turn_end})",
+                self.seed
+            );
+
+            self.settling_abort = false;
+            self.committed.clear();
+            self.executed.clear();
+            self.rejected_turns.clear();
+        }
+
+        fn trigger_rate_limit_and_settle(&mut self, rng: &mut CodexChaosRng) {
+            let Some(turn) = self.active_turn.as_ref() else {
+                return;
+            };
+            self.rate_limits_hit += 1;
+            self.settling_abort = true;
+
+            if !turn.rpc_replied && !turn.started_sent {
+                let rpc_id = turn.rpc_id;
+                self.active_turn = None;
+                self.open_approvals.clear();
+                self.deliver(
+                    json!({
+                        "id": rpc_id,
+                        "error": {
+                            "code": -32000,
+                            "message": "You've hit your usage limit",
+                            "data": {"codexErrorInfo": "usageLimitExceeded"}
+                        }
+                    }),
+                    true,
+                );
+            } else {
+                self.deliver_turn_rpc_ok();
+                self.deliver_turn_started();
+                let turn = self.active_turn.take().unwrap();
+                self.open_approvals.clear();
+                self.deliver(
+                    note(
+                        "turn/completed",
+                        "main",
+                        json!({
+                            "turn": {
+                                "id": turn.turn_id,
+                                "status": "failed",
+                                "error": {
+                                    "message": "You've hit your usage limit",
+                                    "codexErrorInfo": "usageLimitExceeded"
+                                }
+                            }
+                        }),
+                    ),
+                    true,
+                );
+            }
+            while !self.in_flight_steers.is_empty() {
+                self.deliver_next_steer(rng);
+            }
+
+            assert!(self.st.turn_id.is_none(), "seed={}: turn_id leaked after rate limit", self.seed);
+            assert!(self.st.queue.is_empty(), "seed={}: queue leaked after rate limit", self.seed);
+            assert!(self.st.steers.is_empty(), "seed={}: steers leaked after rate limit", self.seed);
+            assert!(
+                self.st.failed_steers.is_empty(),
+                "seed={}: failed_steers leaked after rate limit",
+                self.seed
+            );
+            assert!(self.st.approvals.is_empty(), "seed={}: approvals leaked after rate limit", self.seed);
+            assert_eq!(self.hub.info("s").unwrap().pending_permissions, 0);
+
+            self.settling_abort = false;
+            self.committed.clear();
+            self.executed.clear();
+            self.rejected_turns.clear();
+        }
+
+        fn drain_to_quiescence(&mut self, rng: &mut CodexChaosRng) {
+            for _ in 0..256 {
+                if self.active_turn.is_none()
+                    && self.in_flight_steers.is_empty()
+                    && self.st.turn_id.is_none()
+                    && self.st.queue.is_empty()
+                    && self.st.steers.is_empty()
+                    && self.st.failed_steers.is_empty()
+                    && self.st.approvals.is_empty()
+                {
+                    break;
+                }
+                if !self.open_approvals.is_empty() && rng.gen_bool(1, 2) {
+                    self.resolve_one_approval(rng);
+                    continue;
+                }
+                if !self.in_flight_steers.is_empty() && (self.active_turn.is_none() || rng.gen_bool(1, 2)) {
+                    self.deliver_next_steer(rng);
+                    continue;
+                }
+                if let Some(t) = self.active_turn.as_ref() {
+                    if !t.rpc_replied && !t.started_sent {
+                        if rng.gen_bool(1, 2) {
+                            self.deliver_turn_rpc_ok();
+                        } else {
+                            self.deliver_turn_started();
+                        }
+                    } else if !t.rpc_replied {
+                        self.deliver_turn_rpc_ok();
+                    } else if !t.started_sent {
+                        self.deliver_turn_started();
+                    } else {
+                        self.deliver_turn_completed_ok();
+                    }
+                    continue;
+                }
+                panic!(
+                    "seed={}: quiescence stall! turn_id={:?} queue={} steers={} failed={} approvals={}",
+                    self.seed,
+                    self.st.turn_id,
+                    self.st.queue.len(),
+                    self.st.steers.len(),
+                    self.st.failed_steers.len(),
+                    self.st.approvals.len()
+                );
+            }
+
+            assert!(self.st.turn_id.is_none(), "seed={}: turn_id remained active", self.seed);
+            assert!(self.st.queue.is_empty(), "seed={}: queue not drained", self.seed);
+            assert!(self.st.steers.is_empty(), "seed={}: steers not drained", self.seed);
+            assert!(self.st.failed_steers.is_empty(), "seed={}: failed_steers not drained", self.seed);
+            assert!(self.st.deferred_turn_end.is_none(), "seed={}: deferred_turn_end stuck", self.seed);
+            assert!(self.st.approvals.is_empty(), "seed={}: approvals not drained", self.seed);
+            assert_eq!(self.hub.info("s").unwrap().pending_permissions, 0);
+            assert_eq!(
+                self.executed, self.committed,
+                "seed={}: committed prompts did not execute in strict FIFO order without drops",
+                self.seed
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chaos_codex_steer_turn_end_fifo_commutativity_64_seeds() {
+        let mut total_steers = 0usize;
+        let mut total_accept_pre = 0usize;
+        let mut total_reject_pre = 0usize;
+        let mut total_accept_post = 0usize;
+        let mut total_reject_post = 0usize;
+        let mut total_approvals = 0usize;
+
+        for seed in 0..64u64 {
+            let mut rng = CodexChaosRng::new(seed ^ 0xC0DE_0001_5EED_F1F0);
+            let mut sim = CodexChaosSim::new(seed);
+
+            for _ in 0..35 {
+                match rng.gen_range(10) {
+                    0..=2 => sim.send_prompt(),
+                    3 => sim.deliver_turn_rpc_ok(),
+                    4 => sim.deliver_turn_started(),
+                    5..=6 => sim.deliver_next_steer(&mut rng),
+                    7 => sim.deliver_turn_completed_ok(),
+                    8 => sim.open_approval(&mut rng),
+                    _ => sim.resolve_one_approval(&mut rng),
+                }
+            }
+            sim.drain_to_quiescence(&mut rng);
+
+            total_steers += sim.steers_sent;
+            total_accept_pre += sim.steers_accepted_pre_end;
+            total_reject_pre += sim.steers_rejected_pre_end;
+            total_accept_post += sim.steers_accepted_post_end;
+            total_reject_post += sim.steers_rejected_post_end;
+            total_approvals += sim.approvals_opened;
+        }
+
+        assert!(total_steers >= 30, "expected steers to be exercised, got {total_steers}");
+        assert!(total_accept_pre > 0, "expected pre-turn-end accepted steers");
+        assert!(total_reject_pre > 0, "expected pre-turn-end rejected steers");
+        assert!(total_accept_post > 0, "expected post-turn-end accepted steers");
+        assert!(total_reject_post > 0, "expected post-turn-end rejected steers");
+        assert!(total_approvals > 0, "expected approval requests to be exercised");
+    }
+
+    #[tokio::test]
+    async fn chaos_codex_interrupt_and_rate_limit_commutativity_64_seeds() {
+        let mut total_interrupts = 0usize;
+        let mut total_during_start = 0usize;
+        let mut total_during_deferred = 0usize;
+        let mut total_rate_limits = 0usize;
+
+        for seed in 0..64u64 {
+            let mut rng = CodexChaosRng::new(seed ^ 0xC0DE_0002_147E_A807);
+            let mut sim = CodexChaosSim::new(seed);
+
+            for _ in 0..40 {
+                // Bias toward hitting deferred_turn_end and pre-turn/started interrupts as well as mid-turn.
+                if sim.st.deferred_turn_end.is_some() && rng.gen_bool(1, 2) {
+                    sim.trigger_interrupt_and_settle(&mut rng);
+                    continue;
+                }
+                match rng.gen_range(12) {
+                    0..=2 => sim.send_prompt(),
+                    3 => sim.deliver_turn_rpc_ok(),
+                    4 => sim.deliver_turn_started(),
+                    5 => sim.deliver_next_steer(&mut rng),
+                    6..=7 => sim.deliver_turn_completed_ok(),
+                    8 => sim.open_approval(&mut rng),
+                    9 => sim.resolve_one_approval(&mut rng),
+                    10 => sim.trigger_interrupt_and_settle(&mut rng),
+                    _ => sim.trigger_rate_limit_and_settle(&mut rng),
+                }
+            }
+            sim.drain_to_quiescence(&mut rng);
+
+            total_interrupts += sim.interrupts_run;
+            total_during_start += sim.interrupts_during_turn_start;
+            total_during_deferred += sim.interrupts_during_deferred_end;
+            total_rate_limits += sim.rate_limits_hit;
+        }
+
+        assert!(total_interrupts >= 60, "expected interrupts to be exercised, got {total_interrupts}");
+        assert!(
+            total_during_start > 0,
+            "expected interrupts during pending turn/start (turn_id == \"\")"
+        );
+        assert!(
+            total_during_deferred > 0,
+            "expected interrupts while TurnEnd was deferred for in-flight steers"
+        );
+        assert!(total_rate_limits > 0, "expected rate-limit hits to be exercised");
     }
 }

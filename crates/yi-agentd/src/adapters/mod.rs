@@ -690,6 +690,9 @@ pub fn answer_text(q: &yi_proto::Question, answers: &[QuestionAnswer]) -> String
 }
 
 #[cfg(test)]
+mod chaos_tests;
+
+#[cfg(test)]
 mod tests {
     use super::summarize_input;
     use serde_json::json;

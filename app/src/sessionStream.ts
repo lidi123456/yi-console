@@ -1067,6 +1067,8 @@ export function applyEventsToStream(
         }
       }
       const incomingLiveRewind = maxLiveRewindSeq > 0;
+      // Advance `contiguousSeq` across any newly-inserted contiguous events before evaluating rewind bridges.
+      advanceContiguous(d);
       // Apply all `rewound` markers in chronological ascending seq order so multi-rewind backlogs never resurrect earlier turns.
       for (const rw of rewoundEvents) {
         const hadDropped = d.events.some((e) => e.seq >= rw.toSeq && e.seq < rw.seq);
@@ -1094,8 +1096,9 @@ export function applyEventsToStream(
           d.hasMore = false;
         }
         // Only bridge `contiguousSeq` across the truncated seq hole when no gap existed before `rw.toSeq`.
-        if (d.contiguousSeq >= rw.toSeq - 1 || d.events.length === 0 || (d.events[0]?.seq ?? 0) >= rw.seq) {
+        if (d.contiguousSeq >= rw.toSeq - 1) {
           if (rw.seq > d.contiguousSeq) d.contiguousSeq = rw.seq;
+          advanceContiguous(d);
         }
       }
       if (anyDropped) {

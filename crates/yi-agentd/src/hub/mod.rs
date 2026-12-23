@@ -9,6 +9,8 @@ pub(crate) mod terminal;
 mod worktree;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod chaos_tests;
 
 pub use emit::Emitter;
 pub use worktree::{EnterWorktreeOutcome, RenameSessionMetaOpts, RenameWorktreeOpts};
@@ -1181,7 +1183,6 @@ impl Hub {
                 }
             } else if info.status != SessionStatus::Exited || cut {
                 info.status = SessionStatus::Exited;
-                info.pending_permissions = 0;
                 needs_save = true;
             }
             // The process that asked or was busy is gone, and its background tasks with it (they were saved with the
@@ -1189,6 +1190,10 @@ impl Hub {
             // Clear transient runtime fields and finalize open turns BEFORE persisting to SQLite so a subsequent
             // restart never reloads stale approvals, background tasks, or unclosed turns.
             if info.pending.take().is_some() {
+                needs_save = true;
+            }
+            if info.pending_permissions != 0 {
+                info.pending_permissions = 0;
                 needs_save = true;
             }
             if !info.background_tasks.is_empty() {
