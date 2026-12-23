@@ -650,16 +650,6 @@ pub(super) struct AgyCompact {
     pub(super) pre_tokens: Option<u64>,
 }
 
-pub(super) fn rearm_memory_notice(st: &mut State, spec: Option<&StartSpec>, em: &Emitter) {
-    if st.memory_enabled {
-        // Compaction may have summarized away the initial <yi-memory> block: re-arm a fresh snapshot
-        st.memory_notice = em
-            .memory_prompt_snapshot()
-            .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
-            .or_else(|| spec.and_then(crate::adapters::acp_memory_reminder));
-    }
-}
-
 pub(super) fn is_agy_checkpoint(step: &Value) -> bool {
     step["type"].as_str() == Some("CHECKPOINT") && step["status"].as_str() == Some("DONE")
 }
@@ -750,7 +740,7 @@ pub(super) fn settle_agy_compactions(
                 duration_ms,
             });
         }
-        rearm_memory_notice(st, Some(spec), em);
+        super::rearm_post_compaction_notices(st, Some(spec), em);
         // Bare `/compact` emits only the summarizer call's pre-compact `usage_update` with no follow-up turn.
         // Clear the gauge so the UI and Bot auto-compact don't see stale pre-compaction context usage.
         if last_post.is_none() {
@@ -2975,7 +2965,7 @@ pub(super) fn mark_watch_settled(
         agy.open_bg_calls.retain(|(x, _)| x != &id);
     }
     if std::mem::take(&mut watch.compacted) {
-        rearm_memory_notice(st, spec, em);
+        super::rearm_post_compaction_notices(st, spec, em);
     }
 }
 

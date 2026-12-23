@@ -6,8 +6,10 @@
 
 pub mod board;
 pub mod engine;
+pub mod html;
 pub mod markdown;
 pub mod mcp;
+pub mod notebook;
 pub mod store;
 pub mod types;
 pub mod vault;

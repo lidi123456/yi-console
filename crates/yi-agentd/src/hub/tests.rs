@@ -1804,6 +1804,8 @@ fn launch_if_stopped_preserves_existing_process_when_resume_races_deliver() {
         system_notice: false,
         memory_prompt: None,
         memory_notice: false,
+        client_mcp_instructions: None,
+        client_mcp_notice: false,
         env: Default::default(),
         env_unset: vec![],
         account_id: None,
@@ -10996,4 +10998,273 @@ fn hub_contains_zero_concrete_ai_agent_branches() {
             allowed,
         );
     }
+}
+
+#[test]
+fn launch_fingerprint_converges_across_client_mcp_copy_drift() {
+    let mut settings = DaemonSettings::default();
+    test_stub_agent_binaries(&mut settings);
+    let hub = Hub::new(Store::open_memory().unwrap(), settings.clone());
+    let _rx = live(&hub, "s-fp", SessionMode::Structured, SessionStatus::Running, 1);
+    let rt = hub.get("s-fp").unwrap();
+
+    let mk_mcp = |client_id: &str,
+                  instructions: Option<&str>,
+                  offline: &str,
+                  tools: Vec<Value>| ClientMcp {
+        name: "yi_notes".into(),
+        client_id: client_id.into(),
+        tools,
+        offline: std::collections::BTreeMap::from([("notes_call".into(), offline.into())]),
+        instructions: instructions.map(str::to_string),
+    };
+
+    let initial = mk_mcp(
+        "desk-1",
+        Some("Initial artifact instructions"),
+        "Offline copy v1",
+        vec![
+            json!({"name": "notes_guide", "description": "v1", "inputSchema": {"type": "object"}}),
+            json!({"name": "notes_call", "description": "v1", "inputSchema": {"type": "object"}}),
+        ],
+    );
+    let info1 = hub.set_client_mcp("s-fp", vec![initial]).unwrap();
+    let fp1 = launch_fingerprint(&settings, &info1, false);
+    rt.proc.lock().unwrap().restart_pending = false;
+
+    // Changing instructions, offline text, descriptions/schemas, and tool ordering must keep
+    // launch_fingerprint identical and avoid scheduling a live restart.
+    let drifted = mk_mcp(
+        "desk-1",
+        Some("Updated instructions with new rules"),
+        "Offline copy v2",
+        vec![
+            json!({"name": "notes_call", "description": "much longer v2 description", "inputSchema": {"type": "object", "properties": {"x": {"type": "string"}}}}),
+            json!({"name": "notes_guide", "description": "v2", "inputSchema": {"type": "object"}}),
+        ],
+    );
+    let info2 = hub.set_client_mcp("s-fp", vec![drifted]).unwrap();
+    let fp2 = launch_fingerprint(&settings, &info2, false);
+    assert_eq!(fp1, fp2, "instructions/offline/description drift must not change launch_fingerprint");
+    assert!(
+        !rt.proc.lock().unwrap().restart_pending,
+        "instructions/offline/description drift must not schedule restart_pending on a live session"
+    );
+
+    // Changing client_id DOES alter fingerprint and schedules restart_pending
+    let moved_client = mk_mcp(
+        "desk-2",
+        Some("Updated instructions with new rules"),
+        "Offline copy v2",
+        vec![
+            json!({"name": "notes_guide"}),
+            json!({"name": "notes_call"}),
+        ],
+    );
+    let info3 = hub.set_client_mcp("s-fp", vec![moved_client]).unwrap();
+    let fp3 = launch_fingerprint(&settings, &info3, false);
+    assert_ne!(fp1, fp3, "client_id change must invalidate launch_fingerprint");
+    assert!(rt.proc.lock().unwrap().restart_pending);
+
+    // Adding a tool name DOES alter fingerprint and schedules restart_pending
+    rt.proc.lock().unwrap().restart_pending = false;
+    let added_tool = mk_mcp(
+        "desk-2",
+        Some("Updated instructions with new rules"),
+        "Offline copy v2",
+        vec![
+            json!({"name": "notes_guide"}),
+            json!({"name": "notes_call"}),
+            json!({"name": "notes_extra"}),
+        ],
+    );
+    let info4 = hub.set_client_mcp("s-fp", vec![added_tool]).unwrap();
+    let fp4 = launch_fingerprint(&settings, &info4, false);
+    assert_ne!(fp3, fp4, "tool name set change must invalidate launch_fingerprint");
+    assert!(rt.proc.lock().unwrap().restart_pending);
+
+    // Reordering multiple ClientMcp servers must keep launch_fingerprint identical and skip restart
+    let srv_a = ClientMcp {
+        name: "yi_alpha".into(),
+        client_id: "desk-1".into(),
+        tools: vec![json!({"name": "a_tool"})],
+        offline: Default::default(),
+        instructions: None,
+    };
+    let srv_b = ClientMcp {
+        name: "yi_beta".into(),
+        client_id: "desk-2".into(),
+        tools: vec![json!({"name": "b_tool"})],
+        offline: Default::default(),
+        instructions: None,
+    };
+    let info_ab = hub.set_client_mcp("s-fp", vec![srv_a.clone(), srv_b.clone()]).unwrap();
+    let fp_ab = launch_fingerprint(&settings, &info_ab, false);
+    rt.proc.lock().unwrap().restart_pending = false;
+    let info_ba = hub.set_client_mcp("s-fp", vec![srv_b, srv_a]).unwrap();
+    let fp_ba = launch_fingerprint(&settings, &info_ba, false);
+    assert_eq!(fp_ab, fp_ba, "server reordering must not change launch_fingerprint");
+    assert!(
+        !rt.proc.lock().unwrap().restart_pending,
+        "server reordering must not schedule restart_pending"
+    );
+}
+
+#[test]
+fn spec_for_gates_client_mcp_instructions_to_top_level_chat() {
+    let mut settings = DaemonSettings::default();
+    test_stub_agent_binaries(&mut settings);
+    let hub = Hub::new(Store::open_memory().unwrap(), settings);
+    let _rx = live(&hub, "s-gate", SessionMode::Structured, SessionStatus::Idle, 1);
+
+    let mut base = hub.info("s-gate").unwrap();
+    base.cwd = std::env::temp_dir().display().to_string();
+    base.external_id = None;
+    base.client_mcp = vec![
+        ClientMcp {
+            name: "yi_notes".into(),
+            client_id: "c1".into(),
+            tools: vec![json!({"name": "notes_call"})],
+            offline: Default::default(),
+            instructions: Some("  First instruction  ".into()),
+        },
+        ClientMcp {
+            name: "yi_blank".into(),
+            client_id: "c1".into(),
+            tools: vec![],
+            offline: Default::default(),
+            instructions: Some("   \n ".into()),
+        },
+        ClientMcp {
+            name: "yi_extra".into(),
+            client_id: "c1".into(),
+            tools: vec![],
+            offline: Default::default(),
+            instructions: Some("Second instruction".into()),
+        },
+    ];
+
+    // 1) Top-level fresh chat gets joined instructions + client_mcp_notice = true
+    let fresh_spec = hub.spec_for(&base, false, 80, 24).unwrap();
+    assert_eq!(
+        fresh_spec.client_mcp_instructions.as_deref(),
+        Some("First instruction\n\nSecond instruction")
+    );
+    assert!(fresh_spec.client_mcp_notice);
+
+    // 2) Top-level resumed chat keeps client_mcp_instructions but sets client_mcp_notice = false
+    let mut resumed = base.clone();
+    resumed.external_id = Some("ext-resumed".into());
+    let resumed_spec = hub.spec_for(&resumed, false, 80, 24).unwrap();
+    assert_eq!(
+        resumed_spec.client_mcp_instructions.as_deref(),
+        Some("First instruction\n\nSecond instruction")
+    );
+    assert!(!resumed_spec.client_mcp_notice);
+
+    // 3) Side chat is gated out
+    let mut side = base.clone();
+    side.side_chat = true;
+    let side_spec = hub.spec_for(&side, false, 80, 24).unwrap();
+    assert_eq!(side_spec.client_mcp_instructions, None);
+    assert!(!side_spec.client_mcp_notice);
+
+    // 4) Code review session is gated out
+    let mut review = base.clone();
+    review.review = Some(ReviewMeta {
+        scope: "uncommitted".into(),
+        uncommitted_filter: None,
+        base: None,
+        target: None,
+        include_uncommitted: None,
+        merge_base: None,
+        base_rev: None,
+        end_rev: None,
+        commits: vec![],
+        contiguous: None,
+        range_expr: None,
+        scope_label: None,
+        included_files: vec![],
+        excluded_files: vec![],
+        total_files_count: None,
+    });
+    let review_spec = hub.spec_for(&review, false, 80, 24).unwrap();
+    assert_eq!(review_spec.client_mcp_instructions, None);
+    assert!(!review_spec.client_mcp_notice);
+
+    // 5) Bot session is gated out
+    let mut bot = base.clone();
+    bot.bot = Some(BotLink {
+        bot_id: "b1".into(),
+        bot_name: "Helper".into(),
+        role: "bot".into(),
+        task_id: None,
+        client_id: String::new(),
+    });
+    let bot_spec = hub.spec_for(&bot, false, 80, 24).unwrap();
+    assert_eq!(bot_spec.client_mcp_instructions, None);
+    assert!(!bot_spec.client_mcp_notice);
+
+    // 6) Collab worker session is gated out
+    let mut collab = base.clone();
+    collab.collab = Some(CollabWorkerMeta {
+        run_id: "r1".into(),
+        task_id: "t1".into(),
+        attempt_id: "a1".into(),
+        attempt_no: 1,
+        coordinator_principal_id: "session:coord".into(),
+        read_only: false,
+        read_scope: Default::default(),
+        snapshot_commit: None,
+    });
+    let collab_spec = hub.spec_for(&collab, false, 80, 24).unwrap();
+    assert_eq!(collab_spec.client_mcp_instructions, None);
+    assert!(!collab_spec.client_mcp_notice);
+
+    hub.clients.forget(&base.id);
+    hub.bot_mcp.remove_session(&base.id);
+}
+
+#[test]
+fn set_client_mcp_on_resumed_session_marks_client_mcp_notice_dirty() {
+    let mut settings = DaemonSettings::default();
+    test_stub_agent_binaries(&mut settings);
+    let hub = Hub::new(Store::open_memory().unwrap(), settings);
+    let _rx = live(&hub, "s-mcp-dirty", SessionMode::Structured, SessionStatus::Idle, 1);
+
+    let rt = hub.get("s-mcp-dirty").unwrap();
+    rt.info.lock().unwrap().external_id = Some("ext-existing".into());
+
+    // Attaching a new Client MCP server with instructions triggers relaunch and marks client_mcp_notice_dirty
+    hub.set_client_mcp(
+        "s-mcp-dirty",
+        vec![ClientMcp {
+            name: "yi_notes".into(),
+            client_id: "c1".into(),
+            tools: vec![json!({"name": "notes_call"})],
+            offline: Default::default(),
+            instructions: Some("Use yi_notes for artifacts.".into()),
+        }],
+    )
+    .unwrap();
+
+    assert!(
+        rt.proc.lock().unwrap().client_mcp_notice_dirty,
+        "set_client_mcp adding a server with instructions must mark client_mcp_notice_dirty for resumed sessions"
+    );
+
+    // Updating only instructions (same fingerprint keys) must NOT mark dirty again once cleared
+    rt.proc.lock().unwrap().client_mcp_notice_dirty = false;
+    hub.set_client_mcp(
+        "s-mcp-dirty",
+        vec![ClientMcp {
+            name: "yi_notes".into(),
+            client_id: "c1".into(),
+            tools: vec![json!({"name": "notes_call"})],
+            offline: Default::default(),
+            instructions: Some("Updated instructions only.".into()),
+        }],
+    )
+    .unwrap();
+    assert!(!rt.proc.lock().unwrap().client_mcp_notice_dirty);
 }

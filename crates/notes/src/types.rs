@@ -34,10 +34,45 @@ pub struct NotesSettings {
     pub write_policy: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_vault_id: Option<String>,
+    /// Guide structured AI sessions to save long-form user deliverables as platform Notes artifacts
+    #[serde(default = "yes")]
+    pub artifact_enabled: bool,
+    /// Optional target vault ID for AI artifacts (falls back to active_vault_id when None)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_vault_id: Option<String>,
+    /// Root folder inside the target vault for AI artifacts (default "AI Artifacts")
+    #[serde(default = "default_artifact_folder")]
+    pub artifact_folder: String,
+    /// Subfolder grouping for AI artifacts: "project" | "date" | "flat"
+    #[serde(default = "default_artifact_group_by")]
+    pub artifact_group_by: String,
+    /// Write behavior for isolated AI artifacts: "direct" (default) | "followPolicy"
+    /// Note: write_policy == "readonly" and readOnlyReview always take strict precedence.
+    #[serde(default = "default_artifact_write_mode")]
+    pub artifact_write_mode: String,
+    /// Allow AI sessions in `plan` permission mode to create/iterate current-session artifacts
+    #[serde(default = "yes")]
+    pub allow_artifacts_in_plan: bool,
 }
 
 fn default_write_policy() -> String {
     "direct".into()
+}
+
+fn default_artifact_folder() -> String {
+    "AI Artifacts".into()
+}
+
+fn default_artifact_group_by() -> String {
+    "project".into()
+}
+
+fn default_artifact_write_mode() -> String {
+    "direct".into()
+}
+
+fn default_doc_kind() -> String {
+    "markdown".into()
 }
 
 impl Default for NotesSettings {
@@ -46,6 +81,12 @@ impl Default for NotesSettings {
             mcp_enabled: true,
             write_policy: default_write_policy(),
             active_vault_id: None,
+            artifact_enabled: true,
+            artifact_vault_id: None,
+            artifact_folder: default_artifact_folder(),
+            artifact_group_by: default_artifact_group_by(),
+            artifact_write_mode: default_artifact_write_mode(),
+            allow_artifacts_in_plan: true,
         }
     }
 }
@@ -131,6 +172,15 @@ pub struct NoteMeta {
     pub sessions: Vec<NoteSessionLink>,
     #[serde(default)]
     pub in_trash: bool,
+    /// "markdown" | "notebook"
+    #[serde(default = "default_doc_kind")]
+    pub doc_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +271,10 @@ pub struct PendingWrite {
     pub summary: String,
     pub host_id: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_kind: Option<String>,
     pub created_at: i64,
 }
 

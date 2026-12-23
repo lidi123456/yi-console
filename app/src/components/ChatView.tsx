@@ -45,7 +45,9 @@ import {
   type LiveSegmentMeta,
 } from '../sessionStream';
 import { mergeAnchoredLiveItems, partitionLiveSegments } from '../chatLivePlacement';
-import { errorToast, getHostClockOffset, navigate, skey, toast, useStore } from '../store';
+import { errorToast, getHostClockOffset, navigate, openFileInPanel, skey, toast, useStore } from '../store';
+import { extractNoteArtifactMeta, type NoteArtifactCardMeta } from '../chatNoteParse';
+import { noteTabPath } from '../noteTabPath';
 import { BotInteractionCard, BotMemoryReceiptRow, ConnectorOfferCard, interactionRowToEvent } from './BotChatCards';
 import { TaskQuestionCard, fallbackReadyTasks, pendingInteractions, questionTasks } from './BotsSection';
 import { taskReadyRowToEvent } from '../botPending';
@@ -1872,7 +1874,22 @@ function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string; 
       const action = str(inner, 'action');
       const args = inner.args && typeof inner.args === 'object' ? (inner.args as Record<string, unknown>) : inner;
       const target = str(args, 'path') || str(args, 'title') || str(args, 'query') || str(args, 'folder');
-      const editOps = ['create', 'patch_text', 'update', 'append', 'patch_props', 'rename', 'delete', 'toggle_check', 'set_status'];
+      const editOps = [
+        'create',
+        'create_artifact',
+        'create_html',
+        'create_notebook',
+        'update_notebook',
+        'patch_text',
+        'update',
+        'append',
+        'daily',
+        'patch_props',
+        'rename',
+        'delete',
+        'toggle_check',
+        'set_status',
+      ];
       return {
         label: getT('notes')('notes'),
         arg: [action, target].filter(Boolean).join(' · '),
@@ -2107,6 +2124,117 @@ function ModernThinking({ text, live, truncated }: { text: string; live?: boolea
   );
 }
 
+function isNotesCallTool(it: Item & { k: 'tool' }): boolean {
+  const wrapped = (it.input as { toolName?: unknown } | null)?.toolName;
+  for (const s of [it.name, typeof wrapped === 'string' ? wrapped : '', it.title]) {
+    const norm = (s ?? '').trim().replace(/^Running:\s*/, '');
+    if (
+      /^(?:mcp__yi_notes__|yi_notes[./]|mcp_yi_notes_|@yi_notes\/)?notes_call$/.test(norm) ||
+      /^notes_call \(yi_notes\)$/.test(norm)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectArtifactCards(tools: (Item & { k: 'tool' })[]): NoteArtifactCardMeta[] {
+  const byKey = new Map<string, NoteArtifactCardMeta>();
+  for (const tool of tools) {
+    if (!isNotesCallTool(tool)) continue;
+    if (!tool.result || isToolFailed(tool)) continue;
+    const meta = extractNoteArtifactMeta(tool.input, tool.result.output);
+    if (!meta) continue;
+    byKey.set(`${meta.vaultId}::${meta.path}`, meta);
+  }
+  return Array.from(byKey.values());
+}
+
+function formatArtifactCardBadge(raw: string): string | null {
+  const clean = raw.trim();
+  if (!clean) return null;
+  return clean
+    .split(/[_-\s]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ');
+}
+
+function ChatArtifactCard({
+  meta,
+  hostId,
+  sessionId,
+}: {
+  meta: NoteArtifactCardMeta;
+  hostId?: string;
+  sessionId?: string;
+}) {
+  useLang();
+  const isNb = meta.docKind === 'notebook';
+  const isHtml = meta.docKind === 'html';
+  const badgeText = meta.pendingId
+    ? t('artifactCardPending')
+    : meta.artifactType
+      ? formatArtifactCardBadge(meta.artifactType)
+      : isNb
+        ? t('artifactCardNotebook')
+        : isHtml
+          ? t('artifactCardHtml')
+          : null;
+  const openRight = (e: React.MouseEvent) => {
+    e.preventDefault();
+    if ((e.metaKey || e.ctrlKey) || !hostId || !sessionId) {
+      navigate({ kind: 'notes', vaultId: meta.vaultId, path: meta.path, src: effectiveNotesSrc() || undefined });
+      return;
+    }
+    openFileInPanel(hostId, sessionId, noteTabPath(meta.vaultId, meta.path));
+  };
+  const openFull = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    navigate({ kind: 'notes', vaultId: meta.vaultId, path: meta.path, src: effectiveNotesSrc() || undefined });
+  };
+  return (
+    <div
+      className={`chat-artifact-card${isNb ? ' is-notebook' : ''}${isHtml ? ' is-html' : ''}${meta.pendingId ? ' is-pending' : ''}`}
+      role="button"
+      tabIndex={0}
+      title={hostId && sessionId ? `${meta.path} · ${t('artifactCardOpenSplit')}` : meta.path}
+      onClick={openRight}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          if ((e.metaKey || e.ctrlKey) || !hostId || !sessionId) {
+            navigate({ kind: 'notes', vaultId: meta.vaultId, path: meta.path, src: effectiveNotesSrc() || undefined });
+          } else {
+            openFileInPanel(hostId, sessionId, noteTabPath(meta.vaultId, meta.path));
+          }
+        }
+      }}
+    >
+      <span className="chat-artifact-ic" aria-hidden="true">
+        <Icon name={isNb ? 'code' : isHtml ? 'globe' : 'note'} size={15} />
+      </span>
+      <span className="chat-artifact-body">
+        <span className="chat-artifact-head">
+          <span className="chat-artifact-title truncate">{meta.title}</span>
+          {badgeText && <span className={`chat-artifact-badge${meta.pendingId ? ' is-pending' : ''}`}>{badgeText}</span>}
+        </span>
+        <span className="chat-artifact-path truncate">{meta.path}</span>
+      </span>
+      <button
+        type="button"
+        className="btn xs chat-artifact-open-btn"
+        title={t('artifactCardOpenNotes')}
+        onClick={openFull}
+      >
+        <Icon name="external" size={12} />
+        <span>{t('artifactCardOpenNotes')}</span>
+      </button>
+    </div>
+  );
+}
+
 /** A group of steps: one title line (step-count box + summary + duration); expands automatically while running, collapses when done */
 function ActGroup({
   items,
@@ -2117,6 +2245,8 @@ function ActGroup({
   liveStartLocal,
   clockOffsetMs,
   cwd,
+  hostId,
+  sessionId,
 }: {
   items: RunItem[];
   running: boolean;
@@ -2128,12 +2258,15 @@ function ActGroup({
   liveStartLocal?: number | null;
   clockOffsetMs?: number;
   cwd?: string;
+  hostId?: string;
+  sessionId?: string;
 }) {
   useLang();
   const { inSubagentView } = useContext(SubagentCtx);
   const [toggled, setToggled] = useState<boolean | null>(null);
   const open = toggled ?? running;
   const tools = useMemo(() => items.filter((x): x is Item & { k: 'tool' } => x.k === 'tool'), [items]);
+  const artifactCards = useMemo(() => collectArtifactCards(tools), [tools]);
   const failed = useMemo(() => {
     let n = 0;
     for (const tool of tools) if (isToolFailed(tool)) n++;
@@ -2169,31 +2302,40 @@ function ActGroup({
       ? t('toolCallsFailed', { length: tools.length, failed })
       : t('toolCalls', { length: tools.length });
   return (
-    <div className="act-group">
-      <button className="ag-head" onClick={() => setToggled(!open)} aria-expanded={open}>
-        <span className={`ag-box ${open ? 'open' : ''}`}>
-          <span className="ag-chev">
-            <Icon name="chevron" size={12} />
+    <>
+      <div className="act-group">
+        <button className="ag-head" onClick={() => setToggled(!open)} aria-expanded={open}>
+          <span className={`ag-box ${open ? 'open' : ''}`}>
+            <span className="ag-chev">
+              <Icon name="chevron" size={12} />
+            </span>
           </span>
-        </span>
-        <span className="ag-sum">
-          {summary}
-          {durMs != null && durMs >= 1000 && <span className="ag-dur"> · {fmtDur(durMs)}</span>}
-        </span>
-      </button>
-      {open && (
-        <div className="ag-body">
-          {items.map((x) =>
-            x.k === 'tool' ? (
-              <ModernTool key={x.key} it={x} active={running} cwd={cwd} />
-            ) : (
-              <ModernThinking key={x.key} text={x.text} truncated={x.truncated} />
-            ),
-          )}
-          {liveThought != null && <ModernThinking text={liveThought} live truncated={liveThoughtTruncated} />}
+          <span className="ag-sum">
+            {summary}
+            {durMs != null && durMs >= 1000 && <span className="ag-dur"> · {fmtDur(durMs)}</span>}
+          </span>
+        </button>
+        {open && (
+          <div className="ag-body">
+            {items.map((x) =>
+              x.k === 'tool' ? (
+                <ModernTool key={x.key} it={x} active={running} cwd={cwd} />
+              ) : (
+                <ModernThinking key={x.key} text={x.text} truncated={x.truncated} />
+              ),
+            )}
+            {liveThought != null && <ModernThinking text={liveThought} live truncated={liveThoughtTruncated} />}
+          </div>
+        )}
+      </div>
+      {artifactCards.length > 0 && (
+        <div className="chat-artifact-list">
+          {artifactCards.map((meta) => (
+            <ChatArtifactCard key={`${meta.vaultId}::${meta.path}`} meta={meta} hostId={hostId} sessionId={sessionId} />
+          ))}
         </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -2415,7 +2557,11 @@ function BotProcessFold({
   useLang();
   const [open, setOpen] = useState(false);
   const now = useNow(block.running);
-  const tools = block.items.filter((x): x is Item & { k: 'tool' } => x.k === 'tool');
+  const tools = useMemo(
+    () => block.items.filter((x): x is Item & { k: 'tool' } => x.k === 'tool'),
+    [block.items],
+  );
+  const artifactCards = useMemo(() => collectArtifactCards(tools), [tools]);
   const thoughts = block.items.filter((x) => x.k === 'thinking').length + (liveThought?.trim() ? 1 : 0);
   const engineUser = block.items.find((x): x is Item & { k: 'user' } => x.k === 'user' && x.origin === ENGINE_ORIGIN);
   const engineInfo = engineUser ? summarizeEngineText(engineUser.text) : null;
@@ -2455,7 +2601,8 @@ function BotProcessFold({
   }
 
   return (
-    <div className={`bot-proc ${open ? 'open' : ''} ${block.running ? 'running' : ''}`}>
+    <>
+      <div className={`bot-proc ${open ? 'open' : ''} ${block.running ? 'running' : ''}`}>
       <button type="button" className="bot-proc-head" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
         <span className="bot-proc-icon">
           {block.running ? <span className="spinner mini" /> : <Icon name="chevron" size={11} />}
@@ -2487,7 +2634,15 @@ function BotProcessFold({
           {block.running && liveThought?.trim() && <ModernThinking text={liveThought} live truncated={liveThoughtTruncated} />}
         </div>
       )}
-    </div>
+      </div>
+      {artifactCards.length > 0 && (
+        <div className="chat-artifact-list">
+          {artifactCards.map((meta) => (
+            <ChatArtifactCard key={`${meta.vaultId}::${meta.path}`} meta={meta} hostId={hostId} sessionId={sessionId} />
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -3803,6 +3958,8 @@ export const ChatView = memo(function ChatView({
                   liveThoughtTruncated={it === tailGroup ? tailLiveThoughtTruncated : undefined}
                   clockOffsetMs={clockOffsetMs}
                   cwd={info?.cwd}
+                  hostId={hostId}
+                  sessionId={info?.id}
                 />
               );
             case 'user': {

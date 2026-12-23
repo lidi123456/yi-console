@@ -1,6 +1,16 @@
 import DOMPurify from 'dompurify';
 import { Marked, marked, type MarkedExtension, type Tokens } from 'marked';
-import { CHAT_ALLOWED_ATTR, CHAT_ALLOWED_TAGS, CHAT_URI_SAFE_DATA_ATTR, createNoRawHtmlExtension } from './chatMarkdownHtml';
+import {
+  CHAT_ALLOWED_ATTR,
+  CHAT_ALLOWED_TAGS,
+  CHAT_URI_SAFE_DATA_ATTR,
+  createNoRawHtmlExtension,
+  createNoteBareLinkExtension,
+  extractCodespanRawText,
+  noteDefaultLabel,
+  renderNoteLinkHtml,
+} from './chatMarkdownHtml';
+import { parseNoteHref } from './chatNoteParse';
 import { formatLineRange, parseContextMessage } from './contextRefs';
 import { isUnsafeCssStyle, normalizeCssForFilter, SVG_URL_ATTRS } from './cssFilter';
 import {
@@ -106,17 +116,31 @@ const chatOptions: MarkedExtension = {
   gfm: true,
   breaks: true,
   renderer: {
-    // File links become a chip (no href, so nothing navigates); chatFiles.ts adds the icon and opens it in the file panel
+    // Note links (`yi-note://...`) become href-less chips before file links; invalid `yi-note:` links render as plain text
+    // so marked never emits `<a href="yi-note://...">`.
+    // File links become a chip (no href, so nothing navigates); chatFiles.ts adds the icon and opens it in the file panel.
     link({ href, title, tokens }: Tokens.Link) {
-      const f = parseFileHref(href ?? '');
+      const rawHref = (href ?? '').trim();
+      if (/^yi-note:/i.test(rawHref)) {
+        const note = parseNoteHref(rawHref);
+        if (!note) return this.parser.parseInline(tokens) || escAttr(rawHref);
+        const label = this.parser.parseInline(tokens) || escAttr(noteDefaultLabel(note));
+        return renderNoteLinkHtml(note, label, title);
+      }
+      const f = parseFileHref(rawHref);
       if (!f) return false;
       const label = this.parser.parseInline(tokens) || escAttr(basename(f.path) || f.path);
       const where = f.line ? `${f.path}:${f.line}` : f.path;
       const line = f.line ? ` data-line="${f.line}"` : '';
       return `<a class="md-file" role="link" tabindex="0" data-path="${escAttr(f.path)}"${line} title="${escAttr(title || where)}"><span class="md-file-icon"></span><span class="md-file-label">${label}</span></a>`;
     },
-    // Path-like inline code keeps the code look; chatFiles.ts turns it into a link once the file is known to exist
-    codespan({ text }: Tokens.Codespan) {
+    // Backtick-wrapped `yi-note://...` becomes a clickable note chip (outside links); other path-like code keeps the code look
+    codespan(token: Tokens.Codespan) {
+      if (!(token as Tokens.Codespan & { inLink?: boolean }).inLink) {
+        const note = parseNoteHref(extractCodespanRawText(token));
+        if (note) return renderNoteLinkHtml(note, escAttr(noteDefaultLabel(note)));
+      }
+      const { text } = token;
       const f = pathCandidate(text);
       if (!f) return false;
       const line = f.line ? ` data-line="${f.line}"` : '';
@@ -131,7 +155,7 @@ const chatOptions: MarkedExtension = {
     },
   },
 };
-const chatMarked = new Marked(chatOptions, createNoRawHtmlExtension());
+const chatMarked = new Marked(chatOptions, createNoRawHtmlExtension(), createNoteBareLinkExtension());
 
 // Raw HTML in chat, review, and read-mode notes is disabled at the marked layer (escaped as literal text, with `<br>`
 // permitted only inside GFM table cells). This dedicated DOMPurify instance enforces a strict allowlist as defense in
@@ -402,6 +426,7 @@ const diagramMarked = new Marked(
     },
   },
   createNoRawHtmlExtension(),
+  createNoteBareLinkExtension(),
   createMathMarkdownExtensions(() => {
     if (!activeDiagramCtx) throw new Error('diagramMarked math extension invoked without active render context');
     return activeDiagramCtx;
@@ -497,6 +522,7 @@ export function renderDiagramMarkdown(
         },
       },
       createNoRawHtmlExtension(),
+      createNoteBareLinkExtension(),
       createMathMarkdownExtensions(marker, maths),
       ...(opts?.extraExtensions ?? []),
     );

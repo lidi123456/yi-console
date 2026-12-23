@@ -99,6 +99,58 @@ pub fn ensure_markdown_path(rel: &str) -> Result<String> {
     Ok(clean)
 }
 
+/// Normalize a vault-relative note path and allow `.md`, `.ipynb`, or `.html`/`.htm`.
+pub fn ensure_note_path(rel: &str) -> Result<String> {
+    let clean = normalize_rel_path(rel)?;
+    if !is_note_file_name(&clean) {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "notes.invalidPath",
+            format!("Note path must end with .md, .ipynb, or .html: {rel}"),
+        ));
+    }
+    Ok(clean)
+}
+
+/// Normalize a vault-relative text-editable note path (`.md`, `.html`, or `.htm` — excludes `.ipynb`).
+pub fn ensure_text_note_path(rel: &str) -> Result<String> {
+    let clean = normalize_rel_path(rel)?;
+    let lower = clean.to_ascii_lowercase();
+    if !(lower.ends_with(".md") || lower.ends_with(".html") || lower.ends_with(".htm")) {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "notes.invalidPath",
+            format!("Text note path must end with .md or .html: {rel}"),
+        ));
+    }
+    Ok(clean)
+}
+
+/// Return true if a filename or relative path ends with `.md`, `.ipynb`, `.html`, or `.htm` (ASCII case-insensitive).
+pub fn is_note_file_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.ends_with(".md")
+        || lower.ends_with(".ipynb")
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
+}
+
+/// Strip a trailing `.md`, `.ipynb`, `.html`, or `.htm` suffix (ASCII case-insensitive).
+pub fn strip_note_ext(path: &str) -> &str {
+    let b = path.as_bytes();
+    if b.len() >= 6 && b[b.len() - 6..].eq_ignore_ascii_case(b".ipynb") {
+        &path[..b.len() - 6]
+    } else if b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b".html") {
+        &path[..b.len() - 5]
+    } else if b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".htm") {
+        &path[..b.len() - 4]
+    } else if b.len() >= 3 && b[b.len() - 3..].eq_ignore_ascii_case(b".md") {
+        &path[..b.len() - 3]
+    } else {
+        path
+    }
+}
+
 /// Atomically write `bytes` to `path` via a same-directory temporary file and rename.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -343,29 +395,38 @@ impl VaultIndex {
         fp
     }
 
-    /// Resolve a `[[target]]` reference using Obsidian's shortest-name + path convention.
+    /// Resolve a `[[target]]` reference using Obsidian's shortest-name + path convention
+    /// across both `.md` notes and `.ipynb` notebooks.
     pub fn resolve_wikilink(&self, target: &str) -> Option<String> {
         let clean = target.trim().replace('\\', "/");
         let clean = clean.trim_matches('/');
         if clean.is_empty() {
             return None;
         }
-        let with_md = if clean.ends_with(".md") {
-            clean.to_string()
+        let lower_clean = clean.to_ascii_lowercase();
+        let candidates: Vec<String> = if is_note_file_name(&lower_clean) {
+            vec![clean.to_string()]
         } else {
-            format!("{clean}.md")
+            vec![
+                format!("{clean}.md"),
+                format!("{clean}.ipynb"),
+                format!("{clean}.html"),
+                format!("{clean}.htm"),
+            ]
         };
         // 1. Exact relative path match
-        if self.notes.contains_key(&with_md) {
-            return Some(with_md);
-        }
-        let with_md_low = nfc_lower(&with_md);
-        if let Some((k, _)) = self.notes.iter().find(|(k, _)| nfc_lower(k) == with_md_low) {
-            return Some(k.clone());
+        for cand in &candidates {
+            if self.notes.contains_key(cand) {
+                return Some(cand.clone());
+            }
+            let cand_low = nfc_lower(cand);
+            if let Some((k, _)) = self.notes.iter().find(|(k, _)| nfc_lower(k) == cand_low) {
+                return Some(k.clone());
+            }
         }
         // 2. Basename (title) match if target has no slash, preferring shortest path
         if !clean.contains('/') {
-            let target_stem = nfc_lower(clean.strip_suffix(".md").unwrap_or(clean));
+            let target_stem = nfc_lower(strip_note_ext(clean));
             let mut matches: Vec<&String> = self
                 .notes
                 .iter()
@@ -377,15 +438,20 @@ impl VaultIndex {
                 return Some((*first).clone());
             }
         }
-        // 3. Suffix path match (e.g. `Specs/Auth` matches `yi-console/Specs/Auth.md`)
-        let suffix = format!("/{with_md_low}");
-        let mut suffix_matches: Vec<&String> = self
-            .notes
-            .keys()
-            .filter(|k| nfc_lower(k).ends_with(&suffix))
-            .collect();
-        suffix_matches.sort_by_key(|p| (p.len(), (*p).clone()));
-        suffix_matches.first().map(|s| (*s).clone())
+        // 3. Suffix path match (e.g. `Specs/Auth` matches `yi-console/Specs/Auth.md` or `.ipynb`)
+        for cand in &candidates {
+            let suffix = format!("/{}", nfc_lower(cand));
+            let mut suffix_matches: Vec<&String> = self
+                .notes
+                .keys()
+                .filter(|k| nfc_lower(k).ends_with(&suffix))
+                .collect();
+            suffix_matches.sort_by_key(|p| (p.len(), (*p).clone()));
+            if let Some(first) = suffix_matches.first() {
+                return Some((*first).clone());
+            }
+        }
+        None
     }
 
     pub fn rebuild_links(&mut self) {
@@ -585,7 +651,28 @@ impl VaultIndex {
         rel_path: &str,
         sessions: Vec<NoteSessionLink>,
     ) -> Result<NoteDetail> {
-        let clean = ensure_markdown_path(rel_path)?;
+        self.detail_with_options(
+            vault,
+            rel_path,
+            sessions,
+            Some(crate::notebook::INLINE_OUTPUT_THRESHOLD),
+        )
+    }
+
+    pub fn detail_with_options(
+        &self,
+        vault: &VaultConfig,
+        rel_path: &str,
+        sessions: Vec<NoteSessionLink>,
+        max_inline_output_bytes: Option<usize>,
+    ) -> Result<NoteDetail> {
+        let clean = ensure_note_path(rel_path)?;
+        let is_nb = crate::notebook::is_notebook_path(&clean);
+        let max_bytes = if is_nb {
+            crate::notebook::MAX_NOTEBOOK_BYTES
+        } else {
+            MAX_NOTE_BYTES
+        };
         let full = resolve_in_vault(Path::new(&vault.root_path), &clean, false)?;
         let md = std::fs::metadata(&full).map_err(|_| {
             AppError::coded(
@@ -601,11 +688,15 @@ impl VaultIndex {
                 format!("Note not found: {clean}"),
             ));
         }
-        if md.len() as usize > MAX_NOTE_BYTES {
+        if md.len() as usize > max_bytes {
             bail!(AppError::coded(
                 error_codes::INVALID_PARAMS,
-                "notes.tooLarge",
-                "Note exceeds 2 MiB size limit",
+                if is_nb { "notes.notebookTooLarge" } else { "notes.tooLarge" },
+                if is_nb {
+                    "Notebook exceeds 20 MiB size limit"
+                } else {
+                    "Note exceeds 2 MiB size limit"
+                },
             ));
         }
         let bytes = std::fs::read(&full).map_err(|_| {
@@ -616,31 +707,137 @@ impl VaultIndex {
             )
         })?;
         let raw = String::from_utf8_lossy(&bytes).to_string();
-        let indexed = index_from_raw(&vault.id, &clean, &raw, &md, false);
+        let indexed = index_note_from_raw(&vault.id, &clean, &raw, &md, false);
+        Ok(self.build_detail_from_indexed(
+            &clean,
+            raw,
+            indexed,
+            sessions,
+            max_inline_output_bytes,
+        ))
+    }
+
+    /// Build a synthetic `NoteDetail` from in-memory raw content (used to preview staged `create` proposals
+    /// before the file exists on disk).
+    pub fn synthetic_detail(
+        &self,
+        vault_id: &str,
+        rel_path: &str,
+        raw: &str,
+        created_at: i64,
+        sessions: Vec<NoteSessionLink>,
+        max_inline_output_bytes: Option<usize>,
+    ) -> Result<NoteDetail> {
+        let clean = ensure_note_path(rel_path)?;
+        let indexed = if crate::notebook::is_notebook_path(&clean) {
+            crate::notebook::index_notebook_from_raw_with_times(
+                vault_id,
+                &clean,
+                raw,
+                raw.len() as u64,
+                created_at,
+                created_at,
+                false,
+            )
+        } else if crate::html::is_html_path(&clean) {
+            crate::html::index_html_from_raw_with_times(
+                vault_id,
+                &clean,
+                raw,
+                raw.len() as u64,
+                created_at,
+                created_at,
+                false,
+            )
+        } else {
+            index_from_raw_with_times(
+                vault_id,
+                &clean,
+                raw,
+                raw.len() as u64,
+                created_at,
+                created_at,
+                false,
+            )
+        };
+        Ok(self.build_detail_from_indexed(
+            &clean,
+            raw.to_string(),
+            indexed,
+            sessions,
+            max_inline_output_bytes,
+        ))
+    }
+
+    fn build_detail_from_indexed(
+        &self,
+        clean: &str,
+        raw: String,
+        indexed: IndexedNote,
+        sessions: Vec<NoteSessionLink>,
+        max_inline_output_bytes: Option<usize>,
+    ) -> NoteDetail {
+        let is_nb = crate::notebook::is_notebook_path(clean);
         let mut meta = indexed.meta;
         meta.sessions = sessions;
         let mut outlinks = indexed.outlinks;
         for l in &mut outlinks {
             l.resolved_path = self.resolve_wikilink(&l.target);
         }
-        let index_key = self.canonical_note_key(&clean).unwrap_or(&clean);
+        let index_key = self.canonical_note_key(clean).unwrap_or(clean);
         let backlinks = self
             .backlinks_for_path(index_key)
             .cloned()
             .unwrap_or_default();
         let unlinked_mentions = self.unlinked_mentions(index_key, &meta.title);
-        let doc = parse_doc(&raw);
-        Ok(NoteDetail {
-            meta,
-            raw,
-            body: doc.body,
-            properties: doc.properties,
-            outline: indexed.outline,
-            outlinks,
-            backlinks,
-            unlinked_mentions,
-            frontmatter_lines: doc.frontmatter_lines,
-        })
+
+        if is_nb {
+            let threshold =
+                max_inline_output_bytes.unwrap_or(crate::notebook::INLINE_OUTPUT_THRESHOLD);
+            let skinny = if threshold == 0 {
+                raw
+            } else {
+                crate::notebook::detach_large_outputs(&raw, threshold)
+                    .map(|(s, _)| s)
+                    .unwrap_or(raw)
+            };
+            NoteDetail {
+                meta,
+                raw: skinny,
+                body: String::new(),
+                properties: indexed.properties,
+                outline: indexed.outline,
+                outlinks,
+                backlinks,
+                unlinked_mentions,
+                frontmatter_lines: 0,
+            }
+        } else if crate::html::is_html_path(clean) {
+            NoteDetail {
+                meta,
+                raw,
+                body: String::new(),
+                properties: indexed.properties,
+                outline: indexed.outline,
+                outlinks,
+                backlinks,
+                unlinked_mentions,
+                frontmatter_lines: 0,
+            }
+        } else {
+            let doc = parse_doc(&raw);
+            NoteDetail {
+                meta,
+                raw,
+                body: doc.body,
+                properties: doc.properties,
+                outline: indexed.outline,
+                outlinks,
+                backlinks,
+                unlinked_mentions,
+                frontmatter_lines: doc.frontmatter_lines,
+            }
+        }
     }
 
     /// Find notes mentioning `target_title` in plain prose (outside code fences and `[[...]]` links)
@@ -934,9 +1131,15 @@ fn walk_vault_dir(
                 }
             }
             walk_vault_dir(canon_root, &path, vault_id, attachment_folder, in_trash, idx)?;
-        } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") {
+        } else if ft.is_file() && is_note_file_name(&name) {
+            let is_nb = crate::notebook::is_notebook_path(&name);
+            let max_bytes = if is_nb {
+                crate::notebook::MAX_NOTEBOOK_BYTES
+            } else {
+                MAX_NOTE_BYTES
+            };
             let Ok(md) = entry.metadata() else { continue };
-            if md.len() as usize > MAX_NOTE_BYTES {
+            if md.len() as usize > max_bytes {
                 continue;
             }
             let Ok(rel_os) = path.strip_prefix(canon_root) else { continue };
@@ -945,7 +1148,7 @@ fn walk_vault_dir(
             idx.fingerprint.insert(rel.clone(), (md.len(), mtime_ms));
             let Ok(bytes) = std::fs::read(&path) else { continue };
             let raw = String::from_utf8_lossy(&bytes);
-            let indexed = index_from_raw(vault_id, &rel, &raw, &md, in_trash);
+            let indexed = index_note_from_raw(vault_id, &rel, &raw, &md, in_trash);
             if in_trash {
                 idx.trash.insert(rel, indexed.meta);
             } else {
@@ -989,9 +1192,14 @@ fn walk_fingerprint(
                 }
             }
             walk_fingerprint(canon_root, &path, attachment_folder, in_trash, fp);
-        } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") {
+        } else if ft.is_file() && is_note_file_name(&name) {
+            let max_bytes = if crate::notebook::is_notebook_path(&name) {
+                crate::notebook::MAX_NOTEBOOK_BYTES
+            } else {
+                MAX_NOTE_BYTES
+            };
             let Ok(md) = entry.metadata() else { continue };
-            if md.len() as usize > MAX_NOTE_BYTES {
+            if md.len() as usize > max_bytes {
                 continue;
             }
             if let Ok(rel_os) = path.strip_prefix(canon_root) {
@@ -1002,6 +1210,23 @@ fn walk_fingerprint(
     }
 }
 
+/// Dispatch indexing for `.md` Markdown notes, `.ipynb` Jupyter notebooks, or `.html` artifacts.
+pub fn index_note_from_raw(
+    vault_id: &str,
+    rel_path: &str,
+    raw: &str,
+    md: &std::fs::Metadata,
+    in_trash: bool,
+) -> IndexedNote {
+    if crate::notebook::is_notebook_path(rel_path) {
+        crate::notebook::index_notebook_from_raw(vault_id, rel_path, raw, md, in_trash)
+    } else if crate::html::is_html_path(rel_path) {
+        crate::html::index_html_from_raw(vault_id, rel_path, raw, md, in_trash)
+    } else {
+        index_from_raw(vault_id, rel_path, raw, md, in_trash)
+    }
+}
+
 pub fn index_from_raw(
     vault_id: &str,
     rel_path: &str,
@@ -1009,7 +1234,6 @@ pub fn index_from_raw(
     md: &std::fs::Metadata,
     in_trash: bool,
 ) -> IndexedNote {
-    let doc = parse_doc(raw);
     let mtime_ms = meta_mtime_ms(md);
     let created_ms = md
         .created()
@@ -1017,7 +1241,28 @@ pub fn index_from_raw(
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(mtime_ms);
-    let etag = make_etag(mtime_ms, raw.as_bytes());
+    index_from_raw_with_times(
+        vault_id,
+        rel_path,
+        raw,
+        md.len(),
+        created_ms,
+        mtime_ms,
+        in_trash,
+    )
+}
+
+pub fn index_from_raw_with_times(
+    vault_id: &str,
+    rel_path: &str,
+    raw: &str,
+    size_bytes: u64,
+    created_at: i64,
+    updated_at: i64,
+    in_trash: bool,
+) -> IndexedNote {
+    let doc = parse_doc(raw);
+    let etag = make_etag(updated_at, raw.as_bytes());
 
     let display_rel = rel_path.strip_prefix(".trash/").unwrap_or(rel_path);
     let (folder, file_name) = match display_rel.rsplit_once('/') {
@@ -1062,12 +1307,16 @@ pub fn index_from_raw(
         tags,
         checks_done,
         checks_total,
-        created_at: created_ms,
-        updated_at: mtime_ms,
-        size_bytes: md.len(),
+        created_at,
+        updated_at,
+        size_bytes,
         etag,
         sessions: vec![],
         in_trash,
+        doc_kind: "markdown".into(),
+        cell_count: None,
+        kernel_lang: None,
+        artifact_type: prop_string(&doc.properties, "artifact_type"),
     };
 
     IndexedNote {
@@ -1078,8 +1327,8 @@ pub fn index_from_raw(
         frontmatter_lines: doc.frontmatter_lines,
         body_lower: nfc_lower(&doc.body),
         title_lower: nfc_lower(&title),
-        raw_len: md.len(),
-        mtime_ms,
+        raw_len: size_bytes,
+        mtime_ms: updated_at,
     }
 }
 

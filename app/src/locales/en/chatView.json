@@ -205,5 +205,12 @@
   "waitingPhrase6": "Connecting the dots",
   "waitingPhrase7": "Mulling it over",
   "working": "Working",
-  "worktreeToolRename": "Rename worktree branch"
+  "worktreeToolRename": "Rename worktree branch",
+  "artifactCardOpenSplit": "Open in right panel",
+  "artifactCardOpenNotes": "Open in Notes",
+  "artifactCardPending": "Pending approval",
+  "artifactCardCreated": "Created note",
+  "artifactCardUpdated": "Updated note",
+  "artifactCardNotebook": "Notebook",
+  "artifactCardHtml": "HTML"
 }

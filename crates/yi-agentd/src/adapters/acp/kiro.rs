@@ -185,7 +185,12 @@ pub(super) fn kiro_discard_steers(ks: &mut KiroState, st: &mut State) -> Option<
 }
 
 /// Kiro's `_kiro.dev/compaction/status`: status.type is started, then completed (or failed).
-pub(super) fn compaction_status(st: &mut State, em: &Emitter, kind: &Value) {
+pub(super) fn compaction_status(
+    st: &mut State,
+    spec: &crate::adapters::StartSpec,
+    em: &Emitter,
+    kind: &Value,
+) {
     let kind = kind.as_str().unwrap_or("");
     if kind == "started" {
         if st.compacting.is_none() {
@@ -202,10 +207,8 @@ pub(super) fn compaction_status(st: &mut State, em: &Emitter, kind: &Value) {
     }
     let Some(t0) = st.compacting.take() else { return };
     let ok = kind == "completed";
-    if ok && st.memory_enabled {
-        if let Some(p) = em.memory_prompt_snapshot() {
-            st.memory_notice = Some(format!("<system-reminder>\n{p}\n</system-reminder>"));
-        }
+    if ok {
+        super::rearm_post_compaction_notices(st, Some(spec), em);
     }
     em.event(EventBody::Compact {
         phase: if ok { "done" } else { "failed" }.into(),
@@ -715,7 +718,7 @@ impl super::dialect::AcpDialect for KiroDialect {
     ) {
         match method {
             "_kiro.dev/commands/available" => em.commands(parse_kiro_commands(params, &spec.cwd)),
-            "_kiro.dev/compaction/status" => compaction_status(st, em, &params["status"]["type"]),
+            "_kiro.dev/compaction/status" => compaction_status(st, spec, em, &params["status"]["type"]),
             "_kiro.dev/session/update" => {
                 kiro_handle_session_update(&mut self.state, st, em, &params["update"])
             }

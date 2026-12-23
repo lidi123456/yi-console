@@ -41,11 +41,14 @@ import { Icon } from '../Icon';
 import { MOD } from '../Palette';
 import { askChoice, askConfirm, askText, openMenu, type MenuItem } from '../Overlay';
 import { NoteDocumentPane, type NoteDocumentPaneHandle } from './NoteDocumentPane';
+import type { HtmlArtifactMode } from './HtmlArtifactView';
+import type { NotebookViewMode } from '../notebook/NotebookView';
 import type { NoteEditorMode, NoteSelectionContext } from './NoteEditor';
 import { NoteRightDock } from './NoteRightDock';
 import { NotesKanban } from './NotesKanban';
 import { statusLabel } from './PropertiesPanel';
 import { applySingleDiffHunk, computeNoteDiff, rejectSingleDiffHunk, splitFrontmatter } from './noteDiff';
+import { buildPromoteSessionBody } from './noteCopilotContext';
 import {
   createDraft,
   deriveDraftDefaultSaveTitle,
@@ -101,6 +104,7 @@ import {
 } from './noteWorkspace';
 
 const t = getT('notes');
+const tNb = getT('notebook');
 
 type ScopeFilter =
   | { kind: 'all' }
@@ -116,6 +120,7 @@ export interface NotesViewProps {
   vaultId?: string;
   path?: string;
   src?: string;
+  anchor?: string;
 }
 
 function useIsNarrow() {
@@ -283,8 +288,25 @@ function renderHighlightedText(text: string, query: string) {
   );
 }
 
-export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }: NotesViewProps) {
+export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, anchor: initAnchor }: NotesViewProps) {
   const [, lang] = useLang();
+  const [anchorSignal, setAnchorSignal] = useState<{ path?: string; anchor?: string; seq: number }>(() => ({
+    path: initPath,
+    anchor: initAnchor,
+    seq: initAnchor ? 1 : 0,
+  }));
+  const anchorInitMountedRef = useRef(false);
+  useEffect(() => {
+    if (!anchorInitMountedRef.current) {
+      anchorInitMountedRef.current = true;
+      return;
+    }
+    if (!initAnchor) {
+      setAnchorSignal({ path: initPath, anchor: undefined, seq: 0 });
+      return;
+    }
+    setAnchorSignal((prev) => ({ path: initPath, anchor: initAnchor, seq: prev.seq + 1 }));
+  }, [initPath, initAnchor]);
   const narrow = useIsNarrow();
   const ns = useNotesState((s) => s);
   const hosts = useStore((s) => s.hosts);
@@ -341,6 +363,10 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const [editorMode, setEditorMode] = useState<NoteEditorMode>(
     () => lsGet('notes-ed-mode', 'live') as NoteEditorMode,
   );
+  const [htmlMode, setHtmlMode] = useState<HtmlArtifactMode>(
+    () => lsGet('notes-html-mode', 'preview') as HtmlArtifactMode,
+  );
+  const [notebookMode, setNotebookMode] = useState<NotebookViewMode>('notebook');
   const [sort, setSort] = useState<'updated' | 'created' | 'title'>(savedWs.sort ?? 'updated');
   const [navMode, setNavMode] = useState<NotesNavMode>(savedWs.navMode ?? 'tree');
   const [timelineDensity, setTimelineDensity] = useState<TimelineDensity>(savedWs.timelineDensity ?? 'card');
@@ -1257,14 +1283,20 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       );
 
       if (!hasModal && !inAiSide && activeDetail) {
-        if (k === 'f' && !e.shiftKey && !e.altKey) {
+        const activeIsNotebook =
+          activeDetail.meta.docKind === 'notebook' || activeDetail.meta.path.toLowerCase().endsWith('.ipynb');
+        const activeIsHtml =
+          !activeIsNotebook && (activeDetail.meta.docKind === 'html' || /\.html?$/i.test(activeDetail.meta.path));
+        if (!activeIsHtml && k === 'f' && !e.shiftKey && !e.altKey) {
           e.preventDefault();
           activePaneRef().current?.openFind(false);
           return;
         }
         if (
-          (!mac && !e.altKey && !e.shiftKey && k === 'h') ||
-          (mac && e.altKey && !e.shiftKey && (k === 'f' || e.code === 'KeyF'))
+          !activeIsNotebook &&
+          !activeIsHtml &&
+          ((!mac && !e.altKey && !e.shiftKey && k === 'h') ||
+            (mac && e.altKey && !e.shiftKey && (k === 'f' || e.code === 'KeyF')))
         ) {
           e.preventDefault();
           activePaneRef().current?.openFind(true);
@@ -1380,6 +1412,44 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
 
   const handleInstantCreate = (folderOverride?: string) => {
     openNewDraft({ folder: folderOverride });
+  };
+
+  const handleCreateNotebook = async (folderOverride?: string) => {
+    try {
+      const folder = folderOverride ?? (scope.kind === 'folder' ? scope.folder : '');
+      if (scope.kind === 'trash') setScope({ kind: 'all' });
+      const res = await notesCall<{ note: NoteDetail }>(
+        'notes.create',
+        { vaultId, folder, title: t('newNotebookTitle'), docKind: 'notebook' },
+        src,
+      );
+      if (folder) expandFolderPath(folder);
+      registerLocalNote(res.note.meta);
+      setFocusTitleSignal({ path: res.note.meta.path, seq: Date.now() });
+      setActivePane('primary');
+      openNote(res.note.meta.path, { newTab: true, pane: 'primary' });
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleCreateHtml = async (folderOverride?: string) => {
+    try {
+      const folder = folderOverride ?? (scope.kind === 'folder' ? scope.folder : '');
+      if (scope.kind === 'trash') setScope({ kind: 'all' });
+      const res = await notesCall<{ note: NoteDetail }>(
+        'notes.create',
+        { vaultId, folder, title: t('newHtmlTitle'), docKind: 'html' },
+        src,
+      );
+      if (folder) expandFolderPath(folder);
+      registerLocalNote(res.note.meta);
+      setFocusTitleSignal({ path: res.note.meta.path, seq: Date.now() });
+      setActivePane('primary');
+      openNote(res.note.meta.path, { newTab: true, pane: 'primary' });
+    } catch (e) {
+      errorToast(e);
+    }
   };
 
   const handleCreateFromTemplate = async (tpl: NoteTemplateDef) => {
@@ -1982,7 +2052,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
 
   const dispatchNoteToNewSession = (note: NoteDetail | NoteMeta, planMode = false, bodyOverride?: string) => {
     const meta = 'meta' in note ? note.meta : note;
-    const body = bodyOverride ?? ('body' in note ? note.body : meta.excerpt);
+    const body = bodyOverride ?? ('raw' in note ? buildPromoteSessionBody(note) : meta.excerpt);
     const guessed = guessProjectTarget(meta.project);
     openNewSession({
       hostId: guessed.hostId,
@@ -2020,13 +2090,14 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
               label: `${t('dispatchExisting').replace('…', '')}: ${s.title || s.id.slice(0, 8)}`,
               icon: 'chat',
               run: async () => {
+                const content = buildPromoteSessionBody(target).trim() || target.meta.excerpt || target.meta.title;
                 addContextRefToChat(s.id, {
                   kind: 'note',
                   path: target.meta.path,
                   label: target.meta.title,
                   fromLine: 1,
-                  toLine: Math.max(1, target.body.split('\n').length),
-                  content: target.body,
+                  toLine: Math.max(1, content.split('\n').length),
+                  content,
                   vaultId: target.meta.vaultId,
                 });
                 const desktopHost = src ? unmapHost(src, hostId) ?? hostId : hostId;
@@ -2462,6 +2533,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     const isExpanded = expandedSet.has(folder.path);
     openMenu(e, [
       { label: t('newNoteInFolder'), icon: 'plus', run: () => void handleInstantCreate(folder.path) },
+      { label: t('newNotebook'), icon: 'code', run: () => void handleCreateNotebook(folder.path) },
+      { label: t('newHtml'), icon: 'globe', run: () => void handleCreateHtml(folder.path) },
       { label: t('newSubfolder'), icon: 'new-folder', run: () => void handleCreateFolder(folder.path) },
       '-',
       { label: t('renameFolder'), icon: 'edit', run: () => void handleRenameFolder(folder) },
@@ -2593,7 +2666,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           </span>
         ) : (
           <span className="nl-tree-file-ic">
-            <Icon name="note" size={12} />
+            <Icon name={n.docKind === 'notebook' || n.path.toLowerCase().endsWith('.ipynb') ? 'code' : n.docKind === 'html' || /\.html?$/i.test(n.path) ? 'globe' : 'note'} size={12} />
           </span>
         )}
         <span className="nl-tree-title truncate">{n.title}</span>
@@ -2736,7 +2809,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           </span>
         ) : (
           <span className="nl-tree-file-ic">
-            <Icon name="note" size={12} />
+            <Icon name={n.docKind === 'notebook' || n.path.toLowerCase().endsWith('.ipynb') ? 'code' : n.docKind === 'html' || /\.html?$/i.test(n.path) ? 'globe' : 'note'} size={12} />
           </span>
         )}
         <span className="nl-compact-title truncate">{n.title}</span>
@@ -2836,6 +2909,21 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     lsSet('notes-ed-mode', next);
   };
 
+  const setHtmlModePersisted = (next: HtmlArtifactMode) => {
+    setHtmlMode(next);
+    lsSet('notes-html-mode', next);
+  };
+
+  const activeDocKind: 'notebook' | 'html' | 'markdown' = (() => {
+    const k = activeDetail?.meta.docKind;
+    if (k === 'notebook') return 'notebook';
+    if (k === 'html') return 'html';
+    const p = (activeDetail?.meta.path ?? activePath ?? '').toLowerCase();
+    if (p.endsWith('.ipynb')) return 'notebook';
+    if (p.endsWith('.html') || p.endsWith('.htm')) return 'html';
+    return 'markdown';
+  })();
+
   const primaryPending = getPendingFor(primaryDetail);
   const primaryPendingProposed = primaryPending
     ? pendingOverrides[primaryPending.pendingId] ?? primaryPending.proposedRaw ?? null
@@ -2929,6 +3017,24 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     onClick={() => void handleInstantCreate()}
                   >
                     <Icon name="plus" size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t('newNotebook')}
+                    aria-label={t('newNotebook')}
+                    onClick={() => void handleCreateNotebook()}
+                  >
+                    <Icon name="code" size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t('newHtml')}
+                    aria-label={t('newHtml')}
+                    onClick={() => void handleCreateHtml()}
+                  >
+                    <Icon name="globe" size={14} />
                   </button>
                   <button
                     type="button"
@@ -3308,17 +3414,22 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                           tab.path
                             .split('/')
                             .pop()
-                            ?.replace(/\.md$/i, '') ??
+                            ?.replace(/\.(?:md|ipynb|html?)$/i, '') ??
                           tab.path;
                       const isTabActive =
                         (effectiveSplit && activePane === 'secondary' && secondaryPath === tab.path) ||
                         ((!effectiveSplit || activePane === 'primary') && primaryPath === tab.path);
+                      const tabIsNotebook =
+                        meta?.docKind === 'notebook' || tab.path.toLowerCase().endsWith('.ipynb');
+                      const tabIsHtml =
+                        !tabIsNotebook &&
+                        (meta?.docKind === 'html' || /\.html?$/i.test(tab.path));
                       return (
                         <div
                           key={tab.path}
                           role="tab"
                           aria-selected={isTabActive}
-                          className={`ne-tab${isTabActive ? ' active' : ''}${tab.pinned ? ' pinned' : ''}${isDraftTab ? ' is-draft' : ''}`}
+                          className={`ne-tab${isTabActive ? ' active' : ''}${tab.pinned ? ' pinned' : ''}${isDraftTab ? ' is-draft' : ''}${tabIsHtml ? ' is-html-tab' : ''}${tabIsNotebook ? ' is-nb-tab' : ''}`}
                           title={isDraftTab ? `${title} (${t('draftUnsaved')})` : tab.path}
                           onClick={() => openNote(tab.path, { pane: effectiveSplit ? activePane : 'primary' })}
                           onAuxClick={(e) => {
@@ -3335,6 +3446,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                             </span>
                           )}
                           {isDraftTab && <span className="ne-tab-dirty-dot" aria-hidden="true" />}
+                          {(tabIsHtml || tabIsNotebook) && (
+                            <span className="ne-tab-doc-ic" aria-hidden="true">
+                              <Icon name={tabIsHtml ? 'globe' : 'code'} size={12} />
+                            </span>
+                          )}
                           <span className="ne-tab-title truncate">{title}</span>
                           {!tab.pinned && (
                             <button
@@ -3364,30 +3480,75 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   </div>
 
                   <div className="ne-tabs-right">
-                    {/* Direct Live / Source / Read Segmented Mode Switcher */}
-                    <div className="ne-mode-seg" role="group" aria-label={t('modeLive')}>
-                      <button
-                        type="button"
-                        className={`ne-mode-btn ${editorMode === 'live' ? 'active' : ''}`}
-                        onClick={() => setModePersisted('live')}
-                      >
-                        {t('modeLive')}
-                      </button>
-                      <button
-                        type="button"
-                        className={`ne-mode-btn ${editorMode === 'source' ? 'active' : ''}`}
-                        onClick={() => setModePersisted('source')}
-                      >
-                        {t('modeSource')}
-                      </button>
-                      <button
-                        type="button"
-                        className={`ne-mode-btn ${editorMode === 'read' ? 'active' : ''}`}
-                        onClick={() => setModePersisted('read')}
-                      >
-                        {t('modeRead')}
-                      </button>
-                    </div>
+                    {/* Doc-kind-aware Mode Switcher (Markdown: Live/Source/Read, HTML: Preview/Split/Source, Notebook: Notebook/Raw JSON) */}
+                    {activeDocKind === 'html' ? (
+                      <div className="ne-mode-seg" role="group" aria-label={t('htmlViewMode')}>
+                        <button
+                          type="button"
+                          className={`ne-mode-btn ${htmlMode === 'preview' ? 'active' : ''}`}
+                          onClick={() => setHtmlModePersisted('preview')}
+                        >
+                          {t('htmlModePreview')}
+                        </button>
+                        {!effectiveSplit && (
+                          <button
+                            type="button"
+                            className={`ne-mode-btn ${htmlMode === 'split' ? 'active' : ''}`}
+                            onClick={() => setHtmlModePersisted('split')}
+                          >
+                            {t('htmlModeSplit')}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={`ne-mode-btn ${htmlMode === 'source' ? 'active' : ''}`}
+                          onClick={() => setHtmlModePersisted('source')}
+                        >
+                          {t('htmlModeSource')}
+                        </button>
+                      </div>
+                    ) : activeDocKind === 'notebook' ? (
+                      <div className="ne-mode-seg" role="group" aria-label={tNb('viewModeToggle')}>
+                        <button
+                          type="button"
+                          className={`ne-mode-btn ${notebookMode === 'notebook' ? 'active' : ''}`}
+                          onClick={() => setNotebookMode('notebook')}
+                        >
+                          {tNb('previewMode')}
+                        </button>
+                        <button
+                          type="button"
+                          className={`ne-mode-btn ${notebookMode === 'raw' ? 'active' : ''}`}
+                          onClick={() => setNotebookMode('raw')}
+                        >
+                          {tNb('rawJsonMode')}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="ne-mode-seg" role="group" aria-label={t('modeLive')}>
+                        <button
+                          type="button"
+                          className={`ne-mode-btn ${editorMode === 'live' ? 'active' : ''}`}
+                          onClick={() => setModePersisted('live')}
+                        >
+                          {t('modeLive')}
+                        </button>
+                        <button
+                          type="button"
+                          className={`ne-mode-btn ${editorMode === 'source' ? 'active' : ''}`}
+                          onClick={() => setModePersisted('source')}
+                        >
+                          {t('modeSource')}
+                        </button>
+                        <button
+                          type="button"
+                          className={`ne-mode-btn ${editorMode === 'read' ? 'active' : ''}`}
+                          onClick={() => setModePersisted('read')}
+                        >
+                          {t('modeRead')}
+                        </button>
+                      </div>
+                    )}
 
                     <button
                       type="button"
@@ -3426,29 +3587,65 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
               {/* Mobile Compact Top Actions Bar for Mode Switcher + Right Dock Tabs */}
               {narrow && activeDetail && (
                 <div className="ne-mobile-dock-bar">
-                  <div className="ne-mode-seg">
-                    <button
-                      type="button"
-                      className={`ne-mode-btn ${editorMode === 'live' ? 'active' : ''}`}
-                      onClick={() => setModePersisted('live')}
-                    >
-                      {t('modeLive')}
-                    </button>
-                    <button
-                      type="button"
-                      className={`ne-mode-btn ${editorMode === 'source' ? 'active' : ''}`}
-                      onClick={() => setModePersisted('source')}
-                    >
-                      {t('modeSource')}
-                    </button>
-                    <button
-                      type="button"
-                      className={`ne-mode-btn ${editorMode === 'read' ? 'active' : ''}`}
-                      onClick={() => setModePersisted('read')}
-                    >
-                      {t('modeRead')}
-                    </button>
-                  </div>
+                  {activeDocKind === 'html' ? (
+                    <div className="ne-mode-seg" role="group" aria-label={t('htmlViewMode')}>
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${htmlMode !== 'source' ? 'active' : ''}`}
+                        onClick={() => setHtmlModePersisted('preview')}
+                      >
+                        {t('htmlModePreview')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${htmlMode === 'source' ? 'active' : ''}`}
+                        onClick={() => setHtmlModePersisted('source')}
+                      >
+                        {t('htmlModeSource')}
+                      </button>
+                    </div>
+                  ) : activeDocKind === 'notebook' ? (
+                    <div className="ne-mode-seg" role="group" aria-label={tNb('viewModeToggle')}>
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${notebookMode === 'notebook' ? 'active' : ''}`}
+                        onClick={() => setNotebookMode('notebook')}
+                      >
+                        {tNb('previewMode')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${notebookMode === 'raw' ? 'active' : ''}`}
+                        onClick={() => setNotebookMode('raw')}
+                      >
+                        {tNb('rawJsonMode')}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="ne-mode-seg">
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${editorMode === 'live' ? 'active' : ''}`}
+                        onClick={() => setModePersisted('live')}
+                      >
+                        {t('modeLive')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${editorMode === 'source' ? 'active' : ''}`}
+                        onClick={() => setModePersisted('source')}
+                      >
+                        {t('modeSource')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${editorMode === 'read' ? 'active' : ''}`}
+                        onClick={() => setModePersisted('read')}
+                      >
+                        {t('modeRead')}
+                      </button>
+                    </div>
+                  )}
                   <div className="ne-mobile-dock-acts">
                     <button
                       type="button"
@@ -3504,6 +3701,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     vaultId={vaultId}
                     vaultName={activeVault?.name ?? t('defaultVault')}
                     notePath={primaryPath}
+                    anchor={anchorSignal.path && anchorSignal.path === primaryPath ? anchorSignal.anchor ?? null : null}
+                    anchorSeq={anchorSignal.path && anchorSignal.path === primaryPath ? anchorSignal.seq : 0}
                     draft={primaryPath ? draftById.get(primaryPath) ?? null : null}
                     savingDraft={Boolean(primaryPath && savingDraftIds.includes(primaryPath))}
                     onUpdateDraft={(id, updater) => {
@@ -3512,6 +3711,10 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     onSaveDraft={(id) => void handleSaveDraft(id)}
                     version={ns.version}
                     editorMode={editorMode}
+                    htmlMode={htmlMode}
+                    onHtmlModeChange={setHtmlModePersisted}
+                    notebookMode={notebookMode}
+                    onNotebookModeChange={setNotebookMode}
                     wideCanvas={wideCanvas}
                     narrow={narrow}
                     showListToggle
@@ -3601,6 +3804,10 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                         onSaveDraft={(id) => void handleSaveDraft(id)}
                         version={ns.version}
                         editorMode={editorMode}
+                        htmlMode={htmlMode}
+                        onHtmlModeChange={setHtmlModePersisted}
+                        notebookMode={notebookMode}
+                        onNotebookModeChange={setNotebookMode}
                         wideCanvas={false}
                         narrow={false}
                         canBack={secondaryHistory.back.length > 0}
@@ -3832,6 +4039,128 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   <div className="muted small">{t('allowAiWriteHint')}</div>
                 </div>
               </label>
+
+              <div className="notes-set-section">
+                <div className="notes-set-section-hd">{t('artifactsSectionTitle')}</div>
+
+                <label className={`notes-set-toggle ${!bootstrap.settings.mcpEnabled ? 'disabled' : ''}`}>
+                  <input
+                    type="checkbox"
+                    disabled={!bootstrap.settings.mcpEnabled}
+                    checked={bootstrap.settings.artifactEnabled ?? true}
+                    onChange={async (e) => {
+                      await notesCall('notes.settings.set', { artifactEnabled: e.target.checked }, src).catch(errorToast);
+                      void refreshNotesBootstrap(src || undefined);
+                    }}
+                  />
+                  <div className="notes-set-toggle-copy">
+                    <div className="notes-set-lbl">{t('artifactEnabledLabel')}</div>
+                    <div className="muted small">{t('artifactEnabledHint')}</div>
+                  </div>
+                </label>
+
+                <div className={`notes-set-field ${!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true) ? 'disabled' : ''}`}>
+                  <label className="notes-set-field-lbl" htmlFor="notes-set-art-vault">
+                    {t('artifactVaultLabel')}
+                  </label>
+                  <select
+                    id="notes-set-art-vault"
+                    className="notes-set-select"
+                    disabled={!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true)}
+                    value={bootstrap.settings.artifactVaultId ?? ''}
+                    onChange={async (e) => {
+                      await notesCall('notes.settings.set', { artifactVaultId: e.target.value || null }, src).catch(errorToast);
+                      void refreshNotesBootstrap(src || undefined);
+                    }}
+                  >
+                    <option value="">{t('artifactVaultDefault')}</option>
+                    {vaults.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className={`notes-set-field ${!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true) ? 'disabled' : ''}`}>
+                  <label className="notes-set-field-lbl" htmlFor="notes-set-art-folder">
+                    {t('artifactFolderLabel')}
+                  </label>
+                  <input
+                    id="notes-set-art-folder"
+                    type="text"
+                    className="notes-set-input"
+                    disabled={!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true)}
+                    defaultValue={bootstrap.settings.artifactFolder ?? 'AI Artifacts'}
+                    key={`af-${bootstrap.settings.artifactFolder ?? 'AI Artifacts'}`}
+                    placeholder={t('artifactFolderPlaceholder')}
+                    onBlur={async (e) => {
+                      const next = e.target.value.trim() || 'AI Artifacts';
+                      if (next === (bootstrap.settings.artifactFolder ?? 'AI Artifacts')) return;
+                      await notesCall('notes.settings.set', { artifactFolder: next }, src).catch(errorToast);
+                      void refreshNotesBootstrap(src || undefined);
+                    }}
+                  />
+                </div>
+
+                <div className={`notes-set-field ${!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true) ? 'disabled' : ''}`}>
+                  <label className="notes-set-field-lbl" htmlFor="notes-set-art-group">
+                    {t('artifactGroupByLabel')}
+                  </label>
+                  <select
+                    id="notes-set-art-group"
+                    className="notes-set-select"
+                    disabled={!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true)}
+                    value={bootstrap.settings.artifactGroupBy ?? 'project'}
+                    onChange={async (e) => {
+                      await notesCall('notes.settings.set', { artifactGroupBy: e.target.value }, src).catch(errorToast);
+                      void refreshNotesBootstrap(src || undefined);
+                    }}
+                  >
+                    <option value="project">{t('artifactGroupByProject')}</option>
+                    <option value="date">{t('artifactGroupByDate')}</option>
+                    <option value="flat">{t('artifactGroupByFlat')}</option>
+                  </select>
+                </div>
+
+                <div className={`notes-set-field ${!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true) || bootstrap.settings.writePolicy === 'readonly' ? 'disabled' : ''}`}>
+                  <label className="notes-set-field-lbl" htmlFor="notes-set-art-wmode">
+                    {t('artifactWriteModeLabel')}
+                  </label>
+                  <select
+                    id="notes-set-art-wmode"
+                    className="notes-set-select"
+                    disabled={!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true) || bootstrap.settings.writePolicy === 'readonly'}
+                    value={bootstrap.settings.artifactWriteMode ?? 'direct'}
+                    onChange={async (e) => {
+                      await notesCall('notes.settings.set', { artifactWriteMode: e.target.value }, src).catch(errorToast);
+                      void refreshNotesBootstrap(src || undefined);
+                    }}
+                  >
+                    <option value="direct">{t('artifactWriteModeDirect')}</option>
+                    <option value="followPolicy">{t('artifactWriteModeFollowPolicy')}</option>
+                  </select>
+                  <div className="muted small">{t('artifactWriteModeHint')}</div>
+                </div>
+
+                <label
+                  className={`notes-set-toggle ${!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true) || bootstrap.settings.writePolicy === 'readonly' ? 'disabled' : ''}`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!bootstrap.settings.mcpEnabled || !(bootstrap.settings.artifactEnabled ?? true) || bootstrap.settings.writePolicy === 'readonly'}
+                    checked={bootstrap.settings.allowArtifactsInPlan ?? true}
+                    onChange={async (e) => {
+                      await notesCall('notes.settings.set', { allowArtifactsInPlan: e.target.checked }, src).catch(errorToast);
+                      void refreshNotesBootstrap(src || undefined);
+                    }}
+                  />
+                  <div className="notes-set-toggle-copy">
+                    <div className="notes-set-lbl">{t('allowArtifactsInPlanLabel')}</div>
+                    <div className="muted small">{t('allowArtifactsInPlanHint')}</div>
+                  </div>
+                </label>
+              </div>
             </div>
             <div className="ui-modal-ft">
               <button type="button" className="btn primary" onClick={() => setSettingsOpen(false)}>

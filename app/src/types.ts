@@ -379,6 +379,7 @@ export interface SessionClientMcp {
   clientId: string;
   tools?: unknown[];
   offline?: Record<string, string>;
+  instructions?: string;
 }
 
 export interface BotLink {

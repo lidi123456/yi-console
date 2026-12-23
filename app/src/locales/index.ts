@@ -42,6 +42,7 @@ import zhMemory from './zh/memory.json';
 import zhMermaidBlock from './zh/mermaidBlock.json';
 import zhModelPicker from './zh/modelPicker.json';
 import zhNewSession from './zh/newSession.json';
+import zhNotebook from './zh/notebook.json';
 import zhNotes from './zh/notes.json';
 import zhOverlay from './zh/overlay.json';
 import zhPalette from './zh/palette.json';
@@ -109,6 +110,7 @@ import enMemory from './en/memory.json';
 import enMermaidBlock from './en/mermaidBlock.json';
 import enModelPicker from './en/modelPicker.json';
 import enNewSession from './en/newSession.json';
+import enNotebook from './en/notebook.json';
 import enNotes from './en/notes.json';
 import enOverlay from './en/overlay.json';
 import enPalette from './en/palette.json';
@@ -179,6 +181,7 @@ export const resources = {
     mermaidBlock: zhMermaidBlock,
     modelPicker: zhModelPicker,
     newSession: zhNewSession,
+    notebook: zhNotebook,
     notes: zhNotes,
     overlay: zhOverlay,
     palette: zhPalette,
@@ -248,6 +251,7 @@ export const resources = {
     mermaidBlock: enMermaidBlock,
     modelPicker: enModelPicker,
     newSession: enNewSession,
+    notebook: enNotebook,
     notes: enNotes,
     overlay: enOverlay,
     palette: enPalette,

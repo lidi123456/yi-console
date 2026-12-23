@@ -1047,6 +1047,9 @@ pub struct ClientMcp {
     /// Text returned for a tool call while the client is offline, per tool name; tools not listed fail with an error
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub offline: std::collections::BTreeMap<String, String>,
+    /// Optional capability instructions delivered via MCP initialize, system prompt, and ACP reminders (excluded from launch fingerprint)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 /// Summary of a waiting approval / question
@@ -3303,6 +3306,12 @@ pub mod methods {
     pub const FS_LIST: &str = "fs.list";
     /// {path, tail?} -> {path, size, modified, truncated, binary, content}; with image: true (≤10MB) or raw: true (any file ≤50MB) returns {path, size, modified, base64}
     pub const FS_READ: &str = "fs.read";
+    /// {path, maxInlineOutputBytes?} -> {path, size, modified, etag, content, detachedCount, truncated}: read a `.ipynb` notebook (≤20 MiB) with oversized outputs detached as `__yiOutputRef`
+    pub const FS_READ_NOTEBOOK: &str = "fs.readNotebook";
+    /// {path, refId, expectedEtag?, sha256?} -> {refId, mime, value, sha256, bytes}: lazily fetch a single detached notebook output
+    pub const FS_READ_NOTEBOOK_OUTPUT: &str = "fs.readNotebookOutput";
+    /// {path, content, expectedEtag?} -> {path, size, modified, etag}: save a `.ipynb` notebook while losslessly rehydrating unchanged `__yiOutputRef` entries from disk
+    pub const FS_WRITE_NOTEBOOK: &str = "fs.writeNotebook";
     /// {path, content, expectModified?, createOnly?} -> {path, size, modified}
     pub const FS_WRITE: &str = "fs.write";
     /// {path}: create a folder

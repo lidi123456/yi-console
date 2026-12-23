@@ -11,6 +11,10 @@ use std::path::Path;
 const MAX_READ: u64 = 1024 * 1024;
 /// Size limit for image previews in the file panel
 const MAX_IMAGE: u64 = 10 * 1024 * 1024;
+/// Dedicated `.ipynb` notebook limits (keeps generic `MAX_READ` at 1 MiB unchanged)
+const MAX_NOTEBOOK_READ: u64 = 20 * 1024 * 1024;
+const DEFAULT_INLINE_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_SINGLE_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 
 fn map_not_found(path: &Path, e: std::io::Error) -> anyhow::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
@@ -1576,6 +1580,650 @@ pub fn write(
     Ok(json!({ "path": p.display().to_string(), "size": m.len(), "modified": mtime(&m) }))
 }
 
+fn ensure_ipynb_path(p: &Path) -> Result<()> {
+    let ok = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
+    if !ok {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.invalidNotebookPath",
+            "Path must have a .ipynb extension",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn notebook_etag(mod_ms: i64, bytes: &[u8]) -> String {
+    let full = sha256_hex_bytes(bytes);
+    format!("{mod_ms}:{}", &full[..16])
+}
+
+fn sanitize_output_ref_key(key: &str) -> String {
+    key.replace(['/', '+'], "_")
+}
+
+fn notebook_conflict(msg: &'static str) -> anyhow::Error {
+    AppError::coded(error_codes::CONFLICT, "fs.modifiedConflict", msg).into()
+}
+
+fn notebook_invalid_ref_err() -> anyhow::Error {
+    AppError::coded(
+        error_codes::CONFLICT,
+        "fs.invalidNotebook",
+        "Unresolved or invalid notebook output reference; reload before saving",
+    )
+    .into()
+}
+
+fn notebook_too_large_err() -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "fs.notebookTooLarge",
+        "Notebook exceeds the 20MB size limit",
+    )
+    .param("limitMb", 20)
+    .into()
+}
+
+fn notebook_output_too_large_err() -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "fs.notebookOutputTooLarge",
+        "Notebook output exceeds the 10MB size limit",
+    )
+    .param("limitMb", 10)
+    .into()
+}
+
+fn notebook_non_regular_err() -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "fs.invalidPath",
+        "Notebook path must be a regular file",
+    )
+    .into()
+}
+
+/// Resolve an existing notebook path: dereference symlinks (rejecting dangling symlinks and
+/// non-`.ipynb` targets) and reject directories or non-regular files (such as FIFOs or devices)
+/// before opening so `spawn_blocking` cannot hang.
+fn resolve_existing_notebook_path(p: &Path) -> Result<std::path::PathBuf> {
+    let sym_meta = std::fs::symlink_metadata(p).map_err(|e| map_not_found(p, e))?;
+    if sym_meta.file_type().is_symlink() {
+        let resolved = std::fs::canonicalize(p).map_err(|e| map_not_found(p, e))?;
+        ensure_ipynb_path(&resolved)?;
+        let target_meta = std::fs::symlink_metadata(&resolved).map_err(|e| map_not_found(&resolved, e))?;
+        if target_meta.is_dir() {
+            return Err(is_directory_err());
+        }
+        if !target_meta.is_file() {
+            return Err(notebook_non_regular_err());
+        }
+        return Ok(resolved);
+    }
+    if sym_meta.is_dir() {
+        return Err(is_directory_err());
+    }
+    if !sym_meta.is_file() {
+        return Err(notebook_non_regular_err());
+    }
+    Ok(p.to_path_buf())
+}
+
+fn read_notebook_bytes(p: &Path) -> Result<(Vec<u8>, std::fs::Metadata, std::path::PathBuf)> {
+    let target = resolve_existing_notebook_path(p)?;
+    let f = match std::fs::File::open(&target) {
+        Ok(f) => f,
+        Err(e) => {
+            if std::fs::metadata(&target).is_ok_and(|m| m.is_dir()) {
+                return Err(is_directory_err());
+            }
+            return Err(map_not_found(&target, e));
+        }
+    };
+    let meta = f.metadata()?;
+    if meta.is_dir() {
+        return Err(is_directory_err());
+    }
+    if !meta.is_file() {
+        return Err(notebook_non_regular_err());
+    }
+    if meta.len() > MAX_NOTEBOOK_READ {
+        return Err(notebook_too_large_err());
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(MAX_NOTEBOOK_READ + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_NOTEBOOK_READ {
+        return Err(notebook_too_large_err());
+    }
+    Ok((buf, meta, target))
+}
+
+fn parse_notebook_json(bytes: &[u8]) -> Result<Value> {
+    let doc: Value = serde_json::from_slice(bytes).map_err(|e| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.invalidNotebook",
+            format!("Invalid .ipynb JSON: {e}"),
+        )
+    })?;
+    if !doc.is_object() {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.invalidNotebook",
+            "Invalid .ipynb JSON: expected top-level object",
+        )
+        .into());
+    }
+    Ok(doc)
+}
+
+fn is_yi_output_ref(v: &Value) -> Option<&Value> {
+    let obj = v.as_object()?;
+    (obj.len() == 1).then(|| obj.get("__yiOutputRef")).flatten()
+}
+
+fn value_contains_yi_output_ref(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            if map.contains_key("__yiOutputRef") {
+                return true;
+            }
+            map.values().any(value_contains_yi_output_ref)
+        }
+        Value::Array(arr) => arr.iter().any(value_contains_yi_output_ref),
+        _ => false,
+    }
+}
+
+/// Check strictly within `cells[*].outputs[*]` whether any `__yiOutputRef` placeholder is present.
+fn has_yi_output_ref_in_outputs(doc: &Value) -> bool {
+    let Some(cells) = doc.get("cells").and_then(Value::as_array) else {
+        return false;
+    };
+    for cell in cells {
+        let Some(outputs) = cell.get("outputs").and_then(Value::as_array) else {
+            continue;
+        };
+        if outputs.iter().any(value_contains_yi_output_ref) {
+            return true;
+        }
+    }
+    false
+}
+
+fn visit_notebook_outputs<F>(doc: &Value, mut f: F)
+where
+    F: FnMut(String, String, &Value),
+{
+    let Some(cells) = doc.get("cells").and_then(Value::as_array) else {
+        return;
+    };
+    for (ci, cell) in cells.iter().enumerate() {
+        let Some(outputs) = cell.get("outputs").and_then(Value::as_array) else {
+            continue;
+        };
+        for (oi, output) in outputs.iter().enumerate() {
+            if let Some(data) = output.get("data").and_then(Value::as_object) {
+                for (mime, val) in data {
+                    let safe = sanitize_output_ref_key(mime);
+                    let ref_id = format!("c{ci}-o{oi}-{safe}");
+                    f(ref_id, mime.clone(), val);
+                }
+            }
+            let out_type = output.get("output_type").and_then(Value::as_str).unwrap_or("");
+            if out_type == "stream" {
+                if let Some(val) = output.get("text").filter(|v| !v.is_null()) {
+                    let stream_name = output
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("stdout");
+                    let kind = format!("stream/{stream_name}");
+                    let safe = sanitize_output_ref_key(&kind);
+                    let ref_id = format!("c{ci}-o{oi}-{safe}");
+                    f(ref_id, kind, val);
+                }
+            } else if out_type == "error" {
+                if let Some(val) = output.get("traceback").filter(|v| !v.is_null()) {
+                    let kind = "error/traceback".to_string();
+                    let safe = sanitize_output_ref_key(&kind);
+                    let ref_id = format!("c{ci}-o{oi}-{safe}");
+                    f(ref_id, kind, val);
+                }
+            }
+        }
+    }
+}
+
+fn detach_notebook_outputs(doc: &mut Value, threshold: usize) -> Result<usize> {
+    let mut detached = 0usize;
+    let Some(cells) = doc.get_mut("cells").and_then(Value::as_array_mut) else {
+        return Ok(0);
+    };
+    for (ci, cell) in cells.iter_mut().enumerate() {
+        let Some(outputs) = cell.get_mut("outputs").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for (oi, output) in outputs.iter_mut().enumerate() {
+            let Some(out_obj) = output.as_object_mut() else {
+                continue;
+            };
+            if let Some(data) = out_obj.get_mut("data").and_then(Value::as_object_mut) {
+                for (mime, val) in data.iter_mut() {
+                    if is_yi_output_ref(val).is_some() {
+                        continue;
+                    }
+                    let serialized = serde_json::to_vec(val)?;
+                    if serialized.len() > threshold {
+                        let safe = sanitize_output_ref_key(mime);
+                        let ref_id = format!("c{ci}-o{oi}-{safe}");
+                        let sha = sha256_hex_bytes(&serialized);
+                        *val = json!({
+                            "__yiOutputRef": {
+                                "id": ref_id,
+                                "mime": mime,
+                                "bytes": serialized.len(),
+                                "sha256": sha,
+                            }
+                        });
+                        detached += 1;
+                    }
+                }
+            }
+            let out_type = out_obj
+                .get("output_type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if out_type == "stream" {
+                let stream_name = out_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("stdout")
+                    .to_string();
+                if let Some(val) = out_obj
+                    .get_mut("text")
+                    .filter(|v| !v.is_null() && is_yi_output_ref(v).is_none())
+                {
+                    let serialized = serde_json::to_vec(val)?;
+                    if serialized.len() > threshold {
+                        let kind = format!("stream/{stream_name}");
+                        let safe = sanitize_output_ref_key(&kind);
+                        let ref_id = format!("c{ci}-o{oi}-{safe}");
+                        let sha = sha256_hex_bytes(&serialized);
+                        *val = json!({
+                            "__yiOutputRef": {
+                                "id": ref_id,
+                                "mime": kind,
+                                "bytes": serialized.len(),
+                                "sha256": sha,
+                            }
+                        });
+                        detached += 1;
+                    }
+                }
+            } else if out_type == "error" {
+                if let Some(val) = out_obj
+                    .get_mut("traceback")
+                    .filter(|v| !v.is_null() && is_yi_output_ref(v).is_none())
+                {
+                    let serialized = serde_json::to_vec(val)?;
+                    if serialized.len() > threshold {
+                        let kind = "error/traceback";
+                        let safe = sanitize_output_ref_key(kind);
+                        let ref_id = format!("c{ci}-o{oi}-{safe}");
+                        let sha = sha256_hex_bytes(&serialized);
+                        *val = json!({
+                            "__yiOutputRef": {
+                                "id": ref_id,
+                                "mime": kind,
+                                "bytes": serialized.len(),
+                                "sha256": sha,
+                            }
+                        });
+                        detached += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(detached)
+}
+
+fn rehydrate_output_slot(
+    val: &mut Value,
+    by_id_sha: &HashMap<(String, String), (Value, usize)>,
+    by_sha: &HashMap<String, (Value, usize)>,
+    running_bytes: &mut usize,
+) -> Result<()> {
+    let (id, sha) = {
+        let Some(ref_meta) = is_yi_output_ref(val) else {
+            return Ok(());
+        };
+        let id = ref_meta
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let sha = ref_meta
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        (id, sha)
+    };
+    if id.is_empty() || sha.is_empty() {
+        return Err(notebook_invalid_ref_err());
+    }
+    let found = by_id_sha
+        .get(&(id, sha.clone()))
+        .or_else(|| by_sha.get(&sha));
+    match found {
+        Some((raw, orig_bytes)) => {
+            let placeholder_bytes = serde_json::to_vec(val).map(|v| v.len()).unwrap_or(0);
+            let next_bytes = running_bytes
+                .saturating_sub(placeholder_bytes)
+                .saturating_add(*orig_bytes);
+            if next_bytes as u64 > MAX_NOTEBOOK_READ {
+                return Err(notebook_too_large_err());
+            }
+            *running_bytes = next_bytes;
+            *val = raw.clone();
+            Ok(())
+        }
+        None => Err(notebook_invalid_ref_err()),
+    }
+}
+
+fn rehydrate_notebook_outputs(
+    doc: &mut Value,
+    by_id_sha: &HashMap<(String, String), (Value, usize)>,
+    by_sha: &HashMap<String, (Value, usize)>,
+    initial_bytes: usize,
+) -> Result<()> {
+    let mut running_bytes = initial_bytes;
+    if let Some(cells) = doc.get_mut("cells").and_then(Value::as_array_mut) {
+        for cell in cells.iter_mut() {
+            let Some(outputs) = cell.get_mut("outputs").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for output in outputs.iter_mut() {
+                let Some(out_obj) = output.as_object_mut() else {
+                    continue;
+                };
+                if let Some(data) = out_obj.get_mut("data").and_then(Value::as_object_mut) {
+                    for val in data.values_mut() {
+                        rehydrate_output_slot(val, by_id_sha, by_sha, &mut running_bytes)?;
+                    }
+                }
+                if let Some(val) = out_obj.get_mut("text") {
+                    rehydrate_output_slot(val, by_id_sha, by_sha, &mut running_bytes)?;
+                }
+                if let Some(val) = out_obj.get_mut("traceback") {
+                    rehydrate_output_slot(val, by_id_sha, by_sha, &mut running_bytes)?;
+                }
+            }
+        }
+    }
+    if has_yi_output_ref_in_outputs(doc) {
+        return Err(notebook_invalid_ref_err());
+    }
+    Ok(())
+}
+
+fn atomic_write_notebook(
+    p: &Path,
+    bytes: &[u8],
+    preserve_perms: Option<&std::fs::Permissions>,
+) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = preserve_perms;
+    let parent = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    // Use a fixed-length temp filename to avoid ENAMETOOLONG on long notebook names.
+    let tmp = parent.join(format!(".yi-nb-tmp.{}", uuid::Uuid::new_v4().simple()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if preserve_perms.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Create restricted before writing sensitive content, then restore original perms.
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        let _ = f.sync_all();
+        #[cfg(unix)]
+        if let Some(perms) = preserve_perms {
+            f.set_permissions(perms.clone())?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Read a `.ipynb` notebook (up to 20 MiB), detaching any cell output payload larger than
+/// `max_inline_output_bytes` (default 128 KiB) into a `__yiOutputRef` placeholder.
+/// Passing `Some(0)` disables detachment and returns the full raw JSON untouched.
+pub fn read_notebook(path: &str, max_inline_output_bytes: Option<usize>) -> Result<Value> {
+    let p = crate::paths::expand(path);
+    ensure_ipynb_path(&p)?;
+    let (bytes, meta, _) = read_notebook_bytes(&p)?;
+    let mod_ms = mtime(&meta);
+    let etag = notebook_etag(mod_ms, &bytes);
+    let mut doc = parse_notebook_json(&bytes)?;
+    let threshold = max_inline_output_bytes.unwrap_or(DEFAULT_INLINE_OUTPUT_BYTES);
+    let detached_count = if threshold == 0 {
+        0
+    } else {
+        detach_notebook_outputs(&mut doc, threshold)?
+    };
+    let content = if detached_count == 0 {
+        String::from_utf8(bytes).map_err(|e| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "fs.invalidNotebook",
+                format!("Invalid .ipynb UTF-8: {e}"),
+            )
+        })?
+    } else {
+        serde_json::to_string(&doc)?
+    };
+    Ok(json!({
+        "path": p.display().to_string(),
+        "size": meta.len(),
+        "modified": mod_ms,
+        "etag": etag,
+        "content": content,
+        "detachedCount": detached_count,
+        "truncated": false,
+    }))
+}
+
+/// Lazily fetch a single detached `.ipynb` output value by `ref_id`, enforcing optional `expected_etag`
+/// and `expected_sha256` consistency checks and the 10 MiB single-output limit.
+pub fn read_notebook_output(
+    path: &str,
+    ref_id: &str,
+    expected_etag: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<Value> {
+    let p = crate::paths::expand(path);
+    ensure_ipynb_path(&p)?;
+    let ref_id = ref_id.trim();
+    let (bytes, meta, _) = read_notebook_bytes(&p)?;
+    let disk_etag = notebook_etag(mtime(&meta), &bytes);
+    let expected_etag = expected_etag.map(str::trim).filter(|e| !e.is_empty());
+    let expected_sha = expected_sha256.map(str::trim).filter(|s| !s.is_empty());
+    if expected_etag.is_some_and(|e| e != disk_etag) {
+        return Err(notebook_conflict("Notebook changed on disk"));
+    }
+    let doc = parse_notebook_json(&bytes)?;
+    let mut exact_match: Option<(String, Value, String, usize)> = None;
+    let mut sha_fallback: Option<(String, Value, String, usize)> = None;
+    let mut id_only_match: Option<(String, Value)> = None;
+    visit_notebook_outputs(&doc, |id, mime, val| {
+        if exact_match.is_some() || (expected_sha.is_none() && id_only_match.is_some()) {
+            return;
+        }
+        if let Some(exp_sha) = expected_sha {
+            if let Ok(serialized) = serde_json::to_vec(val) {
+                let sha = sha256_hex_bytes(&serialized);
+                if sha.eq_ignore_ascii_case(exp_sha) {
+                    if id == ref_id {
+                        exact_match = Some((mime, val.clone(), sha, serialized.len()));
+                    } else if sha_fallback.is_none() {
+                        sha_fallback = Some((mime, val.clone(), sha, serialized.len()));
+                    }
+                }
+            }
+        } else if id == ref_id {
+            id_only_match = Some((mime, val.clone()));
+        }
+    });
+    let (mime, value, sha, raw_len) = if expected_sha.is_some() {
+        let Some(found) = exact_match.or(sha_fallback) else {
+            return Err(notebook_conflict("Notebook output changed on disk"));
+        };
+        found
+    } else {
+        let Some((mime, value)) = id_only_match else {
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "fs.notebookOutputNotFound",
+                format!("Notebook output reference not found: {ref_id}"),
+            )
+            .param("refId", ref_id)
+            .into());
+        };
+        let serialized = serde_json::to_vec(&value)?;
+        let raw_len = serialized.len();
+        let sha = sha256_hex_bytes(&serialized);
+        (mime, value, sha, raw_len)
+    };
+    if raw_len > MAX_SINGLE_OUTPUT_BYTES {
+        return Err(notebook_output_too_large_err());
+    }
+    Ok(json!({
+        "refId": ref_id,
+        "mime": mime,
+        "value": value,
+        "sha256": sha,
+        "bytes": raw_len,
+        "etag": disk_etag,
+    }))
+}
+
+/// Atomically save a `.ipynb` notebook after checking `expected_etag` and losslessly rehydrating
+/// any `__yiOutputRef` placeholders from the original on-disk notebook outputs.
+pub fn write_notebook(path: &str, content: &str, expected_etag: Option<&str>) -> Result<Value> {
+    let p = crate::paths::expand(path);
+    ensure_ipynb_path(&p)?;
+    if content.len() as u64 > MAX_NOTEBOOK_READ {
+        return Err(notebook_too_large_err());
+    }
+    let mut doc = parse_notebook_json(content.as_bytes())?;
+    if !doc.get("cells").is_some_and(Value::is_array) {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.invalidNotebook",
+            "Invalid .ipynb JSON: expected object with cells array",
+        )
+        .into());
+    }
+
+    let expected_etag = expected_etag.map(str::trim).filter(|e| !e.is_empty());
+    let mut by_id_sha: HashMap<(String, String), (Value, usize)> = HashMap::new();
+    let mut by_sha: HashMap<String, (Value, usize)> = HashMap::new();
+    let (write_target, existing_perms) = match std::fs::symlink_metadata(&p) {
+        Ok(_) => {
+            let (disk_bytes, disk_meta, resolved_target) = read_notebook_bytes(&p)?;
+            let disk_etag = notebook_etag(mtime(&disk_meta), &disk_bytes);
+            if expected_etag.is_some_and(|e| e != disk_etag) {
+                return Err(notebook_conflict("Notebook changed on disk"));
+            }
+            if let Ok(disk_doc) = parse_notebook_json(&disk_bytes) {
+                visit_notebook_outputs(&disk_doc, |ref_id, _mime, val| {
+                    if is_yi_output_ref(val).is_some() {
+                        return;
+                    }
+                    if let Ok(serialized) = serde_json::to_vec(val) {
+                        let byte_len = serialized.len();
+                        let sha = sha256_hex_bytes(&serialized);
+                        by_id_sha.insert((ref_id, sha.clone()), (val.clone(), byte_len));
+                        by_sha.entry(sha).or_insert_with(|| (val.clone(), byte_len));
+                    }
+                });
+            }
+            (resolved_target, Some(disk_meta.permissions()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if expected_etag.is_some() {
+                return Err(notebook_conflict("Notebook changed on disk"));
+            }
+            (p.clone(), None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let rehydrated_text: Option<String> = if has_yi_output_ref_in_outputs(&doc) {
+        rehydrate_notebook_outputs(&mut doc, &by_id_sha, &by_sha, content.len())?;
+        let mut formatted = serde_json::to_string_pretty(&doc)?;
+        formatted.push('\n');
+        if formatted.len() as u64 > MAX_NOTEBOOK_READ {
+            // Fall back to compact JSON so legitimate dense notebooks (e.g. GeoJSON/Plotly arrays)
+            // don't exceed the 20 MiB limit solely due to pretty-printing whitespace.
+            let mut compact = serde_json::to_string(&doc)?;
+            compact.push('\n');
+            formatted = compact;
+        }
+        Some(formatted)
+    } else {
+        None
+    };
+    let out_bytes = rehydrated_text
+        .as_deref()
+        .map(str::as_bytes)
+        .unwrap_or_else(|| content.as_bytes());
+    if out_bytes.len() as u64 > MAX_NOTEBOOK_READ {
+        return Err(notebook_too_large_err());
+    }
+
+    atomic_write_notebook(&write_target, out_bytes, existing_perms.as_ref())?;
+    let new_meta = std::fs::metadata(&write_target)?;
+    let new_mod = mtime(&new_meta);
+    let new_etag = notebook_etag(new_mod, out_bytes);
+    Ok(json!({
+        "path": p.display().to_string(),
+        "size": new_meta.len(),
+        "modified": new_mod,
+        "etag": new_etag,
+    }))
+}
+
 /// Whether two paths name the same file on disk (not just equal strings)
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(unix)]
@@ -2634,6 +3282,491 @@ mod tests {
             .unwrap();
         assert_eq!(dec, b"456789");
         assert!(read_raw_range(&mp4_path, Some(&root_dir.display().to_string()), 0, 4).is_err());
+    }
+
+    #[test]
+    fn notebook_read_detaches_large_outputs_and_preserves_max_read() {
+        assert_eq!(MAX_READ, 1024 * 1024);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let non_nb = tmp.path().join("notes.json");
+        std::fs::write(&non_nb, "{}").unwrap();
+        let ext_err = read_notebook(&non_nb.display().to_string(), None).unwrap_err();
+        let ext_app = ext_err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(ext_app.code, error_codes::INVALID_PARAMS);
+        assert_eq!(ext_app.key(), Some("fs.invalidNotebookPath"));
+
+        let big_png = "A".repeat(400);
+        let big_svg = format!("<svg>{}</svg>", "B".repeat(400));
+        let big_stream = "line\n".repeat(100);
+        let big_tb = vec!["frame".repeat(80), "boom".repeat(40)];
+        let nb = json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "id": "cell-0",
+                    "source": ["print('hi')"],
+                    "metadata": {},
+                    "outputs": [
+                        {
+                            "output_type": "display_data",
+                            "data": {
+                                "text/plain": "small",
+                                "image/png": big_png,
+                                "image/svg+xml": big_svg
+                            },
+                            "metadata": {}
+                        },
+                        {
+                            "output_type": "stream",
+                            "name": "stdout",
+                            "text": big_stream
+                        },
+                        {
+                            "output_type": "error",
+                            "ename": "ValueError",
+                            "evalue": "bad",
+                            "traceback": big_tb
+                        }
+                    ]
+                }
+            ]
+        });
+        let nb_path = tmp.path().join("demo.ipynb");
+        std::fs::write(&nb_path, serde_json::to_string_pretty(&nb).unwrap()).unwrap();
+
+        let res = read_notebook(&nb_path.display().to_string(), Some(200)).unwrap();
+        assert_eq!(res["detachedCount"], 4);
+        assert_eq!(res["truncated"], false);
+        let etag = res["etag"].as_str().unwrap();
+        let (_ms, hash_prefix) = etag.split_once(':').unwrap();
+        assert_eq!(hash_prefix.len(), 16);
+
+        let skinny: Value = serde_json::from_str(res["content"].as_str().unwrap()).unwrap();
+        let outs = skinny["cells"][0]["outputs"].as_array().unwrap();
+        assert_eq!(outs[0]["data"]["text/plain"], "small");
+        let png_ref = &outs[0]["data"]["image/png"]["__yiOutputRef"];
+        assert_eq!(png_ref["id"], "c0-o0-image_png");
+        assert_eq!(png_ref["mime"], "image/png");
+        assert_eq!(png_ref["sha256"].as_str().unwrap().len(), 64);
+        assert!(png_ref["bytes"].as_u64().unwrap() > 400);
+
+        let svg_ref = &outs[0]["data"]["image/svg+xml"]["__yiOutputRef"];
+        assert_eq!(svg_ref["id"], "c0-o0-image_svg_xml");
+        assert_eq!(svg_ref["mime"], "image/svg+xml");
+
+        let stream_ref = &outs[1]["text"]["__yiOutputRef"];
+        assert_eq!(stream_ref["id"], "c0-o1-stream_stdout");
+        assert_eq!(stream_ref["mime"], "stream/stdout");
+
+        let tb_ref = &outs[2]["traceback"]["__yiOutputRef"];
+        assert_eq!(tb_ref["id"], "c0-o2-error_traceback");
+        assert_eq!(tb_ref["mime"], "error/traceback");
+
+        // Passing max_inline_output_bytes = Some(0) disables detachment (full raw JSON)
+        let full = read_notebook(&nb_path.display().to_string(), Some(0)).unwrap();
+        assert_eq!(full["detachedCount"], 0);
+        assert!(!full["content"].as_str().unwrap().contains("__yiOutputRef"));
+
+        // Already-detached __yiOutputRef values must be skipped by detach_notebook_outputs (no double-wrapping)
+        let mut already_skinny = skinny.clone();
+        assert_eq!(detach_notebook_outputs(&mut already_skinny, 10).unwrap(), 0);
+    }
+
+    #[test]
+    fn notebook_read_output_enforces_etag_sha256_and_size_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nb_path = tmp.path().join("fetch.ipynb");
+        let big_png = "Z".repeat(512);
+        let nb = json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [{
+                "cell_type": "code",
+                "source": [],
+                "metadata": {},
+                "outputs": [{
+                    "output_type": "display_data",
+                    "data": { "image/png": big_png },
+                    "metadata": {}
+                }]
+            }]
+        });
+        std::fs::write(&nb_path, serde_json::to_string(&nb).unwrap()).unwrap();
+        let path_str = nb_path.display().to_string();
+
+        let read_res = read_notebook(&path_str, Some(100)).unwrap();
+        let etag = read_res["etag"].as_str().unwrap().to_string();
+        let skinny: Value = serde_json::from_str(read_res["content"].as_str().unwrap()).unwrap();
+        let ref_obj = &skinny["cells"][0]["outputs"][0]["data"]["image/png"]["__yiOutputRef"];
+        let ref_id = ref_obj["id"].as_str().unwrap();
+        let sha = ref_obj["sha256"].as_str().unwrap();
+
+        let fetched = read_notebook_output(&path_str, ref_id, Some(&etag), Some(sha)).unwrap();
+        assert_eq!(fetched["refId"], ref_id);
+        assert_eq!(fetched["mime"], "image/png");
+        assert_eq!(fetched["value"], big_png);
+        assert_eq!(fetched["sha256"], sha);
+        assert_eq!(fetched["etag"], etag);
+
+        // Case-insensitive & trimmed expectedSha256 must succeed
+        let upper_sha = format!("  {}  ", sha.to_ascii_uppercase());
+        let fetched_upper = read_notebook_output(&path_str, ref_id, Some(&etag), Some(&upper_sha)).unwrap();
+        assert_eq!(fetched_upper["value"], big_png);
+
+        // Etag mismatch -> CONFLICT with fs.modifiedConflict
+        let etag_err = read_notebook_output(&path_str, ref_id, Some("0:deadbeefdeadbeef"), Some(sha))
+            .unwrap_err();
+        let etag_app = etag_err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(etag_app.code, error_codes::CONFLICT);
+        assert_eq!(etag_app.key(), Some("fs.modifiedConflict"));
+
+        // sha256 mismatch -> CONFLICT with fs.modifiedConflict
+        let sha_err = read_notebook_output(&path_str, ref_id, Some(&etag), Some("0000"))
+            .unwrap_err();
+        let sha_app = sha_err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(sha_app.code, error_codes::CONFLICT);
+        assert_eq!(sha_app.key(), Some("fs.modifiedConflict"));
+
+        // Missing refId -> NOT_FOUND with fs.notebookOutputNotFound + refId param
+        let missing_err = read_notebook_output(&path_str, "c9-o9-image_png", Some(&etag), None)
+            .unwrap_err();
+        let missing_app = missing_err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(missing_app.code, error_codes::NOT_FOUND);
+        assert_eq!(missing_app.key(), Some("fs.notebookOutputNotFound"));
+        assert_eq!(
+            missing_app.detail.as_ref().unwrap().params["refId"],
+            "c9-o9-image_png"
+        );
+
+        // Single output > 10 MiB inside a < 20 MiB notebook -> fs.notebookOutputTooLarge + limitMb=10
+        let huge_path = tmp.path().join("huge-out.ipynb");
+        let huge_payload = "X".repeat(MAX_SINGLE_OUTPUT_BYTES + 1024);
+        let huge_nb = json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [{
+                "cell_type": "code",
+                "source": [],
+                "metadata": {},
+                "outputs": [{
+                    "output_type": "display_data",
+                    "data": { "image/png": huge_payload },
+                    "metadata": {}
+                }]
+            }]
+        });
+        std::fs::write(&huge_path, serde_json::to_string(&huge_nb).unwrap()).unwrap();
+        let huge_err = read_notebook_output(
+            &huge_path.display().to_string(),
+            "c0-o0-image_png",
+            None,
+            None,
+        )
+        .unwrap_err();
+        let huge_app = huge_err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(huge_app.code, error_codes::INVALID_PARAMS);
+        assert_eq!(huge_app.key(), Some("fs.notebookOutputTooLarge"));
+        assert_eq!(huge_app.detail.as_ref().unwrap().params["limitMb"], 10);
+    }
+
+    #[test]
+    fn notebook_write_rehydrates_reordered_and_duplicated_cells_and_rejects_missing_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nb_path = tmp.path().join("edit.ipynb");
+        let big_png = "PNGDATA_".repeat(80);
+        let big_stream = "STDOUT_LINE\n".repeat(40);
+        let original = json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "id": "orig-0",
+                    "source": ["x = 1"],
+                    "metadata": {},
+                    "outputs": [
+                        {
+                            "output_type": "display_data",
+                            "data": { "image/png": big_png },
+                            "metadata": {}
+                        },
+                        {
+                            "output_type": "stream",
+                            "name": "stdout",
+                            "text": big_stream
+                        }
+                    ]
+                }
+            ]
+        });
+        std::fs::write(&nb_path, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+        let path_str = nb_path.display().to_string();
+
+        let read_res = read_notebook(&path_str, Some(100)).unwrap();
+        let etag = read_res["etag"].as_str().unwrap().to_string();
+        let mut skinny: Value = serde_json::from_str(read_res["content"].as_str().unwrap()).unwrap();
+
+        // Reorder by inserting a Markdown cell at index 0, and duplicate the code cell at index 2
+        // with a renumbered ref id (exercising both `(id, sha256)` hit and `sha256` fallback).
+        let orig_cell = skinny["cells"][0].clone();
+        let mut dup_cell = orig_cell.clone();
+        dup_cell["id"] = json!("dup-2");
+        dup_cell["outputs"][0]["data"]["image/png"]["__yiOutputRef"]["id"] = json!("c2-o0-image_png");
+        let upper_png_sha = dup_cell["outputs"][0]["data"]["image/png"]["__yiOutputRef"]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_ascii_uppercase();
+        dup_cell["outputs"][0]["data"]["image/png"]["__yiOutputRef"]["sha256"] = json!(upper_png_sha);
+        skinny["cells"] = json!([
+            { "cell_type": "markdown", "id": "md-top", "source": ["# Heading"], "metadata": {} },
+            orig_cell,
+            dup_cell,
+        ]);
+
+        // Stale etag must fail with CONFLICT + fs.modifiedConflict
+        let stale_err = write_notebook(
+            &path_str,
+            &serde_json::to_string(&skinny).unwrap(),
+            Some("0:stale000000000000"),
+        )
+        .unwrap_err();
+        let stale_app = stale_err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(stale_app.code, error_codes::CONFLICT);
+        assert_eq!(stale_app.key(), Some("fs.modifiedConflict"));
+
+        // Save with valid etag succeeds and losslessly rehydrates both cells
+        let saved = write_notebook(
+            &path_str,
+            &serde_json::to_string(&skinny).unwrap(),
+            Some(&etag),
+        )
+        .unwrap();
+        let new_etag = saved["etag"].as_str().unwrap().to_string();
+        assert_ne!(new_etag, etag);
+
+        let disk_raw = std::fs::read_to_string(&nb_path).unwrap();
+        assert!(
+            !disk_raw.contains("__yiOutputRef"),
+            "saved notebook on disk must never contain __yiOutputRef placeholders"
+        );
+        let disk_doc: Value = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_doc["cells"].as_array().unwrap().len(), 3);
+        assert_eq!(disk_doc["cells"][1]["outputs"][0]["data"]["image/png"], big_png);
+        assert_eq!(disk_doc["cells"][1]["outputs"][1]["text"], big_stream);
+        assert_eq!(disk_doc["cells"][2]["outputs"][0]["data"]["image/png"], big_png);
+        assert_eq!(disk_doc["cells"][2]["outputs"][1]["text"], big_stream);
+
+        // Empty-id __yiOutputRef must be rejected even if sha256 matches an existing output
+        let mut empty_id = skinny.clone();
+        empty_id["cells"][1]["outputs"][0]["data"]["image/png"]["__yiOutputRef"]["id"] = json!("   ");
+        let empty_id_err = write_notebook(
+            &path_str,
+            &serde_json::to_string(&empty_id).unwrap(),
+            Some(&new_etag),
+        )
+        .unwrap_err();
+        let empty_id_app = empty_id_err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(empty_id_app.code, error_codes::CONFLICT);
+        assert_eq!(empty_id_app.key(), Some("fs.invalidNotebook"));
+        assert_eq!(std::fs::read_to_string(&nb_path).unwrap(), disk_raw);
+
+        // Unresolvable __yiOutputRef must fail with CONFLICT + fs.invalidNotebook and leave disk untouched
+        let mut bad = skinny.clone();
+        bad["cells"][1]["outputs"][0]["data"]["image/png"]["__yiOutputRef"]["sha256"] =
+            json!("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+        let missing_ref_err = write_notebook(
+            &path_str,
+            &serde_json::to_string(&bad).unwrap(),
+            Some(&new_etag),
+        )
+        .unwrap_err();
+        let missing_app = missing_ref_err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(missing_app.code, error_codes::CONFLICT);
+        assert_eq!(missing_app.key(), Some("fs.invalidNotebook"));
+        assert_eq!(std::fs::read_to_string(&nb_path).unwrap(), disk_raw);
+
+        // Verbatim preservation when no outputs contain __yiOutputRef (and non-output metadata key is allowed)
+        let custom_raw = "{\"nbformat\":4,\"cells\":[{\"cell_type\":\"markdown\",\"source\":[],\"metadata\":{\"note\":{\"__yiOutputRef\":\"literal\"}}}]}";
+        let verb = write_notebook(&path_str, custom_raw, Some(&new_etag)).unwrap();
+        assert_eq!(std::fs::read_to_string(&nb_path).unwrap(), custom_raw);
+        assert!(verb["etag"].as_str().is_some());
+
+        // Notebook exceeding 20 MiB fails with fs.notebookTooLarge + limitMb=20
+        let oversized = " ".repeat(MAX_NOTEBOOK_READ as usize + 1);
+        let size_err = write_notebook(&path_str, &oversized, None).unwrap_err();
+        let size_app = size_err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(size_app.code, error_codes::INVALID_PARAMS);
+        assert_eq!(size_app.key(), Some("fs.notebookTooLarge"));
+        assert_eq!(size_app.detail.as_ref().unwrap().params["limitMb"], 20);
+    }
+
+    #[test]
+    fn notebook_rehydrate_budget_reorder_sha_fallback_and_long_filename() {
+        let tmp = tempfile::tempdir().unwrap();
+        // ri-35: long filename (~210 bytes) must not fail atomic write with ENAMETOOLONG
+        let long_name = format!("{}.ipynb", "a".repeat(200));
+        let nb_path = tmp.path().join(&long_name);
+        let path_str = nb_path.display().to_string();
+
+        let big_img = "B".repeat(3 * 1024 * 1024);
+        let nb = json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "id": "cell-0",
+                    "cell_type": "code",
+                    "execution_count": 1,
+                    "metadata": {},
+                    "source": ["plot()\n"],
+                    "outputs": [{
+                        "output_type": "display_data",
+                        "metadata": {},
+                        "data": { "image/png": big_img }
+                    }]
+                }
+            ]
+        });
+        std::fs::write(&nb_path, serde_json::to_string(&nb).unwrap()).unwrap();
+
+        let read_res = read_notebook(&path_str, Some(64 * 1024)).unwrap();
+        let etag = read_res["etag"].as_str().unwrap().to_string();
+        let skinny: Value = serde_json::from_str(read_res["content"].as_str().unwrap()).unwrap();
+        let ref_obj = skinny["cells"][0]["outputs"][0]["data"]["image/png"].clone();
+        let ref_id = ref_obj["__yiOutputRef"]["id"].as_str().unwrap().to_string();
+        let ref_sha = ref_obj["__yiOutputRef"]["sha256"].as_str().unwrap().to_string();
+
+        // ri-1: duplicating 3 MiB ref 8 times (>20 MiB) must fail early with fs.notebookTooLarge
+        let mut bomb_cells = Vec::new();
+        for i in 0..8 {
+            bomb_cells.push(json!({
+                "id": format!("c{i}"),
+                "cell_type": "code",
+                "execution_count": i + 1,
+                "metadata": {},
+                "source": ["x\n"],
+                "outputs": [{
+                    "output_type": "display_data",
+                    "metadata": {},
+                    "data": { "image/png": ref_obj.clone() }
+                }]
+            }));
+        }
+        let bomb_err = write_notebook(
+            &path_str,
+            &serde_json::to_string(&json!({ "nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": bomb_cells })).unwrap(),
+            Some(&etag),
+        )
+        .unwrap_err();
+        assert_eq!(
+            bomb_err.downcast_ref::<AppError>().unwrap().key(),
+            Some("fs.notebookTooLarge")
+        );
+
+        // ri-9: prepend a cell so the output moves from c0 -> c1, save, then fetch using old ref_id + sha256
+        let mut reordered = skinny.clone();
+        reordered["cells"].as_array_mut().unwrap().insert(
+            0,
+            json!({ "id": "md-0", "cell_type": "markdown", "metadata": {}, "source": ["# Prepended\n"] }),
+        );
+        let saved = write_notebook(
+            &path_str,
+            &serde_json::to_string(&reordered).unwrap(),
+            Some(&etag),
+        )
+        .unwrap();
+        let new_etag = saved["etag"].as_str().unwrap().to_string();
+
+        let fetched = read_notebook_output(
+            &path_str,
+            &format!("  {ref_id}  "),
+            Some(&new_etag),
+            Some(&ref_sha),
+        )
+        .expect("read_notebook_output must fall back to sha256 match after cell reorder");
+        assert_eq!(fetched["sha256"], ref_sha);
+        assert_eq!(fetched["value"], big_img);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notebook_symlink_safety_and_unix_permissions_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_nb = tmp.path().join("real.ipynb");
+        let initial = "{\"nbformat\":4,\"cells\":[]}\n";
+        std::fs::write(&real_nb, initial).unwrap();
+        std::fs::set_permissions(&real_nb, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let link_nb = tmp.path().join("link.ipynb");
+        std::os::unix::fs::symlink(&real_nb, &link_nb).unwrap();
+
+        // Reading & writing through a valid .ipynb symlink preserves the symlink AND target permissions
+        let r = read_notebook(&link_nb.display().to_string(), None).unwrap();
+        let etag = r["etag"].as_str().unwrap();
+        let updated = "{\"nbformat\":4,\"cells\":[{\"cell_type\":\"markdown\",\"source\":[\"# hi\"],\"metadata\":{}}]}\n";
+        write_notebook(&link_nb.display().to_string(), updated, Some(etag)).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link_nb).unwrap().file_type().is_symlink(),
+            "write_notebook must update the resolved target and never replace the symlink itself"
+        );
+        assert_eq!(std::fs::read_to_string(&real_nb).unwrap(), updated);
+        assert_eq!(
+            std::fs::metadata(&real_nb).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "atomic write must preserve existing Unix file permissions"
+        );
+
+        // Symlink pointing to a non-.ipynb target must be rejected on both read and write
+        let secret = tmp.path().join("secret.txt");
+        std::fs::write(&secret, "{\"nbformat\":4,\"cells\":[]}\n").unwrap();
+        let evil_link = tmp.path().join("evil.ipynb");
+        std::os::unix::fs::symlink(&secret, &evil_link).unwrap();
+
+        let read_evil = read_notebook(&evil_link.display().to_string(), None).unwrap_err();
+        assert_eq!(
+            read_evil.downcast_ref::<AppError>().unwrap().key(),
+            Some("fs.invalidNotebookPath")
+        );
+        let write_evil = write_notebook(&evil_link.display().to_string(), updated, None).unwrap_err();
+        assert_eq!(
+            write_evil.downcast_ref::<AppError>().unwrap().key(),
+            Some("fs.invalidNotebookPath")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&secret).unwrap(),
+            "{\"nbformat\":4,\"cells\":[]}\n"
+        );
+
+        // Dangling symlink must fail cleanly with NOT_FOUND on both read and write
+        let dangling = tmp.path().join("dangling.ipynb");
+        std::os::unix::fs::symlink(tmp.path().join("missing.ipynb"), &dangling).unwrap();
+        assert_eq!(
+            read_notebook(&dangling.display().to_string(), None)
+                .unwrap_err()
+                .downcast_ref::<AppError>()
+                .unwrap()
+                .code,
+            error_codes::NOT_FOUND
+        );
+        assert_eq!(
+            write_notebook(&dangling.display().to_string(), updated, None)
+                .unwrap_err()
+                .downcast_ref::<AppError>()
+                .unwrap()
+                .code,
+            error_codes::NOT_FOUND
+        );
     }
 }
 

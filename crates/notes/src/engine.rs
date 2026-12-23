@@ -2,19 +2,22 @@
 //! external filesystem change polling, and `ClientHub` event broadcasts.
 
 use crate::board;
+use crate::html;
 use crate::markdown::{
     apply_properties, make_etag, rewrite_wikilinks, split_frontmatter, toggle_check_at_line,
     validate_property_keys,
 };
 use crate::mcp;
+use crate::notebook;
 use crate::store::{canonical_display, now_ms, sniff_obsidian_prefs, Store};
 use crate::types::{
     HistoryEntry, NoteDetail, NoteMeta, NoteSessionLink, PendingWrite, VaultConfig,
 };
 use crate::vault::{
-    atomic_write, ensure_markdown_path, index_from_raw, normalize_folder, normalize_rel_path,
-    overwrite_image_asset, read_image_asset, resolve_existing_image_asset, resolve_in_vault,
-    sanitize_filename, save_image_asset, VaultIndex, MAX_ASSET_BYTES, MAX_NOTE_BYTES,
+    atomic_write, ensure_markdown_path, ensure_note_path, index_note_from_raw, is_note_file_name,
+    normalize_folder, normalize_rel_path, overwrite_image_asset, read_image_asset,
+    resolve_existing_image_asset, resolve_in_vault, sanitize_filename, save_image_asset,
+    strip_note_ext, VaultIndex, MAX_ASSET_BYTES, MAX_NOTE_BYTES,
 };
 use anyhow::{bail, Result};
 use base64::Engine as _;
@@ -28,6 +31,26 @@ use tokio::sync::oneshot;
 use yi_client::ext::Identity;
 use yi_client::ClientHub;
 use yi_proto::{error_codes, AppError};
+
+fn doc_kind_for_path(path: &str) -> &'static str {
+    if notebook::is_notebook_path(path) {
+        "notebook"
+    } else if html::is_html_path(path) {
+        "html"
+    } else {
+        "markdown"
+    }
+}
+
+fn ext_for_path(path: &str) -> &'static str {
+    if notebook::is_notebook_path(path) {
+        "ipynb"
+    } else if html::is_html_path(path) {
+        "html"
+    } else {
+        "md"
+    }
+}
 
 /// Extract the canonical session agent/tool identifier from a v2 or v1 `SessionInfo` JSON object.
 fn extract_session_agent(s: &Value) -> String {
@@ -73,6 +96,14 @@ pub(crate) struct ObservedSession {
     pub read_only_review: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionModeState {
+    Normal,
+    Plan,
+    ReadOnlyReview,
+    UnknownLiveHost,
+}
+
 const BOARD_LOCK_TTL: Duration = Duration::from_secs(60);
 const BOARD_BRIDGE_TTL: Duration = Duration::from_secs(90);
 
@@ -106,6 +137,8 @@ pub struct Engine {
     board_renders: Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>,
     board_locks: Mutex<HashMap<(String, String), HashMap<String, Instant>>>,
     board_bridge_clients: Mutex<HashMap<String, Instant>>,
+    /// Tracks `(vault_id, canonical_asset_rel_lower, host_id, session_id)` whiteboards created by AI sessions.
+    session_created_boards: Mutex<HashSet<(String, String, String, String)>>,
 }
 
 impl Engine {
@@ -129,9 +162,78 @@ impl Engine {
             board_renders: Mutex::new(HashMap::new()),
             board_locks: Mutex::new(HashMap::new()),
             board_bridge_clients: Mutex::new(HashMap::new()),
+            session_created_boards: Mutex::new(HashSet::new()),
         });
         engine.refresh_all_indexes()?;
         Ok(engine)
+    }
+
+    pub(crate) fn record_session_board_creation(
+        &self,
+        vault_id: &str,
+        canonical_asset_rel: &str,
+        host: &str,
+        sid: &str,
+    ) {
+        if sid.is_empty() {
+            return;
+        }
+        self.session_created_boards.lock().unwrap().insert((
+            vault_id.to_string(),
+            canonical_asset_rel.replace('\\', "/").to_lowercase(),
+            host.to_string(),
+            sid.to_string(),
+        ));
+    }
+
+    /// Return true if `canonical_asset_rel` was created by `(host, sid)` (tracked in memory,
+    /// persisted in SQLite `history` as `kind == "board_create"`, or staged in `pending_writes`
+    /// as `op == "create_board"`).
+    pub(crate) fn is_board_created_by_session(
+        &self,
+        vault_id: &str,
+        note_path: &str,
+        canonical_asset_rel: &str,
+        host: &str,
+        sid: &str,
+    ) -> Result<bool> {
+        if sid.is_empty() {
+            return Ok(false);
+        }
+        let norm_rel = canonical_asset_rel.replace('\\', "/");
+        if self.session_created_boards.lock().unwrap().contains(&(
+            vault_id.to_string(),
+            norm_rel.to_lowercase(),
+            host.to_string(),
+            sid.to_string(),
+        )) {
+            return Ok(true);
+        }
+        let expected_actor = format!("ai:{host}:{sid}");
+        let hist = self.store.list_history_for_note(vault_id, note_path, 50)?;
+        if hist.iter().any(|h| {
+            h.kind == "board_create"
+                && h.actor == expected_actor
+                && h.asset_rel_path
+                    .as_deref()
+                    .is_some_and(|a| a.replace('\\', "/").eq_ignore_ascii_case(&norm_rel))
+        }) {
+            return Ok(true);
+        }
+        let pending = self.store.list_pending()?;
+        if pending.iter().any(|pw| {
+            pw.vault_id == vault_id
+                && pw.op == "create_board"
+                && pw.host_id == host
+                && pw.session_id == sid
+                && pw
+                    .asset_rel_path
+                    .as_deref()
+                    .is_some_and(|a| a.replace('\\', "/").eq_ignore_ascii_case(&norm_rel))
+        }) {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(crate) fn bytes_sha256_hex(bytes: &[u8]) -> String {
@@ -376,6 +478,51 @@ impl Engine {
             .contains_key(&(host.to_string(), sid.to_string()))
     }
 
+    pub(crate) fn session_mode_state(
+        &self,
+        host: &str,
+        sid: &str,
+        hint_perm: Option<&str>,
+        hint_review: Option<bool>,
+    ) -> SessionModeState {
+        let observed = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&(host.to_string(), sid.to_string()))
+            .cloned();
+        if hint_review == Some(true)
+            || (hint_review.is_none() && observed.as_ref().is_some_and(|s| s.read_only_review))
+        {
+            return SessionModeState::ReadOnlyReview;
+        }
+        if let Some(p) = hint_perm {
+            return if p.eq_ignore_ascii_case("plan") {
+                SessionModeState::Plan
+            } else {
+                SessionModeState::Normal
+            };
+        }
+        if let Some(s) = observed {
+            return if s.permission_mode.eq_ignore_ascii_case("plan") {
+                SessionModeState::Plan
+            } else {
+                SessionModeState::Normal
+            };
+        }
+        if hint_review == Some(false) {
+            return SessionModeState::Normal;
+        }
+        // Fail closed for unknown sessions on a live connected host until session state is hydrated
+        if !sid.is_empty()
+            && (self.connected_hosts.lock().unwrap().contains(host) || self.hub.connected(host))
+        {
+            return SessionModeState::UnknownLiveHost;
+        }
+        SessionModeState::Normal
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn session_is_readonly(
         &self,
         host: &str,
@@ -383,17 +530,10 @@ impl Engine {
         hint_perm: Option<&str>,
         hint_review: Option<bool>,
     ) -> bool {
-        if hint_review == Some(true) || hint_perm.is_some_and(|p| p.eq_ignore_ascii_case("plan")) {
-            return true;
-        }
-        if hint_review.is_some() || hint_perm.is_some() {
-            return false;
-        }
-        if let Some(s) = self.sessions.lock().unwrap().get(&(host.to_string(), sid.to_string())) {
-            return s.read_only_review || s.permission_mode.eq_ignore_ascii_case("plan");
-        }
-        // Fail closed for unknown sessions on a live connected host until session state is hydrated
-        !sid.is_empty() && (self.connected_hosts.lock().unwrap().contains(host) || self.hub.connected(host))
+        !matches!(
+            self.session_mode_state(host, sid, hint_perm, hint_review),
+            SessionModeState::Normal
+        )
     }
 
     /// Fetch `session.list` from a connected host to hydrate session permission/review metadata.
@@ -512,6 +652,8 @@ impl Engine {
             "notes.trash.empty" => self.cmd_trash_empty(&args),
             "notes.toggleCheck" => self.cmd_toggle_check(&args, "user"),
             "notes.search" => self.cmd_search(&args),
+            "notes.notebookOutput" => self.cmd_notebook_output(&args),
+            "notes.notebook.exportMarkdown" => self.cmd_notebook_export_markdown(&args),
             "notes.uploadAsset" => self.cmd_upload_asset(&args),
             "notes.asset" => self.cmd_read_asset(&args),
             "notes.boardRenderResult" => self.cmd_board_render_result(&args),
@@ -647,8 +789,16 @@ impl Engine {
         }
         self.indexes.write().unwrap().remove(&id);
         let mut settings = self.store.get_settings()?;
+        let mut settings_dirty = false;
         if settings.active_vault_id.as_deref() == Some(id.as_str()) {
             settings.active_vault_id = Some("default".into());
+            settings_dirty = true;
+        }
+        if settings.artifact_vault_id.as_deref() == Some(id.as_str()) {
+            settings.artifact_vault_id = None;
+            settings_dirty = true;
+        }
+        if settings_dirty {
             self.store.save_settings(&settings)?;
         }
         self.emit_changed("vault", Some(&id), None);
@@ -771,15 +921,58 @@ impl Engine {
 
     pub(crate) fn cmd_get(&self, args: &Value) -> Result<Value> {
         let vault = self.resolve_vault(args["vaultId"].as_str())?;
-        let path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let path = ensure_note_path(&req_str(args, "path")?)?;
+        let include_full_raw = args["includeFullRaw"].as_bool().unwrap_or(false);
+        let max_inline = if include_full_raw {
+            0
+        } else {
+            args["maxInlineOutputBytes"]
+                .as_u64()
+                .map(|n| n as usize)
+                .unwrap_or(notebook::INLINE_OUTPUT_THRESHOLD)
+        };
+        let include_pending_create = args["includePendingCreate"].as_bool().unwrap_or(false);
         let sessions = self.store.links_for_note(&vault.id, &path)?;
-        let detail = {
+        let detail_res = {
             let g = self.indexes.read().unwrap();
             let empty = VaultIndex::default();
             let idx = g.get(&vault.id).unwrap_or(&empty);
-            idx.detail(&vault, &path, sessions)?
+            idx.detail_with_options(&vault, &path, sessions, Some(max_inline))
         };
-        Ok(serde_json::to_value(detail)?)
+        match detail_res {
+            Ok(detail) => Ok(serde_json::to_value(detail)?),
+            Err(err) => {
+                let is_not_found = err
+                    .downcast_ref::<AppError>()
+                    .is_some_and(|ae| ae.code == error_codes::NOT_FOUND);
+                if is_not_found && include_pending_create {
+                    if let Some(pw) = self.store.list_pending()?.into_iter().find(|p| {
+                        p.vault_id == vault.id && p.rel_path == path && p.op == "create"
+                    }) {
+                        let raw = pw.proposed_raw.as_deref().unwrap_or("");
+                        let synth = {
+                            let g = self.indexes.read().unwrap();
+                            let empty = VaultIndex::default();
+                            let idx = g.get(&vault.id).unwrap_or(&empty);
+                            idx.synthetic_detail(
+                                &vault.id,
+                                &path,
+                                raw,
+                                pw.created_at,
+                                vec![],
+                                Some(max_inline),
+                            )?
+                        };
+                        let mut val = serde_json::to_value(synth)?;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("pendingCreate".into(), serde_json::to_value(&pw)?);
+                        }
+                        return Ok(val);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn cmd_create(&self, args: &Value, actor: &str) -> Result<Value> {
@@ -789,17 +982,145 @@ impl Engine {
         self.create_locked(&vault, args, actor)
     }
 
+    /// Create a new note or notebook at `desired_rel` (falling back to numeric suffix only if a
+    /// concurrent write claimed that exact path before the vault lock was acquired).
+    pub(crate) fn create_at_exact_path(
+        &self,
+        vault: &VaultConfig,
+        desired_rel: &str,
+        raw: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let clean = ensure_note_path(desired_rel)?;
+        let is_nb = notebook::is_notebook_path(&clean);
+        let ext = ext_for_path(&clean);
+        let root = Path::new(&vault.root_path);
+
+        let mut candidate = clean.clone();
+        let mut target_full = resolve_in_vault(root, &candidate, false)?;
+        if target_full.exists() {
+            let (folder, file_name) = match clean.rsplit_once('/') {
+                Some((f, n)) => (f, n),
+                None => ("", clean.as_str()),
+            };
+            let stem = strip_note_ext(file_name);
+            let mut n = 2usize;
+            loop {
+                let next = if folder.is_empty() {
+                    format!("{stem} {n}.{ext}")
+                } else {
+                    format!("{folder}/{stem} {n}.{ext}")
+                };
+                let p = resolve_in_vault(root, &next, false)?;
+                if !p.exists() {
+                    candidate = next;
+                    target_full = p;
+                    break;
+                }
+                n += 1;
+            }
+        }
+
+        let final_raw = if is_nb {
+            if raw.len() > notebook::MAX_NOTEBOOK_BYTES {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.notebookTooLarge",
+                    "Notebook exceeds 20 MiB size limit",
+                ));
+            }
+            let validated = notebook::rehydrate_outputs_from_disk(raw, None)?;
+            if validated.len() > notebook::MAX_NOTEBOOK_BYTES {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.notebookTooLarge",
+                    "Notebook exceeds 20 MiB size limit",
+                ));
+            }
+            validated
+        } else {
+            if raw.len() > MAX_NOTE_BYTES {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.tooLarge",
+                    "Note exceeds 2 MiB size limit",
+                ));
+            }
+            raw.to_string()
+        };
+
+        atomic_write(&target_full, final_raw.as_bytes())?;
+        let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        let hist_after = if is_nb {
+            notebook::strip_outputs_for_history(&final_raw)
+        } else {
+            final_raw
+        };
+        let _ = self.store.push_history(&HistoryEntry {
+            undo_id: undo_id.clone(),
+            vault_id: vault.id.clone(),
+            kind: "create".into(),
+            rel_path: candidate.clone(),
+            from_path: None,
+            before_raw: None,
+            after_raw: Some(hist_after),
+            asset_rel_path: None,
+            before_asset_base64: None,
+            after_asset_base64: None,
+            actor: actor.to_string(),
+            created_at: now_ms(),
+        });
+        if is_nb {
+            self.trim_notebook_history(&vault.id, &candidate);
+        }
+
+        let detail = self.get_detail_after_refresh(vault, &candidate, vec![])?;
+        self.emit_changed("note", Some(&vault.id), Some(&candidate));
+        Ok(json!({ "note": detail, "created": true, "undoId": undo_id }))
+    }
+
     fn create_locked(&self, vault: &VaultConfig, args: &Value, actor: &str) -> Result<Value> {
         let folder = normalize_folder(args["folder"].as_str().unwrap_or(""))?;
         let title_raw = args["title"].as_str().unwrap_or("Untitled").trim();
-        let stem = sanitize_filename(if title_raw.is_empty() { "Untitled" } else { title_raw });
+        let requested_kind = args["docKind"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let is_nb = match requested_kind {
+            Some("notebook") => true,
+            Some(_) => false,
+            None => notebook::is_notebook_path(title_raw),
+        };
+        let is_html = !is_nb
+            && match requested_kind {
+                Some("html") => true,
+                Some(_) => false,
+                None => html::is_html_path(title_raw),
+            };
+        let ext = if is_nb {
+            "ipynb"
+        } else if is_html {
+            "html"
+        } else {
+            "md"
+        };
+        let title_for_stem = if is_nb {
+            notebook::strip_notebook_ext(title_raw)
+        } else if is_html {
+            html::strip_html_ext(title_raw)
+        } else {
+            title_raw
+        };
+        let stem = sanitize_filename(if title_for_stem.is_empty() { "Untitled" } else { title_for_stem });
         let open_if_exists = args["openIfExists"].as_bool().unwrap_or(false);
 
         let root = Path::new(&vault.root_path);
         let mut candidate = if folder.is_empty() {
-            format!("{stem}.md")
+            format!("{stem}.{ext}")
         } else {
-            format!("{folder}/{stem}.md")
+            format!("{folder}/{stem}.{ext}")
         };
 
         let full = resolve_in_vault(root, &candidate, false)?;
@@ -813,9 +1134,9 @@ impl Engine {
             let mut n = 2usize;
             loop {
                 let next = if folder.is_empty() {
-                    format!("{stem} {n}.md")
+                    format!("{stem} {n}.{ext}")
                 } else {
-                    format!("{folder}/{stem} {n}.md")
+                    format!("{folder}/{stem} {n}.{ext}")
                 };
                 let p = resolve_in_vault(root, &next, false)?;
                 if !p.exists() {
@@ -827,31 +1148,85 @@ impl Engine {
         }
 
         let target_full = resolve_in_vault(root, &candidate, false)?;
-        let body = args["body"].as_str().unwrap_or("");
-        let mut raw = if let Some(raw_override) = args["raw"].as_str() {
-            raw_override.to_string()
-        } else {
-            body.to_string()
-        };
-
-        if let Some(props_obj) = args["properties"].as_object() {
-            if !props_obj.is_empty() {
-                if let Err(msg) = validate_property_keys(props_obj) {
-                    bail!(AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidPropertyKey", msg));
+        let raw = if is_nb {
+            let mut nb_raw = if let Some(raw_override) = args["raw"].as_str() {
+                if raw_override.len() > notebook::MAX_NOTEBOOK_BYTES {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.notebookTooLarge",
+                        "Notebook exceeds 20 MiB size limit",
+                    ));
                 }
-                raw = apply_properties(&raw, props_obj, false);
+                notebook::rehydrate_outputs_from_disk(raw_override, None)?
+            } else {
+                let cells = args["cells"].as_array().cloned().unwrap_or_default();
+                let kernel_lang = args["kernelLang"].as_str().or_else(|| args["kernel_lang"].as_str());
+                notebook::build_notebook_json(&cells, kernel_lang, args["properties"].as_object())?
+            };
+            if args["raw"].is_string() {
+                if let Some(props_obj) = args["properties"].as_object() {
+                    if !props_obj.is_empty() {
+                        nb_raw = notebook::apply_notebook_properties(&nb_raw, props_obj, false)?;
+                    }
+                }
             }
-        }
-        if raw.len() > MAX_NOTE_BYTES {
-            bail!(AppError::coded(
-                error_codes::INVALID_PARAMS,
-                "notes.tooLarge",
-                "Note exceeds 2 MiB size limit",
-            ));
-        }
+            if nb_raw.len() > notebook::MAX_NOTEBOOK_BYTES {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.notebookTooLarge",
+                    "Notebook exceeds 20 MiB size limit",
+                ));
+            }
+            nb_raw
+        } else if is_html {
+            let html_raw = args["html"]
+                .as_str()
+                .or_else(|| args["raw"].as_str())
+                .or_else(|| args["body"].as_str())
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| html::default_html_template(if title_for_stem.is_empty() { "Untitled HTML" } else { title_for_stem }));
+            if html_raw.len() > html::MAX_HTML_BYTES {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.tooLarge",
+                    "HTML artifact exceeds 2 MiB size limit",
+                ));
+            }
+            html_raw
+        } else {
+            let body = args["body"].as_str().unwrap_or("");
+            let mut md_raw = if let Some(raw_override) = args["raw"].as_str() {
+                raw_override.to_string()
+            } else {
+                body.to_string()
+            };
+
+            if let Some(props_obj) = args["properties"].as_object() {
+                if !props_obj.is_empty() {
+                    if let Err(msg) = validate_property_keys(props_obj) {
+                        bail!(AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidPropertyKey", msg));
+                    }
+                    md_raw = apply_properties(&md_raw, props_obj, false);
+                }
+            }
+            if md_raw.len() > MAX_NOTE_BYTES {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.tooLarge",
+                    "Note exceeds 2 MiB size limit",
+                ));
+            }
+            md_raw
+        };
 
         atomic_write(&target_full, raw.as_bytes())?;
         let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        let hist_after = if is_nb {
+            notebook::strip_outputs_for_history(&raw)
+        } else {
+            raw
+        };
         let _ = self.store.push_history(&HistoryEntry {
             undo_id: undo_id.clone(),
             vault_id: vault.id.clone(),
@@ -859,13 +1234,16 @@ impl Engine {
             rel_path: candidate.clone(),
             from_path: None,
             before_raw: None,
-            after_raw: Some(raw),
+            after_raw: Some(hist_after),
             asset_rel_path: None,
             before_asset_base64: None,
             after_asset_base64: None,
             actor: actor.to_string(),
             created_at: now_ms(),
         });
+        if is_nb {
+            self.trim_notebook_history(&vault.id, &candidate);
+        }
 
         let detail = self.get_detail_after_refresh(vault, &candidate, vec![])?;
         self.emit_changed("note", Some(&vault.id), Some(&candidate));
@@ -1026,6 +1404,9 @@ impl Engine {
                     .get(orig_path.as_str())
                     .map(|s| s.to_string())
                     .unwrap_or(orig_path);
+                if notebook::is_notebook_path(&cur_rel) || html::is_html_path(&cur_rel) {
+                    continue;
+                }
                 if let Ok(full_p) = resolve_in_vault(root, &cur_rel, false) {
                     if let Ok(mut raw) = std::fs::read_to_string(&full_p) {
                         let mut changed = false;
@@ -1120,16 +1501,13 @@ impl Engine {
         let vault = self.resolve_vault(args["vaultId"].as_str())?;
         let lock = self.vault_write_lock(&vault.id);
         let _w = lock.lock().unwrap();
-        let src_path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let src_path = ensure_note_path(&req_str(args, "path")?)?;
         let (raw, _) = self.get_raw_file_with_etag(&vault, &src_path)?;
         let (folder, file_name) = match src_path.rsplit_once('/') {
             Some((f, n)) => (f, n),
             None => ("", src_path.as_str()),
         };
-        let stem = file_name
-            .strip_suffix(".md")
-            .or_else(|| file_name.strip_suffix(".MD"))
-            .unwrap_or(file_name);
+        let stem = strip_note_ext(file_name);
         let copy_title = format!("{stem} Copy");
         self.create_locked(
             &vault,
@@ -1138,6 +1516,7 @@ impl Engine {
                 "folder": folder,
                 "title": copy_title,
                 "raw": raw,
+                "docKind": doc_kind_for_path(&src_path),
             }),
             "user",
         )
@@ -1148,7 +1527,7 @@ impl Engine {
         let focus = args["path"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
-            .map(ensure_markdown_path)
+            .map(ensure_note_path)
             .transpose()?;
         let depth = args["depth"].as_u64().unwrap_or(1) as usize;
         let graph = {
@@ -1168,7 +1547,13 @@ impl Engine {
     }
 
     fn save_locked(&self, vault: &VaultConfig, args: &Value, actor: &str) -> Result<Value> {
-        let path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let path = ensure_note_path(&req_str(args, "path")?)?;
+        let is_nb = notebook::is_notebook_path(&path);
+        let max_bytes = if is_nb {
+            notebook::MAX_NOTEBOOK_BYTES
+        } else {
+            MAX_NOTE_BYTES
+        };
         let full = resolve_in_vault(Path::new(&vault.root_path), &path, false)?;
         let disk_md = std::fs::metadata(&full).map_err(|_| {
             AppError::coded(
@@ -1184,11 +1569,15 @@ impl Engine {
                 format!("Note not found: {path}"),
             ));
         }
-        if disk_md.len() as usize > MAX_NOTE_BYTES {
+        if disk_md.len() as usize > max_bytes {
             bail!(AppError::coded(
                 error_codes::INVALID_PARAMS,
-                "notes.tooLarge",
-                "Note exceeds 2 MiB size limit",
+                if is_nb { "notes.notebookTooLarge" } else { "notes.tooLarge" },
+                if is_nb {
+                    "Notebook exceeds 20 MiB size limit"
+                } else {
+                    "Note exceeds 2 MiB size limit"
+                },
             ));
         }
         let disk_bytes = std::fs::read(&full)?;
@@ -1207,53 +1596,127 @@ impl Engine {
             }
         }
 
-        if let Some(props) = args["properties"].as_object() {
-            if let Err(msg) = validate_property_keys(props) {
-                bail!(AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidPropertyKey", msg));
-            }
-        }
-
-        let next_raw = if let Some(raw_in) = args["raw"].as_str() {
-            let mut s = raw_in.to_string();
-            if let Some(props) = args["properties"].as_object() {
-                let full_replace = args["replaceProperties"].as_bool().unwrap_or(false);
-                s = apply_properties(&s, props, full_replace);
-            }
-            s
-        } else if let Some(body_in) = args["body"].as_str() {
-            let (yaml, _, _, eol) = split_frontmatter(&disk_raw);
-            let mut combined = match yaml {
-                Some(y) => format!("---{eol}{y}---{eol}{body_in}"),
-                None => body_in.to_string(),
+        let next_raw = if is_nb {
+            let mut nb_next = if let Some(raw_in) = args["raw"].as_str() {
+                if raw_in.len() > notebook::MAX_NOTEBOOK_BYTES {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.notebookTooLarge",
+                        "Notebook exceeds 20 MiB size limit",
+                    ));
+                }
+                notebook::rehydrate_outputs_from_disk(raw_in, Some(&disk_raw))?
+            } else if let Some(body_in) = args["body"].as_str() {
+                if body_in.len() > notebook::MAX_NOTEBOOK_BYTES {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.notebookTooLarge",
+                        "Notebook exceeds 20 MiB size limit",
+                    ));
+                }
+                notebook::rehydrate_outputs_from_disk(body_in, Some(&disk_raw))?
+            } else if args["properties"].is_object() {
+                notebook::validate_notebook_json(&disk_raw)?;
+                disk_raw.clone()
+            } else {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.nothingToSave",
+                    "Expected raw, body, or properties to save",
+                ));
             };
             if let Some(props) = args["properties"].as_object() {
                 let full_replace = args["replaceProperties"].as_bool().unwrap_or(false);
-                combined = apply_properties(&combined, props, full_replace);
+                nb_next = notebook::apply_notebook_properties(&nb_next, props, full_replace)?;
             }
-            combined
-        } else if let Some(props) = args["properties"].as_object() {
-            let full_replace = args["replaceProperties"].as_bool().unwrap_or(false);
-            apply_properties(&disk_raw, props, full_replace)
+            notebook::validate_notebook_json(&nb_next)?;
+            if nb_next.len() > notebook::MAX_NOTEBOOK_BYTES {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.notebookTooLarge",
+                    "Notebook exceeds 20 MiB size limit",
+                ));
+            }
+            nb_next
+        } else if html::is_html_path(&path) {
+            let html_next = args["html"]
+                .as_str()
+                .or_else(|| args["raw"].as_str())
+                .or_else(|| args["body"].as_str())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.nothingToSave",
+                        "Expected raw, html, or body to save",
+                    )
+                })?;
+            if html_next.len() > html::MAX_HTML_BYTES {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.tooLarge",
+                    "HTML artifact exceeds 2 MiB size limit",
+                ));
+            }
+            html_next
         } else {
-            bail!(AppError::coded(
-                error_codes::INVALID_PARAMS,
-                "notes.nothingToSave",
-                "Expected raw, body, or properties to save",
-            ));
+            if let Some(props) = args["properties"].as_object() {
+                if let Err(msg) = validate_property_keys(props) {
+                    bail!(AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidPropertyKey", msg));
+                }
+            }
+            let md_next = if let Some(raw_in) = args["raw"].as_str() {
+                let mut s = raw_in.to_string();
+                if let Some(props) = args["properties"].as_object() {
+                    let full_replace = args["replaceProperties"].as_bool().unwrap_or(false);
+                    s = apply_properties(&s, props, full_replace);
+                }
+                s
+            } else if let Some(body_in) = args["body"].as_str() {
+                let (yaml, _, _, eol) = split_frontmatter(&disk_raw);
+                let mut combined = match yaml {
+                    Some(y) => format!("---{eol}{y}---{eol}{body_in}"),
+                    None => body_in.to_string(),
+                };
+                if let Some(props) = args["properties"].as_object() {
+                    let full_replace = args["replaceProperties"].as_bool().unwrap_or(false);
+                    combined = apply_properties(&combined, props, full_replace);
+                }
+                combined
+            } else if let Some(props) = args["properties"].as_object() {
+                let full_replace = args["replaceProperties"].as_bool().unwrap_or(false);
+                apply_properties(&disk_raw, props, full_replace)
+            } else {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.nothingToSave",
+                    "Expected raw, body, or properties to save",
+                ));
+            };
+            if md_next.len() > MAX_NOTE_BYTES {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.tooLarge",
+                    "Note exceeds 2 MiB size limit",
+                ));
+            }
+            md_next
         };
-
-        if next_raw.len() > MAX_NOTE_BYTES {
-            bail!(AppError::coded(
-                error_codes::INVALID_PARAMS,
-                "notes.tooLarge",
-                "Note exceeds 2 MiB size limit",
-            ));
-        }
 
         atomic_write(&full, next_raw.as_bytes())?;
         let mut undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
         if disk_raw != next_raw {
             let coalesce_ms = if actor == "user" { 15_000 } else { 0 };
+            let hist_before = if is_nb {
+                notebook::strip_outputs_for_history(&disk_raw)
+            } else {
+                disk_raw
+            };
+            let hist_after = if is_nb {
+                notebook::strip_outputs_for_history(&next_raw)
+            } else {
+                next_raw
+            };
             if let Ok(effective_id) = self.store.push_history_coalesced(
                 &HistoryEntry {
                     undo_id: undo_id.clone(),
@@ -1261,8 +1724,8 @@ impl Engine {
                     kind: "overwrite".into(),
                     rel_path: path.clone(),
                     from_path: None,
-                    before_raw: Some(disk_raw),
-                    after_raw: Some(next_raw),
+                    before_raw: Some(hist_before),
+                    after_raw: Some(hist_after),
                     asset_rel_path: None,
                     before_asset_base64: None,
                     after_asset_base64: None,
@@ -1272,6 +1735,9 @@ impl Engine {
                 coalesce_ms,
             ) {
                 undo_id = effective_id;
+            }
+            if is_nb {
+                self.trim_notebook_history(&vault.id, &path);
             }
         }
 
@@ -1325,12 +1791,49 @@ impl Engine {
         let vault = self.resolve_vault(args["vaultId"].as_str())?;
         let lock = self.vault_write_lock(&vault.id);
         let _w = lock.lock().unwrap();
-        let from_path = ensure_markdown_path(&req_str(args, "fromPath")?)?;
+        let from_path = ensure_note_path(&req_str(args, "fromPath")?)?;
+        let from_kind = doc_kind_for_path(&from_path);
         let mut to_path = normalize_rel_path(&req_str(args, "toPath")?)?;
-        if !to_path.to_ascii_lowercase().ends_with(".md") {
-            to_path.push_str(".md");
+        let to_low = to_path.to_ascii_lowercase();
+        match from_kind {
+            "notebook" => {
+                if to_low.ends_with(".md") || to_low.ends_with(".html") || to_low.ends_with(".htm") {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.invalidPath",
+                        "Cannot change a .ipynb notebook extension via rename",
+                    ));
+                }
+                if !to_low.ends_with(".ipynb") {
+                    to_path.push_str(".ipynb");
+                }
+            }
+            "html" => {
+                if to_low.ends_with(".md") || to_low.ends_with(".ipynb") {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.invalidPath",
+                        "Cannot change a .html artifact extension via rename",
+                    ));
+                }
+                if !(to_low.ends_with(".html") || to_low.ends_with(".htm")) {
+                    to_path.push_str(".html");
+                }
+            }
+            _ => {
+                if to_low.ends_with(".ipynb") || to_low.ends_with(".html") || to_low.ends_with(".htm") {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.invalidPath",
+                        "Cannot change a .md note extension via rename",
+                    ));
+                }
+                if !to_low.ends_with(".md") {
+                    to_path.push_str(".md");
+                }
+            }
         }
-        let to_path = ensure_markdown_path(&to_path)?;
+        let to_path = ensure_note_path(&to_path)?;
         let update_links = args["updateLinks"].as_bool().unwrap_or(true);
         if from_path == to_path {
             let sessions = self.store.links_for_note(&vault.id, &from_path)?;
@@ -1381,7 +1884,8 @@ impl Engine {
             std::fs::create_dir_all(p)?;
         }
         if same_underlying_file {
-            let tmp = from_full.with_extension(format!("md.ren-{}", &uuid::Uuid::new_v4().to_string()[..6]));
+            let ext_tag = ext_for_path(&from_path);
+            let tmp = from_full.with_extension(format!("{ext_tag}.ren-{}", &uuid::Uuid::new_v4().to_string()[..6]));
             std::fs::rename(&from_full, &tmp)?;
             // If `to_full` still exists after moving `from_full` away, `from_full` and `to_full` were two distinct
             // hardlinks on a case-sensitive filesystem rather than aliases of the same directory entry: roll back.
@@ -1412,6 +1916,9 @@ impl Engine {
             };
             for p in all_paths {
                 let cur_rel = if p == from_path { to_path.clone() } else { p };
+                if notebook::is_notebook_path(&cur_rel) || html::is_html_path(&cur_rel) {
+                    continue;
+                }
                 if let Ok(full_p) = resolve_in_vault(root, &cur_rel, false) {
                     if let Ok(raw) = std::fs::read_to_string(&full_p) {
                         if let Some(rewritten) = rewrite_wikilinks(&raw, &from_path, &to_path) {
@@ -1438,7 +1945,13 @@ impl Engine {
     }
 
     fn delete_locked(&self, vault: &VaultConfig, args: &Value, actor: &str) -> Result<Value> {
-        let path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let path = ensure_note_path(&req_str(args, "path")?)?;
+        let is_nb = notebook::is_notebook_path(&path);
+        let max_bytes = if is_nb {
+            notebook::MAX_NOTEBOOK_BYTES
+        } else {
+            MAX_NOTE_BYTES
+        };
         let permanent = args["permanent"].as_bool().unwrap_or(false);
         let root = Path::new(&vault.root_path);
         let in_trash = path.split('/').next().is_some_and(|s| s.eq_ignore_ascii_case(".trash"));
@@ -1457,8 +1970,14 @@ impl Engine {
                 format!("Note not found: {path}"),
             ));
         }
-        let before_raw = if md.len() as usize <= MAX_NOTE_BYTES {
-            std::fs::read_to_string(&full).ok()
+        let before_raw = if md.len() as usize <= max_bytes {
+            std::fs::read_to_string(&full).ok().map(|s| {
+                if is_nb {
+                    notebook::strip_outputs_for_history(&s)
+                } else {
+                    s
+                }
+            })
         } else {
             None
         };
@@ -1473,10 +1992,11 @@ impl Engine {
         let mut trash_rel = format!(".trash/{path}");
         let mut trash_full = resolve_in_vault(root, &trash_rel, true)?;
         if trash_full.exists() {
-            let stem_rel = path.strip_suffix(".md").unwrap_or(&path);
+            let ext = ext_for_path(&path);
+            let stem_rel = strip_note_ext(&path);
             let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
             let short = &uuid::Uuid::new_v4().to_string()[..4];
-            trash_rel = format!(".trash/{stem_rel}-{stamp}-{short}.md");
+            trash_rel = format!(".trash/{stem_rel}-{stamp}-{short}.{ext}");
             trash_full = resolve_in_vault(root, &trash_rel, true)?;
         }
         if let Some(p) = trash_full.parent() {
@@ -1507,7 +2027,7 @@ impl Engine {
         let vault = self.resolve_vault(args["vaultId"].as_str())?;
         let lock = self.vault_write_lock(&vault.id);
         let _w = lock.lock().unwrap();
-        let trash_path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let trash_path = ensure_note_path(&req_str(args, "path")?)?;
         if !trash_path.split('/').next().is_some_and(|s| s.eq_ignore_ascii_case(".trash")) {
             bail!(AppError::coded(
                 error_codes::INVALID_PARAMS,
@@ -1527,9 +2047,10 @@ impl Engine {
         let mut dst_rel = trash_path.split_once('/').map(|(_, rest)| rest).unwrap_or(&trash_path).to_string();
         let mut dst = resolve_in_vault(root, &dst_rel, false)?;
         if dst.exists() {
-            let stem = dst_rel.strip_suffix(".md").unwrap_or(&dst_rel);
+            let ext = ext_for_path(&trash_path);
+            let stem = strip_note_ext(&dst_rel);
             let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
-            dst_rel = format!("{stem}-restored-{stamp}.md");
+            dst_rel = format!("{stem}-restored-{stamp}.{ext}");
             dst = resolve_in_vault(root, &dst_rel, false)?;
         }
         if let Some(p) = dst.parent() {
@@ -1707,6 +2228,75 @@ impl Engine {
         all_hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.meta.updated_at.cmp(&a.meta.updated_at)));
         all_hits.truncate(limit);
         Ok(json!({ "hits": all_hits }))
+    }
+
+    fn cmd_notebook_output(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let path = ensure_note_path(&req_str(args, "path")?)?;
+        if !notebook::is_notebook_path(&path) {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidPath",
+                format!("Path is not a .ipynb notebook: {path}"),
+            ));
+        }
+        let ref_id = req_str(args, "refId")?;
+        let (disk_raw, disk_etag) = self.get_raw_file_with_etag(&vault, &path)?;
+        if let Some(expected_etag) = args["expectedEtag"].as_str().filter(|s| !s.is_empty()) {
+            if expected_etag != disk_etag {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "notes.conflict",
+                    "Notebook was modified externally on disk",
+                )
+                .param("diskEtag", disk_etag)
+                .into());
+            }
+        }
+        let expected_sha = args["sha256"]
+            .as_str()
+            .or_else(|| args["expectedSha256"].as_str())
+            .filter(|s| !s.trim().is_empty());
+        let extracted = notebook::extract_detached_output(&disk_raw, &ref_id, expected_sha)?;
+        Ok(serde_json::to_value(extracted)?)
+    }
+
+    fn cmd_notebook_export_markdown(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let path = ensure_note_path(&req_str(args, "path")?)?;
+        if !notebook::is_notebook_path(&path) {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidPath",
+                format!("Path is not a .ipynb notebook: {path}"),
+            ));
+        }
+        let (disk_raw, _) = self.get_raw_file_with_etag(&vault, &path)?;
+        let title_override = args["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let (md_raw, resolved_title, assets) =
+            notebook::export_notebook_to_markdown(&vault, &disk_raw, &path, title_override)?;
+        let default_folder = path.rsplit_once('/').map(|(f, _)| f).unwrap_or("");
+        let folder = match args["folder"].as_str() {
+            Some(f) => normalize_folder(f)?,
+            None => default_folder.to_string(),
+        };
+        let mut created = self.create_locked(
+            &vault,
+            &json!({
+                "vaultId": vault.id,
+                "folder": folder,
+                "title": resolved_title,
+                "raw": md_raw,
+                "docKind": "markdown",
+            }),
+            "user",
+        )?;
+        if let Some(obj) = created.as_object_mut() {
+            obj.insert("assets".into(), json!(assets));
+        }
+        Ok(created)
     }
 
     fn cmd_upload_asset(&self, args: &Value) -> Result<Value> {
@@ -1981,26 +2571,29 @@ impl Engine {
         Ok(json!({ "links": links }))
     }
 
-    pub(crate) fn cmd_links_add(&self, args: &Value) -> Result<Value> {
-        let vault = self.resolve_vault(args["vaultId"].as_str())?;
-        let rel_path = ensure_markdown_path(&req_str(args, "path")?)?;
-        let host_id = req_str(args, "hostId")?;
-        let session_id = req_str(args, "sessionId")?;
-        let role = args["role"].as_str().unwrap_or("").to_string();
+    pub(crate) fn link_session_internal(
+        &self,
+        vault_id: &str,
+        rel_path: &str,
+        host_id: &str,
+        session_id: &str,
+        role: &str,
+        title_override: Option<&str>,
+        agent_override: Option<&str>,
+    ) -> Result<NoteSessionLink> {
         let obs = self
             .sessions
             .lock()
             .unwrap()
-            .get(&(host_id.clone(), session_id.clone()))
+            .get(&(host_id.to_string(), session_id.to_string()))
             .cloned();
-        let title_snapshot = args["title"]
-            .as_str()
+        let title_snapshot = title_override
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| obs.as_ref().map(|o| o.title.clone()))
             .unwrap_or_default();
-        let parsed_arg_agent = extract_session_agent(args);
-        let tool_snapshot = match (parsed_arg_agent.as_str(), obs.as_ref().map(|o| o.tool.as_str())) {
+        let parsed_arg_agent = agent_override.unwrap_or("");
+        let tool_snapshot = match (parsed_arg_agent, obs.as_ref().map(|o| o.tool.as_str())) {
             ("", Some(obs_tool)) => obs_tool.to_string(),
             ("acp", Some(obs_tool)) if obs_tool.starts_with("acp:") => obs_tool.to_string(),
             ("", None) => String::new(),
@@ -2008,17 +2601,36 @@ impl Engine {
         };
         let link = NoteSessionLink {
             id: format!("l-{}", &uuid::Uuid::new_v4().to_string()[..10]),
-            vault_id: vault.id.clone(),
-            rel_path: rel_path.clone(),
-            host_id,
-            session_id,
-            role,
+            vault_id: vault_id.to_string(),
+            rel_path: rel_path.to_string(),
+            host_id: host_id.to_string(),
+            session_id: session_id.to_string(),
+            role: role.to_string(),
             title_snapshot,
             tool_snapshot,
             created_at: now_ms(),
         };
         self.store.upsert_link(&link)?;
-        self.emit_changed("links", Some(&vault.id), Some(&rel_path));
+        self.emit_changed("links", Some(vault_id), Some(rel_path));
+        Ok(link)
+    }
+
+    pub(crate) fn cmd_links_add(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let rel_path = ensure_note_path(&req_str(args, "path")?)?;
+        let host_id = req_str(args, "hostId")?;
+        let session_id = req_str(args, "sessionId")?;
+        let role = args["role"].as_str().unwrap_or("");
+        let parsed_arg_agent = extract_session_agent(args);
+        let link = self.link_session_internal(
+            &vault.id,
+            &rel_path,
+            &host_id,
+            &session_id,
+            role,
+            args["title"].as_str(),
+            Some(parsed_arg_agent.as_str()),
+        )?;
         Ok(serde_json::to_value(link)?)
     }
 
@@ -2032,7 +2644,7 @@ impl Engine {
             return Ok(json!({ "removed": false }));
         }
         let vault = self.resolve_vault(args["vaultId"].as_str())?;
-        let rel_path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let rel_path = ensure_note_path(&req_str(args, "path")?)?;
         let host_id = req_str(args, "hostId")?;
         let session_id = req_str(args, "sessionId")?;
         let removed = self.store.remove_link(&vault.id, &rel_path, &host_id, &session_id)?;
@@ -2044,24 +2656,56 @@ impl Engine {
 
     fn cmd_history_list(&self, args: &Value) -> Result<Value> {
         let vault = self.resolve_vault(args["vaultId"].as_str())?;
-        let rel_path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let rel_path = ensure_note_path(&req_str(args, "path")?)?;
+        let is_nb = notebook::is_notebook_path(&rel_path);
         let limit = args["limit"].as_u64().unwrap_or(30) as usize;
         let rows = self.store.list_history_for_note(&vault.id, &rel_path, limit)?;
         let entries: Vec<Value> = rows
             .into_iter()
             .filter_map(|e| {
                 let before = e.before_raw?;
-                let (_, body, _, _) = split_frontmatter(&before);
-                let preview: String = body
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(140)
-                    .collect();
+                let preview: String = if is_nb {
+                    let indexed = notebook::index_notebook_from_raw_with_times(
+                        &vault.id,
+                        &rel_path,
+                        &before,
+                        before.len() as u64,
+                        e.created_at,
+                        e.created_at,
+                        false,
+                    );
+                    if !indexed.meta.excerpt.is_empty() {
+                        indexed.meta.excerpt
+                    } else {
+                        format!("Notebook ({} cells)", indexed.meta.cell_count.unwrap_or(0))
+                    }
+                } else if html::is_html_path(&rel_path) {
+                    let indexed = html::index_html_from_raw_with_times(
+                        &vault.id,
+                        &rel_path,
+                        &before,
+                        before.len() as u64,
+                        e.created_at,
+                        e.created_at,
+                        false,
+                    );
+                    if !indexed.meta.excerpt.is_empty() {
+                        indexed.meta.excerpt
+                    } else {
+                        format!("HTML ({})", indexed.meta.title)
+                    }
+                } else {
+                    let (_, body, _, _) = split_frontmatter(&before);
+                    body.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(140)
+                        .collect()
+                };
                 Some(json!({
                     "undoId": e.undo_id,
                     "kind": e.kind,
@@ -2094,27 +2738,46 @@ impl Engine {
         let vault = self.resolve_vault(Some(&entry.vault_id))?;
         let lock = self.vault_write_lock(&vault.id);
         let _w = lock.lock().unwrap();
-        let rel_path = ensure_markdown_path(&entry.rel_path)?;
+        let rel_path = ensure_note_path(&entry.rel_path)?;
+        let is_nb = notebook::is_notebook_path(&rel_path);
         let full = resolve_in_vault(Path::new(&vault.root_path), &rel_path, false)?;
         let prev_disk = std::fs::read_to_string(&full).ok();
-        atomic_write(&full, target_raw.as_bytes())?;
+        let restored_raw = if is_nb {
+            notebook::restore_history_snapshot(&target_raw, prev_disk.as_deref())?
+        } else {
+            target_raw
+        };
+        atomic_write(&full, restored_raw.as_bytes())?;
         let backup_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
         if let Some(cur) = prev_disk {
-            if cur != target_raw {
+            if cur != restored_raw {
+                let hist_before = if is_nb {
+                    notebook::strip_outputs_for_history(&cur)
+                } else {
+                    cur
+                };
+                let hist_after = if is_nb {
+                    notebook::strip_outputs_for_history(&restored_raw)
+                } else {
+                    restored_raw
+                };
                 let _ = self.store.push_history(&HistoryEntry {
                     undo_id: backup_id.clone(),
                     vault_id: vault.id.clone(),
                     kind: "overwrite".into(),
                     rel_path: rel_path.clone(),
                     from_path: None,
-                    before_raw: Some(cur),
-                    after_raw: Some(target_raw),
+                    before_raw: Some(hist_before),
+                    after_raw: Some(hist_after),
                     asset_rel_path: None,
                     before_asset_base64: None,
                     after_asset_base64: None,
                     actor: "restore".into(),
                     created_at: now_ms(),
                 });
+                if is_nb {
+                    self.trim_notebook_history(&vault.id, &rel_path);
+                }
             }
         }
         let sessions = self.store.links_for_note(&vault.id, &rel_path)?;
@@ -2231,12 +2894,16 @@ impl Engine {
             }
             _ => {}
         }
-        let rel_path = ensure_markdown_path(&entry.rel_path)?;
+        let rel_path = ensure_note_path(&entry.rel_path)?;
+        let is_nb = notebook::is_notebook_path(&rel_path);
         let full = resolve_in_vault(root, &rel_path, false)?;
+        let matches_expected = |cur: &str, exp: &str| -> bool {
+            cur == exp || (is_nb && notebook::strip_outputs_for_history(cur) == exp)
+        };
         match entry.kind.as_str() {
             "create" => {
                 if let (Ok(cur), Some(exp)) = (std::fs::read_to_string(&full), entry.after_raw.as_deref()) {
-                    if cur != exp {
+                    if !matches_expected(&cur, exp) {
                         bail!(AppError::coded(
                             error_codes::CONFLICT,
                             "notes.undoConflict",
@@ -2247,8 +2914,9 @@ impl Engine {
                 }
             }
             "overwrite" => {
-                if let (Ok(cur), Some(exp)) = (std::fs::read_to_string(&full), entry.after_raw.as_deref()) {
-                    if cur != exp {
+                let cur_opt = std::fs::read_to_string(&full).ok();
+                if let (Some(cur), Some(exp)) = (cur_opt.as_deref(), entry.after_raw.as_deref()) {
+                    if !matches_expected(cur, exp) {
                         bail!(AppError::coded(
                             error_codes::CONFLICT,
                             "notes.undoConflict",
@@ -2257,7 +2925,12 @@ impl Engine {
                     }
                 }
                 if let Some(prev) = entry.before_raw {
-                    atomic_write(&full, prev.as_bytes())?;
+                    let restored = if is_nb {
+                        notebook::restore_history_snapshot(&prev, cur_opt.as_deref())?
+                    } else {
+                        prev
+                    };
+                    atomic_write(&full, restored.as_bytes())?;
                 }
             }
             "delete" => {
@@ -2268,17 +2941,32 @@ impl Engine {
                         "A note already exists at the original path",
                     ));
                 }
-                if let Some(prev) = entry.before_raw {
-                    atomic_write(&full, prev.as_bytes())?;
-                }
-                // Remove the trashed backup copy so undo does not leave duplicate files in `.trash/`
+                // Prefer moving the lossless trashed file back when still present (preserves large notebook outputs)
+                let mut restored_from_trash = false;
                 if let Some(trash_rel) = entry.from_path.as_deref().filter(|p| p.starts_with(".trash/")) {
                     if let Ok(trash_full) = resolve_in_vault(root, trash_rel, true) {
                         if trash_full.is_file() {
-                            let _ = std::fs::remove_file(&trash_full);
+                            if let Some(p) = full.parent() {
+                                let _ = std::fs::create_dir_all(p);
+                            }
+                            if std::fs::rename(&trash_full, &full).is_ok() {
+                                restored_from_trash = true;
+                            } else {
+                                let _ = std::fs::remove_file(&trash_full);
+                            }
                         }
                     }
                     let _ = self.store.rename_note_links(&vault.id, trash_rel, &rel_path);
+                }
+                if !restored_from_trash {
+                    if let Some(prev) = entry.before_raw {
+                        let restored = if is_nb {
+                            notebook::restore_history_snapshot(&prev, None)?
+                        } else {
+                            prev
+                        };
+                        atomic_write(&full, restored.as_bytes())?;
+                    }
                 }
             }
             _ => {}
@@ -2417,6 +3105,11 @@ impl Engine {
                     atomic_write(&asset_full, &bytes)?;
                 }
                 let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+                let board_actor = if !pw.session_id.is_empty() {
+                    format!("ai:{}:{}", pw.host_id, pw.session_id)
+                } else {
+                    "user".to_string()
+                };
                 let _ = self.store.push_history(&HistoryEntry {
                     undo_id: undo_id.clone(),
                     vault_id: vault.id.clone(),
@@ -2428,9 +3121,12 @@ impl Engine {
                     asset_rel_path: Some(asset_rel.to_string()),
                     before_asset_base64: None,
                     after_asset_base64: Some(b64.to_string()),
-                    actor: "user".into(),
+                    actor: board_actor,
                     created_at: now_ms(),
                 });
+                if !pw.session_id.is_empty() {
+                    self.record_session_board_creation(&vault.id, asset_rel, &pw.host_id, &pw.session_id);
+                }
                 self.emit_changed("asset", Some(&vault.id), Some(asset_rel));
                 if let Some(ref np) = note_rel_clean {
                     let _ = self.refresh_vault(&vault);
@@ -2439,16 +3135,103 @@ impl Engine {
                 json!({ "relPath": asset_rel, "notePath": note_rel_clean, "undoId": undo_id })
             }
             "create" => {
+                let target_rel = ensure_note_path(&pw.rel_path)?;
+                let is_nb = notebook::is_notebook_path(&target_rel);
                 let raw = args["editedRaw"]
                     .as_str()
                     .or(pw.proposed_raw.as_deref())
                     .unwrap_or("");
-                let (folder, stem) = split_folder_stem(&pw.rel_path);
-                self.create_locked(
-                    &vault,
-                    &json!({ "vaultId": vault.id, "folder": folder, "title": stem, "raw": raw, "openIfExists": false }),
-                    "user",
-                )?
+                let root = Path::new(&vault.root_path);
+                let target_full = resolve_in_vault(root, &target_rel, false)?;
+                let existed = target_full.exists();
+                if existed && !force {
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "notes.conflict",
+                        format!("A note already exists at: {target_rel}"),
+                    )
+                    .into());
+                }
+                let prev_disk = if existed {
+                    std::fs::read_to_string(&target_full).ok()
+                } else {
+                    None
+                };
+                let final_raw = if is_nb {
+                    if raw.len() > notebook::MAX_NOTEBOOK_BYTES {
+                        bail!(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "notes.notebookTooLarge",
+                            "Notebook exceeds 20 MiB size limit",
+                        ));
+                    }
+                    let rehydrated = notebook::rehydrate_outputs_from_disk(raw, prev_disk.as_deref())?;
+                    if rehydrated.len() > notebook::MAX_NOTEBOOK_BYTES {
+                        bail!(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "notes.notebookTooLarge",
+                            "Notebook exceeds 20 MiB size limit",
+                        ));
+                    }
+                    rehydrated
+                } else {
+                    if raw.len() > MAX_NOTE_BYTES {
+                        bail!(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "notes.tooLarge",
+                            "Note exceeds 2 MiB size limit",
+                        ));
+                    }
+                    raw.to_string()
+                };
+                atomic_write(&target_full, final_raw.as_bytes())?;
+                let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+                let hist_before = prev_disk.map(|s| {
+                    if is_nb {
+                        notebook::strip_outputs_for_history(&s)
+                    } else {
+                        s
+                    }
+                });
+                let hist_after = if is_nb {
+                    notebook::strip_outputs_for_history(&final_raw)
+                } else {
+                    final_raw
+                };
+                let _ = self.store.push_history(&HistoryEntry {
+                    undo_id: undo_id.clone(),
+                    vault_id: vault.id.clone(),
+                    kind: if existed { "overwrite" } else { "create" }.into(),
+                    rel_path: target_rel.clone(),
+                    from_path: None,
+                    before_raw: hist_before,
+                    after_raw: Some(hist_after),
+                    asset_rel_path: None,
+                    before_asset_base64: None,
+                    after_asset_base64: None,
+                    actor: "user".into(),
+                    created_at: now_ms(),
+                });
+                if is_nb {
+                    self.trim_notebook_history(&vault.id, &target_rel);
+                }
+                if let Some(ref role) = pw.link_role {
+                    if !role.trim().is_empty() && !pw.session_id.is_empty() {
+                        let _ = self.link_session_internal(
+                            &vault.id,
+                            &target_rel,
+                            &pw.host_id,
+                            &pw.session_id,
+                            role,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                let sessions = self.store.links_for_note(&vault.id, &target_rel)?;
+                let detail = self.get_detail_after_refresh(&vault, &target_rel, sessions)?;
+                self.emit_changed("note", Some(&vault.id), Some(&target_rel));
+                json!({ "note": detail, "created": !existed, "undoId": undo_id })
             }
             _ => {
                 let raw = args["editedRaw"]
@@ -2527,9 +3310,78 @@ impl Engine {
             let _ = self.resolve_vault(Some(vid))?;
             s.active_vault_id = Some(vid.to_string());
         }
+        if let Some(v) = args["artifactEnabled"].as_bool() {
+            s.artifact_enabled = v;
+        }
+        if let Some(avid_val) = args.get("artifactVaultId") {
+            if avid_val.is_null() {
+                s.artifact_vault_id = None;
+            } else if let Some(vid) = avid_val.as_str() {
+                let trimmed = vid.trim();
+                if trimmed.is_empty() {
+                    s.artifact_vault_id = None;
+                } else {
+                    let _ = self.resolve_vault(Some(trimmed))?;
+                    s.artifact_vault_id = Some(trimmed.to_string());
+                }
+            } else {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.invalidParams",
+                    "artifactVaultId must be a string or null",
+                ));
+            }
+        }
+        if let Some(folder_raw) = args["artifactFolder"].as_str() {
+            let clean = normalize_folder(folder_raw)?;
+            if clean.is_empty() || clean.split('/').any(|seg| seg.starts_with('.')) {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.invalidPath",
+                    "artifactFolder must be a non-empty, non-hidden vault-relative folder",
+                ));
+            }
+            s.artifact_folder = clean;
+        }
+        if let Some(gb) = args["artifactGroupBy"].as_str() {
+            if matches!(gb, "project" | "date" | "flat") {
+                s.artifact_group_by = gb.to_string();
+            } else {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.invalidParams",
+                    format!("Unsupported artifactGroupBy: {gb}"),
+                ));
+            }
+        }
+        if let Some(wm) = args["artifactWriteMode"].as_str() {
+            if matches!(wm, "direct" | "followPolicy") {
+                s.artifact_write_mode = wm.to_string();
+            } else {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.invalidParams",
+                    format!("Unsupported artifactWriteMode: {wm}"),
+                ));
+            }
+        }
+        if let Some(v) = args["allowArtifactsInPlan"].as_bool() {
+            s.allow_artifacts_in_plan = v;
+        }
         self.store.save_settings(&s)?;
         self.emit_changed("settings", s.active_vault_id.as_deref(), None);
         Ok(serde_json::to_value(s)?)
+    }
+
+    fn trim_notebook_history(&self, vault_id: &str, rel_path: &str) {
+        if let Ok(entries) = self.store.list_history_for_note(vault_id, rel_path, 50) {
+            for old in entries
+                .into_iter()
+                .skip(notebook::MAX_NOTEBOOK_HISTORY_PER_FILE)
+            {
+                let _ = self.store.delete_history(&old.undo_id);
+            }
+        }
     }
 
     pub(crate) fn get_detail_after_refresh(
@@ -2580,7 +3432,13 @@ impl Engine {
     }
 
     pub(crate) fn get_raw_file_with_etag(&self, vault: &VaultConfig, rel_path: &str) -> Result<(String, String)> {
-        let clean = ensure_markdown_path(rel_path)?;
+        let clean = ensure_note_path(rel_path)?;
+        let is_nb = notebook::is_notebook_path(&clean);
+        let max_bytes = if is_nb {
+            notebook::MAX_NOTEBOOK_BYTES
+        } else {
+            MAX_NOTE_BYTES
+        };
         let full = resolve_in_vault(Path::new(&vault.root_path), &clean, false)?;
         let md = std::fs::metadata(&full).map_err(|_| {
             AppError::coded(
@@ -2596,11 +3454,15 @@ impl Engine {
                 format!("Note not found: {clean}"),
             ));
         }
-        if md.len() as usize > MAX_NOTE_BYTES {
+        if md.len() as usize > max_bytes {
             bail!(AppError::coded(
                 error_codes::INVALID_PARAMS,
-                "notes.tooLarge",
-                "Note exceeds 2 MiB size limit",
+                if is_nb { "notes.notebookTooLarge" } else { "notes.tooLarge" },
+                if is_nb {
+                    "Notebook exceeds 20 MiB size limit"
+                } else {
+                    "Note exceeds 2 MiB size limit"
+                },
             ));
         }
         let bytes = std::fs::read(&full).map_err(|_| {
@@ -2616,14 +3478,20 @@ impl Engine {
     }
 
     pub(crate) fn parse_meta_for_path(&self, vault: &VaultConfig, rel_path: &str) -> Option<NoteMeta> {
-        let clean = ensure_markdown_path(rel_path).ok()?;
+        let clean = ensure_note_path(rel_path).ok()?;
+        let is_nb = notebook::is_notebook_path(&clean);
+        let max_bytes = if is_nb {
+            notebook::MAX_NOTEBOOK_BYTES
+        } else {
+            MAX_NOTE_BYTES
+        };
         let full = resolve_in_vault(Path::new(&vault.root_path), &clean, false).ok()?;
         let md = std::fs::metadata(&full).ok()?;
-        if !md.is_file() || md.len() as usize > MAX_NOTE_BYTES {
+        if !md.is_file() || md.len() as usize > max_bytes {
             return None;
         }
         let raw = std::fs::read_to_string(&full).ok()?;
-        Some(index_from_raw(&vault.id, &clean, &raw, &md, false).meta)
+        Some(index_note_from_raw(&vault.id, &clean, &raw, &md, false).meta)
     }
 }
 
@@ -2714,13 +3582,13 @@ fn purge_trash_dir_contents(
                 .strip_prefix(canon_trash)
                 .ok()
                 .map(|p| format!(".trash/{}", p.to_string_lossy().replace('\\', "/")));
-            let is_md = path
+            let is_note = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".md"));
+                .is_some_and(is_note_file_name);
             std::fs::remove_file(&path)?;
             stats.deleted_files += 1;
-            if is_md {
+            if is_note {
                 stats.deleted_notes += 1;
                 if let Some(r) = rel {
                     stats.deleted_note_paths.push(r);
@@ -2731,7 +3599,7 @@ fn purge_trash_dir_contents(
     Ok(kept_any)
 }
 
-/// Collect canonical `.trash/...` paths of Markdown files still present on disk using directory
+/// Collect canonical `.trash/...` paths of note/notebook files still present on disk using directory
 /// entries only (does not open file contents, so exclusively locked files are still detected).
 fn collect_trash_md_paths(canon_trash: &Path, canon_dir: &Path, out: &mut HashSet<String>) {
     let Ok(entries) = std::fs::read_dir(canon_dir) else {
@@ -2753,7 +3621,7 @@ fn collect_trash_md_paths(canon_trash: &Path, canon_dir: &Path, out: &mut HashSe
         } else if path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".md"))
+            .is_some_and(is_note_file_name)
         {
             if let Ok(rel) = path.strip_prefix(canon_trash) {
                 out.insert(format!(".trash/{}", rel.to_string_lossy().replace('\\', "/")));
@@ -2783,14 +3651,6 @@ fn req_str(v: &Value, key: &str) -> Result<String> {
             .param("param", key)
             .into()
         })
-}
-
-fn split_folder_stem(rel_path: &str) -> (String, String) {
-    let clean = rel_path.strip_suffix(".md").unwrap_or(rel_path);
-    match clean.rsplit_once('/') {
-        Some((f, s)) => (f.to_string(), s.to_string()),
-        None => (String::new(), clean.to_string()),
-    }
 }
 
 #[cfg(test)]

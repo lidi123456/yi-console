@@ -90,6 +90,8 @@ impl Store {
         let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN asset_rel_path TEXT", []);
         let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN proposed_asset_base64 TEXT", []);
         let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN base_asset_sha256 TEXT", []);
+        let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN link_role TEXT", []);
+        let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN doc_kind TEXT", []);
         let _ = conn.execute("ALTER TABLE history ADD COLUMN asset_rel_path TEXT", []);
         let _ = conn.execute("ALTER TABLE history ADD COLUMN before_asset_base64 TEXT", []);
         let _ = conn.execute("ALTER TABLE history ADD COLUMN after_asset_base64 TEXT", []);
@@ -618,8 +620,8 @@ impl Store {
     pub fn push_pending(&self, pw: &PendingWrite) -> Result<()> {
         let g = self.conn.lock().unwrap();
         g.execute(
-            "INSERT OR REPLACE INTO pending_writes (pending_id, vault_id, op, rel_path, proposed_raw, base_etag, asset_rel_path, proposed_asset_base64, base_asset_sha256, summary, host_id, session_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT OR REPLACE INTO pending_writes (pending_id, vault_id, op, rel_path, proposed_raw, base_etag, asset_rel_path, proposed_asset_base64, base_asset_sha256, summary, host_id, session_id, link_role, doc_kind, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 pw.pending_id,
                 pw.vault_id,
@@ -633,6 +635,8 @@ impl Store {
                 pw.summary,
                 pw.host_id,
                 pw.session_id,
+                pw.link_role,
+                pw.doc_kind,
                 pw.created_at
             ],
         )?;
@@ -646,7 +650,7 @@ impl Store {
     pub fn list_pending(&self) -> Result<Vec<PendingWrite>> {
         let g = self.conn.lock().unwrap();
         let mut stmt = g.prepare(
-            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, asset_rel_path, proposed_asset_base64, base_asset_sha256, summary, host_id, session_id, created_at
+            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, asset_rel_path, proposed_asset_base64, base_asset_sha256, summary, host_id, session_id, link_role, doc_kind, created_at
              FROM pending_writes ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_pending)?;
@@ -660,7 +664,7 @@ impl Store {
     pub fn get_pending(&self, pending_id: &str) -> Result<Option<PendingWrite>> {
         let g = self.conn.lock().unwrap();
         g.query_row(
-            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, asset_rel_path, proposed_asset_base64, base_asset_sha256, summary, host_id, session_id, created_at
+            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, asset_rel_path, proposed_asset_base64, base_asset_sha256, summary, host_id, session_id, link_role, doc_kind, created_at
              FROM pending_writes WHERE pending_id = ?1",
             params![pending_id],
             row_to_pending,
@@ -707,7 +711,9 @@ fn row_to_pending(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingWrite> {
         summary: r.get(9)?,
         host_id: r.get(10)?,
         session_id: r.get(11)?,
-        created_at: r.get(12)?,
+        link_role: r.get(12)?,
+        doc_kind: r.get(13)?,
+        created_at: r.get(14)?,
     })
 }
 
@@ -789,4 +795,87 @@ pub fn sniff_obsidian_prefs(root: &Path) -> (String, String, String) {
         }
     }
     (daily_folder, daily_format, attachment_folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn migrates_legacy_pending_writes_and_settings_and_roundtrips_new_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("notes.db");
+        // Seed a pre-Phase-0 SQLite schema without link_role/doc_kind and legacy NotesSettings JSON
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE vaults (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    daily_folder TEXT NOT NULL DEFAULT 'Daily',
+                    daily_format TEXT NOT NULL DEFAULT 'YYYY-MM-DD',
+                    attachment_folder TEXT NOT NULL DEFAULT 'attachments',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE pending_writes (
+                    pending_id TEXT PRIMARY KEY,
+                    vault_id TEXT NOT NULL,
+                    op TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    proposed_raw TEXT,
+                    base_etag TEXT,
+                    summary TEXT NOT NULL,
+                    host_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                INSERT INTO kv (k, v) VALUES ('settings', '{\"mcpEnabled\":true,\"writePolicy\":\"confirm\"}');
+                INSERT INTO pending_writes (pending_id, vault_id, op, rel_path, proposed_raw, base_etag, summary, host_id, session_id, created_at)
+                VALUES ('pw-legacy', 'default', 'create', 'Old.md', '# Old', NULL, 'legacy create', 'local', 's1', 100);
+                ",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let settings = store.get_settings().unwrap();
+        assert_eq!(settings.write_policy, "confirm");
+        assert!(settings.artifact_enabled);
+        assert_eq!(settings.artifact_folder, "AI Artifacts");
+        assert_eq!(settings.artifact_group_by, "project");
+        assert_eq!(settings.artifact_write_mode, "direct");
+        assert!(settings.allow_artifacts_in_plan);
+
+        let existing = store.get_pending("pw-legacy").unwrap().unwrap();
+        assert_eq!(existing.link_role, None);
+        assert_eq!(existing.doc_kind, None);
+
+        store
+            .push_pending(&PendingWrite {
+                pending_id: "pw-new".into(),
+                vault_id: "default".into(),
+                op: "create".into(),
+                rel_path: "AI Artifacts/demo.ipynb".into(),
+                proposed_raw: Some("{}".into()),
+                base_etag: None,
+                asset_rel_path: None,
+                proposed_asset_base64: None,
+                base_asset_sha256: None,
+                summary: "Create artifact notebook".into(),
+                host_id: "local".into(),
+                session_id: "s2".into(),
+                link_role: Some("artifact".into()),
+                doc_kind: Some("notebook".into()),
+                created_at: 200,
+            })
+            .unwrap();
+        let fetched = store.get_pending("pw-new").unwrap().unwrap();
+        assert_eq!(fetched.link_role.as_deref(), Some("artifact"));
+        assert_eq!(fetched.doc_kind.as_deref(), Some("notebook"));
+    }
 }

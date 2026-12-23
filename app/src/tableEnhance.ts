@@ -1,4 +1,5 @@
 import { writeClipboard, writeRichClipboard } from './clipboard';
+import { buildNoteUrl } from './chatNoteParse';
 import { getT } from './i18n';
 import { toast } from './store';
 
@@ -78,6 +79,11 @@ function cellToMarkdown(node: Node): string {
   if (tag === 'em' || tag === 'i') return `*${inner}*`;
   if (tag === 'del' || tag === 's') return `~~${inner}~~`;
   if (tag === 'a') {
+    if (el.classList.contains('md-note') && el.dataset.noteVault && el.dataset.notePath) {
+      const noteUrl = buildNoteUrl(el.dataset.noteVault, el.dataset.notePath, el.dataset.noteAnchor);
+      const label = (el.querySelector('.md-note-label')?.textContent ?? inner).trim();
+      return label ? `[${label}](${noteUrl})` : noteUrl;
+    }
     const href = el.getAttribute('href') ?? el.dataset.path;
     return href ? `[${inner}](${href})` : inner;
   }
@@ -96,7 +102,7 @@ function cellToHtml(node: Node): string {
     return escHtml(el.dataset.mathDisplay === '1' ? `$$${el.dataset.mathTex}$$` : `$${el.dataset.mathTex}$`);
   }
   const tag = el.tagName.toLowerCase();
-  if (tag === 'svg' || el.classList.contains('md-file-icon')) return '';
+  if (tag === 'svg' || el.classList.contains('md-file-icon') || el.classList.contains('md-note-icon')) return '';
   if (tag === 'br') return '<br>';
   if (tag === 'code') return `<code>${escHtml(el.textContent ?? '')}</code>`;
   const inner = Array.from(el.childNodes).map(cellToHtml).join('');

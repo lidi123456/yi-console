@@ -41,6 +41,7 @@ import { UsageDialog } from './UsageDialog';
 import { SessionMemoryDrawer } from './MemoryView';
 import { SessionNotesTab } from './notes/SessionNotesTab';
 import { dismissNoteActivity, ensureSessionNotesMcp, notesCall, useNotesState } from '../notes';
+import { noteTabPath } from '../noteTabPath';
 import { SessionBotBar } from './BotsSection';
 import { BotAvatar } from './BotAvatar';
 import { normSrc, requestEditBotAvatar, useBots } from '../bots';
@@ -1250,19 +1251,31 @@ export function SessionView({
                           : act.action === 'pending_write'
                             ? tn('aiActivityPending', { title: act.title || act.path })
                             : tn('aiActivityUpdated', { title: act.title || act.path });
+                    const isNbAct = Boolean(act.path && act.path.toLowerCase().endsWith('.ipynb'));
                     return (
                       <div key={act.id} className="note-activity-card">
-                        <Icon name="note" size={14} />
+                        <Icon name={isNbAct ? 'code' : 'note'} size={14} />
                         <span className="note-activity-text truncate">{label}</span>
                         <div className="note-activity-acts">
                           {act.path && (
-                            <button
-                              type="button"
-                              className="btn small"
-                              onClick={() => navigate({ kind: 'notes', vaultId: act.vaultId, path: act.path, src: act.src || undefined })}
-                            >
-                              {tn('viewNote')}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="btn small"
+                                onClick={() => openFileInPanel(hostId, sessionId, noteTabPath(act.vaultId, act.path!))}
+                              >
+                                <Icon name="panelRight" size={12} />
+                                <span>{tn('viewInSplit')}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn small"
+                                title={tn('openFullNote')}
+                                onClick={() => navigate({ kind: 'notes', vaultId: act.vaultId, path: act.path, src: act.src || undefined })}
+                              >
+                                {tn('openFullNote')}
+                              </button>
+                            </>
                           )}
                           {act.undoId && (
                             <button

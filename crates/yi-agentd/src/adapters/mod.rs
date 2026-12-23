@@ -43,6 +43,12 @@ pub fn system_text(spec: &StartSpec) -> String {
         s.push_str("\n\n");
         s.push_str(m);
     }
+    if let Some(c) = &spec.client_mcp_instructions {
+        if !c.trim().is_empty() {
+            s.push_str("\n\n");
+            s.push_str(c);
+        }
+    }
     if let Some(p) = &spec.system_prompt {
         s.push_str("\n\n");
         s.push_str(p);
@@ -71,6 +77,20 @@ pub fn acp_memory_notice(spec: &StartSpec) -> Option<String> {
 pub fn acp_memory_reminder(spec: &StartSpec) -> Option<String> {
     spec.memory_prompt
         .as_ref()
+        .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
+}
+
+/// ACP tools: Client MCP capability instructions, sent on a fresh tool session and re-armed after compaction
+pub fn acp_client_mcp_notice(spec: &StartSpec) -> Option<String> {
+    acp_client_mcp_reminder(spec).filter(|_| spec.client_mcp_notice)
+}
+
+/// Client MCP capability instructions wrapped as a system reminder for ACP prompts
+pub fn acp_client_mcp_reminder(spec: &StartSpec) -> Option<String> {
+    spec.client_mcp_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
 }
 
@@ -158,6 +178,10 @@ pub struct StartSpec {
     pub memory_prompt: Option<String>,
     /// ACP tools: send `memory_prompt` with the first prompt of a new tool session
     pub memory_notice: bool,
+    /// Capability instructions collected from mounted Client MCP servers (launch-time only; excluded from launch fingerprint)
+    pub client_mcp_instructions: Option<String>,
+    /// ACP tools: send `client_mcp_instructions` with the first prompt of a new tool session
+    pub client_mcp_notice: bool,
     pub cols: u16,
     pub rows: u16,
     /// Run terminal mode inside this tmux session (so it survives daemon restarts)
@@ -598,5 +622,71 @@ mod tests {
             "cargo test"
         );
         assert_eq!(summarize_input("update_steps", &json!({ "steps": [] })), "Update task list");
+    }
+
+    #[test]
+    fn system_text_and_acp_client_mcp_helpers_deliver_instructions() {
+        let mut spec = super::StartSpec {
+            agent: Some(yi_proto::AgentId::builtin("claude")),
+            tool: yi_proto::ToolKind::Claude,
+            mode: yi_proto::SessionMode::Structured,
+            cwd: std::path::PathBuf::from("/tmp"),
+            resume: None,
+            replay: false,
+            replay_skip: 0,
+            model: None,
+            effort: None,
+            model_config_options: vec![],
+            permission_mode: "default".into(),
+            command: None,
+            program: std::path::PathBuf::from("claude"),
+            extra_args: vec![],
+            mcp_servers: vec![],
+            mcp_fingerprint: String::new(),
+            allow_mcp: vec![],
+            system_prompt: Some("Custom system rule.".into()),
+            system_notice: true,
+            memory_prompt: Some("<yi-memory>L0</yi-memory>".into()),
+            memory_notice: true,
+            client_mcp_instructions: Some("Store artifacts in yi_notes.".into()),
+            client_mcp_notice: true,
+            cols: 80,
+            rows: 24,
+            tmux: None,
+            session_id: None,
+            env: Default::default(),
+            env_unset: vec![],
+            account_id: None,
+            data_dir: None,
+            auth_method: None,
+            account_handoff: None,
+            fork_session: false,
+            fork_fallback_handoff: None,
+            acp_agent_id: None,
+            acp_agent_name: None,
+            acp_login_hint: None,
+            acp_pass_mcp: true,
+            acp_bypass_args: vec![],
+            acp_bypass_env: Default::default(),
+            display_name: "Claude".into(),
+            sample_process_tree: false,
+        };
+        let sys = super::system_text(&spec);
+        assert!(sys.contains("<yi-memory>L0</yi-memory>"));
+        assert!(sys.contains("Store artifacts in yi_notes."));
+        assert!(sys.contains("Custom system rule."));
+
+        assert_eq!(
+            super::acp_client_mcp_reminder(&spec).as_deref(),
+            Some("<system-reminder>\nStore artifacts in yi_notes.\n</system-reminder>")
+        );
+        assert!(super::acp_client_mcp_notice(&spec).is_some());
+
+        spec.client_mcp_notice = false;
+        assert!(super::acp_client_mcp_notice(&spec).is_none());
+        assert!(super::acp_client_mcp_reminder(&spec).is_some());
+
+        spec.client_mcp_instructions = Some("   ".into());
+        assert!(super::acp_client_mcp_reminder(&spec).is_none());
     }
 }

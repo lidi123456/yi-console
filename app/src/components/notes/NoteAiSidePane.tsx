@@ -73,6 +73,14 @@ import { PlanDock } from '../PlanDock';
 import { StatusLine } from '../StatusLine';
 import { MobileSubagentDrawer } from '../SubagentTab';
 import { computeNoteDiff } from './noteDiff';
+import {
+  buildCopilotContextPayload,
+  buildCopilotSystemPrompt,
+  buildPromoteSessionBody,
+  computeNotebookPendingDiffSummary,
+  resolveNoteDocKind,
+  type NoteCopilotPolicy,
+} from './noteCopilotContext';
 import type { NoteSelectionContext } from './NoteEditor';
 
 const t = getT('notes');
@@ -80,7 +88,7 @@ const txNs = getT('newSession');
 const tap = getT('agentPicker');
 const txSv = getT('sessionView');
 
-export type NoteCopilotPolicy = 'confirm' | 'direct';
+export type { NoteCopilotPolicy };
 
 export interface NoteAiSidePaneProps {
   detail: NoteDetail;
@@ -96,24 +104,6 @@ export interface NoteAiSidePaneProps {
   onRejectPending: () => void;
   onUndoActivity: (undoId: string, actId: string) => void;
   onClose: () => void;
-}
-
-function buildCopilotSystemPrompt(detail: NoteDetail, policy: NoteCopilotPolicy): string {
-  const modeHint =
-    policy === 'confirm'
-      ? 'Write policy is CONFIRM: every edit you make with yi_notes is staged as a live Diff preview for the user to review and accept/reject.'
-      : 'Write policy is DIRECT: edits apply immediately to the note with a 1-click Undo snapshot.';
-  return [
-    'You are an inline AI writing and editing assistant inside Yi Console Notes.',
-    `Active note: vaultId="${detail.meta.vaultId}", path="${detail.meta.path}", title="${detail.meta.title}".`,
-    modeHint,
-    'Rules:',
-    '- Always use `yi_notes` (`notes_call`) to inspect or modify notes. Prefer `patch_text` with surgical `{ oldText, newText }` edits rather than rewriting the whole file.',
-    '- Call `notes_call(action="get", args={ vaultId, path })` first if you need exact current text or line numbers before patching.',
-    '- For embedded `.excalidraw.png` whiteboards, use `get_board` to read nodes/arrows and `patch_board` (prefer incremental `ops` over `replaceMermaid`) to edit them while preserving manual layout; use `create_board` to generate a new editable whiteboard.',
-    '- You also have read access to the selected project workspace if the user asks to verify documentation against real code.',
-    '- Keep replies concise and summarize exactly what you changed in the note.',
-  ].join('\n');
 }
 
 export function NoteAiSidePane({
@@ -532,11 +522,21 @@ export function NoteAiSidePane({
   };
   const openAsk = rawAsk && !skippedAsks.includes(rawAsk.id) ? rawAsk : null;
 
+  const docKind = useMemo(() => resolveNoteDocKind(detail), [detail.meta.docKind, detail.meta.path]);
+
   const diffSummary = useMemo(() => {
+    if (docKind === 'notebook') return null;
     const proposed = pendingProposedRaw ?? pendingWrite?.proposedRaw;
     if (!pendingWrite || !proposed) return null;
     return computeNoteDiff(detail.raw, proposed);
-  }, [detail.raw, pendingWrite, pendingProposedRaw]);
+  }, [docKind, detail.raw, pendingWrite, pendingProposedRaw]);
+
+  const nbDiffSummary = useMemo(() => {
+    if (docKind !== 'notebook') return null;
+    const proposed = pendingProposedRaw ?? pendingWrite?.proposedRaw;
+    if (!pendingWrite || !proposed) return null;
+    return computeNotebookPendingDiffSummary(detail.raw, proposed);
+  }, [docKind, detail.raw, pendingWrite, pendingProposedRaw]);
 
   const recentUndoActivity = useMemo(() => {
     const imgRefs = extractNoteImageRefs(detail.body).map((r) => r.replace(/\\/g, '/').trim().toLowerCase());
@@ -556,30 +556,17 @@ export function NoteAiSidePane({
     if (!selection && clean.includes(`kind="note" path="${detail.meta.path}"`)) {
       return clean;
     }
-    const totalLines = Math.max(1, detail.body.split('\n').length);
-    const ref: ContextRefInput = selection
-      ? {
-          kind: 'note',
-          path: detail.meta.path,
-          vaultId: detail.meta.vaultId,
-          label: detail.meta.title,
-          fromLine: selection.fromLine,
-          toLine: selection.toLine,
-          comment:
-            selection.fromLine === selection.toLine
-              ? `L${selection.fromLine}`
-              : `L${selection.fromLine}-${selection.toLine}`,
-          content: selection.text,
-        }
-      : {
-          kind: 'note',
-          path: detail.meta.path,
-          vaultId: detail.meta.vaultId,
-          label: detail.meta.title,
-          fromLine: 1,
-          toLine: totalLines,
-          content: detail.body.trim() || '(empty note)',
-        };
+    const payload = buildCopilotContextPayload(detail, selection);
+    const ref: ContextRefInput = {
+      kind: 'note',
+      path: detail.meta.path,
+      vaultId: detail.meta.vaultId,
+      label: detail.meta.title,
+      fromLine: payload.fromLine,
+      toLine: payload.toLine,
+      ...(payload.comment ? { comment: payload.comment } : {}),
+      content: payload.content,
+    };
     return serializeContextMessage(clean, [ref]);
   };
 
@@ -673,18 +660,45 @@ export function NoteAiSidePane({
     await startAndSend(instruction);
   };
 
-  const quickIntents = selection
-    ? [
-        { label: t('quickPolishSel'), prompt: t('quickPolishSelPrompt') },
-        { label: t('quickShortenSel'), prompt: t('quickShortenSelPrompt') },
-        { label: t('quickTranslateEn'), prompt: t('quickTranslateEnPrompt') },
-      ]
-    : [
-        { label: t('quickPolish'), prompt: t('quickPolishPrompt') },
-        { label: t('quickShorten'), prompt: t('quickShortenPrompt') },
-        { label: t('quickCheckCode'), prompt: t('quickCheckCodePrompt') },
-        { label: t('quickMakeTodos'), prompt: t('quickMakeTodosPrompt') },
-      ];
+  const quickIntents =
+    docKind === 'html'
+      ? selection
+        ? [
+            { label: t('quickHtmlRefactorSel'), prompt: t('quickHtmlRefactorSelPrompt') },
+            { label: t('quickHtmlStyleSel'), prompt: t('quickHtmlStyleSelPrompt') },
+            { label: t('quickHtmlExplainSel'), prompt: t('quickHtmlExplainSelPrompt') },
+          ]
+        : [
+            { label: t('quickHtmlPolish'), prompt: t('quickHtmlPolishPrompt') },
+            { label: t('quickHtmlInteractive'), prompt: t('quickHtmlInteractivePrompt') },
+            { label: t('quickHtmlResponsive'), prompt: t('quickHtmlResponsivePrompt') },
+            { label: t('quickCheckCode'), prompt: t('quickCheckCodePrompt') },
+          ]
+      : docKind === 'notebook'
+        ? selection
+          ? [
+              { label: t('quickNbOptimizeCell'), prompt: t('quickNbOptimizeCellPrompt') },
+              { label: t('quickNbFixCell'), prompt: t('quickNbFixCellPrompt') },
+              { label: t('quickNbExplainCell'), prompt: t('quickNbExplainCellPrompt') },
+            ]
+          : [
+              { label: t('quickNbExplain'), prompt: t('quickNbExplainPrompt') },
+              { label: t('quickNbDocs'), prompt: t('quickNbDocsPrompt') },
+              { label: t('quickNbFixErrors'), prompt: t('quickNbFixErrorsPrompt') },
+              { label: t('quickCheckCode'), prompt: t('quickCheckCodePrompt') },
+            ]
+        : selection
+          ? [
+              { label: t('quickPolishSel'), prompt: t('quickPolishSelPrompt') },
+              { label: t('quickShortenSel'), prompt: t('quickShortenSelPrompt') },
+              { label: t('quickTranslateEn'), prompt: t('quickTranslateEnPrompt') },
+            ]
+          : [
+              { label: t('quickPolish'), prompt: t('quickPolishPrompt') },
+              { label: t('quickShorten'), prompt: t('quickShortenPrompt') },
+              { label: t('quickCheckCode'), prompt: t('quickCheckCodePrompt') },
+              { label: t('quickMakeTodos'), prompt: t('quickMakeTodosPrompt') },
+            ];
 
   const promoteToFullSession = () => {
     openNewSession({
@@ -694,7 +708,7 @@ export function NoteAiSidePane({
         vaultId: detail.meta.vaultId,
         path: detail.meta.path,
         title: detail.meta.title,
-        body: detail.body,
+        body: buildPromoteSessionBody(detail),
         src: src || undefined,
         role: 'implement',
       },
@@ -981,15 +995,25 @@ export function NoteAiSidePane({
         )}
 
         {/* Live Pending Diff Card (Confirm Mode) */}
-        {pendingWrite && (diffSummary || pendingWrite.proposedAssetBase64) && (
+        {pendingWrite && (diffSummary || nbDiffSummary || pendingWrite.proposedAssetBase64) && (
           <div className="nai-patch-card">
             <div className="nai-patch-hd">
               <span className="truncate">{pendingWrite.assetRelPath ?? detail.meta.path}</span>
-              {diffSummary && (
-                <span className="nai-patch-stat">
-                  <span className="diff-add">{`+${diffSummary.totalAdded}`}</span>
-                  <span className="diff-del">{`-${diffSummary.totalRemoved}`}</span>
+              {nbDiffSummary ? (
+                <span className="nai-patch-stat mono">
+                  {t('aiSideNbDiffBadge', {
+                    added: nbDiffSummary.added,
+                    modified: nbDiffSummary.modified,
+                    removed: nbDiffSummary.removed,
+                  })}
                 </span>
+              ) : (
+                diffSummary && (
+                  <span className="nai-patch-stat">
+                    <span className="diff-add">{`+${diffSummary.totalAdded}`}</span>
+                    <span className="diff-del">{`-${diffSummary.totalRemoved}`}</span>
+                  </span>
+                )
               )}
             </div>
             <div className="nai-patch-bd">{pendingWrite.summary}</div>

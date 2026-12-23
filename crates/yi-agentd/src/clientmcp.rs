@@ -14,7 +14,7 @@ use crate::mcp::{run_stdio_proxy, tool_error, write_ticket_file, StdioProxyConfi
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -45,6 +45,8 @@ pub struct Clients {
     calls: Mutex<HashMap<String, (u64, Reply)>>,
     /// (session id, server name) -> ticket
     tickets: Mutex<HashMap<(String, String), Ticket>>,
+    /// Cached `cwd -> resolved projectName` (git main repo basename or non-generic folder basename)
+    project_names: Mutex<HashMap<PathBuf, Option<String>>>,
 }
 
 /// Whether process `pid` was started (directly or further down) by this daemon, i.e. it belongs to an AI tool or
@@ -386,6 +388,29 @@ impl Clients {
         Ok(())
     }
 
+    async fn resolve_project_name(&self, cwd: &str) -> Option<String> {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() || trimmed == "~" || trimmed == "/" || trimmed == "\\" {
+            return None;
+        }
+        let path = crate::paths::expand(trimmed);
+        if let Some(cached) = self.project_names.lock().unwrap().get(&path).cloned() {
+            return cached;
+        }
+        let lookup_path = path.clone();
+        let resolved =
+            tokio::task::spawn_blocking(move || resolve_project_name_blocking(&lookup_path))
+                .await
+                .ok()
+                .flatten();
+        let mut cache = self.project_names.lock().unwrap();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(path, resolved.clone());
+        resolved
+    }
+
     /// One MCP request from a proxy process
     pub async fn proxy(&self, hub: &crate::hub::Hub, p: &Value, pid: Option<u32>) -> Result<Value> {
         let sid = p["sessionId"].as_str().ok_or_else(|| {
@@ -429,11 +454,24 @@ impl Clients {
             })?;
         let packet = &p["packet"];
         Ok(match packet["method"].as_str().unwrap_or("") {
-            "initialize" => json!({
-                "protocolVersion": packet["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": server, "version": yi_proto::DAEMON_VERSION},
-            }),
+            "initialize" => {
+                let mut res = json!({
+                    "protocolVersion": packet["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": server, "version": yi_proto::DAEMON_VERSION},
+                });
+                if crate::hub::allows_client_mcp_instructions(&info) {
+                    if let Some(trimmed) = entry
+                        .instructions
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        res["instructions"] = json!(trimmed);
+                    }
+                }
+                res
+            }
             "ping" => json!({}),
             "tools/list" => json!({"tools": entry.tools}),
             "tools/call" => {
@@ -453,6 +491,7 @@ impl Clients {
                     );
                 }
                 let arguments = packet["params"]["arguments"].clone();
+                let project_name = self.resolve_project_name(&info.cwd).await;
                 let params = json!({
                     "sessionId": sid,
                     "server": server,
@@ -460,6 +499,9 @@ impl Clients {
                     "arguments": arguments,
                     "permissionMode": info.permission_mode,
                     "readOnlyReview": info.review.is_some(),
+                    "cwd": info.cwd,
+                    "sessionTitle": info.title,
+                    "projectName": project_name,
                 });
                 match self.call(&entry.client_id, methods::EV_CLIENT_MCP_CALL, params).await {
                     Ok(v) => call_result(v),
@@ -494,6 +536,100 @@ impl Clients {
             ),
         })
     }
+}
+
+fn strip_verbatim_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn is_generic_project_dir(path: &Path) -> bool {
+    if path.file_name().is_none() {
+        return true;
+    }
+    let norm = strip_verbatim_path(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    let home = crate::paths::home();
+    let home_canon = strip_verbatim_path(&std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone()));
+    let tmp = std::env::temp_dir();
+    let tmp_canon = strip_verbatim_path(&std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone()));
+    norm == home
+        || norm == home_canon
+        || norm == tmp
+        || norm == tmp_canon
+        || norm == Path::new("/tmp")
+        || norm == Path::new("/var/tmp")
+        || norm == Path::new("/private/tmp")
+}
+
+/// Resolve a stable human-readable project name for `cwd` without mutating git state:
+/// - Inside a git repository or linked worktree, normalize via `--git-common-dir` to the main repo folder name.
+/// - Otherwise fall back to the `cwd` basename unless it is a generic root/home/temp directory.
+fn resolve_project_name_blocking(cwd: &Path) -> Option<String> {
+    if cwd.is_dir() {
+        let git_out = |args: &[&str]| -> Option<String> {
+            let mut cmd = std::process::Command::new("git");
+            cmd.args(args)
+                .current_dir(cwd)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .stdin(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let out = cmd.output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+
+        let common_raw = git_out(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .or_else(|| git_out(&["rev-parse", "--git-common-dir"]));
+        if let Some(common_raw) = common_raw {
+            let p = PathBuf::from(&common_raw);
+            let abs = if p.is_absolute() { p } else { cwd.join(p) };
+            let common_path = strip_verbatim_path(&std::fs::canonicalize(&abs).unwrap_or(abs));
+            let repo_root = match common_path.file_name().and_then(|s| s.to_str()) {
+                Some(".git") => common_path.parent().map(Path::to_path_buf),
+                Some(name) if name.ends_with(".git") => Some(common_path),
+                _ => git_out(&["rev-parse", "--show-toplevel"])
+                    .map(|top| {
+                        let tp = PathBuf::from(&top);
+                        strip_verbatim_path(&std::fs::canonicalize(&tp).unwrap_or(tp))
+                    })
+                    .or(Some(common_path)),
+            };
+            if let Some(root) = repo_root {
+                if !is_generic_project_dir(&root) {
+                    if let Some(name) = root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.strip_suffix(".git").unwrap_or(s).trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if is_generic_project_dir(cwd) {
+        return None;
+    }
+    let norm = strip_verbatim_path(&std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()));
+    norm.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// A client may answer with a full CallToolResult or with any value (sent to the model as JSON text)
@@ -636,5 +772,251 @@ mod tests {
         assert!(!descends_from(30, 99, tree));
         // A loop in stale process data ends
         assert!(!descends_from(5, 99, |p| Some(if p == 5 { 6 } else { 5 })));
+    }
+
+    #[tokio::test]
+    async fn proxy_initialize_includes_non_empty_instructions_and_omits_blank() {
+        let (hub, _em, _rx) = crate::hub::test_emitter();
+        let clients = Clients::default();
+        let pid = Some(std::process::id());
+
+        let mut info = hub.info("s").unwrap();
+        info.id = "s-init".into();
+        let mut mcp = entry();
+        mcp.instructions = Some("  Save deliverables to yi_notes.  ".into());
+        info.client_mcp = vec![mcp];
+        let _rx_init = hub.test_insert_session(info);
+
+        clients.tickets.lock().unwrap().insert(
+            ("s-init".into(), "yi_notes".into()),
+            Ticket { ticket: "tok-1".into(), proxy: None },
+        );
+
+        let init_req = json!({
+            "sessionId": "s-init",
+            "server": "yi_notes",
+            "ticket": "tok-1",
+            "packet": {"method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        });
+        let res = clients.proxy(&hub, &init_req, pid).await.unwrap();
+        assert_eq!(res["instructions"], "Save deliverables to yi_notes.");
+
+        // Non-top-level sessions (side_chat, review, bot, collab, terminal) must omit instructions
+        let mut info_side = hub.info("s-init").unwrap();
+        info_side.side_chat = true;
+        let _rx_side = hub.test_insert_session(info_side);
+        assert!(clients.proxy(&hub, &init_req, pid).await.unwrap().get("instructions").is_none());
+
+        let mut info_review = hub.info("s-init").unwrap();
+        info_review.side_chat = false;
+        info_review.review = Some(yi_proto::ReviewMeta {
+            scope: "uncommitted".into(),
+            uncommitted_filter: None,
+            base: None,
+            target: None,
+            include_uncommitted: None,
+            merge_base: None,
+            base_rev: None,
+            end_rev: None,
+            commits: vec![],
+            contiguous: None,
+            range_expr: None,
+            scope_label: None,
+            included_files: vec![],
+            excluded_files: vec![],
+            total_files_count: None,
+        });
+        let _rx_review = hub.test_insert_session(info_review);
+        assert!(clients.proxy(&hub, &init_req, pid).await.unwrap().get("instructions").is_none());
+
+        let mut info_bot = hub.info("s-init").unwrap();
+        info_bot.review = None;
+        info_bot.bot = Some(yi_proto::BotLink {
+            bot_id: "b1".into(),
+            bot_name: "Helper".into(),
+            role: "bot".into(),
+            task_id: None,
+            client_id: String::new(),
+        });
+        let _rx_bot = hub.test_insert_session(info_bot);
+        assert!(clients.proxy(&hub, &init_req, pid).await.unwrap().get("instructions").is_none());
+
+        let mut info_collab = hub.info("s-init").unwrap();
+        info_collab.bot = None;
+        info_collab.collab = Some(yi_proto::CollabWorkerMeta {
+            run_id: "r1".into(),
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            attempt_no: 1,
+            coordinator_principal_id: "session:coord".into(),
+            read_only: false,
+            read_scope: Default::default(),
+            snapshot_commit: None,
+        });
+        let _rx_collab = hub.test_insert_session(info_collab);
+        assert!(clients.proxy(&hub, &init_req, pid).await.unwrap().get("instructions").is_none());
+
+        let mut info_term = hub.info("s-init").unwrap();
+        info_term.collab = None;
+        info_term.mode = yi_proto::SessionMode::Terminal;
+        let _rx_term = hub.test_insert_session(info_term);
+        assert!(clients.proxy(&hub, &init_req, pid).await.unwrap().get("instructions").is_none());
+
+        // Restore top-level structured chat: whitespace-only instructions must be omitted
+        let mut info_blank = hub.info("s-init").unwrap();
+        info_blank.mode = yi_proto::SessionMode::Structured;
+        info_blank.client_mcp[0].instructions = Some("   \n\t  ".into());
+        let _rx_blank = hub.test_insert_session(info_blank);
+        let res_blank = clients.proxy(&hub, &init_req, pid).await.unwrap();
+        assert!(res_blank.get("instructions").is_none());
+
+        // None instructions must also be omitted
+        let mut info_none = hub.info("s-init").unwrap();
+        info_none.client_mcp[0].instructions = None;
+        let _rx_none = hub.test_insert_session(info_none);
+        let res_none = clients.proxy(&hub, &init_req, pid).await.unwrap();
+        assert!(res_none.get("instructions").is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_tools_call_forwards_context_and_resolves_git_worktree_project_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain_dir = tmp.path().join("plain-project");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        assert_eq!(
+            resolve_project_name_blocking(&plain_dir).as_deref(),
+            Some("plain-project")
+        );
+
+        // Generic directories must resolve to None
+        assert_eq!(resolve_project_name_blocking(Path::new("/")), None);
+        assert_eq!(resolve_project_name_blocking(&std::env::temp_dir()), None);
+        assert_eq!(resolve_project_name_blocking(&crate::paths::home()), None);
+
+        let clients = std::sync::Arc::new(Clients::default());
+        assert_eq!(clients.resolve_project_name("~").await, None);
+        assert_eq!(clients.resolve_project_name("/").await, None);
+
+        // Create a real git repo and linked worktree to verify normalization via --git-common-dir
+        let main_repo = tmp.path().join("my-main-repo");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        let git_ok = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_ok(&main_repo, &["init", "-b", "main"]);
+        git_ok(&main_repo, &["config", "user.email", "test@example.com"]);
+        git_ok(&main_repo, &["config", "user.name", "Test"]);
+        git_ok(&main_repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(main_repo.join("README.md"), "# repo\n").unwrap();
+        git_ok(&main_repo, &["add", "README.md"]);
+        git_ok(&main_repo, &["commit", "-m", "init"]);
+
+        let wt_dir = tmp.path().join("worktrees").join("opal-leaf");
+        std::fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+        git_ok(
+            &main_repo,
+            &["worktree", "add", "-b", "feat-wt", wt_dir.to_str().unwrap()],
+        );
+
+        assert_eq!(
+            resolve_project_name_blocking(&main_repo).as_deref(),
+            Some("my-main-repo")
+        );
+        assert_eq!(
+            resolve_project_name_blocking(&wt_dir).as_deref(),
+            Some("my-main-repo")
+        );
+
+        // Linked worktree created from a bare repository (`my-bare-repo.git`) normalizes to `my-bare-repo`
+        let bare_repo = tmp.path().join("my-bare-repo.git");
+        git_ok(
+            &main_repo,
+            &[
+                "clone",
+                "--bare",
+                main_repo.to_str().unwrap(),
+                bare_repo.to_str().unwrap(),
+            ],
+        );
+        let bare_wt = tmp.path().join("bare-worktrees").join("leaf-name");
+        std::fs::create_dir_all(bare_wt.parent().unwrap()).unwrap();
+        git_ok(
+            &bare_repo,
+            &["worktree", "add", "-b", "bare-feat", bare_wt.to_str().unwrap()],
+        );
+        assert_eq!(
+            resolve_project_name_blocking(&bare_wt).as_deref(),
+            Some("my-bare-repo")
+        );
+
+        let (hub, _em, _rx_em) = crate::hub::test_emitter();
+        let mut info = hub.info("s").unwrap();
+        info.id = "s-call".into();
+        info.cwd = wt_dir.display().to_string();
+        info.title = "Design Review".into();
+        info.permission_mode = Some("plan".into());
+        info.client_mcp = vec![entry()];
+        let _rx_sess = hub.test_insert_session(info);
+
+        let (tx, mut rx) = mpsc::channel(8);
+        clients
+            .hello(9, tx, true, &json!({"clientId": "c1", "kind": "desktop"}))
+            .unwrap();
+        clients.tickets.lock().unwrap().insert(
+            ("s-call".into(), "yi_notes".into()),
+            Ticket { ticket: "tok-call".into(), proxy: None },
+        );
+
+        let c2 = clients.clone();
+        let h2 = hub.clone();
+        let call_req = json!({
+            "sessionId": "s-call",
+            "server": "yi_notes",
+            "ticket": "tok-call",
+            "packet": {
+                "method": "tools/call",
+                "params": {"name": "notes_list", "arguments": {"limit": 5}}
+            }
+        });
+        let pid = Some(std::process::id());
+        let task = tokio::spawn(async move { c2.proxy(&h2, &call_req, pid).await });
+
+        let line = rx.recv().await.unwrap();
+        let n: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(n["method"], methods::EV_CLIENT_MCP_CALL);
+        assert_eq!(n["params"]["cwd"], wt_dir.display().to_string());
+        assert_eq!(n["params"]["sessionTitle"], "Design Review");
+        assert_eq!(n["params"]["projectName"], "my-main-repo");
+        assert_eq!(n["params"]["permissionMode"], "plan");
+        assert_eq!(n["params"]["readOnlyReview"], false);
+
+        let call_id = n["params"]["callId"].as_str().unwrap().to_string();
+        clients
+            .result(9, &json!({"callId": call_id, "result": "ok"}))
+            .unwrap();
+        let reply = task.await.unwrap().unwrap();
+        assert_eq!(reply["content"][0]["text"], "ok");
+
+        // Second lookup is served from the in-memory cwd cache
+        assert_eq!(
+            clients
+                .project_names
+                .lock()
+                .unwrap()
+                .get(&wt_dir)
+                .and_then(|v| v.as_deref()),
+            Some("my-main-repo")
+        );
     }
 }

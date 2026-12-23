@@ -656,5 +656,7 @@
   "worktreeTotalUsage": "Total usage",
   "worktreesSection": "Worktrees ({{count}})",
   "wtPrunableTag": "Prunable",
-  "wtSyncedShort": "Synced"
+  "wtSyncedShort": "Synced",
+  "notebookModeLabel": "Notebook",
+  "openNoteInWorkspace": "Open in Notes"
 }

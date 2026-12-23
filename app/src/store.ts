@@ -138,7 +138,7 @@ export type View =
   /** Every event a Bot received */
   | { kind: 'botEvents'; botId: string; src?: string }
   /** Unified Notes & Requirements workspace */
-  | { kind: 'notes'; vaultId?: string; path?: string; src?: string }
+  | { kind: 'notes'; vaultId?: string; path?: string; src?: string; anchor?: string }
   /** New session page (`NewSession.tsx`) */
   | ({ kind: 'new' } & NewSessionParams);
 
@@ -2178,6 +2178,7 @@ export interface OpenFileReq {
   line?: number;
   endLine?: number;
   diff?: boolean;
+  noteAnchor?: string;
 }
 /** Same reason as pendingChanges: a closed panel mounts after the event and takes the queued requests then */
 const pendingFiles = new Map<string, OpenFileReq[]>();
@@ -2225,10 +2226,12 @@ export function openFileInPanel(
   hostId: string,
   sessionId: string,
   path: string,
-  opts?: number | { line?: number; endLine?: number; diff?: boolean },
+  opts?: number | { line?: number; endLine?: number; diff?: boolean; noteAnchor?: string },
 ) {
   const req: OpenFileReq =
-    typeof opts === 'number' ? { path, line: opts } : { path, line: opts?.line, endLine: opts?.endLine, diff: opts?.diff };
+    typeof opts === 'number'
+      ? { path, line: opts }
+      : { path, line: opts?.line, endLine: opts?.endLine, diff: opts?.diff, noteAnchor: opts?.noteAnchor };
   enqueueOpenFiles(hostId, sessionId, [req]);
 }
 

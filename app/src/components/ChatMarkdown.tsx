@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { createPortal } from 'react-dom';
 import { hydrateImages, type ImgCtx } from '../chatImages';
 import { hydrateFileLinks, hydratePaths, openFileLink } from '../chatFiles';
+import { hydrateNoteLinks, openNoteLink, openNoteLinkMenu } from '../chatNotes';
 import type { EmbedSpec } from '../embedMarkdown';
 import { reconcileMarkdownBlocks, type PortalReconcileOpts } from '../embedDomReconcile';
 import { getT, useLang } from '../i18n';
@@ -297,6 +298,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
 
     if (rec.mutated) {
       hydrateImages(root, ctx);
+      hydrateNoteLinks(root);
       hydrateFileLinks(root, ctx);
       hydratePaths(root, ctx);
       const existingMathBlocks = root.querySelectorAll('.md-math-wrap').length;
@@ -380,13 +382,16 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         className="md"
         onClick={(e) => {
           if (!handleBlockActionClick(e, ref.current, copiedUntil.current, timers.current, setExpandedTable)) {
-            openFileLink(e, ctx);
+            if (!openNoteLink(e, ctx)) openFileLink(e, ctx);
           }
         }}
         onKeyDown={(e) => {
           if (e.key !== 'Enter' && e.key !== ' ') return;
           if ((e.target as Element | null)?.closest?.('.table-actions button, button.copy-float-btn, .embed-slot-box')) return;
-          openFileLink(e, ctx);
+          if (!openNoteLink(e, ctx)) openFileLink(e, ctx);
+        }}
+        onContextMenu={(e) => {
+          openNoteLinkMenu(e, ctx);
         }}
       />
       {embedsEnabled
@@ -399,7 +404,16 @@ export const ChatMarkdown = memo(function ChatMarkdown({
             const target = embedTargets.get(key);
             return target ? createPortal(<MermaidBlock {...diagram} streaming={streaming} />, target, key) : null;
           })}
-      {expandedTable && <TableViewer table={expandedTable} ctx={ctx} onClose={() => setExpandedTable(null)} />}
+      {expandedTable && (
+        <TableViewer
+          table={expandedTable}
+          ctx={ctx}
+          onLinkClick={(e) => {
+            openNoteLink(e, ctx);
+          }}
+          onClose={() => setExpandedTable(null)}
+        />
+      )}
     </>
   );
 });

@@ -96,7 +96,7 @@ function Main() {
     case 'memory':
       return <MemoryView key={view.hostId + (view.cwd ?? '')} hostId={view.hostId} cwd={view.cwd} />;
     case 'notes':
-      return <NotesView key={`${view.src ?? ''}:${view.vaultId ?? ''}`} vaultId={view.vaultId} path={view.path} src={view.src} />;
+      return <NotesView key={`${view.src ?? ''}:${view.vaultId ?? ''}`} vaultId={view.vaultId} path={view.path} src={view.src} anchor={view.anchor} />;
     case 'stats':
       return <StatsView key={view.hostId} hostId={view.hostId} />;
     case 'botCreating':

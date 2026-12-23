@@ -1247,12 +1247,7 @@ impl AcpDialect for GrokDialect {
                     }
                 });
                 st.compact_manual = false;
-                if st.memory_enabled || spec.memory_prompt.is_some() {
-                    st.memory_notice = em
-                        .memory_prompt_snapshot()
-                        .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
-                        .or_else(|| crate::adapters::acp_memory_reminder(spec));
-                }
+                crate::adapters::acp::rearm_post_compaction_notices(st, Some(spec), em);
                 em.event(EventBody::Compact {
                     phase: "done".into(),
                     trigger: Some(trigger),
@@ -1356,6 +1351,8 @@ mod tests {
             system_notice: false,
             memory_prompt: None,
             memory_notice: false,
+            client_mcp_instructions: None,
+            client_mcp_notice: false,
             cols: 120,
             rows: 40,
             tmux: None,
@@ -2052,5 +2049,97 @@ mod tests {
         assert_eq!(dialect.active_model_id.as_deref(), Some("grok-4.5"));
         assert_eq!(dialect.effort.initial_default.as_deref(), Some("medium"));
         assert!(dialect.effort.clamped_target.is_none());
+    }
+
+    #[test]
+    fn compaction_and_missing_session_fallback_rearm_client_mcp_notice() {
+        let inst = "Use yi_notes for user-facing artifacts.";
+        let mut spec = test_spec();
+        spec.resume = Some("missing-grok-sess".into());
+        spec.memory_prompt = Some("<yi-memory>grok-memo</yi-memory>".into());
+        spec.client_mcp_instructions = Some(inst.into());
+        let (_hub, em, _rx) = test_emitter();
+
+        // 1) Missing session on session/load fallback re-arms client_mcp_notice
+        let mut st = State::default();
+        st.perm = spec.permission_mode.clone();
+        st.memory_enabled = true;
+        let mut dialect = GrokDialect::new();
+        dialect.init_state(&mut st, &spec);
+        let load_req = dialect.open_session_request(&mut st, &spec, &em);
+        let load_err = json!({
+            "jsonrpc": "2.0",
+            "id": load_req["id"],
+            "error": { "code": -32603, "message": "Path not found." }
+        });
+        let out = handle_with_dialect(&mut st, &spec, &load_err, &em, &mut dialect).unwrap();
+        assert_eq!(out[0]["method"], "session/new");
+        assert!(
+            st.client_mcp_notice
+                .as_deref()
+                .is_some_and(|s| s.contains("<system-reminder>") && s.contains(inst)),
+            "session/load fallback must re-arm client_mcp_notice: {:?}",
+            st.client_mcp_notice
+        );
+
+        // 2) Missing session on session/resume fallback re-arms client_mcp_notice
+        let mut st2 = State::default();
+        st2.perm = spec.permission_mode.clone();
+        st2.can_resume = true;
+        st2.memory_enabled = true;
+        let mut dialect2 = GrokDialect::new();
+        dialect2.init_state(&mut st2, &spec);
+        let resume_req = dialect2.open_session_request(&mut st2, &spec, &em);
+        let resume_err = json!({
+            "jsonrpc": "2.0",
+            "id": resume_req["id"],
+            "error": { "code": -32603, "message": "Path not found." }
+        });
+        let out2 = handle_with_dialect(&mut st2, &spec, &resume_err, &em, &mut dialect2).unwrap();
+        assert_eq!(out2[0]["method"], "session/new");
+        assert!(
+            st2.client_mcp_notice
+                .as_deref()
+                .is_some_and(|s| s.contains("<system-reminder>") && s.contains(inst)),
+            "session/resume fallback must re-arm client_mcp_notice: {:?}",
+            st2.client_mcp_notice
+        );
+
+        // 3) Live auto_compact_completed re-arms client_mcp_notice; auto_compact_failed does not
+        st2.session_id = Some("grok-live".into());
+        st2.loading = false;
+        st2.client_mcp_notice = None;
+        let failed = json!({
+            "jsonrpc": "2.0",
+            "method": "_x.ai/session_notification",
+            "params": {
+                "sessionId": "grok-live",
+                "update": { "sessionUpdate": "auto_compact_failed" }
+            }
+        });
+        let _ = handle_with_dialect(&mut st2, &spec, &failed, &em, &mut dialect2).unwrap();
+        assert!(st2.client_mcp_notice.is_none());
+
+        let done = json!({
+            "jsonrpc": "2.0",
+            "method": "_x.ai/session_notification",
+            "params": {
+                "sessionId": "grok-live",
+                "update": {
+                    "sessionUpdate": "auto_compact_completed",
+                    "tokens_before": 80000,
+                    "tokens_after": 10000,
+                    "elapsed_ms": 900
+                }
+            }
+        });
+        let _ = handle_with_dialect(&mut st2, &spec, &done, &em, &mut dialect2).unwrap();
+        assert!(
+            st2.client_mcp_notice
+                .as_deref()
+                .is_some_and(|s| s.contains("<system-reminder>") && s.contains(inst)),
+            "auto_compact_completed must re-arm client_mcp_notice: {:?}",
+            st2.client_mcp_notice
+        );
     }
 }

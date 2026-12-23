@@ -73,6 +73,12 @@ pub struct PreviewResponse {
     pub csp: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotebookShellKind {
+    Plotly,
+    Vega,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedTarget {
     RootFile {
@@ -96,6 +102,12 @@ pub enum ResolvedTarget {
         token: String,
         html: Vec<u8>,
         content_type: &'static str,
+        allow_external: bool,
+    },
+    /// Persistent read-only sandbox shell for interactive Notebook visualizations (Plotly / Vega-Lite).
+    /// Served directly outside the 64-slot `inlines` LRU so shells are never evicted and never uploaded over RPC.
+    NotebookShell {
+        kind: NotebookShellKind,
         allow_external: bool,
     },
 }
@@ -269,6 +281,32 @@ impl Previews {
     /// `<token>/<relative path>` (URL-encoded) -> resolved target info.
     pub fn resolve(&self, url_path: &str) -> Result<ResolvedTarget> {
         let p = url_path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
+        if let Some(shell_name) = p.strip_prefix("_nb-shell/") {
+            return match shell_name {
+                "plotly.html" => Ok(ResolvedTarget::NotebookShell {
+                    kind: NotebookShellKind::Plotly,
+                    allow_external: false,
+                }),
+                "plotly-cdn.html" => Ok(ResolvedTarget::NotebookShell {
+                    kind: NotebookShellKind::Plotly,
+                    allow_external: true,
+                }),
+                "vega.html" => Ok(ResolvedTarget::NotebookShell {
+                    kind: NotebookShellKind::Vega,
+                    allow_external: false,
+                }),
+                "vega-cdn.html" => Ok(ResolvedTarget::NotebookShell {
+                    kind: NotebookShellKind::Vega,
+                    allow_external: true,
+                }),
+                _ => Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "preview.expired",
+                    "Unknown notebook shell route",
+                )
+                .into()),
+            };
+        }
         let (tok, rest) = p.split_once('/').unwrap_or((p, ""));
         if let Some(entry) = self.roots.lock().unwrap().get(tok).cloned() {
             let mut segs = Vec::new();
@@ -412,6 +450,399 @@ pub fn inject_meta_csp(html: &str, meta_csp: &str) -> String {
     out.push_str(&meta_tag);
     out.push_str(&html[pos..]);
     out
+}
+
+/// Render a persistent read-only sandbox shell HTML for interactive Notebook visualizations.
+/// Data/spec is never embedded in the URL or LRU: the host sends `{ type: 'yi-nb-render', channelId, theme, spec }`
+/// over `postMessage` after the shell posts `{ type: 'yi-nb-ready', channelId }`, and the shell reports height via
+/// `{ type: 'yi-nb-height', channelId, height }`.
+pub fn render_notebook_shell(kind: NotebookShellKind, allow_external: bool) -> Vec<u8> {
+    let meta_csp = sandbox_meta_csp(allow_external, false);
+    let kind_str = match kind {
+        NotebookShellKind::Plotly => "plotly",
+        NotebookShellKind::Vega => "vega",
+    };
+    let cdn_scripts = match (kind, allow_external) {
+        (NotebookShellKind::Plotly, true) => {
+            r#"<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>"#
+        }
+        (NotebookShellKind::Vega, true) => {
+            r#"<script src="https://cdn.jsdelivr.net/npm/vega@5.30.0" defer></script><script src="https://cdn.jsdelivr.net/npm/vega-lite@5.21.0" defer></script><script src="https://cdn.jsdelivr.net/npm/vega-embed@6.26.0" defer></script>"#
+        }
+        _ => "",
+    };
+    let html = format!(
+        r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{meta_csp}">
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{ margin: 0; padding: 0; background: transparent; font-family: system-ui, -apple-system, sans-serif; color: #1f2328; overflow-x: hidden; }}
+  body.dark {{ color: #e6edf3; }}
+  #root {{ width: 100%; min-height: 180px; padding: 8px; }}
+  .nb-chart-title {{ font-size: 13px; font-weight: 600; text-align: center; margin: 2px 0 6px; }}
+  .nb-chart-meta {{ font-size: 11px; opacity: 0.72; text-align: center; margin-top: 4px; }}
+  .nb-chart-tip {{ position: fixed; pointer-events: none; padding: 4px 8px; border-radius: 5px; font-size: 11px; background: rgba(17,24,39,0.92); color: #fff; white-space: nowrap; z-index: 99; display: none; }}
+  svg.nb-svg {{ width: 100%; height: auto; display: block; }}
+  .nb-legend {{ display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-top: 6px; font-size: 11px; }}
+  .nb-leg-item {{ display: inline-flex; align-items: center; gap: 4px; cursor: pointer; user-select: none; }}
+  .nb-leg-item.off {{ opacity: 0.35; text-decoration: line-through; }}
+  .nb-leg-dot {{ width: 8px; height: 8px; border-radius: 2px; display: inline-block; }}
+</style>
+{cdn_scripts}
+</head>
+<body>
+<div id="root"></div>
+<div id="tip" class="nb-chart-tip"></div>
+<script>
+(function() {{
+  var KIND = "{kind_str}";
+  var ALLOW_EXT = {allow_external};
+  var PALETTE = ["#2563eb","#ea580c","#16a34a","#9333ea","#e11d48","#0891b2","#ca8a04","#4f46e5"];
+  var COLOR_RE = /^(#[0-9a-fA-F]{{3,8}}|(?:rgb|hsl)a?\(\s*\d{{1,3}}%?(?:\s*,\s*\d{{1,3}}%?){{2}}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|[a-zA-Z]{{1,24}})$/;
+  var channelId = "";
+  var lastSpec = null;
+  var lastTheme = "light";
+  var hiddenSeries = {{}};
+  var renderedExternal = false;
+  var root = document.getElementById("root");
+  var tip = document.getElementById("tip");
+
+  function post(msg) {{
+    try {{ window.parent.postMessage(msg, "*"); }} catch (e) {{}}
+  }}
+  function reportHeight() {{
+    var rect = root.getBoundingClientRect ? root.getBoundingClientRect() : null;
+    var rawH = (rect && rect.height > 0 ? rect.height : root.scrollHeight) || 240;
+    var h = Math.max(120, Math.min(1600, Math.ceil(rawH)));
+    if (channelId) post({{ type: "yi-nb-height", channelId: channelId, height: h }});
+  }}
+  var ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(function() {{ reportHeight(); }}) : null;
+  if (ro) ro.observe(root);
+
+  function esc(s) {{
+    return String(s == null ? "" : s)
+      .replace(/&/g,"&amp;")
+      .replace(/</g,"&lt;")
+      .replace(/>/g,"&gt;")
+      .replace(/"/g,"&quot;")
+      .replace(/'/g,"&#39;");
+  }}
+  function safeColor(raw, fallback) {{
+    if (typeof raw !== "string") return fallback;
+    var t = raw.trim();
+    return COLOR_RE.test(t) ? t : fallback;
+  }}
+  function traceColor(tr, idx) {{
+    var fb = PALETTE[idx % PALETTE.length];
+    if (!tr || typeof tr !== "object") return fb;
+    var mc = tr.marker && typeof tr.marker === "object" ? tr.marker.color : null;
+    var lc = tr.line && typeof tr.line === "object" ? tr.line.color : null;
+    return safeColor(mc, safeColor(lc, fb));
+  }}
+  function arrayMinMax(arr) {{
+    var minV = Infinity, maxV = -Infinity;
+    for (var i = 0; i < arr.length; i++) {{
+      var v = arr[i];
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }}
+    return [minV, maxV];
+  }}
+  function showTip(ev, text) {{
+    tip.textContent = text;
+    tip.style.display = "block";
+    tip.style.left = Math.min(window.innerWidth - 160, ev.clientX + 10) + "px";
+    tip.style.top = Math.max(4, ev.clientY - 28) + "px";
+  }}
+  function hideTip() {{ tip.style.display = "none"; }}
+
+  function renderOfflinePlotly(plotSpec) {{
+    var traces = Array.isArray(plotSpec && plotSpec.data) ? plotSpec.data : [];
+    var layout = (plotSpec && plotSpec.layout && typeof plotSpec.layout === "object") ? plotSpec.layout : {{}};
+    var dark = lastTheme === "dark";
+    var axisColor = dark ? "#9ca3af" : "#6b7280";
+    var gridColor = dark ? "rgba(255,255,255,0.1)" : "rgba(0,0,0,0.08)";
+    var titleText = typeof layout.title === "string" ? layout.title : (layout.title && typeof layout.title.text === "string" ? layout.title.text : "");
+    var W = 680, H = 340, padL = 56, padR = 24, padT = 18, padB = 40;
+    var plotW = W - padL - padR, plotH = H - padT - padB;
+    var extLabel = KIND === "vega" ? "Vega-Embed" : "Plotly.js";
+
+    var firstPie = traces.find(function(t) {{ return t && t.type === "pie"; }});
+    if (firstPie) {{
+      var vals = Array.isArray(firstPie.values) ? firstPie.values.map(Number) : [];
+      var labels = Array.isArray(firstPie.labels) ? firstPie.labels : vals.map(function(_, i) {{ return "#" + (i + 1); }});
+      var sum = 0;
+      for (var pi = 0; pi < vals.length; pi++) {{
+        if (isFinite(vals[pi]) && vals[pi] > 0) sum += vals[pi];
+      }}
+      if (sum <= 0) {{
+        root.innerHTML = '<div class="nb-chart-meta">Empty pie chart data — enable external ' + extLabel + ' for full rendering.</div>';
+        reportHeight();
+        return;
+      }}
+      var cx = W / 2, cy = H / 2, r = Math.min(plotW, plotH) * 0.42;
+      var ang = -Math.PI / 2;
+      var paths = "";
+      for (var i = 0; i < vals.length; i++) {{
+        var v = isFinite(vals[i]) && vals[i] > 0 ? vals[i] : 0;
+        if (v <= 0) continue;
+        var sweep = (v / sum) * Math.PI * 2;
+        var col = esc(PALETTE[i % PALETTE.length]);
+        var tipText = esc(String(labels[i] != null ? labels[i] : ("#" + (i + 1))) + ": " + v + " (" + (v * 100 / sum).toFixed(1) + "%)");
+        if (sweep >= Math.PI * 2 - 1e-6) {{
+          paths += '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="' + col + '" data-tip="' + tipText + '"/>';
+        }} else {{
+          var x1 = cx + r * Math.cos(ang), y1 = cy + r * Math.sin(ang);
+          var x2 = cx + r * Math.cos(ang + sweep), y2 = cy + r * Math.sin(ang + sweep);
+          var large = sweep > Math.PI ? 1 : 0;
+          paths += '<path d="M' + cx + ',' + cy + ' L' + x1 + ',' + y1 + ' A' + r + ',' + r + ' 0 ' + large + ',1 ' + x2 + ',' + y2 + ' Z" fill="' + col + '" data-tip="' + tipText + '"/>';
+        }}
+        ang += sweep;
+      }}
+      root.innerHTML = (titleText ? '<div class="nb-chart-title">' + esc(titleText) + '</div>' : '') +
+        '<svg class="nb-svg" viewBox="0 0 ' + W + ' ' + H + '">' + paths + '</svg>';
+      bindTips();
+      reportHeight();
+      return;
+    }}
+
+    var legendHtml = traces.length > 1 ? '<div class="nb-legend">' + traces.map(function(tr, i) {{
+      var col = esc(traceColor(tr, i));
+      return '<span class="nb-leg-item' + (hiddenSeries[i] ? ' off' : '') + '" data-series="' + i + '"><span class="nb-leg-dot" style="background:' + col + '"></span>' + esc((tr && tr.name) || ("Trace " + (i + 1))) + '</span>';
+    }}).join("") + '</div>' : '';
+
+    var allX = [], allY = [], xCats = [];
+    var xIsCat = false;
+    var hasVisibleTrace = false;
+    traces.forEach(function(tr, idx) {{
+      if (!tr || hiddenSeries[idx]) return;
+      hasVisibleTrace = true;
+      var xs = Array.isArray(tr.x) ? tr.x : (Array.isArray(tr.y) ? tr.y.map(function(_, i) {{ return i; }}) : []);
+      var ys = Array.isArray(tr.y) ? tr.y : [];
+      for (var i = 0; i < xs.length; i++) {{
+        var xv = xs[i];
+        if (typeof xv === "string" && isNaN(Number(xv))) {{
+          xIsCat = true;
+          if (xCats.indexOf(xv) < 0) xCats.push(xv);
+        }} else {{
+          var xn = Number(xv);
+          if (isFinite(xn)) allX.push(xn);
+        }}
+      }}
+      for (var j = 0; j < ys.length; j++) {{
+        var yn = Number(ys[j]);
+        if (isFinite(yn)) allY.push(yn);
+      }}
+    }});
+    if (!allY.length) {{
+      var msg = traces.length > 0 && !hasVisibleTrace
+        ? "All series hidden — click a legend item below to show it again."
+        : "Interactive chart data (" + traces.length + " trace(s)) — enable external " + extLabel + " for full rendering.";
+      root.innerHTML = (titleText ? '<div class="nb-chart-title">' + esc(titleText) + '</div>' : '') +
+        '<div class="nb-chart-meta">' + esc(msg) + '</div>' + legendHtml;
+      bindLegend(plotSpec);
+      reportHeight();
+      return;
+    }}
+    var yMM = arrayMinMax(allY);
+    var minY = yMM[0], maxY = yMM[1];
+    if (traces.some(function(t, i) {{ return t && t.type === "bar" && !hiddenSeries[i]; }})) {{
+      if (minY > 0) minY = 0;
+      if (maxY < 0) maxY = 0;
+    }}
+    if (minY === maxY) {{ minY -= 1; maxY += 1; }}
+    var xMM = allX.length ? arrayMinMax(allX) : [0, Math.max(1, xCats.length - 1)];
+    var minX = xMM[0], maxX = xMM[1];
+    if (minX === maxX) {{ minX -= 1; maxX += 1; }}
+    var sx = function(v) {{
+      if (xIsCat) {{
+        var ci = xCats.indexOf(String(v));
+        if (ci < 0) return NaN;
+        return padL + ((ci + 0.5) / Math.max(1, xCats.length)) * plotW;
+      }}
+      var n = Number(v);
+      if (!isFinite(n)) return NaN;
+      return padL + ((n - minX) / (maxX - minX)) * plotW;
+    }};
+    var sy = function(v) {{
+      var n = Number(v);
+      if (!isFinite(n)) return NaN;
+      return padT + plotH - ((n - minY) / (maxY - minY)) * plotH;
+    }};
+
+    var svg = "";
+    for (var g = 0; g <= 4; g++) {{
+      var gy = padT + (g / 4) * plotH;
+      var yv = maxY - (g / 4) * (maxY - minY);
+      svg += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (W - padR) + '" y2="' + gy + '" stroke="' + gridColor + '" />';
+      svg += '<text x="' + (padL - 8) + '" y="' + (gy + 4) + '" text-anchor="end" font-size="10" fill="' + axisColor + '">' + esc(yv.toPrecision(3)) + '</text>';
+    }}
+    var xTicks = xIsCat ? xCats.slice(0, 12) : [0, 1, 2, 3, 4].map(function(i) {{ return minX + (i / 4) * (maxX - minX); }});
+    xTicks.forEach(function(xt) {{
+      var tx = sx(xt);
+      if (!isFinite(tx)) return;
+      var lbl = xIsCat ? String(xt).slice(0, 14) : Number(xt).toPrecision(3);
+      svg += '<text x="' + tx + '" y="' + (H - 14) + '" text-anchor="middle" font-size="10" fill="' + axisColor + '">' + esc(lbl) + '</text>';
+    }});
+
+    var barTraces = traces.filter(function(t, i) {{ return t && t.type === "bar" && !hiddenSeries[i]; }});
+    var barIdx = 0;
+    traces.forEach(function(tr, idx) {{
+      if (!tr || hiddenSeries[idx]) return;
+      var col = esc(traceColor(tr, idx));
+      var xs = Array.isArray(tr.x) ? tr.x : (Array.isArray(tr.y) ? tr.y.map(function(_, i) {{ return i; }}) : []);
+      var ys = Array.isArray(tr.y) ? tr.y : [];
+      var name = (typeof tr.name === "string" && tr.name) ? tr.name : ("Trace " + (idx + 1));
+      if (tr.type === "bar") {{
+        var groupW = Math.min(44, (plotW / Math.max(1, xs.length)) * 0.72);
+        var bw = Math.max(4, groupW / Math.max(1, barTraces.length));
+        var offset = (barIdx - (barTraces.length - 1) / 2) * bw;
+        barIdx++;
+        var baseY = sy(0);
+        for (var i = 0; i < Math.min(xs.length, ys.length); i++) {{
+          var cxBar = sx(xs[i]);
+          var py = sy(ys[i]);
+          if (!isFinite(cxBar) || !isFinite(py) || !isFinite(baseY)) continue;
+          var px = cxBar + offset - bw / 2;
+          var top = Math.min(py, baseY), bh = Math.max(1, Math.abs(baseY - py));
+          svg += '<rect x="' + px.toFixed(1) + '" y="' + top.toFixed(1) + '" width="' + Math.max(1, bw - 1).toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="2" fill="' + col + '" opacity="0.88" data-tip="' + esc(name + ': (' + xs[i] + ', ' + ys[i] + ')') + '"/>';
+        }}
+      }} else {{
+        var pts = [];
+        var mode = String(tr.mode || "lines+markers");
+        for (var j = 0; j < Math.min(xs.length, ys.length); j++) {{
+          var xj = sx(xs[j]), yj = sy(ys[j]);
+          if (isFinite(xj) && isFinite(yj)) pts.push([xj, yj, xs[j], ys[j]]);
+        }}
+        if (mode.indexOf("lines") >= 0 && pts.length > 1) {{
+          var d = pts.map(function(p, k) {{ return (k === 0 ? "M" : "L") + p[0].toFixed(1) + "," + p[1].toFixed(1); }}).join(" ");
+          svg += '<path d="' + d + '" fill="none" stroke="' + col + '" stroke-width="2" />';
+        }}
+        if (mode.indexOf("markers") >= 0 || pts.length <= 20) {{
+          pts.forEach(function(p) {{
+            svg += '<circle cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) + '" r="3.5" fill="' + col + '" data-tip="' + esc(name + ': (' + p[2] + ', ' + p[3] + ')') + '"/>';
+          }});
+        }}
+      }}
+    }});
+
+    root.innerHTML = (titleText ? '<div class="nb-chart-title">' + esc(titleText) + '</div>' : '') +
+      '<svg class="nb-svg" viewBox="0 0 ' + W + ' ' + H + '">' + svg + '</svg>' + legendHtml;
+    bindTips();
+    bindLegend(plotSpec);
+    reportHeight();
+  }}
+
+  function bindLegend(plotSpec) {{
+    root.querySelectorAll("[data-series]").forEach(function(el) {{
+      el.addEventListener("click", function() {{
+        var i = el.getAttribute("data-series");
+        hiddenSeries[i] = !hiddenSeries[i];
+        renderOfflinePlotly(plotSpec);
+      }});
+    }});
+  }}
+
+  function vegaToPlotly(spec) {{
+    var safeSpec = (spec && typeof spec === "object") ? spec : {{}};
+    var rows = (safeSpec.data && Array.isArray(safeSpec.data.values)) ? safeSpec.data.values : [];
+    var enc = (safeSpec.encoding && typeof safeSpec.encoding === "object") ? safeSpec.encoding : {{}};
+    var xf = enc.x && enc.x.field, yf = enc.y && enc.y.field, cf = enc.color && enc.color.field;
+    var mark = typeof safeSpec.mark === "string" ? safeSpec.mark : (safeSpec.mark && safeSpec.mark.type) || "point";
+    var groups = Object.create(null);
+    rows.forEach(function(r) {{
+      if (!r || typeof r !== "object") return;
+      var g = cf ? String(r[cf] != null ? r[cf] : "default") : "Series";
+      if (!groups[g]) groups[g] = {{ x: [], y: [] }};
+      groups[g].x.push(xf ? r[xf] : groups[g].x.length);
+      groups[g].y.push(yf ? Number(r[yf]) : 0);
+    }});
+    var data = Object.keys(groups).map(function(name) {{
+      return {{
+        name: name,
+        x: groups[name].x,
+        y: groups[name].y,
+        type: mark === "bar" ? "bar" : "scatter",
+        mode: mark === "line" || mark === "area" ? "lines+markers" : "markers"
+      }};
+    }});
+    return {{ data: data, layout: {{ title: safeSpec.title }} }};
+  }}
+
+  function bindTips() {{
+    root.querySelectorAll("[data-tip]").forEach(function(el) {{
+      el.addEventListener("mousemove", function(ev) {{ showTip(ev, el.getAttribute("data-tip")); }});
+      el.addEventListener("mouseleave", hideTip);
+    }});
+  }}
+
+  function renderSpec(spec, theme) {{
+    lastSpec = spec;
+    lastTheme = theme === "dark" ? "dark" : "light";
+    document.body.className = lastTheme;
+    hiddenSeries = {{}};
+    renderedExternal = false;
+    if (KIND === "plotly") {{
+      if (ALLOW_EXT && window.Plotly && typeof window.Plotly.newPlot === "function") {{
+        renderedExternal = true;
+        root.innerHTML = '<div id="plot" style="width:100%;min-height:340px;"></div>';
+        var lay = Object.assign({{ autosize: true, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: {{ color: lastTheme === "dark" ? "#e6edf3" : "#1f2328" }} }}, (spec && spec.layout) || {{}});
+        window.Plotly.newPlot("plot", (spec && spec.data) || [], lay, {{ responsive: true, displaylogo: false }}).then(reportHeight, function() {{ renderedExternal = false; renderOfflinePlotly(spec); }});
+        return;
+      }}
+      renderOfflinePlotly(spec);
+    }} else {{
+      if (ALLOW_EXT && typeof window.vegaEmbed === "function") {{
+        renderedExternal = true;
+        root.innerHTML = '<div id="vis" style="width:100%;"></div>';
+        window.vegaEmbed("#vis", spec, {{ actions: false, theme: lastTheme === "dark" ? "dark" : undefined }}).then(reportHeight, function() {{ renderedExternal = false; renderOfflinePlotly(vegaToPlotly(spec)); }});
+        return;
+      }}
+      renderOfflinePlotly(vegaToPlotly(spec));
+    }}
+  }}
+
+  window.addEventListener("message", function(ev) {{
+    if (ev.source !== window.parent) return;
+    var d = ev && ev.data;
+    if (!d || typeof d !== "object") return;
+    if (d.type === "yi-nb-init" && typeof d.channelId === "string" && d.channelId) {{
+      if (channelId && d.channelId !== channelId) return;
+      channelId = d.channelId;
+      post({{ type: "yi-nb-ready", channelId: channelId }});
+      if (d.spec) renderSpec(d.spec, d.theme);
+    }} else if (d.type === "yi-nb-render" && (!channelId || d.channelId === channelId)) {{
+      if (d.channelId && !channelId) channelId = d.channelId;
+      renderSpec(d.spec, d.theme);
+    }}
+  }});
+
+  function announceReady() {{
+    if (channelId) post({{ type: "yi-nb-ready", channelId: channelId }});
+    if (ALLOW_EXT && lastSpec && !renderedExternal) {{
+      if ((KIND === "plotly" && window.Plotly) || (KIND === "vega" && typeof window.vegaEmbed === "function")) {{
+        renderSpec(lastSpec, lastTheme);
+      }}
+    }}
+  }}
+
+  var q = new URLSearchParams(window.location.search);
+  channelId = q.get("ch") || "";
+  if (ALLOW_EXT && document.readyState === "loading") {{
+    document.addEventListener("DOMContentLoaded", announceReady, {{ once: true }});
+    window.addEventListener("load", announceReady, {{ once: true }});
+  }} else {{
+    announceReady();
+  }}
+}})();
+</script>
+</body>
+</html>"##
+    );
+    html.into_bytes()
 }
 
 /// Wrap a scripted SVG inside a zero-margin HTML shell so `<meta>` CSP stays valid HTML (never injected into XML).
@@ -789,5 +1220,69 @@ mod tests {
         assert!(resolve_byte_range(ByteRange::FromStart(10_000), 10_000, 2048).is_err());
         assert!(resolve_byte_range(ByteRange::Bounded { start: 50, end: 10 }, 10_000, 2048).is_err());
         assert!(resolve_byte_range(ByteRange::Suffix(0), 10_000, 2048).is_err());
+    }
+
+    #[test]
+    fn notebook_shell_routes_persist_outside_inline_lru() {
+        let p = Previews::default();
+        // Saturate the 64-slot inline LRU beyond capacity
+        for i in 0..(MAX_INLINE_TOKENS + 8) {
+            let _ = p.inline_token(&format!("<div>{i}</div>"), false, false).unwrap();
+        }
+        assert_eq!(
+            p.resolve("_nb-shell/plotly.html?ch=abc").unwrap(),
+            ResolvedTarget::NotebookShell {
+                kind: NotebookShellKind::Plotly,
+                allow_external: false,
+            }
+        );
+        assert_eq!(
+            p.resolve("_nb-shell/plotly-cdn.html").unwrap(),
+            ResolvedTarget::NotebookShell {
+                kind: NotebookShellKind::Plotly,
+                allow_external: true,
+            }
+        );
+        assert_eq!(
+            p.resolve("_nb-shell/vega.html").unwrap(),
+            ResolvedTarget::NotebookShell {
+                kind: NotebookShellKind::Vega,
+                allow_external: false,
+            }
+        );
+        assert_eq!(
+            p.resolve("_nb-shell/vega-cdn.html").unwrap(),
+            ResolvedTarget::NotebookShell {
+                kind: NotebookShellKind::Vega,
+                allow_external: true,
+            }
+        );
+        assert!(p.resolve("_nb-shell/unknown.html").is_err());
+
+        let offline_html = String::from_utf8(render_notebook_shell(NotebookShellKind::Plotly, false)).unwrap();
+        assert!(!offline_html.contains("cdn.plot.ly"));
+        assert!(offline_html.contains("yi-nb-height"));
+        assert!(offline_html.contains("ev.source !== window.parent"));
+        assert!(offline_html.contains("function safeColor("));
+        assert!(offline_html.contains("arrayMinMax"));
+
+        let cdn_html = String::from_utf8(render_notebook_shell(NotebookShellKind::Plotly, true)).unwrap();
+        assert!(cdn_html.contains("cdn.plot.ly/plotly-2.35.2.min.js"));
+        assert!(cdn_html.contains("DOMContentLoaded"));
+
+        let vega_offline = String::from_utf8(render_notebook_shell(NotebookShellKind::Vega, false)).unwrap();
+        assert!(!vega_offline.contains("cdn.jsdelivr.net"));
+        assert!(vega_offline.contains("var KIND = \"vega\""));
+        assert!(vega_offline.contains("default-src 'none'"));
+        assert!(
+            vega_offline.contains("var groups = Object.create(null);"),
+            "vegaToPlotly must use null-prototype map so keys like constructor never throw"
+        );
+
+        let vega_cdn = String::from_utf8(render_notebook_shell(NotebookShellKind::Vega, true)).unwrap();
+        assert!(vega_cdn.contains("vega@5.30.0"));
+        assert!(vega_cdn.contains("vega-lite@5.21.0"));
+        assert!(vega_cdn.contains("vega-embed@6.26.0"));
+        assert!(vega_cdn.contains("https:"));
     }
 }

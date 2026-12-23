@@ -4,9 +4,12 @@
 // (reusing the same desktop source discovery as `bots.ts`).
 
 import { useSyncExternalStore } from 'react';
+import { extractMcpToolNames, hasCurrentNotesMcp, mergeSessionNotesMcp } from './notesMcpSync';
 import { hubCall, rpc } from './transport';
-import { agentCaps, type AgentInfo, type SessionClientMcp, type SessionInfo } from './types';
+import { agentCaps, type AgentInfo, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
+
+export { hasCurrentNotesMcp, mergeSessionNotesMcp };
 
 type HostAgentsLookup = (hostId: string) => readonly AgentInfo[] | undefined;
 let hostAgentsLookup: HostAgentsLookup | null = null;
@@ -102,6 +105,9 @@ export function unmapHost(src: string, clientHost: string): string | null {
 export type NoteStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'archived';
 export type NotePriority = 'low' | 'medium' | 'high';
 export type NotesWritePolicy = 'direct' | 'confirm' | 'readonly';
+export type NoteDocKind = 'markdown' | 'notebook' | 'html';
+export type ArtifactGroupBy = 'project' | 'date' | 'flat';
+export type ArtifactWriteMode = 'direct' | 'followPolicy';
 
 export interface VaultConfig {
   id: string;
@@ -120,6 +126,12 @@ export interface NotesSettings {
   mcpEnabled: boolean;
   writePolicy: NotesWritePolicy;
   activeVaultId?: string;
+  artifactEnabled?: boolean;
+  artifactVaultId?: string;
+  artifactFolder?: string;
+  artifactGroupBy?: ArtifactGroupBy;
+  artifactWriteMode?: ArtifactWriteMode;
+  allowArtifactsInPlan?: boolean;
 }
 
 export interface NoteSessionLink {
@@ -176,6 +188,10 @@ export interface NoteMeta {
   etag: string;
   sessions: NoteSessionLink[];
   inTrash: boolean;
+  docKind?: NoteDocKind;
+  cellCount?: number;
+  kernelLang?: string;
+  artifactType?: string;
 }
 
 export interface NoteDetail {
@@ -240,6 +256,8 @@ export interface PendingWrite {
   summary: string;
   hostId: string;
   sessionId: string;
+  linkRole?: string;
+  docKind?: NoteDocKind;
   createdAt: number;
 }
 
@@ -272,6 +290,7 @@ export interface ClientMcpSpec {
   clientId: string;
   tools: unknown[];
   offline?: Record<string, string>;
+  instructions?: string;
 }
 
 export interface NotesBootstrap {
@@ -540,39 +559,6 @@ export function getNotesClientMcpSpec(): ClientMcpSpec | null {
 
 const syncedNotesMcp = new Map<string, string>();
 
-/** Return true when `info.clientMcp` already carries an up-to-date registration matching `spec`. */
-export function hasCurrentNotesMcp(
-  info: Pick<SessionInfo, 'clientMcp'> | null | undefined,
-  spec: ClientMcpSpec | null,
-): boolean {
-  if (!info || !spec) return false;
-  const cur = (info.clientMcp ?? []).find((m) => m.name === spec.name);
-  return Boolean(
-    cur &&
-      cur.clientId === spec.clientId &&
-      JSON.stringify(cur.tools ?? []) === JSON.stringify(spec.tools),
-  );
-}
-
-/**
- * Pure helper: compute the updated `clientMcp` array if `info` is missing `yi_notes` or has an outdated spec,
- * preserving all other client MCP servers. Returns `null` when no update is needed or session is ineligible.
- */
-export function mergeSessionNotesMcp(
-  info: Pick<SessionInfo, 'mode' | 'tool' | 'bot' | 'clientMcp'> & Partial<Pick<SessionInfo, 'agent' | 'acpAgentId'>> | null | undefined,
-  spec: ClientMcpSpec | null,
-  opts?: { onCite?: boolean; supportsMcp?: boolean },
-): SessionClientMcp[] | null {
-  if (!info || !spec) return null;
-  if (info.mode !== 'structured') return null;
-  if (info.tool === 'shell' || info.tool === 'files' || info.tool === 'browser') return null;
-  if (opts?.supportsMcp === false) return null;
-  if (info.bot && !opts?.onCite) return null;
-  if (hasCurrentNotesMcp(info, spec)) return null;
-  const existing = info.clientMcp ?? [];
-  return [...existing.filter((m) => m.name !== spec.name), spec];
-}
-
 /**
  * Silently backfill or refresh `yi_notes` ClientMcp on an existing structured chat session (via `session.setClientMcp`).
  * Deduplicated per `(hostId, sessionId, specSignature)` so opening or streaming a session never spams RPCs,
@@ -580,7 +566,10 @@ export function mergeSessionNotesMcp(
  */
 export async function ensureSessionNotesMcp(
   hostId: string,
-  info: (Pick<SessionInfo, 'id' | 'mode' | 'tool' | 'bot' | 'clientMcp'> & Partial<Pick<SessionInfo, 'agent' | 'acpAgentId'>>) | null | undefined,
+  info: (Pick<SessionInfo, 'id' | 'mode' | 'tool' | 'bot' | 'clientMcp'> &
+    Partial<Pick<SessionInfo, 'agent' | 'acpAgentId' | 'sideChat' | 'review' | 'collab'>>) |
+    null |
+    undefined,
   opts?: { onCite?: boolean; supportsMcp?: boolean },
 ): Promise<boolean> {
   if (!hostId || !info?.id) return false;
@@ -588,7 +577,7 @@ export async function ensureSessionNotesMcp(
   if (!spec) return false;
   const supportsMcp = opts?.supportsMcp ?? agentCaps(info, hostAgentsLookup?.(hostId)).mcp;
   const key = `${hostId}|${info.id}`;
-  const sig = `${spec.clientId}|${JSON.stringify(spec.tools)}`;
+  const sig = `${spec.clientId}|${extractMcpToolNames(spec.tools).join(',')}`;
   if (hasCurrentNotesMcp(info, spec)) {
     syncedNotesMcp.set(key, sig);
     return false;

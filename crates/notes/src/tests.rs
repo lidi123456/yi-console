@@ -2356,3 +2356,2100 @@ fn round3_detect_secret_and_blockquote_checkbox() {
     let untoggled = crate::markdown::toggle_check_at_line(">> - [x] Deep quoted\n", 1, false).unwrap();
     assert_eq!(untoggled, ">> - [ ] Deep quoted\n");
 }
+
+fn make_valid_png(payload_len: usize) -> Vec<u8> {
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+    bytes.resize(bytes.len() + payload_len, 0x42);
+    bytes
+}
+
+#[tokio::test]
+async fn notebook_indexing_detach_lazy_fetch_rehydration_export_and_history() {
+    use base64::Engine as _;
+
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let data_dir = tmp.path().join("app");
+    let notes = crate::start(&hub, &data_dir, "TestPC").unwrap();
+    let root = data_dir.join("notes");
+
+    // Seed a target Markdown note for wikilink resolution from inside a notebook
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "Target Doc", "body": "# Target Doc\n" }))
+        .await
+        .unwrap();
+
+    // Build an .ipynb with >128 KiB image output, >128 KiB stdout stream, markdown H1/H2/wikilink, and metadata
+    let big_png = make_valid_png(120 * 1024); // ~160 KiB base64 -> exceeds 128 KiB threshold
+    let big_png_b64 = base64::engine::general_purpose::STANDARD.encode(&big_png);
+    assert!(big_png_b64.len() > crate::notebook::INLINE_OUTPUT_THRESHOLD);
+    let big_stdout = format!("metric_token_alpha=42\n{}", "x".repeat(140 * 1024));
+    let secret_html_sentinel = "GIANT_HTML_BLOB_DO_NOT_INDEX_99999";
+    let huge_html = format!("<div>{secret_html_sentinel}{}</div>", "a".repeat(150 * 1024));
+
+    let nb_json = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "kernelspec": { "display_name": "Python 3", "language": "python", "name": "python3" },
+            "yi_console": {
+                "project": "analytics",
+                "artifact_type": "analysis",
+                "tags": ["ml", "eda"]
+            }
+        },
+        "cells": [
+            {
+                "id": "md-intro",
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": ["# Revenue Notebook\n", "\n", "References [[Target Doc]] and #metrics.\n", "## Section Two\n"]
+            },
+            {
+                "id": "code-plot",
+                "cell_type": "code",
+                "metadata": {},
+                "execution_count": 1,
+                "source": ["import matplotlib.pyplot as plt\n", "print('unique_code_symbol_777')\n"],
+                "outputs": [
+                    {
+                        "output_type": "stream",
+                        "name": "stdout",
+                        "text": big_stdout
+                    },
+                    {
+                        "output_type": "display_data",
+                        "metadata": {},
+                        "data": {
+                            "image/png": big_png_b64,
+                            "text/html": huge_html,
+                            "text/plain": "<Figure>"
+                        }
+                    }
+                ]
+            }
+        ]
+    });
+    let nb_str = serde_json::to_string_pretty(&nb_json).unwrap();
+    std::fs::write(root.join("Analysis.ipynb"), &nb_str).unwrap();
+
+    // Also test nbformat v3 read-only indexing compat
+    let v3_nb = json!({
+        "nbformat": 3,
+        "nbformat_minor": 0,
+        "metadata": { "language_info": { "name": "python" } },
+        "worksheets": [{
+            "cells": [
+                { "cell_type": "heading", "level": 1, "source": "Legacy V3 Title" },
+                { "cell_type": "code", "input": "print('legacy_v3_needle')", "outputs": [] }
+            ]
+        }]
+    });
+    std::fs::write(root.join("LegacyV3.ipynb"), serde_json::to_string(&v3_nb).unwrap()).unwrap();
+
+    // 1. Refresh & verify skinny indexing (title from H1, kernelLang, cellCount, outline, wikilinks, search excludes base64/HTML)
+    let listed = notes
+        .engine
+        .command("notes.list", json!({ "refresh": true }))
+        .await
+        .unwrap();
+    let nb_meta = listed["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["path"] == "Analysis.ipynb")
+        .expect("Analysis.ipynb should be indexed");
+    assert_eq!(nb_meta["docKind"], "notebook");
+    assert_eq!(nb_meta["title"], "Revenue Notebook");
+    assert_eq!(nb_meta["kernelLang"], "python");
+    assert_eq!(nb_meta["cellCount"], 2);
+    assert_eq!(nb_meta["project"], "analytics");
+    assert_eq!(nb_meta["artifactType"], "analysis");
+
+    let v3_meta = listed["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["path"] == "LegacyV3.ipynb")
+        .expect("LegacyV3.ipynb should be indexed");
+    assert_eq!(v3_meta["title"], "Legacy V3 Title");
+    assert_eq!(v3_meta["cellCount"], 2);
+
+    // Search finds code source and <=2KiB stdout prefix, plus v3 source, but NEVER base64 or HTML blobs
+    let hit_code = notes
+        .engine
+        .command("notes.search", json!({ "query": "unique_code_symbol_777" }))
+        .await
+        .unwrap();
+    assert_eq!(hit_code["hits"][0]["meta"]["path"], "Analysis.ipynb");
+    let hit_stdout = notes
+        .engine
+        .command("notes.search", json!({ "query": "metric_token_alpha" }))
+        .await
+        .unwrap();
+    assert_eq!(hit_stdout["hits"][0]["meta"]["path"], "Analysis.ipynb");
+    let hit_v3 = notes
+        .engine
+        .command("notes.search", json!({ "query": "legacy_v3_needle" }))
+        .await
+        .unwrap();
+    assert_eq!(hit_v3["hits"][0]["meta"]["path"], "LegacyV3.ipynb");
+    let miss_html = notes
+        .engine
+        .command("notes.search", json!({ "query": secret_html_sentinel }))
+        .await
+        .unwrap();
+    assert!(miss_html["hits"].as_array().unwrap().is_empty(), "HTML blob must never be indexed");
+    let miss_b64 = notes
+        .engine
+        .command("notes.search", json!({ "query": &big_png_b64[20..60] }))
+        .await
+        .unwrap();
+    assert!(miss_b64["hits"].as_array().unwrap().is_empty(), "base64 image must never be indexed");
+
+    // 2. notes.get detaches >128 KiB outputs into __yiOutputRef placeholders; outline/outlinks populated
+    let detail = notes
+        .engine
+        .command("notes.get", json!({ "path": "Analysis.ipynb" }))
+        .await
+        .unwrap();
+    let etag = detail["meta"]["etag"].as_str().unwrap().to_string();
+    assert_eq!(detail["outline"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["outline"][0]["line"], 1);
+    assert_eq!(detail["outlinks"][0]["resolvedPath"], "Target Doc.md");
+    assert_eq!(detail["body"], "", "notebook NoteDetail.body should be empty to avoid duplicating raw JSON");
+    let skinny_raw = detail["raw"].as_str().unwrap();
+    assert!(skinny_raw.len() < 10_000, "detached notebook payload should be skinny, got {} bytes", skinny_raw.len());
+    let skinny_val: Value = serde_json::from_str(skinny_raw).unwrap();
+    let stdout_ref = &skinny_val["cells"][1]["outputs"][0]["text"]["__yiOutputRef"];
+    assert_eq!(stdout_ref["id"], "c1-o0-stream_stdout");
+    assert_eq!(stdout_ref["mime"], "stream/stdout");
+    let png_ref = &skinny_val["cells"][1]["outputs"][1]["data"]["image/png"]["__yiOutputRef"];
+    let ref_id = png_ref["id"].as_str().unwrap().to_string();
+    let ref_sha = png_ref["sha256"].as_str().unwrap().to_string();
+    assert_eq!(ref_id, "c1-o1-image_png");
+    assert_eq!(ref_sha.len(), 64);
+
+    // includeFullRaw returns full un-detached raw JSON
+    let full_detail = notes
+        .engine
+        .command("notes.get", json!({ "path": "Analysis.ipynb", "includeFullRaw": true }))
+        .await
+        .unwrap();
+    assert!(!full_detail["raw"].as_str().unwrap().contains("__yiOutputRef"));
+
+    // 3. Lazy output fetch: valid fetch succeeds; wrong etag or wrong sha256 returns CONFLICT
+    let fetched = notes
+        .engine
+        .command(
+            "notes.notebookOutput",
+            json!({ "path": "Analysis.ipynb", "refId": ref_id, "expectedEtag": etag, "sha256": ref_sha }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched["refId"], ref_id);
+    assert_eq!(fetched["mime"], "image/png");
+    assert_eq!(fetched["value"], big_png_b64);
+
+    // Also verify `expectedSha256` parameter alias on notes.notebookOutput
+    let fetched_alias = notes
+        .engine
+        .command(
+            "notes.notebookOutput",
+            json!({ "path": "Analysis.ipynb", "refId": ref_id, "expectedEtag": etag, "expectedSha256": ref_sha }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched_alias["value"], big_png_b64);
+    let bad_alias_sha = notes
+        .engine
+        .command(
+            "notes.notebookOutput",
+            json!({ "path": "Analysis.ipynb", "refId": ref_id, "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_alias_sha.downcast_ref::<yi_proto::AppError>().map(|e| e.code),
+        Some(yi_proto::error_codes::CONFLICT)
+    );
+
+    let bad_etag = notes
+        .engine
+        .command(
+            "notes.notebookOutput",
+            json!({ "path": "Analysis.ipynb", "refId": ref_id, "expectedEtag": "0:deadbeef" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_etag.downcast_ref::<yi_proto::AppError>().map(|e| e.code),
+        Some(yi_proto::error_codes::CONFLICT)
+    );
+    let bad_sha = notes
+        .engine
+        .command(
+            "notes.notebookOutput",
+            json!({ "path": "Analysis.ipynb", "refId": ref_id, "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_sha.downcast_ref::<yi_proto::AppError>().map(|e| e.code),
+        Some(yi_proto::error_codes::CONFLICT)
+    );
+
+    // 4. Original-disk lossless rehydration: reorder cells AND duplicate the cell with __yiOutputRef!
+    let mut edited_nb = skinny_val.clone();
+    {
+        let cells = edited_nb["cells"].as_array_mut().unwrap();
+        let code_cell_copy = cells[1].clone();
+        cells.swap(0, 1); // move code cell to index 0 (old index was 1!)
+        let mut dup_cell = code_cell_copy;
+        dup_cell["id"] = json!("code-plot-copy");
+        cells.push(dup_cell); // duplicate cell referencing the EXACT same ref_id!
+    }
+    let saved = notes
+        .engine
+        .command(
+            "notes.save",
+            json!({
+                "path": "Analysis.ipynb",
+                "expectedEtag": etag,
+                "raw": serde_json::to_string(&edited_nb).unwrap(),
+            }),
+        )
+        .await
+        .unwrap();
+    let new_etag = saved["note"]["meta"]["etag"].as_str().unwrap().to_string();
+    assert_eq!(saved["note"]["meta"]["cellCount"], 3);
+
+    // Verify disk file has ZERO __yiOutputRef placeholders and BOTH reordered & duplicated cells have exact original PNG
+    let on_disk_str = std::fs::read_to_string(root.join("Analysis.ipynb")).unwrap();
+    assert!(!on_disk_str.contains("__yiOutputRef"), "internal placeholder must NEVER be persisted to disk");
+    let on_disk_val: Value = serde_json::from_str(&on_disk_str).unwrap();
+    assert_eq!(on_disk_val["cells"][0]["outputs"][1]["data"]["image/png"], big_png_b64);
+    assert_eq!(on_disk_val["cells"][2]["outputs"][1]["data"]["image/png"], big_png_b64);
+    assert_eq!(on_disk_val["cells"][0]["outputs"][0]["text"], big_stdout);
+
+    // Unresolved __yiOutputRef must fail with CONFLICT and leave disk untouched
+    let mut bogus_nb = skinny_val.clone();
+    bogus_nb["cells"][1]["outputs"][1]["data"]["image/png"]["__yiOutputRef"]["sha256"] =
+        json!("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    let unresolved = notes
+        .engine
+        .command(
+            "notes.save",
+            json!({
+                "path": "Analysis.ipynb",
+                "expectedEtag": new_etag,
+                "raw": serde_json::to_string(&bogus_nb).unwrap(),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unresolved.downcast_ref::<yi_proto::AppError>().map(|e| e.code),
+        Some(yi_proto::error_codes::CONFLICT)
+    );
+
+    // 5. History output stripping (>32 KiB) & per-notebook history cap (<= 20)
+    let hist = notes
+        .engine
+        .command("notes.history.list", json!({ "path": "Analysis.ipynb" }))
+        .await
+        .unwrap();
+    let first_uid = hist["entries"][0]["undoId"].as_str().unwrap().to_string();
+    let hist_entry = notes.engine.store.get_history(&first_uid).unwrap().unwrap();
+    let stripped_before = hist_entry.before_raw.unwrap();
+    assert!(
+        stripped_before.contains("__yiHistoryStripped"),
+        "outputs > 32 KiB must be stripped before storing in SQLite history"
+    );
+    assert!(stripped_before.len() < 8_000, "history snapshot should be compact");
+
+    // Push 24 distinct AI saves on a small notebook and verify per-notebook history caps at 20
+    let small_nb = crate::notebook::build_notebook_json(
+        &[json!({ "cellType": "code", "source": "v = 0" })],
+        Some("python"),
+        None,
+    )
+    .unwrap();
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "HistCap", "docKind": "notebook", "raw": small_nb }))
+        .await
+        .unwrap();
+    for i in 1..=24 {
+        let next = crate::notebook::build_notebook_json(
+            &[json!({ "cellType": "code", "source": format!("v = {i}") })],
+            Some("python"),
+            None,
+        )
+        .unwrap();
+        notes
+            .engine
+            .cmd_save(&json!({ "path": "HistCap.ipynb", "raw": next }), "ai:local:s-cap")
+            .unwrap();
+    }
+    let cap_hist = notes
+        .engine
+        .command("notes.history.list", json!({ "path": "HistCap.ipynb", "limit": 50 }))
+        .await
+        .unwrap();
+    assert_eq!(
+        cap_hist["entries"].as_array().unwrap().len(),
+        crate::notebook::MAX_NOTEBOOK_HISTORY_PER_FILE
+    );
+
+    // 6. Export to Markdown saves PNG outputs into attachments folder and embeds ![output](relPath)
+    let exported = notes
+        .engine
+        .command("notes.notebook.exportMarkdown", json!({ "path": "Analysis.ipynb" }))
+        .await
+        .unwrap();
+    let exported_path = exported["note"]["meta"]["path"].as_str().unwrap().to_string();
+    assert!(exported_path.ends_with(".md"));
+    let assets = exported["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2, "both code cells' PNG outputs should be saved to attachment folder");
+    let asset0 = assets[0].as_str().unwrap();
+    assert!(asset0.starts_with("attachments/"));
+    assert!(root.join(asset0).is_file());
+    let exported_md = exported["note"]["raw"].as_str().unwrap();
+    assert!(exported_md.contains("```python"));
+    assert!(exported_md.contains(&format!("![output]({asset0})")));
+    assert!(exported_md.contains("# Revenue Notebook"));
+
+    // 7. Extension preservation across duplicate, rename, delete, and restore for .ipynb
+    let dup = notes
+        .engine
+        .command("notes.duplicate", json!({ "path": "HistCap.ipynb" }))
+        .await
+        .unwrap();
+    assert_eq!(dup["note"]["meta"]["path"], "HistCap Copy.ipynb");
+    let ren = notes
+        .engine
+        .command("notes.rename", json!({ "fromPath": "HistCap Copy.ipynb", "toPath": "HistCap Renamed" }))
+        .await
+        .unwrap();
+    assert_eq!(ren["note"]["meta"]["path"], "HistCap Renamed.ipynb");
+    let del = notes
+        .engine
+        .command("notes.delete", json!({ "path": "HistCap Renamed.ipynb" }))
+        .await
+        .unwrap();
+    assert_eq!(del["deleted"], true);
+    let restored = notes
+        .engine
+        .command("notes.restore", json!({ "path": ".trash/HistCap Renamed.ipynb" }))
+        .await
+        .unwrap();
+    assert_eq!(restored["note"]["meta"]["path"], "HistCap Renamed.ipynb");
+}
+
+#[tokio::test]
+async fn mcp_artifacts_grouping_notebooks_cell_images_and_instructions() {
+    use base64::Engine as _;
+
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let data_dir = tmp.path().join("app");
+    let notes = crate::start(&hub, &data_dir, "TestPC").unwrap();
+
+    // 1. Verify ClientMcp.instructions gating and agent-agnostic copy
+    let mut s_enabled = crate::types::NotesSettings::default();
+    let spec_on = crate::mcp::client_mcp_spec("c-1", &s_enabled);
+    let instr = spec_on.instructions.as_deref().expect("instructions should be present when enabled");
+    assert!(instr.contains("create_artifact"));
+    assert!(instr.contains("create_notebook"));
+    assert!(instr.contains("markdownLink"));
+    assert!(instr.contains("yi-note://"));
+    assert!(instr.contains("offline"));
+
+    s_enabled.artifact_enabled = false;
+    assert!(crate::mcp::client_mcp_spec("c-1", &s_enabled).instructions.is_none());
+    s_enabled.artifact_enabled = true;
+    s_enabled.write_policy = "readonly".into();
+    assert!(crate::mcp::client_mcp_spec("c-1", &s_enabled).instructions.is_none());
+
+    // URL and Markdown link encoding helpers
+    let url = crate::mcp::build_note_url("default", "AI Artifacts/my proj/Auth (v2).md");
+    assert_eq!(url, "yi-note://default/AI%20Artifacts/my%20proj/Auth%20%28v2%29.md");
+    let md_link = crate::mcp::build_markdown_link("Auth [v2]", "default", "AI Artifacts/my proj/Auth (v2).md");
+    assert_eq!(md_link, "[Auth \\[v2\\]](yi-note://default/AI%20Artifacts/my%20proj/Auth%20%28v2%29.md)");
+
+    // 2. create_artifact grouping: project -> date -> flat + top-level FIRST key "artifact" header
+    let art_proj = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-art",
+            "projectName": "yi-console",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": {
+                    "title": "Architecture Plan",
+                    "artifactType": "plan",
+                    "body": "# Architecture Plan\n\nInitial draft.\n"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(art_proj["isError"], false, "create_artifact failed: {art_proj}");
+    let proj_text = art_proj["content"][0]["text"].as_str().unwrap();
+    assert!(
+        proj_text.trim_start().starts_with("{\n  \"artifact\":"),
+        "artifact header must be the FIRST top-level key:\n{proj_text}"
+    );
+    let proj_json: Value = serde_json::from_str(proj_text).unwrap();
+    assert_eq!(proj_json["artifact"]["path"], "AI Artifacts/yi-console/Architecture Plan.md");
+    assert_eq!(proj_json["artifact"]["docKind"], "markdown");
+    assert_eq!(proj_json["artifact"]["artifactType"], "plan");
+    assert!(proj_json["artifact"]["noteUrl"].as_str().unwrap().starts_with("yi-note://default/"));
+    assert!(proj_json["artifact"]["markdownLink"].as_str().unwrap().contains("yi-note://default/"));
+    let links = notes
+        .engine
+        .command("notes.links.list", json!({ "path": "AI Artifacts/yi-console/Architecture Plan.md" }))
+        .await
+        .unwrap();
+    assert_eq!(links["links"][0]["role"], "artifact");
+
+    // Fallback to "General" when projectName is absent
+    let art_gen = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-art",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "General Research", "body": "Notes\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let gen_json: Value = serde_json::from_str(art_gen["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(gen_json["artifact"]["path"], "AI Artifacts/General/General Research.md");
+
+    // Date grouping
+    notes
+        .engine
+        .command("notes.settings.set", json!({ "artifactGroupBy": "date" }))
+        .await
+        .unwrap();
+    let art_date = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-art",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Daily Report", "body": "Summary\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let date_json: Value = serde_json::from_str(art_date["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(date_json["artifact"]["path"], format!("AI Artifacts/{today}/Daily Report.md"));
+
+    // Flat grouping
+    notes
+        .engine
+        .command("notes.settings.set", json!({ "artifactGroupBy": "flat" }))
+        .await
+        .unwrap();
+    let art_flat = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-art",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Flat Walkthrough", "body": "Steps\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let flat_json: Value = serde_json::from_str(art_flat["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(flat_json["artifact"]["path"], "AI Artifacts/Flat Walkthrough.md");
+
+    // 3. create_notebook -> get (slim view omitting base64) -> get_cell_image -> update_notebook
+    let chart_png = make_valid_png(1024);
+    let chart_b64 = base64::engine::general_purpose::STANDARD.encode(&chart_png);
+    let nb_create = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-art",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_notebook",
+                "args": {
+                    "title": "Benchmarks",
+                    "artifact": true,
+                    "kernelLang": "python",
+                    "cells": [
+                        { "cellType": "markdown", "source": "# Benchmarks" },
+                        {
+                            "cellType": "code",
+                            "source": "plot()",
+                            "outputs": [{
+                                "output_type": "display_data",
+                                "metadata": {},
+                                "data": { "image/png": chart_b64, "text/plain": "<Chart>" }
+                            }]
+                        }
+                    ]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nb_create["isError"], false, "create_notebook failed: {nb_create}");
+    let nb_text = nb_create["content"][0]["text"].as_str().unwrap();
+    assert!(nb_text.trim_start().starts_with("{\n  \"artifact\":"));
+    let nb_res: Value = serde_json::from_str(nb_text).unwrap();
+    let nb_path = nb_res["artifact"]["path"].as_str().unwrap().to_string();
+    assert_eq!(nb_path, "AI Artifacts/Benchmarks.ipynb");
+    assert_eq!(nb_res["artifact"]["docKind"], "notebook");
+
+    // MCP `get` on .ipynb returns slim summary WITHOUT base64 and WITH hasImageOutput + get_cell_image hint
+    let nb_get = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-art",
+            "tool": "notes_call",
+            "arguments": { "action": "get", "args": { "path": nb_path } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nb_get["isError"], false);
+    let get_txt = nb_get["content"][0]["text"].as_str().unwrap();
+    assert!(get_txt.trim_start().starts_with("{\n  \"artifact\":"));
+    assert!(!get_txt.contains(&chart_b64), "slim MCP get must NOT dump base64 images");
+    let get_json: Value = serde_json::from_str(get_txt).unwrap();
+    assert_eq!(get_json["cells"][1]["hasImageOutput"], true);
+    assert!(get_json["imageOutputsHint"].as_str().unwrap().contains("get_cell_image"));
+
+    // MCP `get_cell_image` returns standard MCP image block
+    let img_res = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-art",
+            "tool": "notes_call",
+            "arguments": { "action": "get_cell_image", "args": { "path": nb_path, "cellIndex": 1, "outputIndex": 0 } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(img_res["isError"], false);
+    assert_eq!(img_res["content"][1]["type"], "image");
+    assert_eq!(img_res["content"][1]["mimeType"], "image/png");
+    assert_eq!(img_res["content"][1]["data"], chart_b64);
+
+    // MCP `update_notebook` applies insert_cell, update_cell, clear_outputs, delete_cell losslessly
+    let nb_upd = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-art",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "update_notebook",
+                "args": {
+                    "path": nb_path,
+                    "ops": [
+                        { "op": "insert_cell", "cellIndex": 2, "cellType": "code", "source": "print('added')" },
+                        { "op": "update_cell", "cellIndex": 0, "source": "# Benchmarks Updated" },
+                        { "op": "clear_outputs", "cellIndex": 1 }
+                    ]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nb_upd["isError"], false, "update_notebook failed: {nb_upd}");
+    let upd_txt = nb_upd["content"][0]["text"].as_str().unwrap();
+    assert!(upd_txt.trim_start().starts_with("{\n  \"artifact\":"));
+    let upd_json: Value = serde_json::from_str(upd_txt).unwrap();
+    assert_eq!(upd_json["cellCount"], 3);
+
+    // Verify outputs cleared on cell 1 while cell 2 was added
+    let nb_after = notes.engine.command("notes.get", json!({ "path": nb_path })).await.unwrap();
+    let nb_after_val: Value = serde_json::from_str(nb_after["raw"].as_str().unwrap()).unwrap();
+    assert_eq!(nb_after_val["cells"].as_array().unwrap().len(), 3);
+    assert_eq!(nb_after_val["cells"][1]["outputs"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn plan_mode_artifacts_only_and_readonly_strict_precedence() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // Seed a normal user note and another session's artifact
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "User Normal Note", "body": "Keep untouched.\n" }))
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({ "folder": "AI Artifacts/General", "title": "Other Session Plan", "body": "Not yours.\n" }),
+        )
+        .await
+        .unwrap();
+
+    // 1. In plan mode (with default allowArtifactsInPlan=true, artifactWriteMode="direct"):
+    //    creating and iterating own artifact succeeds; editing normal note, editing unowned artifact,
+    //    escaping artifactFolder, regular create, link_session, and delete are all REFUSED.
+    let created = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan",
+            "permissionMode": "plan",
+            "projectName": "demo",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Implementation Plan", "artifactType": "plan", "body": "# Plan\nStep 1.\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["isError"], false, "plan mode create_artifact should succeed: {created}");
+    let created_json: Value = serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
+    let own_path = created_json["artifact"]["path"].as_str().unwrap().to_string();
+    assert_eq!(own_path, "AI Artifacts/demo/Implementation Plan.md");
+
+    // Iterating own artifact in plan mode succeeds
+    let patched = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_text",
+                "args": { "path": own_path, "oldText": "Step 1.", "newText": "Step 1 revised." }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(patched["isError"], false, "plan mode patch_text on own artifact should succeed: {patched}");
+
+    // Refuses editing user's normal note
+    let edit_normal = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_text",
+                "args": { "path": "User Normal Note.md", "oldText": "Keep untouched.", "newText": "Hacked" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edit_normal["isError"], true);
+
+    // Refuses editing another session's unowned artifact even inside AI Artifacts/
+    let edit_other = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_text",
+                "args": { "path": "AI Artifacts/General/Other Session Plan.md", "oldText": "Not yours.", "newText": "Stolen" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edit_other["isError"], true);
+
+    // Refuses escaping artifact_folder via explicit `folder`
+    let escape_folder = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Escape", "folder": "OutsideFolder", "body": "Nope\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(escape_folder["isError"], true);
+
+    // Refuses regular create and delete in plan mode
+    let reg_create = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": { "action": "create", "args": { "title": "Sneaky", "body": "Nope\n" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reg_create["isError"], true);
+
+    let del_own = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": { "action": "delete", "args": { "path": own_path } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_own["isError"], true);
+
+    // Refuses secrets in plan mode too
+    let secret_art = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Leaky Plan", "body": "token = ghp_1234567890abcdefghijklmnop\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(secret_art["isError"], true);
+
+    // 2. readOnlyReview == true ALWAYS takes strict precedence over artifactWriteMode == "direct"
+    let review_blocked = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-review",
+            "permissionMode": "plan",
+            "readOnlyReview": true,
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Review Note", "body": "Should fail\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(review_blocked["isError"], true);
+
+    // 3. writePolicy == "readonly" ALWAYS takes strict precedence over artifactWriteMode == "direct"
+    notes
+        .engine
+        .command(
+            "notes.settings.set",
+            json!({ "writePolicy": "readonly", "artifactWriteMode": "direct" }),
+        )
+        .await
+        .unwrap();
+    let ro_blocked = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-normal",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Blocked Artifact", "body": "Should fail\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ro_blocked["isError"], true);
+
+    // 4. allowArtifactsInPlan == false disables plan-mode artifact writes
+    notes
+        .engine
+        .command(
+            "notes.settings.set",
+            json!({ "writePolicy": "direct", "allowArtifactsInPlan": false }),
+        )
+        .await
+        .unwrap();
+    let plan_off = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-off",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Disallowed Plan", "body": "Should fail\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan_off["isError"], true);
+}
+
+#[tokio::test]
+async fn confirm_mode_closure_stacking_preview_backfill_and_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let data_dir = tmp.path().join("app");
+    let notes = crate::start(&hub, &data_dir, "TestPC").unwrap();
+    let root = data_dir.join("notes");
+
+    // Enable confirm mode AND artifactWriteMode = "followPolicy"
+    let saved_settings = notes
+        .engine
+        .command(
+            "notes.settings.set",
+            json!({
+                "writePolicy": "confirm",
+                "artifactWriteMode": "followPolicy",
+                "artifactFolder": "AI Artifacts",
+                "artifactGroupBy": "project",
+                "allowArtifactsInPlan": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_settings["artifactWriteMode"], "followPolicy");
+
+    // 1. Staged create_artifact in plan mode -> returns artifact link header + pendingId, does NOT write disk
+    let c1 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-conf",
+            "permissionMode": "plan",
+            "projectName": "alpha",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Launch Plan", "artifactType": "plan", "body": "# Launch Plan\nPhase 1 draft.\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c1["isError"], false, "staged create_artifact failed: {c1}");
+    let c1_json: Value = serde_json::from_str(c1["content"][0]["text"].as_str().unwrap()).unwrap();
+    let staged_path = c1_json["artifact"]["path"].as_str().unwrap().to_string();
+    let pid1 = c1_json["pendingId"].as_str().unwrap().to_string();
+    assert_eq!(staged_path, "AI Artifacts/alpha/Launch Plan.md");
+    assert!(!root.join(&staged_path).exists());
+
+    // 2. Second same-title create_artifact avoids colliding with queued pending write!
+    let c2 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-conf",
+            "permissionMode": "plan",
+            "projectName": "alpha",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Launch Plan", "artifactType": "plan", "body": "# Launch Plan 2\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let c2_json: Value = serde_json::from_str(c2["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(c2_json["artifact"]["path"], "AI Artifacts/alpha/Launch Plan 2.md");
+
+    // 3. Consecutive patch_text stacks cleanly onto staged `create` WITHOUT NOT_FOUND!
+    let p1 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-conf",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_text",
+                "args": { "path": staged_path, "oldText": "Phase 1 draft.", "newText": "Phase 1 finalized." }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p1["isError"], false, "stacked patch_text on staged create failed: {p1}");
+    let p1_json: Value = serde_json::from_str(p1["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p1_json["pendingId"], pid1, "must reuse same pending write entry");
+    assert!(p1_json["artifact"]["noteUrl"].as_str().unwrap().contains("Launch%20Plan.md"));
+
+    // 4. notes.get without includePendingCreate -> NOT_FOUND; WITH includePendingCreate=true -> synthetic preview + pendingCreate!
+    assert!(
+        notes
+            .engine
+            .command("notes.get", json!({ "path": staged_path }))
+            .await
+            .is_err()
+    );
+    let preview = notes
+        .engine
+        .command("notes.get", json!({ "path": staged_path, "includePendingCreate": true }))
+        .await
+        .unwrap();
+    assert!(preview["body"].as_str().unwrap().contains("Phase 1 finalized."));
+    assert_eq!(preview["pendingCreate"]["pendingId"], pid1);
+    assert_eq!(preview["pendingCreate"]["op"], "create");
+    assert_eq!(preview["pendingCreate"]["linkRole"], "artifact");
+    assert_eq!(preview["pendingCreate"]["docKind"], "markdown");
+
+    // 5. If a same-name file appeared on disk before approval, resolvePending MUST return CONFLICT (no silent rename!)
+    let target_full = root.join(&staged_path);
+    std::fs::create_dir_all(target_full.parent().unwrap()).unwrap();
+    std::fs::write(&target_full, "Pre-existing colliding file\n").unwrap();
+    let conflict_err = notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": pid1, "approve": true }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        conflict_err.downcast_ref::<yi_proto::AppError>().map(|e| e.code),
+        Some(yi_proto::error_codes::CONFLICT)
+    );
+    // Pending proposal must still be preserved and no "Launch Plan 2.md" created on disk
+    assert!(!root.join("AI Artifacts/alpha/Launch Plan 2.md").exists());
+    assert!(notes.engine.store.get_pending(&pid1).unwrap().is_some());
+
+    // Remove the colliding file -> approval succeeds at EXACT path AND backfills note_sessions(role="artifact")!
+    std::fs::remove_file(&target_full).unwrap();
+    let approved = notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": pid1, "approve": true }))
+        .await
+        .unwrap();
+    assert_eq!(approved["applied"], true);
+    assert_eq!(approved["result"]["note"]["meta"]["path"], staged_path);
+    assert!(std::fs::read_to_string(&target_full).unwrap().contains("Phase 1 finalized."));
+
+    let links = notes
+        .engine
+        .command("notes.links.list", json!({ "path": staged_path }))
+        .await
+        .unwrap();
+    let link_arr = links["links"].as_array().unwrap();
+    assert_eq!(link_arr.len(), 1);
+    assert_eq!(link_arr[0]["role"], "artifact");
+    assert_eq!(link_arr[0]["sessionId"], "s-conf");
+}
+
+#[tokio::test]
+async fn review_fixes_utf8_cjk_ext_stripping_wikilinks_and_create_notebook_defaults() {
+    // 1. Blocker #1: UTF-8 multi-byte titles whose byte_len - 3 or byte_len - 6 lands mid-char must never panic
+    let plan_cjk = "\u{65b9}\u{6848}v1"; // 8 bytes (len - 6 = 2, inside 3-byte char)
+    let analysis_cjk = "\u{5206}\u{6790}1"; // 7 bytes (len - 6 = 1, inside 3-byte char)
+    let mid_cjk = "\u{4e2d}a"; // 4 bytes (len - 3 = 1, inside 3-byte char)
+
+    assert_eq!(crate::notebook::strip_notebook_ext(plan_cjk), plan_cjk);
+    assert_eq!(crate::notebook::strip_notebook_ext(analysis_cjk), analysis_cjk);
+    assert_eq!(crate::notebook::strip_notebook_ext(mid_cjk), mid_cjk);
+    assert_eq!(crate::notebook::strip_notebook_ext(&format!("{analysis_cjk}.IPYNB")), analysis_cjk);
+    assert_eq!(crate::vault::strip_note_ext(plan_cjk), plan_cjk);
+    assert_eq!(crate::vault::strip_note_ext(analysis_cjk), analysis_cjk);
+    assert_eq!(crate::vault::strip_note_ext(mid_cjk), mid_cjk);
+    assert_eq!(crate::vault::strip_note_ext(&format!("{mid_cjk}.MD")), mid_cjk);
+    assert_eq!(crate::vault::strip_note_ext(&format!("{analysis_cjk}.ipynb")), analysis_cjk);
+
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // create_artifact & create_notebook with CJK titles + default artifact=true when folder omitted (Major #5)
+    let art = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-cjk",
+            "projectName": "proj",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": plan_cjk, "body": format!("# {plan_cjk}\n\nSee [[{analysis_cjk}]] and [[{mid_cjk}]].\n") }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(art["isError"], false, "CJK create_artifact failed: {art}");
+    let art_json: Value = serde_json::from_str(art["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(art_json["artifact"]["path"], format!("AI Artifacts/proj/{plan_cjk}.md"));
+
+    // create_notebook with omitted `artifact` and omitted `folder` defaults to artifact under AI Artifacts/
+    let nb_default = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-cjk",
+            "projectName": "proj",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_notebook",
+                "args": {
+                    "title": analysis_cjk,
+                    "cells": [{ "cellType": "markdown", "source": format!("# {analysis_cjk}") }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nb_default["isError"], false, "CJK create_notebook failed: {nb_default}");
+    let nb_def_json: Value = serde_json::from_str(nb_default["content"][0]["text"].as_str().unwrap()).unwrap();
+    let nb_art_path = nb_def_json["artifact"]["path"].as_str().unwrap().to_string();
+    assert_eq!(nb_art_path, format!("AI Artifacts/proj/{analysis_cjk}.ipynb"));
+    let nb_links = notes.engine.command("notes.links.list", json!({ "path": nb_art_path })).await.unwrap();
+    assert_eq!(nb_links["links"][0]["role"], "artifact");
+
+    // create_notebook with explicit `artifact: false` respects non-artifact routing
+    let nb_non_art = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-cjk",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_notebook",
+                "args": {
+                    "title": mid_cjk,
+                    "artifact": false,
+                    "folder": "Research",
+                    "cells": [{ "cellType": "code", "source": "x = 1" }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nb_non_art["isError"], false);
+    let nb_na_json: Value = serde_json::from_str(nb_non_art["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(nb_na_json["artifact"]["path"], format!("Research/{mid_cjk}.ipynb"));
+
+    // Wikilinks from CJK Markdown note resolve both CJK notebooks cleanly
+    let art_detail = notes
+        .engine
+        .command("notes.get", json!({ "path": format!("AI Artifacts/proj/{plan_cjk}.md") }))
+        .await
+        .unwrap();
+    let outlinks = art_detail["outlinks"].as_array().unwrap();
+    assert_eq!(outlinks[0]["resolvedPath"], nb_art_path);
+    assert_eq!(outlinks[1]["resolvedPath"], format!("Research/{mid_cjk}.ipynb"));
+
+    // Verify ClientMcp.instructions explicitly mentions `artifact: true` for create_notebook
+    let spec = crate::mcp::client_mcp_spec("c-1", &crate::types::NotesSettings::default());
+    assert!(spec.instructions.as_deref().unwrap().contains("artifact: true"));
+}
+
+#[tokio::test]
+async fn review_fixes_notebook_undo_and_history_restore_never_leak_stripped_markers() {
+    use base64::Engine as _;
+
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let data_dir = tmp.path().join("app");
+    let notes = crate::start(&hub, &data_dir, "TestPC").unwrap();
+    let root = data_dir.join("notes");
+
+    let big_png = make_valid_png(48 * 1024); // ~64 KiB base64 (> 32 KiB history strip threshold)
+    let big_png_b64 = base64::engine::general_purpose::STANDARD.encode(&big_png);
+    let big_stderr = format!("warn: {}\n", "w".repeat(40 * 1024));
+    let big_tb = vec![format!("Traceback: {}", "t".repeat(40 * 1024))];
+
+    let v1_json = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": { "kernelspec": { "display_name": "Python 3", "language": "python", "name": "python3" } },
+        "cells": [
+            { "id": "c-md", "cell_type": "markdown", "metadata": {}, "source": ["# Version 1\n"] },
+            {
+                "id": "c-code",
+                "cell_type": "code",
+                "metadata": {},
+                "execution_count": 1,
+                "source": ["draw()\n"],
+                "outputs": [
+                    { "output_type": "stream", "name": "stderr", "text": big_stderr },
+                    { "output_type": "error", "ename": "RuntimeError", "evalue": "boom", "traceback": big_tb },
+                    { "output_type": "display_data", "metadata": {}, "data": { "image/png": big_png_b64 } }
+                ]
+            }
+        ]
+    });
+    std::fs::write(root.join("UndoNB.ipynb"), serde_json::to_string_pretty(&v1_json).unwrap()).unwrap();
+    notes.engine.command("notes.list", json!({ "refresh": true })).await.unwrap();
+
+    // 1. Edit only markdown cell (leaving >32 KiB PNG/stderr/traceback untouched on disk) -> save -> undo
+    let mut v2_json = v1_json.clone();
+    v2_json["cells"][0]["source"] = json!(["# Version 2\n"]);
+    let save_v2 = notes
+        .engine
+        .cmd_save(
+            &json!({ "path": "UndoNB.ipynb", "raw": serde_json::to_string_pretty(&v2_json).unwrap() }),
+            "ai:local:s-undo",
+        )
+        .unwrap();
+    let uid_v2 = save_v2["undoId"].as_str().unwrap().to_string();
+
+    // Verify SQLite history snapshot stripped >32 KiB outputs with sha256
+    let rec = notes.engine.store.get_history(&uid_v2).unwrap().unwrap();
+    let before_snap = rec.before_raw.unwrap();
+    assert!(before_snap.contains("__yiHistoryStripped"));
+    assert!(before_snap.contains("\"sha256\""));
+
+    // Undo MUST restore markdown to "# Version 1", preserve exact untouched PNG/stderr/traceback, and emit ZERO __yiHistoryStripped
+    notes.engine.command("notes.undo", json!({ "undoId": uid_v2 })).await.unwrap();
+    let disk_after_undo = std::fs::read_to_string(root.join("UndoNB.ipynb")).unwrap();
+    assert!(!disk_after_undo.contains("__yiHistoryStripped"), "undo must never leak __yiHistoryStripped to disk");
+    let undo_val: Value = serde_json::from_str(&disk_after_undo).unwrap();
+    assert_eq!(undo_val["cells"][0]["source"], json!(["# Version 1\n"]));
+    assert_eq!(undo_val["cells"][1]["outputs"][2]["data"]["image/png"], big_png_b64);
+    assert_eq!(undo_val["cells"][1]["outputs"][0]["text"], big_stderr);
+    assert_eq!(undo_val["cells"][1]["outputs"][1]["traceback"], json!(big_tb));
+
+    // 2. Now clear all outputs (so PNG/stderr/traceback are NO LONGER on disk), save, then history.restore back to v1!
+    let mut v3_cleared = v1_json.clone();
+    v3_cleared["cells"][0]["source"] = json!(["# Version 3 Cleared\n"]);
+    v3_cleared["cells"][1]["outputs"] = json!([]);
+    let save_v3 = notes
+        .engine
+        .cmd_save(
+            &json!({ "path": "UndoNB.ipynb", "raw": serde_json::to_string_pretty(&v3_cleared).unwrap() }),
+            "ai:local:s-undo",
+        )
+        .unwrap();
+    let uid_v3 = save_v3["undoId"].as_str().unwrap().to_string();
+
+    let restored = notes
+        .engine
+        .command("notes.history.restore", json!({ "undoId": uid_v3 }))
+        .await
+        .unwrap();
+    assert_eq!(restored["note"]["meta"]["path"], "UndoNB.ipynb");
+    let disk_after_restore = std::fs::read_to_string(root.join("UndoNB.ipynb")).unwrap();
+    assert!(
+        !disk_after_restore.contains("__yiHistoryStripped"),
+        "history.restore must never leak __yiHistoryStripped to disk"
+    );
+    let rest_val: Value = serde_json::from_str(&disk_after_restore).unwrap();
+    assert_eq!(rest_val["cells"][0]["source"], json!(["# Version 1\n"]));
+    // Stripped image/png key removed and replaced with valid nbformat text/plain notice
+    assert!(rest_val["cells"][1]["outputs"][2]["data"].get("image/png").is_none());
+    let notice = crate::notebook::normalize_source_text(
+        rest_val["cells"][1]["outputs"][2]["data"].get("text/plain"),
+    );
+    assert!(notice.contains("Output omitted from history snapshot"));
+    assert!(rest_val["cells"][1]["outputs"][0]["text"].is_array());
+    assert!(rest_val["cells"][1]["outputs"][1]["traceback"].is_array());
+}
+
+#[tokio::test]
+async fn review_fixes_plan_mode_notebook_board_ownership_and_hidden_folder() {
+    use base64::Engine as _;
+    use std::sync::Mutex as StdMutex;
+
+    let tmp = TempDir::new().unwrap();
+    let engine_slot: Arc<StdMutex<Option<Arc<crate::engine::Engine>>>> = Arc::new(StdMutex::new(None));
+    let slot_cb = engine_slot.clone();
+    let hub = ClientHub::new(
+        tmp.path().join("client"),
+        None,
+        false,
+        Arc::new(move |ev: Value| {
+            if ev.get("type").and_then(Value::as_str) != Some("notes.boardRender") {
+                return;
+            }
+            let Some(req_id) = ev.get("reqId").and_then(Value::as_str).map(str::to_string) else {
+                return;
+            };
+            let eng = slot_cb.lock().unwrap().clone();
+            if let Some(eng) = eng {
+                tokio::spawn(async move {
+                    let png = crate::board::encode_test_excalidraw_png(&sample_board_scene("Session Board", false), true);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                    let _ = eng
+                        .command("notes.boardRenderResult", json!({ "reqId": req_id, "ok": true, "dataBase64": b64 }))
+                        .await;
+                });
+            }
+        }),
+    );
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+    *engine_slot.lock().unwrap() = Some(notes.engine.clone());
+    notes
+        .engine
+        .command("notes.boardBridgeReady", json!({ "clientKey": "plan-ui", "ready": true }))
+        .await
+        .unwrap();
+
+    // 1. Minor #8: reject hidden dot-subfolder inside artifactFolder
+    let hidden_art = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-nb",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Hidden", "folder": "AI Artifacts/.secret", "body": "Nope\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hidden_art["isError"], true);
+
+    // 2. Plan mode create_notebook -> update_notebook -> undo
+    let nb_c = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-nb",
+            "permissionMode": "plan",
+            "projectName": "demo",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_notebook",
+                "args": { "title": "PlanNB", "cells": [{ "cellType": "code", "source": "a = 1" }] }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nb_c["isError"], false, "plan create_notebook failed: {nb_c}");
+    let nb_path = serde_json::from_str::<Value>(nb_c["content"][0]["text"].as_str().unwrap()).unwrap()["artifact"]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let nb_u = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-nb",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "update_notebook",
+                "args": { "path": nb_path, "op": "update_cell", "cellIndex": 0, "source": "a = 2" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nb_u["isError"], false, "plan update_notebook failed: {nb_u}");
+    let nb_undo_id = serde_json::from_str::<Value>(nb_u["content"][0]["text"].as_str().unwrap()).unwrap()["undoId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let nb_undone = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-nb",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": { "action": "undo", "args": { "undoId": nb_undo_id } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nb_undone["isError"], false, "plan undo on own notebook failed: {nb_undone}");
+
+    // 3. Major #3: upload an existing user whiteboard; plan-mode AI embeds it into its own artifact,
+    //    then tries patch_board -> MUST be blocked because the board was not created by this session!
+    let user_png = crate::board::encode_test_excalidraw_png(&sample_board_scene("User Private Board", false), true);
+    let up = notes
+        .engine
+        .command(
+            "notes.uploadAsset",
+            json!({
+                "filename": "user-board.excalidraw.png",
+                "dataBase64": base64::engine::general_purpose::STANDARD.encode(&user_png),
+            }),
+        )
+        .await
+        .unwrap();
+    let user_board_rel = up["relPath"].as_str().unwrap().to_string();
+
+    let plan_art = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-nb",
+            "permissionMode": "plan",
+            "projectName": "demo",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": {
+                    "title": "Board Host",
+                    "body": format!("# Board Host\n\n![Borrowed]({user_board_rel})\n")
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan_art["isError"], false);
+    let art_path = serde_json::from_str::<Value>(plan_art["content"][0]["text"].as_str().unwrap()).unwrap()["artifact"]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let hijack_patch = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-nb",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_board",
+                "args": {
+                    "notePath": art_path,
+                    "relPath": user_board_rel,
+                    "ops": [{ "op": "update_label", "id": "n-start", "text": "Hijacked" }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hijack_patch["isError"], true, "plan mode must block patching user-owned board even if embedded in artifact");
+
+    // Creating a board in this plan session's own artifact and then patching THAT board MUST succeed
+    let own_board = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-nb",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_board",
+                "args": { "notePath": art_path, "mermaid": "flowchart TD\nA-->B" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(own_board["isError"], false, "plan create_board failed: {own_board}");
+    let own_board_rel = serde_json::from_str::<Value>(own_board["content"][0]["text"].as_str().unwrap()).unwrap()["relPath"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let own_patch = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-nb",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_board",
+                "args": {
+                    "notePath": art_path,
+                    "relPath": own_board_rel,
+                    "ops": [{ "op": "update_label", "id": "n-start", "text": "Allowed Edit" }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(own_patch["isError"], false, "plan patch_board on session-created board should succeed: {own_patch}");
+}
+
+#[tokio::test]
+async fn review_fixes_confirm_notebook_detached_diff_size_caps_rename_wikilinks_and_secrets() {
+    use base64::Engine as _;
+
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let data_dir = tmp.path().join("app");
+    let notes = crate::start(&hub, &data_dir, "TestPC").unwrap();
+    let root = data_dir.join("notes");
+
+    // 1. Major #4 + Minor #12: confirm-mode update_notebook detaches >128 KiB disk outputs into __yiOutputRef,
+    //    writes a structural cell-level diff summary, and rehydrates losslessly on approval!
+    let big_png = make_valid_png(120 * 1024);
+    let big_png_b64 = base64::engine::general_purpose::STANDARD.encode(&big_png);
+    let big_stderr = format!("err: {}\n", "e".repeat(140 * 1024));
+    let big_tb = vec![format!("Traceback: {}", "z".repeat(140 * 1024))];
+
+    let nb_disk = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": { "kernelspec": { "display_name": "Python 3", "language": "python", "name": "python3" } },
+        "cells": [
+            { "id": "cell-0", "cell_type": "markdown", "metadata": {}, "source": ["# ChartBook\n"] },
+            {
+                "id": "cell-1",
+                "cell_type": "code",
+                "metadata": {},
+                "execution_count": 1,
+                "source": ["run()\n"],
+                "outputs": [
+                    { "output_type": "stream", "name": "stderr", "text": big_stderr },
+                    { "output_type": "error", "ename": "ValueError", "evalue": "bad", "traceback": big_tb },
+                    { "output_type": "display_data", "metadata": {}, "data": { "image/png": big_png_b64 } }
+                ]
+            }
+        ]
+    });
+    std::fs::write(root.join("ChartBook.ipynb"), serde_json::to_string_pretty(&nb_disk).unwrap()).unwrap();
+    notes.engine.command("notes.list", json!({ "refresh": true })).await.unwrap();
+
+    notes
+        .engine
+        .command(
+            "notes.settings.set",
+            json!({ "writePolicy": "confirm", "artifactWriteMode": "followPolicy" }),
+        )
+        .await
+        .unwrap();
+
+    let upd = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-nb-conf",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "update_notebook",
+                "args": {
+                    "path": "ChartBook.ipynb",
+                    "ops": [
+                        { "op": "update_cell", "cellIndex": 0, "source": "# ChartBook Updated\n" },
+                        { "op": "insert_cell", "cellIndex": 2, "cellType": "code", "source": "print('new')" }
+                    ]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd["isError"], false, "confirm update_notebook failed: {upd}");
+    let upd_json: Value = serde_json::from_str(upd["content"][0]["text"].as_str().unwrap()).unwrap();
+    let pid = upd_json["pendingId"].as_str().unwrap().to_string();
+
+    let pw = notes.engine.store.get_pending(&pid).unwrap().unwrap();
+    let staged = pw.proposed_raw.unwrap();
+    assert!(staged.len() < 10_000, "confirm-mode pending_writes.proposed_raw must detach untouched disk outputs, got {} bytes", staged.len());
+    assert!(staged.contains("__yiOutputRef"));
+    assert!(staged.contains("c1-o0-stream_stderr"));
+    assert!(staged.contains("c1-o1-error_traceback"));
+    assert!(staged.contains("c1-o2-image_png"));
+    assert!(!staged.contains(&big_png_b64));
+    assert!(pw.summary.contains("Notebook diff:"), "expected structural diff summary, got: {}", pw.summary);
+    assert!(pw.summary.contains("+1 cell") && pw.summary.contains("1 edited"), "unexpected summary: {}", pw.summary);
+
+    // Approving rehydrates ALL >128 KiB outputs losslessly to disk
+    notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": pid, "approve": true }))
+        .await
+        .unwrap();
+    let after_str = std::fs::read_to_string(root.join("ChartBook.ipynb")).unwrap();
+    assert!(!after_str.contains("__yiOutputRef"));
+    let after_val: Value = serde_json::from_str(&after_str).unwrap();
+    assert_eq!(after_val["cells"].as_array().unwrap().len(), 3);
+    assert_eq!(after_val["cells"][1]["outputs"][0]["text"], big_stderr);
+    assert_eq!(after_val["cells"][1]["outputs"][1]["traceback"], json!(big_tb));
+    assert_eq!(after_val["cells"][1]["outputs"][2]["data"]["image/png"], big_png_b64);
+
+    // 2. Minor #7: confirm-mode Markdown create/update enforces MAX_NOTE_BYTES before staging
+    let huge_md = "x".repeat(crate::vault::MAX_NOTE_BYTES + 128);
+    let too_big_create = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-nb-conf",
+            "tool": "notes_call",
+            "arguments": { "action": "create", "args": { "title": "Oversized", "body": huge_md } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(too_big_create["isError"], true);
+
+    // 3. Minor #11: renaming .ipynb rewrites [[wikilinks]] in Markdown notes
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Index",
+                "body": "See [[ChartBook]] and [[ChartBook.ipynb|My Chart]] and `[[ChartBook]]`.\n"
+            }),
+        )
+        .await
+        .unwrap();
+    let ren = notes
+        .engine
+        .command("notes.rename", json!({ "fromPath": "ChartBook.ipynb", "toPath": "ChartBook V2.ipynb" }))
+        .await
+        .unwrap();
+    assert_eq!(ren["updatedLinks"], 1);
+    let idx_note = notes.engine.command("notes.get", json!({ "path": "Index.md" })).await.unwrap();
+    assert_eq!(
+        idx_note["body"].as_str().unwrap(),
+        "See [[ChartBook V2]] and [[ChartBook V2.ipynb|My Chart]] and `[[ChartBook]]`.\n"
+    );
+
+    // 4. Minor #10: .ipynb secret scanner catches secrets in text/html outputs AND cell.metadata
+    notes.engine.command("notes.settings.set", json!({ "writePolicy": "direct" })).await.unwrap();
+    let html_secret = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-sec",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_notebook",
+                "args": {
+                    "title": "LeakyHtml",
+                    "cells": [{
+                        "cellType": "code",
+                        "source": "display()",
+                        "outputs": [{
+                            "output_type": "display_data",
+                            "metadata": {},
+                            "data": { "text/html": "<p>ghp_1234567890abcdefghijklmnop</p>" }
+                        }]
+                    }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(html_secret["isError"], true, "secret in text/html output must be rejected");
+
+    let meta_secret = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-sec",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_notebook",
+                "args": {
+                    "title": "LeakyMeta",
+                    "cells": [{
+                        "cellType": "code",
+                        "source": "pass",
+                        "metadata": { "token": "sk-ant-1234567890abcdefghij" }
+                    }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(meta_secret["isError"], true, "secret in cell.metadata must be rejected");
+}
+
+#[tokio::test]
+async fn html_artifact_lifecycle_indexing_mcp_and_plan_mode() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // 1. Direct user creation with docKind="html", indexing (<title>, outline, script-stripped search), rename, duplicate, delete & restore
+    let created = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "vaultId": "default",
+                "folder": "Demos",
+                "title": "Interactive Dashboard",
+                "docKind": "html",
+                "html": "<!doctype html><html><head><title>Metrics Hub</title><meta name=\"keywords\" content=\"viz, metrics\"><style>.hidden{display:none}</style></head><body><h1>Latency Dashboard</h1><h2>Region Breakdown</h2><p>Visible KPI prose</p><script>const secretVarName = 'ignoreInSearch';</script></body></html>"
+            }),
+        )
+        .await
+        .unwrap();
+    let path = created["note"]["meta"]["path"].as_str().unwrap().to_string();
+    assert_eq!(path, "Demos/Interactive Dashboard.html");
+    assert_eq!(created["note"]["meta"]["docKind"], "html");
+    assert_eq!(created["note"]["meta"]["title"], "Metrics Hub");
+    assert_eq!(created["note"]["outline"].as_array().unwrap().len(), 2);
+
+    // Search hits body text ("Visible KPI") and does NOT pollute with <script> tokens
+    let hit = notes
+        .engine
+        .command("notes.search", json!({ "vaultId": "default", "query": "Visible KPI" }))
+        .await
+        .unwrap();
+    assert!(hit["hits"].as_array().unwrap().iter().any(|h| h["meta"]["path"] == path));
+    let no_script_hit = notes
+        .engine
+        .command("notes.search", json!({ "vaultId": "default", "query": "ignoreInSearch" }))
+        .await
+        .unwrap();
+    assert!(no_script_hit["hits"].as_array().unwrap().is_empty());
+
+    // Rename preserves .html and forbids cross-extension rename to .md
+    let bad_ren = notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({ "vaultId": "default", "fromPath": path, "toPath": "Demos/Wrong.md" }),
+        )
+        .await;
+    assert!(bad_ren.is_err());
+    let ren = notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({ "vaultId": "default", "fromPath": path, "toPath": "Demos/Metrics Hub" }),
+        )
+        .await
+        .unwrap();
+    let new_path = ren["note"]["meta"]["path"].as_str().unwrap().to_string();
+    assert_eq!(new_path, "Demos/Metrics Hub.html");
+
+    // 2. MCP create_html AND create_artifact(format="html") in plan mode (ArtifactsOnly) + patch_text + update without YAML corruption
+    let plan_html = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-html",
+            "permissionMode": "plan",
+            "projectName": "demo-app",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": {
+                    "title": "System Topology",
+                    "format": "html",
+                    "artifactType": "prototype",
+                    "html": "<!doctype html><html><head></head><body><h1>Topology v1</h1></body></html>"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan_html["isError"], false, "plan_html failed: {plan_html}");
+    let art_resp: Value = serde_json::from_str(plan_html["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(art_resp["artifact"]["docKind"], "html");
+    assert_eq!(art_resp["artifact"]["artifactType"], "prototype");
+    let art_path = art_resp["artifact"]["path"].as_str().unwrap().to_string();
+    assert!(art_path.starts_with("AI Artifacts/demo-app/"));
+    assert!(art_path.ends_with(".html"));
+
+    // patch_text works on .html artifact in plan mode and never injects YAML frontmatter
+    let patched = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-plan-html",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_text",
+                "args": {
+                    "path": art_path,
+                    "oldText": "<h1>Topology v1</h1>",
+                    "newText": "<h1>Topology v2</h1>"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(patched["isError"], false, "patch_text failed: {patched}");
+    let got = notes
+        .engine
+        .command("notes.get", json!({ "vaultId": "default", "path": art_path }))
+        .await
+        .unwrap();
+    let raw_after = got["raw"].as_str().unwrap();
+    assert!(raw_after.contains("<h1>Topology v2</h1>"));
+    assert!(raw_after.contains("name=\"yi-artifact-type\" content=\"prototype\""));
+    assert!(!raw_after.starts_with("---"), "HTML artifact must never gain YAML frontmatter");
+
+    // 3. Confirm mode queues HTML pending create + approves cleanly with artifact session link
+    notes
+        .engine
+        .command(
+            "notes.settings.set",
+            json!({ "writePolicy": "confirm", "artifactWriteMode": "followPolicy" }),
+        )
+        .await
+        .unwrap();
+    let staged = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-confirm-html",
+            "projectName": "demo-app",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_html",
+                "args": {
+                    "title": "Release Report",
+                    "artifactType": "dashboard",
+                    "html": "<!doctype html><html><body><h1>Release Q4</h1></body></html>"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(staged["isError"], false);
+    let staged_json: Value = serde_json::from_str(staged["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(staged_json["status"], "pending_confirmation");
+    assert_eq!(staged_json["artifact"]["docKind"], "html");
+    let pid = staged_json["pendingId"].as_str().unwrap().to_string();
+
+    let approved = notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": pid, "approve": true }))
+        .await
+        .unwrap();
+    assert_eq!(approved["applied"], true);
+    assert_eq!(approved["result"]["note"]["meta"]["docKind"], "html");
+    assert_eq!(approved["result"]["note"]["meta"]["artifactType"], "dashboard");
+
+    // 4. Secret scanner blocks leaked credentials inside HTML artifacts
+    let secret_html = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-sec-html",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_html",
+                "args": {
+                    "title": "Leaky",
+                    "html": "<script>const k = 'ghp_1234567890abcdefghijklmnop';</script>"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(secret_html["isError"], true);
+}
+
+#[tokio::test]
+async fn inline_review_regression_security_html_notebook_and_wikilinks() {
+    use base64::Engine as _;
+
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let data_dir = tmp.path().join("app");
+    let notes = crate::start(&hub, &data_dir, "TestPC").unwrap();
+    let root = data_dir.join("notes");
+
+    // ri-0: notes_call(action="create") must reject html/cells/non-markdown docKind and never bypass secret check
+    let leak_via_html = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-rev-0",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create",
+                "args": {
+                    "title": "leak.html",
+                    "html": "<script>const k = 'ghp_1234567890abcdefghijklmnop';</script>"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(leak_via_html["isError"], true, "create must reject 'html' field");
+    assert!(!root.join("leak.html").exists());
+
+    let leak_via_doc_kind = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-rev-0",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create",
+                "args": {
+                    "title": "sneaky",
+                    "docKind": "notebook",
+                    "body": "ok"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(leak_via_doc_kind["isError"], true, "create must reject non-markdown docKind");
+
+    // ri-12: explicit docKind="markdown" or format="markdown" must NOT be hijacked by .html/.ipynb suffix
+    let explicit_md = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "demo.html",
+                "docKind": "markdown",
+                "body": "# Markdown titled demo.html\n"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_md["note"]["meta"]["docKind"], "markdown");
+    assert!(explicit_md["note"]["meta"]["path"].as_str().unwrap().ends_with(".md"));
+
+    let art_md = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-rev-12",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": {
+                    "title": "report.html",
+                    "format": "markdown",
+                    "body": "# Explicit Markdown\n"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(art_md["isError"], false);
+    let art_md_json: Value = serde_json::from_str(art_md["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(art_md_json["artifact"]["docKind"], "markdown");
+
+    // ri-1: repeated __yiOutputRef placeholders exceeding 20 MiB must abort early with notes.notebookTooLarge
+    let big_blob = "A".repeat(3 * 1024 * 1024);
+    let disk_nb = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [{
+            "id": "c0",
+            "cell_type": "code",
+            "execution_count": 1,
+            "metadata": {},
+            "source": ["x = 1\n"],
+            "outputs": [{
+                "output_type": "display_data",
+                "metadata": {},
+                "data": { "image/png": big_blob }
+            }]
+        }]
+    });
+    let disk_nb_str = serde_json::to_string(&disk_nb).unwrap();
+    let (skinny_nb_str, detached_cnt) =
+        crate::notebook::detach_large_outputs(&disk_nb_str, 128 * 1024).unwrap();
+    assert_eq!(detached_cnt, 1);
+    let skinny_val: Value = serde_json::from_str(&skinny_nb_str).unwrap();
+    let ref_obj = skinny_val["cells"][0]["outputs"][0]["data"]["image/png"].clone();
+    let mut bomb_cells = Vec::new();
+    for i in 0..8 {
+        bomb_cells.push(json!({
+            "id": format!("c{i}"),
+            "cell_type": "code",
+            "execution_count": i + 1,
+            "metadata": {},
+            "source": ["x\n"],
+            "outputs": [{
+                "output_type": "display_data",
+                "metadata": {},
+                "data": { "image/png": ref_obj.clone() }
+            }]
+        }));
+    }
+    let bomb_str = serde_json::to_string(&json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": bomb_cells
+    }))
+    .unwrap();
+    let bomb_err =
+        crate::notebook::rehydrate_outputs_from_disk(&bomb_str, Some(&disk_nb_str)).unwrap_err();
+    assert_eq!(
+        bomb_err.downcast_ref::<yi_proto::AppError>().unwrap().key(),
+        Some("notes.notebookTooLarge")
+    );
+
+    // ri-14: notebook secret check covers SVG, Plotly/Vega JSON, JS outputs, and cell.attachments
+    let sec_nb = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "id": "m0",
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": ["hello"],
+                "attachments": {
+                    "leak.svg": { "image/svg+xml": "<svg>ghp_111111111122222222223333333333444444</svg>" }
+                }
+            },
+            {
+                "id": "c1",
+                "cell_type": "code",
+                "execution_count": 1,
+                "metadata": {},
+                "source": ["plot()"],
+                "outputs": [
+                    {
+                        "output_type": "display_data",
+                        "metadata": {},
+                        "data": {
+                            "application/vnd.plotly.v1+json": { "layout": { "title": "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890" } },
+                            "image/png": base64::engine::general_purpose::STANDARD.encode(b"not-scanned-raster")
+                        }
+                    }
+                ]
+            }
+        ]
+    });
+    let scan_text = crate::notebook::collect_text_for_secret_check(&sec_nb);
+    assert!(scan_text.contains("ghp_111111111122222222223333333333444444"));
+    assert!(scan_text.contains("sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"));
+
+    // ri-36: update_cell ignores outputs on non-code cells and strips attachments when converting to code
+    let md_nb = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [{
+            "id": "m0",
+            "cell_type": "markdown",
+            "metadata": {},
+            "source": ["# Hi"],
+            "attachments": { "a.png": { "image/png": "AAAA" } }
+        }]
+    });
+    let after_md_upd = crate::notebook::apply_notebook_cell_ops(
+        &serde_json::to_string(&md_nb).unwrap(),
+        &json!({
+            "op": "update_cell",
+            "cellIndex": 0,
+            "source": "# Still MD",
+            "outputs": [{ "output_type": "stream", "name": "stdout", "text": "bad" }],
+            "execution_count": 5
+        }),
+    )
+    .unwrap();
+    let after_md_val: Value = serde_json::from_str(&after_md_upd).unwrap();
+    assert!(after_md_val["cells"][0].get("outputs").is_none());
+    assert!(after_md_val["cells"][0].get("execution_count").is_none());
+
+    let after_to_code = crate::notebook::apply_notebook_cell_ops(
+        &after_md_upd,
+        &json!({ "op": "update_cell", "cellIndex": 0, "cellType": "code" }),
+    )
+    .unwrap();
+    let after_code_val: Value = serde_json::from_str(&after_to_code).unwrap();
+    assert!(after_code_val["cells"][0].get("attachments").is_none());
+
+    // ri-15 + ri-16 + ri-36: HTML self-closing <svg />, outline line numbers, safe meta injection, and trash folder
+    let html_with_svg = "<!doctype html>\n<html>\n<head>\n<style>\nbody {\n  color: red;\n}\n</style>\n</head>\n<body>\n<svg class=\"icon\" />\n<h1>Exact Line Twelve</h1>\n</body>\n</html>\n";
+    let indexed_html = crate::html::index_html_from_raw_with_times(
+        "default",
+        ".trash/Reports/Demo.html",
+        html_with_svg,
+        html_with_svg.len() as u64,
+        1,
+        1,
+        true,
+    );
+    assert_eq!(indexed_html.meta.folder, "Reports", "trashed HTML folder must strip .trash/ prefix");
+    assert_eq!(indexed_html.outline.len(), 1, "self-closing <svg /> must not truncate following headings");
+    assert_eq!(indexed_html.outline[0].text, "Exact Line Twelve");
+    assert_eq!(indexed_html.outline[0].line, 12, "outline line number must remain exact after multi-line <style>");
+
+    let script_frag = "<div>App</div>\n<script>const tpl = \"<html><head></head></html>\";</script>";
+    let injected_frag = crate::html::inject_artifact_meta(script_frag, "App", Some("widget"));
+    assert!(
+        injected_frag.contains("const tpl = \"<html><head></head></html>\";"),
+        "inject_artifact_meta must never inject inside <script> string literals"
+    );
+    let comment_doc = "<!-- <head> fake -->\n<!doctype html>\n<html data-x=\">\">\n<head data-y=\"a>b\">\n</head>\n<body>Hi</body>\n</html>";
+    let injected_comment = crate::html::inject_artifact_meta(comment_doc, "Real", Some("dashboard"));
+    assert!(injected_comment.starts_with("<!-- <head> fake -->\n<!doctype html>\n<html data-x=\">\">\n<head data-y=\"a>b\">\n  <meta name=\"yi-artifact\""));
+
+    // ri-17: rewrite_wikilinks respects explicit extensions and vault resolves .htm
+    let md_links = "See [[Report]] and [[Report.ipynb]] and [[Report.md]] and [[Dash.html]].\n";
+    let rewritten_md = crate::markdown::rewrite_wikilinks(md_links, "Report.md", "Summary.md").unwrap();
+    assert!(rewritten_md.contains("[[Summary]]"));
+    assert!(rewritten_md.contains("[[Summary.md]]"));
+    assert!(rewritten_md.contains("[[Report.ipynb]]"), "renaming .md must NOT rewrite explicit .ipynb link");
+    assert!(rewritten_md.contains("[[Dash.html]]"));
+
+    let rewritten_html = crate::markdown::rewrite_wikilinks(md_links, "Dash.html", "Overview.html").unwrap();
+    assert!(rewritten_html.contains("[[Overview.html]]"), "renaming .html must preserve explicit .html extension");
+
+    std::fs::write(root.join("LegacyPage.htm"), "<!doctype html><html><body><h1>Legacy</h1></body></html>").unwrap();
+    let idx = crate::vault::VaultIndex::scan(&crate::types::VaultConfig {
+        id: "default".into(),
+        name: "Default".into(),
+        root_path: root.display().to_string(),
+        attachment_folder: "assets".into(),
+        daily_folder: "Daily".into(),
+        daily_format: "%Y-%m-%d".into(),
+        is_default: true,
+        is_obsidian: false,
+        available: true,
+        created_at: 0,
+    })
+    .unwrap();
+    assert_eq!(idx.resolve_wikilink("LegacyPage").as_deref(), Some("LegacyPage.htm"));
+}

@@ -1,5 +1,17 @@
 import { Lexer, type MarkedExtension, type Token, type TokenizerAndRendererExtension, type Tokens } from 'marked';
+import {
+  NOTE_URL_EXCLUDED_CHARS,
+  noteTitleFromPath,
+  parseNoteHref,
+  trimNoteUrlCandidate,
+  type ParsedNoteHref,
+} from './chatNoteParse.ts';
 import { findInlineSingleDollarEnd } from './mathMarkdown.ts';
+
+interface NoteBareLinkToken extends Tokens.Generic {
+  type: 'noteBareLink';
+  note: ParsedNoteHref;
+}
 
 interface NoteHighlightToken extends Tokens.Generic {
   type: 'noteHighlight';
@@ -168,6 +180,9 @@ export const CHAT_URI_SAFE_DATA_ATTR: readonly string[] = [
   'data-math',
   'data-index',
   'data-wikilink',
+  'data-note-vault',
+  'data-note-path',
+  'data-note-anchor',
 ];
 
 /** Explicit DOMPurify attribute allowlist for chat/review/note Markdown output and its hydration placeholders. */
@@ -367,5 +382,98 @@ export function createNoteReadExtensions(): MarkedExtension {
 
   return {
     extensions: [noteHighlight, noteEmbed, noteWikilink],
+  };
+}
+
+/** Default human-readable label for a `yi-note://` chip when no explicit link text is given. */
+export function noteDefaultLabel(note: ParsedNoteHref): string {
+  const stem = noteTitleFromPath(note.path);
+  return note.anchor ? `${stem} #${note.anchor}` : stem;
+}
+
+/** Render an href-less interactive `<a class="md-note">` chip safe for DOMPurify and `guardLink`. */
+export function renderNoteLinkHtml(note: ParsedNoteHref, labelHtml: string, title?: string | null): string {
+  const where = note.anchor ? `${note.path}#${note.anchor}` : note.path;
+  const anchorAttr = note.anchor ? ` data-note-anchor="${escHtml(note.anchor)}"` : '';
+  return `<a class="md-note" role="link" tabindex="0" data-note-vault="${escHtml(note.vaultId)}" data-note-path="${escHtml(note.path)}"${anchorAttr} title="${escHtml(title || where)}"><span class="md-note-icon"></span><span class="md-note-label">${labelHtml}</span></a>`;
+}
+
+/** Extract unescaped inline code text from a marked `Codespan` token without double-escaping HTML entities. */
+export function extractCodespanRawText(token: Pick<Tokens.Codespan, 'raw' | 'text'>): string {
+  const raw = token.raw;
+  if (typeof raw === 'string' && raw.startsWith('`')) {
+    let ticks = 0;
+    while (ticks < raw.length && raw[ticks] === '`') ticks++;
+    if (ticks > 0 && raw.length >= ticks * 2 && raw.endsWith('`'.repeat(ticks))) {
+      let inner = raw.slice(ticks, raw.length - ticks).replace(/\r\n?|\n/g, ' ');
+      if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && /[^ ]/.test(inner)) {
+        inner = inner.slice(1, -1);
+      }
+      return inner;
+    }
+  }
+  return token.text;
+}
+
+const BARE_NOTE_START_RE = /yi-note:\/\//gi;
+const BARE_NOTE_TOKEN_RE = new RegExp(`^yi-note:\\/\\/[^${NOTE_URL_EXCLUDED_CHARS}]+`, 'i');
+
+function markCodespansInLink(tokens: Token[] | undefined): void {
+  if (!tokens) return;
+  for (const tok of tokens) {
+    if (tok.type === 'codespan') {
+      (tok as Tokens.Codespan & { inLink?: boolean }).inLink = true;
+    } else if ('tokens' in tok && Array.isArray(tok.tokens)) {
+      markCodespansInLink(tok.tokens);
+    }
+  }
+}
+
+/**
+ * Marked inline extension converting bare `yi-note://...` URLs in prose (outside code spans and links)
+ * into `<a class="md-note">` chips, and tagging codespans inside links so `renderer.codespan` never nests `<a>`.
+ */
+export function createNoteBareLinkExtension(): MarkedExtension {
+  const noteBareLink: TokenizerAndRendererExtension = {
+    name: 'noteBareLink',
+    level: 'inline',
+    start(src: string) {
+      BARE_NOTE_START_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = BARE_NOTE_START_RE.exec(src)) !== null) {
+        if (m.index > 0 && /[a-zA-Z0-9_-]/.test(src[m.index - 1])) continue;
+        return m.index;
+      }
+      return undefined;
+    },
+    tokenizer(src: string, tokens: Token[]) {
+      if (this.lexer.state?.inLink) return undefined;
+      const last = tokens.length ? tokens[tokens.length - 1] : undefined;
+      if (last?.raw && /[a-zA-Z0-9_-]$/.test(last.raw)) return undefined;
+      const m = BARE_NOTE_TOKEN_RE.exec(src);
+      if (!m) return undefined;
+      const rawUrl = trimNoteUrlCandidate(m[0]);
+      if (!rawUrl) return undefined;
+      const note = parseNoteHref(rawUrl);
+      if (!note) return undefined;
+      return {
+        type: 'noteBareLink',
+        raw: rawUrl,
+        note,
+      } as NoteBareLinkToken;
+    },
+    renderer(token) {
+      const t = token as NoteBareLinkToken;
+      return renderNoteLinkHtml(t.note, escHtml(noteDefaultLabel(t.note)));
+    },
+  };
+
+  return {
+    extensions: [noteBareLink],
+    walkTokens(token: Token) {
+      if (token.type === 'link') {
+        markCodespansInLink((token as Tokens.Link).tokens);
+      }
+    },
   };
 }

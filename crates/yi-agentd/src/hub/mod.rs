@@ -293,6 +293,8 @@ struct ProcessRt {
     term_size: Option<(u16, u16)>,
     /// The appended system prompt changed: ACP tools get it again with the next launch's first prompt
     prompt_dirty: bool,
+    /// A new Client MCP server with instructions was attached on a resumed session: force re-sending client MCP notice on next launch
+    client_mcp_notice_dirty: bool,
     /// Permission mode changed but needs a process restart to apply (Claude switching to allow-all); restart once this turn ends
     restart_pending: bool,
 }
@@ -311,6 +313,7 @@ impl ProcessRt {
             runs: vec![],
             term_size: None,
             prompt_dirty: false,
+            client_mcp_notice_dirty: false,
             restart_pending: false,
         }
     }
@@ -355,6 +358,7 @@ impl ProcessRt {
             runs: _,
             term_size: _,
             prompt_dirty: _,
+            client_mcp_notice_dirty: _,
             restart_pending,
         } = self;
         *restart_pending = false;
@@ -1678,7 +1682,9 @@ impl Hub {
     pub fn set_client_mcp(&self, id: &str, list: Vec<ClientMcp>) -> Result<SessionInfo> {
         let settings = self.settings.read().unwrap().clone();
         crate::clientmcp::validate(&list, &settings)?;
-        self.update_launch(id, |info| {
+        let rt = self.get(id)?;
+        let mut mark_notice_dirty = false;
+        let info = self.update_launch(id, |info| {
             let supports_mcp = self
                 .agents
                 .resolve_session(info, &settings)
@@ -1686,10 +1692,29 @@ impl Hub {
             if !list.is_empty() && (info.mode != SessionMode::Structured || !supports_mcp) {
                 return Err(AppError::unsupported("clientMcp.chatModeOnly", "Client MCP can only be used in AI chat mode").into());
             }
-            let changed = info.client_mcp != list;
+            let relaunch = client_mcp_fingerprint_keys(&info.client_mcp)
+                != client_mcp_fingerprint_keys(&list);
+            if relaunch {
+                let prev_with_instructions: HashSet<&str> = info
+                    .client_mcp
+                    .iter()
+                    .filter(|m| m.instructions.as_deref().is_some_and(|s| !s.trim().is_empty()))
+                    .map(|m| m.name.as_str())
+                    .collect();
+                mark_notice_dirty = list.iter().any(|m| {
+                    m.instructions
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        && !prev_with_instructions.contains(m.name.as_str())
+                });
+            }
             info.client_mcp = list;
-            Ok(changed)
-        })
+            Ok(relaunch)
+        })?;
+        if mark_notice_dirty {
+            rt.proc.lock().unwrap().client_mcp_notice_dirty = true;
+        }
+        Ok(info)
     }
 
     pub fn set_system_prompt(&self, id: &str, prompt: Option<String>) -> Result<SessionInfo> {
@@ -2782,6 +2807,21 @@ impl Hub {
         // A new tool session has not seen the prompt yet; `launch` also sets this after the prompt changed
         let system_notice = system_prompt.is_some() && resume.is_none();
         let memory_notice = memory_prompt.is_some() && resume.is_none();
+        let allow_client_mcp_instructions =
+            is_structured_ai && supports_mcp && allows_client_mcp_instructions(info);
+        let client_mcp_instructions = allow_client_mcp_instructions
+            .then(|| {
+                let parts: Vec<&str> = info
+                    .client_mcp
+                    .iter()
+                    .filter_map(|m| m.instructions.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (!parts.is_empty()).then(|| parts.join("\n\n"))
+            })
+            .flatten();
+        let client_mcp_notice = client_mcp_instructions.is_some() && resume.is_none();
         let account_handoff = if info.mode == SessionMode::Structured
             && resume.is_some()
             && !fork_session
@@ -2835,6 +2875,8 @@ impl Hub {
             system_prompt,
             memory_prompt,
             memory_notice,
+            client_mcp_instructions,
+            client_mcp_notice,
             cols,
             rows,
             // tmux keeps AI terminal sessions and standalone shells alive across daemon restarts. Bottom-panel shells
@@ -2910,6 +2952,9 @@ impl Hub {
             }
             if std::mem::take(&mut proc.prompt_dirty) {
                 spec.system_notice = spec.system_prompt.is_some();
+            }
+            if std::mem::take(&mut proc.client_mcp_notice_dirty) {
+                spec.client_mcp_notice = spec.client_mcp_instructions.is_some();
             }
             proc.generation += 1;
             let gen = proc.generation;
@@ -6320,6 +6365,38 @@ fn mcp_fingerprint(servers: &[yi_proto::McpServerConfig], desktop: bool) -> Stri
     format!("{}{}", crate::mcp::fingerprint(servers), if desktop { "+desktop" } else { "" })
 }
 
+/// Whether `info` is a top-level structured AI chat session allowed to receive
+/// Client MCP capability instructions (via both `StartSpec` and MCP `initialize`).
+pub(crate) fn allows_client_mcp_instructions(info: &SessionInfo) -> bool {
+    info.mode == SessionMode::Structured
+        && info.tool.has_process()
+        && info.tool != ToolKind::Shell
+        && info.review.is_none()
+        && !info.side_chat
+        && info.bot.is_none()
+        && info.collab.is_none()
+}
+
+/// Fingerprint key for Client MCP entries: only server name, client id, and sorted tool names affect
+/// whether a live session needs a process restart; `instructions`, `offline` text, and tool descriptions/schemas
+/// are intentionally excluded so settings or copy updates never restart running sessions or break KV cache.
+fn client_mcp_fingerprint_keys(list: &[ClientMcp]) -> Vec<(&str, &str, Vec<&str>)> {
+    let mut keys: Vec<(&str, &str, Vec<&str>)> = list
+        .iter()
+        .map(|m| {
+            let mut tools: Vec<&str> = m
+                .tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .collect();
+            tools.sort_unstable();
+            (m.name.as_str(), m.client_id.as_str(), tools)
+        })
+        .collect();
+    keys.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    keys
+}
+
 /// What a chat-mode process was started with: host MCP servers, computer use, bot role and the appended
 /// system prompt. When it no longer matches, the next message of an idle session restarts the process
 fn launch_fingerprint(settings: &DaemonSettings, info: &SessionInfo, desktop: bool) -> String {
@@ -6333,7 +6410,8 @@ fn launch_fingerprint(settings: &DaemonSettings, info: &SessionInfo, desktop: bo
     if bot_role.is_none() && info.client_mcp.is_empty() && info.append_system_prompt.is_none() {
         return base;
     }
-    let extra = serde_json::to_vec(&(bot_role, &info.client_mcp, &info.append_system_prompt)).unwrap_or_default();
+    let client_mcp_keys = client_mcp_fingerprint_keys(&info.client_mcp);
+    let extra = serde_json::to_vec(&(bot_role, &client_mcp_keys, &info.append_system_prompt)).unwrap_or_default();
     format!("{base}+{:x}", md5::compute(extra))
 }
 

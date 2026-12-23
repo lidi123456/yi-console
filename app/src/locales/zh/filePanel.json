@@ -644,5 +644,7 @@
   "worktreeTotalUsage": "总占用空间",
   "worktreesSection": "Worktrees ({{count}})",
   "wtPrunableTag": "已失效",
-  "wtSyncedShort": "已同步"
+  "wtSyncedShort": "已同步",
+  "notebookModeLabel": "Notebook",
+  "openNoteInWorkspace": "在笔记中打开"
 }

@@ -4,8 +4,8 @@
 //! on stdin. Tool names are normalized inside this adapter before emitting `EventBody::ToolCall`.
 
 use crate::adapters::{
-    acp_memory_notice, acp_system_notice, is_usage_limit_text, limit_hit, summarize_input,
-    AdapterCmd, JsonProc, Prompt, StartSpec,
+    acp_client_mcp_notice, acp_memory_notice, acp_system_notice, is_usage_limit_text, limit_hit,
+    summarize_input, AdapterCmd, JsonProc, Prompt, StartSpec,
 };
 use crate::hub::Emitter;
 use serde_json::{json, Value};
@@ -557,6 +557,9 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
     if let Some(m) = acp_memory_notice(&spec) {
         pending_notices.push(m);
     }
+    if let Some(c) = acp_client_mcp_notice(&spec) {
+        pending_notices.push(c);
+    }
     if let Some(s) = acp_system_notice(&spec) {
         pending_notices.push(s);
     }
@@ -867,6 +870,8 @@ mod tests {
             system_notice: false,
             memory_prompt: None,
             memory_notice: false,
+            client_mcp_instructions: None,
+            client_mcp_notice: false,
             cols: 80,
             rows: 24,
             tmux: None,

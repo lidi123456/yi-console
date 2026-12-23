@@ -359,6 +359,8 @@ const IO_BULK_METHODS: &[&str] = &[
     "history.read",
     "history.list",
     "fs.read",
+    "fs.readNotebook",
+    "fs.readNotebookOutput",
     "fs.grep",
     "nav.references",
     "git.changes",
@@ -392,6 +394,8 @@ fn is_v2_raw_passthrough_method(method: &str) -> bool {
             | "history.list"
             | "history.read"
             | "fs.read"
+            | "fs.readNotebook"
+            | "fs.readNotebookOutput"
             | "fs.list"
             | "fs.grep"
             | "fs.search"
@@ -5121,6 +5125,24 @@ impl ClientHub {
         let resolved = self.previews.resolve(url_path)?;
 
         match resolved {
+            ResolvedTarget::NotebookShell {
+                kind,
+                allow_external,
+            } => {
+                let html = crate::preview::render_notebook_shell(kind, allow_external);
+                let total = html.len() as u64;
+                let csp = Some(sandbox_header_csp(allow_external, false).to_string());
+                Ok(PreviewResponse {
+                    status: 200,
+                    content_type: "text/html; charset=utf-8".into(),
+                    content_length: total,
+                    body: if head_only { Vec::new() } else { html },
+                    accept_ranges: false,
+                    content_range: None,
+                    csp,
+                })
+            }
+
             ResolvedTarget::Inline {
                 html,
                 content_type,

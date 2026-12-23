@@ -21,6 +21,9 @@ import { Icon } from '../Icon';
 import { openImage } from '../Lightbox';
 import { MOD } from '../Palette';
 import { NoteEditor, type NoteEditorHandle, type NoteEditorMode, type NoteSelectionContext } from './NoteEditor';
+import { NotebookView, type NotebookViewHandle, type NotebookViewMode } from '../notebook/NotebookView';
+import { parseNotebook } from '../notebook/nbModel';
+import { HtmlArtifactView, type HtmlArtifactMode } from './HtmlArtifactView';
 import { NoteFindBar, type NoteFindBarHandle } from './NoteFindBar';
 import { NoteFloatingToc } from './NoteFloatingToc';
 import { PropertiesPanel } from './PropertiesPanel';
@@ -62,12 +65,18 @@ export interface NoteDocumentPaneProps {
   vaultId: string;
   vaultName: string;
   notePath: string | null;
+  anchor?: string | null;
+  anchorSeq?: number;
   draft?: NoteDraft | null;
   savingDraft?: boolean;
   onUpdateDraft?: (draftId: string, updater: (cur: NoteDraft) => NoteDraft) => void;
   onSaveDraft?: (draftId: string) => void;
   version: number;
   editorMode: NoteEditorMode;
+  htmlMode?: HtmlArtifactMode;
+  onHtmlModeChange?: (mode: HtmlArtifactMode) => void;
+  notebookMode?: NotebookViewMode;
+  onNotebookModeChange?: (mode: NotebookViewMode) => void;
   wideCanvas: boolean;
   narrow: boolean;
   showListToggle?: boolean;
@@ -115,12 +124,18 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     vaultId,
     vaultName,
     notePath,
+    anchor = null,
+    anchorSeq = 0,
     draft = null,
     savingDraft = false,
     onUpdateDraft,
     onSaveDraft,
     version,
     editorMode,
+    htmlMode,
+    onHtmlModeChange,
+    notebookMode,
+    onNotebookModeChange,
     wideCanvas,
     narrow,
     showListToggle = false,
@@ -164,12 +179,16 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   const [detail, setDetail] = useState<NoteDetail | null>(null);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'conflict'>('idle');
   const [titleDraft, setTitleDraft] = useState('');
+  const [editingCrumbTitle, setEditingCrumbTitle] = useState(false);
+  const crumbInputRef = useRef<HTMLInputElement>(null);
   const [historyState, setHistoryState] = useState<{ canUndo: boolean; canRedo: boolean }>({
     canUndo: false,
     canRedo: false,
   });
   const [whiteboardTrigger, setWhiteboardTrigger] = useState(0);
   const [jumpLine, setJumpLine] = useState<{ line: number; seq: number } | null>(null);
+  const [nbJump, setNbJump] = useState<{ cellIndex: number; seq: number } | null>(null);
+  const lastAppliedAnchorRef = useRef<string>('');
   const [findOpen, setFindOpen] = useState(false);
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
   const [findQuery, setFindQuery] = useState<NoteFindQuery>({
@@ -184,6 +203,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   const docScrollRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLTextAreaElement>(null);
   const editorRef = useRef<NoteEditorHandle>(null);
+  const notebookRef = useRef<NotebookViewHandle>(null);
   const findBarRef = useRef<NoteFindBarHandle>(null);
 
   const isDraft = Boolean(draft && notePath && draft.id === notePath);
@@ -415,6 +435,18 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     if (focusTitleSignal.seq === lastFocusSeqRef.current) return;
     if (focusTitleSignal.path !== activeDetail.meta.path) return;
     lastFocusSeqRef.current = focusTitleSignal.seq;
+    const isIdeDoc =
+      activeDetail.meta.docKind === 'notebook' ||
+      activeDetail.meta.docKind === 'html' ||
+      /\.(?:ipynb|html?)$/i.test(activeDetail.meta.path);
+    if (isIdeDoc) {
+      setEditingCrumbTitle(true);
+      window.requestAnimationFrame(() => {
+        crumbInputRef.current?.focus();
+        crumbInputRef.current?.select();
+      });
+      return;
+    }
     window.requestAnimationFrame(() => {
       const el = titleRef.current;
       if (el) {
@@ -439,7 +471,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   }, [paneId, src, activeDetail?.meta.vaultId, activeDetail?.meta.path]);
 
   const openNoteFind = useCallback((expandReplace = false) => {
-    if (!detailRef.current) return;
+    const det = detailRef.current;
+    if (!det) return;
+    if (det.meta.docKind === 'notebook' || det.meta.path.toLowerCase().endsWith('.ipynb')) {
+      if (!expandReplace) notebookRef.current?.openFind();
+      return;
+    }
     const seed = editorRef.current?.getSelectedFindSeed() ?? '';
     const canReplace = editorModeRef.current !== 'read';
     const wantReplace = expandReplace && canReplace;
@@ -459,12 +496,40 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   }, []);
 
   const closeNoteFind = useCallback(() => {
+    const det = detailRef.current;
+    if (det && (det.meta.docKind === 'notebook' || det.meta.path.toLowerCase().endsWith('.ipynb'))) {
+      notebookRef.current?.closeFind();
+      return;
+    }
     setFindOpen(false);
     setFindReplaceOpen(false);
     editorRef.current?.setFindQuery(null, { jump: false });
     setFindState(EMPTY_FIND_STATE);
     editorRef.current?.focusEditor();
   }, []);
+
+  const handleNotebookLoadOutput = useCallback(
+    async (ref: { id: string; sha256?: string }) => {
+      const cur = detailRef.current;
+      if (!cur) return null;
+      return notesCall<{ value: unknown; mime: string }>(
+        'notes.notebookOutput',
+        {
+          vaultId: cur.meta.vaultId,
+          path: cur.meta.path,
+          refId: ref.id,
+          expectedEtag: cur.meta.etag,
+          expectedSha256: ref.sha256,
+        },
+        src,
+      );
+    },
+    [src],
+  );
+
+  const handleNotebookSave = useCallback(() => {
+    void flushPendingSaveAsync();
+  }, [flushPendingSaveAsync]);
 
   useEffect(() => {
     if (!findOpen || !activeDetail) return;
@@ -493,12 +558,33 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       openFind: openNoteFind,
       closeFind: closeNoteFind,
       jumpToLine(line: number) {
-        setJumpLine({ line, seq: Date.now() });
+        const det = detailRef.current;
+        const isNb = Boolean(det && (det.meta.docKind === 'notebook' || det.meta.path.toLowerCase().endsWith('.ipynb')));
+        if (isNb) {
+          setNbJump({ cellIndex: Math.max(0, line - 1), seq: Date.now() });
+        } else {
+          setJumpLine({ line, seq: Date.now() });
+        }
       },
       triggerWhiteboard() {
         setWhiteboardTrigger((n) => n + 1);
       },
       focusTitle() {
+        const det = detailRef.current;
+        const isIdeDoc = Boolean(
+          det &&
+            (det.meta.docKind === 'notebook' ||
+              det.meta.docKind === 'html' ||
+              /\.(?:ipynb|html?)$/i.test(det.meta.path)),
+        );
+        if (isIdeDoc) {
+          setEditingCrumbTitle(true);
+          window.requestAnimationFrame(() => {
+            crumbInputRef.current?.focus();
+            crumbInputRef.current?.select();
+          });
+          return;
+        }
         const el = titleRef.current;
         if (el) {
           el.focus();
@@ -533,7 +619,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
           ? curDraft.etag
           : curDetail.meta.etag;
       draftRawRef.current = { src, vaultId: vid, path, raw: nextRaw, etag };
-      setDetail((prev) => (prev && prev.meta.path === path ? { ...prev, raw: nextRaw, body: splitFrontmatter(nextRaw).body } : prev));
+      const isNb = curDetail.meta.docKind === 'notebook' || path.toLowerCase().endsWith('.ipynb');
+      setDetail((prev) =>
+        prev && prev.meta.path === path
+          ? { ...prev, raw: nextRaw, body: isNb ? '' : splitFrontmatter(nextRaw).body }
+          : prev,
+      );
       setSaveState('saving');
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = window.setTimeout(() => {
@@ -643,7 +734,9 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     const oldTitle = curDetail.meta.title;
     const startKey = `${src}::${curVault}::${curPath}`;
     try {
-      if (typeof curDetail.properties.title === 'string') {
+      const curIsHtml =
+        curDetail.meta.docKind === 'html' || /\.html?$/i.test(curPath);
+      if (!curIsHtml && typeof curDetail.properties.title === 'string') {
         await handlePatchProperties({ title: clean });
         return;
       }
@@ -652,7 +745,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
         setTitleDraft(oldTitle);
         return;
       }
-      const toPath = curDetail.meta.folder ? `${curDetail.meta.folder}/${safeStem}.md` : `${safeStem}.md`;
+      const ext = curPath.toLowerCase().endsWith('.ipynb')
+        ? '.ipynb'
+        : curIsHtml
+          ? '.html'
+          : '.md';
+      const toPath = curDetail.meta.folder ? `${curDetail.meta.folder}/${safeStem}${ext}` : `${safeStem}${ext}`;
       if (toPath === curPath) {
         setTitleDraft(oldTitle);
         return;
@@ -703,10 +801,67 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
   };
 
+  const isNotebook = Boolean(
+    !isDraft && activeDetail && (activeDetail.meta.docKind === 'notebook' || activeDetail.meta.path.toLowerCase().endsWith('.ipynb')),
+  );
+  const isHtml = Boolean(
+    !isDraft && !isNotebook && activeDetail && (activeDetail.meta.docKind === 'html' || /\.html?$/i.test(activeDetail.meta.path)),
+  );
+
+  // Apply deep-link anchors (heading text, L<N>, cell-N, or cell ID) once per target/seq
+  useEffect(() => {
+    const cleanAnchor = anchor?.trim().replace(/^#/, '').trim();
+    if (!cleanAnchor || !activeDetail || isDraft) return;
+    if (activeDetail.meta.vaultId !== vaultId || activeDetail.meta.path !== notePath) return;
+    const key = `${activeDetail.meta.vaultId}::${activeDetail.meta.path}::${anchorSeq}::${cleanAnchor}`;
+    if (lastAppliedAnchorRef.current === key) return;
+    lastAppliedAnchorRef.current = key;
+    if (isNotebook) {
+      const parsed = parseNotebook(activeDetail.raw);
+      if (!parsed.doc) return;
+      const cells = parsed.doc.cells;
+      let cellIndex = cells.findIndex((c) => c.id === cleanAnchor);
+      if (cellIndex < 0) {
+        const cm = /^cell-(\d+)$/i.exec(cleanAnchor);
+        if (cm) cellIndex = Number(cm[1]);
+      }
+      if (cellIndex < 0) {
+        const lm = /^(?:L|line-)(\d+)$/i.exec(cleanAnchor);
+        if (lm) cellIndex = Math.max(0, Number(lm[1]) - 1);
+      }
+      if (cellIndex < 0) {
+        const needle = cleanAnchor.toLowerCase().replace(/\s+/g, ' ');
+        cellIndex = cells.findIndex(
+          (c) =>
+            c.cell_type === 'markdown' &&
+            c.source
+              .split('\n')
+              .some((ln) => ln.replace(/^#{1,6}\s+/, '').trim().toLowerCase().replace(/\s+/g, ' ') === needle),
+        );
+      }
+      if (cellIndex >= 0 && cellIndex < cells.length) {
+        setNbJump({ cellIndex, seq: Date.now() });
+      }
+      return;
+    }
+    const lm = /^(?:L|line-)(\d+)$/i.exec(cleanAnchor);
+    if (lm) {
+      setJumpLine({ line: Math.max(1, Number(lm[1])), seq: Date.now() });
+      return;
+    }
+    const needle = cleanAnchor.toLowerCase().replace(/\s+/g, ' ');
+    const hit = activeDetail.outline.find(
+      (h) => h.text.trim().toLowerCase().replace(/\s+/g, ' ') === needle,
+    );
+    if (hit) {
+      setJumpLine({ line: hit.line, seq: Date.now() });
+    }
+  }, [anchor, anchorSeq, activeDetail, isDraft, isNotebook]);
+
   const activeDiffSummary = useMemo(() => {
-    if (!activeDetail || !pendingWrite || !pendingProposedRaw) return null;
+    if (!activeDetail || !pendingWrite || !pendingProposedRaw || isNotebook || isHtml) return null;
     return computeNoteDiff(activeDetail.raw, pendingProposedRaw);
-  }, [activeDetail, pendingWrite, pendingProposedRaw]);
+  }, [activeDetail, pendingWrite, pendingProposedRaw, isNotebook]);
 
   const assetRev = useNotesState((s) => s.assetRev);
   const isBoardPending = Boolean(
@@ -747,7 +902,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
 
   return (
     <div
-      className={`note-doc-pane${isSplit ? ' is-split' : ''}${isSplit && isActivePane ? ' is-pane-active' : ''}`}
+      className={`note-doc-pane${isSplit ? ' is-split' : ''}${isSplit && isActivePane ? ' is-pane-active' : ''}${isNotebook || isHtml ? ' is-ide-doc' : ''}`}
       data-pane={paneId}
       onMouseDown={onFocusPane}
     >
@@ -863,16 +1018,53 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 );
               })}
               {(!isSplit || folderParts.length > 0) && <span className="ne-crumb-sep hide-mobile">/</span>}
-              <button
-                type="button"
-                className="ne-crumb-btn ne-crumb-cur truncate hide-mobile"
-                onClick={() => {
-                  titleRef.current?.focus();
-                  titleRef.current?.select();
-                }}
-              >
-                {displayCrumbTitle}
-              </button>
+              {(isNotebook || isHtml) && editingCrumbTitle ? (
+                <input
+                  ref={crumbInputRef}
+                  type="text"
+                  className="ne-crumb-input"
+                  value={titleDraft}
+                  placeholder={t('titlePlaceholder')}
+                  aria-label={t('titlePlaceholder')}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={() => {
+                    setEditingCrumbTitle(false);
+                    void commitInlineTitle();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      setEditingCrumbTitle(false);
+                      void commitInlineTitle();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setTitleDraft(activeDetail.meta.title);
+                      setEditingCrumbTitle(false);
+                    }
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="ne-crumb-btn ne-crumb-cur truncate hide-mobile"
+                  title={activeDetail.meta.path}
+                  onClick={() => {
+                    if (isNotebook || isHtml) {
+                      setEditingCrumbTitle(true);
+                      window.requestAnimationFrame(() => {
+                        crumbInputRef.current?.focus();
+                        crumbInputRef.current?.select();
+                      });
+                    } else {
+                      titleRef.current?.focus();
+                      titleRef.current?.select();
+                    }
+                  }}
+                >
+                  {displayCrumbTitle}
+                </button>
+              )}
             </nav>
 
             <span className={`ne-save-dot hide-mobile ${isDraft ? 'draft' : saveState}`}>
@@ -893,7 +1085,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
             )}
 
             <div className="ne-hist-group">
-              {editorMode !== 'read' && (
+              {!isNotebook && !isHtml && editorMode !== 'read' && (
                 <>
                   <button
                     type="button"
@@ -917,19 +1109,21 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   </button>
                 </>
               )}
-              <button
-                type="button"
-                className={`icon-btn ne-hist-btn ne-find-btn${findOpen ? ' active' : ''}`}
-                title={t('findInNote', { mod: MOD })}
-                aria-label={t('findInNote', { mod: MOD })}
-                aria-pressed={findOpen}
-                onClick={() => {
-                  if (findOpen) closeNoteFind();
-                  else openNoteFind(false);
-                }}
-              >
-                <Icon name="search" size={14} />
-              </button>
+              {!isNotebook && !isHtml && (
+                <button
+                  type="button"
+                  className={`icon-btn ne-hist-btn ne-find-btn${findOpen ? ' active' : ''}`}
+                  title={t('findInNote', { mod: MOD })}
+                  aria-label={t('findInNote', { mod: MOD })}
+                  aria-pressed={findOpen}
+                  onClick={() => {
+                    if (findOpen) closeNoteFind();
+                    else openNoteFind(false);
+                  }}
+                >
+                  <Icon name="search" size={14} />
+                </button>
+              )}
               {isSplit && paneId === 'secondary' && onSwapSplit && (
                 <button
                   type="button"
@@ -1052,22 +1246,40 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 </div>
               </div>
             </div>
+          ) : pendingWrite && activeDiffSummary ? (
+            <div className="ne-diff-bar">
+              <span className="ne-diff-bar-title">
+                <Icon name="review" size={13} />
+                <span>{t('aiDiffProposalCount', { count: Math.max(1, activeDiffSummary.hunks.length) })}</span>
+              </span>
+              <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>
+              <span className="diff-del">{`-${activeDiffSummary.totalRemoved}`}</span>
+              <div className="ne-diff-bar-acts">
+                <button type="button" className="btn xs" onClick={onRejectAllPending}>
+                  {t('aiDiffRejectAll')}
+                </button>
+                <button type="button" className="btn xs note-btn-accept" onClick={onAcceptAllPending}>
+                  <Icon name="check" size={11} /> {t('aiDiffAcceptAll')}
+                </button>
+              </div>
+            </div>
           ) : (
             pendingWrite &&
-            activeDiffSummary && (
+            !pendingProposedRaw &&
+            !isBoardPending && (
               <div className="ne-diff-bar">
-                <span className="ne-diff-bar-title">
-                  <Icon name="review" size={13} />
-                  <span>{t('aiDiffProposalCount', { count: Math.max(1, activeDiffSummary.hunks.length) })}</span>
+                <span className="ne-diff-bar-title truncate">
+                  <Icon name="trash" size={13} />
+                  <span className="truncate">
+                    {pendingWrite.summary || t('aiActivityDeleted', { title: activeDetail.meta.title })}
+                  </span>
                 </span>
-                <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>
-                <span className="diff-del">{`-${activeDiffSummary.totalRemoved}`}</span>
                 <div className="ne-diff-bar-acts">
                   <button type="button" className="btn xs" onClick={onRejectAllPending}>
-                    {t('aiDiffRejectAll')}
+                    {t('reject')}
                   </button>
                   <button type="button" className="btn xs note-btn-accept" onClick={onAcceptAllPending}>
-                    <Icon name="check" size={11} /> {t('aiDiffAcceptAll')}
+                    <Icon name="check" size={11} /> {t('approve')}
                   </button>
                 </div>
               </div>
@@ -1075,6 +1287,125 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
           )}
 
           {/* Unified Scrollable Document Canvas + Floating Find + Floating TOC */}
+          {isNotebook ? (
+            <div className="ne-body-wrap ne-notebook-wrap">
+              <div className="ne-notebook-body">
+                <NotebookView
+                  ref={notebookRef}
+                  key={`${activeDetail.meta.vaultId}::${activeDetail.meta.path}`}
+                  raw={activeDetail.raw}
+                  path={activeDetail.meta.path}
+                  compact={isSplit || narrow}
+                  viewMode={notebookMode}
+                  onViewModeChange={onNotebookModeChange}
+                  hideModeToggle={notebookMode !== undefined}
+                  backlinkCount={activeDetail.backlinks.length}
+                  onClickBacklinks={onClickStatusBacklinks}
+                  onChange={handleChangeRaw}
+                  onSave={handleNotebookSave}
+                  dirty={saveState === 'conflict'}
+                  onLoadOutput={handleNotebookLoadOutput}
+                  onLoadFullRaw={async () => {
+                    const curDraft = draftRawRef.current;
+                    if (
+                      curDraft &&
+                      curDraft.src === src &&
+                      curDraft.vaultId === activeDetail.meta.vaultId &&
+                      curDraft.path === activeDetail.meta.path
+                    ) {
+                      const flushed = await flushPendingSaveAsync();
+                      const stillDirty = draftRawRef.current;
+                      if (
+                        !flushed &&
+                        stillDirty &&
+                        stillDirty.src === src &&
+                        stillDirty.vaultId === activeDetail.meta.vaultId &&
+                        stillDirty.path === activeDetail.meta.path
+                      ) {
+                        return null;
+                      }
+                    }
+                    const full = await notesCall<NoteDetail>(
+                      'notes.get',
+                      { vaultId: activeDetail.meta.vaultId, path: activeDetail.meta.path, includeFullRaw: true },
+                      src,
+                    );
+                    return full.raw;
+                  }}
+                  onConflictReload={() => {
+                    const curDraft = draftRawRef.current;
+                    if (
+                      curDraft &&
+                      curDraft.src === src &&
+                      curDraft.vaultId === activeDetail.meta.vaultId &&
+                      curDraft.path === activeDetail.meta.path
+                    ) {
+                      setSaveState('conflict');
+                      return;
+                    }
+                    void loadDetail(activeDetail.meta.path, true);
+                  }}
+                  onResolveImage={(rel) => loadNoteAssetUrl(activeDetail.meta.vaultId, rel, activeDetail.meta.path, src)}
+                  onExportMarkdown={async () => {
+                    try {
+                      await flushPendingSaveAsync();
+                      const res = await notesCall<{ note: NoteDetail }>(
+                        'notes.notebook.exportMarkdown',
+                        { vaultId: activeDetail.meta.vaultId, path: activeDetail.meta.path },
+                        src,
+                      );
+                      onOpenNote(res.note.meta.path, { newTab: true });
+                    } catch (e) {
+                      errorToast(e);
+                    }
+                  }}
+                  onOpenWikilink={(target) => onOpenWikilink(target)}
+                  onQuoteCell={(cellIndex, text, cellType) =>
+                    onAskAiSelection({
+                      fromLine: cellIndex + 1,
+                      toLine: cellIndex + 1,
+                      text: `[Cell #${cellIndex + 1} (${cellType})]\n${text}`,
+                    })
+                  }
+                  jumpCellIndex={nbJump?.cellIndex ?? null}
+                  jumpSeq={nbJump?.seq ?? 0}
+                  pendingRaw={pendingProposedRaw}
+                  pendingSummary={pendingWrite?.summary}
+                  onAcceptPending={onAcceptAllPending}
+                  onRejectPending={onRejectAllPending}
+                />
+              </div>
+            </div>
+          ) : isHtml ? (
+            <div className="ne-body-wrap ne-notebook-wrap ne-html-wrap">
+              <div className="ne-notebook-body">
+                <HtmlArtifactView
+                  key={`${activeDetail.meta.vaultId}::${activeDetail.meta.path}`}
+                  raw={activeDetail.raw}
+                  path={activeDetail.meta.path}
+                  compact={isSplit || narrow}
+                  mode={htmlMode}
+                  onModeChange={onHtmlModeChange}
+                  hideModeBar={htmlMode !== undefined}
+                  backlinkCount={activeDetail.backlinks.length}
+                  onClickBacklinks={onClickStatusBacklinks}
+                  onChange={handleChangeRaw}
+                  onSave={handleNotebookSave}
+                  onQuoteHtml={(snippet, range) =>
+                    onAskAiSelection({
+                      fromLine: range?.fromLine ?? 1,
+                      toLine: range?.toLine ?? Math.max(1, snippet.split('\n').length),
+                      text: snippet,
+                    })
+                  }
+                  pendingRaw={pendingProposedRaw}
+                  pendingSummary={pendingWrite?.summary}
+                  onAcceptPending={onAcceptAllPending}
+                  onRejectPending={onRejectAllPending}
+                />
+              </div>
+            </div>
+          ) : (
           <div className="ne-body-wrap">
             {findOpen && (
               <NoteFindBar
@@ -1220,8 +1551,10 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
               </div>
             </div>
           </div>
+          )}
 
-          {/* Minimal Bottom Status Bar */}
+          {/* Minimal Bottom Status Bar (Markdown only; HTML & Notebook render their own Pro IDE Status Bar) */}
+          {!isNotebook && !isHtml && (
           <footer className="ne-status-bar hide-mobile">
             <div className="ne-status-left">
               <span>{t('statusWords', { count: docStats.words })}</span>
@@ -1257,6 +1590,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
               </button>
             </div>
           </footer>
+          )}
         </>
       )}
     </div>

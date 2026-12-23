@@ -204,5 +204,12 @@
   "waitingPhrase6": "连点成线",
   "waitingPhrase7": "酝酿中",
   "working": "正在执行",
-  "worktreeToolRename": "重命名 Worktree 分支"
+  "worktreeToolRename": "重命名 Worktree 分支",
+  "artifactCardOpenSplit": "右侧面板打开",
+  "artifactCardOpenNotes": "在笔记中打开",
+  "artifactCardPending": "待审批",
+  "artifactCardCreated": "已创建笔记",
+  "artifactCardUpdated": "已更新笔记",
+  "artifactCardNotebook": "Notebook",
+  "artifactCardHtml": "HTML"
 }

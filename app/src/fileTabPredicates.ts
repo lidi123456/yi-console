@@ -41,6 +41,7 @@ export function isDiskBackedTabKey(t: string | null | undefined): boolean {
     t.startsWith('review:') ||
     t.startsWith('web:') ||
     t.startsWith('aiweb:') ||
+    t.startsWith('note:') ||
     t.startsWith('untitled:') ||
     COMMIT_TAB_RE.test(t)
   ) {
@@ -171,6 +172,12 @@ export interface OpenSubagentTab {
   rev: number;
 }
 
+export interface OpenNoteTab {
+  kind: 'note';
+  path: string;
+  rev: number;
+}
+
 export type OpenFile =
   | OpenTextFile
   | OpenBinaryFile
@@ -183,7 +190,8 @@ export type OpenFile =
   | OpenWebTab
   | OpenReviewTab
   | OpenSideTab
-  | OpenSubagentTab;
+  | OpenSubagentTab
+  | OpenNoteTab;
 
 export type OpenEditableFile = OpenTextFile | OpenUntitledFile;
 export type OpenDiskFile = OpenTextFile | OpenBinaryFile | OpenImageFile | OpenPdfFile | OpenMediaFile;
@@ -194,6 +202,7 @@ export interface OpenFileFlags {
   commit?: unknown;
   review?: boolean;
   side?: boolean;
+  note?: boolean;
   untitled?: boolean;
   deleted?: boolean;
   image?: string;
@@ -278,7 +287,7 @@ export function isWorkspaceFileTab<T extends OpenFileFlags>(f: T | null | undefi
       f.kind === 'untitled'
     );
   }
-  return !f.web && !f.commit && !f.review && !f.side;
+  return !f.web && !f.commit && !f.review && !f.side && !f.note;
 }
 
 /** An existing on-disk workspace file (excludes virtual tabs, untitled buffers, and git-deleted stubs). */
@@ -310,15 +319,15 @@ export function isReloadableTextDiskTab<T extends OpenFileFlags>(f: T | null | u
   return isDiskFileTab(f) && !f.image && !f.pdf && !f.pdfSrc;
 }
 
-/** Any tab representing a browsable file location (real file or commit file, excluding web/review/side/subagent tabs). */
-export function isNavigableFileTab(f: OpenFile | null | undefined): f is Exclude<OpenFile, OpenWebTab | OpenReviewTab | OpenSideTab | OpenSubagentTab>;
+/** Any tab representing a browsable file location (real file or commit file, excluding web/review/side/subagent/note tabs). */
+export function isNavigableFileTab(f: OpenFile | null | undefined): f is Exclude<OpenFile, OpenWebTab | OpenReviewTab | OpenSideTab | OpenSubagentTab | OpenNoteTab>;
 export function isNavigableFileTab<T extends OpenFileFlags>(f: T | null | undefined): f is T;
 export function isNavigableFileTab<T extends OpenFileFlags>(f: T | null | undefined): f is T {
   if (!f) return false;
   if (f.kind !== undefined) {
-    return f.kind !== 'web' && f.kind !== 'review' && f.kind !== 'side' && f.kind !== 'subagent';
+    return f.kind !== 'web' && f.kind !== 'review' && f.kind !== 'side' && f.kind !== 'subagent' && f.kind !== 'note';
   }
-  return !f.web && !f.review && !f.side;
+  return !f.web && !f.review && !f.side && !f.note;
 }
 
 /** Any tab that participates in FilePanel Back/Forward controls, shortcuts, and mouse side buttons (everything except web tabs). */

@@ -4,7 +4,9 @@ import { isDiffTab, isWorkspaceFileTab, stripDiffTabPrefix, type OpenFile } from
 import { getT } from '../../i18n';
 import { fmtShortcut } from '../../keyboard';
 import { writeClipboard } from '../../clipboard';
-import { toast } from '../../store';
+import { effectiveNotesSrc } from '../../notes';
+import { isNoteTab, noteTabLabel, parseNoteTab } from '../../noteTabPath';
+import { navigate, toast } from '../../store';
 import type { SessionInfo } from '../../types';
 import { aiTabSession, isAiTab } from '../AiBrowser';
 import { getCachedBrowserProfile, parseWebTab, useBrowserProfiles } from '../../browserProfiles';
@@ -49,6 +51,7 @@ export function TabBar({
   sideTabLabel,
   subagentTabInfo,
   reviewTabLabel,
+  noteTitles,
   nameOf,
   rel,
   gitOf,
@@ -89,6 +92,7 @@ export function TabBar({
   sideTabLabel: (t: string) => string;
   subagentTabInfo: (t: string) => { label: string; running: boolean; status: string };
   reviewTabLabel: (t: string) => string;
+  noteTitles?: Record<string, string>;
   nameOf: (t: string) => string;
   rel: (p: string) => string;
   gitOf: (p: string) => GitFile | undefined;
@@ -178,6 +182,59 @@ export function TabBar({
                   />
                 )}
                 <span className="truncate">{si.label}</span>
+                <button
+                  className="wp-ftab-x"
+                  title={tx('close')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(t);
+                  }}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              </div>
+            );
+          }
+          if (isNoteTab(t)) {
+            const parsedNote = parseNoteTab(t);
+            const label = noteTitles?.[t] || noteTabLabel(t);
+            const isNb = Boolean(parsedNote?.path.toLowerCase().endsWith('.ipynb'));
+            const isHtmlNote = Boolean(parsedNote && /\.html?$/i.test(parsedNote.path));
+            const tip = parsedNote ? `${parsedNote.vaultId} · ${parsedNote.path}` : label;
+            return (
+              <div
+                key={t}
+                role="tab"
+                aria-selected={cur}
+                className={`wp-ftab wp-ftab-note ${cur ? 'active' : ''}`}
+                title={tip}
+                onClick={() => openFile(t)}
+                onAuxClick={(e) => e.button === 1 && closeTab(t)}
+                onContextMenu={(e) =>
+                  openMenu(e, [
+                    ...(parsedNote
+                      ? [
+                          {
+                            label: tx('openNoteInWorkspace'),
+                            icon: 'external',
+                            run: () =>
+                              navigate({
+                                kind: 'notes',
+                                vaultId: parsedNote.vaultId,
+                                path: parsedNote.path,
+                                src: effectiveNotesSrc() || undefined,
+                              }),
+                          } as MenuItem,
+                          '-' as const,
+                        ]
+                      : []),
+                    { label: tx('close'), icon: 'x', run: () => closeTab(t) },
+                    ...closeItems(t),
+                  ])
+                }
+              >
+                <Icon name={isNb ? 'code' : isHtmlNote ? 'globe' : 'note'} size={13} />
+                <span className="truncate">{label}</span>
                 <button
                   className="wp-ftab-x"
                   title={tx('close')}

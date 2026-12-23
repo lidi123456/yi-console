@@ -861,6 +861,8 @@ where
                     | methods::SESSION_LIST
                     | methods::SESSION_QUEUE
                     | methods::FS_READ
+                    | methods::FS_READ_NOTEBOOK
+                    | methods::FS_READ_NOTEBOOK_OUTPUT
                     | methods::FS_LIST
                     | methods::FS_GREP
                     | methods::FS_SEARCH
@@ -3905,6 +3907,40 @@ async fn dispatch_inner(
             let tail = p["tail"].as_bool().unwrap_or(false);
             let if_unchanged = p["ifModified"].as_i64().zip(p["ifSize"].as_u64());
             tokio::task::spawn_blocking(move || crate::fsapi::read_if_changed(&path, tail, if_unchanged)).await??
+        }
+        FS_READ_NOTEBOOK => {
+            let path = s(&p, "path")?.to_string();
+            let max_inline = p["maxInlineOutputBytes"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok());
+            tokio::task::spawn_blocking(move || crate::fsapi::read_notebook(&path, max_inline)).await??
+        }
+        FS_READ_NOTEBOOK_OUTPUT => {
+            let path = s(&p, "path")?.to_string();
+            let ref_id = s(&p, "refId")?.to_string();
+            let expected_etag = p["expectedEtag"].as_str().map(str::to_string);
+            let expected_sha256 = p["sha256"]
+                .as_str()
+                .or_else(|| p["expectedSha256"].as_str())
+                .map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                crate::fsapi::read_notebook_output(
+                    &path,
+                    &ref_id,
+                    expected_etag.as_deref(),
+                    expected_sha256.as_deref(),
+                )
+            })
+            .await??
+        }
+        FS_WRITE_NOTEBOOK => {
+            let path = s(&p, "path")?.to_string();
+            let content = s(&p, "content")?.to_string();
+            let expected_etag = p["expectedEtag"].as_str().map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                crate::fsapi::write_notebook(&path, &content, expected_etag.as_deref())
+            })
+            .await??
         }
         FS_WRITE => {
             let path = s(&p, "path")?.to_string();

@@ -2,9 +2,12 @@
 // this adds the file icon and opens the file in the session's file panel on click / Enter.
 import type { ImgCtx } from './chatImages';
 import { filePath } from './chatImages';
+import { matchLocalVaultPath } from './chatNoteParse';
 import { fileGlyph } from './components/fileIcons';
 import { openFileInPanel } from './components/SessionActions';
 import { getT } from './i18n';
+import { getNotesState } from './notes';
+import { noteTabPath } from './noteTabPath';
 import { rpc } from './transport';
 import { basename } from './util';
 
@@ -154,6 +157,15 @@ export function openFileLink(e: { target: EventTarget | null; preventDefault(): 
   if (!raw || !ctx?.sessionId) return true;
   const line = Number(el.dataset.line) || undefined;
   let path = filePath(raw, ctx.cwd);
+  // Local vault fallback: open `.md`/`.ipynb` paths inside a mounted local vault as a `note:` virtual tab on the right
+  if (ctx.local) {
+    const ns = getNotesState();
+    const hit = ns.localAvailable ? matchLocalVaultPath(path, ns.bootstrap?.vaults ?? []) : null;
+    if (hit) {
+      openFileInPanel(ctx.hostId, ctx.sessionId, noteTabPath(hit.vaultId, hit.path));
+      return true;
+    }
+  }
   // Windows hosts list paths with backslashes; links say D:/repo/a.rs. Match them, or the tab doesn't line up with
   // the tree (a second tab for the same file, absolute instead of relative paths in "add to chat")
   if (/^[a-zA-Z]:[\\/]/.test(path)) path = path.replace(/\//g, '\\');

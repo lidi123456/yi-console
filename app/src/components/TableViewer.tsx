@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { openFileLink } from '../chatFiles';
+import { hydrateNoteLinks, openNoteLink, openNoteLinkMenu } from '../chatNotes';
 import { hydrateImages, type ImgCtx } from '../chatImages';
 import { getT, useLang } from '../i18n';
 import { toast } from '../store';
@@ -76,6 +77,7 @@ export function TableViewer({
       }
     });
     hydrateImages(host, ctx);
+    hydrateNoteLinks(host);
     enhanceTables(host, undefined, false);
     let prevW = host.clientWidth;
     const ro = new ResizeObserver(() => {
@@ -115,7 +117,7 @@ export function TableViewer({
       onKeyDown={(e) => {
         if (e.key !== 'Tab') return;
         const focusables = e.currentTarget.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), a[href], a.md-file, code.md-path',
+          'button:not(:disabled), a[href], a.md-file, a.md-note, code.md-path',
         );
         if (!focusables.length) return;
         const first = focusables[0];
@@ -155,6 +157,10 @@ export function TableViewer({
           ref={hostRef}
           className="table-viewer-body md"
           onClick={(e) => {
+            if (openNoteLink(e, ctx)) {
+              onClose();
+              return;
+            }
             if (ctx && openFileLink(e, ctx)) {
               onClose();
               return;
@@ -164,8 +170,15 @@ export function TableViewer({
               if (e.defaultPrevented) onClose();
             }
           }}
+          onContextMenu={(e) => {
+            openNoteLinkMenu(e, ctx);
+          }}
           onKeyDown={(e) => {
             if (e.key !== 'Enter' && e.key !== ' ') return;
+            if (openNoteLink(e, ctx)) {
+              onClose();
+              return;
+            }
             if (ctx && openFileLink(e, ctx)) onClose();
           }}
         />

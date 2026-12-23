@@ -65,6 +65,8 @@ mod harness {
         pub(super) system_notice: Option<String>,
         pub(super) memory_notice: Option<String>,
         pub(super) memory_enabled: bool,
+        pub(super) client_mcp_notice: Option<String>,
+        pub(super) client_mcp_reminder: Option<String>,
         pub(super) account_handoff: Option<String>,
         pub(super) next_id: u64,
         pub(super) pending: HashMap<u64, Pending>,
@@ -119,6 +121,8 @@ mod harness {
                 system_notice: self.system_notice.take(),
                 memory_notice: self.memory_notice.take(),
                 memory_enabled: self.memory_enabled,
+                client_mcp_notice: self.client_mcp_notice.take(),
+                client_mcp_reminder: self.client_mcp_reminder.take(),
                 account_handoff: self.account_handoff.take(),
                 next_id: self.next_id,
                 pending: std::mem::take(&mut self.pending),
@@ -172,6 +176,8 @@ mod harness {
             self.system_notice = c.system_notice;
             self.memory_notice = c.memory_notice;
             self.memory_enabled = c.memory_enabled;
+            self.client_mcp_notice = c.client_mcp_notice;
+            self.client_mcp_reminder = c.client_mcp_reminder;
             self.account_handoff = c.account_handoff;
             self.next_id = c.next_id;
             self.pending = c.pending;
@@ -1398,7 +1404,7 @@ mod model_config_tests {
             tool: ToolKind::Cursor, mode: SessionMode::Structured, cwd: "/tmp".into(), resume: None, replay: false,
             replay_skip: 0, model: Some(model.into()), effort: None, model_config_options: vec![],
             permission_mode: "default".into(), command: None, program: "cursor-agent".into(), extra_args: vec![],
-            mcp_servers: vec![], mcp_fingerprint: String::new(), allow_mcp: vec![], system_prompt: None, system_notice: false, memory_prompt: None, memory_notice: false, cols: 80, rows: 24, tmux: None, session_id: None,
+            mcp_servers: vec![], mcp_fingerprint: String::new(), allow_mcp: vec![], system_prompt: None, system_notice: false, memory_prompt: None, memory_notice: false, client_mcp_instructions: None, client_mcp_notice: false, cols: 80, rows: 24, tmux: None, session_id: None,
             env: Default::default(), env_unset: vec![], account_id: None, data_dir: None, auth_method: None, account_handoff: None, fork_session: false, fork_fallback_handoff: None,
             acp_agent_id: None, acp_agent_name: None, acp_login_hint: None, acp_pass_mcp: true, acp_bypass_args: vec![], acp_bypass_env: Default::default(),
             display_name: "Cursor".into(), sample_process_tree: false,
@@ -1914,6 +1920,8 @@ mod model_config_tests {
             system_prompt: None,
             memory_prompt: None,
             memory_notice: false,
+            client_mcp_instructions: None,
+            client_mcp_notice: false,
             cols: 120,
             rows: 32,
             tmux: None,
@@ -2146,6 +2154,8 @@ mod model_config_tests {
             system_notice: false,
             memory_prompt: None,
             memory_notice: false,
+            client_mcp_instructions: None,
+            client_mcp_notice: false,
             cols: 80,
             rows: 24,
             tmux: None,
@@ -6273,6 +6283,8 @@ mod model_config_tests {
             system_notice: false,
             memory_prompt: None,
             memory_notice: false,
+            client_mcp_instructions: None,
+            client_mcp_notice: false,
             cols: 80,
             rows: 24,
             tmux: None,
@@ -6551,6 +6563,8 @@ mod model_config_tests {
             system_notice: false,
             memory_prompt: None,
             memory_notice: false,
+            client_mcp_instructions: None,
+            client_mcp_notice: false,
             cols: 80,
             rows: 24,
             tmux: None,
@@ -6984,6 +6998,8 @@ mod model_config_tests {
             system_notice: false,
             memory_prompt: None,
             memory_notice: false,
+            client_mcp_instructions: None,
+            client_mcp_notice: false,
             cols: 80,
             rows: 24,
             tmux: None,
@@ -8080,6 +8096,163 @@ mod model_config_tests {
             timeline,
             vec!["A:Wake update ready.", "U:Proceed with step 2"]
         );
+    }
+
+    #[test]
+    fn rearm_post_compaction_notices_covers_acp_antigravity_cursor_and_kiro() {
+        let inst = "Store user-facing deliverables in yi_notes.";
+
+        // 1) Generic ACP `session/load` fallback (loadSession: false) re-arms memory + client_mcp_notice
+        //    and `build_prompt_blocks` delivers client_mcp_notice once.
+        {
+            let (_hub, em, _rx) = crate::hub::test_emitter();
+            let mut spec = generic_acp_spec("copilot", "Copilot");
+            spec.resume = Some("old-1".into());
+            spec.memory_prompt = Some("<yi-memory>memo</yi-memory>".into());
+            spec.client_mcp_instructions = Some(inst.into());
+            let mut st = State {
+                tool: Some(ToolKind::Acp),
+                memory_enabled: true,
+                generic: GenericState { enabled: true, ..Default::default() },
+                ..Default::default()
+            };
+            let init_req = st.req(Pending::Init, "initialize", json!({}));
+            let next = handle(
+                &mut st,
+                &spec,
+                &json!({"jsonrpc":"2.0","id":init_req["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}),
+                &em,
+            )
+            .unwrap();
+            assert_eq!(next[0]["method"], "session/new");
+            assert!(
+                st.memory_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("<system-reminder>") && n.contains("<yi-memory")),
+                "ACP fallback must re-arm memory_notice: {:?}",
+                st.memory_notice
+            );
+            assert!(
+                st.client_mcp_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("<system-reminder>") && n.contains(inst)),
+                "ACP fallback must re-arm client_mcp_notice: {:?}",
+                st.client_mcp_notice
+            );
+            handle(
+                &mut st,
+                &spec,
+                &json!({"jsonrpc":"2.0","id":next[0]["id"],"result":{"sessionId":"fresh-1"}}),
+                &em,
+            )
+            .unwrap();
+            let p = prompt(&mut st, &em, &Prompt { text: "hello".into(), images: vec![] });
+            let joined = p["params"]["prompt"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined.contains(inst), "first prompt must include client_mcp_notice: {joined}");
+            assert!(st.client_mcp_notice.is_none(), "client_mcp_notice is one-shot");
+        }
+
+        // 2) Antigravity compaction (CHECKPOINT during prompt AND AgyWatch fallback with spec = None)
+        {
+            let root = tempfile::tempdir().unwrap();
+            let sid = "agy-client-mcp-compact";
+            let pre = vec![
+                json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"start"}),
+                json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10000,"cache_read_tokens":0,"output_tokens":100,"content":"ok"}),
+            ];
+            write_agy_transcript(root.path(), sid, &pre);
+            let (hub, em, _rx) = crate::hub::test_emitter();
+            crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+            let mut spec = agy_test_spec();
+            spec.memory_prompt = Some("<yi-memory>agy</yi-memory>".into());
+            spec.client_mcp_instructions = Some(inst.into());
+            let mut st = State {
+                memory_enabled: true,
+                session_id: Some(sid.into()),
+                agy: AgyState { enabled: true, ..Default::default() },
+                ..Default::default()
+            };
+            let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "/compact".into(), images: vec![] }, Some(root.path()));
+            let mut post = pre;
+            post.push(json!({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"/compact"}));
+            post.push(json!({"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","input_tokens":2000,"cache_read_tokens":8000,"output_tokens":300,"content":"# Compacted"}));
+            st.agy.parent_transcript.steps = std::sync::Arc::new(post);
+            handle(&mut st, &spec, &json!({"id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+            assert!(
+                st.client_mcp_notice.as_deref().is_some_and(|n| n.contains(inst)),
+                "Antigravity compaction must re-arm client_mcp_notice: {:?}",
+                st.client_mcp_notice
+            );
+
+            // Also verify fallback re-arm when spec is None (carry_agy_watch path) using cached client_mcp_reminder
+            let mut core_st = crate::adapters::acp::State {
+                client_mcp_reminder: crate::adapters::acp_client_mcp_reminder(&spec),
+                ..Default::default()
+            };
+            crate::adapters::acp::rearm_post_compaction_notices(&mut core_st, None, &em);
+            assert!(core_st.client_mcp_notice.as_deref().is_some_and(|n| n.contains(inst)));
+        }
+
+        // 3) Cursor emulated `/compact` re-arms client_mcp_notice into the fresh session
+        {
+            let (hub, em, _rx) = crate::hub::test_emitter();
+            crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+            let mut spec = cursor_spec("grok-4.7");
+            spec.client_mcp_instructions = Some(inst.into());
+            let mut st = State {
+                session_id: Some("old-cur".into()),
+                cursor: CursorState { enabled: true, ..Default::default() },
+                ..Default::default()
+            };
+            let req = prompt(&mut st, &em, &Prompt { text: "/compact".into(), images: vec![] });
+            update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Summary."}}));
+            let done = handle(&mut st, &spec, &json!({"id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+            assert_eq!(done[0]["method"], "session/new");
+            handle(&mut st, &spec, &json!({"id":done[0]["id"],"result":{"sessionId":"new-cur"}}), &em).unwrap();
+            assert!(
+                st.client_mcp_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("<system-reminder>") && n.contains(inst)),
+                "Cursor compact must re-arm client_mcp_notice: {:?}",
+                st.client_mcp_notice
+            );
+        }
+
+        // 4) Kiro `_kiro.dev/compaction/status` re-arms client_mcp_notice on completed (not on failed)
+        {
+            let (hub, em, _rx) = crate::hub::test_emitter();
+            crate::hub::test_set_tool(&hub, "s", ToolKind::Kiro);
+            let mut spec = kiro_spec();
+            spec.client_mcp_instructions = Some(inst.into());
+            let mut st = State {
+                tool: Some(ToolKind::Kiro),
+                session_id: Some("kiro-1".into()),
+                ..Default::default()
+            };
+            let started = json!({"jsonrpc":"2.0","method":"_kiro.dev/compaction/status","params":{"status":{"type":"started"}}});
+            let failed = json!({"jsonrpc":"2.0","method":"_kiro.dev/compaction/status","params":{"status":{"type":"failed"}}});
+            let completed = json!({"jsonrpc":"2.0","method":"_kiro.dev/compaction/status","params":{"status":{"type":"completed"}}});
+
+            handle(&mut st, &spec, &started, &em).unwrap();
+            handle(&mut st, &spec, &failed, &em).unwrap();
+            assert!(st.client_mcp_notice.is_none(), "failed Kiro compaction must not re-arm");
+
+            handle(&mut st, &spec, &started, &em).unwrap();
+            handle(&mut st, &spec, &completed, &em).unwrap();
+            assert!(
+                st.client_mcp_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("<system-reminder>") && n.contains(inst)),
+                "completed Kiro compaction must re-arm client_mcp_notice: {:?}",
+                st.client_mcp_notice
+            );
+        }
     }
 
     #[test]

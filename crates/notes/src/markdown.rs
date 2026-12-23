@@ -1160,12 +1160,36 @@ pub fn parse_inline_tags(body: &str) -> Vec<String> {
 }
 
 /// Rewrite intra-vault `[[old]]` wikilinks to `[[new]]` outside YAML frontmatter, code fences, and inline code spans.
+/// Supports both `.md` notes and `.ipynb` notebooks.
 pub fn rewrite_wikilinks(raw: &str, old_rel_path: &str, new_rel_path: &str) -> Option<String> {
-    let old_stem = old_rel_path.strip_suffix(".md").unwrap_or(old_rel_path);
-    let new_stem = new_rel_path.strip_suffix(".md").unwrap_or(new_rel_path);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DocExtKind {
+        Md,
+        Ipynb,
+        Html,
+    }
+    fn explicit_doc_ext(p: &str) -> Option<(DocExtKind, &str)> {
+        let lower = p.to_ascii_lowercase();
+        if lower.ends_with(".md") {
+            Some((DocExtKind::Md, &p[p.len() - 3..]))
+        } else if lower.ends_with(".ipynb") {
+            Some((DocExtKind::Ipynb, &p[p.len() - 6..]))
+        } else if lower.ends_with(".html") {
+            Some((DocExtKind::Html, &p[p.len() - 5..]))
+        } else if lower.ends_with(".htm") {
+            Some((DocExtKind::Html, &p[p.len() - 4..]))
+        } else {
+            None
+        }
+    }
+
+    let old_stem = crate::vault::strip_note_ext(old_rel_path);
+    let new_stem = crate::vault::strip_note_ext(new_rel_path);
     let old_base = old_stem.rsplit('/').next().unwrap_or(old_stem);
     let new_base = new_stem.rsplit('/').next().unwrap_or(new_stem);
-    if old_stem == new_stem {
+    let old_ext = explicit_doc_ext(old_rel_path);
+    let new_ext = explicit_doc_ext(new_rel_path);
+    if old_stem == new_stem && old_ext.map(|(k, _)| k) == new_ext.map(|(k, _)| k) {
         return None;
     }
 
@@ -1250,18 +1274,38 @@ pub fn rewrite_wikilinks(raw: &str, old_rel_path: &str, new_rel_path: &str) -> O
                         Some((a, b)) => (a.trim(), Some(b)),
                         None => (left.trim(), None),
                     };
-                    let target_clean = target.strip_suffix(".md").unwrap_or(target);
-                    let replacement = if target_clean.eq_ignore_ascii_case(old_stem) {
+                    let target_ext = explicit_doc_ext(target);
+                    let ext_compatible = match (target_ext, old_ext) {
+                        (Some((tk, _)), Some((ok, _))) => tk == ok,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                    let target_clean = crate::vault::strip_note_ext(target);
+                    let replacement = if !ext_compatible {
+                        None
+                    } else if target_clean.eq_ignore_ascii_case(old_stem) {
                         Some(new_stem)
                     } else if target_clean.eq_ignore_ascii_case(old_base) && !target_clean.contains('/') {
                         Some(new_base)
                     } else {
                         None
                     };
-                    if let Some(rep) = replacement.filter(|r| *r != target_clean) {
+                    let preserved_ext = target_ext.map(|(_, orig_ext)| {
+                        new_ext.map(|(_, ne)| ne).unwrap_or(orig_ext)
+                    });
+                    if let Some(rep) = replacement.filter(|r| {
+                        let new_full_target = match preserved_ext {
+                            Some(ext) => format!("{r}{ext}"),
+                            None => (*r).to_string(),
+                        };
+                        new_full_target != target
+                    }) {
                         changed = true;
                         rebuilt.push_str("[[");
                         rebuilt.push_str(rep);
+                        if let Some(ext) = preserved_ext {
+                            rebuilt.push_str(ext);
+                        }
                         if let Some(h) = head_part {
                             rebuilt.push('#');
                             rebuilt.push_str(h);

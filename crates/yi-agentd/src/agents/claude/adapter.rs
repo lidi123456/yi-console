@@ -1644,6 +1644,8 @@ mod tests {
             system_prompt: None,
             memory_prompt: None,
             memory_notice: false,
+            client_mcp_instructions: None,
+            client_mcp_notice: false,
             cols: 80,
             rows: 24,
             tmux: None,

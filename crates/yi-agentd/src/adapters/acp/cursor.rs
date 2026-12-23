@@ -264,12 +264,7 @@ pub(super) fn cursor_compact_done(st: &mut State, spec: &StartSpec, em: &Emitter
     st.compacting = None;
     st.prompting = false;
     st.system_notice = crate::adapters::acp_system_reminder(spec);
-    if st.memory_enabled {
-        st.memory_notice = em
-            .memory_prompt_snapshot()
-            .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
-            .or_else(|| crate::adapters::acp_memory_reminder(spec));
-    }
+    super::rearm_post_compaction_notices(st, Some(spec), em);
     st.desktop_notice = spec
         .mcp_servers
         .iter()

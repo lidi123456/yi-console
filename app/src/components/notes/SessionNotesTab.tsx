@@ -1,15 +1,18 @@
 // Session Notes Drawer / Tab: inspect linked notes right inside a Session, toggle acceptance checkboxes,
-// change task status, cite excerpts in chat, or create/link a note without leaving the conversation.
+// change task status, preview rich Markdown or Jupyter Notebooks, open on the right split panel,
+// cite excerpts in chat, or create/link a note without leaving the conversation.
 
-import { useCallback, useEffect, useState } from 'react';
-import { unmapHost } from '../../bots';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ImgCtx } from '../../chatImages';
 import { addContextRefToChat } from '../../contextRefs';
 import { getT, useLang } from '../../i18n';
 import {
   effectiveNotesSrc,
   ensureSessionNotesMcp,
+  loadNoteAssetUrl,
   notesCall,
   openQuickCapture,
+  unmapHost,
   useNotesState,
   type NoteDetail,
   type NoteMeta,
@@ -17,11 +20,25 @@ import {
   type NoteStatus,
   type NotesListResult,
 } from '../../notes';
-import { errorToast, getState, navigate, toast } from '../../store';
+import { noteTabPath } from '../../noteTabPath';
+import { errorToast, getState, navigate, openFileInPanel, toast, useStore } from '../../store';
+import { ChatMarkdown } from '../ChatMarkdown';
 import { Icon } from '../Icon';
+import { NotebookView } from '../notebook/NotebookView';
+import { notebookToMarkdown, parseNotebook, type NotebookOutputRef } from '../notebook/nbModel';
 import { openMenu } from '../Overlay';
+import { HtmlArtifactView } from './HtmlArtifactView';
+import { capHtmlContextText } from './noteCopilotContext';
 
 const t = getT('notes');
+
+function isNotebookPath(path: string | undefined): boolean {
+  return Boolean(path && /\.ipynb$/i.test(path.trim()));
+}
+
+function isHtmlPath(path: string | undefined): boolean {
+  return Boolean(path && /\.html?$/i.test(path.trim()));
+}
 
 interface LinkedEntry {
   link: NoteSessionLink;
@@ -37,47 +54,106 @@ export interface SessionNotesTabProps {
 export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotesTabProps) {
   useLang();
   const ns = useNotesState((s) => s);
-  const src = effectiveNotesSrc() ?? '';
-  const desktopHost = src ? unmapHost(src, hostId) ?? hostId : hostId;
+  const hostEntry = useStore((st) => st.hosts.find((h) => h.config.id === hostId));
+  const effSrc = effectiveNotesSrc();
+  const desktopHost = effSrc ? unmapHost(effSrc, hostId) ?? hostId : hostId;
 
   const [items, setItems] = useState<LinkedEntry[]>([]);
   const [activeDetail, setActiveDetail] = useState<NoteDetail | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const activeDetailRef = useRef<NoteDetail | null>(null);
+  activeDetailRef.current = activeDetail;
+  const reqSeqRef = useRef(0);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const mdCtx = useMemo<ImgCtx>(
+    () => ({
+      hostId,
+      hostName: hostEntry?.config.name || hostId,
+      local: hostEntry ? hostEntry.config.kind === 'local' : hostId === 'local',
+      cwd: '',
+      sessionId,
+    }),
+    [hostId, hostEntry, sessionId],
+  );
+
   const loadLinks = useCallback(async () => {
     if (!ns.bootstrap) return;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const res = await notesCall<{ items: LinkedEntry[] }>('notes.links.list', {
         hostId: desktopHost,
         sessionId,
       });
-      setItems(res.items ?? []);
-      const firstValid = (res.items ?? []).find((x) => x.note);
-      if (firstValid && (!activeDetail || !res.items.some((x) => x.link.relPath === activeDetail.meta.path))) {
+      if (!aliveRef.current || seq !== reqSeqRef.current) return;
+      const list = res.items ?? [];
+      setItems(list);
+      const cur = activeDetailRef.current;
+      const firstValid = list.find((x) => Boolean(x.note));
+      const stillLinked = Boolean(
+        cur &&
+          list.some(
+            (x) =>
+              Boolean(x.note) &&
+              x.link.vaultId === cur.meta.vaultId &&
+              x.link.relPath === cur.meta.path,
+          ),
+      );
+      if (firstValid && !stillLinked) {
         const d = await notesCall<NoteDetail>('notes.get', {
           vaultId: firstValid.link.vaultId,
           path: firstValid.link.relPath,
-        });
-        setActiveDetail(d);
-      } else if (activeDetail) {
-        const refreshed = await notesCall<NoteDetail>('notes.get', {
-          vaultId: activeDetail.meta.vaultId,
-          path: activeDetail.meta.path,
         }).catch(() => null);
+        if (!aliveRef.current || seq !== reqSeqRef.current) return;
+        activeDetailRef.current = d;
+        setActiveDetail(d);
+      } else if (cur && stillLinked) {
+        const refreshed = await notesCall<NoteDetail>('notes.get', {
+          vaultId: cur.meta.vaultId,
+          path: cur.meta.path,
+        }).catch(() => null);
+        if (!aliveRef.current || seq !== reqSeqRef.current) return;
+        activeDetailRef.current = refreshed;
         setActiveDetail(refreshed);
+      } else if (!firstValid) {
+        activeDetailRef.current = null;
+        setActiveDetail(null);
       }
     } catch {
+      if (!aliveRef.current || seq !== reqSeqRef.current) return;
       setItems([]);
     } finally {
-      setLoading(false);
+      if (aliveRef.current && seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ns.bootstrap, desktopHost, sessionId, ns.version]);
 
   useEffect(() => {
     void loadLinks();
   }, [loadLinks]);
+
+  const handleSelectLinkedNote = useCallback(async (it: LinkedEntry) => {
+    const seq = ++reqSeqRef.current;
+    const d = await notesCall<NoteDetail>('notes.get', {
+      vaultId: it.link.vaultId,
+      path: it.link.relPath,
+    }).catch(() => null);
+    if (!aliveRef.current || seq !== reqSeqRef.current) return;
+    if (d) {
+      activeDetailRef.current = d;
+      setActiveDetail(d);
+    }
+  }, []);
 
   const openLinkExisting = async (e: React.MouseEvent) => {
     if (!ns.bootstrap) return;
@@ -90,7 +166,7 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
         e,
         res.notes.slice(0, 12).map((n) => ({
           label: n.title,
-          icon: 'note',
+          icon: n.docKind === 'notebook' || isNotebookPath(n.path) ? 'book' : 'note',
           run: async () => {
             await notesCall('notes.links.add', {
               vaultId: n.vaultId,
@@ -108,6 +184,37 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
     }
   };
 
+  const activeVaultId = activeDetail?.meta.vaultId ?? '';
+  const activePath = activeDetail?.meta.path ?? '';
+  const activeEtag = activeDetail?.meta.etag ?? '';
+
+  const handleLoadNotebookOutput = useCallback(
+    async (ref: NotebookOutputRef): Promise<{ value: unknown; mime: string } | null> => {
+      if (!activeVaultId || !activePath) return null;
+      const res = await notesCall<{ value: unknown; mime: string }>('notes.notebookOutput', {
+        vaultId: activeVaultId,
+        path: activePath,
+        refId: ref.id,
+        expectedEtag: activeEtag,
+        sha256: ref.sha256,
+      });
+      return res ? { value: res.value, mime: res.mime } : null;
+    },
+    [activeVaultId, activePath, activeEtag],
+  );
+
+  const handleResolveNotebookImage = useCallback(
+    (relPath: string) => {
+      if (!activeVaultId || !activePath) return Promise.resolve(null);
+      return loadNoteAssetUrl(activeVaultId, relPath, activePath, effSrc ?? undefined);
+    },
+    [activeVaultId, activePath, effSrc],
+  );
+
+  const handleConflictReload = useCallback(() => {
+    void loadLinks();
+  }, [loadLinks]);
+
   if (!ns.bootstrap) {
     return (
       <div className="sn-empty">
@@ -117,9 +224,16 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
     );
   }
 
-  // Extract checkbox lines from activeDetail for interactive acceptance checklist
+  const activeIsNotebook = Boolean(
+    activeDetail && (activeDetail.meta.docKind === 'notebook' || isNotebookPath(activeDetail.meta.path)),
+  );
+  const activeIsHtml = Boolean(
+    activeDetail && !activeIsNotebook && (activeDetail.meta.docKind === 'html' || isHtmlPath(activeDetail.meta.path)),
+  );
+
+  // Extract checkbox lines from Markdown activeDetail for interactive acceptance checklist
   const checkboxes: { line: number; checked: boolean; text: string }[] = [];
-  if (activeDetail) {
+  if (activeDetail && !activeIsNotebook && !activeIsHtml) {
     const bodyLines = activeDetail.body.split(/\r?\n/);
     let inFence = false;
     for (let i = 0; i < bodyLines.length; i++) {
@@ -138,6 +252,31 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
       }
     }
   }
+
+  const handleInsertIntoChat = () => {
+    if (!activeDetail) return;
+    let content = activeDetail.body || activeDetail.raw;
+    if (activeIsNotebook) {
+      const parsedNb = parseNotebook(activeDetail.raw);
+      if (parsedNb.doc) {
+        content = notebookToMarkdown(parsedNb.doc, activeDetail.meta.title);
+      }
+    } else if (activeIsHtml) {
+      content = capHtmlContextText(activeDetail.raw || '');
+    }
+    addContextRefToChat(sessionId, {
+      kind: 'note',
+      path: activeDetail.meta.path,
+      label: activeDetail.meta.title,
+      fromLine: 1,
+      toLine: Math.max(1, content.split('\n').length),
+      content,
+      vaultId: activeDetail.meta.vaultId,
+    });
+    const sess = getState().sessions[hostId]?.find((s) => s.id === sessionId);
+    if (sess) void ensureSessionNotesMcp(hostId, sess, { onCite: true });
+    toast(t('insertIntoChat'));
+  };
 
   return (
     <div className="session-notes-tab">
@@ -169,22 +308,23 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
         <>
           {items.length > 1 && (
             <div className="sn-pills">
-              {items.map((it) => (
-                <button
-                  key={it.link.id}
-                  className={`sn-pill ${activeDetail?.meta.path === it.link.relPath ? 'active' : ''}`}
-                  onClick={async () => {
-                    const d = await notesCall<NoteDetail>('notes.get', {
-                      vaultId: it.link.vaultId,
-                      path: it.link.relPath,
-                    }).catch(() => null);
-                    if (d) setActiveDetail(d);
-                  }}
-                >
-                  <Icon name="note" size={11} />
-                  <span className="truncate">{it.note?.title ?? it.link.relPath}</span>
-                </button>
-              ))}
+              {items.map((it) => {
+                const isNb = it.note?.docKind === 'notebook' || isNotebookPath(it.link.relPath);
+                const isHtml = !isNb && (it.note?.docKind === 'html' || isHtmlPath(it.link.relPath));
+                const isActive =
+                  activeDetail?.meta.vaultId === it.link.vaultId &&
+                  activeDetail?.meta.path === it.link.relPath;
+                return (
+                  <button
+                    key={it.link.id}
+                    className={`sn-pill ${isActive ? 'active' : ''}`}
+                    onClick={() => void handleSelectLinkedNote(it)}
+                  >
+                    <Icon name={isNb ? 'book' : isHtml ? 'globe' : 'note'} size={11} />
+                    <span className="truncate">{it.note?.title ?? it.link.relPath}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -197,16 +337,26 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                     className="np-select xs"
                     value={activeDetail.meta.status ?? ''}
                     onChange={async (e) => {
+                      const targetVault = activeDetail.meta.vaultId;
+                      const targetPath = activeDetail.meta.path;
                       const val = (e.target.value || null) as NoteStatus | null;
                       const res = await notesCall<{ note: NoteDetail }>('notes.save', {
-                        vaultId: activeDetail.meta.vaultId,
-                        path: activeDetail.meta.path,
+                        vaultId: targetVault,
+                        path: targetPath,
                         properties: { status: val },
                       }).catch((err) => {
                         errorToast(err);
                         return null;
                       });
-                      if (res) setActiveDetail(res.note);
+                      if (
+                        res &&
+                        aliveRef.current &&
+                        activeDetailRef.current?.meta.vaultId === targetVault &&
+                        activeDetailRef.current?.meta.path === targetPath
+                      ) {
+                        activeDetailRef.current = res.note;
+                        setActiveDetail(res.note);
+                      }
                     }}
                   >
                     <option value="">{t('statusNone')}</option>
@@ -234,16 +384,26 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                         type="checkbox"
                         checked={cb.checked}
                         onChange={async (e) => {
+                          const targetVault = activeDetail.meta.vaultId;
+                          const targetPath = activeDetail.meta.path;
                           const res = await notesCall<{ note: NoteDetail }>('notes.toggleCheck', {
-                            vaultId: activeDetail.meta.vaultId,
-                            path: activeDetail.meta.path,
+                            vaultId: targetVault,
+                            path: targetPath,
                             line: cb.line,
                             checked: e.target.checked,
                           }).catch((err) => {
                             errorToast(err);
                             return null;
                           });
-                          if (res) setActiveDetail(res.note);
+                          if (
+                            res &&
+                            aliveRef.current &&
+                            activeDetailRef.current?.meta.vaultId === targetVault &&
+                            activeDetailRef.current?.meta.path === targetPath
+                          ) {
+                            activeDetailRef.current = res.note;
+                            setActiveDetail(res.note);
+                          }
                         }}
                       />
                       <span>{cb.text}</span>
@@ -252,37 +412,90 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                 </div>
               )}
 
-              <div className="sn-preview">{activeDetail.body}</div>
-
-              <div className="sn-foot">
-                <button
-                  className="btn soft xs"
-                  onClick={() =>
-                    navigate({
-                      kind: 'notes',
-                      vaultId: activeDetail.meta.vaultId,
-                      path: activeDetail.meta.path,
-                    })
-                  }
-                >
-                  {t('openFullNote')}
-                </button>
-                <button
-                  className="btn primary xs"
-                  onClick={() => {
-                    addContextRefToChat(sessionId, {
-                      kind: 'note',
-                      path: activeDetail.meta.path,
-                      label: activeDetail.meta.title,
-                      fromLine: 1,
-                      toLine: Math.max(1, activeDetail.body.split('\n').length),
-                      content: activeDetail.body,
-                      vaultId: activeDetail.meta.vaultId,
-                    });
-                    const sess = getState().sessions[hostId]?.find((s) => s.id === sessionId);
-                    if (sess) void ensureSessionNotesMcp(hostId, sess, { onCite: true });
-                    toast(t('insertIntoChat'));
+              {activeIsNotebook ? (
+                <div
+                  className="sn-preview sn-preview-nb"
+                  style={{
+                    whiteSpace: 'normal',
+                    padding: 0,
+                    height: 300,
+                    maxHeight: 320,
+                    overflow: 'hidden',
+                    display: 'flex',
+                    flexDirection: 'column',
                   }}
+                >
+                  <NotebookView
+                    raw={activeDetail.raw}
+                    path={activeDetail.meta.path}
+                    readOnly
+                    compact
+                    onLoadOutput={handleLoadNotebookOutput}
+                    onConflictReload={handleConflictReload}
+                    onResolveImage={handleResolveNotebookImage}
+                  />
+                </div>
+              ) : activeIsHtml ? (
+                <div
+                  className="sn-preview sn-preview-html"
+                  style={{
+                    whiteSpace: 'normal',
+                    padding: 0,
+                    height: 300,
+                    maxHeight: 320,
+                    overflow: 'hidden',
+                    display: 'flex',
+                    flexDirection: 'column',
+                  }}
+                >
+                  <HtmlArtifactView
+                    raw={activeDetail.raw}
+                    path={activeDetail.meta.path}
+                    readOnly
+                    compact
+                    hideStatusBar
+                  />
+                </div>
+              ) : (
+                <div className="sn-preview sn-preview-md" style={{ whiteSpace: 'normal' }}>
+                  <ChatMarkdown text={activeDetail.body} ctx={mdCtx} embedMode="off" disableFullscreen />
+                </div>
+              )}
+
+              <div className="sn-foot" style={{ flexWrap: 'wrap' }}>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn soft xs"
+                    onClick={() =>
+                      openFileInPanel(
+                        hostId,
+                        sessionId,
+                        noteTabPath(activeDetail.meta.vaultId, activeDetail.meta.path),
+                      )
+                    }
+                  >
+                    <Icon name="panelRight" size={12} /> {t('openInSplit')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn soft xs"
+                    onClick={() =>
+                      navigate({
+                        kind: 'notes',
+                        vaultId: activeDetail.meta.vaultId,
+                        path: activeDetail.meta.path,
+                        src: effectiveNotesSrc() || undefined,
+                      })
+                    }
+                  >
+                    <Icon name="external" size={12} /> {t('openFullNote')}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="btn primary xs"
+                  onClick={handleInsertIntoChat}
                 >
                   <Icon name="send" size={11} /> {t('insertIntoChat')}
                 </button>

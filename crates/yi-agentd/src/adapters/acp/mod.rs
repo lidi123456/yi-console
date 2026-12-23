@@ -97,6 +97,10 @@ pub(crate) struct State {
     pub(crate) memory_notice: Option<String>,
     /// True when this launch carries `yi_memory` (so compaction / load fallback should re-arm `memory_notice`)
     pub(crate) memory_enabled: bool,
+    /// Client MCP capability instructions still to go out with the next prompt (new session or after compaction)
+    pub(crate) client_mcp_notice: Option<String>,
+    /// Cached Client MCP reminder for re-arming after compaction when `StartSpec` is not passed directly
+    pub(crate) client_mcp_reminder: Option<String>,
     /// Compact cross-account / fallback handoff summary injected if `session/load` falls back to a fresh session
     pub(crate) account_handoff: Option<String>,
     pub(crate) next_id: u64,
@@ -329,6 +333,8 @@ pub async fn run_with_dialect(
                 server["name"] == crate::mcp::MEMORY_SERVER
                     || server["name"] == crate::mcp::CONSOLE_SERVER
             }),
+        client_mcp_notice: super::acp_client_mcp_notice(&spec),
+        client_mcp_reminder: super::acp_client_mcp_reminder(&spec),
         agent: spec
             .agent
             .clone()
@@ -658,6 +664,9 @@ pub(crate) fn build_prompt_blocks(
         if let Some(mem) = st.memory_notice.take() {
             blocks.push(json!({"type":"text","text":mem}));
         }
+        if let Some(mcp_inst) = st.client_mcp_notice.take() {
+            blocks.push(json!({"type":"text","text":mcp_inst}));
+        }
         if let Some(notice) = st.system_notice.take() {
             blocks.push(json!({"type":"text","text":notice}));
         }
@@ -923,6 +932,27 @@ pub(super) fn gateway_tool(name: &str, kind: Option<&str>, title: &str, input: &
         .or_else(|| check_server("yi_notes", &|t| matches!(t, "notes_guide" | "notes_call")))
 }
 
+/// Re-arm post-compaction / fallback notices (`memory_notice` and `client_mcp_notice`) so the next
+/// ACP prompt restores host memory and Client MCP instructions after context compaction or fallback.
+pub(crate) fn rearm_post_compaction_notices(
+    st: &mut State,
+    spec: Option<&StartSpec>,
+    em: &Emitter,
+) {
+    if st.memory_enabled || spec.is_some_and(|s| s.memory_prompt.is_some()) {
+        st.memory_notice = em
+            .memory_prompt_snapshot()
+            .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
+            .or_else(|| spec.and_then(crate::adapters::acp_memory_reminder));
+    }
+    if let Some(notice) = spec
+        .and_then(crate::adapters::acp_client_mcp_reminder)
+        .or_else(|| st.client_mcp_reminder.clone())
+    {
+        st.client_mcp_notice = Some(notice);
+    }
+}
+
 fn prepare_fallback_new_session(
     st: &mut State,
     spec: &StartSpec,
@@ -932,14 +962,9 @@ fn prepare_fallback_new_session(
     st.loading = false;
     st.record_replay = false;
     st.resumed = false;
-    // Re-arm system prompt, personal memory L0 snapshot, and conversation digest for the fresh ACP session
+    // Re-arm system prompt, personal memory L0 snapshot, Client MCP instructions, and conversation digest for the fresh ACP session
     st.system_notice = crate::adapters::acp_system_reminder(spec);
-    if st.memory_enabled || spec.memory_prompt.is_some() {
-        st.memory_notice = em
-            .memory_prompt_snapshot()
-            .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
-            .or_else(|| crate::adapters::acp_memory_reminder(spec));
-    }
+    rearm_post_compaction_notices(st, Some(spec), em);
     if spec.account_handoff.is_some() {
         st.account_handoff = spec.account_handoff.clone();
         em.resume_fallback();

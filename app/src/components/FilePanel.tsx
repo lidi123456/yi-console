@@ -8,7 +8,7 @@ import { getT, trErr, useLang } from '../i18n';
 import { fmtShortcut, isImeComposing, isPrimaryMod } from '../keyboard';
 import { usePageVisible } from '../overview';
 import { isAlreadyExists, isBranchNotMerged, isConflict, isDisconnectedOrTimeout, isUnknownMethod } from '../rpcError';
-import { errorToast, getState, hostStatus, loadSession, navigate, openNewSession, skey, toast, useSessionData, useSessionDiffEvents, useStore } from '../store';
+import { errorToast, getState, hostStatus, loadSession, navigate, openFileInPanel, openNewSession, skey, toast, useSessionData, useSessionDiffEvents, useStore } from '../store';
 import { isTauri, rpc } from '../transport';
 import {
   isHostSession,
@@ -154,6 +154,10 @@ import {
   useSubagentUiVersion,
 } from '../subagentTab';
 import { SubagentView } from './SubagentTab';
+import { effectiveNotesSrc } from '../notes';
+import { isNoteTab, noteTabLabel, noteTabPath, parseNoteTab } from '../noteTabPath';
+import { NoteTabPane } from './notes/NoteTabPane';
+import { NotebookView } from './notebook/NotebookView';
 import { Breadcrumbs } from './filepanel/Breadcrumbs';
 import { TabBar } from './filepanel/TabBar';
 import { Rows } from './filepanel/TreeRows';
@@ -311,6 +315,10 @@ export function FilePanel({
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   // Opened files (tabs); the current file is file
   const [tabs, setTabs] = useState<string[]>([]);
+  const [noteAnchors, setNoteAnchors] = useState<Record<string, { anchor?: string; seq: number }>>({});
+  const [noteTitles, setNoteTitles] = useState<Record<string, string>>({});
+  const nbMetaRef = useRef<Map<string, { etag: string; hasDetached: boolean }>>(new Map());
+  const isIpynb = (p: string) => extOf(p) === 'ipynb';
   const openTabsRef = useRef<string[]>([]);
   const commitTabs = (next: string[] | ((prev: string[]) => string[])) => {
     const resolved = typeof next === 'function' ? next(openTabsRef.current) : next;
@@ -918,6 +926,7 @@ export function FilePanel({
     if (isSideTab(path)) return { file: { kind: 'side', path, rev: nextFileRev() }, fromCache: false };
     if (isSubagentTab(path)) return { file: { kind: 'subagent', path, rev: nextFileRev() }, fromCache: false };
     if (isReviewTab(path)) return { file: { kind: 'review', path, rev: nextFileRev() }, fromCache: false };
+    if (isNoteTab(path)) return { file: { kind: 'note', path, rev: nextFileRev() }, fromCache: false };
     if (isWebTab(path)) return { file: { kind: 'web', path, rev: nextFileRev() }, fromCache: false };
     if (isUntitled(path)) {
       return { file: { kind: 'untitled', path, content: '', draft: untitled.get(path) ?? '', rev: nextFileRev() }, fromCache: false };
@@ -962,7 +971,9 @@ export function FilePanel({
     };
     if (!force) {
       const hit = getCachedFile(diskPath);
-      if (hit) {
+      const skipSkinnyCacheForDiff =
+        wantsDiff && isIpynb(diskPath) && Boolean(nbMetaRef.current.get(norm(diskPath))?.hasDetached);
+      if (hit && !skipSkinnyCacheForDiff) {
         const restored = applyCachedDraft(hit);
         return restored
           ? { file: wrapTab(restored), fromCache: false }
@@ -1053,6 +1064,33 @@ export function FilePanel({
           } else {
             throw err;
           }
+        }
+      } else if (isIpynb(diskPath)) {
+        try {
+          const r = await rpc<{ path: string; content: string; size: number; modified: number; etag: string; detachedCount?: number; hasDetached?: boolean }>(
+            hostId,
+            'fs.readNotebook',
+            wantsDiff ? { path: diskPath, maxInlineOutputBytes: 0 } : { path: diskPath },
+          );
+          const cleanPath = unverbatim(r.path || diskPath);
+          nbMetaRef.current.set(norm(cleanPath), {
+            etag: r.etag,
+            hasDetached: Boolean((r.detachedCount ?? 0) > 0 || r.hasDetached),
+          });
+          opened = {
+            kind: 'text',
+            path: cleanPath,
+            content: r.content,
+            draft: r.content,
+            truncated: false,
+            size: r.size,
+            modified: r.modified,
+            rev: nextFileRev(),
+          };
+        } catch (err) {
+          if (!isUnknownMethod(err)) throw err;
+          const r = await rpc<FsReadResult>(hostId, 'fs.read', { path: diskPath });
+          opened = openFileFromFsRead(r, nextFileRev());
         }
       } else {
         const r = await rpc<FsReadResult>(hostId, 'fs.read', { path: diskPath });
@@ -1172,6 +1210,44 @@ export function FilePanel({
       };
       putCachedFile(fresh);
       return wrapTab(fresh);
+    }
+    if (isIpynb(targetPath)) {
+      try {
+        const r = await rpc<{ path: string; content: string; size: number; modified: number; etag: string; detachedCount?: number; hasDetached?: boolean }>(
+          hostId,
+          'fs.readNotebook',
+          { path: targetPath },
+        );
+        const cleanPath = unverbatim(r.path || targetPath);
+        const prevMeta = nbMetaRef.current.get(norm(cleanPath));
+        nbMetaRef.current.set(norm(cleanPath), {
+          etag: r.etag,
+          hasDetached: Boolean((r.detachedCount ?? 0) > 0 || r.hasDetached),
+        });
+        if (
+          cached.kind === 'text' &&
+          r.modified === cached.modified &&
+          r.size === cached.size &&
+          r.content === cached.content &&
+          prevMeta?.etag === r.etag
+        ) {
+          return 'unchanged';
+        }
+        const fresh: OpenDiskFile = {
+          kind: 'text',
+          path: cleanPath,
+          content: r.content,
+          draft: r.content,
+          truncated: false,
+          size: r.size,
+          modified: r.modified,
+          rev: nextFileRev(),
+        };
+        putCachedFile(fresh);
+        return wrapTab(fresh);
+      } catch (err) {
+        if (!isUnknownMethod(err)) throw err;
+      }
     }
     const r = await rpc<{ unchanged?: boolean } & FsReadResult>(hostId, 'fs.read', {
       path: targetPath,
@@ -1484,6 +1560,7 @@ export function FilePanel({
   /** Whether to open the preview when opening a file: CSV defaults to the table; Markdown reuses the last choice of source / split / preview, and isn't preview-only when jumping to a line */
   const previewFor = (path: string, at?: unknown) => {
     const dp = stripDiffTabPrefix(path);
+    if (isIpynb(dp)) return setPreview(!at), setMdSplit(false);
     if (isCsv(dp)) return setPreview(!at), setMdSplit(false);
     if (isHtml(dp)) return setPreview(false), setMdSplit(false);
     if (!isMarkdown(dp)) return setPreview(false), setMdSplit(false);
@@ -1514,7 +1591,7 @@ export function FilePanel({
     const seq = ++openSeqRef.current;
     setOpeningPath(null);
     const rawPath = unverbatim(path0);
-    const isSpecial = isSideTab(rawPath) || isSubagentTab(rawPath) || isReviewTab(rawPath) || isWebTab(rawPath) || isUntitled(rawPath) || isCommitTab(rawPath);
+    const isSpecial = isSideTab(rawPath) || isSubagentTab(rawPath) || isReviewTab(rawPath) || isNoteTab(rawPath) || isWebTab(rawPath) || isUntitled(rawPath) || isCommitTab(rawPath);
     const diskPath = isSpecial ? rawPath : stripDiffTabPrefix(rawPath);
     const g = isSpecial ? undefined : diffGitOf(diskPath);
     const isDel = !!g && gitMark(g.status)[0] === 'D';
@@ -1546,7 +1623,7 @@ export function FilePanel({
     const prevPoint =
       !curOpen
         ? null
-        : cur.kind === 'side' || cur.kind === 'review' || cur.kind === 'subagent'
+        : cur.kind === 'side' || cur.kind === 'review' || cur.kind === 'subagent' || cur.kind === 'note'
           ? { path: cur.path, line: 1, col: 0, diff: false }
           : cur.kind !== 'web' && cur.kind !== 'untitled'
             ? {
@@ -1678,13 +1755,13 @@ export function FilePanel({
       ) {
         recordNavJump(
           prevPoint,
-          finalFile.kind === 'side' || finalFile.kind === 'review' || finalFile.kind === 'subagent'
+          finalFile.kind === 'side' || finalFile.kind === 'review' || finalFile.kind === 'subagent' || finalFile.kind === 'note'
             ? { path: tabPath, line: 1, col: 0, diff: false }
             : { path: tabPath, line: at?.line ?? 1, col: at?.col ?? 0, diff: tabIsDiff, side: at?.side, comparePath: nextCompare?.path },
         );
       }
       curPosRef.current =
-        finalFile.kind === 'side' || finalFile.kind === 'review' || finalFile.kind === 'subagent'
+        finalFile.kind === 'side' || finalFile.kind === 'review' || finalFile.kind === 'subagent' || finalFile.kind === 'note'
           ? { path: tabPath, line: 1, col: 0, side: undefined }
           : { path: tabPath, line: at?.line ?? 1, col: at?.col ?? 0, side: at?.side };
       commitFile(finalFile);
@@ -1693,8 +1770,8 @@ export function FilePanel({
       } else {
         commitTabs((t) => upsertOpenTab(t, tabPath, path));
       }
-      // The live picture / side chat needs the room: hide the tree for this session
-      if (isAiTab(tabPath) || isSideTab(tabPath) || isSubagentTab(tabPath)) setTree(false);
+      // The live picture / side chat / note tab needs the room: hide the tree for this session
+      if (isAiTab(tabPath) || isSideTab(tabPath) || isSubagentTab(tabPath) || isNoteTab(tabPath)) setTree(false);
       setSaveState(null);
       if (isDiffTab(tabPath)) {
         setPreview(false);
@@ -1803,8 +1880,14 @@ export function FilePanel({
                 );
               }
             }
+            if (isNoteTab(targetPath)) {
+              setNoteAnchors((prev) => ({
+                ...prev,
+                [targetPath]: { anchor: r.noteAnchor, seq: (prev[targetPath]?.seq ?? 0) + 1 },
+              }));
+            }
             const isVirtual =
-              isWebTab(targetPath) || isAiTab(targetPath) || isSideTab(targetPath) || isSubagentTab(targetPath) || isReviewTab(targetPath) || isUntitled(targetPath) || isCommitTab(targetPath);
+              isWebTab(targetPath) || isAiTab(targetPath) || isSideTab(targetPath) || isSubagentTab(targetPath) || isReviewTab(targetPath) || isNoteTab(targetPath) || isUntitled(targetPath) || isCommitTab(targetPath);
             const likelyFile = !/[\\/]$/.test(targetPath) && hasFileExt(targetPath);
             if (!r.line && !r.diff && !isVirtual && !likelyFile && (await revealRef.current(targetPath))) continue;
             const res = await openFileInternalRef.current(
@@ -1885,6 +1968,7 @@ export function FilePanel({
         const isDiffT = isDiffTab(t);
         const dp = isDiffT ? stripDiffTabPrefix(t) : t;
         const dirHint = rel(parentOf(dp)) === '.' ? '' : rel(parentOf(dp));
+        const parsedNote = isNoteTab(t) ? parseNoteTab(t) : null;
         return {
           label: isSideTab(t)
             ? sideTabLabel(t)
@@ -1892,9 +1976,11 @@ export function FilePanel({
               ? subagentTabInfo(t).label
               : isReviewTab(t)
                 ? reviewTabLabel(t)
-                : isWebTab(t)
-                  ? webTabTitle(t)
-                  : commitTabLabel(t) ?? nameOf(t),
+                : isNoteTab(t)
+                  ? (noteTitles[t] || noteTabLabel(t))
+                  : isWebTab(t)
+                    ? webTabTitle(t)
+                    : commitTabLabel(t) ?? nameOf(t),
           icon: isSideTab(t)
             ? isRevSide
               ? 'review'
@@ -1903,14 +1989,22 @@ export function FilePanel({
               ? 'chat'
               : isReviewTab(t)
                 ? 'review'
-                : isWebTab(t)
-                  ? 'globe'
-                  : isCommitTab(t) || isDiffT
-                    ? 'diff'
-                    : 'file',
+                : isNoteTab(t)
+                  ? (parsedNote?.path.toLowerCase().endsWith('.ipynb')
+                      ? 'code'
+                      : /\.html?$/i.test(parsedNote?.path ?? '')
+                        ? 'globe'
+                        : 'note')
+                  : isWebTab(t)
+                    ? 'globe'
+                    : isCommitTab(t) || isDiffT
+                      ? 'diff'
+                      : 'file',
           hint: isSideTab(t) || isSubagentTab(t) || isReviewTab(t) || isCommitTab(t) || isUntitled(t)
             ? undefined
-            : isWebTab(t)
+            : isNoteTab(t)
+              ? parsedNote?.path
+              : isWebTab(t)
               ? (!isAiTab(t) && parseWebTab(t).profileId
                   ? (getCachedBrowserProfile(hostId, parseWebTab(t).profileId)?.name ?? parseWebTab(t).profileId)
                   : undefined)
@@ -2096,7 +2190,7 @@ export function FilePanel({
         },
         load: async (target) => {
           const isSpecial =
-            isSideTab(target) || isSubagentTab(target) || isReviewTab(target) || isWebTab(target) || isUntitled(target) || !!parseCommitTab(target);
+            isSideTab(target) || isSubagentTab(target) || isReviewTab(target) || isNoteTab(target) || isWebTab(target) || isUntitled(target) || !!parseCommitTab(target);
           const diskTarget = isSpecial ? target : stripDiffTabPrefix(target);
           const g = !isSpecial ? diffGitOf(diskTarget) : undefined;
           const isDel = !!g && gitMark(g.status)[0] === 'D';
@@ -2182,6 +2276,43 @@ export function FilePanel({
     }
   }, [tabs.length, file]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const cleanupClosedNoteAndNbTabs = (closedPaths: readonly string[], remainingTabs: readonly string[]) => {
+    const closedNotes = closedPaths.filter(isNoteTab);
+    if (closedNotes.length) {
+      setNoteAnchors((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const p of closedNotes) {
+          if (p in next) {
+            delete next[p];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setNoteTitles((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const p of closedNotes) {
+          if (p in next) {
+            delete next[p];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+    for (const p of closedPaths) {
+      if (!isDiskBackedTabKey(p)) continue;
+      const dp = stripDiffTabPrefix(p);
+      if (!isIpynb(dp)) continue;
+      const dn = norm(dp);
+      if (!remainingTabs.some((t) => isDiskBackedTabKey(t) && norm(stripDiffTabPrefix(t)) === dn)) {
+        nbMetaRef.current.delete(dn);
+      }
+    }
+  };
+
   /** Close a tab: if it's the current file, switch to its neighbor; once all are closed, go back to tree only.
    *  When a sibling normal/`diff:` tab for the same disk file survives, keep the shared dirty draft without prompting. */
   const closeTab = async (path: string) => {
@@ -2205,6 +2336,7 @@ export function FilePanel({
       cleanupReviewTab(path);
       cleanupSideTab(path);
       cleanupClosedWebTab(hostId, path);
+      cleanupClosedNoteAndNbTabs([path], rest);
       if (!standalone && isSubagentTab(path)) {
         forgetDesktopSubagentTabs(hostId, sessionId, [path]);
       }
@@ -2231,6 +2363,7 @@ export function FilePanel({
       cleanupSideTab(x);
       cleanupClosedWebTab(hostId, x);
     });
+    cleanupClosedNoteAndNbTabs(actuallyClosed, rest);
     if (!standalone) {
       const closedSubPaths = actuallyClosed.filter(isSubagentTab);
       if (closedSubPaths.length) forgetDesktopSubagentTabs(hostId, sessionId, closedSubPaths);
@@ -2345,11 +2478,12 @@ export function FilePanel({
     const r = norm(root);
     const inRoot = (p: string) => norm(p).startsWith(r + '/');
     const savedKeep = (saved?.tabs ?? [])
-      .map((t) => (isSideTab(t) || isWebTab(t) || isUntitled(t) ? t : unverbatim(t)))
+      .map((t) => (isSideTab(t) || isWebTab(t) || isUntitled(t) || isNoteTab(t) ? t : unverbatim(t)))
       .filter((t) => {
         if (isSideTab(t)) return hostSessions.some((s) => s.id === sideTabSession(t) && s.parentId === sessionId && (s.sideChat || !!s.review));
         if (isUntitled(t)) return untitled.has(t);
         if (isAiTab(t)) return aiTabSession(t) === sessionId;
+        if (isNoteTab(t)) return parseNoteTab(t) !== null;
         if (isWebTab(t)) return !webTabFile(t) || inRoot(webTabFile(t)!);
         if (isCommitTab(t) || isReviewTab(t) || isSubagentTab(t)) return false;
         const dp = stripDiffTabPrefix(t);
@@ -2357,7 +2491,7 @@ export function FilePanel({
       });
     const keep = [...new Set([...savedKeep, ...memSubTabs])];
     const savedCur = saved?.current
-      ? isSideTab(saved.current) || isWebTab(saved.current) || isUntitled(saved.current)
+      ? isSideTab(saved.current) || isWebTab(saved.current) || isUntitled(saved.current) || isNoteTab(saved.current)
         ? saved.current
         : unverbatim(saved.current)
       : null;
@@ -2415,7 +2549,7 @@ export function FilePanel({
       // On desktop, auto-hide the tree when restoring an AI browser / side chat / subagent tab unless explicitly toggled for this session.
       if (!forChanges.current) {
         if (window.matchMedia('(max-width: 760px)').matches) setTreeOpen(false);
-        else if ((isAiTab(f.path) || isSideTab(f.path) || isSubagentTab(f.path)) && lsGet<boolean | null>(treeOpenKey, null) === null) setTreeOpen(false);
+        else if ((isAiTab(f.path) || isSideTab(f.path) || isSubagentTab(f.path) || isNoteTab(f.path)) && lsGet<boolean | null>(treeOpenKey, null) === null) setTreeOpen(false);
       }
     });
   }, [root]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2644,12 +2778,38 @@ export function FilePanel({
     const targetRev = f.rev;
     setSaveState('saving');
     try {
-      const r = await rpc<{ modified: number; size: number }>(hostId, 'fs.write', {
-        path: targetDiskPath,
-        content: draftText,
-        expectModified: overwrite ? undefined : f.modified,
-        expectSize: overwrite ? undefined : f.size,
-      });
+      let r: { modified: number; size: number; etag?: string };
+      if (isIpynb(targetDiskPath)) {
+        try {
+          const prevNb = nbMetaRef.current.get(norm(targetDiskPath));
+          r = await rpc<{ modified: number; size: number; etag?: string }>(hostId, 'fs.writeNotebook', {
+            path: targetDiskPath,
+            content: draftText,
+            expectedEtag: overwrite ? undefined : prevNb?.etag,
+          });
+          if (r.etag) {
+            nbMetaRef.current.set(norm(targetDiskPath), {
+              etag: r.etag,
+              hasDetached: Boolean(prevNb?.hasDetached && draftText.includes('__yiOutputRef')),
+            });
+          }
+        } catch (err) {
+          if (!isUnknownMethod(err)) throw err;
+          r = await rpc<{ modified: number; size: number }>(hostId, 'fs.write', {
+            path: targetDiskPath,
+            content: draftText,
+            expectModified: overwrite ? undefined : f.modified,
+            expectSize: overwrite ? undefined : f.size,
+          });
+        }
+      } else {
+        r = await rpc<{ modified: number; size: number }>(hostId, 'fs.write', {
+          path: targetDiskPath,
+          content: draftText,
+          expectModified: overwrite ? undefined : f.modified,
+          expectSize: overwrite ? undefined : f.size,
+        });
+      }
       deleteDirtyDraft(hostId, norm(targetDiskPath));
       putCachedFile({ ...f, path: targetDiskPath, content: draftText, draft: draftText, modified: r.modified, size: r.size });
       const live = fileRef.current;
@@ -2681,6 +2841,80 @@ export function FilePanel({
     }
   };
 
+  const saveRef = useRef(save);
+  saveRef.current = save;
+
+  const handleNotebookSave = useCallback(() => {
+    void saveRef.current();
+  }, []);
+
+  const handleNotebookLoadOutput = useCallback(
+    async (ref: { id: string; sha256?: string }) => {
+      const cur = fileRef.current;
+      if (!cur || !isWorkspaceFileTab(cur) || cur.kind === 'untitled') return null;
+      const dp = stripDiffTabPrefix(cur.path);
+      const nbMeta = nbMetaRef.current.get(norm(dp));
+      return rpc<{ value: unknown; mime: string }>(hostId, 'fs.readNotebookOutput', {
+        path: dp,
+        refId: ref.id,
+        expectedEtag: nbMeta?.etag,
+        expectedSha256: ref.sha256,
+      });
+    },
+    [hostId],
+  );
+
+  const handleNotebookLoadFullRaw = useCallback(async () => {
+    const cur = fileRef.current;
+    if (!cur || !isWorkspaceFileTab(cur) || cur.kind === 'untitled') return null;
+    const dp = stripDiffTabPrefix(cur.path);
+    try {
+      const r = await rpc<{ content: string; etag?: string; detachedCount?: number }>(hostId, 'fs.readNotebook', {
+        path: dp,
+        maxInlineOutputBytes: 0,
+      });
+      if (r.etag) {
+        const prevMeta = nbMetaRef.current.get(norm(dp));
+        nbMetaRef.current.set(norm(dp), {
+          etag: r.etag,
+          hasDetached: prevMeta?.hasDetached ?? Boolean((r.detachedCount ?? 0) > 0),
+        });
+      }
+      return r.content;
+    } catch (err) {
+      if (!isUnknownMethod(err)) throw err;
+      const r = await rpc<FsReadResult>(hostId, 'fs.read', { path: dp });
+      return r.content ?? null;
+    }
+  }, [hostId]);
+
+  const handleNotebookConflictReload = useCallback(() => {
+    const cur = fileRef.current;
+    if (!cur || cur.kind !== 'text') return;
+    if (isDirtyOpenFile(cur) || hasUnsyncedEdits()) {
+      setSaveState('conflict');
+      return;
+    }
+    dropCachedFile(stripDiffTabPrefix(cur.path));
+    void revalidateActiveRef.current(cur, false, cur.path);
+  }, []);
+
+  const handleNotebookOpenNoteLink = useCallback(
+    (vaultId: string, notePath: string, anchor?: string, opts?: { newView?: boolean }) => {
+      if (opts?.newView || !sessionId) {
+        navigate({ kind: 'notes', vaultId, path: notePath, anchor, src: effectiveNotesSrc() || undefined });
+        return;
+      }
+      openFileInPanel(
+        hostId,
+        sessionId,
+        noteTabPath(vaultId, notePath),
+        anchor ? { noteAnchor: anchor } : undefined,
+      );
+    },
+    [hostId, sessionId],
+  );
+
   // Turn ended: refresh the tree; reread open files that have no local edits so the agent's changes show up immediately
   const prevStatus = useRef(status);
   useEffect(() => {
@@ -2691,18 +2925,22 @@ export function FilePanel({
     const f = fileRef.current;
     if (f && openTabsRef.current.includes(f.path) && !isDirtyOpenFile(f) && !hasUnsyncedEdits() && isReloadableTextDiskTab(f)) {
       const fDiskPath = stripDiffTabPrefix(f.path);
-      const fIsDiff = isDiffTab(f.path);
+      const prevNbEtag = isIpynb(fDiskPath) ? nbMetaRef.current.get(norm(fDiskPath))?.etag : undefined;
       dropCachedFile(fDiskPath);
-      rpc<FsReadResult>(hostId, 'fs.read', { path: fDiskPath })
-        .then((r) => {
+      readFileWithMeta(f.path, true, true)
+        .then((res) => {
+          const nextF = res?.file;
+          if (!nextF || (nextF.kind !== 'text' && nextF.kind !== 'binary')) return;
+          const nextNbEtag = isIpynb(fDiskPath) ? nbMetaRef.current.get(norm(fDiskPath))?.etag : undefined;
           const unchanged =
-            r.modified === f.modified &&
-            r.size === f.size &&
-            (f.kind === 'text' ? !r.binary && r.content === f.content && r.truncated === f.truncated && !!r.notUtf8 === !!f.notUtf8 : r.binary);
+            nextF.kind === f.kind &&
+            nextF.modified === f.modified &&
+            nextF.size === f.size &&
+            prevNbEtag === nextNbEtag &&
+            (f.kind === 'text' && nextF.kind === 'text'
+              ? nextF.content === f.content && nextF.truncated === f.truncated && !!nextF.notUtf8 === !!f.notUtf8
+              : true);
           if (unchanged) return;
-          const nextDiskF = openFileFromFsRead(r, nextFileRev());
-          putCachedFile(nextDiskF);
-          const nextF = fIsDiff ? { ...nextDiskF, path: diffTabPath(nextDiskF.path) } : nextDiskF;
           const live = fileRef.current;
           if (
             !live ||
@@ -2814,6 +3052,23 @@ export function FilePanel({
         fileRef.current = { ...curMoved, path: moveTab(curMoved.path) };
       }
       setFile((cur) => (cur && moveTab(cur.path) !== cur.path ? { ...cur, path: moveTab(cur.path) } : cur));
+      // Migrate cached notebook etag/detached metadata across renamed files or parent folders
+      const oldNorm = norm(path);
+      const newNorm = norm(to);
+      let nbMetaChanged = false;
+      const migratedNbMeta = new Map<string, { etag: string; hasDetached: boolean }>();
+      for (const [k, v] of nbMetaRef.current.entries()) {
+        if (k === oldNorm) {
+          migratedNbMeta.set(newNorm, v);
+          nbMetaChanged = true;
+        } else if (k.startsWith(oldNorm + '/')) {
+          migratedNbMeta.set(newNorm + k.slice(oldNorm.length), v);
+          nbMetaChanged = true;
+        } else {
+          migratedNbMeta.set(k, v);
+        }
+      }
+      if (nbMetaChanged) nbMetaRef.current = migratedNbMeta;
       const moved = [...expandedRef.current].filter((d) => move(d) !== d).map(move);
       setExpanded((x) => new Set([...x].map(move)));
       await load(parentOf(path));
@@ -2832,7 +3087,7 @@ export function FilePanel({
   };
   const isUntrackedGit = (f: GitFile) => f.status === 'new' || f.status === '??';
   const tabDiskPath = (t: string): string | null => {
-    if (isSideTab(t) || isSubagentTab(t) || isReviewTab(t) || isCommitTab(t) || isUntitled(t)) return null;
+    if (isSideTab(t) || isSubagentTab(t) || isReviewTab(t) || isNoteTab(t) || isCommitTab(t) || isUntitled(t)) return null;
     if (isWebTab(t)) return webTabFile(t);
     return stripDiffTabPrefix(t);
   };
@@ -4197,6 +4452,10 @@ export function FilePanel({
   const md = !!file && hasTextBuffer(file) && isMarkdown(curDiskPath ?? file.path);
   const csv = !!file && hasTextBuffer(file) && isCsv(curDiskPath ?? file.path);
   const html = !!file && hasTextBuffer(file) && isHtml(curDiskPath ?? file.path);
+  const ipynb = !!file && hasTextBuffer(file) && isIpynb(curDiskPath ?? file.path);
+  const ipynbHasDetached = Boolean(
+    ipynb && file && nbMetaRef.current.get(norm(curDiskPath ?? stripDiffTabPrefix(file.path)))?.hasDetached,
+  );
   const relOpen = (r: string) =>
     !root || /^([a-zA-Z]:)?[\\/]/.test(r) ? r : join(root, r.split('/').join(sepOf(root)));
   const layout: 'split' | 'unified' = diffLayout === 'split' && wide() ? 'split' : 'unified';
@@ -4211,6 +4470,53 @@ export function FilePanel({
   // ---------- Full-file diff (VS Code style): both whole files, falling back to the hunk-only diff ----------
   /** Revisions to fetch for the current view: working tree vs HEAD/merge-base, turn checkpoint pair, or commit vs parent */
   const isTurnSnapshot = diffScope === 'turn' && !!activeTurnCkpt?.endRef;
+  // When opening diff:<path>.ipynb while a skinny detached buffer is loaded (and clean), upgrade
+  // to the full working-tree text so MergeDiff never compares git.blob against `__yiOutputRef` placeholders.
+  const [nbDiffUpgradeFailedKey, setNbDiffUpgradeFailedKey] = useState<string | null>(null);
+  const activeNbDiffKey =
+    file && viewing === 'diff' && ipynb && !isTurnSnapshot && file.kind === 'text' && ipynbHasDetached
+      ? `${hostId}\n${norm(curDiskPath ?? stripDiffTabPrefix(file.path))}\n${file.rev}`
+      : null;
+  useEffect(() => {
+    if (!activeNbDiffKey || !file || file.kind !== 'text') return;
+    if (file.draft !== file.content) return;
+    const dp = curDiskPath ?? stripDiffTabPrefix(file.path);
+    let cancelled = false;
+    rpc<{ path?: string; content: string; size: number; modified: number; etag?: string; detachedCount?: number; hasDetached?: boolean }>(
+      hostId,
+      'fs.readNotebook',
+      { path: dp, maxInlineOutputBytes: 0 },
+    )
+      .then((r) => {
+        if (cancelled) return;
+        const cur = fileRef.current;
+        if (!cur || cur.kind !== 'text' || cur.rev !== file.rev || cur.draft !== cur.content) return;
+        const cleanPath = unverbatim(r.path || dp);
+        nbMetaRef.current.set(norm(cleanPath), {
+          etag: r.etag ?? nbMetaRef.current.get(norm(cleanPath))?.etag ?? '',
+          hasDetached: Boolean((r.detachedCount ?? 0) > 0 || r.hasDetached),
+        });
+        const fullDisk: OpenDiskFile = {
+          kind: 'text',
+          path: cleanPath,
+          content: r.content,
+          draft: r.content,
+          truncated: false,
+          size: r.size,
+          modified: r.modified,
+          rev: nextFileRev(),
+        };
+        putCachedFile(fullDisk);
+        const wrapped: OpenFile = isDiffTab(cur.path) ? { ...fullDisk, path: diffTabPath(fullDisk.path) } : fullDisk;
+        commitFile(wrapped);
+      })
+      .catch(() => {
+        if (!cancelled) setNbDiffUpgradeFailedKey(activeNbDiffKey);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNbDiffKey, hostId]); // eslint-disable-line react-hooks/exhaustive-deps
   mergeEditableRef.current =
     !!file && viewing === 'diff' && file.kind !== 'commit' && !isTurnSnapshot && isEditableTextContent(file);
   const diffBaseRev = isTurnSnapshot
@@ -4256,11 +4562,18 @@ export function FilePanel({
   const full: { a: string; b: string } | null | undefined = (() => {
     if (!file) return null;
     if (viewing === 'compare') {
+      if (ipynbHasDetached) return null;
       return compare && hasTextBuffer(file) && (file.kind === 'untitled' || !file.truncated)
         ? { a: file.draft, b: compare.text }
         : null;
     }
     if (!blobSpecs.length) return null;
+    if (viewing === 'diff' && ipynb && !isTurnSnapshot && file.kind === 'text' && ipynbHasDetached) {
+      // Never feed skinny `__yiOutputRef` placeholders into editable MergeDiff: wait for full upgrade
+      // when clean, or fall back to read-only hunk diff if dirty or upgrade failed.
+      if (file.draft !== file.content || nbDiffUpgradeFailedKey === activeNbDiffKey) return null;
+      return undefined;
+    }
     const stale = staleBlobs.current.key === gitKey(hostId, cwd) ? staleBlobs.current.blobs : {};
     const texts = blobSpecs.map(([r, p]) => {
       const k = blobKey(r, p);
@@ -5578,6 +5891,41 @@ export function FilePanel({
         />
       );
     })()
+  ) : file.kind === 'note' ? (
+    <NoteTabPane
+      key={file.path}
+      hostId={hostId}
+      sessionId={sessionId}
+      tabPath={file.path}
+      fullscreen={fullscreen}
+      anchor={noteAnchors[file.path]?.anchor ?? null}
+      anchorSeq={noteAnchors[file.path]?.seq ?? 0}
+      onClose={() => void closeTab(file.path)}
+      onRenamed={(oldPath, nextPath) => {
+        commitTabs((prev) => renameOpenTabInPlace(prev, oldPath, nextPath) ?? prev);
+        setNoteAnchors((prev) => {
+          const curA = prev[oldPath];
+          if (!curA) return prev;
+          const next = { ...prev, [nextPath]: curA };
+          delete next[oldPath];
+          return next;
+        });
+        setNoteTitles((prev) => {
+          const curT = prev[oldPath];
+          if (!curT) return prev;
+          const next = { ...prev, [nextPath]: curT };
+          delete next[oldPath];
+          return next;
+        });
+        if (fileRef.current?.path === oldPath) {
+          commitFile({ kind: 'note', path: nextPath, rev: nextFileRev() });
+        }
+      }}
+      onTitleChange={(title) => {
+        const keyPath = file.path;
+        setNoteTitles((prev) => (prev[keyPath] === title ? prev : { ...prev, [keyPath]: title }));
+      }}
+    />
   ) : file.kind === 'review' ? (
     <ReviewPane
       key={reviewTabSession(file.path)}
@@ -5745,6 +6093,26 @@ export function FilePanel({
         />
       </div>
     </div>
+  ) : ipynb && hasTextBuffer(file) ? (
+    <NotebookView
+      key={`${file.path}#${file.rev}`}
+      raw={file.draft}
+      path={curDiskPath ?? file.path}
+      readOnly={!isEditableTextContent(file)}
+      dirty={dirty}
+      compact={treeOpen || !wide()}
+      viewMode={preview ? 'notebook' : 'raw'}
+      onViewModeChange={(m) => setPreview(m === 'notebook')}
+      hideModeToggle
+      hasDetached={ipynbHasDetached}
+      onChange={(nextRaw) => updateFileDraft(file.path, file.rev, nextRaw)}
+      onSave={handleNotebookSave}
+      onLoadOutput={handleNotebookLoadOutput}
+      onLoadFullRaw={handleNotebookLoadFullRaw}
+      onConflictReload={handleNotebookConflictReload}
+      onOpenFileLink={(p, line) => void openFile(relOpen(p), false, line ? { line } : undefined)}
+      onOpenNoteLink={handleNotebookOpenNoteLink}
+    />
   ) : csv && preview && hasTextBuffer(file) ? (
     <CsvView text={file.draft} tsv={extOf(file.path) === 'tsv'} />
   ) : (
@@ -5877,6 +6245,7 @@ export function FilePanel({
           sideTabLabel={sideTabLabel}
           subagentTabInfo={subagentTabInfo}
           reviewTabLabel={reviewTabLabel}
+          noteTitles={noteTitles}
           nameOf={nameOf}
           rel={rel}
           gitOf={gitOf}
@@ -6018,7 +6387,7 @@ export function FilePanel({
                 <Icon name="diff" size={14} />
               </button>
             )}
-            {(csv || html) && viewing === 'file' && (
+            {(csv || html || ipynb) && viewing === 'file' && (
               <div className="seg wp-seg">
                 <button className={!preview ? 'active' : ''} onClick={() => { flushActiveEditor(); setPreview(false); }}>
                   {tx('source')}
@@ -6028,7 +6397,7 @@ export function FilePanel({
                   onClick={() => { flushActiveEditor(); setPreview(true); }}
                   title={html ? tx('showsTheSavedFileRefreshes') : undefined}
                 >
-                  {csv ? tx('table') : tx('preview')}
+                  {csv ? tx('table') : ipynb ? tx('notebookModeLabel') : tx('preview')}
                 </button>
               </div>
             )}
