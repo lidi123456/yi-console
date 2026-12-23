@@ -960,9 +960,9 @@ export type EventBody =
   | { kind: 'assistant_text'; id: string; text: string }
   /** Questions on the reply `id` that don't block the turn (Codex request_user_input_async); answered with an ordinary message */
   | { kind: 'async_question'; id: string; questions: Question[] }
-  | { kind: 'assistant_delta'; id: string; delta: string; deltaSeq?: number; afterSeq?: number }
+  | { kind: 'assistant_delta'; id: string; delta: string; deltaSeq?: number; deltaSeqStart?: number; afterSeq?: number }
   | { kind: 'thinking'; id: string; text: string }
-  | { kind: 'thinking_delta'; id: string; delta: string; deltaSeq?: number; afterSeq?: number }
+  | { kind: 'thinking_delta'; id: string; delta: string; deltaSeq?: number; deltaSeqStart?: number; afterSeq?: number }
   | { kind: 'tool_call'; id: string; name: string; title: string; input?: unknown; diffs?: FileDiff[] }
   | { kind: 'tool_result'; id: string; output: string; isError: boolean }
   | {

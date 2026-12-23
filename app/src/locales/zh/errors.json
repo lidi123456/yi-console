@@ -1075,6 +1075,8 @@
     "queueAlreadySent": "这条消息已经发出了",
     "queuedImageMissing": "队列中消息的图片已不存在",
     "restartFailed": "重启会话失败：{{cause}}",
+    "retrying": "出现临时错误，正在重试：{{cause}}",
+    "retryingGeneric": "出现临时错误，正在重试…",
     "reviewNoRenameTitle": "只读代码审阅会话不能通过 MCP 修改标题",
     "running": "会话正在运行中",
     "steerUnavailable": "当前消息暂不支持中途插队，已保留在队列中",

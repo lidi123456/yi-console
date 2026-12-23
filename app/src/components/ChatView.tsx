@@ -115,7 +115,7 @@ type Item =
       answers?: QuestionAnswer[];
     }
   | { k: 'plan'; key: string; seq?: number; plan: PlanState }
-  | { k: 'note'; key: string; seq?: number; text: string; tone: 'err' | 'muted' }
+  | { k: 'note'; key: string; seq?: number; text: string; tone: 'err' | 'muted'; retry?: boolean }
   | { k: 'bgdone'; key: string; seq?: number; status: 'done' | 'failed' | 'stopped' | 'other'; label: string; what: string; subagent?: boolean; taskId?: string }
   | { k: 'compact'; key: string; seq?: number; ev: HubEvent & { kind: 'compact' } }
   /** One usage-limit episode: the hit plus the latest decision about the automatic continue */
@@ -377,6 +377,14 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
                     : t('backgroundTask', { v: bg[1].trim() });
             const what = (sub ? bg[2].replace(/^subagent /, '') : bg[2]).replace(/\s+/g, ' ').trim();
             items.push({ k: 'bgdone', key, seq: e.seq, status: s, label, what });
+          } else if (d?.key === 'session.retrying' || d?.key === 'session.retryingGeneric') {
+            const text = trErr(e.text, d);
+            const prev = items[items.length - 1];
+            if (prev && prev.k === 'note' && prev.retry) {
+              prev.text = text;
+            } else {
+              items.push({ k: 'note', key, seq: e.seq, text, tone: 'muted', retry: true });
+            }
           } else if (e.text.trim() || d) {
             items.push({ k: 'note', key, seq: e.seq, text: trErr(e.text, d), tone: 'muted' });
           }

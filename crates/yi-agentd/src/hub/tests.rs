@@ -7564,9 +7564,25 @@ fn live_buffer_tracks_text_and_thinking_with_delta_seq_after_seq_and_claude_id_c
     assert!(snap.thinking.is_empty());
     assert_eq!(snap.text.len(), 1);
 
-    // ToolCall clears live_thinking (without clearing live_text)
+    // Async subagent-binding ToolCall (_yiTaskId) preserves active live_text and live_thinking
     hub.emit("s-live", 0, EventBody::thinking_delta("t2", "More thought"));
     assert_eq!(hub.live_snapshot("s-live").unwrap().thinking.len(), 1);
+    hub.emit(
+        "s-live",
+        0,
+        EventBody::ToolCall {
+            id: "tc-sub".into(),
+            name: "Agent".into(),
+            title: "Subagent".into(),
+            input: json!({ "_yiTaskId": "task-1" }),
+            diffs: vec![],
+        },
+    );
+    let snap = hub.live_snapshot("s-live").unwrap();
+    assert_eq!(snap.thinking.len(), 1);
+    assert_eq!(snap.text.len(), 1);
+
+    // Normal ToolCall clears both live_thinking and any abandoned unclosed live_text
     hub.emit(
         "s-live",
         0,
@@ -7578,12 +7594,19 @@ fn live_buffer_tracks_text_and_thinking_with_delta_seq_after_seq_and_claude_id_c
             diffs: vec![],
         },
     );
-    let snap = hub.live_snapshot("s-live").unwrap();
-    assert!(snap.thinking.is_empty());
-    assert_eq!(snap.text.len(), 1);
+    assert!(hub.live_snapshot("s-live").unwrap().is_empty());
 
-    // Claude finalized AssistantText "<msg_id>:<block_index>" clears live_text and live_thinking
+    // Starting a new streaming segment id supersedes an abandoned earlier segment id (no orphan concatenation)
+    hub.emit("s-live", 0, EventBody::assistant_delta("orphan_1", "Half sentence"));
+    hub.emit("s-live", 0, EventBody::assistant_delta("fresh_2", "Fresh retry"));
+    let snap = hub.live_snapshot("s-live").unwrap();
+    assert_eq!(snap.text.len(), 1);
+    assert_eq!(snap.text[0].id, "fresh_2");
+    assert_eq!(snap.text[0].text, "Fresh retry");
+
+    // Claude finalized AssistantText "<msg_id>:<block_index>" (or a different finalized id) clears live_text and live_thinking
     hub.emit("s-live", 0, EventBody::thinking_delta("t3", "Final thought"));
+    hub.emit("s-live", 0, EventBody::assistant_delta("msg_1", "Hello world"));
     hub.emit(
         "s-live",
         0,
@@ -7592,6 +7615,36 @@ fn live_buffer_tracks_text_and_thinking_with_delta_seq_after_seq_and_claude_id_c
             text: "Hello world".into(),
         },
     );
+    assert!(hub.live_snapshot("s-live").unwrap().is_empty());
+
+    // A committed AssistantText with a different id clears any orphaned prior live_text segment
+    hub.emit("s-live", 0, EventBody::assistant_delta("orphan_old", "Cut off mid-word"));
+    hub.emit(
+        "s-live",
+        0,
+        EventBody::AssistantText {
+            id: "item_new".into(),
+            text: "Recovered reply".into(),
+        },
+    );
+    assert!(hub.live_snapshot("s-live").unwrap().is_empty());
+
+    // Structured retry System notice and Error events clear stale live_text and live_thinking
+    hub.emit("s-live", 0, EventBody::thinking_delta("t-retry", "partial thought"));
+    hub.emit("s-live", 0, EventBody::assistant_delta("a-retry", "partial text"));
+    hub.emit(
+        "s-live",
+        0,
+        EventBody::system_coded(
+            ErrorDetail::new("session.retrying").param("cause", "Reconnecting... 1/5"),
+            "Temporary error, retrying: Reconnecting... 1/5",
+        ),
+    );
+    assert!(hub.live_snapshot("s-live").unwrap().is_empty());
+
+    hub.emit("s-live", 0, EventBody::thinking_delta("t-err", "partial thought"));
+    hub.emit("s-live", 0, EventBody::assistant_delta("a-err", "partial text"));
+    hub.emit("s-live", 0, EventBody::error("stream failed"));
     assert!(hub.live_snapshot("s-live").unwrap().is_empty());
 
     // Interrupted and Status::Error clear both live buffers

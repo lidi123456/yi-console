@@ -134,6 +134,13 @@ impl LiveBuffer {
         self.total_bytes = self.segments.iter().map(|s| s.text.len()).sum();
     }
 
+    pub(super) fn clear_other_ids(&mut self, keep_id: &str) {
+        if self.segments.iter().any(|s| s.id != keep_id) {
+            self.segments.retain(|s| s.id == keep_id);
+            self.total_bytes = self.segments.iter().map(|s| s.text.len()).sum();
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.segments.clear();
         self.total_bytes = 0;

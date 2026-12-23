@@ -119,6 +119,8 @@ export interface PendingLiveDelta {
   id: string;
   delta: string;
   deltaSeq?: number;
+  /** First daemon deltaSeq covered when a transport batcher coalesced contiguous chunks into one event. */
+  deltaSeqStart?: number;
   /** Causal persisted seq committed before this segment started (from daemon or local watermark fallback). */
   afterSeq: number;
   ts: number;
@@ -712,6 +714,47 @@ export function planGapCatchUp(params: {
 
 const MAX_PENDING_LIVE_DELTAS = 4096;
 
+function isSubagentBindToolCall(e: HubEvent): boolean {
+  if (e.kind !== 'tool_call') return false;
+  const input = e.input;
+  return !!input && typeof input === 'object' && !Array.isArray(input) && '_yiTaskId' in input;
+}
+
+function isRetrySystemEvent(e: HubEvent): boolean {
+  if (e.kind !== 'system') return false;
+  const key = e.detail?.key;
+  return key === 'session.retrying' || key === 'session.retryingGeneric';
+}
+
+function hasUserMessageBetween(events: HubEvent[], fromAfterSeq: number, toAfterSeq: number): boolean {
+  if (toAfterSeq <= fromAfterSeq) return false;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.seq <= fromAfterSeq) break;
+    if (ev.seq <= toAfterSeq && ev.kind === 'user_message') return true;
+  }
+  return false;
+}
+
+function isSameTurnStep(events: HubEvent[], seqA: number, seqB: number): boolean {
+  const lo = Math.min(seqA, seqB);
+  const hi = Math.max(seqA, seqB);
+  return !hasUserMessageBetween(events, lo, hi);
+}
+
+function isCandidateNewerThanExisting(
+  cand: { afterSeq: number; startedAt: number; startedAtServer: boolean },
+  existing: LiveSegmentMeta,
+): boolean {
+  if (cand.afterSeq !== existing.afterSeq) {
+    return cand.afterSeq > existing.afterSeq;
+  }
+  if (cand.startedAtServer && existing.startedAtServer && cand.startedAt > 0 && existing.startedAt > 0) {
+    return cand.startedAt > existing.startedAt;
+  }
+  return false;
+}
+
 function applyLiveDelta(
   d: SessionStreamState,
   e: {
@@ -719,6 +762,7 @@ function applyLiveDelta(
     id: string;
     delta: string;
     deltaSeq?: number;
+    deltaSeqStart?: number;
     afterSeq?: number;
     ts: number;
   },
@@ -732,6 +776,7 @@ function applyLiveDelta(
         id: e.id,
         delta: e.delta,
         deltaSeq: e.deltaSeq,
+        deltaSeqStart: e.deltaSeqStart,
         afterSeq,
         ts: e.ts,
       });
@@ -741,32 +786,66 @@ function applyLiveDelta(
   const textMap = isThink ? d.liveThinking : d.live;
   const metaMap = isThink ? d.liveThinkingMeta : d.liveMeta;
   const prevMeta = metaMap.get(e.id);
+  const seqEnd = e.deltaSeq;
+  const seqStart = e.deltaSeqStart ?? e.deltaSeq;
   // If a newer incarnation of the same id starts after a higher persisted seq (e.g. Claude multi-block msg_id),
   // start a clean segment rather than deduping against the earlier incarnation's deltaSeq.
   const isNewIncarnation = prevMeta != null && e.afterSeq != null && e.afterSeq > prevMeta.afterSeq;
-  if (!isNewIncarnation && e.deltaSeq != null && prevMeta && prevMeta.seq > 0 && e.deltaSeq <= prevMeta.seq) {
-    return false;
+  if (!isNewIncarnation && seqEnd != null && prevMeta && prevMeta.seq > 0) {
+    if (seqEnd <= prevMeta.seq) {
+      return false;
+    }
+    if (seqStart != null && seqStart <= prevMeta.seq) {
+      // Coalesced batch partially overlaps already-applied prefix: replace cleanly if it starts at seq 1
+      // (complete untruncated prefix), otherwise mark non-contiguous rather than duplicating overlapped bytes.
+      if (seqStart === 1 && !prevMeta.truncated) {
+        textMap.set(e.id, e.delta);
+        prevMeta.seq = seqEnd;
+        prevMeta.contiguous = true;
+        return true;
+      }
+      prevMeta.contiguous = false;
+      return false;
+    }
+  }
+  if (!prevMeta && textMap.size > 0) {
+    // A new streaming segment id within the same turn step supersedes any abandoned earlier segment
+    // (preserving older-daemon pre-steer segments separated by an intervening user_message).
+    const evictedIds: string[] = [];
+    for (const [oldId, oldMeta] of [...metaMap.entries()]) {
+      if (oldId === e.id) continue;
+      if (oldMeta.afterSeq <= afterSeq && !hasUserMessageBetween(d.events, oldMeta.afterSeq, afterSeq)) {
+        textMap.delete(oldId);
+        metaMap.delete(oldId);
+        evictedIds.push(oldId);
+      }
+    }
+    if (recordPending && evictedIds.length > 0) {
+      const evicted = new Set(evictedIds);
+      prunePendingDeltas(d, (pd) => pd.kind === e.kind && evicted.has(pd.id) && pd.afterSeq <= afterSeq);
+    }
   }
   if (!prevMeta || isNewIncarnation) {
     const hasServerTs = typeof e.ts === 'number' && e.ts > 0;
     textMap.set(e.id, e.delta);
     metaMap.set(e.id, {
-      seq: e.deltaSeq ?? 0,
+      seq: seqEnd ?? 0,
       afterSeq,
       startedAt: hasServerTs ? e.ts : Date.now(),
       startedAtServer: hasServerTs,
       truncated: false,
-      contiguous: e.deltaSeq == null || e.deltaSeq === 1,
+      contiguous: seqStart == null || seqStart === 1,
     });
   } else {
     textMap.set(e.id, (textMap.get(e.id) ?? '') + e.delta);
-    if (e.deltaSeq != null) {
-      if (prevMeta.seq > 0 && e.deltaSeq !== prevMeta.seq + 1) {
+    if (seqEnd != null) {
+      const checkStart = seqStart ?? seqEnd;
+      if (prevMeta.seq > 0 && checkStart !== prevMeta.seq + 1) {
         prevMeta.contiguous = false;
-      } else if (prevMeta.seq === 0 && e.deltaSeq > 1) {
+      } else if (prevMeta.seq === 0 && checkStart > 1) {
         prevMeta.contiguous = false;
       }
-      if (e.deltaSeq > prevMeta.seq) prevMeta.seq = e.deltaSeq;
+      if (seqEnd > prevMeta.seq) prevMeta.seq = seqEnd;
     }
   }
   return true;
@@ -793,17 +872,17 @@ function isLiveSegmentSuperseded(
     if (e.seq <= 0) continue;
     // `events` is ordered by ascending seq; events at or before `afterSeq` preceded this segment.
     if (e.seq <= afterSeq) break;
-    if (kind === 'text' && e.kind === 'assistant_text' && liveIdMatches(seg.id, e.id)) return true;
-    if (kind === 'thinking' && e.kind === 'thinking' && liveIdMatches(seg.id, e.id)) return true;
+    if (kind === 'text' && e.kind === 'assistant_text') return true;
+    if (kind === 'thinking' && (e.kind === 'thinking' || e.kind === 'assistant_text')) return true;
+    if (e.kind === 'tool_call' && !isSubagentBindToolCall(e)) return true;
     if (
+      e.kind === 'error' ||
+      isRetrySystemEvent(e) ||
       e.kind === 'turn_end' ||
       e.kind === 'cleared' ||
       e.kind === 'interrupted' ||
       (e.kind === 'status' && (e.status === 'exited' || e.status === 'error'))
     ) {
-      return true;
-    }
-    if (kind === 'thinking' && (e.kind === 'assistant_text' || e.kind === 'tool_call')) {
       return true;
     }
   }
@@ -868,32 +947,27 @@ export function applyEventsToStream(
       if (e.seq < lastSeq) inOrder = false;
       else lastSeq = e.seq;
     }
-    if (e.kind === 'assistant_text' || e.kind === 'thinking') {
-      const isThink = e.kind === 'thinking';
-      const m = isThink ? d.liveThinking : d.live;
-      const meta = isThink ? d.liveThinkingMeta : d.liveMeta;
-      for (const id of [...m.keys()]) {
-        if (!liveIdMatches(id, e.id)) continue;
-        const segMeta = meta.get(id);
-        if (e.seq > 0 && segMeta && segMeta.afterSeq >= e.seq) continue;
-        m.delete(id);
-        meta.delete(id);
-      }
-      if (recordPending) {
-        const targetKind = isThink ? 'thinking_delta' : 'assistant_delta';
-        prunePendingDeltas(
-          d,
-          (pd) => pd.kind === targetKind && liveIdMatches(pd.id, e.id) && (e.seq <= 0 || pd.afterSeq < e.seq),
-        );
-      }
-    }
-    if (e.kind === 'assistant_text' || e.kind === 'tool_call') {
+    if (e.kind === 'thinking') {
       clearLiveThinkingBefore(d, e.seq);
       if (recordPending) {
         prunePendingDeltas(d, (pd) => pd.kind === 'thinking_delta' && (e.seq <= 0 || pd.afterSeq < e.seq));
       }
     }
+    if (e.kind === 'assistant_text') {
+      clearAllLiveBefore(d, e.seq);
+      if (recordPending) {
+        prunePendingDeltas(d, (pd) => e.seq <= 0 || pd.afterSeq < e.seq);
+      }
+    }
+    if (e.kind === 'tool_call' && !isSubagentBindToolCall(e)) {
+      clearAllLiveBefore(d, e.seq);
+      if (recordPending) {
+        prunePendingDeltas(d, (pd) => e.seq <= 0 || pd.afterSeq < e.seq);
+      }
+    }
     if (
+      e.kind === 'error' ||
+      isRetrySystemEvent(e) ||
       e.kind === 'turn_end' ||
       e.kind === 'interrupted' ||
       (e.kind === 'status' && (e.status === 'exited' || e.status === 'error'))
@@ -1162,6 +1236,24 @@ export function applySnapshotToStream(
           const supAfter = superseded.get(id);
           if (supAfter !== undefined && exMeta.afterSeq <= supAfter) continue;
           if (isStale(kind, id, exMeta.afterSeq)) continue;
+          // Arbitrate same-step cross-id conflicts against segments already present from `opts.live`:
+          // only replace when strictly newer (higher afterSeq, or same afterSeq with strictly newer server startedAt).
+          const conflictIds: string[] = [];
+          let blocked = false;
+          for (const [existId, existMeta] of targetMeta) {
+            if (!isSameTurnStep(d.events, exMeta.afterSeq, existMeta.afterSeq)) continue;
+            if (isCandidateNewerThanExisting(exMeta, existMeta)) {
+              conflictIds.push(existId);
+            } else {
+              blocked = true;
+              break;
+            }
+          }
+          if (blocked) continue;
+          for (const cid of conflictIds) {
+            targetMap.delete(cid);
+            targetMeta.delete(cid);
+          }
           targetMap.set(id, text);
           targetMeta.set(id, exMeta);
         }
@@ -1187,12 +1279,45 @@ export function applySnapshotToStream(
       existingLiveThinkingMeta,
     );
 
+    // Track earliest server timestamp per (kind, id, afterSeq) so later chunks of an abandoned earlier segment
+    // cannot override a newer daemon snapshot segment during pending-delta replay.
+    const pendingStartTs = new Map<string, number>();
+    for (const pd of pendingDeltas) {
+      if (typeof pd.ts === 'number' && pd.ts > 0) {
+        const pk = `${pd.kind}\0${pd.id}\0${pd.afterSeq}`;
+        const prevTs = pendingStartTs.get(pk);
+        if (prevTs === undefined || pd.ts < prevTs) {
+          pendingStartTs.set(pk, pd.ts);
+        }
+      }
+    }
+
     for (const pd of pendingDeltas) {
       const kind = pd.kind === 'assistant_delta' ? 'text' : 'thinking';
       const superseded = kind === 'text' ? supersededTextAfter : supersededThinkAfter;
       const supAfter = superseded.get(pd.id);
       if (supAfter !== undefined && pd.afterSeq <= supAfter) continue;
       if (isStale(kind, pd.id, pd.afterSeq)) continue;
+      const targetMap = kind === 'thinking' ? d.liveThinking : d.live;
+      const targetMeta = kind === 'thinking' ? d.liveThinkingMeta : d.liveMeta;
+      if (!targetMap.has(pd.id) && targetMeta.size > 0) {
+        const pk = `${pd.kind}\0${pd.id}\0${pd.afterSeq}`;
+        const startTs = pendingStartTs.get(pk) ?? 0;
+        const cand = {
+          afterSeq: pd.afterSeq,
+          startedAt: startTs,
+          startedAtServer: startTs > 0,
+        };
+        let blocked = false;
+        for (const [, existMeta] of targetMeta) {
+          if (!isSameTurnStep(d.events, pd.afterSeq, existMeta.afterSeq)) continue;
+          if (!isCandidateNewerThanExisting(cand, existMeta)) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+      }
       applyLiveDelta(d, pd, false);
     }
   } else if (savedLive.size > 0 || savedLiveThinking.size > 0) {

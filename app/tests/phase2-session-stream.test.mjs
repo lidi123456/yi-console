@@ -1503,4 +1503,295 @@ describe('sessionStream', () => {
     assert.equal(ooo.liveThinking.get('th-x'), 'fresh thought');
     assert.equal(ooo.pendingLiveDeltas.length, 2);
   });
+
+  test('evicts orphaned live text/thinking on new segment id, tool_call, different-id final text, error, and retry notice', () => {
+    // 1) New assistant_delta id in the same turn step evicts the abandoned earlier segment id
+    const d1 = createSessionStream();
+    d1.loaded = true;
+    d1.subscribed = true;
+    applyEventsToStream(d1, [userEv(10, 'start', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(d1, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'msg_aborted', delta: 'Half sentence', deltaSeq: 1, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1200, id: 'msg_retry', delta: 'Recovered', deltaSeq: 1, afterSeq: 10 },
+    ]);
+    assert.equal(d1.live.has('msg_aborted'), false);
+    assert.equal(d1.live.get('msg_retry'), 'Recovered');
+
+    // 2) Older-daemon pre-steer segment separated by an intervening user_message is preserved for anchoring
+    const dLegacy = createSessionStream();
+    dLegacy.loaded = true;
+    dLegacy.subscribed = true;
+    applyEventsToStream(dLegacy, [userEv(10, 'turn 1', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(dLegacy, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'pre_steer', delta: 'Pre-steer output', afterSeq: 10 },
+    ]);
+    applyEventsToStream(dLegacy, [userEv(11, 'steer', 1200)]);
+    applyEventsToStream(dLegacy, [
+      { kind: 'assistant_delta', seq: 0, ts: 1300, id: 'post_steer', delta: 'Post-steer output', afterSeq: 11 },
+    ]);
+    assert.equal(dLegacy.live.get('pre_steer'), 'Pre-steer output');
+    assert.equal(dLegacy.live.get('post_steer'), 'Post-steer output');
+
+    // 3) Async _yiTaskId subagent-bind tool_call preserves active live_text/live_thinking, while a normal tool_call clears both
+    const d2 = createSessionStream();
+    d2.loaded = true;
+    d2.subscribed = true;
+    applyEventsToStream(d2, [userEv(20, 'go', 2000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(d2, [
+      { kind: 'thinking_delta', seq: 0, ts: 2100, id: 'th_1', delta: 'thinking', afterSeq: 20 },
+      { kind: 'assistant_delta', seq: 0, ts: 2150, id: 'msg_1', delta: 'partial', afterSeq: 20 },
+    ]);
+    applyEventsToStream(d2, [
+      { kind: 'tool_call', seq: 21, ts: 2200, id: 'tc-sub', name: 'Agent', title: 'Sub', input: { _yiTaskId: 'sub-1' } },
+    ]);
+    assert.equal(d2.live.get('msg_1'), 'partial');
+    assert.equal(d2.liveThinking.get('th_1'), 'thinking');
+
+    applyEventsToStream(d2, [
+      { kind: 'tool_call', seq: 22, ts: 2300, id: 'tc-real', name: 'shell', title: 'ls', input: { command: 'ls' } },
+    ]);
+    assert.equal(d2.live.size, 0);
+    assert.equal(d2.liveThinking.size, 0);
+
+    // 4) Structured session.retrying system notice, different-id assistant_text, and error clear stale live streams & supersede snapshots
+    const d3 = createSessionStream();
+    d3.loaded = true;
+    d3.subscribed = false;
+    d3.syncing = true;
+    applyEventsToStream(d3, [userEv(30, 'work', 3000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(d3, [
+      { kind: 'assistant_delta', seq: 0, ts: 3100, id: 'orphan_a', delta: 'Cut mid-word', deltaSeq: 1, afterSeq: 30 },
+    ]);
+    applyEventsToStream(d3, [
+      {
+        kind: 'system',
+        seq: 31,
+        ts: 3200,
+        text: 'Temporary error, retrying: Reconnecting... 1/5',
+        detail: { key: 'session.retrying', params: { cause: 'Reconnecting... 1/5' } },
+      },
+    ]);
+    assert.equal(d3.live.size, 0);
+    assert.equal(d3.pendingLiveDeltas.length, 0);
+
+    // Stale snapshot carrying the pre-retry orphan must not resurrect it
+    applySnapshotToStream(d3, [], {
+      sinceSeq: 30,
+      reset: false,
+      authoritative: true,
+      live: {
+        text: [{ id: 'orphan_a', text: 'Cut mid-word', seq: 1, afterSeq: 30, startedAt: 3100 }],
+      },
+      infoStatus: 'running',
+      infoLastSeq: 31,
+    });
+    assert.equal(d3.live.size, 0);
+
+    // Different-id finalized assistant_text clears any older orphaned live_text before its seq
+    applyEventsToStream(d3, [
+      { kind: 'assistant_delta', seq: 0, ts: 3300, id: 'orphan_b', delta: 'Another orphan', deltaSeq: 1, afterSeq: 31 },
+      textEv(32, 'final_c', 'Recovered final text', 3400),
+    ]);
+    assert.equal(d3.live.size, 0);
+
+    // Error event clears stale live_text and live_thinking
+    applyEventsToStream(d3, [
+      { kind: 'thinking_delta', seq: 0, ts: 3500, id: 'th_err', delta: 'thought', afterSeq: 32 },
+      { kind: 'assistant_delta', seq: 0, ts: 3510, id: 'tx_err', delta: 'text', afterSeq: 32 },
+      { kind: 'error', seq: 33, ts: 3520, message: 'stream failed' },
+    ]);
+    assert.equal(d3.live.size, 0);
+    assert.equal(d3.liveThinking.size, 0);
+  });
+
+  test('snapshot merge and pending delta replay arbitrate same-step cross-id conflicts without regressing newer segments', () => {
+    // 1) Subscribed existingLive carrying older orphan_1 must not merge alongside or override newer snapshot fresh_2
+    const d1 = createSessionStream();
+    d1.loaded = true;
+    d1.subscribed = true;
+    applyEventsToStream(d1, [userEv(10, 'run', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(d1, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'orphan_1', delta: 'Old half', deltaSeq: 1, afterSeq: 10 },
+    ]);
+    applySnapshotToStream(d1, [], {
+      sinceSeq: 10,
+      reset: false,
+      authoritative: true,
+      live: {
+        text: [{ id: 'fresh_2', text: 'Fresh snapshot', seq: 2, afterSeq: 10, startedAt: 1200 }],
+      },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    assert.deepEqual([...d1.live.entries()], [['fresh_2', 'Fresh snapshot']]);
+
+    // 2) Subscribed existingLive carrying strictly newer fresh_3 replaces stale snapshot fresh_2
+    applyEventsToStream(d1, [
+      { kind: 'assistant_delta', seq: 0, ts: 1300, id: 'fresh_3', delta: 'Newest local', deltaSeq: 1, afterSeq: 10 },
+    ]);
+    applySnapshotToStream(d1, [], {
+      sinceSeq: 10,
+      reset: false,
+      authoritative: true,
+      live: {
+        text: [{ id: 'fresh_2', text: 'Stale snapshot', seq: 2, afterSeq: 10, startedAt: 1200 }],
+      },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    assert.deepEqual([...d1.live.entries()], [['fresh_3', 'Newest local']]);
+
+    // 3) Pending deltas buffered during sync for older orphan_1 (even with a later chunk ts) must not evict newer snapshot fresh_2
+    const d2 = createSessionStream();
+    d2.loaded = true;
+    d2.subscribed = false;
+    d2.syncing = true;
+    applyEventsToStream(d2, [userEv(10, 'run', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(d2, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'orphan_1', delta: 'Old 1', deltaSeq: 1, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1250, id: 'orphan_1', delta: ' Old 2', deltaSeq: 2, afterSeq: 10 },
+    ]);
+    applySnapshotToStream(d2, [], {
+      sinceSeq: 10,
+      reset: false,
+      authoritative: true,
+      live: {
+        text: [{ id: 'fresh_2', text: 'Authoritative fresh', seq: 2, afterSeq: 10, startedAt: 1200 }],
+      },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    assert.deepEqual([...d2.live.entries()], [['fresh_2', 'Authoritative fresh']]);
+
+    // 4) Pending deltas strictly newer than snapshot cleanly replace it; multi-segment opts.live itself stays intact
+    const d3 = createSessionStream();
+    d3.loaded = true;
+    d3.subscribed = false;
+    d3.syncing = true;
+    applyEventsToStream(d3, [userEv(10, 'run', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(d3, [
+      { kind: 'assistant_delta', seq: 0, ts: 1300, id: 'newer_4', delta: 'New ', deltaSeq: 1, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1310, id: 'newer_4', delta: 'reply', deltaSeq: 2, afterSeq: 10 },
+    ]);
+    applySnapshotToStream(d3, [], {
+      sinceSeq: 10,
+      reset: false,
+      authoritative: true,
+      live: {
+        text: [{ id: 'fresh_2', text: 'Earlier segment', seq: 2, afterSeq: 10, startedAt: 1200 }],
+      },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    assert.deepEqual([...d3.live.entries()], [['newer_4', 'New reply']]);
+
+    const dMulti = createSessionStream();
+    dMulti.loaded = true;
+    dMulti.subscribed = false;
+    applySnapshotToStream(dMulti, [userEv(10, 'run', 1000)], {
+      sinceSeq: 0,
+      reset: true,
+      authoritative: true,
+      clearHistoryBeforeApply: true,
+      live: {
+        text: [
+          { id: 'seg_a', text: 'A', seq: 1, afterSeq: 10, startedAt: 1100 },
+          { id: 'seg_b', text: 'B', seq: 1, afterSeq: 10, startedAt: 1200 },
+        ],
+      },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    assert.deepEqual([...dMulti.live.entries()], [
+      ['seg_a', 'A'],
+      ['seg_b', 'B'],
+    ]);
+  });
+
+  test('ranged coalesced deltas preserve contiguity, dedup snapshot overlaps, and detect true gaps', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    d.subscribed = true;
+    applyEventsToStream(d, [userEv(10, 'stream', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+
+    // Coalesced [1..3] followed by [4..6] stays contiguous and advances seq to 6
+    applyEventsToStream(d, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'm1', delta: 'ABC', deltaSeqStart: 1, deltaSeq: 3, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1120, id: 'm1', delta: 'DEF', deltaSeqStart: 4, deltaSeq: 6, afterSeq: 10 },
+    ]);
+    assert.equal(d.live.get('m1'), 'ABCDEF');
+    assert.equal(d.liveMeta.get('m1')?.seq, 6);
+    assert.equal(d.liveMeta.get('m1')?.contiguous, true);
+
+    // Late backlog at seq=3 must NOT regress local contiguous seq=6
+    applySnapshotToStream(d, [], {
+      sinceSeq: 10,
+      reset: false,
+      authoritative: true,
+      live: { text: [{ id: 'm1', text: 'ABC', seq: 3, afterSeq: 10, startedAt: 1100 }] },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    assert.equal(d.live.get('m1'), 'ABCDEF');
+    assert.equal(d.liveMeta.get('m1')?.seq, 6);
+
+    // Overlapping pending batch [1..3] (already covered by seq=3 snapshot) is deduplicated without duplicating text
+    const dSync = createSessionStream();
+    dSync.loaded = true;
+    dSync.subscribed = false;
+    dSync.syncing = true;
+    applyEventsToStream(dSync, [userEv(10, 'stream', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(dSync, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'm1', delta: 'ABC', deltaSeqStart: 1, deltaSeq: 3, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1120, id: 'm1', delta: 'DE', deltaSeqStart: 4, deltaSeq: 5, afterSeq: 10 },
+    ]);
+    applySnapshotToStream(dSync, [], {
+      sinceSeq: 10,
+      reset: false,
+      authoritative: true,
+      live: { text: [{ id: 'm1', text: 'ABC', seq: 3, afterSeq: 10, startedAt: 1100 }] },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    assert.equal(dSync.live.get('m1'), 'ABCDE');
+    assert.equal(dSync.liveMeta.get('m1')?.seq, 5);
+    assert.equal(dSync.liveMeta.get('m1')?.contiguous, true);
+
+    // Partial overlap starting at seqStart=1 replaces untruncated shorter snapshot cleanly; mid-stream partial overlap marks non-contiguous without duplicating
+    const dPart = createSessionStream();
+    dPart.loaded = true;
+    dPart.subscribed = false;
+    applySnapshotToStream(dPart, [userEv(10, 's', 1000)], {
+      sinceSeq: 0,
+      reset: true,
+      authoritative: true,
+      clearHistoryBeforeApply: true,
+      live: { text: [{ id: 'm1', text: 'AB', seq: 2, afterSeq: 10, startedAt: 1100 }] },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    applyEventsToStream(dPart, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'm1', delta: 'ABCD', deltaSeqStart: 1, deltaSeq: 4, afterSeq: 10 },
+    ]);
+    assert.equal(dPart.live.get('m1'), 'ABCD');
+    assert.equal(dPart.liveMeta.get('m1')?.seq, 4);
+    assert.equal(dPart.liveMeta.get('m1')?.contiguous, true);
+
+    applyEventsToStream(dPart, [
+      { kind: 'assistant_delta', seq: 0, ts: 1130, id: 'm1', delta: 'DEF', deltaSeqStart: 4, deltaSeq: 6, afterSeq: 10 },
+    ]);
+    assert.equal(dPart.live.get('m1'), 'ABCD', 'mid-stream partial overlap must not duplicate overlapped bytes');
+    assert.equal(dPart.liveMeta.get('m1')?.contiguous, false);
+
+    // True gap (seq 1 followed by [3..4]) marks contiguous=false
+    const dGap = createSessionStream();
+    dGap.loaded = true;
+    dGap.subscribed = true;
+    applyEventsToStream(dGap, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'm1', delta: 'A', deltaSeq: 1, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1120, id: 'm1', delta: 'CD', deltaSeqStart: 3, deltaSeq: 4, afterSeq: 10 },
+    ]);
+    assert.equal(dGap.liveMeta.get('m1')?.contiguous, false);
+    assert.equal(dGap.liveMeta.get('m1')?.seq, 4);
+  });
 });

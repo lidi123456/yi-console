@@ -208,6 +208,19 @@ pub(super) fn reconcile_sealed_segment(
 /// Activity-only `session.updated` broadcasts go out at most this often per session
 const ACTIVITY_PUSH_MS: i64 = 5000;
 
+/// True for async metadata-only `ToolCall` re-emissions that attach `_yiTaskId` to an already-started subagent call.
+fn is_subagent_bind_tool_call(input: &Value) -> bool {
+    input.as_object().is_some_and(|o| o.contains_key("_yiTaskId"))
+}
+
+/// True for structured `System` notices reporting a transient mid-turn stream retry that abandons in-flight deltas.
+fn is_retry_system_notice(detail: Option<&ErrorDetail>) -> bool {
+    matches!(
+        detail.map(|d| d.key.as_str()),
+        Some("session.retrying" | "session.retryingGeneric")
+    )
+}
+
 /// Atomic commit metadata returned by `Hub::emit_user_message` for `AfterCommit` rollback.
 #[derive(Default)]
 pub(super) struct EmitUserCommit {
@@ -1236,23 +1249,20 @@ impl Hub {
             match &mut body {
                 EventBody::AssistantDelta { id, delta, delta_seq, after_seq } if !delta.is_empty() => {
                     let cur_seq = rt.last_seq.load(Ordering::Acquire);
-                    let (seq, seg_after_seq) = rt
-                        .turn
-                        .lock()
-                        .unwrap()
-                        .live_text
-                        .push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
+                    let mut turn_rt = rt.turn.lock().unwrap();
+                    // Starting a new streaming segment id supersedes any unclosed earlier segment (e.g. aborted stream retry).
+                    turn_rt.live_text.clear_other_ids(id);
+                    let (seq, seg_after_seq) =
+                        turn_rt.live_text.push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
                     *delta_seq = Some(seq);
                     *after_seq = Some(seg_after_seq);
                 }
                 EventBody::ThinkingDelta { id, delta, delta_seq, after_seq } if !delta.is_empty() => {
                     let cur_seq = rt.last_seq.load(Ordering::Acquire);
-                    let (seq, seg_after_seq) = rt
-                        .turn
-                        .lock()
-                        .unwrap()
-                        .live_thinking
-                        .push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
+                    let mut turn_rt = rt.turn.lock().unwrap();
+                    turn_rt.live_thinking.clear_other_ids(id);
+                    let (seq, seg_after_seq) =
+                        turn_rt.live_thinking.push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
                     *delta_seq = Some(seq);
                     *after_seq = Some(seg_after_seq);
                 }
@@ -1687,6 +1697,7 @@ impl Hub {
                         | EventBody::Thinking { .. }
                         | EventBody::AssistantText { .. }
                         | EventBody::ToolCall { .. }
+                        | EventBody::Error { .. }
                         | EventBody::TurnEnd { .. }
                         | EventBody::Cleared {}
                         | EventBody::Rewound { .. }
@@ -1695,6 +1706,10 @@ impl Hub {
                             status: SessionStatus::Exited | SessionStatus::Error,
                             ..
                         }
+                )
+                || matches!(
+                    &ev.body,
+                    EventBody::System { detail, .. } if is_retry_system_notice(detail.as_ref())
                 );
             if needs_turn_update {
                 let mut turn_rt = rt.turn.lock().unwrap();
@@ -1714,14 +1729,25 @@ impl Hub {
                             turn_rt.active_schedule_id = None;
                         }
                     }
-                    EventBody::Thinking { id, .. } => {
-                        turn_rt.live_thinking.remove_matching(id);
-                    }
-                    EventBody::AssistantText { id, .. } => {
-                        turn_rt.live_text.remove_matching(id);
+                    EventBody::Thinking { .. } => {
                         turn_rt.live_thinking.clear();
                     }
-                    EventBody::ToolCall { .. } => {
+                    EventBody::AssistantText { .. } => {
+                        turn_rt.live_text.clear();
+                        turn_rt.live_thinking.clear();
+                    }
+                    EventBody::ToolCall { input, .. } => {
+                        if !is_subagent_bind_tool_call(input) {
+                            turn_rt.live_text.clear();
+                            turn_rt.live_thinking.clear();
+                        }
+                    }
+                    EventBody::Error { .. } => {
+                        turn_rt.live_text.clear();
+                        turn_rt.live_thinking.clear();
+                    }
+                    EventBody::System { detail, .. } if is_retry_system_notice(detail.as_ref()) => {
+                        turn_rt.live_text.clear();
                         turn_rt.live_thinking.clear();
                     }
                     EventBody::TurnEnd { .. } => {

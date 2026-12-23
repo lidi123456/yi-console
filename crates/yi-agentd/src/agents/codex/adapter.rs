@@ -1392,13 +1392,28 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
             if is_usage_limit(&params["error"]) && !will_retry {
                 st.usage_limited = true;
             }
-            if !will_retry {
-                if let Some(m) = params["error"]["message"].as_str().filter(|m| !m.is_empty()) {
-                    if st.turn_id.is_some() {
-                        st.turn_error_emitted = Some(m.to_string());
-                    }
-                    em.event(EventBody::error(m));
+            if will_retry {
+                let (log_detail, ui_cause) = codex_retry_error_text(&params["error"]);
+                crate::warn!(
+                    "codex session {} transient error (retrying): {log_detail}",
+                    em.session_id()
+                );
+                if let Some(cause) = ui_cause {
+                    em.event(EventBody::system_coded(
+                        ErrorDetail::new("session.retrying").param("cause", cause.clone()),
+                        format!("Temporary error, retrying: {cause}"),
+                    ));
+                } else {
+                    em.event(EventBody::system_coded(
+                        ErrorDetail::new("session.retryingGeneric"),
+                        "Temporary error occurred, retrying…",
+                    ));
                 }
+            } else if let Some(m) = params["error"]["message"].as_str().filter(|m| !m.is_empty()) {
+                if st.turn_id.is_some() {
+                    st.turn_error_emitted = Some(m.to_string());
+                }
+                em.event(EventBody::error(m));
             }
         }
         "thread/name/updated" => {
@@ -1742,6 +1757,16 @@ fn sub_notification(st: &mut State, sub: &str, method: &str, params: &Value, em:
                 publish_tasks(st, em);
             }
         }
+        "error" => {
+            if params["willRetry"].as_bool().unwrap_or(false) {
+                let (log_detail, _) = codex_retry_error_text(&params["error"]);
+                crate::warn!(
+                    "codex subagent {} (session {}) transient error (retrying): {log_detail}",
+                    sub,
+                    em.session_id()
+                );
+            }
+        }
         _ => {}
     }
 }
@@ -2081,6 +2106,48 @@ pub fn item_events(item: &Value, with_user: bool) -> Vec<EventBody> {
 }
 
 pub(crate) use crate::util::strip_shell_wrapper;
+
+/// Format a transient Codex `error` payload (`willRetry: true`) for daemon logs and a compact single-line UI cause.
+fn codex_retry_error_text(err: &Value) -> (String, Option<String>) {
+    let msg = err["message"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let extra = err["additionalDetails"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let code = match &err["codexErrorInfo"] {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| crate::util::truncate(trimmed, 240))
+        }
+        other => {
+            let serialized = other.to_string();
+            (!serialized.is_empty()).then(|| crate::util::truncate(&serialized, 240))
+        }
+    };
+    let mut parts = Vec::new();
+    if let Some(m) = msg {
+        parts.push(m.to_string());
+    }
+    if let Some(e) = extra {
+        if msg != Some(e) {
+            parts.push(e.to_string());
+        }
+    }
+    if let Some(c) = code {
+        parts.push(format!("code={c}"));
+    }
+    let log_detail = if parts.is_empty() {
+        "unknown transient error".to_string()
+    } else {
+        parts.join(" | ")
+    };
+    let ui_cause = msg.or(extra).map(|s| {
+        let single_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        crate::util::truncate(&single_line, 240)
+    });
+    (log_detail, ui_cause)
+}
 
 /// TurnError.codexErrorInfo is "usageLimitExceeded" (also covers QuotaExceeded / UsageNotIncluded, which have no reset time)
 fn is_usage_limit(err: &Value) -> bool {
@@ -3122,5 +3189,114 @@ mod tests {
         );
         assert_eq!(st.turn_error_emitted, None);
         assert!(st.turn_id.is_none());
+    }
+
+    #[test]
+    fn transient_retry_error_clears_live_stream_and_emits_coded_system_notice() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let mut st = State { thread_id: Some("main".into()), ..Default::default() };
+
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t-retry"}})), &em);
+        handle(
+            &mut st,
+            &sp,
+            &note("item/reasoning/summaryTextDelta", "main", json!({"itemId": "rs_1", "delta": "Checking dims"})),
+            &em,
+        );
+        handle(
+            &mut st,
+            &sp,
+            &note("item/agentMessage/delta", "main", json!({"itemId": "msg_aborted", "delta": "Partial mid-word"})),
+            &em,
+        );
+        let snap = hub.live_snapshot("s").unwrap();
+        assert_eq!(snap.text.len(), 1);
+        assert_eq!(snap.thinking.len(), 1);
+
+        // Retriable error clears stale live_text/live_thinking and records a structured retrying System event
+        handle(
+            &mut st,
+            &sp,
+            &note(
+                "error",
+                "main",
+                json!({"willRetry": true, "error": {"message": "Reconnecting...\n  1/5", "additionalDetails": "HTTP 502"}}),
+            ),
+            &em,
+        );
+        assert!(hub.live_snapshot("s").unwrap().is_empty());
+        assert_eq!(st.turn_error_emitted, None);
+
+        // Blank retriable error falls back to session.retryingGeneric
+        handle(
+            &mut st,
+            &sp,
+            &note("error", "main", json!({"willRetry": true, "error": {"message": "   "}})),
+            &em,
+        );
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::Error { .. })));
+        let retry_notices: Vec<(Option<String>, Option<String>)> = evs
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::System { detail, .. } => Some((
+                    detail.as_ref().map(|d| d.key.clone()),
+                    detail.as_ref().and_then(|d| d.params.get("cause").and_then(Value::as_str).map(str::to_string)),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retry_notices,
+            vec![
+                (Some("session.retrying".into()), Some("Reconnecting... 1/5".into())),
+                (Some("session.retryingGeneric".into()), None),
+            ]
+        );
+
+        // After retry recovers with a new itemId, only the new stream is visible and completes cleanly
+        handle(
+            &mut st,
+            &sp,
+            &note("item/agentMessage/delta", "main", json!({"itemId": "msg_recovered", "delta": "Complete answer"})),
+            &em,
+        );
+        let snap2 = hub.live_snapshot("s").unwrap();
+        assert_eq!(snap2.text.len(), 1);
+        assert_eq!(snap2.text[0].id, "msg_recovered");
+        assert_eq!(snap2.text[0].text, "Complete answer");
+    }
+
+    #[test]
+    fn codex_retry_error_text_preserves_object_and_string_codex_error_info() {
+        let (log_obj, ui_obj) = codex_retry_error_text(&json!({
+            "message": "Reconnecting... 2/5",
+            "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}}
+        }));
+        assert!(
+            log_obj.contains("Reconnecting... 2/5")
+                && log_obj.contains(r#"code={"httpConnectionFailed":{"httpStatusCode":429}}"#),
+            "got {log_obj}"
+        );
+        assert_eq!(ui_obj.as_deref(), Some("Reconnecting... 2/5"));
+
+        // Object-only codexErrorInfo without message/additionalDetails still populates log_detail
+        let (log_only_code, ui_none) = codex_retry_error_text(&json!({
+            "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}}
+        }));
+        assert_eq!(
+            log_only_code,
+            r#"code={"responseStreamDisconnected":{"httpStatusCode":502}}"#
+        );
+        assert_eq!(ui_none, None);
+
+        // String codexErrorInfo still formats cleanly
+        let (log_str, _) = codex_retry_error_text(&json!({
+            "message": "Rate limited",
+            "codexErrorInfo": "usageLimitExceeded"
+        }));
+        assert_eq!(log_str, "Rate limited | code=usageLimitExceeded");
     }
 }

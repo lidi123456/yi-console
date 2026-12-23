@@ -3492,6 +3492,8 @@ export default interface Resources {
       "queueAlreadySent": "This message has already been sent",
       "queuedImageMissing": "Image in queued message no longer exists",
       "restartFailed": "Failed to restart session: {{cause}}",
+      "retrying": "Temporary error, retrying: {{cause}}",
+      "retryingGeneric": "Temporary error occurred, retrying…",
       "reviewNoRenameTitle": "Read-only review sessions cannot be renamed via MCP",
       "running": "Session is currently running",
       "sendQueuedFailed": "Failed to send queued message: {{cause}}",
