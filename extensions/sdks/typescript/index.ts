@@ -28,8 +28,9 @@ const TERMINAL_DISCONNECT_KEYWORDS = [
   'revoked',
   'disabled',
   'deleted',
-  'token rotated',
+  'rotated',
   'superseded',
+  'switched to managed',
 ];
 
 const MAX_TRACKED_MCP_SESSIONS = 1024;

@@ -893,10 +893,12 @@ export function NoteTabPane({
         }
         const inFlight = inFlightSaveRef.current;
         if (inFlight && inFlight.key === targetKey) {
-          void inFlight.promise.then((saved) => {
-            const nextEtag = saved?.meta.etag ?? etag;
-            void commitSave(target.path, nextRaw, nextEtag, target.vaultId, target.src);
-          });
+          if (inFlight.raw !== nextRaw) {
+            void inFlight.promise.then((saved) => {
+              const nextEtag = saved?.meta.etag ?? etag;
+              void commitSave(target.path, nextRaw, nextEtag, target.vaultId, target.src);
+            });
+          }
         } else {
           void commitSave(target.path, nextRaw, etag, target.vaultId, target.src);
         }

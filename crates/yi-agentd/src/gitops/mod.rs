@@ -10,15 +10,13 @@ mod worktree;
 mod tests;
 
 pub use branches::{
-    branch_delete, branch_diff, branches, branches_with, checkout, conflict_abort, conflict_status,
-    fetch, merge, merge_preview, merge_with, pull, push, push_with, rebase, rebase_with,
+    branch_delete, branch_diff, branches_with, checkout, conflict_abort, conflict_status, fetch,
+    merge_preview, merge_with, pull, push_with, rebase_with,
 };
-#[allow(unused_imports)]
 pub use checkpoint::{
     capture_checkpoint, capture_parented_snapshot_commit, collab_apply_three_way,
     collab_worker_diff, delete_ref, delete_refs, delete_session_checkpoints, diff_stat_refs,
-    diff_stat_refs_filtered, ref_diff, restore_checkpoint, CollabApplyConflict, CollabApplyResult,
-    CollabDiffFile, CollabDiffResult,
+    diff_stat_refs_filtered, ref_diff, restore_checkpoint,
 };
 pub use naming::{
     current_branch, derive_semantic_branch, effective_allow_ai_session_rename,
@@ -27,21 +25,25 @@ pub use naming::{
     effective_worktree_naming_mode, effective_worktree_naming_prompt,
     format_temporary_worktree_branch, has_custom_worktree_naming_prompt, has_upstream,
     is_strong_ascii_branch, parse_generated_branch_name, pick_worktree_codename, rename_branch,
-    resolve_available_branch_name, sanitize_branch_slug, sanitize_worktree_folder_name,
-    worktree_root, DEFAULT_SESSION_NAMING_PROMPT, DEFAULT_WORKTREE_NAMING_PROMPT,
-    MAX_CUSTOM_NAMING_PROMPT_CHARS, TEMPORARY_BRANCH_PREFIX,
+    resolve_available_branch_name, sanitize_worktree_folder_name, worktree_root,
 };
 pub use review::review_scope;
 pub use status_commit::{
-    blob, changes, changes_with, commit, discard, generate_commit_msg, log, log_with, show,
+    blob, changes_with, commit, discard, generate_commit_msg, log_with, show,
 };
-#[allow(unused_imports)]
 pub use worktree::{
-    detect_existing_worktree, preflight_worktree_remove, worktree_add, worktree_add_session,
-    worktree_add_with, worktree_is_clean_and_merged, worktree_prune, worktree_prune_excluding,
-    worktree_prune_excluding_with_hook, worktree_remove, worktree_remove_best_effort,
-    worktree_remove_in_repo, worktrees, worktrees_with,
+    detect_existing_worktree, preflight_worktree_remove, worktree_add_session, worktree_add_with,
+    worktree_is_clean_and_merged, worktree_prune_excluding_with_hook, worktree_remove,
+    worktree_remove_best_effort, worktree_remove_in_repo, worktrees_with,
 };
+#[cfg(test)]
+pub(crate) use branches::{branches, merge, push, rebase};
+#[cfg(test)]
+pub(crate) use naming::{DEFAULT_SESSION_NAMING_PROMPT, DEFAULT_WORKTREE_NAMING_PROMPT};
+#[cfg(test)]
+pub(crate) use status_commit::{changes, log};
+#[cfg(test)]
+pub(crate) use worktree::{worktree_add, worktree_prune, worktrees};
 pub(crate) use naming::worktree_repo_dir;
 pub(crate) use worktree::{
     canonical_path_key, ensure_worktree_link_ignored, is_git_ignored, link_dir, norm_path_key,

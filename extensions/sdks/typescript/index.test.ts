@@ -742,4 +742,49 @@ describe('YcpConnector TypeScript SDK', () => {
       await new Promise<void>((resolve) => blackholeAbort.close(() => resolve()));
     }
   });
+
+  it('SDK-06: terminal disconnect on switched-to-managed and rotated reasons stops connector', async () => {
+    for (const reason of ['Connector switched to managed mode', 'Secret rotated by owner']) {
+      const daemon = new MockStdioDaemon();
+      let conn: YcpConnector | undefined;
+      let runPromise: Promise<void> | undefined;
+      let shutdownCount = 0;
+      const prevTransport = process.env.YCP_TRANSPORT;
+      try {
+        process.env.YCP_TRANSPORT = 'stdio';
+        let resolveReady: () => void = () => {};
+        const ready = new Promise<void>((resolve) => {
+          resolveReady = resolve;
+        });
+
+        conn = new YcpConnector({
+          name: 'ts-terminal-disconnect-test',
+          transport: 'stdio',
+          stdioInput: daemon.daemonToConn,
+          stdioOutput: daemon.connToDaemon,
+        });
+        conn.onReady(() => resolveReady());
+        conn.onShutdown(() => {
+          shutdownCount += 1;
+        });
+
+        runPromise = conn.run();
+        await ready;
+
+        daemon.send({ jsonrpc: '2.0', method: 'notifications/disconnect', params: { reason } });
+        await runPromise;
+        runPromise = undefined;
+        assert.equal(shutdownCount, 1, `Expected terminal disconnect for reason "${reason}"`);
+      } finally {
+        if (prevTransport === undefined) {
+          delete process.env.YCP_TRANSPORT;
+        } else {
+          process.env.YCP_TRANSPORT = prevTransport;
+        }
+        conn?.stop();
+        if (runPromise) await runPromise;
+        daemon.close();
+      }
+    }
+  });
 });
