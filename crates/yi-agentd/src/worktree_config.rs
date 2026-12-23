@@ -552,12 +552,22 @@ pub fn run_worktree_hook_with(
     trust_only: bool,
 ) -> Result<Value> {
     if !matches!(hook, "setup" | "archive") {
-        return Err(AppError::invalid_params("hook must be 'setup' or 'archive'").into());
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "worktree.invalidHook",
+            "hook must be 'setup' or 'archive'",
+        )
+        .into());
     }
     let dir = crate::paths::expand(cwd);
     let wt_dir = crate::paths::expand(worktree_path);
     if !wt_dir.is_dir() {
-        return Err(AppError::not_found("Worktree directory not found").into());
+        return Err(AppError::coded(
+            error_codes::NOT_FOUND,
+            "worktree.dirNotFound",
+            "Worktree directory not found",
+        )
+        .into());
     }
     let Some(repo) = crate::gitops::main_repo_root(&dir).or_else(|| crate::gitops::repo_root(&dir)) else {
         return Err(AppError::coded(error_codes::NOT_FOUND, "git.notRepo", "Not a Git repository").into());

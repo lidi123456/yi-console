@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { taskReadyRowToEvent } from '../botPending';
 import { normSrc, unmapHost, useBots } from '../bots';
@@ -31,7 +31,7 @@ import {
   resolveWaitingSince,
   type LiveSegmentMeta,
 } from '../sessionStream';
-import { getHostClockOffset, skey, toast, useStore } from '../store';
+import { getHostClockOffset, skey, toast, useSessionLive, useStore } from '../store';
 import { flushPendingTableFits } from '../tableEnhance';
 import {
   agentCaps,
@@ -90,7 +90,7 @@ const t = getT('chatView');
 const tBots = getT('bots');
 
 /** Streaming body: don't refresh while the user is selecting text (or holding touch), otherwise each new chunk redraws the block and breaks selection */
-function LiveMarkdown({ text, truncated }: { text: string; truncated?: boolean }) {
+const LiveMarkdown = memo(function LiveMarkdown({ text, truncated }: { text: string; truncated?: boolean }) {
   useLang();
   const ref = useRef<HTMLDivElement>(null);
   const latestRef = useRef(text);
@@ -117,7 +117,7 @@ function LiveMarkdown({ text, truncated }: { text: string; truncated?: boolean }
         ref.current.dispatchEvent(new Event('yi-content-resize', { bubbles: true }));
       }
     }
-  });
+  }, [shown, wakeTick]);
 
   useEffect(() => {
     const sync = () => {
@@ -157,7 +157,7 @@ function LiveMarkdown({ text, truncated }: { text: string; truncated?: boolean }
       <Markdown text={shown} streaming />
     </div>
   );
-}
+});
 
 export const ChatView = memo(function ChatView({
   events,
@@ -165,6 +165,7 @@ export const ChatView = memo(function ChatView({
   liveMeta,
   liveThinking,
   liveThinkingMeta,
+  streamVersion,
   info,
   hostId,
   onAnswer,
@@ -195,10 +196,13 @@ export const ChatView = memo(function ChatView({
   inSubagentView,
 }: {
   events: HubEvent[];
-  live: Map<string, string>;
+  /** Omit to subscribe narrowly to live streaming buffers via `useSessionLive(skey(hostId, info.id))` without re-rendering parent containers. */
+  live?: Map<string, string>;
   liveMeta?: Map<string, LiveSegmentMeta>;
   liveThinking?: Map<string, string>;
   liveThinkingMeta?: Map<string, LiveSegmentMeta>;
+  /** Structural stream version from `useSessionStructure` so `React.memo` invalidates on in-place `events` mutations. */
+  streamVersion?: number;
   info?: SessionInfo;
   /** Needed to show images in user messages */
   hostId?: string;
@@ -251,6 +255,14 @@ export const ChatView = memo(function ChatView({
   /** True when rendering inside a subagent inspector pane (disables nested subagent jumps and redundant subagent badges) */
   inSubagentView?: boolean;
 }) {
+  void streamVersion;
+  const scrollKey = hostId && info?.id ? skey(hostId, info.id) : null;
+  const liveKey = live === undefined && !inSubagentView && scrollKey ? scrollKey : '';
+  const liveSnap = useSessionLive(liveKey, !!liveKey);
+  const effectiveLive = live ?? liveSnap.live;
+  const effectiveLiveMeta = live !== undefined ? liveMeta : liveSnap.liveMeta;
+  const effectiveLiveThinking = live !== undefined ? liveThinking : liveSnap.liveThinking;
+  const effectiveLiveThinkingMeta = live !== undefined ? liveThinkingMeta : liveSnap.liveThinkingMeta;
   const hostAgentsList = useStore((s) => (hostId ? s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents : undefined));
   const hostAcpAgents = useStore((s) => (hostId ? s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents : undefined));
   const caps = useMemo(() => agentCaps(info, hostAgentsList), [info, hostAgentsList]);
@@ -267,14 +279,14 @@ export const ChatView = memo(function ChatView({
     },
     [],
   );
-  const copyUserMsg = async (msgKey: string, text: string) => {
+  const copyUserMsg = useCallback(async (msgKey: string, text: string) => {
     const ok = await writeClipboard(text);
     toast(ok ? t('copied') : t('copyFailed'));
     if (!ok) return;
     setCopiedUserKey(msgKey);
     if (copyUserTimer.current) clearTimeout(copyUserTimer.current);
     copyUserTimer.current = setTimeout(() => setCopiedUserKey(null), 1500);
-  };
+  }, []);
   const { items, activeCompactKey } = useMemo(
     () => buildItems(events, hideCompactCmd, allowIdleCompact),
     [events, events.length, hideCompactCmd, allowIdleCompact, lang],
@@ -286,7 +298,6 @@ export const ChatView = memo(function ChatView({
     }
     return byEnd;
   }, [info?.checkpoints]);
-  const scrollKey = hostId && info?.id ? skey(hostId, info.id) : null;
   const initialScrollRef = useRef<ChatScrollSnapshot | null | undefined>(undefined);
   if (initialScrollRef.current === undefined) {
     initialScrollRef.current = scrollKey && focusSeq == null ? getChatScrollState(scrollKey) : null;
@@ -297,6 +308,7 @@ export const ChatView = memo(function ChatView({
   const pendingRestoreRef = useRef<ChatScrollSnapshot | null>(
     initialScrollRef.current && !initialScrollRef.current.stick ? initialScrollRef.current : null,
   );
+  const [scrollRestoreTick, setScrollRestoreTick] = useState(0);
   const restoringScrollRef = useRef(false);
   const restoredTargetTopRef = useRef(0);
   const restoreRafRef = useRef<number | null>(null);
@@ -373,10 +385,10 @@ export const ChatView = memo(function ChatView({
   // Partition mutable `live`/`liveThinking` maps in render (never `useMemo`) so in-place Map mutations stay live.
   const livePart = partitionLiveSegments({
     maxUserSeq,
-    live,
-    liveMeta,
-    liveThinking,
-    liveThinkingMeta,
+    live: effectiveLive,
+    liveMeta: effectiveLiveMeta,
+    liveThinking: effectiveLiveThinking,
+    liveThinkingMeta: effectiveLiveThinkingMeta,
     clockOffsetMs,
   });
   const tailLiveText = livePart.tailText;
@@ -722,7 +734,7 @@ export const ChatView = memo(function ChatView({
       stick.current = false;
       const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
       const far = gap > el.clientHeight * 0.6;
-      if (far !== away) setAway(far);
+      setAway((prev) => (prev === far ? prev : far));
       pendingRestoreRef.current = null;
       if (restoreRafRef.current != null) cancelAnimationFrame(restoreRafRef.current);
       restoreRafRef.current = requestAnimationFrame(() => {
@@ -739,7 +751,26 @@ export const ChatView = memo(function ChatView({
     } else if (stick.current && !selectingIn(el, false)) {
       el.scrollTop = el.scrollHeight;
     }
-  });
+  }, [
+    scrollKey,
+    scrollRestoreTick,
+    blocks,
+    tailLiveText,
+    tailLiveTextTruncated,
+    tailLiveThought,
+    tailLiveThoughtTruncated,
+    items.length,
+    shown.length,
+    limit,
+    canOlder,
+    loadingOlder,
+    initialSyncPending,
+    busy,
+    skippedAsks,
+    fallbackPendingInteractions,
+    fallbackReadyEvents,
+    fallbackQuestionTasks,
+  ]);
 
   // Stay pinned to the bottom when the chat viewport shrinks (IME/composer) or passive async content grows
   // (Mermaid diagrams, pre-paint microtask table fits, lazy KaTeX, LiveMarkdown unfreeze, or inline images).
@@ -825,6 +856,7 @@ export const ChatView = memo(function ChatView({
     const nextSaved = scrollKey && focusSeq == null ? getChatScrollState(scrollKey) : null;
     stick.current = nextSaved ? nextSaved.stick : true;
     pendingRestoreRef.current = nextSaved && !nextSaved.stick ? nextSaved : null;
+    if (nextSaved && !nextSaved.stick) setScrollRestoreTick((n) => n + 1);
     restoringScrollRef.current = false;
     setLimit(Math.max(PAGE, nextSaved?.limit ?? PAGE));
     setAway(false);
@@ -916,7 +948,23 @@ export const ChatView = memo(function ChatView({
       // Stream has fully settled with all history rendered and target seq no longer exists (e.g. /clear or rewind)
       focused.current = focusKey;
     }
-  });
+  }, [
+    focusSeq,
+    focusNonce,
+    scrollKey,
+    events,
+    events.length,
+    items,
+    shown.length,
+    limit,
+    hasMore,
+    loadingOlder,
+    onLoadOlder,
+    loaded,
+    loading,
+    hydrating,
+    syncing,
+  ]);
 
   // Explicit prompt jump (from outline, tick rail, sticky bar, or Alt+Shift+Up/Down)
   useEffect(() => {
@@ -963,7 +1011,19 @@ export const ChatView = memo(function ChatView({
       jumpStartedLoaded.current = true;
       onJumpDone?.();
     }
-  });
+  }, [
+    jumpReq,
+    scrollKey,
+    events,
+    events.length,
+    items,
+    shown.length,
+    limit,
+    hasMore,
+    loadingOlder,
+    onLoadOlder,
+    onJumpDone,
+  ]);
 
   // The last group/process counts as running (expanded, timed) while it's in this turn and the reply body hasn't started;
   // skip trailing non-terminating inline Bot cards (e.g. an approval card emitted mid-turn) so we never duplicate the fold or spinner.
@@ -1070,6 +1130,331 @@ export const ChatView = memo(function ChatView({
       ? `${syncBadgeLabel}: ${syncFloat.error}`
       : syncBadgeLabel;
 
+  const activeTailThought =
+    (tailBotProc || tailGroup) && tailLiveThought.trim() ? tailLiveThought : undefined;
+  const activeTailThoughtTruncated =
+    tailBotProc || tailGroup ? tailLiveThoughtTruncated : undefined;
+
+  const renderedBlocks = useMemo(
+    () =>
+      blocks.map((it) => {
+        switch (it.k) {
+          case 'bot_process':
+            return (
+              <BotProcessFold
+                key={it.key}
+                block={it}
+                liveThought={it === tailBotProc ? activeTailThought : undefined}
+                liveThoughtTruncated={it === tailBotProc ? activeTailThoughtTruncated : undefined}
+                clockOffsetMs={clockOffsetMs}
+                cwd={info?.cwd}
+                hostId={hostId}
+                sessionId={info?.id}
+              />
+            );
+          case 'group':
+            return (
+              <ActGroup
+                key={it.key}
+                items={it.items}
+                running={it === tailGroup}
+                end={it.end}
+                liveThought={it === tailGroup ? activeTailThought : undefined}
+                liveThoughtTruncated={it === tailGroup ? activeTailThoughtTruncated : undefined}
+                clockOffsetMs={clockOffsetMs}
+                cwd={info?.cwd}
+                hostId={hostId}
+                sessionId={info?.id}
+              />
+            );
+          case 'user': {
+            if (it.origin === ENGINE_ORIGIN)
+              return (
+                <div key={it.key} data-key={it.key} className="msg-engine">
+                  <EngineNote text={it.text} />
+                </div>
+              );
+            if (it.origin === SCHEDULE_ORIGIN) {
+              const parsedSched = parseScheduleMessage(it.text);
+              const tSched = getT('schedule');
+              const title = parsedSched?.name?.trim() || tSched('triggerDefaultName');
+              const body = parsedSched?.body ?? it.text;
+              const triggerLabel = parsedSched?.expr
+                ? parsedSched.expr
+                : parsedSched?.trigger === 'once'
+                  ? tSched('kindOnce')
+                  : '';
+              return (
+                <div key={it.key} data-key={it.key} data-seq={it.seq} data-prompt-seq={it.seq} className="msg-schedule">
+                  <div className="msg-schedule-card">
+                    <div className="msg-schedule-head">
+                      <Icon name="clock" size={13} />
+                      <span className="msg-schedule-badge">{tSched('triggerBadge')}</span>
+                      <strong className="msg-schedule-name truncate">{title}</strong>
+                      {triggerLabel && <code className="msg-schedule-expr">{triggerLabel}</code>}
+                      {parsedSched?.run != null && (
+                        <span className="muted small">#{parsedSched.run}</span>
+                      )}
+                    </div>
+                    <div className="msg-schedule-body">{body}</div>
+                  </div>
+                </div>
+              );
+            }
+            const ownerSplit = it.origin === OWNER_SYNC_ORIGIN ? splitLeadingEngineBlocks(it.text) : null;
+            const userRawText = ownerSplit ? ownerSplit.body : it.text;
+            const parsed = parseContextMessage(userRawText);
+            const followUp = parseFindingFollowUp(parsed.text);
+            const shownText = followUp.text;
+            const userMediaRefs = imgCtx ? extractUserMediaPaths(shownText) : [];
+            const canReedit = !!onReedit && !!(shownText.trim() || parsed.refs.length > 0 || it.images.length > 0);
+            const canRewind = !busy && !inSubagentView && !!hostId && !!info && info.mode === 'structured' && !info.sideChat && !info.review && !info.bot;
+            const isUserCopied = copiedUserKey === it.key;
+            const userActionButtons = () => (
+              <>
+                {canRewind && (
+                  <button
+                    type="button"
+                    className="m-act-btn"
+                    title={t('rewindToHere')}
+                    aria-label={t('rewindToHere')}
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const covered = (info?.checkpoints ?? []).filter((c) => c.userSeq >= it.seq);
+                      const ckpt =
+                        covered.find((c) => c.userSeq === it.seq) ??
+                        covered[0];
+                      setRewindTarget({
+                        seq: it.seq,
+                        preview: shownText.trim().slice(0, 140),
+                        checkpoint: ckpt,
+                        checkpoints: covered,
+                        anchorRect: rect,
+                      });
+                    }}
+                  >
+                    <Icon name="undo" size={13} />
+                  </button>
+                )}
+                {canReedit && (
+                  <button
+                    type="button"
+                    className="m-act-btn"
+                    title={t('reeditMessage')}
+                    aria-label={t('reeditMessage')}
+                    onClick={() => onReedit!({ seq: it.seq, ts: it.ts, rawText: userRawText, images: it.images })}
+                  >
+                    <Icon name="reply" size={13} />
+                  </button>
+                )}
+                {shownText.trim() && (
+                  <>
+                    <button
+                      type="button"
+                      className={`m-act-btn ${isUserCopied ? 'copied' : ''}`.trim()}
+                      title={isUserCopied ? t('copied') : t('copyMessage')}
+                      aria-label={isUserCopied ? t('copied') : t('copyMessage')}
+                      onClick={() => void copyUserMsg(it.key, shownText)}
+                    >
+                      <Icon name={isUserCopied ? 'check' : 'copy'} size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="m-act-btn mobile-select-btn"
+                      title={t('selectText')}
+                      aria-label={t('selectText')}
+                      onClick={() => setSelectingText(shownText)}
+                    >
+                      <Icon name="text" size={13} />
+                    </button>
+                  </>
+                )}
+              </>
+            );
+            const userBubble = (
+              <div
+                key={ownerSplit && !isBotChat ? undefined : it.key}
+                data-key={it.key}
+                data-seq={it.seq}
+                data-prompt-seq={it.seq}
+                className="msg-user"
+              >
+                {it.images.length > 0 && hostId && info && (
+                  <div className="msg-imgs">
+                    {it.images.map((img) => (
+                      <MsgImage key={img.id} hostId={hostId} sessionId={info.id} img={img} />
+                    ))}
+                  </div>
+                )}
+                {parsed.refs.length > 0 && (
+                  <ContextRefBar refs={parsed.refs} hostId={hostId} sessionId={info?.id} cwd={info?.cwd} className="msg-refs" />
+                )}
+                {followUp.ref && (
+                  <div className="msg-review-ref">
+                    <Icon name="review" size={12} />
+                    {followUp.ref.file && (
+                      <span className="mono msg-review-ref-loc">
+                        {followUp.ref.file}
+                        {followUp.ref.line ? `:${followUp.ref.line}` : ''}
+                      </span>
+                    )}
+                    {followUp.ref.title && <span className="truncate">{followUp.ref.title}</span>}
+                  </div>
+                )}
+                {shownText.trim() && <div className="bubble">{shownText}</div>}
+                {userMediaRefs.length > 0 && imgCtx && (
+                  <div className="msg-user-media">
+                    {userMediaRefs.map((m) => (
+                      <ChatMediaCard
+                        key={`${m.kind}:${m.path}`}
+                        kind={m.kind}
+                        sourceKind="file"
+                        src={m.path}
+                        ctx={imgCtx}
+                        compact
+                      />
+                    ))}
+                  </div>
+                )}
+                <div className="msg-user-actions">
+                  <span className="msg-time">{fullTime(it.ts)}</span>
+                  {userActionButtons()}
+                </div>
+              </div>
+            );
+            if (!ownerSplit || isBotChat) return userBubble;
+            return (
+              <Fragment key={it.key}>
+                <div className="msg-engine">
+                  <EngineNote text={ownerSplit.prefix} />
+                </div>
+                {userBubble}
+              </Fragment>
+            );
+          }
+          case 'text':
+            if (it.streaming) {
+              return <LiveMarkdown key={it.key} text={it.text} truncated={it.truncated} />;
+            }
+            if (it.ask) {
+              // Async question: waiting ones are pinned above the input box; answered or skipped ones show here as a card
+              const skipped = skippedAsks?.includes(it.ask.id);
+              if (it.ask.answer !== undefined || skipped)
+                return (
+                  <div key={it.key} data-key={it.key}>
+                    <AsyncAskCard ask={it.ask} tool={info?.tool} toolLabel={info ? formatSessionToolLabel(info, hostAcpAgents, hostAgentsList) : undefined} skipped={skipped} />
+                  </div>
+                );
+              if (pendingOutside) return null;
+            }
+            return (
+              <div key={it.key} data-key={it.key} data-seq={it.seq} className="tl tl-text msg-assistant">
+                <span className="tl-dot" />
+                <Markdown text={it.text} />
+              </div>
+            );
+          case 'perm':
+            // Pending permissions are pinned above the input box by the parent; don't repeat them here
+            if (!it.resolved && pendingOutside) return null;
+            return <PermissionCard key={it.key} it={it} onAnswer={onAnswer} />;
+          case 'plan':
+            return <Plan key={it.key} plan={it.plan} busy={!!busy} />;
+          case 'turn': {
+            const ckpt = ckptByEndSeq.get(it.seq);
+            return (
+              <ModernTurnFooter
+                key={it.key}
+                it={it}
+                latest={it.key === lastTurnKey}
+                checkpoint={ckpt}
+                onOpenTurnDiff={onOpenTurnDiff}
+                onBringBack={onBringBack}
+                onSelectText={setSelectingText}
+                onSaveNote={(replyText) => {
+                  const src = effectiveNotesSrc() ?? '';
+                  const linkHost = hostId ? (src ? unmapHost(src, hostId) ?? hostId : hostId) : undefined;
+                  const project = info?.cwd?.split(/[\\/]/).filter(Boolean).pop();
+                  openQuickCapture({
+                    title: info?.title ? `${info.title} — Note` : undefined,
+                    body: replyText,
+                    project,
+                    linkHostId: linkHost,
+                    linkSessionId: info?.id,
+                  });
+                }}
+              />
+            );
+          }
+          case 'bgdone':
+            return <BgTaskNote key={it.key} it={it} />;
+          case 'desktop':
+            return <DesktopAction key={it.key} ev={it.ev} hostId={hostId} sessionId={info?.id} />;
+          case 'note':
+            return (
+              <div key={it.key} className={`note note-${it.tone}`}>
+                {it.text}
+              </div>
+            );
+          case 'compact':
+            // Only a still-open compaction (not closed by turn_end / interrupted / process exit or new start) is live;
+            // Kiro compacts after its /compact turn has ended, while the session is idle
+            return (
+              <CompactNote
+                key={it.key}
+                ev={it.ev}
+                live={isCompactLive(it.key, activeCompactKey, allowIdleCompact, info?.status)}
+              />
+            );
+          case 'limit':
+            return <LimitNote key={it.key} it={it} live={it.key === lastLimitKey} hostId={hostId} info={info} />;
+          case 'handoff':
+            return <HandoffNote key={it.key} ev={it.ev} hostId={hostId} />;
+          case 'account_switched':
+            return <AccountSwitchedNote key={it.key} ev={it.ev} />;
+          case 'memory':
+            return <MemoryEventCard key={it.key} ev={it.ev} hostId={hostId} cwd={info?.cwd} />;
+          case 'console_action':
+            return <ConsoleActionCard key={it.key} ev={it.ev} hostId={hostId} />;
+          case 'connector_offer':
+            return <ConnectorOfferCard key={it.key} ev={it.ev} hostId={hostId} />;
+          case 'bot_memory_receipt':
+            return <BotMemoryReceiptRow key={it.key} ev={it.ev} hostId={hostId} />;
+          case 'bot_interaction':
+            return <BotInteractionCard key={it.key} ev={it.ev} hostId={hostId} sessionId={info?.id} />;
+        }
+      }),
+    [
+      blocks,
+      tailBotProc,
+      tailGroup,
+      activeTailThought,
+      activeTailThoughtTruncated,
+      clockOffsetMs,
+      info,
+      hostId,
+      imgCtx,
+      onReedit,
+      busy,
+      inSubagentView,
+      copiedUserKey,
+      copyUserMsg,
+      isBotChat,
+      skippedAsks,
+      hostAcpAgents,
+      hostAgentsList,
+      pendingOutside,
+      onAnswer,
+      ckptByEndSeq,
+      lastTurnKey,
+      onOpenTurnDiff,
+      onBringBack,
+      activeCompactKey,
+      allowIdleCompact,
+      lastLimitKey,
+      lang,
+    ],
+  );
+
   return (
     <ImgContext.Provider value={imgCtx}>
     <DesktopCtx.Provider value={desktopCtx}>
@@ -1144,292 +1529,7 @@ export const ChatView = memo(function ChatView({
             {loadingOlder ? t('loadingEarlierMessages') : t('showEarlierMessages')}
           </button>
         )}
-        {blocks.map((it) => {
-          switch (it.k) {
-            case 'bot_process':
-              return (
-                <BotProcessFold
-                  key={it.key}
-                  block={it}
-                  liveThought={it === tailBotProc && tailLiveThought.trim() ? tailLiveThought : undefined}
-                  liveThoughtTruncated={it === tailBotProc ? tailLiveThoughtTruncated : undefined}
-                  clockOffsetMs={clockOffsetMs}
-                  cwd={info?.cwd}
-                  hostId={hostId}
-                  sessionId={info?.id}
-                />
-              );
-            case 'group':
-              return (
-                <ActGroup
-                  key={it.key}
-                  items={it.items}
-                  running={it === tailGroup}
-                  end={it.end}
-                  liveThought={it === tailGroup && tailLiveThought.trim() ? tailLiveThought : undefined}
-                  liveThoughtTruncated={it === tailGroup ? tailLiveThoughtTruncated : undefined}
-                  clockOffsetMs={clockOffsetMs}
-                  cwd={info?.cwd}
-                  hostId={hostId}
-                  sessionId={info?.id}
-                />
-              );
-            case 'user': {
-              if (it.origin === ENGINE_ORIGIN)
-                return (
-                  <div key={it.key} data-key={it.key} className="msg-engine">
-                    <EngineNote text={it.text} />
-                  </div>
-                );
-              if (it.origin === SCHEDULE_ORIGIN) {
-                const parsedSched = parseScheduleMessage(it.text);
-                const tSched = getT('schedule');
-                const title = parsedSched?.name?.trim() || tSched('triggerDefaultName');
-                const body = parsedSched?.body ?? it.text;
-                const triggerLabel = parsedSched?.expr
-                  ? parsedSched.expr
-                  : parsedSched?.trigger === 'once'
-                    ? tSched('kindOnce')
-                    : '';
-                return (
-                  <div key={it.key} data-key={it.key} data-seq={it.seq} data-prompt-seq={it.seq} className="msg-schedule">
-                    <div className="msg-schedule-card">
-                      <div className="msg-schedule-head">
-                        <Icon name="clock" size={13} />
-                        <span className="msg-schedule-badge">{tSched('triggerBadge')}</span>
-                        <strong className="msg-schedule-name truncate">{title}</strong>
-                        {triggerLabel && <code className="msg-schedule-expr">{triggerLabel}</code>}
-                        {parsedSched?.run != null && (
-                          <span className="muted small">#{parsedSched.run}</span>
-                        )}
-                      </div>
-                      <div className="msg-schedule-body">{body}</div>
-                    </div>
-                  </div>
-                );
-              }
-              const ownerSplit = it.origin === OWNER_SYNC_ORIGIN ? splitLeadingEngineBlocks(it.text) : null;
-              const userRawText = ownerSplit ? ownerSplit.body : it.text;
-              const parsed = parseContextMessage(userRawText);
-              const followUp = parseFindingFollowUp(parsed.text);
-              const shownText = followUp.text;
-              const userMediaRefs = imgCtx ? extractUserMediaPaths(shownText) : [];
-              const canReedit = !!onReedit && !!(shownText.trim() || parsed.refs.length > 0 || it.images.length > 0);
-              const canRewind = !busy && !inSubagentView && !!hostId && !!info && info.mode === 'structured' && !info.sideChat && !info.review && !info.bot;
-              const isUserCopied = copiedUserKey === it.key;
-              const userActionButtons = () => (
-                <>
-                  {canRewind && (
-                    <button
-                      type="button"
-                      className="m-act-btn"
-                      title={t('rewindToHere')}
-                      aria-label={t('rewindToHere')}
-                      onClick={(e) => {
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        const covered = (info?.checkpoints ?? []).filter((c) => c.userSeq >= it.seq);
-                        const ckpt =
-                          covered.find((c) => c.userSeq === it.seq) ??
-                          covered[0];
-                        setRewindTarget({
-                          seq: it.seq,
-                          preview: shownText.trim().slice(0, 140),
-                          checkpoint: ckpt,
-                          checkpoints: covered,
-                          anchorRect: rect,
-                        });
-                      }}
-                    >
-                      <Icon name="undo" size={13} />
-                    </button>
-                  )}
-                  {canReedit && (
-                    <button
-                      type="button"
-                      className="m-act-btn"
-                      title={t('reeditMessage')}
-                      aria-label={t('reeditMessage')}
-                      onClick={() => onReedit!({ seq: it.seq, ts: it.ts, rawText: userRawText, images: it.images })}
-                    >
-                      <Icon name="reply" size={13} />
-                    </button>
-                  )}
-                  {shownText.trim() && (
-                    <>
-                      <button
-                        type="button"
-                        className={`m-act-btn ${isUserCopied ? 'copied' : ''}`.trim()}
-                        title={isUserCopied ? t('copied') : t('copyMessage')}
-                        aria-label={isUserCopied ? t('copied') : t('copyMessage')}
-                        onClick={() => void copyUserMsg(it.key, shownText)}
-                      >
-                        <Icon name={isUserCopied ? 'check' : 'copy'} size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="m-act-btn mobile-select-btn"
-                        title={t('selectText')}
-                        aria-label={t('selectText')}
-                        onClick={() => setSelectingText(shownText)}
-                      >
-                        <Icon name="text" size={13} />
-                      </button>
-                    </>
-                  )}
-                </>
-              );
-              const userBubble = (
-                <div
-                  key={ownerSplit && !isBotChat ? undefined : it.key}
-                  data-key={it.key}
-                  data-seq={it.seq}
-                  data-prompt-seq={it.seq}
-                  className="msg-user"
-                >
-                  {it.images.length > 0 && hostId && info && (
-                    <div className="msg-imgs">
-                      {it.images.map((img) => (
-                        <MsgImage key={img.id} hostId={hostId} sessionId={info.id} img={img} />
-                      ))}
-                    </div>
-                  )}
-                  {parsed.refs.length > 0 && (
-                    <ContextRefBar refs={parsed.refs} hostId={hostId} sessionId={info?.id} cwd={info?.cwd} className="msg-refs" />
-                  )}
-                  {followUp.ref && (
-                    <div className="msg-review-ref">
-                      <Icon name="review" size={12} />
-                      {followUp.ref.file && (
-                        <span className="mono msg-review-ref-loc">
-                          {followUp.ref.file}
-                          {followUp.ref.line ? `:${followUp.ref.line}` : ''}
-                        </span>
-                      )}
-                      {followUp.ref.title && <span className="truncate">{followUp.ref.title}</span>}
-                    </div>
-                  )}
-                  {shownText.trim() && <div className="bubble">{shownText}</div>}
-                  {userMediaRefs.length > 0 && imgCtx && (
-                    <div className="msg-user-media">
-                      {userMediaRefs.map((m) => (
-                        <ChatMediaCard
-                          key={`${m.kind}:${m.path}`}
-                          kind={m.kind}
-                          sourceKind="file"
-                          src={m.path}
-                          ctx={imgCtx}
-                          compact
-                        />
-                      ))}
-                    </div>
-                  )}
-                  <div className="msg-user-actions">
-                    <span className="msg-time">{fullTime(it.ts)}</span>
-                    {userActionButtons()}
-                  </div>
-                </div>
-              );
-              if (!ownerSplit || isBotChat) return userBubble;
-              return (
-                <Fragment key={it.key}>
-                  <div className="msg-engine">
-                    <EngineNote text={ownerSplit.prefix} />
-                  </div>
-                  {userBubble}
-                </Fragment>
-              );
-            }
-            case 'text':
-              if (it.streaming) {
-                return <LiveMarkdown key={it.key} text={it.text} truncated={it.truncated} />;
-              }
-              if (it.ask) {
-                // Async question: waiting ones are pinned above the input box; answered or skipped ones show here as a card
-                const skipped = skippedAsks?.includes(it.ask.id);
-                if (it.ask.answer !== undefined || skipped)
-                  return (
-                    <div key={it.key} data-key={it.key}>
-                      <AsyncAskCard ask={it.ask} tool={info?.tool} toolLabel={info ? formatSessionToolLabel(info, hostAcpAgents, hostAgentsList) : undefined} skipped={skipped} />
-                    </div>
-                  );
-                if (pendingOutside) return null;
-              }
-              return (
-                <div key={it.key} data-key={it.key} data-seq={it.seq} className="tl tl-text msg-assistant">
-                  <span className="tl-dot" />
-                  <Markdown text={it.text} />
-                </div>
-              );
-            case 'perm':
-              // Pending permissions are pinned above the input box by the parent; don't repeat them here
-              if (!it.resolved && pendingOutside) return null;
-              return <PermissionCard key={it.key} it={it} onAnswer={onAnswer} />;
-            case 'plan':
-              return <Plan key={it.key} plan={it.plan} busy={!!busy} />;
-            case 'turn': {
-              const ckpt = ckptByEndSeq.get(it.seq);
-              return (
-                <ModernTurnFooter
-                  key={it.key}
-                  it={it}
-                  latest={it.key === lastTurnKey}
-                  checkpoint={ckpt}
-                  onOpenTurnDiff={onOpenTurnDiff}
-                  onBringBack={onBringBack}
-                  onSelectText={setSelectingText}
-                  onSaveNote={(replyText) => {
-                    const src = effectiveNotesSrc() ?? '';
-                    const linkHost = hostId ? (src ? unmapHost(src, hostId) ?? hostId : hostId) : undefined;
-                    const project = info?.cwd?.split(/[\\/]/).filter(Boolean).pop();
-                    openQuickCapture({
-                      title: info?.title ? `${info.title} — Note` : undefined,
-                      body: replyText,
-                      project,
-                      linkHostId: linkHost,
-                      linkSessionId: info?.id,
-                    });
-                  }}
-                />
-              );
-            }
-            case 'bgdone':
-              return <BgTaskNote key={it.key} it={it} />;
-            case 'desktop':
-              return <DesktopAction key={it.key} ev={it.ev} hostId={hostId} sessionId={info?.id} />;
-            case 'note':
-              return (
-                <div key={it.key} className={`note note-${it.tone}`}>
-                  {it.text}
-                </div>
-              );
-            case 'compact':
-              // Only a still-open compaction (not closed by turn_end / interrupted / process exit or new start) is live;
-              // Kiro compacts after its /compact turn has ended, while the session is idle
-              return (
-                <CompactNote
-                  key={it.key}
-                  ev={it.ev}
-                  live={isCompactLive(it.key, activeCompactKey, allowIdleCompact, info?.status)}
-                />
-              );
-            case 'limit':
-              return <LimitNote key={it.key} it={it} live={it.key === lastLimitKey} hostId={hostId} info={info} />;
-            case 'handoff':
-              return <HandoffNote key={it.key} ev={it.ev} hostId={hostId} />;
-            case 'account_switched':
-              return <AccountSwitchedNote key={it.key} ev={it.ev} />;
-            case 'memory':
-              return <MemoryEventCard key={it.key} ev={it.ev} hostId={hostId} cwd={info?.cwd} />;
-            case 'console_action':
-              return <ConsoleActionCard key={it.key} ev={it.ev} hostId={hostId} />;
-            case 'connector_offer':
-              return <ConnectorOfferCard key={it.key} ev={it.ev} hostId={hostId} />;
-            case 'bot_memory_receipt':
-              return <BotMemoryReceiptRow key={it.key} ev={it.ev} hostId={hostId} />;
-            case 'bot_interaction':
-              return <BotInteractionCard key={it.key} ev={it.ev} hostId={hostId} sessionId={info?.id} />;
-          }
-        })}
+        {renderedBlocks}
         {!isBotChat && tailLiveThought.trim() && !tailLiveText.trim() && !tailGroup && (
           <ActGroup
             key="live-think"

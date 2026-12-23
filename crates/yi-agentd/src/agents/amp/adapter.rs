@@ -466,7 +466,12 @@ async fn send_prompt(
     st.in_turn = true;
     em.status(SessionStatus::Running, None);
     if let Err(e) = p.send(&payload).await {
-        em.event(EventBody::error(format!("Failed to write to amp: {e}")));
+        em.event(EventBody::error_coded(
+            ErrorDetail::new("agent.writeFailed")
+                .param("agent", "amp")
+                .param("cause", e.to_string()),
+            format!("Failed to write to amp: {e}"),
+        ));
         st.in_turn = false;
         em.event(EventBody::TurnEnd {
             stop_reason: Some("error".into()),

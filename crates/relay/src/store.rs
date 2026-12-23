@@ -241,22 +241,52 @@ impl Store {
 
     /// Generate an invite code; returns (record, plaintext invite code)
     pub fn create_invite(&self, ttl: u64, uses: u32, note: &str, by: &str) -> Result<(InviteRec, String)> {
+        self.create_invite_capped(ttl, uses, note, by, None)
+    }
+
+    /// Generate an invite code while optionally capping active (unexpired, unconsumed)
+    /// invites issued by `by`. Expired/consumed invites are pruned globally before checking
+    /// the cap so stale entries neither exhaust the issuer's quota nor grow `relay-invites.json`.
+    pub fn create_invite_capped(
+        &self,
+        ttl: u64,
+        uses: u32,
+        note: &str,
+        by: &str,
+        max_active_for_issuer: Option<usize>,
+    ) -> Result<(InviteRec, String)> {
         if uses == 0 {
             bail!("uses must be at least 1");
         }
         let _g = self.lock_exclusive()?;
-        let code = yi_link::hex(&yi_link::random_bytes::<16>());
+        let raw: Vec<InviteRec> = read_json(&self.invites_path())?;
+        let raw_len = raw.len();
         let t = now();
+        let mut all: Vec<InviteRec> = raw
+            .into_iter()
+            .filter(|i| i.expires_at > t && i.uses_left > 0)
+            .collect();
+        if let Some(cap) = max_active_for_issuer {
+            let active_for_issuer = all.iter().filter(|i| i.by == by).count();
+            if active_for_issuer >= cap {
+                if all.len() != raw_len {
+                    let _ = write_json(&self.invites_path(), &all);
+                }
+                bail!(
+                    "active invite limit reached ({cap} active invites per device); wait for existing invites to be used or expire"
+                );
+            }
+        }
+        let code = yi_link::hex(&yi_link::random_bytes::<16>());
         let rec = InviteRec {
             id: yi_link::hex(&yi_link::random_bytes::<3>()),
             hash: b64(&auth::invite_hash(&code)),
             created_at: t,
-            expires_at: t + ttl,
+            expires_at: t.saturating_add(ttl),
             uses_left: uses,
             note: note.to_string(),
             by: by.to_string(),
         };
-        let mut all = self.invites_unlocked()?;
         all.push(rec.clone());
         write_json(&self.invites_path(), &all)?;
         Ok((rec, code))
@@ -532,5 +562,40 @@ mod tests {
         assert_eq!(res, Some((format!("invite:{}", rec.id), String::new())));
         assert!(s.invites().unwrap().is_empty());
         assert!(s.devices().unwrap().contains_key("dev-new"));
+    }
+
+    #[test]
+    fn create_invite_capped_enforces_per_device_limit_and_prunes_expired() {
+        let s = tmp();
+        // Seed expired invites for dev-a and dev-other; they must be pruned before enforcing the cap.
+        s.create_invite(0, 1, "expired-a", "dev-a").unwrap();
+        s.create_invite(0, 1, "expired-other", "dev-other").unwrap();
+
+        let mut codes = Vec::new();
+        for _ in 0..3 {
+            let (_, code) = s.create_invite_capped(600, 1, "", "dev-a", Some(3)).unwrap();
+            codes.push(code);
+        }
+
+        // Hitting the cap fails cleanly without growing relay-invites.json.
+        let err = s.create_invite_capped(600, 1, "", "dev-a", Some(3)).unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+
+        // Expired entries were pruned and another device keeps its own independent quota.
+        let raw: Vec<InviteRec> = read_json(&s.invites_path()).unwrap();
+        assert_eq!(raw.len(), 3);
+        let (_, code_b) = s.create_invite_capped(600, 1, "", "dev-b", Some(3)).unwrap();
+        assert!(!code_b.is_empty());
+
+        // Consuming one of dev-a's invites frees exactly one slot.
+        assert!(s.consume_invite(&codes[0]).unwrap().is_some());
+        s.create_invite_capped(600, 1, "", "dev-a", Some(3)).unwrap();
+        assert!(s.create_invite_capped(600, 1, "", "dev-a", Some(3)).is_err());
+
+        // Even when at cap, newly expired entries on disk are pruned before rejecting.
+        s.create_invite(0, 1, "stale-after", "dev-a").unwrap();
+        assert!(s.create_invite_capped(600, 1, "", "dev-a", Some(3)).is_err());
+        let raw_after: Vec<InviteRec> = read_json(&s.invites_path()).unwrap();
+        assert_eq!(raw_after.len(), 4); // 3 active for dev-a + 1 active for dev-b
     }
 }

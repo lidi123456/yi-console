@@ -8,6 +8,8 @@ mod status_commit;
 mod worktree;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod chaos_tests;
 
 pub use branches::{
     branch_delete, branch_diff, branches_with, checkout, conflict_abort, conflict_status, fetch,

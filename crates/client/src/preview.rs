@@ -423,6 +423,40 @@ pub fn sandbox_header_csp(allow_external: bool, allow_self: bool) -> &'static st
     }
 }
 
+/// Narrow origin-pinned `<meta>` CSP for persistent Notebook visualization shells.
+/// Offline shells are identical to `sandbox_meta_csp(false, false)`.
+/// CDN-enabled shells pin `script-src` to their single visualization CDN origin while keeping
+/// `connect-src`, `img-src`, `media-src`, `style-src`, and `font-src` strictly offline (`data:`/`blob:`)
+/// so untrusted chart specs cannot exfiltrate data to arbitrary HTTPS origins.
+pub fn notebook_shell_meta_csp(kind: NotebookShellKind, allow_external: bool) -> &'static str {
+    if !allow_external {
+        return sandbox_meta_csp(false, false);
+    }
+    match kind {
+        NotebookShellKind::Plotly => {
+            "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https://cdn.plot.ly; style-src 'unsafe-inline' blob: data:; img-src data: blob:; media-src data: blob:; font-src data: blob:; worker-src blob:; connect-src data: blob:"
+        }
+        NotebookShellKind::Vega => {
+            "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https://cdn.jsdelivr.net; style-src 'unsafe-inline' blob: data:; img-src data: blob:; media-src data: blob:; font-src data: blob:; worker-src blob:; connect-src data: blob:"
+        }
+    }
+}
+
+/// Narrow origin-pinned HTTP response header CSP for persistent Notebook visualization shells.
+pub fn notebook_shell_header_csp(kind: NotebookShellKind, allow_external: bool) -> &'static str {
+    if !allow_external {
+        return sandbox_header_csp(false, false);
+    }
+    match kind {
+        NotebookShellKind::Plotly => {
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https://cdn.plot.ly; style-src 'unsafe-inline' blob: data:; img-src data: blob:; media-src data: blob:; font-src data: blob:; worker-src blob:; connect-src data: blob:"
+        }
+        NotebookShellKind::Vega => {
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https://cdn.jsdelivr.net; style-src 'unsafe-inline' blob: data:; img-src data: blob:; media-src data: blob:; font-src data: blob:; worker-src blob:; connect-src data: blob:"
+        }
+    }
+}
+
 pub fn pdf_header_csp() -> &'static str {
     "default-src 'none'; script-src 'none'; object-src 'self'"
 }
@@ -457,17 +491,17 @@ pub fn inject_meta_csp(html: &str, meta_csp: &str) -> String {
 /// over `postMessage` after the shell posts `{ type: 'yi-nb-ready', channelId }`, and the shell reports height via
 /// `{ type: 'yi-nb-height', channelId, height }`.
 pub fn render_notebook_shell(kind: NotebookShellKind, allow_external: bool) -> Vec<u8> {
-    let meta_csp = sandbox_meta_csp(allow_external, false);
+    let meta_csp = notebook_shell_meta_csp(kind, allow_external);
     let kind_str = match kind {
         NotebookShellKind::Plotly => "plotly",
         NotebookShellKind::Vega => "vega",
     };
     let cdn_scripts = match (kind, allow_external) {
         (NotebookShellKind::Plotly, true) => {
-            r#"<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>"#
+            r#"<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>"#
         }
         (NotebookShellKind::Vega, true) => {
-            r#"<script src="https://cdn.jsdelivr.net/npm/vega@5.30.0" defer></script><script src="https://cdn.jsdelivr.net/npm/vega-lite@5.21.0" defer></script><script src="https://cdn.jsdelivr.net/npm/vega-embed@6.26.0" defer></script>"#
+            r#"<script src="https://cdn.jsdelivr.net/npm/vega@5.30.0" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script><script src="https://cdn.jsdelivr.net/npm/vega-lite@5.21.0" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script><script src="https://cdn.jsdelivr.net/npm/vega-embed@6.26.0" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>"#
         }
         _ => "",
     };
@@ -1284,5 +1318,63 @@ mod tests {
         assert!(vega_cdn.contains("vega-lite@5.21.0"));
         assert!(vega_cdn.contains("vega-embed@6.26.0"));
         assert!(vega_cdn.contains("https:"));
+    }
+
+    #[test]
+    fn notebook_shell_cdn_csp_pins_script_origin_and_blocks_exfiltration() {
+        // Offline shells remain identical to the standard offline sandbox CSP.
+        for kind in [NotebookShellKind::Plotly, NotebookShellKind::Vega] {
+            assert_eq!(notebook_shell_meta_csp(kind, false), sandbox_meta_csp(false, false));
+            assert_eq!(notebook_shell_header_csp(kind, false), sandbox_header_csp(false, false));
+        }
+
+        // Plotly CDN shell pins script-src strictly to https://cdn.plot.ly and keeps connect/img/style/media/font offline.
+        let plotly_meta = notebook_shell_meta_csp(NotebookShellKind::Plotly, true);
+        let plotly_hdr = notebook_shell_header_csp(NotebookShellKind::Plotly, true);
+        assert!(!plotly_meta.contains("sandbox allow-scripts"));
+        assert!(plotly_hdr.starts_with("sandbox allow-scripts; "));
+        for csp in [plotly_meta, plotly_hdr] {
+            assert!(csp.contains("script-src 'unsafe-inline' 'unsafe-eval' blob: data: https://cdn.plot.ly;"));
+            assert!(!csp.contains("https://cdn.jsdelivr.net"));
+            assert!(!csp.contains("https:;"), "wildcard https: must not appear in {csp}");
+            assert!(!csp.ends_with("https:"), "trailing wildcard https: must not appear in {csp}");
+            assert!(csp.contains("style-src 'unsafe-inline' blob: data:;"));
+            assert!(csp.contains("img-src data: blob:;"));
+            assert!(csp.contains("media-src data: blob:;"));
+            assert!(csp.contains("font-src data: blob:;"));
+            assert!(csp.contains("connect-src data: blob:"));
+            assert!(!csp.contains("connect-src data: blob: https:"));
+            assert!(!csp.contains("img-src data: blob: https:"));
+        }
+        let plotly_html = String::from_utf8(render_notebook_shell(NotebookShellKind::Plotly, true)).unwrap();
+        assert!(plotly_html.contains(&format!("content=\"{plotly_meta}\"")));
+        assert!(plotly_html.contains(
+            r#"src="https://cdn.plot.ly/plotly-2.35.2.min.js" crossorigin="anonymous" referrerpolicy="no-referrer""#
+        ));
+
+        // Vega CDN shell pins script-src strictly to https://cdn.jsdelivr.net and keeps connect/img/style/media/font offline.
+        let vega_meta = notebook_shell_meta_csp(NotebookShellKind::Vega, true);
+        let vega_hdr = notebook_shell_header_csp(NotebookShellKind::Vega, true);
+        assert!(!vega_meta.contains("sandbox allow-scripts"));
+        assert!(vega_hdr.starts_with("sandbox allow-scripts; "));
+        for csp in [vega_meta, vega_hdr] {
+            assert!(csp.contains("script-src 'unsafe-inline' 'unsafe-eval' blob: data: https://cdn.jsdelivr.net;"));
+            assert!(!csp.contains("https://cdn.plot.ly"));
+            assert!(!csp.contains("https:;"), "wildcard https: must not appear in {csp}");
+            assert!(!csp.ends_with("https:"), "trailing wildcard https: must not appear in {csp}");
+            assert!(csp.contains("style-src 'unsafe-inline' blob: data:;"));
+            assert!(csp.contains("img-src data: blob:;"));
+            assert!(csp.contains("media-src data: blob:;"));
+            assert!(csp.contains("font-src data: blob:;"));
+            assert!(csp.contains("connect-src data: blob:"));
+            assert!(!csp.contains("connect-src data: blob: https:"));
+            assert!(!csp.contains("img-src data: blob: https:"));
+        }
+        let vega_html = String::from_utf8(render_notebook_shell(NotebookShellKind::Vega, true)).unwrap();
+        assert!(vega_html.contains(&format!("content=\"{vega_meta}\"")));
+        assert_eq!(
+            vega_html.matches(r#"crossorigin="anonymous" referrerpolicy="no-referrer""#).count(),
+            3
+        );
     }
 }

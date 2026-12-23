@@ -3,7 +3,7 @@
 // clickable breadcrumbs, Back/Forward navigation buttons, Find & Replace, inline AI diff hunks,
 // floating TOC, upgraded PropertiesPanel, NoteEditor, inline bottom backlinks, and status bar.
 
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { Suspense, forwardRef, lazy, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../../i18n';
 import { isMacPlatform } from '../../keyboard';
 import {
@@ -20,10 +20,10 @@ import { errorToast, toast } from '../../store';
 import { Icon } from '../Icon';
 import { openImage } from '../Lightbox';
 import { MOD } from '../Palette';
-import { NoteEditor, type NoteEditorHandle, type NoteEditorMode, type NoteSelectionContext } from './NoteEditor';
-import { NotebookView, type NotebookViewHandle, type NotebookViewMode } from '../notebook/NotebookView';
+import type { NoteEditorHandle, NoteEditorMode, NoteSelectionContext } from './NoteEditor';
+import type { NotebookViewHandle, NotebookViewMode } from '../notebook/NotebookView';
 import { parseNotebook } from '../notebook/nbModel';
-import { HtmlArtifactView, type HtmlArtifactMode } from './HtmlArtifactView';
+import type { HtmlArtifactMode } from './HtmlArtifactView';
 import { NoteFindBar, type NoteFindBarHandle } from './NoteFindBar';
 import { NoteFloatingToc } from './NoteFloatingToc';
 import { PropertiesPanel } from './PropertiesPanel';
@@ -39,6 +39,10 @@ import {
 } from './noteDrafts';
 import { EMPTY_FIND_STATE, type NoteFindQuery, type NoteFindState } from './noteSearch';
 import { computeNoteStats } from './noteWorkspace';
+
+const NoteEditor = lazy(() => import('./NoteEditor').then((m) => ({ default: m.NoteEditor })));
+const NotebookView = lazy(() => import('../notebook/NotebookView').then((m) => ({ default: m.NotebookView })));
+const HtmlArtifactView = lazy(() => import('./HtmlArtifactView').then((m) => ({ default: m.HtmlArtifactView })));
 
 const t = getT('notes');
 
@@ -1413,6 +1417,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
           {isNotebook ? (
             <div className="ne-body-wrap ne-notebook-wrap">
               <div className="ne-notebook-body">
+                <Suspense fallback={null}>
                 <NotebookView
                   ref={notebookRef}
                   key={`${activeDetail.meta.vaultId}::${activeDetail.meta.path}`}
@@ -1501,11 +1506,13 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   onAcceptPending={onAcceptAllPending}
                   onRejectPending={onRejectAllPending}
                 />
+                </Suspense>
               </div>
             </div>
           ) : isHtml ? (
             <div className="ne-body-wrap ne-notebook-wrap ne-html-wrap">
               <div className="ne-notebook-body">
+                <Suspense fallback={null}>
                 <HtmlArtifactView
                   key={`${activeDetail.meta.vaultId}::${activeDetail.meta.path}`}
                   raw={activeDetail.raw}
@@ -1530,6 +1537,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   onAcceptPending={onAcceptAllPending}
                   onRejectPending={onRejectAllPending}
                 />
+                </Suspense>
               </div>
             </div>
           ) : (
@@ -1621,6 +1629,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   onPatch={(p) => void handlePatchProperties(p)}
                 />
 
+                <Suspense fallback={null}>
                 <NoteEditor
                   ref={editorRef}
                   src={src}
@@ -1649,6 +1658,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   onFindStateChange={setFindState}
                   whiteboardTrigger={whiteboardTrigger}
                 />
+                </Suspense>
 
                 {!isDraft && activeDetail.backlinks.length > 0 && (
                   <section className="ne-backlinks-foot">

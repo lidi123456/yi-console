@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import { lsGet, lsSet } from '../util';
 import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState';
 import { dismissComposerReedit } from '../composerState';
@@ -26,6 +26,7 @@ import {
   updateHostClockSample,
   type CachedSessionSnapshot,
   type HostClockSample,
+  type LiveSegmentMeta,
   type SessionStreamState,
   type StaleBackoffEntry,
 } from '../sessionStream';
@@ -56,6 +57,7 @@ import {
   visibleChildSessions,
 } from './state';
 import { hostStatus, sessionInfo, upsertSession } from './agents';
+import { createDeltaCoalescer, onHostEvicted, onSessionEvicted } from './bus';
 
 const t = getT('store');
 
@@ -63,8 +65,24 @@ const t = getT('store');
 
 export type SessionData = SessionStreamState;
 
+export interface SessionLiveData {
+  live: Map<string, string>;
+  liveMeta: Map<string, LiveSegmentMeta>;
+  liveThinking: Map<string, string>;
+  liveThinkingMeta: Map<string, LiveSegmentMeta>;
+  liveVersion: number;
+}
+
 export const sessionData = new Map<string, SessionData>();
+/** Full session subscribers (`useSessionData`): notified on both structural updates and coalesced live delta ticks. */
 export const sessionSubs = new Map<string, Set<() => void>>();
+/** Structural-only session subscribers (`useSessionStructure` / `useSessionDiffEvents`): never notified on pure live delta ticks. */
+export const sessionStructSubs = new Map<string, Set<() => void>>();
+/** Live-stream subscribers (`useSessionLive`): notified on coalesced live delta ticks and structural updates that may mutate live buffers. */
+export const sessionLiveSubs = new Map<string, Set<() => void>>();
+const sessionStructVersions = new Map<string, number>();
+const sessionLiveVersions = new Map<string, number>();
+const liveDeltaCoalescer = createDeltaCoalescer((key) => bumpLive(key));
 export const inactiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 export const inFlightUnsub = new Map<string, Promise<void>>();
 export const catchUpTimers = new Map<
@@ -237,7 +255,13 @@ export function upsertSnapshotInfo(hostId: string, info: SessionInfo) {
 }
 
 export function isSessionActive(key: string): boolean {
-  if ((sessionSubs.get(key)?.size ?? 0) > 0) return true;
+  if (
+    (sessionSubs.get(key)?.size ?? 0) > 0 ||
+    (sessionStructSubs.get(key)?.size ?? 0) > 0 ||
+    (sessionLiveSubs.get(key)?.size ?? 0) > 0
+  ) {
+    return true;
+  }
   if (visibleChildSessions.has(key)) return true;
   if (catching.has(key)) return true;
   const v = state.view;
@@ -281,6 +305,7 @@ export function maybeUnsubscribeOrphan(hostId: string, sid: string) {
 
 export function releaseInactiveStream(key: string, sendUnsubscribe: boolean, forceRemoteUnsub = false, evicting = false) {
   cancelCatchUpTimer(key);
+  cancelLiveDeltaTimer(key);
   const d = sessionData.get(key);
   if (!d) return;
   const parsed = parseSessionKey(key);
@@ -291,7 +316,11 @@ export function releaseInactiveStream(key: string, sendUnsubscribe: boolean, for
   const { wasSubscribed, changed } = releaseInactiveStreamBuffers(d, Math.max(historyTail(), INACTIVE_TRIM_EVENTS), {
     preserveLiveForRunning,
   });
-  if (changed) d.version++;
+  if (changed) {
+    d.version++;
+    sessionStructVersions.set(key, (sessionStructVersions.get(key) ?? 0) + 1);
+    sessionLiveVersions.set(key, (sessionLiveVersions.get(key) ?? 0) + 1);
+  }
   if (sendUnsubscribe && (wasSubscribed || forceRemoteUnsub)) {
     if (parsed) unsubscribeRemote(parsed[0], parsed[1]);
   }
@@ -303,8 +332,13 @@ function pruneInactiveSessions() {
     cancelInactiveCleanup(key);
     cancelCatchUpTimer(key);
     cancelPersistTimer(key);
+    cancelLiveDeltaTimer(key);
     releaseInactiveStream(key, true, false, true);
     sessionData.delete(key);
+    sessionStructSubs.delete(key);
+    sessionLiveSubs.delete(key);
+    sessionStructVersions.delete(key);
+    sessionLiveVersions.delete(key);
     lastCatch.delete(key);
     catching.delete(key);
     syncGen.delete(key);
@@ -313,6 +347,32 @@ function pruneInactiveSessions() {
     inFlightHydrate.delete(key);
   }
 }
+
+onSessionEvicted((hostId, sid) => {
+  const key = skey(hostId, sid);
+  cancelLiveDeltaTimer(key);
+  sessionStructSubs.delete(key);
+  sessionLiveSubs.delete(key);
+  sessionStructVersions.delete(key);
+  sessionLiveVersions.delete(key);
+});
+
+onHostEvicted((hostId) => {
+  cancelHostLiveDeltaTimers(hostId);
+  const prefix = `${hostId}::`;
+  for (const key of [...sessionStructSubs.keys()]) {
+    if (key.startsWith(prefix)) sessionStructSubs.delete(key);
+  }
+  for (const key of [...sessionLiveSubs.keys()]) {
+    if (key.startsWith(prefix)) sessionLiveSubs.delete(key);
+  }
+  for (const key of [...sessionStructVersions.keys()]) {
+    if (key.startsWith(prefix)) sessionStructVersions.delete(key);
+  }
+  for (const key of [...sessionLiveVersions.keys()]) {
+    if (key.startsWith(prefix)) sessionLiveVersions.delete(key);
+  }
+});
 
 export function scheduleInactiveCleanup(key: string) {
   if (!sessionData.has(key) || isSessionActive(key)) return;
@@ -499,61 +559,157 @@ export async function hydrateSessionFromCache(hostId: string, sid: string): Prom
   return p;
 }
 
-export function bump(key: string) {
+function notifySet(map: Map<string, Set<() => void>>, key: string) {
+  const subs = map.get(key);
+  if (!subs) return;
+  for (const f of subs) f();
+}
+
+export function cancelLiveDeltaTimer(key: string): boolean {
+  return liveDeltaCoalescer.cancel(key);
+}
+
+export function cancelHostLiveDeltaTimers(hostId: string): number {
+  return liveDeltaCoalescer.cancelPrefix(`${hostId}::`);
+}
+
+export function hasPendingLiveDelta(key: string): boolean {
+  return liveDeltaCoalescer.hasPending(key);
+}
+
+export function getSessionStructureVersion(key: string): number {
+  return sessionStructVersions.get(key) ?? 0;
+}
+
+export function getSessionLiveVersion(key: string): number {
+  return sessionLiveVersions.get(key) ?? 0;
+}
+
+/** Notify live-stream subscribers (`useSessionLive`) and backwards-compatible `useSessionData` subscribers without waking structural-only subscribers (`useSessionStructure`). */
+export function bumpLive(key: string) {
   const d = getSession(key);
   d.version++;
-  for (const f of sessionSubs.get(key) ?? []) f();
+  sessionLiveVersions.set(key, (sessionLiveVersions.get(key) ?? 0) + 1);
+  notifySet(sessionSubs, key);
+  notifySet(sessionLiveSubs, key);
+}
+
+/** Structural session update: cancels any pending coalesced delta timer and notifies structural, live, and full subscribers. */
+export function bump(key: string) {
+  liveDeltaCoalescer.cancel(key);
+  const d = getSession(key);
+  d.version++;
+  sessionStructVersions.set(key, (sessionStructVersions.get(key) ?? 0) + 1);
+  sessionLiveVersions.set(key, (sessionLiveVersions.get(key) ?? 0) + 1);
+  notifySet(sessionStructSubs, key);
+  notifySet(sessionSubs, key);
+  notifySet(sessionLiveSubs, key);
 }
 
 const EMPTY_SESSION_DATA: SessionData = createSessionStream();
+const EMPTY_SESSION_LIVE: SessionLiveData = {
+  live: EMPTY_SESSION_DATA.live,
+  liveMeta: EMPTY_SESSION_DATA.liveMeta,
+  liveThinking: EMPTY_SESSION_DATA.liveThinking,
+  liveThinkingMeta: EMPTY_SESSION_DATA.liveThinkingMeta,
+  liveVersion: 0,
+};
 const EMPTY_EVENTS: HubEvent[] = [];
+const noopUnsub = () => {};
+
+function subscribeToMap(map: Map<string, Set<() => void>>, key: string, cb: () => void): () => void {
+  cancelInactiveCleanup(key);
+  const d = getSession(key);
+  touchSession(key, d);
+  let s = map.get(key);
+  if (!s) map.set(key, (s = new Set()));
+  s.add(cb);
+  return () => {
+    s!.delete(cb);
+    if (s!.size === 0) {
+      if (map.get(key) === s) map.delete(key);
+      scheduleInactiveCleanup(key);
+    }
+  };
+}
+
+export function subscribeSessionData(key: string, cb: () => void): () => void {
+  return subscribeToMap(sessionSubs, key, cb);
+}
+
+export function subscribeSessionStructure(key: string, cb: () => void): () => void {
+  return subscribeToMap(sessionStructSubs, key, cb);
+}
+
+export function subscribeSessionLive(key: string, cb: () => void): () => void {
+  return subscribeToMap(sessionLiveSubs, key, cb);
+}
 
 export function useSessionData(key: string, enabled = true): SessionData {
   const active = enabled && !!key;
+  const subscribe = useCallback(
+    (cb: () => void) => (active ? subscribeSessionData(key, cb) : noopUnsub),
+    [active, key],
+  );
   useSyncExternalStore(
-    (cb) => {
-      if (!active) return () => {};
-      cancelInactiveCleanup(key);
-      const d = getSession(key);
-      touchSession(key, d);
-      let s = sessionSubs.get(key);
-      if (!s) sessionSubs.set(key, (s = new Set()));
-      s.add(cb);
-      return () => {
-        s!.delete(cb);
-        if (s!.size === 0) {
-          sessionSubs.delete(key);
-          scheduleInactiveCleanup(key);
-        }
-      };
-    },
+    subscribe,
     () => (active ? getSession(key).version : -1),
   );
   return active ? getSession(key) : EMPTY_SESSION_DATA;
 }
 
+/** Subscribe only to structural session changes (events, sync state, userMessages), skipping pure streaming text/thinking deltas. */
+export function useSessionStructure(key: string, enabled = true): SessionData {
+  const active = enabled && !!key;
+  const subscribe = useCallback(
+    (cb: () => void) => (active ? subscribeSessionStructure(key, cb) : noopUnsub),
+    [active, key],
+  );
+  useSyncExternalStore(
+    subscribe,
+    () => (active ? getSessionStructureVersion(key) : -1),
+  );
+  return active ? getSession(key) : EMPTY_SESSION_DATA;
+}
+
+/** Subscribe narrowly to coalesced live streaming text/thinking buffers for a session. */
+export function useSessionLive(key: string, enabled = true): SessionLiveData {
+  const active = enabled && !!key;
+  const subscribe = useCallback(
+    (cb: () => void) => (active ? subscribeSessionLive(key, cb) : noopUnsub),
+    [active, key],
+  );
+  const liveVersion = useSyncExternalStore(
+    subscribe,
+    () => (active ? getSessionLiveVersion(key) : -1),
+  );
+  if (!active) return EMPTY_SESSION_LIVE;
+  const d = getSession(key);
+  return {
+    live: d.live,
+    liveMeta: d.liveMeta,
+    liveThinking: d.liveThinking,
+    liveThinkingMeta: d.liveThinkingMeta,
+    liveVersion,
+  };
+}
+
 /** Subscribe only to session diff-bearing events / clears (avoids streaming text delta re-renders) */
 export function useSessionDiffEvents(key: string, enabled: boolean): HubEvent[] {
-  useSyncExternalStore(
-    (cb) => {
-      if (!enabled || !key) return () => {};
-      cancelInactiveCleanup(key);
-      const d = getSession(key);
-      touchSession(key, d);
-      let s = sessionSubs.get(key);
-      if (!s) sessionSubs.set(key, (s = new Set()));
-      s.add(cb);
-      return () => {
-        s!.delete(cb);
-        if (s!.size === 0) {
-          sessionSubs.delete(key);
-          scheduleInactiveCleanup(key);
-        }
-      };
-    },
-    () => (enabled && key ? getSession(key).diffVersion : -1),
+  const active = enabled && !!key;
+  const subscribe = useCallback(
+    (cb: () => void) => (active ? subscribeSessionStructure(key, cb) : noopUnsub),
+    [active, key],
   );
-  return enabled && key ? getSession(key).events : EMPTY_EVENTS;
+  useSyncExternalStore(
+    subscribe,
+    () => (active ? getSession(key).diffVersion : -1),
+  );
+  return active ? getSession(key).events : EMPTY_EVENTS;
+}
+
+function isLiveDeltaEvent(ev: HubEvent): boolean {
+  return ev.kind === 'assistant_delta' || ev.kind === 'thinking_delta';
 }
 
 export function addEvents(
@@ -561,10 +717,14 @@ export function addEvents(
   evs: HubEvent[],
   opts?: { authoritative?: boolean; sinceSeq?: number; reset?: boolean; historical?: boolean },
 ): { gapDetected: boolean } {
+  if (evs.length === 0) return { gapDetected: false };
+  const deltaOnly = evs.every(isLiveDeltaEvent);
+  const hadPendingLive = deltaOnly ? false : cancelLiveDeltaTimer(key);
   const d = getSession(key);
   const res = applyEventsToStream(d, evs, {
     ...opts,
     onClear: () => {
+      cancelLiveDeltaTimer(key);
       dismissComposerReedit(key);
       deleteChatScrollState(key);
       deleteReviewPaneState(key);
@@ -572,6 +732,7 @@ export function addEvents(
       if (parsed) deleteSessionDiskCache(parsed[0], parsed[1]);
     },
     onRewind: () => {
+      cancelLiveDeltaTimer(key);
       deleteChatScrollState(key);
       deleteReviewPaneState(key);
       persistedFingerprints.delete(key);
@@ -581,7 +742,15 @@ export function addEvents(
   });
   if (res.diffChanged) d.diffVersion++;
   clearResolvedCatchUpState(key, d);
-  if (res.changed) bump(key);
+  if (res.changed) {
+    if (deltaOnly) {
+      liveDeltaCoalescer.schedule(key);
+    } else {
+      bump(key);
+    }
+  } else if (hadPendingLive) {
+    bumpLive(key);
+  }
   return { gapDetected: res.gapDetected };
 }
 
@@ -598,10 +767,12 @@ export function addSnapshotEvents(
     infoLastSeq?: number;
   },
 ): { changed: boolean; gapDetected: boolean } {
+  const hadPendingLive = cancelLiveDeltaTimer(key);
   const d = getSession(key);
   const res = applySnapshotToStream(d, evs, {
     ...opts,
     onClear: () => {
+      cancelLiveDeltaTimer(key);
       dismissComposerReedit(key);
       deleteChatScrollState(key);
       deleteReviewPaneState(key);
@@ -609,6 +780,7 @@ export function addSnapshotEvents(
       if (parsed) deleteSessionDiskCache(parsed[0], parsed[1]);
     },
     onRewind: () => {
+      cancelLiveDeltaTimer(key);
       deleteChatScrollState(key);
       deleteReviewPaneState(key);
       persistedFingerprints.delete(key);
@@ -618,7 +790,11 @@ export function addSnapshotEvents(
   });
   if (res.diffChanged) d.diffVersion++;
   clearResolvedCatchUpState(key, d);
-  if (res.changed) bump(key);
+  if (res.changed) {
+    bump(key);
+  } else if (hadPendingLive) {
+    bumpLive(key);
+  }
   return { changed: res.changed, gapDetected: res.gapDetected };
 }
 
@@ -767,6 +943,7 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     }
   }
   cancelCatchUpTimer(key);
+  cancelLiveDeltaTimer(key);
   const myGen = syncGen.next(key);
   catching.delete(key);
   const needsSyncBeforeLoad = !d.loaded || !d.subscribed || replaceCachedWindow;
@@ -894,6 +1071,7 @@ export function catchUp(hostId: string, sid: string, expectedLastSeq?: number): 
   const d = sessionData.get(key);
   if (!d || !d.loaded || d.loading) return Promise.resolve();
   cancelCatchUpTimer(key);
+  cancelLiveDeltaTimer(key);
   const myGen = syncGen.next(key);
   const subOp = unsubQueue.beginSubscribe(hostId, sid);
   lastCatch.set(key, Date.now());

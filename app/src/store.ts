@@ -71,6 +71,7 @@ import {
   b64,
   bump,
   cancelCatchUpTimer,
+  cancelHostLiveDeltaTimers,
   cancelInactiveCleanup,
   catchUp,
   catchUpHost,
@@ -239,6 +240,7 @@ export function startEventLoop() {
           for (const key of [...catchUpTimers.keys()]) {
             if (key.startsWith(prefix)) cancelCatchUpTimer(key);
           }
+          cancelHostLiveDeltaTimers(hostId);
           for (const key of [...catching.keys()]) {
             if (key.startsWith(prefix)) catching.delete(key);
           }
@@ -766,6 +768,7 @@ export {
   DEFAULT_SESSION_CACHE,
   SESSION_CACHE_LIMIT_OPTIONS,
 } from './store/state';
+export type { DeltaCoalescer, DeltaCoalescerOptions } from './store/bus';
 export {
   onSessionEvicted,
   onHostEvicted,
@@ -784,6 +787,8 @@ export {
   markSchedulesUnsupported,
   hostSnippets,
   invalidateSnippets,
+  LIVE_DELTA_COALESCE_MS,
+  createDeltaCoalescer,
 } from './store/bus';
 export {
   hostStatus,
@@ -802,7 +807,7 @@ export {
   sessionInfo,
   orderedSessions,
 } from './store/agents';
-export type { SessionData } from './store/streams';
+export type { SessionData, SessionLiveData } from './store/streams';
 export {
   getHostClockOffset,
   notifySessionDetached,
@@ -811,7 +816,14 @@ export {
   getSessionCacheStats,
   clearSessionCache,
   hydrateSessionFromCache,
+  getSessionStructureVersion,
+  getSessionLiveVersion,
+  subscribeSessionData,
+  subscribeSessionStructure,
+  subscribeSessionLive,
   useSessionData,
+  useSessionStructure,
+  useSessionLive,
   useSessionDiffEvents,
   TAIL_OPTIONS,
   DEFAULT_TAIL,

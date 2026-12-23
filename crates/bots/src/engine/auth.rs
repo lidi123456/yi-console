@@ -23,7 +23,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
-use yi_proto::AppError;
+use yi_proto::{error_codes, AppError};
 
 const AUTH_SESSION_TTL_MS: i64 = 10 * 60_000;
 const MAX_AUTH_SESSIONS: usize = 32;
@@ -210,9 +210,14 @@ impl AuthSessionManager {
     pub(super) fn snapshot(&self, session_id: &str) -> Result<Value> {
         self.prune_expired();
         let guard = self.sessions.lock().unwrap();
-        let entry = guard
-            .get(session_id)
-            .ok_or_else(|| AppError::not_found(format!("Auth session `{session_id}` not found or expired")))?;
+        let entry = guard.get(session_id).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "connector.authSessionNotFound",
+                format!("Auth session `{session_id}` not found or expired"),
+            )
+            .param("id", session_id)
+        })?;
         let st = entry.state.lock().unwrap();
         Ok(st.to_public_json())
     }
@@ -236,21 +241,35 @@ impl AuthSessionManager {
         self.prune_expired();
         let (tx, state_arc, prev_prompt, prev_fields) = {
             let guard = self.sessions.lock().unwrap();
-            let entry = guard
-                .get(session_id)
-                .ok_or_else(|| AppError::not_found(format!("Auth session `{session_id}` not found or expired")))?;
+            let entry = guard.get(session_id).ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "connector.authSessionNotFound",
+                    format!("Auth session `{session_id}` not found or expired"),
+                )
+                .param("id", session_id)
+            })?;
             let mut st = entry.state.lock().unwrap();
             if st.status != "input_required" {
-                return Err(AppError::invalid_params(format!(
-                    "Auth session `{session_id}` is not awaiting input (status: {})",
-                    st.status
-                ))
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "connector.authSessionNotAwaitingInput",
+                    format!(
+                        "Auth session `{session_id}` is not awaiting input (status: {})",
+                        st.status
+                    ),
+                )
+                .param("id", session_id)
+                .param("status", st.status.as_str())
                 .into());
             }
-            let tx = entry
-                .stdin_tx
-                .clone()
-                .ok_or_else(|| AppError::invalid_params("Auth subprocess input channel is closed"))?;
+            let tx = entry.stdin_tx.clone().ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "connector.authInputClosed",
+                    "Auth subprocess input channel is closed",
+                )
+            })?;
             // Transition atomically under the lock BEFORE awaiting `tx.send` so concurrent submits
             // are serialized and fast subprocess terminal events (`confirmed`/`error`) can never be
             // overwritten back to `"working"`.
@@ -270,7 +289,12 @@ impl AuthSessionManager {
                 st.input_fields = prev_fields;
                 st.updated_at = now_ms();
             }
-            return Err(AppError::invalid_params("Auth subprocess is no longer accepting input").into());
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.authNotAcceptingInput",
+                "Auth subprocess is no longer accepting input",
+            )
+            .into());
         }
 
         let snap = state_arc.lock().unwrap().to_public_json();
@@ -288,21 +312,37 @@ impl AuthSessionManager {
     ) -> Result<ConfirmedAuthPayload> {
         self.prune_expired();
         let guard = self.sessions.lock().unwrap();
-        let entry = guard
-            .get(session_id)
-            .ok_or_else(|| AppError::not_found(format!("Auth session `{session_id}` not found or expired")))?;
+        let entry = guard.get(session_id).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "connector.authSessionNotFound",
+                format!("Auth session `{session_id}` not found or expired"),
+            )
+            .param("id", session_id)
+        })?;
         let st = entry.state.lock().unwrap();
         if st.secondary_auth {
-            return Err(AppError::invalid_params(format!(
-                "Secondary auth session `{session_id}` is applied immediately and must not be passed to connectors.create/update"
-            ))
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.authSecondaryAppliedImmediately",
+                format!(
+                    "Secondary auth session `{session_id}` is applied immediately and must not be passed to connectors.create/update"
+                ),
+            )
+            .param("id", session_id)
             .into());
         }
         if st.status != "confirmed" {
-            return Err(AppError::invalid_params(format!(
-                "Auth session `{session_id}` is not confirmed yet (status: {})",
-                st.status
-            ))
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.authSessionNotConfirmed",
+                format!(
+                    "Auth session `{session_id}` is not confirmed yet (status: {})",
+                    st.status
+                ),
+            )
+            .param("id", session_id)
+            .param("status", st.status.as_str())
             .into());
         }
         let scope_ok = match connector_id {
@@ -310,9 +350,14 @@ impl AuthSessionManager {
             None => st.target.matches_new(manifest_id, manifest_dir),
         };
         if !scope_ok {
-            return Err(AppError::invalid_params(format!(
-                "Auth session `{session_id}` does not match the target connector"
-            ))
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.authSessionMismatch",
+                format!(
+                    "Auth session `{session_id}` does not match the target connector"
+                ),
+            )
+            .param("id", session_id)
             .into());
         }
         let patch = st.config_patch.clone().unwrap_or_default();
@@ -534,7 +579,14 @@ impl Engine {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| AppError::invalid_params("Missing required parameter `action`"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "common.missingParam",
+                    "Missing required parameter `action`",
+                )
+                .param("param", "action")
+            })?;
 
         match action {
             "start" => self.cmd_connectors_auth_start(a).await,
@@ -543,7 +595,14 @@ impl Engine {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| AppError::invalid_params("Missing required parameter `authSessionId`"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "common.missingParam",
+                            "Missing required parameter `authSessionId`",
+                        )
+                        .param("param", "authSessionId")
+                    })?;
                 self.auth_sessions.snapshot(sid)
             }
             "submit" => {
@@ -551,7 +610,14 @@ impl Engine {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| AppError::invalid_params("Missing required parameter `authSessionId`"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "common.missingParam",
+                            "Missing required parameter `authSessionId`",
+                        )
+                        .param("param", "authSessionId")
+                    })?;
                 let input = a.get("input").cloned().unwrap_or_else(|| json!({}));
                 self.auth_sessions.submit(sid, input).await
             }
@@ -560,11 +626,24 @@ impl Engine {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| AppError::invalid_params("Missing required parameter `authSessionId`"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "common.missingParam",
+                            "Missing required parameter `authSessionId`",
+                        )
+                        .param("param", "authSessionId")
+                    })?;
                 Ok(self.auth_sessions.cancel(sid))
             }
             "revoke" => self.cmd_connectors_auth_revoke(a).await,
-            other => Err(AppError::invalid_params(format!("Unsupported connectors.auth action `{other}`")).into()),
+            other => Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.authUnsupportedAction",
+                format!("Unsupported connectors.auth action `{other}`"),
+            )
+            .param("action", other)
+            .into()),
         }
     }
 
@@ -619,15 +698,26 @@ impl Engine {
             .or_else(|| a["connectorId"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| AppError::invalid_params("Missing required parameter `id`"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "common.missingParam",
+                    "Missing required parameter `id`",
+                )
+                .param("param", "id")
+            })?;
         let user_open_id = a["userOpenId"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let row = self
-            .store
-            .external_connector(cid)
-            .map_err(|_| AppError::not_found(format!("Connector `{cid}` not found")))?;
+        let row = self.store.external_connector(cid).map_err(|_| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "connector.notFound",
+                format!("Connector `{cid}` not found"),
+            )
+            .param("id", cid)
+        })?;
 
         let mut revoked_online = false;
         let mut online_err: Option<String> = None;
@@ -706,16 +796,22 @@ impl Engine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let row = self
-                .store
-                .external_connector(cid)
-                .map_err(|_| AppError::not_found(format!("Connector `{cid}` not found")))?;
+            let row = self.store.external_connector(cid).map_err(|_| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "connector.notFound",
+                    format!("Connector `{cid}` not found"),
+                )
+                .param("id", cid)
+            })?;
             Some(row)
         } else {
             None
         };
         if secondary_auth && existing.is_none() {
-            return Err(AppError::invalid_params(
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.authSecondaryRequiresSaved",
                 "Secondary OAuth authorization requires an already saved connector `id`",
             )
             .into());
@@ -771,7 +867,9 @@ impl Engine {
             )
         } else {
             let Some(m) = manifest else {
-                return Err(AppError::invalid_params(
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "connector.authUnverifiedConnector",
                     "Cannot start interactive auth for an unverified connector; select a discovered extension manifest or existing connector.",
                 )
                 .into());
@@ -788,7 +886,12 @@ impl Engine {
         };
 
         let Some((first, rest)) = cmd_vec.split_first() else {
-            return Err(AppError::invalid_params("Connector has no managed command configured").into());
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.authNoManagedCommand",
+                "Connector has no managed command configured",
+            )
+            .into());
         };
 
         let (prog, extra) = ycp::resolve_managed_program(first);
@@ -821,21 +924,22 @@ impl Engine {
         }
 
         let mut child = cmd.spawn().map_err(|e| {
-            AppError::new(
-                yi_proto::error_codes::INTERNAL,
+            AppError::coded(
+                error_codes::INTERNAL,
+                "connector.authLaunchFailed",
                 format!("Failed to launch connector auth runtime `{prog}`: {e}"),
             )
+            .param("program", prog.as_str())
+            .param("cause", e.to_string())
         })?;
         let child_stdin = child.stdin.take();
-        let child_stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| {
-                AppError::new(
-                    yi_proto::error_codes::INTERNAL,
-                    "Auth subprocess stdout pipe unavailable",
-                )
-            })?;
+        let child_stdout = child.stdout.take().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INTERNAL,
+                "connector.authStdoutUnavailable",
+                "Auth subprocess stdout pipe unavailable",
+            )
+        })?;
         let child_stderr = child.stderr.take();
 
         let now = now_ms();

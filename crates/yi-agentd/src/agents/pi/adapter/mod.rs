@@ -895,7 +895,10 @@ fn handle_line(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec
         }
         "extension_error" => {
             if let Some(err) = v["error"].as_str().filter(|s| !s.is_empty()) {
-                em.event(EventBody::error(format!("Pi extension error: {err}")));
+                em.event(EventBody::error_coded(
+                    ErrorDetail::new("agent.piExtensionError").param("cause", err),
+                    format!("Pi extension error: {err}"),
+                ));
             }
         }
         "queue_update" => {

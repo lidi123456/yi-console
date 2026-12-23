@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { resolveHostAgentCatalog } from '../agentCatalog';
 import { useBack } from '../back';
 import { focusComposerAtEnd, getComposerSnapshot, insertOrAppendComposerText, setComposerRefs, subscribeComposer } from '../composerState';
@@ -156,8 +156,7 @@ import {
 import { SubagentView } from './SubagentTab';
 import { effectiveNotesSrc } from '../notes';
 import { isNoteTab, noteTabLabel, noteTabPath, parseNoteTab } from '../noteTabPath';
-import { NoteTabPane } from './notes/NoteTabPane';
-import { NotebookView, type NotebookViewHandle } from './notebook/NotebookView';
+import type { NotebookViewHandle } from './notebook/NotebookView';
 import { Breadcrumbs } from './filepanel/Breadcrumbs';
 import { TabBar } from './filepanel/TabBar';
 import { Rows } from './filepanel/TreeRows';
@@ -208,6 +207,9 @@ import {
 } from './filepanel/utils';
 
 export { beginWidthDrag } from './filepanel/utils';
+
+const NoteTabPane = lazy(() => import('./notes/NoteTabPane').then((m) => ({ default: m.NoteTabPane })));
+const NotebookView = lazy(() => import('./notebook/NotebookView').then((m) => ({ default: m.NotebookView })));
 
 const tx = getT('filePanel');
 const aiT = getT('browserUse');
@@ -5897,6 +5899,7 @@ export function FilePanel({
       );
     })()
   ) : file.kind === 'note' ? (
+    <Suspense fallback={null}>
     <NoteTabPane
       key={file.path}
       hostId={hostId}
@@ -5931,6 +5934,7 @@ export function FilePanel({
         setNoteTitles((prev) => (prev[keyPath] === title ? prev : { ...prev, [keyPath]: title }));
       }}
     />
+    </Suspense>
   ) : file.kind === 'review' ? (
     <ReviewPane
       key={reviewTabSession(file.path)}
@@ -6099,6 +6103,7 @@ export function FilePanel({
       </div>
     </div>
   ) : ipynb && hasTextBuffer(file) ? (
+    <Suspense fallback={null}>
     <NotebookView
       ref={notebookRef}
       key={`${file.path}#${file.rev}`}
@@ -6119,6 +6124,7 @@ export function FilePanel({
       onOpenFileLink={(p, line) => void openFile(relOpen(p), false, line ? { line } : undefined)}
       onOpenNoteLink={handleNotebookOpenNoteLink}
     />
+    </Suspense>
   ) : csv && preview && hasTextBuffer(file) ? (
     <CsvView text={file.draft} tsv={extOf(file.path) === 'tsv'} />
   ) : (

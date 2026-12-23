@@ -340,10 +340,13 @@ pub fn opt_bool(a: &Value, key: &str, default: bool) -> Result<bool> {
     match a.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(
-            yi_proto::AppError::invalid_params(format!("Parameter `{key}` must be a boolean"))
-                .into(),
-        ),
+        Some(_) => Err(yi_proto::AppError::coded(
+            yi_proto::error_codes::INVALID_PARAMS,
+            "common.paramMustBeBool",
+            format!("Parameter `{key}` must be a boolean"),
+        )
+        .param("param", key)
+        .into()),
     }
 }
 

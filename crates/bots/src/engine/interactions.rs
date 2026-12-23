@@ -534,14 +534,21 @@ impl Engine {
             p.decision.as_str(),
             "allow_once" | "allow_always" | "reject" | "option" | "reply"
         ) {
-            return Err(AppError::invalid_params(format!(
-                "Invalid interaction decision `{}`; expected allow_once, allow_always, reject, option, or reply",
-                p.decision
-            ))
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.invalidInteractionDecision",
+                format!(
+                    "Invalid interaction decision `{}`; expected allow_once, allow_always, reject, option, or reply",
+                    p.decision
+                ),
+            )
+            .param("decision", p.decision.as_str())
             .into());
         }
         if existing.kind == "task_ready" && p.decision == "reject" {
-            return Err(AppError::invalid_params(
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.taskReviewCannotReject",
                 "Task review (`task_ready`) cannot be rejected; use `allow_once` to mark done",
             )
             .into());
@@ -592,14 +599,21 @@ impl Engine {
         resolved_by: &str,
     ) -> Result<InteractionRow> {
         if !matches!(decision, "allow_once" | "allow_always" | "reject" | "option" | "reply") {
-            return Err(AppError::invalid_params(format!(
-                "Invalid interaction decision `{decision}`; expected allow_once, allow_always, reject, option, or reply"
-            ))
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.invalidInteractionDecision",
+                format!(
+                    "Invalid interaction decision `{decision}`; expected allow_once, allow_always, reject, option, or reply"
+                ),
+            )
+            .param("decision", decision)
             .into());
         }
         let existing = self.store.interaction(id)?;
         if existing.kind == "task_ready" && decision == "reject" {
-            return Err(AppError::invalid_params(
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.taskReviewCannotReject",
                 "Task review (`task_ready`) cannot be rejected; use `allow_once` to mark done or reply in Bot chat with feedback",
             )
             .into());

@@ -394,7 +394,12 @@ pub fn pr_template(cwd: &str) -> Result<Value> {
 pub fn pr_create(cwd: &str, title: &str, body: &str, base: Option<&str>, draft: bool) -> Result<Value> {
     let title = title.trim();
     if title.is_empty() {
-        return Err(AppError::invalid_params("PR title cannot be empty").into());
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "forge.prTitleEmpty",
+            "PR title cannot be empty",
+        )
+        .into());
     }
     let (root, forge, _) = resolve_repo_and_forge(cwd)?;
     match forge {
@@ -514,7 +519,12 @@ pub fn pr_check_log(cwd: &str, run_id: Option<&str>, _check_name: Option<&str>) 
     match forge {
         ForgeKind::Github => {
             let Some(rid) = run_id.map(str::trim).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) else {
-                return Err(AppError::invalid_params("Numeric GitHub Actions runId is required").into());
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "forge.invalidRunId",
+                    "Numeric GitHub Actions runId is required",
+                )
+                .into());
             };
             let out = run_cli(&root, "gh", &["run", "view", rid, "--log-failed"])?;
             let mut text = String::from_utf8_lossy(&out.stdout).to_string();

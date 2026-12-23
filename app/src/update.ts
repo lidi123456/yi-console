@@ -5,6 +5,7 @@
 // Releases are made by CI from a v* tag (.github/workflows/build.yml, scripts/release-manifest.mjs).
 
 import { useSyncExternalStore } from 'react';
+import { openUrl } from './components/PortsView';
 import { trErr } from './i18n';
 import { rpcErrorKey, type ErrorDetail } from './rpcError';
 import { isTauri } from './transport';
@@ -285,7 +286,6 @@ export function checkUpdate(silent = false): Promise<void> {
 export async function downloadUpdate(): Promise<void> {
   if (!updateSupported || state.phase === 'downloading' || (platform === 'desktop' && state.phase === 'installing')) return;
   if (state.installable === false) {
-    const { openUrl } = await import('./components/PortsView');
     openUrl(RELEASES_URL);
     return;
   }
@@ -341,7 +341,6 @@ export async function installUpdate(): Promise<void> {
   // On Android "installing" only means the system installer was opened, so allow installing again
   if (!updateSupported || state.phase === 'downloading' || (platform === 'desktop' && state.phase === 'installing')) return;
   if (state.installable === false) {
-    const { openUrl } = await import('./components/PortsView');
     openUrl(RELEASES_URL);
     return;
   }

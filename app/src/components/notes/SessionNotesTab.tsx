@@ -2,7 +2,7 @@
 // change task status, preview rich Markdown or Jupyter Notebooks, open on the right split panel,
 // cite excerpts in chat, or create/link a note without leaving the conversation.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ImgCtx } from '../../chatImages';
 import { addContextRefToChat } from '../../contextRefs';
 import { getT, useLang } from '../../i18n';
@@ -24,11 +24,12 @@ import { noteTabPath } from '../../noteTabPath';
 import { errorToast, getState, navigate, openFileInPanel, toast, useStore } from '../../store';
 import { ChatMarkdown } from '../ChatMarkdown';
 import { Icon } from '../Icon';
-import { NotebookView } from '../notebook/NotebookView';
 import { notebookToMarkdown, parseNotebook, type NotebookOutputRef } from '../notebook/nbModel';
 import { openMenu } from '../Overlay';
-import { HtmlArtifactView } from './HtmlArtifactView';
 import { capHtmlContextText } from './noteCopilotContext';
+
+const NotebookView = lazy(() => import('../notebook/NotebookView').then((m) => ({ default: m.NotebookView })));
+const HtmlArtifactView = lazy(() => import('./HtmlArtifactView').then((m) => ({ default: m.HtmlArtifactView })));
 
 const t = getT('notes');
 
@@ -425,6 +426,7 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                     flexDirection: 'column',
                   }}
                 >
+                  <Suspense fallback={null}>
                   <NotebookView
                     raw={activeDetail.raw}
                     path={activeDetail.meta.path}
@@ -434,6 +436,7 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                     onConflictReload={handleConflictReload}
                     onResolveImage={handleResolveNotebookImage}
                   />
+                  </Suspense>
                 </div>
               ) : activeIsHtml ? (
                 <div
@@ -448,6 +451,7 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                     flexDirection: 'column',
                   }}
                 >
+                  <Suspense fallback={null}>
                   <HtmlArtifactView
                     raw={activeDetail.raw}
                     path={activeDetail.meta.path}
@@ -455,6 +459,7 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                     compact
                     hideStatusBar
                   />
+                  </Suspense>
                 </div>
               ) : (
                 <div className="sn-preview sn-preview-md" style={{ whiteSpace: 'normal' }}>

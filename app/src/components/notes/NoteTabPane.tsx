@@ -4,7 +4,7 @@
 // approval/diff flows (including conflict resolution), anchor scrolling (Markdown headings & notebook
 // `cell-N` / cell IDs / headings), trash / rename / offline recovery, Quote to Chat, and 1-click "Open in Notes".
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { addContextRefToChat, extractNoteImageRefs } from '../../contextRefs';
 import { getT, useLang } from '../../i18n';
 import {
@@ -29,8 +29,8 @@ import { errorToast, getState, navigate, openFileInPanel, toast } from '../../st
 import { Icon } from '../Icon';
 import { openImage } from '../Lightbox';
 import { askChoice } from '../Overlay';
-import { NotebookView, type NotebookViewHandle, type NotebookViewMode } from '../notebook/NotebookView';
-import { HtmlArtifactView, type HtmlArtifactMode } from './HtmlArtifactView';
+import type { NotebookViewHandle, NotebookViewMode } from '../notebook/NotebookView';
+import type { HtmlArtifactMode } from './HtmlArtifactView';
 import {
   extractNotebookOutline,
   notebookToMarkdown,
@@ -38,7 +38,7 @@ import {
   type NotebookDocument,
   type NotebookOutputRef,
 } from '../notebook/nbModel';
-import { NoteEditor, type NoteEditorMode, type NoteSelectionContext } from './NoteEditor';
+import type { NoteEditorMode, NoteSelectionContext } from './NoteEditor';
 import {
   applySingleDiffHunk,
   computeNoteDiff,
@@ -47,6 +47,10 @@ import {
 } from './noteDiff';
 import { isTrashNotePath } from './noteWorkspace';
 import { capHtmlContextText } from './noteCopilotContext';
+
+const NotebookView = lazy(() => import('../notebook/NotebookView').then((m) => ({ default: m.NotebookView })));
+const HtmlArtifactView = lazy(() => import('./HtmlArtifactView').then((m) => ({ default: m.HtmlArtifactView })));
+const NoteEditor = lazy(() => import('./NoteEditor').then((m) => ({ default: m.NoteEditor })));
 
 const t = getT('notes');
 const tNb = getT('notebook');
@@ -2090,6 +2094,7 @@ export function NoteTabPane({
       {/* Document Body: Jupyter Notebook (.ipynb), HTML Artifact (.html), or Markdown (.md) */}
       {isNotebook ? (
         <div className="ne-body-wrap">
+          <Suspense fallback={null}>
           <NotebookView
             ref={notebookRef}
             raw={effectiveNotebookRaw}
@@ -2126,9 +2131,11 @@ export function NoteTabPane({
             onExportMarkdown={pendingCreate ? undefined : () => void handleExportMarkdown()}
             onQuoteCell={handleQuoteCell}
           />
+          </Suspense>
         </div>
       ) : isHtml ? (
         <div className="ne-body-wrap">
+          <Suspense fallback={null}>
           <HtmlArtifactView
             raw={detail.raw}
             path={detail.meta.path}
@@ -2153,11 +2160,13 @@ export function NoteTabPane({
             onChange={pendingCreate ? undefined : handleChangeRaw}
             onSave={pendingCreate ? undefined : handleNotebookSave}
           />
+          </Suspense>
         </div>
       ) : (
         <div className="ne-body-wrap">
           <div className="ne-doc-scroll" style={{ padding: '18px 22px 48px' }}>
             <div className="ne-doc-canvas" style={{ maxWidth: 760 }}>
+              <Suspense fallback={null}>
               <NoteEditor
                 src={srcStr}
                 detail={detail}
@@ -2193,6 +2202,7 @@ export function NoteTabPane({
                 onAcceptHunk={pendingCreate ? undefined : (hunkId) => void handleAcceptHunk(hunkId)}
                 onRejectHunk={pendingCreate ? undefined : (hunkId) => void handleRejectHunk(hunkId)}
               />
+              </Suspense>
             </div>
           </div>
         </div>

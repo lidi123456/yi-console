@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use yi_browser::{Browser, CastConfig, Hooks, LaunchOptions, RawCookie};
-use yi_proto::{error_codes, AppError, BrowserCookie, BrowserDownload, BrowserSettings, DaemonSettings, EventBody, ImageRef, ToolKind};
+use yi_proto::{error_codes, AppError, BrowserCookie, BrowserDownload, BrowserSettings, DaemonSettings, EventBody, ImageRef};
+#[cfg(test)]
+use yi_proto::ToolKind;
 
 pub const SERVER: &str = "yi_browser";
 pub const GUIDE_TOOL: &str = "browser_guide";
@@ -4536,3 +4538,6 @@ mod tests {
         remove_container_dir(&pid);
     }
 }
+
+#[cfg(test)]
+mod chaos_tests;

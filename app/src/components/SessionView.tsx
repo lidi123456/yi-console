@@ -8,7 +8,7 @@ import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { hasNoPrimaryOrCtrlMod, isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
-import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionData, useStore } from '../store';
+import { errorToast, getSessionStructureVersion, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionStructure, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
 import { agentCaps, isAiSession, normDirPath, resolveSessionBadge, sessionAgentId, sessionToolLabel, type QuestionAnswer } from '../types';
@@ -90,7 +90,8 @@ export function SessionView({
     info?.bot?.role === 'bot' ? s.byHost[normSrc(hostId)]?.list?.find((b) => b.config.id === info.bot!.botId) : undefined,
   );
   const hasInfo = !!info;
-  const data = useSessionData(key, hasInfo);
+  const data = useSessionStructure(key, hasInfo);
+  const streamVersion = hasInfo ? getSessionStructureVersion(key) : -1;
   const parentExists = !!info?.parentId && !!hostSessions?.some((x) => x.id === info.parentId);
   useEffect(() => {
     if (!info?.parentId || !parentExists) return;
@@ -1200,10 +1201,7 @@ export function SessionView({
               )}
               <ChatView
                 events={data.events}
-                live={data.live}
-                liveMeta={data.liveMeta}
-                liveThinking={data.liveThinking}
-                liveThinkingMeta={data.liveThinkingMeta}
+                streamVersion={streamVersion}
                 info={info}
                 hostId={hostId}
                 onAnswer={answer}

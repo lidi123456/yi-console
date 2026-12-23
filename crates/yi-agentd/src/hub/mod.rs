@@ -232,35 +232,80 @@ pub fn attach_file(sid: &str, name: &str, data: &str) -> Result<serde_json::Valu
     crate::fsapi::upload(&p.display().to_string(), data, false)
 }
 
-/// Subsequent chunks of a chunked upload: appended to the file `attach_file` just created. Only files already in this session's upload directory are accepted, up to 50MB total
+/// Subsequent chunks of a chunked upload: appended to the file `attach_file` just created. Only regular files already in this session's upload directory are accepted, up to 50MB total
 pub fn attach_append(sid: &str, path: &str, data: &str) -> Result<serde_json::Value> {
+    attach_append_in_dir(&uploads_dir(sid).join("files"), path, data)
+}
+
+fn attach_append_in_dir(files_dir: &Path, path: &str, data: &str) -> Result<serde_json::Value> {
     use base64::Engine;
     use std::io::Write;
     let p = PathBuf::from(path);
-    if p.parent() != Some(uploads_dir(sid).join("files").as_path()) {
+    if p.parent() != Some(files_dir) {
         return Err(AppError::forbidden(
             "session.attachWrongDir",
             "Can only append to this session's upload directory",
         )
         .into());
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.as_bytes())
-        .map_err(|_| AppError::coded(error_codes::INVALID_PARAMS, "session.invalidFileData", "Invalid file data"))?;
-    let len = std::fs::metadata(&p)
-        .map_err(|_| {
-            AppError::coded(
+    let meta = match std::fs::symlink_metadata(&p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::coded(
                 error_codes::NOT_FOUND,
                 "session.uploadFileMissing",
                 "Uploaded file not found (it may have been cancelled)",
             )
-        })?
-        .len();
-    if len + bytes.len() as u64 > crate::fsapi::MAX_RAW {
+            .into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(AppError::forbidden(
+            "session.attachWrongDir",
+            "Can only append to regular files in this session's upload directory",
+        )
+        .into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .map_err(|_| AppError::coded(error_codes::INVALID_PARAMS, "session.invalidFileData", "Invalid file data"))?;
+    let len = meta.len();
+    if len.saturating_add(bytes.len() as u64) > crate::fsapi::MAX_RAW {
         return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.fileTooLarge50MB", "File exceeds 50MB limit").into());
     }
-    std::fs::OpenOptions::new().append(true).open(&p)?.write_all(&bytes)?;
-    Ok(json!({ "path": path, "size": len + bytes.len() as u64 }))
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&p).map_err(|e| -> anyhow::Error {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return AppError::forbidden(
+                "session.attachWrongDir",
+                "Can only append to regular files in this session's upload directory",
+            )
+            .into();
+        }
+        e.into()
+    })?;
+    let open_meta = file.metadata()?;
+    if !open_meta.file_type().is_file() {
+        return Err(AppError::forbidden(
+            "session.attachWrongDir",
+            "Can only append to regular files in this session's upload directory",
+        )
+        .into());
+    }
+    let actual_len = open_meta.len();
+    if actual_len.saturating_add(bytes.len() as u64) > crate::fsapi::MAX_RAW {
+        return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.fileTooLarge50MB", "File exceeds 50MB limit").into());
+    }
+    file.write_all(&bytes)?;
+    Ok(json!({ "path": path, "size": actual_len + bytes.len() as u64 }))
 }
 
 /// Message to client connections. When `session_id` is set, it goes only to connections subscribed to that session.
@@ -1092,6 +1137,16 @@ impl Hub {
             .store
             .active_schedule_counts_by_session()
             .unwrap_or_default();
+        let max_seqs = self.store.max_seqs_by_session().ok();
+        const REPAIRED_UPDATED_AT_META_KEY: &str = "migration_repaired_updated_at_v1";
+        let repaired_updated_at_done = self
+            .store
+            .meta_get(REPAIRED_UPDATED_AT_META_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
+        let mut all_saves_ok = true;
         let mut interrupted = vec![];
         let mut map = self.sessions.lock().unwrap();
         let settings = self.settings.read().unwrap().clone();
@@ -1146,7 +1201,11 @@ impl Hub {
             info.queued = queue.iter().map(Queued::view).collect();
             // Preserve sequence monotonicity across crashes mid-/clear or mid-rewind so sequence
             // numbers are never reused downward.
-            let next_last_seq = info.last_seq.max(self.store.max_seq(&info.id).unwrap_or(0));
+            let db_max_seq = match &max_seqs {
+                Some(m) => m.get(&info.id).copied().unwrap_or(0),
+                None => self.store.max_seq(&info.id).unwrap_or(0),
+            };
+            let next_last_seq = info.last_seq.max(db_max_seq);
             if next_last_seq != info.last_seq {
                 info.last_seq = next_last_seq;
                 needs_save = true;
@@ -1200,9 +1259,24 @@ impl Hub {
                 info.background_tasks.clear();
                 needs_save = true;
             }
-            if let Ok(Some(repaired)) = self.store.repaired_updated_at(&info.id, info.created_at, info.updated_at) {
-                info.updated_at = repaired;
-                needs_save = true;
+            if !repaired_updated_at_done || info.updated_at <= 0 {
+                match self
+                    .store
+                    .repaired_updated_at(&info.id, info.created_at, info.updated_at)
+                {
+                    Ok(Some(repaired)) => {
+                        info.updated_at = repaired;
+                        needs_save = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        crate::warn!(
+                            "failed to check updated_at repair for session {}: {e:#}",
+                            info.id
+                        );
+                        all_saves_ok = false;
+                    }
+                }
             }
             let stopped = info.updated_at;
             if let Some(t) = &mut info.turn {
@@ -1214,13 +1288,16 @@ impl Hub {
                     needs_save = true;
                 }
             }
-            if needs_save {
-                let _ = self.store.save_session(&info);
+            if needs_save && self.store.save_session(&info).is_err() {
+                all_saves_ok = false;
             }
             let rt = new_rt(info);
             *rt.queue.lock().unwrap() = queue;
             let id = rt.info.lock().unwrap().id.clone();
             map.insert(id, Arc::new(rt));
+        }
+        if !repaired_updated_at_done && all_saves_ok {
+            let _ = self.store.meta_set(REPAIRED_UPDATED_AT_META_KEY, "1");
         }
         let mut orphaned_confirms = Vec::new();
         if let Ok(pending) = self.store.load_console_pending_confirms() {

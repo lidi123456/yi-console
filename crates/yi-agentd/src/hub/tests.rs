@@ -4500,7 +4500,126 @@ mod attach_tests {
         assert!(crate::hub::attach_append("s2", &a, "aGk=").is_err());
         let gone = a.replace("my_notes.txt", "gone.txt");
         assert!(crate::hub::attach_append("s1", &gone, "aGk=").is_err());
+        #[cfg(unix)]
+        {
+            let target = home.join("secret-target.txt");
+            std::fs::write(&target, "untouched").unwrap();
+            let sym = std::path::Path::new(&a).parent().unwrap().join("evil-link.txt");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            let err = crate::hub::attach_append("s1", &sym.display().to_string(), "cHduZWQ=")
+                .expect_err("attach_append must reject symlinks inside uploads/<sid>/files/");
+            let app_err = err
+                .downcast_ref::<yi_proto::AppError>()
+                .expect("expected AppError");
+            assert_eq!(app_err.code, yi_proto::error_codes::FORBIDDEN);
+            assert_eq!(
+                app_err.detail.as_ref().map(|d| d.key.as_str()),
+                Some("session.attachWrongDir")
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn attach_append_rejects_symlinks_and_non_regular_files_without_modifying_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files_dir = tmp.path().join("uploads").join("s-sec").join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let outside_target = tmp.path().join("outside-target.txt");
+        std::fs::write(&outside_target, "original-content").unwrap();
+
+        // Reject subdirectories inside files_dir on all platforms.
+        let sub_dir = files_dir.join("nested");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let dir_err = crate::hub::attach_append_in_dir(
+            &files_dir,
+            &sub_dir.display().to_string(),
+            "aGk=",
+        )
+        .expect_err("attach_append must reject directories");
+        let dir_app_err = dir_err
+            .downcast_ref::<yi_proto::AppError>()
+            .expect("expected AppError");
+        assert_eq!(dir_app_err.code, yi_proto::error_codes::FORBIDDEN);
+        assert_eq!(
+            dir_app_err.detail.as_ref().map(|d| d.key.as_str()),
+            Some("session.attachWrongDir")
+        );
+
+        // Missing file still reports session.uploadFileMissing.
+        let missing = files_dir.join("does-not-exist.txt");
+        let miss_err = crate::hub::attach_append_in_dir(
+            &files_dir,
+            &missing.display().to_string(),
+            "aGk=",
+        )
+        .expect_err("missing file must fail");
+        let miss_app_err = miss_err
+            .downcast_ref::<yi_proto::AppError>()
+            .expect("expected AppError");
+        assert_eq!(miss_app_err.code, yi_proto::error_codes::NOT_FOUND);
+        assert_eq!(
+            miss_app_err.detail.as_ref().map(|d| d.key.as_str()),
+            Some("session.uploadFileMissing")
+        );
+
+        // Symlink inside files_dir pointing outside must be rejected and leave target untouched.
+        let sym_path = files_dir.join("symlink-escape.txt");
+        let symlink_created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside_target, &sym_path).unwrap();
+                true
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside_target, &sym_path).is_ok()
+            }
+        };
+        if symlink_created {
+            let err = crate::hub::attach_append_in_dir(
+                &files_dir,
+                &sym_path.display().to_string(),
+                "YXBwZW5kZWQ=",
+            )
+            .expect_err("attach_append must reject symlink inside upload directory");
+            let app_err = err
+                .downcast_ref::<yi_proto::AppError>()
+                .expect("expected AppError");
+            assert_eq!(app_err.code, yi_proto::error_codes::FORBIDDEN);
+            assert_eq!(
+                app_err.detail.as_ref().map(|d| d.key.as_str()),
+                Some("session.attachWrongDir")
+            );
+            assert_eq!(
+                std::fs::read_to_string(&outside_target).unwrap(),
+                "original-content",
+                "symlink target must never be modified"
+            );
+        }
+
+        // Dangling symlink must also be rejected as forbidden rather than missing.
+        #[cfg(unix)]
+        {
+            let dangling = files_dir.join("dangling-link.txt");
+            std::os::unix::fs::symlink(tmp.path().join("nonexistent-target.txt"), &dangling)
+                .unwrap();
+            let err = crate::hub::attach_append_in_dir(
+                &files_dir,
+                &dangling.display().to_string(),
+                "aGk=",
+            )
+            .expect_err("attach_append must reject dangling symlinks");
+            let app_err = err
+                .downcast_ref::<yi_proto::AppError>()
+                .expect("expected AppError");
+            assert_eq!(app_err.code, yi_proto::error_codes::FORBIDDEN);
+            assert_eq!(
+                app_err.detail.as_ref().map(|d| d.key.as_str()),
+                Some("session.attachWrongDir")
+            );
+        }
     }
 }
 
@@ -12227,4 +12346,255 @@ async fn after_turn_deferred_relaunch_runs_off_adapter_task_without_stalling() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(launched, "deferred relaunch must spawn replacement after old adapter drops rx");
+}
+
+#[test]
+fn restore_gates_repaired_updated_at_and_uses_batch_max_seq_preserving_pending_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("restore-gate.db");
+    let switch = EventBody::AccountSwitched {
+        from_id: Some("a1".into()),
+        from_label: Some("A".into()),
+        to_id: "a2".into(),
+        to_label: "B".into(),
+        reason: "host_active".into(),
+        context_carried: "summary_injected".into(),
+    };
+    let mk_info = |id: &str, status: SessionStatus, last_seq: i64, updated_at: i64, pending_perms: u32| SessionInfo {
+        id: id.into(),
+        agent: None,
+        tool: ToolKind::Claude,
+        mode: SessionMode::Structured,
+        cwd: "/tmp".into(),
+        title: id.into(),
+        title_auto: false,
+        status,
+        external_id: None,
+        created_at: 500,
+        updated_at,
+        last_process_error_at: None,
+        last_seq,
+        pending_permissions: pending_perms,
+        usage: Usage::default(),
+        model: None,
+        command: None,
+        context_percent: None,
+        permission_mode: None,
+        effort: None,
+        model_config_options: vec![],
+        model_config_pending: false,
+        pinned: false,
+        parent_id: None,
+        workspace_dir: None,
+        side_chat: false,
+        synced_users: None,
+        auto_resume: None,
+        auto_resume_paused: None,
+        limit_hits: 0,
+        computer_use: false,
+        browser_use: false,
+        browser_profile_id: None,
+        pending: None,
+        turn: None,
+        bot: None,
+        client_mcp: vec![],
+        append_system_prompt: None,
+        account_id: None,
+        account_label: None,
+        checkpoints: vec![],
+        review: None,
+        collab: None,
+        worktree: None,
+        queued: vec![],
+        queue_paused: None,
+        restart_interrupted: false,
+        background_tasks: vec![],
+        browser: None,
+        acp_agent_id: None,
+        acp_agent_name: None,
+        ai_dispatched: false,
+        user_taken_over: false,
+        active_schedule_count: 0,
+    };
+
+    // Seed initial pre-migration database with a polluted session, stale last_seq, and non-zero pending_permissions.
+    {
+        let store = Store::open(&db).unwrap();
+        let s1 = mk_info("s-first", SessionStatus::Running, 1, 9000, 2);
+        store.save_session(&s1).unwrap();
+        store
+            .append_event(
+                "s-first",
+                &Event {
+                    seq: 1,
+                    ts: 1500,
+                    body: EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None },
+                },
+            )
+            .unwrap();
+        store
+            .append_event(
+                "s-first",
+                &Event {
+                    seq: 2,
+                    ts: 2500,
+                    body: EventBody::Status { status: SessionStatus::Exited, message: None, detail: None },
+                },
+            )
+            .unwrap();
+        store
+            .append_event("s-first", &Event { seq: 3, ts: 9000, body: switch.clone() })
+            .unwrap();
+        store.close_readers();
+    }
+
+    // First Hub::restore() executes the one-time repaired_updated_at pass, bumps last_seq via batch query,
+    // clears pending_permissions to 0, and records the daemon_meta flag.
+    {
+        let hub1 = Hub::new(Store::open(&db).unwrap(), DaemonSettings::default());
+        assert_eq!(
+            hub1.store.meta_get("migration_repaired_updated_at_v1").unwrap().as_deref(),
+            Some("1")
+        );
+        let s1 = hub1.info("s-first").unwrap();
+        assert_eq!(s1.updated_at, 1500);
+        // batch max_seqs_by_session advanced last_seq from 1 -> 3, and restart-interrupted recovery emitted seq 4.
+        assert_eq!(s1.last_seq, 4);
+        assert_eq!(s1.pending_permissions, 0);
+        assert_eq!(s1.status, SessionStatus::Exited);
+        let persisted1: HashMap<String, SessionInfo> = hub1
+            .store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        assert_eq!(persisted1["s-first"].updated_at, 1500);
+        assert_eq!(persisted1["s-first"].pending_permissions, 0);
+        assert_eq!(persisted1["s-first"].last_seq, 3);
+        assert_eq!(hub1.store.max_seq("s-first").unwrap(), 4);
+        hub1.store.close_readers();
+    }
+
+    // Insert a second already-Exited session with stale pending_permissions, stale last_seq, and trailing AccountSwitched.
+    {
+        let store = Store::open(&db).unwrap();
+        let s2 = mk_info("s-second", SessionStatus::Exited, 1, 9500, 3);
+        store.save_session(&s2).unwrap();
+        store
+            .append_event(
+                "s-second",
+                &Event {
+                    seq: 1,
+                    ts: 1200,
+                    body: EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None },
+                },
+            )
+            .unwrap();
+        store
+            .append_event("s-second", &Event { seq: 2, ts: 9500, body: switch })
+            .unwrap();
+        store.close_readers();
+    }
+
+    // Second Hub::restore() skips historical repaired_updated_at scan for updated_at > 0,
+    // while still applying batch max_seqs_by_session and unconditionally clearing pending_permissions = 0.
+    {
+        let hub2 = Hub::new(Store::open(&db).unwrap(), DaemonSettings::default());
+        let s1 = hub2.info("s-first").unwrap();
+        assert_eq!(s1.updated_at, 1500);
+        let s2 = hub2.info("s-second").unwrap();
+        assert_eq!(s2.updated_at, 9500, "historical repaired_updated_at pass must be skipped once meta flag is set");
+        assert_eq!(s2.last_seq, 2, "batch max_seqs_by_session must still advance last_seq");
+        assert_eq!(s2.pending_permissions, 0, "Wave 4A pending_permissions clear must still run");
+        let persisted2: HashMap<String, SessionInfo> = hub2
+            .store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        assert_eq!(persisted2["s-second"].pending_permissions, 0);
+        assert_eq!(persisted2["s-second"].last_seq, 2);
+        hub2.store.close_readers();
+    }
+}
+
+#[test]
+fn restore_does_not_set_repaired_updated_at_flag_when_repair_query_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("restore-repair-err.db");
+    let s1 = SessionInfo {
+        id: "s-repair-err".into(),
+        agent: None,
+        tool: ToolKind::Claude,
+        mode: SessionMode::Structured,
+        cwd: "/tmp".into(),
+        title: "s-repair-err".into(),
+        title_auto: false,
+        status: SessionStatus::Exited,
+        external_id: None,
+        created_at: 500,
+        updated_at: 9000,
+        last_process_error_at: None,
+        last_seq: 1,
+        pending_permissions: 0,
+        usage: Usage::default(),
+        model: None,
+        command: None,
+        context_percent: None,
+        permission_mode: None,
+        effort: None,
+        model_config_options: vec![],
+        model_config_pending: false,
+        pinned: false,
+        parent_id: None,
+        workspace_dir: None,
+        side_chat: false,
+        synced_users: None,
+        auto_resume: None,
+        auto_resume_paused: None,
+        limit_hits: 0,
+        computer_use: false,
+        browser_use: false,
+        browser_profile_id: None,
+        pending: None,
+        turn: None,
+        bot: None,
+        client_mcp: vec![],
+        append_system_prompt: None,
+        account_id: None,
+        account_label: None,
+        checkpoints: vec![],
+        review: None,
+        collab: None,
+        worktree: None,
+        queued: vec![],
+        queue_paused: None,
+        restart_interrupted: false,
+        background_tasks: vec![],
+        browser: None,
+        acp_agent_id: None,
+        acp_agent_name: None,
+        ai_dispatched: false,
+        user_taken_over: false,
+        active_schedule_count: 0,
+    };
+
+    let store = Store::open(&db).unwrap();
+    store.save_session(&s1).unwrap();
+
+    // Drop the `events` table out-of-band so `Store::repaired_updated_at` fails during `Hub::restore()`.
+    {
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch("PRAGMA busy_timeout=5000; DROP TABLE events;").unwrap();
+    }
+
+    let hub = Hub::new(store, DaemonSettings::default());
+    assert_eq!(
+        hub.store.meta_get("migration_repaired_updated_at_v1").unwrap(),
+        None,
+        "migration_repaired_updated_at_v1 must not be persisted when repaired_updated_at() fails"
+    );
+    hub.store.close_readers();
 }

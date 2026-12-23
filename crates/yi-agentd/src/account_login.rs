@@ -1042,6 +1042,9 @@ impl LoginManager {
         for a in args {
             cmd.arg(a);
         }
+        for (k, v) in crate::tools::effective_env_defaults() {
+            cmd.env(k, v);
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         let (sets, unsets) = self.resolve_env(job, extra_sets, extra_unsets);
@@ -1787,7 +1790,9 @@ fn start_browser_url_capture(
             let _ = f.write_all(script.as_bytes());
         }
     }
-    let cur_path = std::env::var("PATH").unwrap_or_default();
+    let cur_path = crate::tools::effective_path()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let new_path = if cur_path.is_empty() {
         dir.display().to_string()
     } else {

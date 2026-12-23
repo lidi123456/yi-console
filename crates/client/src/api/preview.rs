@@ -74,9 +74,9 @@ impl ClientHub {
     ) -> Result<crate::preview::PreviewResponse> {
         use base64::Engine;
         use crate::preview::{
-            browser_root_header_csp, inject_meta_csp, media_header_csp, parse_range_header, pdf_header_csp,
-            resolve_byte_range, sandbox_header_csp, sandbox_meta_csp, PreviewFileKind, PreviewResponse,
-            ResolvedTarget,
+            browser_root_header_csp, inject_meta_csp, media_header_csp, notebook_shell_header_csp,
+            parse_range_header, pdf_header_csp, resolve_byte_range, sandbox_header_csp,
+            sandbox_meta_csp, PreviewFileKind, PreviewResponse, ResolvedTarget,
         };
 
         const LOCAL_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
@@ -93,7 +93,7 @@ impl ClientHub {
             } => {
                 let html = crate::preview::render_notebook_shell(kind, allow_external);
                 let total = html.len() as u64;
-                let csp = Some(sandbox_header_csp(allow_external, false).to_string());
+                let csp = Some(notebook_shell_header_csp(kind, allow_external).to_string());
                 Ok(PreviewResponse {
                     status: 200,
                     content_type: "text/html; charset=utf-8".into(),

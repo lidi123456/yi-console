@@ -185,15 +185,30 @@ impl BotMcp {
     }
 
     pub async fn proxy_call(&self, hub: &Arc<Hub>, p: &Value, pid: Option<u32>) -> Result<Value> {
-        let sid = p["sessionId"]
-            .as_str()
-            .ok_or_else(|| AppError::invalid_params("Missing parameter: sessionId"))?;
-        let server = p["server"]
-            .as_str()
-            .ok_or_else(|| AppError::invalid_params("Missing parameter: server"))?;
-        let ticket = p["ticket"]
-            .as_str()
-            .ok_or_else(|| AppError::invalid_params("Missing parameter: ticket"))?;
+        let sid = p["sessionId"].as_str().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: sessionId",
+            )
+            .param("param", "sessionId")
+        })?;
+        let server = p["server"].as_str().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: server",
+            )
+            .param("param", "server")
+        })?;
+        let ticket = p["ticket"].as_str().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: ticket",
+            )
+            .param("param", "ticket")
+        })?;
         self.check_ticket(sid, server, ticket, pid)?;
 
         let info = hub.info(sid)?;

@@ -4,12 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decodeRelPath, resolvePath } from '../src/previewPath.ts';
+import { sanitizeSvgElement, sanitizeSvgStyleCss } from '../src/embedRuntime.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
 const mainSrc = fs.readFileSync(path.join(APP_DIR, 'src/main.tsx'), 'utf8');
 const filePreviewSrc = fs.readFileSync(path.join(APP_DIR, 'src/components/FilePreview.tsx'), 'utf8');
 const chatMediaCardSrc = fs.readFileSync(path.join(APP_DIR, 'src/components/ChatMediaCard.tsx'), 'utf8');
+const embedRuntimeSrc = fs.readFileSync(path.join(APP_DIR, 'src/embedRuntime.ts'), 'utf8');
 const tauriLibSrc = fs.readFileSync(path.join(APP_DIR, 'src-tauri/src/lib.rs'), 'utf8');
 
 function extractFunctionBody(src, fnSignaturePrefix) {
@@ -286,5 +288,127 @@ describe('SEC-09 frontend link guard, FilePreview sanitization, and Tauri nav gu
       tauriLibSrc.includes('!(webview.label() == "main" && url.scheme() == "file")'),
       false,
     );
+  });
+});
+
+describe('SEC-15 declarative SVG <style> CSS escape hardening', () => {
+  test('sanitizeSvgStyleCss neutralizes hex-escaped url() and @import payloads inside SVG <style>', () => {
+    const hexUrl = sanitizeSvgStyleCss('.box { background-image: \\75rl(https://evil.test/leak.png); fill: #2563eb; }');
+    assert.equal(hexUrl.includes('evil.test'), false, hexUrl);
+    assert.equal(/url\s*\(/i.test(hexUrl), false, hexUrl);
+    assert.equal(hexUrl.includes('fill: #2563eb'), true, hexUrl);
+
+    const crlfHexUrl = sanitizeSvgStyleCss('.box { background: \\75\r\nrl("https://evil.test/crlf.png"); }');
+    assert.equal(crlfHexUrl.includes('evil.test'), false, crlfHexUrl);
+    assert.equal(/url\s*\(/i.test(crlfHexUrl), false, crlfHexUrl);
+
+    const hexImport = sanitizeSvgStyleCss('@\\69mport "https://evil.test/x.css"; .box { stroke: red; }');
+    assert.equal(hexImport.includes('evil.test'), false, hexImport);
+    assert.equal(/@import/i.test(hexImport), false, hexImport);
+    assert.equal(hexImport.includes('stroke: red'), true, hexImport);
+
+    const hexImportUrl = sanitizeSvgStyleCss('@\\69mport \\75rl(https://evil.test/y.css);');
+    assert.equal(hexImportUrl.includes('evil.test'), false, hexImportUrl);
+    assert.equal(/@import/i.test(hexImportUrl), false, hexImportUrl);
+    assert.equal(/url\s*\(/i.test(hexImportUrl), false, hexImportUrl);
+  });
+
+  test('sanitizeSvgStyleCss neutralizes comment-split, string-desync, and non-url CSS loaders fail-closed', () => {
+    const commentSplit = sanitizeSvgStyleCss('.a { background: /*comment*/url(https://evil.test/a.png); } .b { fill: u/*x*/rl(https://evil.test/b.png); }');
+    assert.equal(commentSplit.includes('evil.test'), false, commentSplit);
+    assert.equal(/url\s*\(/i.test(commentSplit), false, commentSplit);
+
+    const commentImport = sanitizeSvgStyleCss('@/*x*/import url(https://evil.test/c.css); .ok { opacity: 0.5; }');
+    assert.equal(commentImport.includes('evil.test'), false, commentImport);
+    assert.equal(/@import/i.test(commentImport), false, commentImport);
+
+    const quoteSmuggle = sanitizeSvgStyleCss("--a: '/*'; background: \\75rl(https://evil.test/smuggle.png); --b: '*/'");
+    assert.equal(quoteSmuggle.includes('evil.test'), false, quoteSmuggle);
+
+    const escComment = sanitizeSvgStyleCss('--a: \\2f\\2a; background: \\75rl(https://evil.test/esc.png); --b: \\2a\\2f');
+    assert.equal(escComment.includes('evil.test'), false, escComment);
+
+    // Non-url loaders, unclosed url(, and double-encoded escape triggers fail closed to empty string
+    assert.equal(sanitizeSvgStyleCss('.a { background: image-set("https://evil.test/a.png" 1x); }'), '');
+    assert.equal(sanitizeSvgStyleCss('.a { background: \\69mage-set("https://evil.test/a.png" 1x); }'), '');
+    assert.equal(sanitizeSvgStyleCss('.a { width: expression(alert(1)); }'), '');
+    assert.equal(sanitizeSvgStyleCss('.a { behavior: url(https://evil.test/x.htc); }'), '');
+    assert.equal(sanitizeSvgStyleCss('.a { -moz-binding: url(https://evil.test/x.xml#b); }'), '');
+    assert.equal(sanitizeSvgStyleCss('.a { background: url(https://evil.test/eof'), '');
+    assert.equal(
+      sanitizeSvgStyleCss('/*t*/ url(https://a.test); .b { background: \\5c 75rl(https://evil.test/dbl.png); }'),
+      '',
+    );
+  });
+
+  test('sanitizeSvgStyleCss preserves benign animations and internal fragment refs while blocking remote URLs', () => {
+    const keyframes =
+      '@keyframes pulse { 0% { opacity: 0.4; } 100% { opacity: 1; } } .dot { fill: #16a34a; animation: pulse 1s infinite; }';
+    assert.equal(sanitizeSvgStyleCss(keyframes), keyframes);
+
+    const mixed = '.bar { fill: url(#grad-1); background: url(https://evil.test/p.png); mask: url(//evil.test/m.svg); }';
+    const out = sanitizeSvgStyleCss(mixed);
+    assert.equal(out.includes('url(#grad-1)'), true, out);
+    assert.equal(out.includes('evil.test'), false, out);
+    assert.equal(out.includes('background: none'), true, out);
+    assert.equal(out.includes('mask: none'), true, out);
+  });
+
+  test('sanitizeSvgElement sanitizes style/url/href attributes on retained <style> elements and removes emptied ones', () => {
+    function makeFakeStyleEl(attrs, textContent) {
+      const map = new Map(Object.entries(attrs));
+      let removed = false;
+      return {
+        tagName: 'style',
+        textContent,
+        getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+        removeAttribute: (k) => {
+          map.delete(k);
+        },
+        remove: () => {
+          removed = true;
+        },
+        get isRemoved() {
+          return removed;
+        },
+      };
+    }
+
+    // Retained <style style="background: url(https://evil.test/leak.png)">.ok{fill:red}</style> must strip unsafe style attribute
+    const retained = makeFakeStyleEl(
+      { style: 'background: url(https://evil.test/leak.png)', href: 'https://evil.test/x' },
+      '.ok{fill:red}',
+    );
+    sanitizeSvgElement(retained);
+    assert.equal(retained.isRemoved, false);
+    assert.equal(retained.textContent, '.ok{fill:red}');
+    assert.equal(retained.getAttribute('style'), null);
+    assert.equal(retained.getAttribute('href'), null);
+
+    // Retained <style> with hex-escaped style attribute must also strip style attribute
+    const retainedHex = makeFakeStyleEl(
+      { style: 'background-image: \\75rl(https://evil.test/hex.png)' },
+      '.ok{stroke:blue}',
+    );
+    sanitizeSvgElement(retainedHex);
+    assert.equal(retainedHex.isRemoved, false);
+    assert.equal(retainedHex.getAttribute('style'), null);
+
+    // <style> whose body becomes empty after stripping @\69mport is removed completely
+    const emptied = makeFakeStyleEl(
+      { style: 'background: url(https://evil.test/leak.png)' },
+      '@\\69mport "https://evil.test/x.css";',
+    );
+    sanitizeSvgElement(emptied);
+    assert.equal(emptied.isRemoved, true);
+  });
+
+  test('embedRuntime wires sanitizeSvgStyleCss across pre-clean, DOMPurify hook, and post-parse SVG style elements', () => {
+    assert.match(embedRuntimeSrc, /import\s*\{\s*isUnsafeCssStyle,\s*normalizeCssForFilter,\s*SVG_URL_ATTRS\s*\}\s*from\s*'\.\/cssFilter\.ts'/);
+    assert.match(embedRuntimeSrc, /export function sanitizeSvgStyleCss\(/);
+    assert.match(embedRuntimeSrc, /export function sanitizeSvgElement\(/);
+    assert.match(embedRuntimeSrc, /if \(tag === 'style'\)/);
+    assert.match(embedRuntimeSrc, /el\.localName\.toLowerCase\(\) === 'style'/);
+    assert.equal(embedRuntimeSrc.includes('data:(?!image\\/)'), false);
   });
 });

@@ -50,9 +50,14 @@ fn validate_connector_id(id: &str) -> Result<()> {
         "app" | "schedule" | "cron" | "system-events" | "session-events" | "app-channel" | "gateway" | "system"
     );
     if !valid_chars || reserved {
-        return Err(AppError::invalid_params(format!(
-            "Invalid or reserved connector id `{id}` (expected 1..=40 chars matching ^[a-z0-9][a-z0-9_-]*$)"
-        ))
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "connector.invalidId",
+            format!(
+                "Invalid or reserved connector id `{id}` (expected 1..=40 chars matching ^[a-z0-9][a-z0-9_-]*$)"
+            ),
+        )
+        .param("id", id)
         .into());
     }
     Ok(())
@@ -71,7 +76,15 @@ fn req_str<'a>(a: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::invalid_params(format!("Missing required parameter `{key}`")).into())
+        .ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                format!("Missing required parameter `{key}`"),
+            )
+            .param("param", key)
+            .into()
+        })
 }
 
 fn opt_str<'a>(a: &'a Value, key: &str) -> Option<&'a str> {
@@ -197,7 +210,14 @@ impl Engine {
             }
             methods::BOTS_SET_ENABLED => {
                 let id = req_str(&a, "id")?;
-                let enabled = a["enabled"].as_bool().ok_or_else(|| AppError::invalid_params("Missing `enabled`"))?;
+                let enabled = a["enabled"].as_bool().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing `enabled`",
+                    )
+                    .param("param", "enabled")
+                })?;
                 let saved = Box::pin(self.save_mut_with(id, "user", enabled, |c| {
                     c.enabled = enabled;
                     Ok(())
@@ -247,7 +267,14 @@ impl Engine {
                 Ok(json!({ "session": fresh }))
             }
             methods::BOTS_SEND => {
-                let id = opt_str(&a, "id").or_else(|| opt_str(&a, "botId")).ok_or_else(|| AppError::invalid_params("Missing `id`"))?;
+                let id = opt_str(&a, "id").or_else(|| opt_str(&a, "botId")).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing `id`",
+                    )
+                    .param("param", "id")
+                })?;
                 let sid = req_str(&a, "sessionId")?;
                 let text = a["text"].as_str().unwrap_or("").to_string();
                 let images = a.get("images").cloned().unwrap_or(Value::Null);
@@ -264,12 +291,26 @@ impl Engine {
             }
             methods::BOTS_PROMPT_RESTORE => {
                 let id = req_str(&a, "id")?;
-                let rev = a["revision"].as_u64().ok_or_else(|| AppError::invalid_params("Missing `revision`"))? as u32;
+                let rev = a["revision"].as_u64().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing `revision`",
+                    )
+                    .param("param", "revision")
+                })? as u32;
                 let revs = self.store.prompts(id)?;
                 let target = revs
                     .into_iter()
                     .find(|r| r.revision == rev)
-                    .ok_or_else(|| AppError::not_found(format!("Prompt revision {rev} not found")))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "bots.promptRevisionNotFound",
+                            format!("Prompt revision {rev} not found"),
+                        )
+                        .param("revision", rev as u64)
+                    })?;
                 let saved = self
                     .save_mut_with(id, "user", true, |c| {
                         c.prompt = target.sections;
@@ -280,7 +321,14 @@ impl Engine {
                 Ok(json!({ "config": saved }))
             }
             methods::BOTS_RUN_ROUTINE => {
-                let id = opt_str(&a, "id").or_else(|| opt_str(&a, "botId")).ok_or_else(|| AppError::invalid_params("Missing `id`"))?;
+                let id = opt_str(&a, "id").or_else(|| opt_str(&a, "botId")).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing `id`",
+                    )
+                    .param("param", "id")
+                })?;
                 let rid = req_str(&a, "routineId")?;
                 let bot = self.store.bot(id)?;
                 let r = bot
@@ -288,12 +336,25 @@ impl Engine {
                     .routines
                     .iter()
                     .find(|x| x.id == rid)
-                    .ok_or_else(|| AppError::not_found(format!("Routine not found: {rid}")))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "bots.routineNotFound",
+                            format!("Routine not found: {rid}"),
+                        )
+                    })?;
                 let run = self.start_routine(&bot.config, r, true)?;
                 Ok(json!({ "run": run }))
             }
             methods::BOTS_ROUTINE_RUNS => {
-                let id = opt_str(&a, "id").or_else(|| opt_str(&a, "botId")).ok_or_else(|| AppError::invalid_params("Missing `id`"))?;
+                let id = opt_str(&a, "id").or_else(|| opt_str(&a, "botId")).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing `id`",
+                    )
+                    .param("param", "id")
+                })?;
                 let rid = opt_str(&a, "routineId");
                 let limit = a["limit"].as_u64().unwrap_or(30).clamp(1, 200) as usize;
                 Ok(json!({ "runs": self.store.runs(id, rid, limit)? }))
@@ -462,19 +523,32 @@ impl Engine {
                     self.store.resolve_attention(Some(aid), None, now)?
                 } else if let Some(raw_ids) = a.get("ids").filter(|v| !v.is_null()) {
                     let Some(arr) = raw_ids.as_array() else {
-                        return Err(AppError::invalid_params("`ids` must be an array of attention IDs").into());
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "bots.attentionIdsMustBeArray",
+                            "`ids` must be an array of attention IDs",
+                        )
+                        .into());
                     };
                     if arr.len() > MAX_RESOLVE_IDS {
-                        return Err(AppError::invalid_params(format!(
-                            "`ids` cannot exceed {MAX_RESOLVE_IDS} items"
-                        ))
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "bots.attentionIdsTooMany",
+                            format!("`ids` cannot exceed {MAX_RESOLVE_IDS} items"),
+                        )
+                        .param("max", MAX_RESOLVE_IDS as u64)
                         .into());
                     }
                     let mut seen = std::collections::HashSet::with_capacity(arr.len());
                     let mut list = Vec::with_capacity(arr.len());
                     for item in arr {
                         let Some(s) = item.as_str() else {
-                            return Err(AppError::invalid_params("Each entry in `ids` must be a string").into());
+                            return Err(AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "bots.attentionIdElementInvalid",
+                                "Each entry in `ids` must be a string",
+                            )
+                            .into());
                         };
                         let trimmed = s.trim();
                         if !trimmed.is_empty() && seen.insert(trimmed) {
@@ -482,7 +556,9 @@ impl Engine {
                         }
                     }
                     if list.is_empty() {
-                        return Err(AppError::invalid_params(
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "bots.attentionTargetRequired",
                             "Provide `id`, `ids`, `taskId`, or `botId` to resolve attention",
                         )
                         .into());
@@ -493,7 +569,9 @@ impl Engine {
                 } else if let Some(bid) = opt_str(&a, "botId") {
                     self.store.resolve_bot_attention(bid, now)?
                 } else {
-                    return Err(AppError::invalid_params(
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "bots.attentionTargetRequired",
                         "Provide `id`, `ids`, `taskId`, or `botId` to resolve attention",
                     )
                     .into());
@@ -828,7 +906,13 @@ impl Engine {
                     .as_u64()
                     .and_then(|p| u16::try_from(p).ok())
                     .filter(|&p| p >= 1024)
-                    .ok_or_else(|| AppError::invalid_params("Gateway port must be between 1024 and 65535"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "connector.invalidGatewayPort",
+                            "Gateway port must be between 1024 and 65535",
+                        )
+                    })?;
                 self.store.kv_set(GATEWAY_KV_NS, "port", Some(&port.to_string()))?;
                 let status = self.ycp.start_ws(self.arc(), port).await;
                 self.changed();
@@ -872,7 +956,14 @@ impl Engine {
             }
             methods::CONNECTORS_SET_ENABLED => {
                 let id = req_str(&a, "id")?;
-                let enabled = a["enabled"].as_bool().ok_or_else(|| AppError::invalid_params("Missing `enabled`"))?;
+                let enabled = a["enabled"].as_bool().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing `enabled`",
+                    )
+                    .param("param", "enabled")
+                })?;
                 let mut row = self.store.external_connector(id)?;
                 row.enabled = enabled;
                 row.updated_at = now_ms();
@@ -928,9 +1019,13 @@ impl Engine {
                     .filter(|b| b.enabled)
                     .map(|b| b.bot_id)
                     .collect();
-                let raw_list = a["bindings"]
-                    .as_array()
-                    .ok_or_else(|| AppError::invalid_params("Missing `bindings` array"))?;
+                let raw_list = a["bindings"].as_array().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.missingBindingsArray",
+                        "Missing `bindings` array",
+                    )
+                })?;
                 let now = now_ms();
                 let mut parsed = vec![];
                 for item in raw_list {
@@ -938,7 +1033,13 @@ impl Engine {
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(|| AppError::invalid_params("Each binding requires `botId`"))?;
+                        .ok_or_else(|| {
+                            AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "connector.bindingMissingBotId",
+                                "Each binding requires `botId`",
+                            )
+                        })?;
                     let _ = self.store.bot(bot_id)?;
                     let id = item["id"]
                         .as_str()
@@ -1539,10 +1640,14 @@ impl Engine {
     async fn cmd_connectors_test(&self, a: Value) -> Result<Value> {
         let raw_config = a.get("config").cloned().unwrap_or_else(|| json!({}));
         let existing = if let Some(cid) = opt_str(&a, "id").or_else(|| opt_str(&a, "connectorId")) {
-            let row = self
-                .store
-                .external_connector(cid)
-                .map_err(|_| AppError::not_found(format!("Connector `{cid}` not found")))?;
+            let row = self.store.external_connector(cid).map_err(|_| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "connector.notFound",
+                    format!("Connector `{cid}` not found"),
+                )
+                .param("id", cid)
+            })?;
             Some(row)
         } else {
             None
@@ -1630,7 +1735,9 @@ impl Engine {
             } else {
                 let passed_custom_cmd = a["command"].as_array().is_some_and(|arr| !arr.is_empty());
                 if passed_custom_cmd {
-                    return Err(AppError::invalid_params(
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.testUnverifiedCommand",
                         "Cannot execute an unverified command via connectors.test; select a discovered extension manifest or save the connector first.",
                     )
                     .into());
@@ -1714,7 +1821,12 @@ impl Engine {
     async fn cmd_connectors_install(&self, a: Value) -> Result<Value> {
         let source = req_str(&a, "source")?;
         if source.starts_with('-') {
-            return Err(AppError::invalid_params("Connector install source must not start with `-`").into());
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.installSourceLeadingDash",
+                "Connector install source must not start with `-`",
+            )
+            .into());
         }
         let ext_root = self.backend.data_dir().join("extensions").join("connectors");
         std::fs::create_dir_all(&ext_root)?;
@@ -1722,7 +1834,12 @@ impl Engine {
         let is_git = is_allowed_git_source(source);
         let lower_src = source.to_ascii_lowercase();
         if !is_git && (lower_src.contains("::") || lower_src.starts_with("file:") || lower_src.starts_with("ssh:") || lower_src.starts_with("git:") || lower_src.starts_with("git@")) {
-            return Err(AppError::invalid_params("Unsupported or unsafe connector install source URL").into());
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.installSourceUnsafe",
+                "Unsupported or unsafe connector install source URL",
+            )
+            .into());
         }
 
         let staging_root = self
@@ -1876,7 +1993,13 @@ impl Engine {
             .unwrap_or_else(|| short_id("ext"));
         validate_connector_id(&id)?;
         if self.store.external_connector(&id).is_ok() {
-            return Err(AppError::already_exists(format!("Connector `{id}` already exists")).into());
+            return Err(AppError::coded(
+                error_codes::ALREADY_EXISTS,
+                "connector.alreadyExists",
+                format!("Connector `{id}` already exists"),
+            )
+            .param("id", id.as_str())
+            .into());
         }
         let mode = match opt_str(&a, "mode").unwrap_or("standalone") {
             "managed" => "managed".to_string(),
@@ -2049,7 +2172,14 @@ impl Engine {
         let info = list
             .as_array()
             .and_then(|arr| arr.iter().find(|s| s["id"].as_str() == Some(session_id)))
-            .ok_or_else(|| AppError::not_found(format!("Session not found: {session_id}")))?
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "session.notFound",
+                    format!("Session not found: {session_id}"),
+                )
+                .param("id", session_id)
+            })?
             .clone();
 
         if !info["bot"].is_null() {
@@ -2184,9 +2314,14 @@ impl Engine {
         let task = if let Some(tid) = opt_str(&a, "taskId") {
             self.store.task(tid)?
         } else if let Some(sid) = opt_str(&a, "sessionId") {
-            self.store
-                .task_by_session(sid)?
-                .ok_or_else(|| AppError::not_found(format!("No Bot task manages session {sid}")))?
+            self.store.task_by_session(sid)?.ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.noTaskManagesSession",
+                    format!("No Bot task manages session {sid}"),
+                )
+                .param("sessionId", sid)
+            })?
         } else {
             bail!("Provide `taskId` or `sessionId`");
         };

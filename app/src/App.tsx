@@ -1,27 +1,18 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { FilesView } from './components/FilesView';
-import { HistoryView } from './components/HistoryView';
 import { Home } from './components/Home';
 import { Icon } from './components/Icon';
 import { NewSessionPage } from './components/NewSession';
-import { SessionView } from './components/SessionView';
 import { MemoryView } from './components/MemoryView';
-import { NotesView } from './components/notes/NotesView';
-import { QuickCaptureHost } from './components/notes/QuickCaptureModal';
-import { NoteQuickSwitcherHost } from './components/notes/NoteQuickSwitcher';
 import { Sidebar } from './components/Sidebar';
-import { SettingsSpace } from './components/settings/SettingsSpace';
 import { StatsView } from './components/StatsView';
 import { PortsView } from './components/PortsView';
-import { BotView } from './components/BotView';
 import { BotCreatingView, ConnectAppModalHost } from './components/BotsSection';
 import { ScheduleModalHost } from './components/ScheduleModal';
-import { ConnectorsView } from './components/ConnectorsView';
 import { BotEventsView } from './components/BotActivity';
 import { BotSource } from './bots';
 import { Palette, useShortcuts } from './components/Palette';
-import { ContinueCliModalHost } from './components/ContinueCliModal';
-import { SearchView } from './components/SearchView';
+import { useNotesState } from './notes';
 import { getKeepAwakeMode, isSettingsView, setState, skey, useStore, type KeepAwakeMode } from './store';
 import { countPendingApprovalSessions, unseenTurn, useSeenVersion } from './overview';
 import { isTauri } from './transport';
@@ -37,6 +28,26 @@ import { BrowserProfileModalHost } from './components/BrowserProfileModal';
 import { WorktreeSpaceModalHost } from './components/WorktreeSpaceModal';
 import { BatchDeleteModalHost } from './components/BatchDeleteModal';
 import { getT, useLang } from './i18n';
+
+// Route-level and on-demand modal code splitting for modules with zero static consumers outside App.tsx.
+// Views whose modules also export synchronous helpers imported elsewhere (PortsView, StatsView, BotsSection,
+// BotActivity, MemoryView, NewSession, FilesView) stay statically imported to avoid Rollup mixed-import warnings.
+const SessionView = lazy(() => import('./components/SessionView').then((m) => ({ default: m.SessionView })));
+const SettingsSpace = lazy(() => import('./components/settings/SettingsSpace').then((m) => ({ default: m.SettingsSpace })));
+const HistoryView = lazy(() => import('./components/HistoryView').then((m) => ({ default: m.HistoryView })));
+const NotesView = lazy(() => import('./components/notes/NotesView').then((m) => ({ default: m.NotesView })));
+const BotView = lazy(() => import('./components/BotView').then((m) => ({ default: m.BotView })));
+const ConnectorsView = lazy(() => import('./components/ConnectorsView').then((m) => ({ default: m.ConnectorsView })));
+const SearchView = lazy(() => import('./components/SearchView').then((m) => ({ default: m.SearchView })));
+const ContinueCliModalHost = lazy(() =>
+  import('./components/ContinueCliModal').then((m) => ({ default: m.ContinueCliModalHost })),
+);
+const QuickCaptureHost = lazy(() =>
+  import('./components/notes/QuickCaptureModal').then((m) => ({ default: m.QuickCaptureHost })),
+);
+const NoteQuickSwitcherHost = lazy(() =>
+  import('./components/notes/NoteQuickSwitcher').then((m) => ({ default: m.NoteQuickSwitcherHost })),
+);
 
 const t = getT('app');
 
@@ -138,6 +149,15 @@ export function App() {
   const view = useStore((s) => s.view);
   const sessions = useStore((s) => s.sessions);
   const sideHidden = useStore((s) => s.sidebarHidden);
+  const cliImportOpen = useStore((s) => !!s.cliImportModal);
+  const quickCaptureOpen = useNotesState((s) => !!s.quickCapture);
+  const quickSwitcherOpen = useNotesState((s) => s.quickSwitcherOpen);
+  // Keep NoteQuickSwitcherHost mounted after first open so its `useEffect([open])` sessionGenRef
+  // cancellation guard runs when Escape closes an in-flight search/create request.
+  const [quickSwitcherLoaded, setQuickSwitcherLoaded] = useState(false);
+  useEffect(() => {
+    if (quickSwitcherOpen) setQuickSwitcherLoaded(true);
+  }, [quickSwitcherOpen]);
   const seenV = useSeenVersion();
   const attn = useStore((s) => countPendingApprovalSessions(s.sessions));
   const [awakeMode, setAwakeMode] = useState<KeepAwakeMode>(getKeepAwakeMode);
@@ -215,7 +235,9 @@ export function App() {
           <TitleBarStatus mobile />
         </div>
         <div className={`main-body view-${view.kind}`}>
-          <Main />
+          <Suspense fallback={<div className="page muted" />}>
+            <Main />
+          </Suspense>
         </div>
       </main>
       </div>
@@ -227,9 +249,21 @@ export function App() {
       <ConnectAppModalHost />
       <ScheduleModalHost />
       <Palette />
-      <QuickCaptureHost />
-      <NoteQuickSwitcherHost />
-      <ContinueCliModalHost />
+      {quickCaptureOpen && (
+        <Suspense fallback={null}>
+          <QuickCaptureHost />
+        </Suspense>
+      )}
+      {(quickSwitcherOpen || quickSwitcherLoaded) && (
+        <Suspense fallback={null}>
+          <NoteQuickSwitcherHost />
+        </Suspense>
+      )}
+      {cliImportOpen && (
+        <Suspense fallback={null}>
+          <ContinueCliModalHost />
+        </Suspense>
+      )}
       <Toasts />
       <Lightbox />
       <Overlays />

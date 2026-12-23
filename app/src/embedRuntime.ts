@@ -5,7 +5,7 @@
 //   sandboxes beyond the cap are evicted and auto-resume when scrolled back into view)
 // - DOMPurify v3 declarative SVG sanitizer preserving CSS/SMIL animations while blocking scripts & external refs
 import DOMPurify from 'dompurify';
-import { isUnsafeCssStyle, SVG_URL_ATTRS } from './cssFilter.ts';
+import { isUnsafeCssStyle, normalizeCssForFilter, SVG_URL_ATTRS } from './cssFilter.ts';
 
 // ---------- Global Media Playback Mutual Exclusion ----------
 
@@ -147,11 +147,42 @@ const SMIL_ATTRS = [
 
 const BLOCKED_ANIMATE_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'data']);
 
-const svgPurify = typeof window !== 'undefined' ? DOMPurify(window) : null;
-svgPurify?.addHook('afterSanitizeAttributes', (node) => {
-  const el = node as Element;
+const SAFE_SVG_FRAGMENT_URL =
+  /url\(\s*(?:#[A-Za-z0-9_.:-]+|'#[A-Za-z0-9_.:-]+'|"#[A-Za-z0-9_.:-]+")\s*\)/gi;
+
+/**
+ * Sanitize CSS text inside an SVG `<style>` element using CSS Syntax Level 3 normalization
+ * (`cssFilter.ts`) so hex escapes (`\75rl(...)`, `@\69mport`), comment-split loaders,
+ * and legacy CSS loaders cannot bypass filtering. Fails closed to an empty string if any
+ * unsafe CSS loader remains after stripping `@import` and non-fragment `url(...)` calls.
+ */
+export function sanitizeSvgStyleCss(css: string): string {
+  if (!css || !isUnsafeCssStyle(css)) return css;
+  let safe = normalizeCssForFilter(css);
+  safe = safe.replace(/@import\b[^;{}]*(?:;|$)/gi, '');
+  safe = safe.replace(/url\(\s*([^)]*)\)/gi, (match, inner: string) => {
+    const trimmed = inner.trim();
+    if (/^(?:#[A-Za-z0-9_.:-]+|'#[A-Za-z0-9_.:-]+'|"#[A-Za-z0-9_.:-]+")$/.test(trimmed)) {
+      return match;
+    }
+    return 'none';
+  });
+  const residual = safe.replace(SAFE_SVG_FRAGMENT_URL, 'none');
+  if (isUnsafeCssStyle(residual)) return '';
+  return safe;
+}
+
+export function sanitizeSvgElement(el: Element): void {
   if (!el.getAttribute) return;
   const tag = el.tagName.toLowerCase();
+  if (tag === 'style') {
+    const safeCss = sanitizeSvgStyleCss(el.textContent ?? '');
+    if (!safeCss.trim()) {
+      el.remove();
+      return;
+    }
+    el.textContent = safeCss;
+  }
   if (tag === 'animate' || tag === 'set') {
     const targetAttr = (el.getAttribute('attributeName') ?? '').trim().toLowerCase();
     if (BLOCKED_ANIMATE_ATTRS.has(targetAttr) || targetAttr.startsWith('on')) {
@@ -172,6 +203,11 @@ svgPurify?.addHook('afterSanitizeAttributes', (node) => {
       el.removeAttribute(attr);
     }
   }
+}
+
+const svgPurify = typeof window !== 'undefined' ? DOMPurify(window) : null;
+svgPurify?.addHook('afterSanitizeAttributes', (node) => {
+  sanitizeSvgElement(node as Element);
 });
 
 export interface SanitizedSvg {
@@ -183,10 +219,10 @@ export interface SanitizedSvg {
 /** Sanitize a declarative (script-free) SVG while preserving CSS `@keyframes` and SMIL `<animate>` tags. */
 export function sanitizeDeclarativeSvg(raw: string): SanitizedSvg | null {
   if (!svgPurify || typeof DOMParser === 'undefined') return null;
-  // Strip any external `@import` or remote `url(...)` inside inline `<style>` tags
-  const preClean = raw.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (whole, css: string) => {
-    const safeCss = css.replace(/@import\b[^;]*;?/gi, '').replace(/url\(\s*['"]?\s*(?:https?:|\/\/|data:(?!image\/))[^)]*\)/gi, 'none');
-    return whole.replace(css, () => safeCss);
+  // Strip any external `@import`, remote `url(...)`, or escaped/comment-split CSS loaders inside `<style>` tags
+  const preClean = raw.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_whole, attrs: string, css: string) => {
+    const safeCss = sanitizeSvgStyleCss(css);
+    return safeCss.trim() ? `<style${attrs}>${safeCss}</style>` : '';
   });
   const clean = svgPurify.sanitize(preClean, {
     USE_PROFILES: { svg: true, svgFilters: true },
@@ -197,6 +233,18 @@ export function sanitizeDeclarativeSvg(raw: string): SanitizedSvg | null {
   const doc = new DOMParser().parseFromString(clean, 'image/svg+xml');
   const root = doc.documentElement;
   if (!root || root.localName !== 'svg' || doc.querySelector('parsererror')) return null;
+
+  // Re-verify `<style>` textContent after XML/HTML entity and CDATA decoding
+  for (const el of Array.from(doc.getElementsByTagName('*'))) {
+    if (el.localName.toLowerCase() === 'style') {
+      const safeCss = sanitizeSvgStyleCss(el.textContent ?? '');
+      if (!safeCss.trim()) {
+        el.remove();
+      } else if (safeCss !== el.textContent) {
+        el.textContent = safeCss;
+      }
+    }
+  }
 
   root.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
   let width = 0;

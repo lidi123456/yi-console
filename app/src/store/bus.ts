@@ -155,3 +155,118 @@ export function invalidateSnippets(hostId: string) {
 export const upgradeHostSeq = new Map<string, number>();
 
 export const botNotifyDeduper = createBotNotifyDeduper();
+
+/** Coalescing window (ms) for high-frequency streaming text/thinking delta notifications (matches Tauri hub_events.rs). */
+export const LIVE_DELTA_COALESCE_MS = 32;
+
+export interface DeltaCoalescerOptions {
+  windowMs?: number;
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface DeltaCoalescer {
+  /** Schedule a coalesced notification for `key` (leading edge immediate when idle >= windowMs, trailing coalesced to windowMs). */
+  schedule(key: string): void;
+  /** Cancel any pending coalesced timer for `key` and reset its coalescing window. Returns true if an unnotified trailing update was pending. */
+  cancel(key: string): boolean;
+  /** Cancel all pending timers whose keys start with `prefix`. Returns count of keys that had unnotified pending updates. */
+  cancelPrefix(prefix: string): number;
+  /** Cancel all pending timers across all keys. */
+  cancelAll(): void;
+  /** True when `key` currently has an unnotified trailing update waiting on a timer. */
+  hasPending(key: string): boolean;
+}
+
+/**
+ * Leading+trailing coalescer keyed by session key.
+ * Underlying delta state is mutated synchronously before calling `schedule(key)`;
+ * only subscriber notification bumps are coalesced to at most once per `windowMs`.
+ */
+export function createDeltaCoalescer(
+  onNotify: (key: string) => void,
+  opts?: DeltaCoalescerOptions,
+): DeltaCoalescer {
+  const windowMs = opts?.windowMs ?? LIVE_DELTA_COALESCE_MS;
+  const now = opts?.now ?? Date.now;
+  const setTimer = opts?.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = opts?.clearTimer ?? ((handle) => clearTimeout(handle));
+
+  interface Entry {
+    timer: ReturnType<typeof setTimeout> | null;
+    lastNotifyAt: number;
+    pending: boolean;
+  }
+
+  const entries = new Map<string, Entry>();
+
+  return {
+    schedule(key: string) {
+      const existing = entries.get(key);
+      if (existing && existing.timer !== null) {
+        existing.pending = true;
+        return;
+      }
+      const t = now();
+      const rawElapsed = existing ? t - existing.lastNotifyAt : windowMs;
+      // Guard against backward wall-clock jumps so timers never stall.
+      const elapsed = rawElapsed < 0 ? windowMs : rawElapsed;
+      if (elapsed >= windowMs) {
+        entries.set(key, { timer: null, lastNotifyAt: t, pending: false });
+        onNotify(key);
+        return;
+      }
+      const delay = Math.max(1, windowMs - elapsed);
+      const entry: Entry = {
+        timer: null,
+        lastNotifyAt: existing!.lastNotifyAt,
+        pending: true,
+      };
+      entries.set(key, entry);
+      const handle = setTimer(() => {
+        if (entries.get(key) !== entry) return;
+        entry.timer = null;
+        entry.pending = false;
+        entry.lastNotifyAt = now();
+        onNotify(key);
+      }, delay);
+      if (entries.get(key) === entry && entry.pending) {
+        entry.timer = handle;
+      }
+    },
+
+    cancel(key: string): boolean {
+      const entry = entries.get(key);
+      if (!entry) return false;
+      const hadPending = entry.pending;
+      if (entry.timer !== null) clearTimer(entry.timer);
+      entries.delete(key);
+      return hadPending;
+    },
+
+    cancelPrefix(prefix: string): number {
+      let pendingCount = 0;
+      for (const key of [...entries.keys()]) {
+        if (!key.startsWith(prefix)) continue;
+        const entry = entries.get(key);
+        if (!entry) continue;
+        if (entry.timer !== null) clearTimer(entry.timer);
+        if (entry.pending) pendingCount++;
+        entries.delete(key);
+      }
+      return pendingCount;
+    },
+
+    cancelAll(): void {
+      for (const entry of entries.values()) {
+        if (entry.timer !== null) clearTimer(entry.timer);
+      }
+      entries.clear();
+    },
+
+    hasPending(key: string): boolean {
+      return entries.get(key)?.pending === true;
+    },
+  };
+}

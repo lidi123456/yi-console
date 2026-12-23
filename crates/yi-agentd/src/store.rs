@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 const KIND_BACKFILLED_META_KEY: &str = "events.kind_backfilled_v1";
 const USER_MSG_SEARCH_BACKFILLED_META_KEY: &str = "user_message_search.backfilled_v1";
+const USAGE_WORKTREE_BACKFILLED_META_KEY: &str = "migration_usage_worktree_backfill_v1";
 const SIDEBAR_ORDER_META_KEY: &str = "sidebar.order.v1";
 const READ_POOL_SIZE: usize = 2;
 const MAX_USER_SEARCH_BYTES: usize = 16 * 1024;
@@ -650,7 +651,7 @@ impl Store {
         Ok(true)
     }
 
-    fn init(conn: Connection, read_path: Option<&Path>) -> Result<Store> {
+    fn init(mut conn: Connection, read_path: Option<&Path>) -> Result<Store> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -676,6 +677,7 @@ impl Store {
                  text_lower TEXT NOT NULL,
                  PRIMARY KEY (session_id, seq)
              );
+             CREATE INDEX IF NOT EXISTS idx_user_message_search_ts ON user_message_search(ts DESC, seq DESC);
              CREATE TABLE IF NOT EXISTS usage_log (
                  session_id TEXT NOT NULL,
                  tool TEXT NOT NULL,
@@ -688,6 +690,7 @@ impl Store {
                  credits REAL NOT NULL
              );
              CREATE INDEX IF NOT EXISTS usage_ts ON usage_log(ts);
+             CREATE INDEX IF NOT EXISTS idx_usage_log_session ON usage_log(session_id);
              CREATE TABLE IF NOT EXISTS model_configs (
                  model TEXT PRIMARY KEY,
                  options TEXT NOT NULL
@@ -971,47 +974,64 @@ impl Store {
                 conn.execute(ddl, [])?;
             }
         }
-        // Backfill empty snapshot fields from still-existing sessions (never overwriting populated snapshots).
-        conn.execute(
-            "UPDATE usage_log
-             SET
-               cwd = CASE WHEN cwd != '' THEN cwd ELSE COALESCE(
-                 (SELECT COALESCE(NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), '')
-                  FROM sessions s WHERE s.id = usage_log.session_id),
-                 ''
-               ) END,
-               model = CASE WHEN model != '' THEN model ELSE COALESCE(
-                 (SELECT COALESCE(json_extract(s.info, '$.model'), '')
-                  FROM sessions s WHERE s.id = usage_log.session_id),
-                 ''
-               ) END,
-               external_id = CASE WHEN external_id != '' THEN external_id ELSE COALESCE(
-                 (SELECT COALESCE(json_extract(s.info, '$.externalId'), '')
-                  FROM sessions s WHERE s.id = usage_log.session_id),
-                 ''
-               ) END
-             WHERE (cwd = '' OR model = '' OR external_id = '')
-               AND EXISTS (
-                 SELECT 1 FROM sessions s
-                 WHERE s.id = usage_log.session_id
-                   AND (
-                     (usage_log.cwd = '' AND COALESCE(NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), '') != '')
-                     OR (usage_log.model = '' AND COALESCE(json_extract(s.info, '$.model'), '') != '')
-                     OR (usage_log.external_id = '' AND COALESCE(json_extract(s.info, '$.externalId'), '') != '')
-                   )
-               )",
-            [],
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO worktree_history(worktree_cwd, repo_root)
-             SELECT json_extract(info, '$.cwd'), json_extract(info, '$.worktree.repoRoot')
-             FROM sessions
-             WHERE json_extract(info, '$.worktree.repoRoot') IS NOT NULL
-               AND json_extract(info, '$.worktree.repoRoot') != ''
-               AND json_extract(info, '$.cwd') IS NOT NULL
-               AND json_extract(info, '$.cwd') != ''",
-            [],
-        )?;
+        let usage_worktree_backfilled = conn
+            .query_row(
+                "SELECT value FROM daemon_meta WHERE key = ?1",
+                [USAGE_WORKTREE_BACKFILLED_META_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            == Some("1");
+        if !usage_worktree_backfilled {
+            let tx = conn.transaction()?;
+            // Backfill empty snapshot fields from still-existing sessions (never overwriting populated snapshots).
+            tx.execute(
+                "UPDATE usage_log
+                 SET
+                   cwd = CASE WHEN cwd != '' THEN cwd ELSE COALESCE(
+                     (SELECT COALESCE(NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), '')
+                      FROM sessions s WHERE s.id = usage_log.session_id),
+                     ''
+                   ) END,
+                   model = CASE WHEN model != '' THEN model ELSE COALESCE(
+                     (SELECT COALESCE(json_extract(s.info, '$.model'), '')
+                      FROM sessions s WHERE s.id = usage_log.session_id),
+                     ''
+                   ) END,
+                   external_id = CASE WHEN external_id != '' THEN external_id ELSE COALESCE(
+                     (SELECT COALESCE(json_extract(s.info, '$.externalId'), '')
+                      FROM sessions s WHERE s.id = usage_log.session_id),
+                     ''
+                   ) END
+                 WHERE (cwd = '' OR model = '' OR external_id = '')
+                   AND EXISTS (
+                     SELECT 1 FROM sessions s
+                     WHERE s.id = usage_log.session_id
+                       AND (
+                         (usage_log.cwd = '' AND COALESCE(NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), '') != '')
+                         OR (usage_log.model = '' AND COALESCE(json_extract(s.info, '$.model'), '') != '')
+                         OR (usage_log.external_id = '' AND COALESCE(json_extract(s.info, '$.externalId'), '') != '')
+                       )
+                   )",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO worktree_history(worktree_cwd, repo_root)
+                 SELECT json_extract(info, '$.cwd'), json_extract(info, '$.worktree.repoRoot')
+                 FROM sessions
+                 WHERE json_extract(info, '$.worktree.repoRoot') IS NOT NULL
+                   AND json_extract(info, '$.worktree.repoRoot') != ''
+                   AND json_extract(info, '$.cwd') IS NOT NULL
+                   AND json_extract(info, '$.cwd') != ''",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO daemon_meta(key, value) VALUES (?1, '1')",
+                [USAGE_WORKTREE_BACKFILLED_META_KEY],
+            )?;
+            tx.commit()?;
+        }
         let event_cols: std::collections::HashSet<String> = {
             let mut st = conn.prepare("PRAGMA table_info(events)")?;
             let cols = st.query_map([], |r| r.get::<_, String>(1))?;
@@ -3512,6 +3532,21 @@ impl Store {
         })
     }
 
+    /// Fetch `MAX(seq)` for every session that has persisted events in a single batch query.
+    pub fn max_seqs_by_session(&self) -> Result<HashMap<String, i64>> {
+        self.with_read_conn(|c| {
+            let mut st = c.prepare("SELECT session_id, MAX(seq) FROM events GROUP BY session_id")?;
+            let mut rows = st.query([])?;
+            let mut out = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let sid: String = r.get(0)?;
+                let seq: i64 = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
+                out.insert(sid, seq);
+            }
+            Ok(out)
+        })
+    }
+
     /// Recompute the real last activity timestamp when trailing `account_switched` events inflated `updated_at`.
     pub fn repaired_updated_at(
         &self,
@@ -5581,5 +5616,218 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn usage_worktree_backfill_runs_once_and_skips_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("backfill-once.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, info TEXT NOT NULL);
+                 CREATE TABLE usage_log (
+                     session_id TEXT NOT NULL,
+                     tool TEXT NOT NULL,
+                     ts INTEGER NOT NULL,
+                     input_tokens INTEGER NOT NULL,
+                     output_tokens INTEGER NOT NULL,
+                     cache_read_tokens INTEGER NOT NULL,
+                     cache_write_tokens INTEGER NOT NULL,
+                     cost_usd REAL NOT NULL,
+                     credits REAL NOT NULL
+                 );",
+            )
+            .unwrap();
+            let mut s1 = info("s-backfill-1");
+            s1.cwd = "/repo/wt-1".into();
+            s1.model = Some("m1".into());
+            s1.external_id = Some("ext-1".into());
+            s1.worktree = Some(yi_proto::SessionWorktree {
+                repo_root: "/repo/main".into(),
+                branch: "feat-1".into(),
+                base_branch: None,
+                base_commit: None,
+                temporary_branch: false,
+                attached: false,
+            });
+            conn.execute(
+                "INSERT INTO sessions(id, info) VALUES (?1, ?2)",
+                params![s1.id, serde_json::to_string(&s1).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO usage_log(session_id, tool, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, credits)
+                 VALUES (?1, 'claude', 1000, 10, 20, 0, 0, 0.0, 0.0)",
+                params![s1.id],
+            )
+            .unwrap();
+        }
+
+        // First open: runs one-time backfill, sets daemon_meta guard, and creates performance indexes.
+        {
+            let store = Store::open(&db_path).unwrap();
+            assert_eq!(
+                store.meta_get(USAGE_WORKTREE_BACKFILLED_META_KEY).unwrap().as_deref(),
+                Some("1")
+            );
+            let rows = store.usage_rows_range(0, None).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].cwd, "/repo/main");
+            assert_eq!(rows[0].model, "m1");
+            assert_eq!(rows[0].external_id, "ext-1");
+            {
+                let c = store.conn.lock().unwrap();
+                let wt_root: String = c
+                    .query_row(
+                        "SELECT repo_root FROM worktree_history WHERE worktree_cwd = '/repo/wt-1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(wt_root, "/repo/main");
+                for idx in ["idx_usage_log_session", "idx_user_message_search_ts"] {
+                    let exists: i64 = c
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                            [idx],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(exists, 1, "expected index {idx} to exist");
+                }
+            }
+            store.close_readers();
+        }
+
+        // Insert a raw unbackfilled session + empty usage_log row after the one-time migration completed.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let mut s2 = info("s-backfill-2");
+            s2.cwd = "/repo/wt-2".into();
+            s2.model = Some("m2".into());
+            s2.external_id = Some("ext-2".into());
+            s2.worktree = Some(yi_proto::SessionWorktree {
+                repo_root: "/repo/main2".into(),
+                branch: "feat-2".into(),
+                base_branch: None,
+                base_commit: None,
+                temporary_branch: false,
+                attached: false,
+            });
+            conn.execute(
+                "INSERT INTO sessions(id, info) VALUES (?1, ?2)",
+                params![s2.id, serde_json::to_string(&s2).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO usage_log(session_id, tool, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, credits, cwd, model, external_id)
+                 VALUES (?1, 'claude', 2000, 5, 5, 0, 0, 0.0, 0.0, '', '', '')",
+                params![s2.id],
+            )
+            .unwrap();
+        }
+
+        // Second open: skips the historical backfill while preserving previously backfilled rows.
+        let store2 = Store::open(&db_path).unwrap();
+        let rows2 = store2.usage_rows_range(0, None).unwrap();
+        assert_eq!(rows2.len(), 2);
+        let r1 = rows2.iter().find(|r| r.session_id == "s-backfill-1").unwrap();
+        assert_eq!((r1.cwd.as_str(), r1.model.as_str(), r1.external_id.as_str()), ("/repo/main", "m1", "ext-1"));
+        let r2 = rows2.iter().find(|r| r.session_id == "s-backfill-2").unwrap();
+        assert_eq!((r2.cwd.as_str(), r2.model.as_str(), r2.external_id.as_str()), ("/repo/main2", "m2", "ext-2"));
+        {
+            let c = store2.conn.lock().unwrap();
+            let raw1: (String, String, String) = c
+                .query_row(
+                    "SELECT cwd, model, external_id FROM usage_log WHERE session_id = 's-backfill-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((raw1.0.as_str(), raw1.1.as_str(), raw1.2.as_str()), ("/repo/main", "m1", "ext-1"));
+            let raw2: (String, String, String) = c
+                .query_row(
+                    "SELECT cwd, model, external_id FROM usage_log WHERE session_id = 's-backfill-2'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (raw2.0.as_str(), raw2.1.as_str(), raw2.2.as_str()),
+                ("", "", ""),
+                "usage_log backfill UPDATE must be skipped after migration flag is set"
+            );
+            let wt1: Option<String> = c
+                .query_row(
+                    "SELECT repo_root FROM worktree_history WHERE worktree_cwd = '/repo/wt-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(wt1.as_deref(), Some("/repo/main"));
+            let wt2: Option<String> = c
+                .query_row(
+                    "SELECT repo_root FROM worktree_history WHERE worktree_cwd = '/repo/wt-2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(wt2, None, "worktree_history backfill must be skipped after migration flag is set");
+        }
+        store2.close_readers();
+    }
+
+    #[test]
+    fn max_seqs_by_session_returns_batch_max_per_session() {
+        let s = Store::open_memory().unwrap();
+        assert!(s.max_seqs_by_session().unwrap().is_empty());
+
+        for sid in ["s1", "s2", "s3"] {
+            s.save_session(&info(sid)).unwrap();
+        }
+        for seq in [1, 2, 5] {
+            s.append_event(
+                "s1",
+                &Event {
+                    seq,
+                    ts: 100 + seq,
+                    body: EventBody::UserMessage {
+                        text: format!("m{seq}"),
+                        images: vec![],
+                        origin: None,
+                    },
+                },
+            )
+            .unwrap();
+        }
+        s.append_event(
+            "s2",
+            &Event {
+                seq: 9,
+                ts: 200,
+                body: EventBody::UserMessage {
+                    text: "m9".into(),
+                    images: vec![],
+                    origin: None,
+                },
+            },
+        )
+        .unwrap();
+
+        let map = s.max_seqs_by_session().unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("s1").copied(), Some(5));
+        assert_eq!(map.get("s2").copied(), Some(9));
+        assert_eq!(map.get("s3"), None);
+
+        s.truncate_events_from("s1", 3).unwrap();
+        s.delete_events("s2").unwrap();
+        let map2 = s.max_seqs_by_session().unwrap();
+        assert_eq!(map2.len(), 1);
+        assert_eq!(map2.get("s1").copied(), Some(2));
+        assert_eq!(map2.get("s2"), None);
     }
 }

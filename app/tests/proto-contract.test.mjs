@@ -816,4 +816,211 @@ describe('full-stack protocol & type-contract invariants', () => {
     assert.ok(checkedUiKeys >= 20, `expected >= 20 declarative auth UI keys, got ${checkedUiKeys}`);
     assert.deepEqual(badUiKeys, [], `Invalid AgentAuthSchema/ProviderAuthUiHints keys:\n${badUiKeys.join('\n')}`);
   });
+
+  test('5. zero unkeyed AppError constructors in non-test Rust production code', () => {
+    const skipString = (src, i) => {
+      const n = src.length;
+      let p = i + 1;
+      while (p < n) {
+        if (src[p] === '\\') p += 2;
+        else if (src[p] === '"') return p + 1;
+        else p++;
+      }
+      return n;
+    };
+    const trySkipRawString = (src, i) => {
+      const n = src.length;
+      let p = i;
+      if ((src[p] === 'b' || src[p] === 'c') && src[p + 1] === 'r') p++;
+      if (src[p] !== 'r') return -1;
+      if (i > 0 && /[A-Za-z0-9_]/.test(src[i - 1])) return -1;
+      p++;
+      let hashes = 0;
+      while (p < n && src[p] === '#') {
+        hashes++;
+        p++;
+      }
+      if (p >= n || src[p] !== '"') return -1;
+      p++;
+      const endSeq = '"' + '#'.repeat(hashes);
+      const idx = src.indexOf(endSeq, p);
+      return idx < 0 ? n : idx + endSeq.length;
+    };
+    const trySkipCharLit = (src, i) => {
+      const n = src.length;
+      if (src[i] !== "'") return -1;
+      if (i + 2 < n && src[i + 1] === '\\') {
+        let p = i + 3;
+        while (p < n && src[p] !== "'" && src[p] !== '\n') p++;
+        return p < n && src[p] === "'" ? p + 1 : -1;
+      }
+      if (i + 2 < n && src[i + 2] === "'" && src[i + 1] !== '\n') return i + 3;
+      return -1;
+    };
+    const skipBalancedParens = (src, openIdx) => {
+      const n = src.length;
+      if (src[openIdx] !== '(') return -1;
+      let depth = 0;
+      for (let p = openIdx; p < n; ) {
+        const ch = src[p];
+        if (ch === 'r' || ch === 'b' || ch === 'c') {
+          const rs = trySkipRawString(src, p);
+          if (rs >= 0) {
+            p = rs;
+            continue;
+          }
+        }
+        if (ch === '"') {
+          p = skipString(src, p);
+          continue;
+        }
+        if (ch === "'") {
+          const cl = trySkipCharLit(src, p);
+          if (cl >= 0) {
+            p = cl;
+            continue;
+          }
+        }
+        if (ch === '(') {
+          depth++;
+        } else if (ch === ')') {
+          depth--;
+          if (depth === 0) return p + 1;
+        }
+        p++;
+      }
+      return -1;
+    };
+    const hasKeyedMethodChain = (src, startPos) => {
+      const n = src.length;
+      let p = startPos;
+      while (p < n) {
+        while (p < n && /\s/.test(src[p])) p++;
+        if (src[p] !== '.') return false;
+        p++;
+        while (p < n && /\s/.test(src[p])) p++;
+        const idStart = p;
+        while (p < n && /[A-Za-z0-9_]/.test(src[p])) p++;
+        if (p === idStart) return false;
+        const method = src.slice(idStart, p);
+        while (p < n && /\s/.test(src[p])) p++;
+        if (src[p] !== '(') return false;
+        if (method === 'with_key' || method === 'with_detail') return true;
+        const next = skipBalancedParens(src, p);
+        if (next < 0) return false;
+        p = next;
+      }
+      return false;
+    };
+    const stripCommentsPreserveLines = (src) => {
+      const n = src.length;
+      const out = src.split('');
+      for (let i = 0; i < n; ) {
+        const ch = src[i];
+        if (ch === '/' && src[i + 1] === '/') {
+          const nl = src.indexOf('\n', i);
+          const end = nl < 0 ? n : nl;
+          for (let k = i; k < end; k++) out[k] = ' ';
+          i = end;
+          continue;
+        }
+        if (ch === '/' && src[i + 1] === '*') {
+          let d = 1;
+          let k = i + 2;
+          while (k < n && d > 0) {
+            if (src[k] === '/' && src[k + 1] === '*') {
+              d++;
+              k += 2;
+            } else if (src[k] === '*' && src[k + 1] === '/') {
+              d--;
+              k += 2;
+            } else {
+              k++;
+            }
+          }
+          for (let p = i; p < k; p++) {
+            if (out[p] !== '\n') out[p] = ' ';
+          }
+          i = k;
+          continue;
+        }
+        if (ch === 'r' || ch === 'b' || ch === 'c') {
+          const rs = trySkipRawString(src, i);
+          if (rs >= 0) {
+            i = rs;
+            continue;
+          }
+        }
+        if (ch === '"') {
+          i = skipString(src, i);
+          continue;
+        }
+        if (ch === "'") {
+          const cl = trySkipCharLit(src, i);
+          if (cl >= 0) {
+            i = cl;
+            continue;
+          }
+        }
+        i++;
+      }
+      return out.join('');
+    };
+
+    // Explicit allowlist for dynamic wire-error pass-through forwarders (which propagate remote
+    // `errorCode` + optional `errorDetail` across process boundaries; note `clientmcp.rs` uses
+    // `AppError { code, message, detail }` directly) and machine-to-machine YCP store validation:
+    // - `crates/client/src/ipc_bridge.rs`: dynamic IPC WireResp forwarder (`app.with_detail(d)` on next line)
+    // - `crates/bots/src/store.rs`: machine-to-machine YCP `outbox_nack` protocol validation
+    const ALLOWLIST_MAX = new Map([
+      ['crates/client/src/ipc_bridge.rs', 1],
+      ['crates/bots/src/store.rs', 2],
+    ]);
+
+    const unkeyedRe = /\bAppError::(invalid_params|not_found|already_exists|conflict|branch_not_merged|new)\s*\(/g;
+    const rawLitRe = /\bAppError\s*\{/g;
+
+    const files = [
+      ...walkFiles('crates', (r) => r.endsWith('.rs') && !isTestOnlyRust(r)),
+      ...walkFiles('app/src-tauri/src', (r) => r.endsWith('.rs')),
+    ];
+
+    const violations = [];
+    const perFile = new Map();
+    for (const rel of files) {
+      const txt = stripCommentsPreserveLines(stripCfgTestItems(read(rel)));
+      for (const m of txt.matchAll(unkeyedRe)) {
+        const afterArgs = skipBalancedParens(txt, m.index + m[0].length - 1);
+        if (afterArgs >= 0 && hasKeyedMethodChain(txt, afterArgs)) {
+          continue;
+        }
+        const line = txt.slice(0, m.index).split('\n').length;
+        const list = perFile.get(rel) ?? [];
+        list.push(`${rel}:${line}: AppError::${m[1]}(...)`);
+        perFile.set(rel, list);
+      }
+      for (const m of txt.matchAll(rawLitRe)) {
+        const before = txt.slice(Math.max(0, m.index - 32), m.index);
+        if (/(?:\b(?:impl|struct|for|where)|->)\s*$/.test(before)) continue;
+        const body = extractBalanced(txt, m.index + m[0].length - 1);
+        if (/\bdetail\s*:\s*None\b/.test(body)) {
+          const line = txt.slice(0, m.index).split('\n').length;
+          violations.push(`${rel}:${line}: AppError { ..., detail: None }`);
+        }
+      }
+    }
+
+    for (const [rel, hits] of perFile) {
+      const allowed = ALLOWLIST_MAX.get(rel) ?? 0;
+      if (hits.length > allowed) {
+        violations.push(...hits.map((h) => `${h} (file has ${hits.length}, allowed ${allowed})`));
+      }
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Unkeyed AppError constructors in production Rust (use AppError::coded/i18n/busy/etc. with errors.json key):\n${violations.join('\n')}`,
+    );
+  });
 });

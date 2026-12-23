@@ -34,6 +34,8 @@ const MAX_STREAMS_PER_CLIENT: usize = 8;
 const MAX_PAIRING: usize = 2;
 /// Invites issued by devices: one-time, 10 minutes
 const DEVICE_INVITE_TTL: u64 = 600;
+/// Max active (unexpired, unconsumed) invites a single device may hold at once
+const MAX_ACTIVE_INVITES_PER_DEVICE: usize = 16;
 /// Time limits for each step: TCP connect to WebSocket upgrade, and upgrade to authentication
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -440,7 +442,13 @@ fn on_control(state: &Arc<State>, device: &str, text: &str) -> Option<Value> {
             json!({"type": "invite", "error": "device-issued invites are disabled on this relay; run `yi-relay invite` on the relay server to generate an invite link"})
         } else {
             let _g = state.store_lock.lock().unwrap();
-            match state.store.create_invite(DEVICE_INVITE_TTL, 1, "", device) {
+            match state.store.create_invite_capped(
+                DEVICE_INVITE_TTL,
+                1,
+                "",
+                device,
+                Some(MAX_ACTIVE_INVITES_PER_DEVICE),
+            ) {
                 Ok((rec, code)) => {
                     eprintln!("device {device} issued invite {}", rec.id);
                     json!({"type": "invite", "code": code})
@@ -898,5 +906,45 @@ mod tests {
         let _ = ws_a.close(None).await;
         let _ = ws_b.close(None).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn device_invite_cap_enforced_over_control_channel() {
+        let r = relay(false, true).await;
+        let (_, admin_code) = r.state.store.create_invite(600, 1, "", "admin").unwrap();
+        let a = agent(&r, &admin_code, Default::default()).await.unwrap();
+
+        async fn request_invite(ag: &Agent) -> std::result::Result<String, String> {
+            let (tx, rx) = oneshot::channel();
+            *ag.invite.lock().unwrap() = Some(tx);
+            ag.out.send(json!({"type": "invite"})).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("timed out waiting for invite reply")
+                .unwrap()
+        }
+
+        let mut codes = Vec::new();
+        for i in 0..MAX_ACTIVE_INVITES_PER_DEVICE {
+            let code = request_invite(&a)
+                .await
+                .unwrap_or_else(|e| panic!("invite #{i} should succeed: {e}"));
+            codes.push(code);
+        }
+
+        // Next invite must fail cleanly with an error control frame and leave invite count capped.
+        let err = request_invite(&a).await.unwrap_err();
+        assert!(err.contains("limit"), "expected cap error, got: {err}");
+        assert_eq!(r.state.store.invites().unwrap().len(), MAX_ACTIVE_INVITES_PER_DEVICE);
+
+        // Consuming one invite admits device `b` and frees one slot for `a`.
+        let b = agent(&r, &codes[0], Default::default()).await.unwrap();
+        let replacement = request_invite(&a).await.unwrap();
+        assert!(!replacement.is_empty());
+        assert!(request_invite(&a).await.is_err());
+
+        // Device `b` has its own independent per-device invite quota.
+        let b_code = request_invite(&b).await.unwrap();
+        assert!(!b_code.is_empty());
     }
 }

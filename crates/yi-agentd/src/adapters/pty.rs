@@ -4,7 +4,8 @@ use super::{AdapterCmd, StartSpec};
 use crate::hub::Emitter;
 use yi_proto::{SessionStatus, ToolKind};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -95,6 +96,27 @@ pub fn interactive_args(spec: &StartSpec) -> Vec<String> {
     interactive_args_with_registry(&reg, &settings, spec)
 }
 
+/// Merge resolved daemon env defaults with per-session `spec.env` / `spec.env_unset` for `tmux -e`,
+/// ensuring account isolation unsets and explicit overrides always take precedence over defaults.
+fn build_tmux_env(
+    defaults: &[(OsString, OsString)],
+    spec_env: &BTreeMap<String, String>,
+    env_unset: &[String],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in defaults {
+        if let (Some(ks), Some(vs)) = (k.to_str(), v.to_str()) {
+            if !env_unset.iter().any(|u| u == ks) {
+                out.insert(ks.to_string(), vs.to_string());
+            }
+        }
+    }
+    for (k, v) in spec_env {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
 pub fn start_with_registry(
     registry: &crate::agents::AgentRegistry,
     settings: &yi_proto::DaemonSettings,
@@ -123,8 +145,10 @@ pub fn start_with_registry(
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
         .unwrap_or(false);
+    let effective_defaults = crate::tools::effective_env_defaults();
     let tmux = spec.tmux.as_ref().and_then(|n| crate::tmux::program().map(|t| (t, n.clone())));
     let mut cmd = if let Some((t, name)) = &tmux {
+        let tmux_env = build_tmux_env(&effective_defaults, &spec.env, &spec.env_unset);
         let (p, a) = crate::tmux::wrap_env(
             t,
             name,
@@ -133,7 +157,7 @@ pub fn start_with_registry(
             &args,
             spec.cols.max(20),
             spec.rows.max(5),
-            &spec.env,
+            &tmux_env,
             &spec.env_unset,
         );
         let mut c = CommandBuilder::new(p);
@@ -151,6 +175,9 @@ pub fn start_with_registry(
         for a in &args {
             cmd.arg(a);
         }
+    }
+    for (k, v) in &effective_defaults {
+        cmd.env(k, v);
     }
     cmd.cwd(&spec.cwd);
     cmd.env("TERM", "xterm-256color");
@@ -378,6 +405,27 @@ mod tests {
         assert_eq!(strip_first_dsr(b"\x1b[6n"), Some(vec![]));
         assert_eq!(strip_first_dsr(b"a\x1b[6nb\x1b[6n").as_deref(), Some(&b"ab\x1b[6n"[..]));
         assert_eq!(strip_first_dsr(b"plain"), None);
+    }
+
+    #[test]
+    fn tmux_env_merges_effective_defaults_below_spec_overrides_and_unsets() {
+        let defaults = vec![
+            (std::ffi::OsString::from("PATH"), std::ffi::OsString::from("/opt/nvm/bin:/usr/bin")),
+            (std::ffi::OsString::from("KEEP_ME"), std::ffi::OsString::from("from-login")),
+            (std::ffi::OsString::from("DROP_ME"), std::ffi::OsString::from("host-secret")),
+            (std::ffi::OsString::from("OVERRIDE_ME"), std::ffi::OsString::from("default-val")),
+        ];
+        let mut spec_env = std::collections::BTreeMap::new();
+        spec_env.insert("OVERRIDE_ME".into(), "account-val".into());
+        spec_env.insert("EXTRA".into(), "1".into());
+        let env_unset = vec!["DROP_ME".into()];
+
+        let merged = super::build_tmux_env(&defaults, &spec_env, &env_unset);
+        assert_eq!(merged.get("PATH").map(String::as_str), Some("/opt/nvm/bin:/usr/bin"));
+        assert_eq!(merged.get("KEEP_ME").map(String::as_str), Some("from-login"));
+        assert!(!merged.contains_key("DROP_ME"), "env_unset must suppress hydrated defaults");
+        assert_eq!(merged.get("OVERRIDE_ME").map(String::as_str), Some("account-val"));
+        assert_eq!(merged.get("EXTRA").map(String::as_str), Some("1"));
     }
 
     #[test]

@@ -272,6 +272,7 @@ pub fn std_command(program: &Path, args: &[String]) -> std::process::Command {
     } else {
         std::process::Command::new(program)
     };
+    crate::tools::apply_effective_env(&mut c);
     c.args(args);
     c
 }

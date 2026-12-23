@@ -81,6 +81,26 @@ function excalidrawCoreAssets(): Plugin {
   };
 }
 
+// Core CodeMirror/Lezer runtime and its leaf dependencies; language grammars in
+// `@codemirror/lang-*` and `@codemirror/legacy-modes/*` stay lazily split by `@codemirror/language-data`.
+const CODEMIRROR_CORE_RE =
+  /\/node_modules\/(?:@codemirror\/(?:autocomplete|commands|language|language-data|merge|search|state|streamparser|view)\/|@lezer\/(?:common|highlight|lr)\/|(?:style-mod|crelt|w3c-keyname|@marijn\/find-cluster-break)\/)/;
+
+// Tiptap/ProseMirror runtime and its leaf dependencies (w3c-keyname lives in vendor-codemirror,
+// giving a strictly acyclic vendor-tiptap -> vendor-codemirror edge; react/react-dom stay in index).
+const TIPTAP_VENDOR_RE =
+  /\/node_modules\/(?:@tiptap\/|prosemirror[^/]*\/|(?:orderedmap|rope-sequence|fast-equals|linkifyjs|use-sync-external-store)\/)/;
+
+// Pure node_modules vendor chunking (never groups app source modules to avoid circular Rollup chunks).
+function vendorManualChunks(id: string): string | undefined {
+  const norm = id.replace(/\\/g, '/');
+  if (!norm.includes('/node_modules/')) return undefined;
+  if (CODEMIRROR_CORE_RE.test(norm)) return 'vendor-codemirror';
+  if (TIPTAP_VENDOR_RE.test(norm)) return 'vendor-tiptap';
+  if (norm.includes('/node_modules/@xterm/')) return 'vendor-xterm';
+  return undefined;
+}
+
 // Fixed port during Tauri development; TAURI_DEV_HOST is for debugging on a real phone
 const host = process.env.TAURI_DEV_HOST;
 
@@ -97,5 +117,10 @@ export default defineConfig({
   build: {
     target: 'es2021',
     chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks: vendorManualChunks,
+      },
+    },
   },
 });

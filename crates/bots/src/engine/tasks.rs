@@ -161,24 +161,34 @@ pub(super) fn parse_task_ids_param(a: &Value, key: &str) -> Result<Option<Vec<St
         return Ok(None);
     }
     let Some(arr) = val.as_array() else {
-        return Err(AppError::invalid_params(format!(
-            "Parameter `{key}` must be an array of task IDs"
-        ))
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "bots.taskIdsMustBeArray",
+            format!("Parameter `{key}` must be an array of task IDs"),
+        )
+        .param("param", key)
         .into());
     };
     if arr.len() > MAX_CLEANUP_BATCH {
-        return Err(AppError::invalid_params(format!(
-            "Parameter `{key}` accepts at most {MAX_CLEANUP_BATCH} task IDs"
-        ))
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "bots.taskIdsTooMany",
+            format!("Parameter `{key}` accepts at most {MAX_CLEANUP_BATCH} task IDs"),
+        )
+        .param("param", key)
+        .param("max", MAX_CLEANUP_BATCH as u64)
         .into());
     }
     let mut out = Vec::with_capacity(arr.len());
     let mut seen = HashSet::with_capacity(arr.len());
     for item in arr {
         let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(AppError::invalid_params(format!(
-                "Every element of `{key}` must be a non-empty string"
-            ))
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.taskIdElementInvalid",
+                format!("Every element of `{key}` must be a non-empty string"),
+            )
+            .param("param", key)
             .into());
         };
         if seen.insert(s.to_string()) {

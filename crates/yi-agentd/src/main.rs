@@ -253,7 +253,10 @@ fn serve(foreground: bool) -> Result<()> {
     }
     paths::ensure_base()?;
     log::init(foreground);
-    tools::fix_path();
+    // Apply cached login-shell PATH (Unix) or registry PATH (Windows) synchronously while single-threaded
+    // so process env mutation stays sound and pre-IPC bind remains sub-millisecond.
+    let path_needs_bg_refresh = tools::init_path_fast();
+    tools::mark_multithreaded();
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(4, 8))
         .unwrap_or(4);
@@ -272,6 +275,9 @@ fn serve(foreground: bool) -> Result<()> {
                 return Err(e);
             }
         };
+        if path_needs_bg_refresh {
+            tools::start_fix_path_background();
+        }
         let store = store::Store::open(&paths::db_path())?;
         let hub = hub::Hub::new(store, settings::load());
         hub.migrate_legacy_persistent_profile();
@@ -310,7 +316,12 @@ fn serve(foreground: bool) -> Result<()> {
             }
         };
         tokio::spawn(relay::run(hub.clone()));
-        hub.reattach_terminals();
+        {
+            let hub_reattach = hub.clone();
+            tokio::task::spawn_blocking(move || {
+                hub_reattach.reattach_terminals();
+            });
+        }
         hub.arm_pending_resumes();
         scheduler::SessionScheduler::start(hub.clone());
         if hub.store.needs_kind_backfill() || hub.store.needs_user_search_backfill() {
