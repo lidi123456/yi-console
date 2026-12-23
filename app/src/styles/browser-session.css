@@ -1263,6 +1263,11 @@
   color: var(--text-3);
 }
 
+.bs-dl-pop-empty .pre-line {
+  white-space: pre-line;
+  line-height: 1.5;
+}
+
 .bs-dl-pop-row {
   display: flex;
   align-items: center;

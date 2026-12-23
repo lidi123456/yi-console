@@ -1,5 +1,8 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   CHROME_ZOOM_LEVELS,
   clampZoom,
@@ -163,6 +166,19 @@ describe('browserZoom helpers', () => {
         margin: 8,
       }),
       { left: 628, top: 72 },
+    );
+  });
+
+  test('BrowserDownloadsControl stays rendered when downloads list is empty', () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const src = fs.readFileSync(path.join(here, '../src/components/BrowserChrome.tsx'), 'utf8');
+    const start = src.indexOf('export function BrowserDownloadsControl');
+    assert.notEqual(start, -1, 'BrowserDownloadsControl should exist in BrowserChrome.tsx');
+    const body = src.slice(start);
+    assert.doesNotMatch(
+      body,
+      /if\s*\(\s*downloads\.length\s*===\s*0[^)]*\)\s*return\s+null/,
+      'BrowserDownloadsControl must remain mounted even before any download is triggered',
     );
   });
 });

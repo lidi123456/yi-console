@@ -227,6 +227,10 @@ export function BrowserDownloadsPopover({
       }
     }
     if (!dir) return;
+    if (effectiveEngine === 'cdp') {
+      // Ensure the per-container downloads directory exists before opening on a fresh session.
+      await rpc(hostId, 'fs.mkdir', { path: dir }).catch(() => {});
+    }
     openPath(dir, false);
     onClose();
   };

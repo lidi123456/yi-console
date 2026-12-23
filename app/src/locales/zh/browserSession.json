@@ -120,7 +120,7 @@
   "clearDownloadsList": "清空列表",
   "clearDownloadsConfirmTitle": "清空当前会话下载文件？",
   "clearDownloadsConfirmMsg_other": "将删除该会话在主机下载目录中已完成的 {{count}} 个文件并清空列表。",
-  "noDownloadsYet": "暂无下载记录\n在左侧网页点击下载链接或附件按钮即可查看进度并保存。",
+  "noDownloadsYet": "暂无下载记录\n在网页中点击下载链接或附件按钮即可查看进度并保存。",
   "downloadStatusInProgress": "下载中",
   "downloadStatusCompleted": "已完成",
   "downloadStatusCanceled": "已取消",

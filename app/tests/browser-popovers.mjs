@@ -119,15 +119,61 @@ try {
     const idleCover = await page.evaluate(() => window.__BP_TEST__.computeStageCover());
     assert.deepEqual(idleCover, { full: false, holes: [] });
 
-    // 1. Light theme: click Downloads button -> popover appears with crisp live progress bars
+    // 1. Light theme: Downloads button stays persistently visible even when downloads list is empty
     await page.evaluate(() => {
       window.__BP_TEST__.setTheme('light');
       window.__BP_TEST__.setLang('zh');
+      window.__BP_TEST__.setDownloads([]);
     });
     const dlBtn = page.locator('.bs-dl-btn');
+    await dlBtn.waitFor({ state: 'visible' });
+    await dlBtn.click();
+    await assertUnclippedPopover(page, '.pop.bs-dl-pop', 'Empty Downloads popover');
+    const dlPop = page.locator('.pop.bs-dl-pop');
+    await dlPop.locator('.bs-dl-pop-empty').waitFor({ state: 'visible' });
+    assert.match(await dlPop.innerText(), /暂无下载记录/);
+    await saveShot(page, 'e2e-00-light-downloads-empty.png');
+    await page.keyboard.press('Escape');
+    await dlPop.waitFor({ state: 'hidden' });
+    assert.equal(await dlBtn.isVisible(), true, 'Downloads button must stay visible after closing empty popover');
+
+    // Restore downloads and verify active progress bars
+    await page.evaluate(() => {
+      window.__BP_TEST__.setDownloads([
+        {
+          id: 'ndl-1',
+          name: 'dot-jump-game-v2.zip',
+          url: 'https://gemini.google.com/export/dot-jump-game-v2.zip',
+          state: 'inProgress',
+          path: 'C:\\Users\\demo\\Downloads\\dot-jump-game-v2.zip',
+          receivedBytes: 18_400_000,
+          totalBytes: 50_000_000,
+          updatedAt: Date.now(),
+        },
+        {
+          id: 'ndl-2',
+          name: 'stream-export.bin',
+          url: 'https://gemini.google.com/export/stream-export.bin',
+          state: 'inProgress',
+          path: 'C:\\Users\\demo\\Downloads\\stream-export.bin',
+          receivedBytes: 2_450_000,
+          totalBytes: 0,
+          updatedAt: Date.now() - 1000,
+        },
+        {
+          id: 'ndl-3',
+          name: 'design-spec.pdf',
+          url: 'https://gemini.google.com/export/design-spec.pdf',
+          state: 'completed',
+          path: 'C:\\Users\\demo\\Downloads\\design-spec.pdf',
+          receivedBytes: 1_248_576,
+          totalBytes: 1_248_576,
+          updatedAt: Date.now() - 5000,
+        },
+      ]);
+    });
     await dlBtn.click();
     const dlPopInfo = await assertUnclippedPopover(page, '.pop.bs-dl-pop', 'Downloads popover');
-    const dlPop = page.locator('.pop.bs-dl-pop');
     assert.match(await dlPop.innerText(), /dot-jump-game-v2\.zip/);
     assert.match(await dlPop.innerText(), /37%/);
 

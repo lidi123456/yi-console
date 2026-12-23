@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getT } from '../i18n';
+import { getT, useLang } from '../i18n';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
 import type { BrowserBookmark, BrowserDownload } from '../types';
@@ -168,6 +168,7 @@ export function BrowserDownloadsControl({
   onDelete: (item: BrowserDownload) => Promise<void>;
   onClear: () => Promise<void>;
 }) {
+  useLang();
   const wrapRef = useRef<HTMLDivElement>(null);
 
   const activeDownloads = useMemo(
@@ -187,14 +188,13 @@ export function BrowserDownloadsControl({
     return Math.max(4, Math.min(100, Math.round((received / total) * 100)));
   }, [activeDownloads]);
 
-  if (downloads.length === 0 && !open) return null;
-
   return (
     <div ref={wrapRef} className="bs-dl-wrap">
       <button
         type="button"
         className={`icon-btn bs-dl-btn ${open ? 'active' : ''} ${activeDownloadsCount > 0 ? 'downloading' : ''}`}
         aria-expanded={open}
+        aria-label={t('downloadsDrawerButton')}
         title={t('downloadsDrawerButton')}
         onClick={() => {
           onInteract?.();
