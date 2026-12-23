@@ -519,8 +519,8 @@ describe('FS-14: historical Cleared and Rewound pages never wipe active live str
   });
 
   test('store.ts loadOlder marks history pagination as historical', () => {
-    const storeSrc = fs.readFileSync(path.join(APP_SRC, 'store.ts'), 'utf8');
-    assert.match(storeSrc, /addEvents\(key,\s*r\.events,\s*\{\s*historical:\s*true\s*\}\)/);
+    const streamsSrc = fs.readFileSync(path.join(APP_SRC, 'store/streams.ts'), 'utf8');
+    assert.match(streamsSrc, /addEvents\(key,\s*r\.events,\s*\{\s*historical:\s*true\s*\}\)/);
   });
 });
 
@@ -756,11 +756,14 @@ describe('FS-12 & FS-16: shared syncGen epoch fencing and reset userMessages / b
 
   test('store.ts wires syncGen fencing, disconnect cleanup, session.backlog loaded, and reset userMessages', () => {
     const storeSrc = fs.readFileSync(path.join(APP_SRC, 'store.ts'), 'utf8');
+    const streamsSrc = fs.readFileSync(path.join(APP_SRC, 'store/streams.ts'), 'utf8');
+    const hostsSrc = fs.readFileSync(path.join(APP_SRC, 'store/hosts.ts'), 'utf8');
 
     // Shared syncGen fence declared and cleaned up on eviction
-    assert.match(storeSrc, /const syncGen = createSessionSyncFence\(\);/);
-    assert.match(storeSrc, /syncGen\.delete\(key\);/);
-    assert.match(storeSrc, /syncGen\.deleteHost\(hostId\);/);
+    assert.match(streamsSrc, /const syncGen = createSessionSyncFence\(\);/);
+    assert.match(streamsSrc, /syncGen\.delete\(key\);/);
+    assert.match(hostsSrc, /syncGen\.delete\(key\);/);
+    assert.match(hostsSrc, /syncGen\.deleteHost\(hostId\);/);
 
     // Host disconnect deletes catching entries, bumps syncGen, and clears loading/syncing
     const hostStatusBlock = storeSrc.slice(
@@ -773,9 +776,9 @@ describe('FS-12 & FS-16: shared syncGen epoch fencing and reset userMessages / b
     assert.match(hostStatusBlock, /if \(d\.syncing\)\s*\{\s*d\.syncing = false;/);
 
     // loadSession and catchUp both fence RPC response, catch, and finally on syncGen.isCurrent
-    const loadBlock = storeSrc.slice(
-      storeSrc.indexOf('export async function loadSession('),
-      storeSrc.indexOf('function showSyncRetryToast('),
+    const loadBlock = streamsSrc.slice(
+      streamsSrc.indexOf('export async function loadSession('),
+      streamsSrc.indexOf('function showSyncRetryToast('),
     );
     assert.match(loadBlock, /const myGen = syncGen\.next\(key\);/);
     assert.match(loadBlock, /catching\.delete\(key\);/);
@@ -784,9 +787,9 @@ describe('FS-12 & FS-16: shared syncGen epoch fencing and reset userMessages / b
     assert.match(loadBlock, /if \(!syncGen\.isCurrent\(key,\s*myGen\)\) return;/);
     assert.match(loadBlock, /if \(syncGen\.isCurrent\(key,\s*myGen\)\)\s*\{\s*d\.loading = false;/);
 
-    const catchBlock = storeSrc.slice(
-      storeSrc.indexOf('function catchUp('),
-      storeSrc.indexOf('function catchUpHost('),
+    const catchBlock = streamsSrc.slice(
+      streamsSrc.indexOf('function catchUp('),
+      streamsSrc.indexOf('function catchUpHost('),
     );
     assert.match(catchBlock, /const myGen = syncGen\.next\(key\);/);
     assert.match(catchBlock, /if \(!syncGen\.isCurrent\(key,\s*myGen\)\) return;/);

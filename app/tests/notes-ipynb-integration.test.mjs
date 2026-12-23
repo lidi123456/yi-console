@@ -172,7 +172,11 @@ describe('Phase 3 integration: Notes .ipynb, AI Artifacts, and right-side note: 
     assert.ok(localesIndex.includes('notebook: zhNotebook'));
     assert.ok(localesIndex.includes('notebook: enNotebook'));
 
-    const store = readApp('src/store.ts');
+    const store = [
+      readApp('src/store.ts'),
+      readApp('src/store/state.ts'),
+      readApp('src/store/panelBridge.ts'),
+    ].join('\n');
     assert.ok(store.includes("kind: 'notes'; vaultId?: string; path?: string; src?: string; anchor?: string"));
     assert.ok(store.includes('noteAnchor?: string'));
 
@@ -190,7 +194,10 @@ describe('Phase 3 integration: Notes .ipynb, AI Artifacts, and right-side note: 
     assert.ok(tabBar.includes('isNoteTab(t)'));
     assert.ok(tabBar.includes('wp-ftab-note'));
 
-    const chatView = readApp('src/components/ChatView.tsx');
+    const chatView = [
+      readApp('src/components/ChatView.tsx'),
+      readApp('src/components/chat/activity.tsx'),
+    ].join('\n');
     assert.ok(chatView.includes('extractNoteArtifactMeta'));
     assert.ok(chatView.includes('ChatArtifactCard'));
 
@@ -244,7 +251,10 @@ describe('Phase 3 integration: Notes .ipynb, AI Artifacts, and right-side note: 
     assert.ok(noteTabPane.includes('onOpenWikilink={(target) => void handleOpenWikilink(target)}'), 'NoteTabPane must wire wikilinks on NotebookView');
     assert.ok(noteTabPane.includes('onOpenNoteLink={handleNotebookOpenNoteLink}'), 'NoteTabPane must wire right-panel note links on NotebookView');
 
-    const chatView = readApp('src/components/ChatView.tsx');
+    const chatView = [
+      readApp('src/components/ChatView.tsx'),
+      readApp('src/components/chat/activity.tsx'),
+    ].join('\n');
     assert.ok(chatView.includes('if (!tool.result || isToolFailed(tool)) continue;'), 'collectArtifactCards must skip in-flight or failed tools');
     assert.ok(chatView.includes('if (e.target !== e.currentTarget) return;'), 'ChatArtifactCard onKeyDown must not hijack nested button Enter/Space');
     assert.ok(chatView.includes('formatArtifactCardBadge'), 'ChatArtifactCard must format snake_case/kebab-case badges');
@@ -291,7 +301,11 @@ describe('Phase 3 integration: Notes .ipynb, AI Artifacts, and right-side note: 
     const tab = noteTabPath(meta.vaultId, meta.path);
     assert.equal(noteTabLabel(tab), 'Interactive Revenue Dashboard');
 
-    const chatView = readApp('src/components/ChatView.tsx');
+    const chatView = [
+      readApp('src/components/ChatView.tsx'),
+      readApp('src/components/chat/activity.tsx'),
+      readApp('src/components/chat/toolMeta.ts'),
+    ].join('\n');
     assert.ok(chatView.includes("'create_html'"), 'ChatView editOps must include create_html');
     assert.ok(chatView.includes("const isHtml = meta.docKind === 'html'"), 'ChatArtifactCard must render HTML badge/icon');
 
