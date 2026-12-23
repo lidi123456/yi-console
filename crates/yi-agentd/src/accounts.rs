@@ -705,6 +705,112 @@ impl AccountManager {
             .and_then(|s| serde_json::from_str(&s).ok())
     }
 
+    /// Refresh stored identity from a live probe (for example an account/quota RPC).
+    ///
+    /// For OAuth accounts, live non-empty `email`/`plan` values overwrite stale stored values
+    /// (preventing encrypted-credential re-logins from getting stuck on an old account), keep
+    /// `account_key` aligned when absent, derived from the previous email, or when the email
+    /// switched to another user, clear stale `plan` when the email switched without reporting a
+    /// new plan, and rename `label` only when it was a placeholder or auto-derived from the
+    /// previous email. For non-OAuth accounts, only missing fields are filled.
+    ///
+    /// Returns `true` when persisted account metadata changed.
+    pub fn refresh_probed_identity(
+        &self,
+        agent: &AgentId,
+        account_id: &str,
+        email: Option<&str>,
+        plan: Option<&str>,
+    ) -> bool {
+        let email = email.map(str::trim).filter(|s| !s.is_empty());
+        let plan = plan.map(str::trim).filter(|s| !s.is_empty());
+        if email.is_none() && plan.is_none() {
+            return false;
+        }
+        let mut g = self.data.lock().unwrap();
+        let Some(td) = g.bucket_mut(agent.as_str()) else {
+            return false;
+        };
+        let others: Vec<String> = td
+            .accounts
+            .iter()
+            .filter(|a| a.id != account_id)
+            .map(|a| a.label.clone())
+            .collect();
+        let Some(acc) = td.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return false;
+        };
+        let mut changed = false;
+        if acc.auth_kind == AccountAuthKind::Oauth {
+            let prev_email = acc.identity.email.clone();
+            let email_switched = email
+                .zip(prev_email.as_deref())
+                .is_some_and(|(new_e, old_e)| !new_e.eq_ignore_ascii_case(old_e));
+            if let Some(e) = email {
+                if acc.identity.email.as_deref() != Some(e) {
+                    acc.identity.email = Some(e.to_string());
+                    changed = true;
+                }
+                let should_update_key = email_switched
+                    || acc.identity.account_key.is_none()
+                    || prev_email.as_deref().is_some_and(|old_e| {
+                        acc.identity
+                            .account_key
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case(old_e))
+                    });
+                if should_update_key && acc.identity.account_key.as_deref() != Some(e) {
+                    acc.identity.account_key = Some(e.to_string());
+                    changed = true;
+                }
+                let label_is_auto = is_placeholder_oauth_label(
+                    &acc.label,
+                    agent.as_str(),
+                    acc.identity.workspace.as_deref(),
+                ) || prev_email
+                    .as_deref()
+                    .is_some_and(|old_e| is_auto_email_label(&acc.label, old_e));
+                if label_is_auto && !is_auto_email_label(&acc.label, e) {
+                    let names: Vec<&str> = others.iter().map(String::as_str).collect();
+                    let next_label = unique_label(e.to_string(), &names);
+                    if acc.label != next_label {
+                        acc.label = next_label;
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(p) = plan {
+                if acc.identity.plan.as_deref() != Some(p) {
+                    acc.identity.plan = Some(p.to_string());
+                    changed = true;
+                }
+            } else if email_switched && acc.identity.plan.is_some() {
+                acc.identity.plan = None;
+                changed = true;
+            }
+        } else {
+            if acc.identity.email.is_none() {
+                if let Some(e) = email {
+                    acc.identity.email = Some(e.to_string());
+                    if acc.identity.account_key.is_none() {
+                        acc.identity.account_key = Some(e.to_string());
+                    }
+                    changed = true;
+                }
+            }
+            if acc.identity.plan.is_none() {
+                if let Some(p) = plan {
+                    acc.identity.plan = Some(p.to_string());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.save_file(&g);
+        }
+        changed
+    }
+
     pub fn update_identity_if_missing(
         &self,
         agent: &AgentId,
@@ -1229,8 +1335,15 @@ impl AccountManager {
                             .clone()
                             .unwrap_or_else(|| format!("{} {}", agent.as_str(), tid));
                     }
+                    let was_oauth = existing.auth_kind == AccountAuthKind::Oauth;
                     existing.auth_kind = AccountAuthKind::Oauth;
-                    existing.identity = ident.clone();
+                    let ident_has_any = ident.email.is_some()
+                        || ident.account_key.is_some()
+                        || ident.plan.is_some()
+                        || ident.workspace.is_some();
+                    if ident_has_any || !was_oauth {
+                        existing.identity = ident.clone();
+                    }
                     existing.api_config = None;
                     existing.updated_at = now;
                     existing.clone()
@@ -1273,6 +1386,7 @@ impl AccountManager {
             (stored, active_id)
         };
         self.set_runtime_state(agent, &id, AccountState::Ready, None);
+        crate::probe::clear_account_cache(agent, &id);
         Ok(self.build_view(&stored, active_id.as_deref(), 0, None))
     }
 
@@ -2199,6 +2313,18 @@ pub fn find_matching_account(
         .map(|a| a.id.clone())
 }
 
+fn is_auto_email_label(label: &str, email: &str) -> bool {
+    if label.eq_ignore_ascii_case(email) {
+        return true;
+    }
+    let Some((head, tail)) = label.rsplit_once(" #") else {
+        return false;
+    };
+    head.eq_ignore_ascii_case(email)
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_placeholder_oauth_label(label: &str, agent_id: &str, workspace: Option<&str>) -> bool {
     let generic = format!("{agent_id} OAuth");
     let is = |base: &str| {
@@ -2804,5 +2930,161 @@ mod tests {
             }
         });
         assert!(mgr.import_bundle(bad_keyring_bundle).is_err());
+    }
+
+    #[test]
+    fn save_oauth_from_dir_preserves_existing_oauth_identity_when_relogin_is_encrypted() {
+        let (_t, base, home) = temp_dirs();
+        let mgr = test_manager(base, home);
+        let trae = AgentId::builtin("trae");
+
+        let dir = mgr.profile_home(&trae, "acc_relogin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let initial = mgr
+            .save_oauth_from_dir(&trae, Some("acc_relogin"), None, Some(&dir), None, true)
+            .unwrap();
+        assert_eq!(initial.label, "trae OAuth");
+
+        // Simulate `agents.quota` backfilling email & plan from `traecli app-server` `account/read`.
+        mgr.update_identity_if_missing(&trae, &initial.id, Some("alice@example.com"), Some("personal"));
+        let after_probe = mgr.get_stored(&trae, &initial.id).unwrap();
+        assert_eq!(after_probe.label, "alice@example.com");
+        assert_eq!(after_probe.identity.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(after_probe.identity.plan.as_deref(), Some("personal"));
+
+        // Seed a fresh cached quota entry + disk snapshot to verify relogin invalidates it
+        // immediately (before any login completion event can fire) and that subsequent
+        // `cached_quota` reads do not re-mark the old snapshot fresh under `QUOTA_TTL_MS`.
+        let cached_now = crate::util::now_ms();
+        crate::probe::store_quota_cache(
+            mgr.base_dir(),
+            &trae,
+            Some(&initial.id),
+            &serde_json::json!({
+                "account": { "email": "alice@example.com", "plan": "personal" },
+                "fetchedAt": cached_now,
+            }),
+            cached_now,
+        );
+        assert!(crate::probe::has_fresh_cached_quota(&trae, &initial.id));
+
+        // Relogin writes encrypted `secrets/traecli_auth.age` (no plaintext `auth.json`):
+        // `parse_profile_dir_identity` returns default, so existing OAuth identity must be preserved.
+        let relogged = mgr
+            .save_oauth_from_dir(&trae, Some(&initial.id), None, Some(&dir), None, false)
+            .unwrap();
+        assert_eq!(relogged.identity.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(relogged.identity.plan.as_deref(), Some("personal"));
+        assert!(!crate::probe::has_fresh_cached_quota(&trae, &initial.id));
+        let disk_view = crate::probe::cached_quota(&trae, &initial.id, mgr.base_dir())
+            .expect("disk quota snapshot remains readable for UI");
+        assert_eq!(disk_view["account"]["email"], "alice@example.com");
+        assert!(!crate::probe::has_fresh_cached_quota(&trae, &initial.id));
+        crate::probe::clear_account_cache(&trae, &initial.id);
+
+        // If plaintext `auth.json` is written on relogin, the fresher identity replaces the old one.
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"trae":{"user_email":"bob@example.com","login_method":"trae_tob_browser"}}"#,
+        )
+        .unwrap();
+        let relogged_plain = mgr
+            .save_oauth_from_dir(&trae, Some(&initial.id), None, Some(&dir), None, false)
+            .unwrap();
+        assert_eq!(relogged_plain.identity.email.as_deref(), Some("bob@example.com"));
+        assert_eq!(relogged_plain.identity.plan.as_deref(), Some("enterprise"));
+    }
+
+    #[test]
+    fn refresh_probed_identity_updates_relogged_oauth_and_respects_custom_label_and_api_key() {
+        let (_t, base, home) = temp_dirs();
+        let mgr = test_manager(base, home);
+        let trae = AgentId::builtin("trae");
+
+        let dir = mgr.profile_home(&trae, "acc_switch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let initial = mgr
+            .save_oauth_from_dir(&trae, Some("acc_switch"), None, Some(&dir), None, true)
+            .unwrap();
+        assert_eq!(initial.label, "trae OAuth");
+
+        // 1. First live probe fills email/plan/key and replaces placeholder label.
+        assert!(mgr.refresh_probed_identity(
+            &trae,
+            &initial.id,
+            Some("alice@example.com"),
+            Some("personal"),
+        ));
+        let a1 = mgr.get_stored(&trae, &initial.id).unwrap();
+        assert_eq!(a1.label, "alice@example.com");
+        assert_eq!(a1.identity.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(a1.identity.account_key.as_deref(), Some("alice@example.com"));
+        assert_eq!(a1.identity.plan.as_deref(), Some("personal"));
+
+        // Re-running with identical values is a no-op (returns false).
+        assert!(!mgr.refresh_probed_identity(
+            &trae,
+            &initial.id,
+            Some("alice@example.com"),
+            Some("personal"),
+        ));
+
+        // 2. Relogin switches to another account with a new plan -> updates email, key, plan, and auto-label.
+        assert!(mgr.refresh_probed_identity(
+            &trae,
+            &initial.id,
+            Some("bob@example.com"),
+            Some("enterprise"),
+        ));
+        let a2 = mgr.get_stored(&trae, &initial.id).unwrap();
+        assert_eq!(a2.label, "bob@example.com");
+        assert_eq!(a2.identity.email.as_deref(), Some("bob@example.com"));
+        assert_eq!(a2.identity.account_key.as_deref(), Some("bob@example.com"));
+        assert_eq!(a2.identity.plan.as_deref(), Some("enterprise"));
+
+        // 3. Relogin switches to a third account whose probe returns no plan -> stale plan is cleared.
+        assert!(mgr.refresh_probed_identity(&trae, &initial.id, Some("carol@example.com"), None));
+        let a3 = mgr.get_stored(&trae, &initial.id).unwrap();
+        assert_eq!(a3.label, "carol@example.com");
+        assert_eq!(a3.identity.email.as_deref(), Some("carol@example.com"));
+        assert_eq!(a3.identity.account_key.as_deref(), Some("carol@example.com"));
+        assert_eq!(a3.identity.plan, None);
+
+        // 4. Custom user label is preserved even when email switches.
+        let mut rename_req = SaveAccountRequest::for_agent(trae.clone());
+        rename_req.id = Some(initial.id.clone());
+        rename_req.label = Some("My Work TRAE".into());
+        mgr.save(rename_req).unwrap();
+        assert!(mgr.refresh_probed_identity(
+            &trae,
+            &initial.id,
+            Some("dave@example.com"),
+            Some("personal"),
+        ));
+        let a4 = mgr.get_stored(&trae, &initial.id).unwrap();
+        assert_eq!(a4.label, "My Work TRAE");
+        assert_eq!(a4.identity.email.as_deref(), Some("dave@example.com"));
+        assert_eq!(a4.identity.plan.as_deref(), Some("personal"));
+
+        // 5. API Key account does not overwrite existing provider plan on live probe.
+        let mut pat_req = SaveAccountRequest::for_agent(trae.clone());
+        pat_req.auth_kind = Some(AccountAuthKind::ApiKey);
+        pat_req.label = Some("Corp PAT".into());
+        pat_req.api_config = Some(ApiKeyConfig {
+            api_key: "trae_pat_123".into(),
+            provider_name: "corp-provider".into(),
+            ..Default::default()
+        });
+        let pat = mgr.save(pat_req).unwrap();
+        assert!(mgr.refresh_probed_identity(
+            &trae,
+            &pat.id,
+            Some("pat-user@example.com"),
+            Some("personal"),
+        ));
+        let pat_after = mgr.get_stored(&trae, &pat.id).unwrap();
+        assert_eq!(pat_after.label, "Corp PAT");
+        assert_eq!(pat_after.identity.email.as_deref(), Some("pat-user@example.com"));
+        assert_eq!(pat_after.identity.plan.as_deref(), Some("corp-provider"));
     }
 }

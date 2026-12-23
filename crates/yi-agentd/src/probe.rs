@@ -865,13 +865,22 @@ pub fn cached_quota(agent: &AgentId, account_id: &str, base_dir: &Path) -> Optio
     }
     let raw = std::fs::read_to_string(quota_file_path(base_dir, agent, account_id)).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
-    let at = v["fetchedAt"].as_i64().unwrap_or(0);
-    QUOTA_CACHE
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(key, (at, v.clone()));
-    Some(v)
+    // Hydrate with timestamp 0 so display callers avoid repeated disk reads without
+    // letting a persisted snapshot satisfy the in-memory TTL after `clear_account_cache`.
+    let mut guard = QUOTA_CACHE.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    let (_, cached) = map.entry(key).or_insert_with(|| (0, v));
+    Some(cached.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn has_fresh_cached_quota(agent: &AgentId, account_id: &str) -> bool {
+    let key = quota_cache_key(agent, Some(account_id));
+    let cache = QUOTA_CACHE.lock().unwrap();
+    cache
+        .as_ref()
+        .and_then(|m| m.get(&key))
+        .is_some_and(|(at, _)| *at > 0 && now_ms() - *at < QUOTA_TTL_MS)
 }
 
 pub fn clear_account_cache(agent: &AgentId, account_id: &str) {
@@ -917,12 +926,29 @@ pub(crate) fn enrich_quota(mut v: Value, agent: &AgentId, penv: &ProbeEnv, at: i
     if v["account"].is_null() {
         v["account"] = json!({});
     }
-    if v["account"]["email"].is_null() {
+    let live_email = v["account"]["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prev_email = penv
+        .identity
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let email_changed = live_email
+        .zip(prev_email)
+        .is_some_and(|(live, prev)| !live.eq_ignore_ascii_case(prev));
+    if live_email.is_none() {
         if let Some(e) = &penv.identity.email {
             v["account"]["email"] = json!(e);
         }
     }
-    if v["account"]["plan"].is_null() {
+    let live_plan = v["account"]["plan"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if live_plan.is_none() && !email_changed {
         if let Some(p) = &penv.identity.plan {
             v["account"]["plan"] = json!(p);
         }
@@ -1069,7 +1095,7 @@ pub async fn quota_for_agent(
     if !refresh {
         let cache = QUOTA_CACHE.lock().unwrap();
         if let Some((at, v)) = cache.as_ref().and_then(|m| m.get(&key)) {
-            if now_ms() - at < QUOTA_TTL_MS {
+            if *at > 0 && now_ms() - *at < QUOTA_TTL_MS {
                 return Ok(v.clone());
             }
         }
@@ -1116,7 +1142,7 @@ pub async fn quota_for_agent(
             if !refresh {
                 let cache = QUOTA_CACHE.lock().unwrap();
                 if let Some((at, v)) = cache.as_ref().and_then(|m| m.get(&key)) {
-                    if now_ms() - at < QUOTA_TTL_MS {
+                    if *at > 0 && now_ms() - *at < QUOTA_TTL_MS {
                         return Ok(v.clone());
                     }
                 }
@@ -1158,8 +1184,36 @@ pub async fn quota_for_agent(
                 .param("tool", agent.id().as_str())
                 .param("agent", agent.id().as_str())
             })?;
+            let probed_email = raw_v["account"]["email"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let probed_plan = raw_v["account"]["plan"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let now = now_ms();
-            let v = enrich_quota(raw_v, agent.id(), &penv, now);
+            let mut v = enrich_quota(raw_v, agent.id(), &penv, now);
+            let mut identity_changed = false;
+            if let Some(aid) = &effective_id {
+                if v["error"].is_null() {
+                    hub.accounts
+                        .set_runtime_state(agent.id(), aid, AccountState::Ready, None);
+                    identity_changed = hub.accounts.refresh_probed_identity(
+                        agent.id(),
+                        aid,
+                        probed_email.as_deref(),
+                        probed_plan.as_deref(),
+                    );
+                    if identity_changed {
+                        if let Some(updated) = hub.accounts.get_stored(agent.id(), aid) {
+                            v["accountLabel"] = json!(updated.label);
+                        }
+                    }
+                }
+            }
             store_quota_cache(
                 hub.accounts.base_dir(),
                 agent.id(),
@@ -1167,17 +1221,8 @@ pub async fn quota_for_agent(
                 &v,
                 now,
             );
-            if let Some(aid) = &effective_id {
-                if v["error"].is_null() {
-                    hub.accounts
-                        .set_runtime_state(agent.id(), aid, AccountState::Ready, None);
-                    hub.accounts.update_identity_if_missing(
-                        agent.id(),
-                        aid,
-                        v["account"]["email"].as_str(),
-                        v["account"]["plan"].as_str(),
-                    );
-                }
+            if identity_changed {
+                hub.publish_accounts_updated(agent.id(), None);
             }
             Ok(v)
         })
@@ -1836,5 +1881,69 @@ mod tests {
             .as_deref(),
             Some("Detailed cause")
         );
+    }
+
+    #[test]
+    fn enrich_quota_does_not_backfill_stale_plan_when_live_email_switched() {
+        let agent = AgentId::builtin("codex");
+        let mut penv = ProbeEnv::default();
+        penv.identity.email = Some("alice@example.com".into());
+        penv.identity.plan = Some("enterprise".into());
+
+        // Same account without plan in response -> fills cached plan as before.
+        let same = enrich_quota(
+            json!({"account": {"email": "alice@example.com", "plan": null}, "windows": []}),
+            &agent,
+            &penv,
+            1000,
+        );
+        assert_eq!(same["account"]["email"], "alice@example.com");
+        assert_eq!(same["account"]["plan"], "enterprise");
+
+        // Switched to a different account without plan -> must NOT pollute with Alice's old plan.
+        let switched = enrich_quota(
+            json!({"account": {"email": "bob@example.com", "plan": null}, "windows": []}),
+            &agent,
+            &penv,
+            1000,
+        );
+        assert_eq!(switched["account"]["email"], "bob@example.com");
+        assert!(switched["account"]["plan"].is_null());
+    }
+
+    #[test]
+    fn cached_quota_hydrates_disk_snapshot_as_expired_for_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = AgentId::builtin("test-cache-ttl");
+        let aid = "acc_disk_rehydrate";
+        let now = now_ms();
+        let snapshot = json!({
+            "account": { "email": "old@example.com", "plan": "personal" },
+            "windows": [],
+            "fetchedAt": now,
+        });
+
+        store_quota_cache(tmp.path(), &agent, Some(aid), &snapshot, now);
+        assert!(has_fresh_cached_quota(&agent, aid));
+
+        // Simulate relogin invalidating the in-memory quota cache while disk quota.json remains.
+        clear_account_cache(&agent, aid);
+        assert!(!has_fresh_cached_quota(&agent, aid));
+
+        // Simulate `accounts.list` calling `cached_quota`: returns the persisted snapshot for UI
+        // display and caches it in memory, but with timestamp 0 so `quota_for_agent(..., false)`
+        // will still run a live probe instead of serving stale data for QUOTA_TTL_MS.
+        let hydrated = cached_quota(&agent, aid, tmp.path()).expect("disk snapshot returned");
+        assert_eq!(hydrated["account"]["email"], "old@example.com");
+        assert_eq!(hydrated["fetchedAt"], now);
+        assert!(!has_fresh_cached_quota(&agent, aid));
+
+        // Removing the disk file proves subsequent `cached_quota` hits the in-memory cache.
+        std::fs::remove_file(quota_file_path(tmp.path(), &agent, aid)).unwrap();
+        let from_mem = cached_quota(&agent, aid, tmp.path()).expect("in-memory snapshot returned");
+        assert_eq!(from_mem["account"]["email"], "old@example.com");
+        assert!(!has_fresh_cached_quota(&agent, aid));
+
+        clear_account_cache(&agent, aid);
     }
 }

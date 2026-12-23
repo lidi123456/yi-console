@@ -693,6 +693,9 @@ impl LoginManager {
             Ok(()) => match self.finalize_success(&job, label.as_deref()) {
                 Ok((view, host_switched)) => {
                     let acc_id = view.id.clone();
+                    // Invalidate any stale quota cache before emitting the login completion event
+                    // so listeners calling `agents.quotas(refresh: false)` always run a live probe.
+                    crate::probe::clear_account_cache(&job.agent, &acc_id);
                     let updated = {
                         let mut st = job.state.lock().unwrap();
                         st.running = false;

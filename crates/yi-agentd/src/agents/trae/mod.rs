@@ -648,6 +648,51 @@ mod tests {
         let pat_files = pat_bundle["snapshot"]["profileFiles"].as_object().unwrap();
         assert!(pat_files.contains_key("traecli.toml"));
         assert!(!pat_files.contains_key(".yi-pat-fingerprint"));
+
+        // 4. Encrypted `secrets/traecli_auth.age` and legacy `cli/secrets/traecli_auth.age` export/import.
+        let mut fake_age = b"age-encryption.org/v1\n-> scrypt oV9NiMhocIFrb+F0UuSlzQ 18\nyFgNXdFakeRecipientBodyBytes123456789012345\n--- FakeHeaderMacBase64Value1234567890123456789\n".to_vec();
+        fake_age.extend(std::iter::repeat_n(0x42u8, 1275));
+        let mut empty_age = b"age-encryption.org/v1\n-> scrypt oV9NiMhocIFrb+F0UuSlzQ 18\nyFgNXdFakeRecipientBodyBytes123456789012345\n--- FakeHeaderMacBase64Value1234567890123456789\n".to_vec();
+        empty_age.extend(std::iter::repeat_n(0x00u8, 58));
+
+        let age_dir = tmp.path().join("age-only");
+        std::fs::create_dir_all(age_dir.join("secrets")).unwrap();
+        std::fs::write(age_dir.join("secrets").join("traecli_auth.age"), &fake_age).unwrap();
+        std::fs::write(age_dir.join("traecli.toml"), "cli_auth_credentials_store = \"file\"\n").unwrap();
+        assert_eq!(
+            AgentAccountDriver::discover_exportable_profile_files(&driver, &age_dir, AccountAuthKind::Oauth),
+            vec!["secrets/traecli_auth.age".to_string(), "traecli.toml".to_string()]
+        );
+
+        // Logged-out empty 58-byte payload age file is NOT exported.
+        std::fs::write(age_dir.join("secrets").join("traecli_auth.age"), &empty_age).unwrap();
+        assert_eq!(
+            AgentAccountDriver::discover_exportable_profile_files(&driver, &age_dir, AccountAuthKind::Oauth),
+            vec!["traecli.toml".to_string()]
+        );
+
+        // Legacy `cli/secrets/traecli_auth.age` bundle round-trips and normalizes to `secrets/traecli_auth.age`.
+        let _ = std::fs::remove_file(host_cli.join("auth.json"));
+        std::fs::create_dir_all(host_cli.join("secrets")).unwrap();
+        std::fs::write(host_cli.join("secrets").join("traecli_auth.age"), &fake_age).unwrap();
+        let cap_age = mgr.capture_with_source(&agent_id, Some("Encrypted TRAE"), Some("oauth")).unwrap();
+        let cap_age_home = mgr.profile_home(&agent_id, &cap_age.id);
+        std::fs::create_dir_all(cap_age_home.join("cli").join("secrets")).unwrap();
+        std::fs::rename(
+            cap_age_home.join("secrets").join("traecli_auth.age"),
+            cap_age_home.join("cli").join("secrets").join("traecli_auth.age"),
+        )
+        .unwrap();
+
+        let age_bundle = mgr.export_bundle(&agent_id, &cap_age.id).unwrap();
+        let age_exported = age_bundle["snapshot"]["profileFiles"].as_object().unwrap();
+        assert!(age_exported.contains_key("cli/secrets/traecli_auth.age"));
+        assert!(!age_exported.contains_key("secrets/traecli_auth.age"));
+
+        let age_imported = mgr.import_bundle(age_bundle).unwrap();
+        let age_imp_home = mgr.profile_home(&agent_id, &age_imported.id);
+        assert!(age_imp_home.join("secrets").join("traecli_auth.age").is_file());
+        assert!(!age_imp_home.join("cli").join("secrets").join("traecli_auth.age").exists());
     }
 
     #[test]

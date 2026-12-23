@@ -18,6 +18,19 @@ use yi_proto::{
 };
 
 const PAT_FINGERPRINT_FILE: &str = ".yi-pat-fingerprint";
+const SECRETS_DIR: &str = "secrets";
+const AGE_AUTH_FILE: &str = "traecli_auth.age";
+const AGE_HEADER_PREFIX: &[u8] = b"age-encryption.org/v1\n";
+const AGE_HEADER_PREFIX_CRLF: &[u8] = b"age-encryption.org/v1\r\n";
+/// Minimum age STREAM payload length (bytes after the `--- <mac>\n` header terminator) for a
+/// non-empty encrypted TRAE CLI credential file.
+///
+/// An empty `SecretsFile` (`{"version":1,"secrets":{}}`, 26 bytes, left behind by `traecli logout`)
+/// produces 58 bytes of STREAM payload (16-byte nonce + 26-byte ciphertext + 16-byte Poly1305 tag);
+/// an empty `CODEX_AUTH: "{}"` entry (43 bytes) produces 75 bytes. Any real non-empty credential
+/// object requires at least 85+ bytes of STREAM payload.
+const MIN_NONEMPTY_AGE_PAYLOAD_BYTES: usize = 81;
+const MAX_AGE_AUTH_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Complete set of TRAE credential, endpoint, and storage env vars cleared on isolated launches
 /// and in-app logins so host environment settings cannot leak across accounts.
@@ -64,6 +77,85 @@ pub(crate) fn scrub_trae_secrets(text: &str, env: &BTreeMap<String, String>) -> 
 
 fn is_real_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+/// Resolve a nested regular file under `root`, rejecting symlinks on every intermediate
+/// directory and on the target file itself.
+fn real_nested_file(root: &Path, segments: &[&str]) -> Option<PathBuf> {
+    let (file, dirs) = segments.split_last()?;
+    let mut cur = root.to_path_buf();
+    for dir in dirs {
+        cur.push(dir);
+        if !is_real_dir(&cur) {
+            return None;
+        }
+    }
+    cur.push(file);
+    is_real_file(&cur).then_some(cur)
+}
+
+fn restrict_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Validate that `raw` is a syntactically valid age v1 ciphertext whose STREAM payload is large
+/// enough to hold a non-empty `SecretsFile` credential entry (rejecting corrupt files as well as
+/// the 208-byte empty `SecretsFile` left behind by `traecli logout`).
+pub(crate) fn is_nonempty_age_auth_bytes(raw: &[u8]) -> bool {
+    let after_ver = if let Some(rest) = raw.strip_prefix(AGE_HEADER_PREFIX) {
+        rest
+    } else if let Some(rest) = raw.strip_prefix(AGE_HEADER_PREFIX_CRLF) {
+        rest
+    } else {
+        return false;
+    };
+    let mut pos = 0usize;
+    while pos < after_ver.len() {
+        let Some(rel_nl) = after_ver[pos..].iter().position(|&b| b == b'\n') else {
+            return false;
+        };
+        let line = &after_ver[pos..pos + rel_nl];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let next_pos = pos + rel_nl + 1;
+        if line.starts_with(b"--- ") && line.len() > 4 {
+            let payload_len = after_ver.len() - next_pos;
+            return payload_len >= MIN_NONEMPTY_AGE_PAYLOAD_BYTES;
+        }
+        pos = next_pos;
+    }
+    false
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().into()
+}
+
+fn read_nonempty_age_auth_bytes(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_AGE_AUTH_FILE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    is_nonempty_age_auth_bytes(&raw).then_some(raw)
+}
+
+fn has_nonempty_age_auth(path: &Path) -> bool {
+    read_nonempty_age_auth_bytes(path).is_some()
 }
 
 pub(crate) fn driver_capabilities() -> AccountDriverCapabilities {
@@ -139,10 +231,10 @@ pub(crate) fn auth_schema() -> AgentAuthSchema {
     }
 }
 
-/// Report real credential files under `~/.trae/cli/auth.json` (current layout) and
-/// `~/.trae/auth.json` (legacy fallback) with home-relative keys (never non-credential
-/// `traecli.toml`), preventing false `logged_in: true` reports and ensuring host snapshot
-/// restore targets both layouts.
+/// Report real credential files under `~/.trae/cli/{auth.json,secrets/traecli_auth.age}`
+/// (current layout) and `~/.trae/{auth.json,secrets/traecli_auth.age}` (legacy fallback) with
+/// home-relative keys (never non-credential `traecli.toml`), preventing false `logged_in: true`
+/// reports and ensuring host snapshot restore targets all layouts.
 pub(crate) fn host_auth_paths(home_dir: &Path) -> Vec<(String, PathBuf)> {
     vec![
         (
@@ -150,8 +242,23 @@ pub(crate) fn host_auth_paths(home_dir: &Path) -> Vec<(String, PathBuf)> {
             home_dir.join(".trae").join("cli").join("auth.json"),
         ),
         (
+            ".trae/cli/secrets/traecli_auth.age".into(),
+            home_dir
+                .join(".trae")
+                .join("cli")
+                .join(SECRETS_DIR)
+                .join(AGE_AUTH_FILE),
+        ),
+        (
             ".trae/auth.json".into(),
             home_dir.join(".trae").join("auth.json"),
+        ),
+        (
+            ".trae/secrets/traecli_auth.age".into(),
+            home_dir
+                .join(".trae")
+                .join(SECRETS_DIR)
+                .join(AGE_AUTH_FILE),
         ),
     ]
 }
@@ -248,15 +355,19 @@ pub(crate) fn parse_auth_json_identity(raw: &str) -> AccountIdentity {
 }
 
 fn profile_auth_path(dir: &Path) -> Option<PathBuf> {
-    let primary = dir.join("auth.json");
-    if has_nonempty_auth_json(&primary) {
+    if let Some(primary) =
+        real_nested_file(dir, &["auth.json"]).filter(|p| has_nonempty_auth_json(p))
+    {
         return Some(primary);
     }
-    let legacy = dir.join("cli").join("auth.json");
-    if has_nonempty_auth_json(&legacy) {
-        return Some(legacy);
+    // When root holds active encrypted `secrets/traecli_auth.age`, do not fall back to
+    // superseded legacy `cli/auth.json` (which would surface stale identity or wrong login plan).
+    if real_nested_file(dir, &[SECRETS_DIR, AGE_AUTH_FILE])
+        .is_some_and(|p| has_nonempty_age_auth(&p))
+    {
+        return None;
     }
-    None
+    real_nested_file(dir, &["cli", "auth.json"]).filter(|p| has_nonempty_auth_json(p))
 }
 
 pub(crate) fn parse_profile_dir_identity(dir: &Path) -> AccountIdentity {
@@ -320,10 +431,8 @@ pub(crate) fn probe_native_status(
         })
     });
     let env_api_key_matched_id = env_matched_acc.map(|a| a.id.clone());
-    let raw_auth = host_trae_auth_candidates(mgr)
-        .into_iter()
-        .find_map(|p| read_nonempty_auth_json(&p));
-    let has_local_oauth = raw_auth.is_some();
+    let host_auth = find_host_trae_auth(mgr);
+    let has_local_oauth = host_auth.is_some();
 
     if env_pat.is_some() {
         return ToolNativeStatus {
@@ -341,22 +450,41 @@ pub(crate) fn probe_native_status(
         };
     }
 
-    if let Some(raw) = raw_auth {
-        let ident = parse_auth_json_identity(&raw);
-        let matched = find_matching_account(accounts, &ident, AccountAuthKind::Oauth);
-        return ToolNativeStatus {
-            logged_in: true,
-            auth_method: Some("oauth".into()),
-            email: ident.email,
-            plan: ident.plan,
-            env_override,
-            matched_account_id: matched,
-            env_api_key_matched_id: None,
-            has_local_oauth: true,
-            detail: None,
-            detail_i18n: None,
-            actual: None,
-        };
+    match host_auth {
+        Some(HostTraeAuth::Plaintext { raw, .. }) => {
+            let ident = parse_auth_json_identity(&raw);
+            let matched = find_matching_account(accounts, &ident, AccountAuthKind::Oauth);
+            return ToolNativeStatus {
+                logged_in: true,
+                auth_method: Some("oauth".into()),
+                email: ident.email,
+                plan: ident.plan,
+                env_override,
+                matched_account_id: matched,
+                env_api_key_matched_id: None,
+                has_local_oauth: true,
+                detail: None,
+                detail_i18n: None,
+                actual: None,
+            };
+        }
+        Some(HostTraeAuth::EncryptedAge { sha256, .. }) => {
+            let matched_acc = find_matching_encrypted_account(mgr, accounts, &sha256);
+            return ToolNativeStatus {
+                logged_in: true,
+                auth_method: Some("oauth".into()),
+                email: matched_acc.and_then(|a| a.identity.email.clone()),
+                plan: matched_acc.and_then(|a| a.identity.plan.clone()),
+                env_override,
+                matched_account_id: matched_acc.map(|a| a.id.clone()),
+                env_api_key_matched_id: None,
+                has_local_oauth: true,
+                detail: None,
+                detail_i18n: None,
+                actual: None,
+            };
+        }
+        None => {}
     }
 
     ToolNativeStatus {
@@ -411,17 +539,14 @@ fn sync_pat_credential_cache(
     }
 
     if existing.is_some() || invalidate_if_missing {
-        let root_auth = profile_home.join("auth.json");
-        if is_real_file(&root_auth) {
-            let _ = std::fs::remove_file(&root_auth);
-        }
-        let cli_dir = profile_home.join("cli");
-        let cli_dir_ok = std::fs::symlink_metadata(&cli_dir)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
-        if cli_dir_ok {
-            let cli_auth = cli_dir.join("auth.json");
-            if is_real_file(&cli_auth) {
-                let _ = std::fs::remove_file(&cli_auth);
+        for segs in [
+            &["auth.json"][..],
+            &["cli", "auth.json"][..],
+            &[SECRETS_DIR, AGE_AUTH_FILE][..],
+            &["cli", SECRETS_DIR, AGE_AUTH_FILE][..],
+        ] {
+            if let Some(p) = real_nested_file(profile_home, segs) {
+                let _ = std::fs::remove_file(&p);
             }
         }
     }
@@ -492,8 +617,17 @@ pub(crate) fn prepare_login_staging(staging_dir: &Path) -> Result<()> {
 }
 
 fn is_enterprise_profile(dir: &Path) -> bool {
-    let ident = parse_profile_dir_identity(dir);
-    ident.plan.as_deref().is_some_and(|p| {
+    let plan = parse_profile_dir_identity(dir).plan.or_else(|| {
+        // Encrypted `secrets/traecli_auth.age` profiles cannot be read in plaintext; fall back
+        // to the account's cached `quota.json` populated by `traecli app-server` `account/read`.
+        let quota_path = dir.parent()?.join("quota.json");
+        let raw = is_real_file(&quota_path)
+            .then(|| std::fs::read_to_string(&quota_path).ok())
+            .flatten()?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        non_empty_str(&v["account"]["plan"]).map(str::to_string)
+    });
+    plan.as_deref().is_some_and(|p| {
         let low = p.to_ascii_lowercase();
         low.contains("enterprise") || low.contains("tob") || low.contains("sso")
     })
@@ -996,23 +1130,49 @@ fn migrate_legacy_sessions_dir(
     }
 }
 
-/// Idempotently normalize legacy `<profile_home>/cli/{auth.json,sessions/}` into the unified
-/// `<profile_home>/{auth.json,sessions/}` layout with strict symlink and path-traversal guards.
+/// Idempotently normalize legacy `<profile_home>/cli/{auth.json,secrets/traecli_auth.age,sessions/}`
+/// into the unified `<profile_home>/{auth.json,secrets/traecli_auth.age,sessions/}` layout with
+/// strict symlink and path-traversal guards.
 pub(crate) fn normalize_profile_layout(profile_home: &Path) {
     let cli_dir = profile_home.join("cli");
-    let Ok(cli_meta) = std::fs::symlink_metadata(&cli_dir) else {
-        return;
-    };
-    if cli_meta.file_type().is_symlink() || !cli_meta.is_dir() {
+    if !is_real_dir(&cli_dir) {
         return;
     }
 
-    // 1. Migrate non-empty `cli/auth.json` -> `auth.json` when root auth is missing or empty `{}`.
+    // 1. Migrate non-empty `cli/secrets/traecli_auth.age` -> `secrets/traecli_auth.age` when
+    //    root encrypted auth is missing or empty.
+    let root_secrets_dir = profile_home.join(SECRETS_DIR);
+    let root_age = root_secrets_dir.join(AGE_AUTH_FILE);
+    let root_secrets_blocked = std::fs::symlink_metadata(&root_secrets_dir)
+        .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir());
+    let root_age_blocked = std::fs::symlink_metadata(&root_age)
+        .is_ok_and(|m| m.file_type().is_symlink() || m.is_dir());
+    if !root_secrets_blocked && !root_age_blocked && !has_nonempty_age_auth(&root_age) {
+        if let Some(cli_age) = real_nested_file(&cli_dir, &[SECRETS_DIR, AGE_AUTH_FILE]) {
+            if has_nonempty_age_auth(&cli_age)
+                && ensure_real_dir_under(profile_home, Path::new(SECRETS_DIR))
+            {
+                restrict_dir(&root_secrets_dir);
+                if atomic_copy_restricted(&cli_age, &root_age).is_ok() {
+                    let _ = std::fs::remove_file(&cli_age);
+                    let _ = std::fs::remove_dir(cli_dir.join(SECRETS_DIR));
+                }
+            }
+        }
+    }
+
+    // 2. Migrate non-empty `cli/auth.json` -> `auth.json` when root plaintext auth is missing or
+    //    empty `{}` AND root does not already hold valid encrypted `secrets/traecli_auth.age`
+    //    (because `traecli` reads plaintext `auth.json` before `secrets/traecli_auth.age`, so a
+    //    stale legacy `cli/auth.json` must never shadow newer encrypted credentials).
+    let root_has_encrypted = real_nested_file(profile_home, &[SECRETS_DIR, AGE_AUTH_FILE])
+        .is_some_and(|p| has_nonempty_age_auth(&p));
     let root_auth = profile_home.join("auth.json");
     let cli_auth = cli_dir.join("auth.json");
     let root_blocked = std::fs::symlink_metadata(&root_auth)
         .is_ok_and(|m| m.file_type().is_symlink() || m.is_dir());
     if !root_blocked
+        && !root_has_encrypted
         && !has_nonempty_auth_json(&root_auth)
         && is_real_file(&cli_auth)
         && has_nonempty_auth_json(&cli_auth)
@@ -1022,13 +1182,26 @@ pub(crate) fn normalize_profile_layout(profile_home: &Path) {
         let _ = std::fs::remove_file(&cli_auth);
     }
 
-    // 2. Recursively migrate real `.jsonl` files under `cli/sessions/` -> `sessions/`.
+    // 2b. Whenever root holds active credentials (either `secrets/traecli_auth.age` or `auth.json`),
+    //     purge any superseded legacy copies under `cli/` (symlink-guarded via `real_nested_file`)
+    //     so they cannot leak stale identity, get exported alongside active credentials, or
+    //     resurrect old logins after a future `traecli logout`.
+    let root_has_plaintext = real_nested_file(profile_home, &["auth.json"])
+        .is_some_and(|p| has_nonempty_auth_json(&p));
+    if root_has_encrypted || root_has_plaintext {
+        if let Some(stale_cli_auth) = real_nested_file(&cli_dir, &["auth.json"]) {
+            let _ = std::fs::remove_file(&stale_cli_auth);
+        }
+        if let Some(stale_cli_age) = real_nested_file(&cli_dir, &[SECRETS_DIR, AGE_AUTH_FILE]) {
+            let _ = std::fs::remove_file(&stale_cli_age);
+            let _ = std::fs::remove_dir(cli_dir.join(SECRETS_DIR));
+        }
+    }
+
+    // 3. Recursively migrate real `.jsonl` files under `cli/sessions/` -> `sessions/`.
     let cli_sessions = cli_dir.join("sessions");
     let dst_sessions = profile_home.join("sessions");
-    let Ok(src_root_meta) = std::fs::symlink_metadata(&cli_sessions) else {
-        return;
-    };
-    if src_root_meta.file_type().is_symlink() || !src_root_meta.is_dir() {
+    if !is_real_dir(&cli_sessions) {
         return;
     }
     if std::fs::symlink_metadata(&dst_sessions)
@@ -1041,13 +1214,18 @@ pub(crate) fn normalize_profile_layout(profile_home: &Path) {
 }
 
 pub(crate) fn has_isolated_login_credentials(staging_dir: &Path) -> bool {
-    has_nonempty_auth_json(&staging_dir.join("auth.json"))
-        || has_nonempty_auth_json(&staging_dir.join("cli").join("auth.json"))
+    real_nested_file(staging_dir, &["auth.json"]).is_some_and(|p| has_nonempty_auth_json(&p))
+        || real_nested_file(staging_dir, &["cli", "auth.json"])
+            .is_some_and(|p| has_nonempty_auth_json(&p))
+        || real_nested_file(staging_dir, &[SECRETS_DIR, AGE_AUTH_FILE])
+            .is_some_and(|p| has_nonempty_age_auth(&p))
+        || real_nested_file(staging_dir, &["cli", SECRETS_DIR, AGE_AUTH_FILE])
+            .is_some_and(|p| has_nonempty_age_auth(&p))
 }
 
 pub(crate) fn exportable_profile_files(auth_kind: AccountAuthKind) -> &'static [&'static str] {
     match auth_kind {
-        AccountAuthKind::Oauth => &["auth.json", "traecli.toml"],
+        AccountAuthKind::Oauth => &["auth.json", "secrets/traecli_auth.age", "traecli.toml"],
         AccountAuthKind::ApiKey => &["traecli.toml"],
     }
 }
@@ -1058,15 +1236,31 @@ pub(crate) fn discover_exportable_profile_files(
 ) -> Vec<String> {
     let mut out = Vec::new();
     if auth_kind == AccountAuthKind::Oauth {
-        if is_real_file(&profile_home.join("auth.json")) {
+        let root_has_plain = real_nested_file(profile_home, &["auth.json"])
+            .is_some_and(|p| has_nonempty_auth_json(&p));
+        let root_has_age = real_nested_file(profile_home, &[SECRETS_DIR, AGE_AUTH_FILE])
+            .is_some_and(|p| has_nonempty_age_auth(&p));
+        // Only fall back to legacy `cli/` credentials when root has neither active plaintext nor
+        // active encrypted credentials, preventing stale legacy copies from leaking into bundles.
+        let cli_has_age = !root_has_age
+            && !root_has_plain
+            && real_nested_file(profile_home, &["cli", SECRETS_DIR, AGE_AUTH_FILE])
+                .is_some_and(|p| has_nonempty_age_auth(&p));
+        let cli_has_plain = !root_has_plain
+            && !root_has_age
+            && !cli_has_age
+            && real_nested_file(profile_home, &["cli", "auth.json"])
+                .is_some_and(|p| has_nonempty_auth_json(&p));
+
+        if root_has_plain {
             out.push("auth.json".to_string());
-        } else {
-            let cli_dir = profile_home.join("cli");
-            let cli_dir_ok = std::fs::symlink_metadata(&cli_dir)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
-            if cli_dir_ok && is_real_file(&cli_dir.join("auth.json")) {
-                out.push("cli/auth.json".to_string());
-            }
+        } else if cli_has_plain {
+            out.push("cli/auth.json".to_string());
+        }
+        if root_has_age {
+            out.push("secrets/traecli_auth.age".to_string());
+        } else if cli_has_age {
+            out.push("cli/secrets/traecli_auth.age".to_string());
         }
     }
     if is_real_file(&profile_home.join("traecli.toml")) {
@@ -1167,6 +1361,10 @@ pub(crate) fn on_profile_saved(acc: &StoredAccount, profile_home: &Path) -> Resu
     std::fs::create_dir_all(profile_home)?;
     ensure_trae_profile_config(profile_home)?;
     normalize_profile_layout(profile_home);
+    let secrets_dir = profile_home.join(SECRETS_DIR);
+    if is_real_dir(&secrets_dir) {
+        restrict_dir(&secrets_dir);
+    }
     if acc.auth_kind == AccountAuthKind::ApiKey {
         if let Some(cfg) = &acc.api_config {
             sync_pat_credential_cache(profile_home, cfg, true);
@@ -1203,16 +1401,79 @@ fn host_traecli_home(mgr: &AccountManager) -> PathBuf {
     host_trae_home(mgr).join("cli")
 }
 
-/// Resolve host `auth.json` search candidates matching `traecli`'s real precedence:
-/// - When `TRAECLI_HOME` is explicitly set, check ONLY `$TRAECLI_HOME/auth.json` (never fall
-///   back to `~/.trae/auth.json`, matching `traecli` reporting not logged in).
-/// - Otherwise check `$TRAE_HOME/cli/auth.json` first and fall back to legacy `$TRAE_HOME/auth.json`.
-fn host_trae_auth_candidates(mgr: &AccountManager) -> Vec<PathBuf> {
+enum HostAuthCandidate {
+    Plaintext(PathBuf),
+    EncryptedAge(PathBuf),
+}
+
+enum HostTraeAuth {
+    Plaintext { path: PathBuf, raw: String },
+    EncryptedAge { path: PathBuf, sha256: [u8; 32] },
+}
+
+fn find_matching_encrypted_account<'a>(
+    mgr: &AccountManager,
+    accounts: &'a [StoredAccount],
+    host_sha256: &[u8; 32],
+) -> Option<&'a StoredAccount> {
+    accounts.iter().find(|acc| {
+        if acc.auth_kind != AccountAuthKind::Oauth {
+            return false;
+        }
+        let home = mgr.profile_home(&acc.agent, &acc.id);
+        // If root plaintext `auth.json` is active, it shadows `secrets/traecli_auth.age`.
+        if real_nested_file(&home, &["auth.json"]).is_some_and(|p| has_nonempty_auth_json(&p)) {
+            return false;
+        }
+        let age_path = real_nested_file(&home, &[SECRETS_DIR, AGE_AUTH_FILE])
+            .or_else(|| real_nested_file(&home, &["cli", SECRETS_DIR, AGE_AUTH_FILE]));
+        age_path
+            .and_then(|p| read_nonempty_age_auth_bytes(&p))
+            .is_some_and(|raw| sha256_bytes(&raw) == *host_sha256)
+    })
+}
+
+/// Resolve host credential search candidates matching `traecli`'s real precedence:
+/// - When `TRAECLI_HOME` is explicitly set, check ONLY `$TRAECLI_HOME/auth.json` then
+///   `$TRAECLI_HOME/secrets/traecli_auth.age` (never fall back to `~/.trae/...`, matching
+///   `traecli` reporting not logged in).
+/// - Otherwise check `$TRAE_HOME/cli/{auth.json,secrets/traecli_auth.age}` first and fall back
+///   to legacy `$TRAE_HOME/{auth.json,secrets/traecli_auth.age}`.
+fn host_trae_auth_candidates(mgr: &AccountManager) -> Vec<HostAuthCandidate> {
     if let Some(dir) = mgr.host_env("TRAECLI_HOME").filter(|s| !s.trim().is_empty()) {
-        return vec![expand_host_path(mgr, &dir).join("auth.json")];
+        let base = expand_host_path(mgr, &dir);
+        return vec![
+            HostAuthCandidate::Plaintext(base.join("auth.json")),
+            HostAuthCandidate::EncryptedAge(base.join(SECRETS_DIR).join(AGE_AUTH_FILE)),
+        ];
     }
     let root = host_trae_home(mgr);
-    vec![root.join("cli").join("auth.json"), root.join("auth.json")]
+    let cli = root.join("cli");
+    vec![
+        HostAuthCandidate::Plaintext(cli.join("auth.json")),
+        HostAuthCandidate::EncryptedAge(cli.join(SECRETS_DIR).join(AGE_AUTH_FILE)),
+        HostAuthCandidate::Plaintext(root.join("auth.json")),
+        HostAuthCandidate::EncryptedAge(root.join(SECRETS_DIR).join(AGE_AUTH_FILE)),
+    ]
+}
+
+fn find_host_trae_auth(mgr: &AccountManager) -> Option<HostTraeAuth> {
+    for cand in host_trae_auth_candidates(mgr) {
+        match cand {
+            HostAuthCandidate::Plaintext(path) => {
+                if let Some(raw) = read_nonempty_auth_json(&path) {
+                    return Some(HostTraeAuth::Plaintext { path, raw });
+                }
+            }
+            HostAuthCandidate::EncryptedAge(path) => {
+                if let Some(raw) = read_nonempty_age_auth_bytes(&path) {
+                    let sha256 = sha256_bytes(&raw);
+                    return Some(HostTraeAuth::EncryptedAge { path, sha256 });
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn copy_session_history(
@@ -1344,32 +1605,51 @@ pub(crate) fn capture_host(
         }
     }
 
-    if let Some(auth_src) = host_trae_auth_candidates(mgr)
-        .into_iter()
-        .find(|p| has_nonempty_auth_json(p))
-    {
-        let dst = mgr.profile_home(agent, new_id);
-        std::fs::create_dir_all(&dst)?;
-        atomic_copy_restricted(&auth_src, &dst.join("auth.json"))?;
-        let cfg_src = host_home.join("traecli.toml");
-        if is_real_file(&cfg_src) {
-            let _ = atomic_copy_restricted(&cfg_src, &dst.join("traecli.toml"));
+    match find_host_trae_auth(mgr) {
+        Some(HostTraeAuth::Plaintext { path: auth_src, .. }) => {
+            let dst = mgr.profile_home(agent, new_id);
+            std::fs::create_dir_all(&dst)?;
+            atomic_copy_restricted(&auth_src, &dst.join("auth.json"))?;
+            let cfg_src = host_home.join("traecli.toml");
+            if is_real_file(&cfg_src) {
+                let _ = atomic_copy_restricted(&cfg_src, &dst.join("traecli.toml"));
+            }
+            ensure_trae_profile_config(&dst)?;
+            let identity = parse_profile_dir_identity(&dst);
+            return Ok(CapturedAccount {
+                auth_kind: AccountAuthKind::Oauth,
+                identity,
+                api_config: None,
+                snapshot: None,
+                set_active: false,
+            });
         }
-        ensure_trae_profile_config(&dst)?;
-        let identity = parse_profile_dir_identity(&dst);
-        return Ok(CapturedAccount {
-            auth_kind: AccountAuthKind::Oauth,
-            identity,
-            api_config: None,
-            snapshot: None,
-            set_active: false,
-        });
+        Some(HostTraeAuth::EncryptedAge { path: age_src, .. }) => {
+            let dst = mgr.profile_home(agent, new_id);
+            let secrets_dir = dst.join(SECRETS_DIR);
+            std::fs::create_dir_all(&secrets_dir)?;
+            restrict_dir(&secrets_dir);
+            atomic_copy_restricted(&age_src, &secrets_dir.join(AGE_AUTH_FILE))?;
+            let cfg_src = host_home.join("traecli.toml");
+            if is_real_file(&cfg_src) {
+                let _ = atomic_copy_restricted(&cfg_src, &dst.join("traecli.toml"));
+            }
+            ensure_trae_profile_config(&dst)?;
+            return Ok(CapturedAccount {
+                auth_kind: AccountAuthKind::Oauth,
+                identity: AccountIdentity::default(),
+                api_config: None,
+                snapshot: None,
+                set_active: false,
+            });
+        }
+        None => {}
     }
 
     bail!(AppError::coded(
         error_codes::NOT_FOUND,
         "account.traeNotLoggedIn",
-        "No TRAE credentials found in ~/.trae/cli/auth.json (~/.trae/auth.json) or TRAECLI_PERSONAL_ACCESS_TOKEN. Run `traecli login` first.",
+        "No TRAE credentials found in ~/.trae/cli/secrets/traecli_auth.age, ~/.trae/cli/auth.json (~/.trae/auth.json), or TRAECLI_PERSONAL_ACCESS_TOKEN. Run `traecli login` first.",
     ))
 }
 
@@ -2061,5 +2341,269 @@ mod tests {
         let host_id = parse_host_identity(&snap);
         assert_eq!(host_id.email.as_deref(), Some("fallback@example.com"));
         assert_eq!(host_id.plan.as_deref(), Some("personal"));
+    }
+
+    fn fake_age_file(payload_len: usize) -> Vec<u8> {
+        let mut out = b"age-encryption.org/v1\n-> scrypt oV9NiMhocIFrb+F0UuSlzQ 18\nyFgNXdFakeRecipientBodyBytes123456789012345\n--- FakeHeaderMacBase64Value1234567890123456789\n".to_vec();
+        out.extend(std::iter::repeat_n(0xabu8, payload_len));
+        out
+    }
+
+    #[test]
+    fn encrypted_age_auth_detection_validation_and_relogin_plan_fallback() {
+        // Reject corrupt, header-only, logged-out empty SecretsFile (58-byte payload),
+        // and empty CODEX_AUTH="{}" (75-byte payload).
+        assert!(!is_nonempty_age_auth_bytes(b""));
+        assert!(!is_nonempty_age_auth_bytes(b"not-valid-age"));
+        assert!(!is_nonempty_age_auth_bytes(b"age-encryption.org/v1\n-> scrypt abc 18\n"));
+        assert!(!is_nonempty_age_auth_bytes(&fake_age_file(0)));
+        assert!(!is_nonempty_age_auth_bytes(&fake_age_file(58)));
+        assert!(!is_nonempty_age_auth_bytes(&fake_age_file(75)));
+        // Accept real encrypted credentials (minimal API key = 148, personal OAuth = ~1275).
+        assert!(is_nonempty_age_auth_bytes(&fake_age_file(148)));
+        assert!(is_nonempty_age_auth_bytes(&fake_age_file(1275)));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let acc_dir = tmp.path().join("acc_1");
+        let staging = acc_dir.join("home");
+        prepare_login_staging(&staging).unwrap();
+
+        // Logged-out empty age file must NOT pass `has_isolated_login_credentials`.
+        std::fs::create_dir_all(staging.join("secrets")).unwrap();
+        std::fs::write(
+            staging.join("secrets").join("traecli_auth.age"),
+            fake_age_file(58),
+        )
+        .unwrap();
+        assert!(!has_isolated_login_credentials(&staging));
+
+        // Populated encrypted age file passes `has_isolated_login_credentials`.
+        std::fs::write(
+            staging.join("secrets").join("traecli_auth.age"),
+            fake_age_file(1275),
+        )
+        .unwrap();
+        assert!(has_isolated_login_credentials(&staging));
+
+        // Relogin picks `--enterprise` from cached `quota.json` when credentials are encrypted.
+        std::fs::write(
+            acc_dir.join("quota.json"),
+            r#"{"account":{"email":"corp@example.com","plan":"enterprise"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            login_command("relogin", Some(&staging)).args,
+            vec!["login", "--enterprise"]
+        );
+        std::fs::write(
+            acc_dir.join("quota.json"),
+            r#"{"account":{"email":"me@example.com","plan":"personal"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            login_command("relogin", Some(&staging)).args,
+            vec!["login", "--personal"]
+        );
+
+        // Legacy `cli/secrets/traecli_auth.age` is also accepted.
+        let legacy_staging = tmp.path().join("legacy_staging");
+        std::fs::create_dir_all(legacy_staging.join("cli").join("secrets")).unwrap();
+        std::fs::write(
+            legacy_staging
+                .join("cli")
+                .join("secrets")
+                .join("traecli_auth.age"),
+            fake_age_file(1275),
+        )
+        .unwrap();
+        assert!(has_isolated_login_credentials(&legacy_staging));
+
+        // Symlinked `secrets` dir or `traecli_auth.age` must be rejected.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-secrets");
+            std::fs::create_dir_all(&outside).unwrap();
+            let outside_age = outside.join("traecli_auth.age");
+            std::fs::write(&outside_age, fake_age_file(1275)).unwrap();
+
+            let sym_dir_staging = tmp.path().join("sym-dir");
+            std::fs::create_dir_all(&sym_dir_staging).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_dir_staging.join("secrets")).unwrap();
+            assert!(!has_isolated_login_credentials(&sym_dir_staging));
+
+            let sym_file_staging = tmp.path().join("sym-file");
+            std::fs::create_dir_all(sym_file_staging.join("secrets")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside_age,
+                sym_file_staging.join("secrets").join("traecli_auth.age"),
+            )
+            .unwrap();
+            assert!(!has_isolated_login_credentials(&sym_file_staging));
+        }
+    }
+
+    #[test]
+    fn encrypted_age_layout_migration_host_capture_and_pat_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = test_mgr(&tmp);
+        let agent = AgentId::builtin(super::super::ID);
+
+        // 1. `normalize_profile_layout` migrates `cli/secrets/traecli_auth.age` -> `secrets/traecli_auth.age`,
+        //    purges superseded `cli/auth.json` so it cannot shadow or resurrect on logout, and
+        //    also purges superseded `cli/secrets/traecli_auth.age` when root already holds valid age auth.
+        let prof = tmp.path().join("norm-age");
+        std::fs::create_dir_all(prof.join("cli").join("secrets")).unwrap();
+        let cli_age = prof.join("cli").join("secrets").join("traecli_auth.age");
+        std::fs::write(&cli_age, fake_age_file(1275)).unwrap();
+        let cli_auth = prof.join("cli").join("auth.json");
+        std::fs::write(
+            &cli_auth,
+            r#"{"trae":{"user_email":"stale@example.com","login_method":"trae_tob_browser"}}"#,
+        )
+        .unwrap();
+        normalize_profile_layout(&prof);
+        assert!(has_nonempty_age_auth(&prof.join("secrets").join("traecli_auth.age")));
+        assert!(!cli_age.exists());
+        assert!(
+            !cli_auth.exists(),
+            "superseded cli/auth.json must be removed when root encrypted auth is active"
+        );
+        assert!(
+            !prof.join("auth.json").exists(),
+            "stale cli/auth.json must not shadow migrated encrypted secrets/traecli_auth.age"
+        );
+
+        // Even if root already holds encrypted auth and a stale `cli/secrets/traecli_auth.age` exists,
+        // `normalize_profile_layout` removes the superseded legacy copy so `traecli logout` cannot resurrect it.
+        std::fs::create_dir_all(prof.join("cli").join("secrets")).unwrap();
+        std::fs::write(&cli_age, fake_age_file(900)).unwrap();
+        normalize_profile_layout(&prof);
+        assert!(!cli_age.exists());
+        // Simulate `traecli logout` replacing root encrypted auth with an empty 58-byte payload:
+        // subsequent normalization must NOT resurrect anything.
+        std::fs::write(prof.join("secrets").join("traecli_auth.age"), fake_age_file(58)).unwrap();
+        normalize_profile_layout(&prof);
+        assert!(!has_isolated_login_credentials(&prof));
+
+        // Even BEFORE `normalize_profile_layout` runs, if root has active `secrets/traecli_auth.age`
+        // alongside a leftover `cli/auth.json`, `profile_auth_path`, `parse_profile_dir_identity`,
+        // `is_enterprise_profile`, and `discover_exportable_profile_files` must ignore stale `cli/auth.json`.
+        let unnorm_acc = tmp.path().join("unnorm-acc");
+        let unnorm = unnorm_acc.join("home");
+        std::fs::create_dir_all(unnorm.join("secrets")).unwrap();
+        std::fs::create_dir_all(unnorm.join("cli")).unwrap();
+        std::fs::write(unnorm.join("secrets").join("traecli_auth.age"), fake_age_file(1275)).unwrap();
+        std::fs::write(
+            unnorm.join("cli").join("auth.json"),
+            r#"{"trae":{"user_email":"stale@example.com","login_method":"trae_tob_browser"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            unnorm_acc.join("quota.json"),
+            r#"{"account":{"email":"fresh@example.com","plan":"personal"}}"#,
+        )
+        .unwrap();
+        std::fs::write(unnorm.join("traecli.toml"), "cli_auth_credentials_store = \"file\"\n").unwrap();
+        assert!(profile_auth_path(&unnorm).is_none());
+        assert_eq!(parse_profile_dir_identity(&unnorm).email, None);
+        assert!(!is_enterprise_profile(&unnorm));
+        assert_eq!(
+            discover_exportable_profile_files(&unnorm, AccountAuthKind::Oauth),
+            vec!["secrets/traecli_auth.age".to_string(), "traecli.toml".to_string()]
+        );
+
+        // 2. Host detection, SHA-256 matching & capture for encrypted `~/.trae/cli/secrets/traecli_auth.age`.
+        let host_cli_secrets = mgr.home_dir().join(".trae").join("cli").join("secrets");
+        std::fs::create_dir_all(&host_cli_secrets).unwrap();
+        let host_age = host_cli_secrets.join("traecli_auth.age");
+
+        // Logged-out 58-byte payload must report logged_in: false.
+        std::fs::write(&host_age, fake_age_file(58)).unwrap();
+        mgr.set_test_env(&[]);
+        let st_logged_out = probe_native_status(&mgr, &[]);
+        assert!(!st_logged_out.logged_in);
+        assert!(!st_logged_out.has_local_oauth);
+        assert!(capture_host(&mgr, &agent, "cap-empty", None).is_err());
+
+        // Real encrypted host login is detected and captured into `<profile_home>/secrets/traecli_auth.age`.
+        std::fs::write(&host_age, fake_age_file(1275)).unwrap();
+        let st_logged_in = probe_native_status(&mgr, &[]);
+        assert!(st_logged_in.logged_in);
+        assert_eq!(st_logged_in.auth_method.as_deref(), Some("oauth"));
+        assert!(st_logged_in.has_local_oauth);
+        assert_eq!(st_logged_in.matched_account_id, None);
+
+        // Explicit `TRAECLI_HOME` without credentials must not fall back to `~/.trae/cli/secrets/traecli_auth.age`.
+        let isolated_cli = mgr.home_dir().join("empty-cli-home");
+        std::fs::create_dir_all(&isolated_cli).unwrap();
+        mgr.set_test_env(&[("TRAECLI_HOME", "~/empty-cli-home")]);
+        assert!(!probe_native_status(&mgr, &[]).logged_in);
+
+        // Unset `TRAECLI_HOME` captures encrypted host auth.
+        mgr.set_test_env(&[]);
+        let cap = capture_host(&mgr, &agent, "cap-age", Some("oauth")).unwrap();
+        assert_eq!(cap.auth_kind, AccountAuthKind::Oauth);
+        let dst_home = mgr.profile_home(&agent, "cap-age");
+        assert!(has_nonempty_age_auth(&dst_home.join("secrets").join("traecli_auth.age")));
+        assert!(!dst_home.join("auth.json").exists());
+        assert!(std::fs::read_to_string(dst_home.join("traecli.toml"))
+            .unwrap()
+            .contains(r#"cli_auth_credentials_store = "file""#));
+
+        // After capturing, `probe_native_status` matches the saved encrypted account by SHA-256
+        // and surfaces its backfilled email & plan so the UI stops prompting to re-capture.
+        let mut stored_cap = make_stored_account("cap-age", AccountAuthKind::Oauth, None);
+        stored_cap.identity.email = Some("captured@example.com".into());
+        stored_cap.identity.plan = Some("personal".into());
+        let mut other_oauth = make_stored_account("other-age", AccountAuthKind::Oauth, None);
+        other_oauth.identity.email = Some("other@example.com".into());
+        let other_home = mgr.profile_home(&agent, &other_oauth.id);
+        std::fs::create_dir_all(other_home.join("secrets")).unwrap();
+        std::fs::write(
+            other_home.join("secrets").join("traecli_auth.age"),
+            fake_age_file(900),
+        )
+        .unwrap();
+        let st_matched = probe_native_status(&mgr, &[other_oauth, stored_cap]);
+        assert!(st_matched.logged_in);
+        assert_eq!(st_matched.matched_account_id.as_deref(), Some("cap-age"));
+        assert_eq!(st_matched.email.as_deref(), Some("captured@example.com"));
+        assert_eq!(st_matched.plan.as_deref(), Some("personal"));
+
+        // 3. PAT cache invalidation removes cached `secrets/traecli_auth.age` and `cli/secrets/traecli_auth.age`.
+        let mut pat_acc = make_stored_account(
+            "pat-age",
+            AccountAuthKind::ApiKey,
+            Some(ApiKeyConfig {
+                api_key: "pat_v1".into(),
+                base_url: "https://corp-v1.example".into(),
+                ..Default::default()
+            }),
+        );
+        let pat_home = mgr.profile_home(&agent, &pat_acc.id);
+        on_profile_saved(&pat_acc, &pat_home).unwrap();
+        std::fs::create_dir_all(pat_home.join("secrets")).unwrap();
+        std::fs::create_dir_all(pat_home.join("cli").join("secrets")).unwrap();
+        std::fs::write(
+            pat_home.join("secrets").join("traecli_auth.age"),
+            fake_age_file(1275),
+        )
+        .unwrap();
+        std::fs::write(
+            pat_home
+                .join("cli")
+                .join("secrets")
+                .join("traecli_auth.age"),
+            fake_age_file(1275),
+        )
+        .unwrap();
+        pat_acc.api_config.as_mut().unwrap().api_key = "pat_v2".into();
+        on_profile_saved(&pat_acc, &pat_home).unwrap();
+        assert!(!pat_home.join("secrets").join("traecli_auth.age").exists());
+        assert!(!pat_home
+            .join("cli")
+            .join("secrets")
+            .join("traecli_auth.age")
+            .exists());
     }
 }
