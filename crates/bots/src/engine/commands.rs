@@ -1045,20 +1045,23 @@ impl Engine {
                 let cid = req_str(&a, "connectorId")?;
                 let filter_srv = opt_str(&a, "server");
                 let allow_stdio = self.connector_allow_stdio_mcp(cid);
-                let declared = self
+                let declared: Vec<_> = self
                     .ycp
                     .live_of(cid)
                     .map(|l| l.mcp_servers_snapshot())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|srv| filter_srv.map(|f| srv.name == f).unwrap_or(true))
+                    .collect();
+                let fetched = futures_util::future::join_all(declared.into_iter().map(|srv| async move {
+                    let res = crate::ycp::mcp_client::list_tools(&srv, allow_stdio).await;
+                    (srv, res)
+                }))
+                .await;
                 let mut servers_out = vec![];
                 let mut flat_tools = vec![];
-                for srv in declared {
-                    if let Some(f) = filter_srv {
-                        if srv.name != f {
-                            continue;
-                        }
-                    }
-                    match crate::ycp::mcp_client::list_tools(&srv, allow_stdio).await {
+                for (srv, res) in fetched {
+                    match res {
                         Ok(list) => {
                             for t in &list {
                                 flat_tools.push(json!({

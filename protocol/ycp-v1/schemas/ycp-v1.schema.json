@@ -55,7 +55,13 @@
         "cwd": { "type": ["string", "null"] },
         "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
         "mount": { "type": "string", "enum": ["bot_and_tasks", "bot_only", "tasks_only"], "default": "bot_and_tasks" },
-        "riskDefault": { "type": "string", "enum": ["read", "write", "destructive"], "default": "write" }
+        "riskDefault": { "type": "string", "enum": ["read", "write", "destructive"], "default": "write" },
+        "source": {
+          "type": "string",
+          "pattern": "^[!-~]{1,32}$",
+          "examples": ["builtin", "external", "native"],
+          "description": "Optional origin classification distinguishing connector-bundled tools (`builtin`) from federated third-party (`external`) or SaaS-native (`native`) upstream MCP servers."
+        }
       }
     },
     "BindingView": {

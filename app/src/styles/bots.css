@@ -2651,9 +2651,15 @@ button.link-btn.bot-approval-heading:hover {
 }
 .conn-cap-name {
   font-size: 12.5px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .conn-cap-desc {
   line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .conn-seg {
   display: inline-flex;
@@ -4085,6 +4091,395 @@ button.link-btn.bot-approval-heading:hover {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+/* ---------- Capabilities Directory Tree, Independent Scroll & Batch Policy ---------- */
+.modal.conn-detail-modal--cap {
+  width: min(680px, 92vw);
+  max-width: 92vw;
+  height: min(680px, 86vh);
+}
+.modal.conn-detail-modal--cap.conn-detail-modal--wide {
+  width: min(860px, 94vw);
+  max-width: 94vw;
+}
+.conn-sheet-body--cap {
+  overflow: hidden;
+}
+.conn-tab-panel--cap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  gap: 8px;
+}
+.conn-cap-top {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.conn-cap-hint {
+  margin: 0;
+}
+.conn-cap-channel-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+}
+.conn-cap-channel-lbl {
+  flex: none;
+  font-weight: 500;
+}
+.conn-cap-channel-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.conn-cap-channel-pill {
+  font-size: 11px;
+  padding: 1px 7px;
+}
+.conn-cap-risk-pills {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  gap: 2px;
+}
+.conn-cap-risk-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.conn-cap-risk-btn:hover {
+  color: var(--text);
+}
+.conn-cap-risk-btn.active {
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 8%, transparent);
+}
+.conn-cap-risk-btn.active.tone-destructive {
+  color: var(--warn, #d97706);
+}
+.conn-cap-empty {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 12px;
+}
+.conn-cap-empty-inline {
+  padding: 16px 8px;
+  text-align: center;
+  margin: 0;
+}
+.conn-cap-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  gap: 10px;
+  overflow: hidden;
+}
+.conn-cap-workspace.single-col {
+  gap: 0;
+}
+.conn-cap-tree {
+  width: 212px;
+  flex: 0 0 212px;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  scrollbar-width: thin;
+}
+.conn-cap-tree-root,
+.conn-cap-tree-sub {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.conn-cap-tree-root:hover,
+.conn-cap-tree-sub:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+}
+.conn-cap-tree-root.active,
+.conn-cap-tree-sub.active {
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.conn-cap-tree-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.conn-cap-tree-sec-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  padding: 0 6px 3px;
+  letter-spacing: 0.02em;
+}
+.conn-cap-tree-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.conn-cap-tree-row {
+  display: flex;
+  align-items: center;
+  border-radius: 7px;
+  color: var(--text-2);
+}
+.conn-cap-tree-row:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+}
+.conn-cap-tree-row.active {
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.conn-cap-tree-twist {
+  flex: none;
+  width: 20px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  border-radius: 5px;
+}
+.conn-cap-tree-twist-pad {
+  flex: none;
+  width: 14px;
+}
+.conn-cap-tree-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px 5px 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.conn-cap-tree-row.active .conn-cap-tree-btn {
+  font-weight: 600;
+}
+.conn-cap-tree-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.conn-cap-tree-tag {
+  flex: none;
+  font-size: 10px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warn, #d97706) 14%, transparent);
+  color: var(--warn, #d97706);
+}
+.conn-cap-tree-cnt {
+  flex: none;
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+.conn-cap-tree-children {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+.conn-cap-tree-sub {
+  font-size: 12px;
+  padding: 4px 7px;
+  justify-content: space-between;
+}
+.conn-cap-tree-sub.is-dim {
+  opacity: 0.45;
+}
+.conn-cap-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  overflow: hidden;
+}
+.conn-cap-pane-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-2);
+}
+.conn-cap-pane-meta {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.conn-cap-pane-title-row {
+  gap: 6px;
+  align-items: center;
+}
+.conn-cap-pane-title {
+  font-size: 13px;
+}
+.conn-cap-pane-crumb {
+  font-weight: 500;
+}
+.conn-cap-pane-desc {
+  font-size: 11.5px;
+}
+.conn-cap-batch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.conn-cap-batch-lbl {
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.conn-seg-sm .conn-seg-btn {
+  padding: 3px 6px;
+  font-size: 11px;
+}
+.conn-cap-reset-btn {
+  padding: 3px 7px;
+  font-size: 11px;
+}
+.conn-cap-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  scrollbar-width: thin;
+}
+.conn-cap-err-item {
+  margin-bottom: 8px;
+}
+.conn-cap-title-line {
+  gap: 5px;
+  align-items: center;
+}
+.conn-cap-origin-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+.conn-cap-origin-pill.is-builtin {
+  background: color-mix(in srgb, var(--ok, #16a34a) 13%, transparent);
+  color: var(--ok, #16a34a);
+}
+.conn-cap-origin-pill.is-external {
+  background: color-mix(in srgb, var(--brand-accent, #2563eb) 13%, transparent);
+  color: var(--brand-accent, #2563eb);
+}
+.conn-cap-origin-pill.is-native {
+  background: color-mix(in srgb, var(--warn, #d97706) 14%, transparent);
+  color: var(--warn, #d97706);
+}
+.conn-cap-custom-tag {
+  font-size: 10.5px;
+  color: var(--brand-accent, #2563eb);
+  font-weight: 500;
+}
+.conn-dev-box--cap {
+  flex-shrink: 0;
+}
+.conn-dev-box--cap.is-open {
+  max-height: 38%;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.icon-btn.is-spinning svg {
+  animation: conn-cap-spin 900ms linear infinite;
+}
+@keyframes conn-cap-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 760px) {
+  .modal.conn-detail-modal--cap,
+  .modal.conn-detail-modal--cap.conn-detail-modal--wide {
+    width: 100%;
+    max-width: none;
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100dvh;
+    min-height: 0;
+  }
+  .conn-cap-workspace.has-tree {
+    flex-direction: column;
+  }
+  .conn-cap-tree {
+    width: auto;
+    flex: 0 0 auto;
+    max-height: 150px;
+  }
 }
 
 

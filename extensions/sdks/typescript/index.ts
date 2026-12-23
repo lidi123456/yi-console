@@ -14,6 +14,7 @@ export const MCP_PROTOCOL_VERSION = '2025-06-18';
 export type McpTransport = 'http' | 'stdio';
 export type McpMount = 'bot_and_tasks' | 'bot_only' | 'tasks_only';
 export type McpRisk = 'read' | 'write' | 'destructive';
+export type McpSource = 'builtin' | 'external' | 'native' | (string & {});
 
 export interface McpServerRef {
   name: string;
@@ -27,6 +28,7 @@ export interface McpServerRef {
   env?: Record<string, string>;
   mount?: McpMount;
   riskDefault?: McpRisk;
+  source?: McpSource;
 }
 
 export interface McpToolSpec {
@@ -167,7 +169,8 @@ export class YcpConnector {
 
   /** Declare an external standard MCP server (http / stdio) to expose via YCP. */
   exposeMcpServer(spec: McpServerRef): this {
-    this.mcpServers.push(spec);
+    const normalizedSource = typeof spec.source === 'string' ? spec.source.trim() : '';
+    this.mcpServers.push({ ...spec, source: normalizedSource || 'external' });
     if (!this.capabilities.includes('mcp')) this.capabilities.push('mcp');
     return this;
   }
@@ -349,6 +352,7 @@ export class YcpConnector {
       headers: { Authorization: `Bearer ${secret}` },
       mount: 'bot_and_tasks',
       riskDefault: 'write',
+      source: 'builtin',
     };
     this.localMcpHttp = { server, ref };
     return ref;

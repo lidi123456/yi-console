@@ -528,6 +528,7 @@ export interface McpServerRef {
   args?: string[];
   mount?: 'bot_and_tasks' | 'bot_only' | 'tasks_only' | string;
   riskDefault?: 'read' | 'write' | 'destructive' | string;
+  source?: 'builtin' | 'external' | 'native' | string;
 }
 
 export interface ConnectorToolDef {

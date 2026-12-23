@@ -12,6 +12,7 @@ import { errorToast, navigate, toast, useStore } from '../store';
 import { lsGet, lsSet, timeAgo } from '../util';
 import {
   CONNECTORS_CHANGED_EVENT,
+  botsState,
   formatCommandArgv,
   normSrc,
   parseCommandArgv,
@@ -30,6 +31,7 @@ import {
   type ExternalConnectorEntry,
   type GatewayStatus,
   type LiveConnectorStatus,
+  type McpServerRef,
   type OutboxRow,
   type PolicyDecision,
   type SchemaProp,
@@ -64,6 +66,20 @@ import {
   isPrimaryBackdropPointerDown,
   shouldCloseModalOnBackdrop,
 } from '../connectorModalGuard';
+import {
+  buildBatchPolicyOverrides,
+  buildCapabilitiesTree,
+  buildMcpServersSignature,
+  classifyMcpServerOrigins,
+  extractChannelCapabilities,
+  resolveToolPolicyState,
+  selectToolsFromTree,
+  type CapTreeSelection,
+  type CapTreeServerNode,
+  type ConnectorToolsServerGroup,
+  type McpServerOrigin,
+  type RiskFilter,
+} from '../connectorCapabilitiesTree';
 
 const t = getT('bots');
 const ALL_SCOPES = ['inbox:write', 'outbox:write', 'mcp:expose', 'interactions:resolve', 'resources:read'] as const;
@@ -144,10 +160,10 @@ function riskLabel(r: string) {
   return t('toolWrites');
 }
 
-function defaultDecisionForRisk(policy: ActionPolicy | undefined, risk: string): PolicyDecision {
-  if (risk === 'read') return policy?.toolRead ?? 'auto';
-  if (risk === 'destructive') return policy?.toolDestructive ?? 'confirm';
-  return policy?.toolWrite ?? 'confirm';
+function originLabel(origin: McpServerOrigin): string {
+  if (origin === 'builtin') return t('capSourceBuiltin');
+  if (origin === 'native') return t('capSourceNative');
+  return t('capSourceExternal');
 }
 
 /** Secondary User OAuth (e.g. Feishu UAT) status badge, interactive Device Flow panel, and 1-click revoke.
@@ -376,21 +392,31 @@ function DeliveriesPanel({ connectorId }: { connectorId: string }) {
   );
 }
 
-/** User-facing Capabilities & Per-Tool Autonomy switches (Auto / Confirm / Deny), with JSON debugger tucked away. */
+/** User-facing Capabilities & Per-Tool Autonomy switches with Built-in vs MCP directory tree & independent scrolling. */
 function CapabilitiesPanel({
   entry,
   bots,
   src,
   devMode,
+  onWideLayoutChange,
 }: {
   entry: ExternalConnectorEntry;
   bots: BotEntry[];
   src: string;
   devMode: boolean;
+  onWideLayoutChange?: (wide: boolean) => void;
 }) {
   const [, lang] = useLang();
   const botCall = useBotCall();
   const servers = entry.live?.mcpServers ?? [];
+  const serversSignature = useMemo(() => buildMcpServersSignature(servers), [servers]);
+  const channelCaps = useMemo(
+    () => extractChannelCapabilities(entry.live?.capabilities, capLabel),
+    [entry.live?.capabilities, lang],
+  );
+  const isDegraded = entry.live?.health?.state === 'degraded';
+  const degradedDetail = isDegraded ? (entry.live?.health?.detail || '').trim() : '';
+
   const boundBots = useMemo(
     () => bots.filter((b) => entry.bindings.some((x) => x.botId === b.config.id && x.enabled)),
     [bots, entry.bindings],
@@ -407,10 +433,13 @@ function CapabilitiesPanel({
     [boundBots, targetBotId],
   );
 
-  const [tools, setTools] = useState<ConnectorToolDef[] | null>(null);
+  const [serverGroups, setServerGroups] = useState<ConnectorToolsServerGroup[] | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [errors, setErrors] = useState<{ name: string; error: string }[]>([]);
-  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [riskFilter, setRiskFilter] = useState<RiskFilter>('all');
+  const [selection, setSelection] = useState<CapTreeSelection>({ kind: 'all' });
+  const [expandedServers, setExpandedServers] = useState<Record<string, boolean>>({});
+  const [savingPolicy, setSavingPolicy] = useState(false);
   const [showDebug, setShowDebug] = useState(devMode);
   const [selectedTool, setSelectedTool] = useState<{ server: string; name: string } | null>(null);
   const [inputJson, setInputJson] = useState('{}');
@@ -418,47 +447,135 @@ function CapabilitiesPanel({
   const [output, setOutput] = useState<string | null>(null);
 
   const reqIdRef = useRef(0);
+  const prevConnectorIdRef = useRef(entry.connector.id);
+  const defaultExpandAppliedRef = useRef('');
+  const confirmPendingRef = useRef(false);
 
-  const filteredTools = useMemo(() => {
-    if (!tools) return [];
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return tools;
-    return tools.filter(
-      (tl) =>
-        tl.name.toLowerCase().includes(q) ||
-        (tl.description ?? '').toLowerCase().includes(q) ||
-        (tl.risk ?? '').toLowerCase().includes(q) ||
-        riskLabel(tl.risk).toLowerCase().includes(q),
-    );
-  }, [tools, searchQuery, lang]);
+  const treeModel = useMemo(
+    () =>
+      buildCapabilitiesTree(
+        serverGroups ?? [],
+        searchQuery,
+        riskFilter,
+        riskLabel,
+        t('capTreeOtherGroup'),
+      ),
+    [serverGroups, searchQuery, riskFilter, lang],
+  );
 
-  const loadTools = () => {
+  useEffect(() => {
+    const origins = classifyMcpServerOrigins(servers);
+    const hasExternalPreload = [...origins.values()].some((o) => o !== 'builtin');
+    const wide =
+      serverGroups !== null
+        ? treeModel.showTree
+        : servers.length > 1 || hasExternalPreload;
+    onWideLayoutChange?.(wide);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverGroups, treeModel.showTree, serversSignature, onWideLayoutChange]);
+
+  useEffect(() => {
+    const key = `${entry.connector.id}:${treeModel.defaultExpandedServers.join(',')}`;
+    if (treeModel.defaultExpandedServers.length > 0 && defaultExpandAppliedRef.current !== key) {
+      defaultExpandAppliedRef.current = key;
+      setExpandedServers((prev) => {
+        const next = { ...prev };
+        for (const name of treeModel.defaultExpandedServers) {
+          if (next[name] === undefined) next[name] = true;
+        }
+        return next;
+      });
+    }
+  }, [entry.connector.id, treeModel.defaultExpandedServers]);
+
+  const effectiveSelection: CapTreeSelection = useMemo(() => {
+    if (selection.kind === 'server' && selection.serverName) {
+      return treeModel.allNodesByName.has(selection.serverName) ? selection : { kind: 'all' };
+    }
+    if (selection.kind === 'subgroup' && selection.serverName && selection.groupId) {
+      const node = treeModel.allNodesByName.get(selection.serverName);
+      if (!node) return { kind: 'all' };
+      return node.subgroups.some((g) => g.id === selection.groupId)
+        ? selection
+        : { kind: 'server', serverName: node.name };
+    }
+    return { kind: 'all' };
+  }, [selection, treeModel]);
+
+  const { tools: visibleTools, activeServer, activeSubgroup } = useMemo(
+    () => selectToolsFromTree(treeModel, effectiveSelection),
+    [treeModel, effectiveSelection],
+  );
+
+  const allFlatTools = useMemo(() => {
+    const list: ConnectorToolDef[] = [];
+    if (!serverGroups) return list;
+    for (const grp of serverGroups) {
+      for (const tl of grp.tools) {
+        list.push({ ...tl, server: tl.server || grp.server.name });
+      }
+    }
+    return list;
+  }, [serverGroups]);
+
+  const loadTools = (opts?: { silent?: boolean }) => {
     const reqId = ++reqIdRef.current;
     if (servers.length === 0) {
-      setTools([]);
-      setErrors([]);
+      setServerGroups([]);
+      setRefreshing(false);
+      setSelectedTool(null);
       return;
     }
-    setTools(null);
+    if (opts?.silent) {
+      setRefreshing(true);
+    } else {
+      setServerGroups(null);
+      setRefreshing(false);
+    }
     botCall<{
-      servers?: { server: { name: string }; tools: ConnectorToolDef[]; error?: string }[];
+      servers?: { server: McpServerRef; tools: ConnectorToolDef[]; error?: string }[];
       tools?: ConnectorToolDef[];
     }>('connectors.tools', { connectorId: entry.connector.id })
       .then((res) => {
         if (reqId !== reqIdRef.current) return;
-        const list = res.tools ?? [];
-        setTools(list);
-        setErrors(
-          (res.servers ?? [])
-            .filter((s) => s.error)
-            .map((s) => ({ name: s.server.name, error: s.error! })),
-        );
-        if (list.length > 0) {
+        let groups: ConnectorToolsServerGroup[];
+        if (Array.isArray(res.servers) && res.servers.length > 0) {
+          groups = res.servers.map((s) => ({
+            server: s.server,
+            tools: (s.tools ?? []).map((tl) => ({
+              ...tl,
+              server: tl.server || s.server.name,
+            })),
+            error: s.error,
+          }));
+        } else if (Array.isArray(res.tools) && res.tools.length > 0) {
+          const fallbackSrv: McpServerRef = servers[0] ?? {
+            name: entry.connector.name,
+            transport: 'http',
+            source: 'builtin',
+          };
+          groups = [
+            {
+              server: fallbackSrv,
+              tools: res.tools.map((tl) => ({
+                ...tl,
+                server: tl.server || fallbackSrv.name,
+              })),
+            },
+          ];
+        } else {
+          groups = [];
+        }
+        setServerGroups(groups);
+        setRefreshing(false);
+
+        const flat = groups.flatMap((g) => g.tools);
+        if (flat.length > 0) {
           setSelectedTool((cur) => {
-            if (cur && list.some((tl) => (tl.server ?? servers[0]?.name ?? '') === cur.server && tl.name === cur.name)) {
+            if (cur && flat.some((tl) => (tl.server ?? '') === cur.server && tl.name === cur.name)) {
               return cur;
             }
-            return { server: list[0].server ?? servers[0]?.name ?? '', name: list[0].name };
+            return { server: flat[0].server ?? groups[0]?.server.name ?? '', name: flat[0].name };
           });
         } else {
           setSelectedTool(null);
@@ -466,45 +583,120 @@ function CapabilitiesPanel({
       })
       .catch((e) => {
         if (reqId !== reqIdRef.current) return;
-        setTools([]);
+        if (!opts?.silent) {
+          setServerGroups([]);
+        }
+        setRefreshing(false);
         errorToast(e);
       });
   };
 
   useEffect(() => {
-    setSearchQuery('');
-    loadTools();
+    const connectorChanged = prevConnectorIdRef.current !== entry.connector.id;
+    prevConnectorIdRef.current = entry.connector.id;
+    if (connectorChanged) {
+      setSearchQuery('');
+      setRiskFilter('all');
+      setSelection({ kind: 'all' });
+      setExpandedServers({});
+      defaultExpandAppliedRef.current = '';
+      loadTools({ silent: false });
+    } else {
+      loadTools({ silent: serverGroups !== null && serverGroups.length > 0 });
+    }
     return () => {
       reqIdRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entry.connector.id, servers.length]);
+  }, [entry.connector.id, serversSignature]);
 
-  const setToolPolicy = async (toolKey: string, decision: PolicyDecision) => {
-    if (!activeBot) return;
-    setSavingKey(toolKey);
+  const saveToolOverrides = async (
+    targetBotIdToSave: string,
+    fallbackBot: BotEntry,
+    computeOverrides: (latestBot: BotEntry) => { nextOverrides: Record<string, PolicyDecision>; changed: boolean },
+  ) => {
+    if (savingPolicy) return;
+    setSavingPolicy(true);
     try {
+      const latestBot =
+        botsState().byHost[normSrc(src)]?.list?.find((b) => b.config.id === targetBotIdToSave) ?? fallbackBot;
+      const { nextOverrides, changed } = computeOverrides(latestBot);
+      if (!changed) return;
       const nextPolicy: ActionPolicy = {
-        replyOwner: activeBot.config.policy?.replyOwner ?? 'auto',
-        replyExternal: activeBot.config.policy?.replyExternal ?? 'confirm',
-        sendExternal: activeBot.config.policy?.sendExternal ?? 'confirm',
-        spawnReadonlyTask: activeBot.config.policy?.spawnReadonlyTask ?? 'auto',
-        spawnMutateTask: activeBot.config.policy?.spawnMutateTask ?? 'confirm',
-        toolRead: activeBot.config.policy?.toolRead ?? 'auto',
-        toolWrite: activeBot.config.policy?.toolWrite ?? 'confirm',
-        toolDestructive: activeBot.config.policy?.toolDestructive ?? 'confirm',
-        toolOverrides: {
-          ...(activeBot.config.policy?.toolOverrides ?? {}),
-          [toolKey]: decision,
-        },
+        replyOwner: latestBot.config.policy?.replyOwner ?? 'auto',
+        replyExternal: latestBot.config.policy?.replyExternal ?? 'confirm',
+        sendExternal: latestBot.config.policy?.sendExternal ?? 'confirm',
+        spawnReadonlyTask: latestBot.config.policy?.spawnReadonlyTask ?? 'auto',
+        spawnMutateTask: latestBot.config.policy?.spawnMutateTask ?? 'confirm',
+        toolRead: latestBot.config.policy?.toolRead ?? 'auto',
+        toolWrite: latestBot.config.policy?.toolWrite ?? 'confirm',
+        toolDestructive: latestBot.config.policy?.toolDestructive ?? 'confirm',
+        toolOverrides: nextOverrides,
       };
-      await botCall('bots.save', { config: { ...activeBot.config, policy: nextPolicy } });
+      await botCall('bots.save', { config: { ...latestBot.config, policy: nextPolicy } });
       await refreshBots(src);
     } catch (e) {
       errorToast(e);
     } finally {
-      setSavingKey(null);
+      setSavingPolicy(false);
     }
+  };
+
+  const setToolPolicy = async (serverName: string, toolName: string, decision: PolicyDecision) => {
+    if (!activeBot || savingPolicy || confirmPendingRef.current) return;
+    const confirmedBotId = activeBot.config.id;
+    const fallbackBot = activeBot;
+    const toolKey = serverName ? `${serverName}:${toolName}` : toolName;
+    await saveToolOverrides(confirmedBotId, fallbackBot, (latestBot) => {
+      const existing = latestBot.config.policy?.toolOverrides ?? {};
+      if (existing[toolKey] === decision) {
+        return { nextOverrides: existing, changed: false };
+      }
+      return {
+        nextOverrides: { ...existing, [toolKey]: decision },
+        changed: true,
+      };
+    });
+  };
+
+  const applyBatchPolicy = async (decision: PolicyDecision | 'default') => {
+    if (!activeBot || savingPolicy || confirmPendingRef.current || visibleTools.length === 0) return;
+    const confirmedBotId = activeBot.config.id;
+    const fallbackBot = activeBot;
+    const targetTools = [...visibleTools];
+    const defaultSrv = activeServer?.name ?? servers[0]?.name ?? '';
+    const latestBotNow =
+      botsState().byHost[normSrc(src)]?.list?.find((b) => b.config.id === confirmedBotId) ?? fallbackBot;
+    const preview = buildBatchPolicyOverrides(latestBotNow.config.policy, targetTools, defaultSrv, decision);
+    if (preview.changedCount === 0) return;
+
+    if (decision === 'auto' && preview.writeCount + preview.destructiveCount > 0) {
+      confirmPendingRef.current = true;
+      let ok = false;
+      try {
+        ok = await askConfirm({
+          title: t('capBatchAutoConfirmTitle', { n: preview.changedCount }),
+          message: t('capBatchAutoConfirmBody', {
+            write: preview.writeCount,
+            destructive: preview.destructiveCount,
+          }),
+          okText: t('capBatchAutoConfirmOk'),
+          danger: preview.destructiveCount > 0,
+        });
+      } finally {
+        confirmPendingRef.current = false;
+      }
+      if (!ok) return;
+    }
+
+    // Re-read the confirmed bot's latest policy AFTER askConfirm resolves so concurrent updates are never clobbered.
+    await saveToolOverrides(confirmedBotId, fallbackBot, (freshBot) => {
+      const freshPlan = buildBatchPolicyOverrides(freshBot.config.policy, targetTools, defaultSrv, decision);
+      return {
+        nextOverrides: freshPlan.nextOverrides,
+        changed: freshPlan.changedCount > 0,
+      };
+    });
   };
 
   const runTool = async () => {
@@ -531,50 +723,174 @@ function CapabilitiesPanel({
     }
   };
 
-  return (
-    <div className="conn-tab-panel">
-      <div className="conn-drawer-head">
-        <strong>{t('capabilitiesAndPermsTitle')}</strong>
-        <div className="row">
-          {boundBots.length > 1 && (
-            <select
-              className="conn-bot-select"
-              value={activeBot?.config.id ?? ''}
-              onChange={(e) => setTargetBotId(e.target.value)}
+  const hasActiveFilter = searchQuery.trim().length > 0 || riskFilter !== 'all';
+  const defaultSrvName = activeServer?.name ?? servers[0]?.name ?? '';
+  const visibleCustomizedCount = useMemo(() => {
+    if (!activeBot) return 0;
+    let n = 0;
+    for (const tl of visibleTools) {
+      const srv = tl.server ?? defaultSrvName;
+      if (resolveToolPolicyState(activeBot.config.policy, srv, tl.name, tl.risk).customized) {
+        n += 1;
+      }
+    }
+    return n;
+  }, [activeBot, visibleTools, defaultSrvName]);
+
+  const toggleExpandServer = (srvName: string, currentlyExpanded: boolean) => {
+    setExpandedServers((prev) => ({ ...prev, [srvName]: !currentlyExpanded }));
+  };
+
+  const renderTreeServerNode = (node: CapTreeServerNode) => {
+    const hasSubgroups = node.subgroups.length > 0;
+    const autoExpandedForFilter = hasActiveFilter && node.subgroups.some((sg) => sg.matchedCount > 0);
+    const manualPref = expandedServers[node.name];
+    const isExpanded = hasSubgroups && (manualPref !== undefined ? manualPref : autoExpandedForFilter);
+    const isServerSelected = effectiveSelection.kind === 'server' && effectiveSelection.serverName === node.name;
+    const displayCount = hasActiveFilter ? node.matchedCount : node.totalCount;
+    const srvIcon = node.origin === 'builtin' ? 'layers' : node.origin === 'native' ? 'globe' : 'plug';
+
+    return (
+      <div key={node.name} className="conn-cap-tree-group" role="treeitem" aria-expanded={hasSubgroups ? isExpanded : undefined} aria-selected={isServerSelected}>
+        <div className={`conn-cap-tree-row ${isServerSelected ? 'active' : ''}`}>
+          {hasSubgroups ? (
+            <button
+              type="button"
+              className="conn-cap-tree-twist"
+              aria-label={node.name}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleExpandServer(node.name, isExpanded);
+              }}
             >
-              {boundBots.map((b) => (
-                <option key={b.config.id} value={b.config.id}>
-                  {b.config.name}
-                </option>
-              ))}
-            </select>
+              <Icon name={isExpanded ? 'down' : 'chevron'} size={11} />
+            </button>
+          ) : (
+            <span className="conn-cap-tree-twist-pad" aria-hidden="true" />
           )}
-          <button type="button" className="icon-btn" title={t('refresh')} onClick={loadTools}>
-            <Icon name="refresh" size={13} />
+          <button
+            type="button"
+            className="conn-cap-tree-btn"
+            title={node.server.description || node.name}
+            onClick={() => setSelection({ kind: 'server', serverName: node.name })}
+          >
+            <Icon name={srvIcon} size={13} />
+            <span className="conn-cap-tree-label truncate">{node.name}</span>
+            {node.origin === 'native' && (
+              <span className="conn-cap-tree-tag">{t('capSourceNative')}</span>
+            )}
+            {node.error ? (
+              <span className="conn-dot err" title={node.error} />
+            ) : (
+              <span className="conn-cap-tree-cnt">{displayCount}</span>
+            )}
           </button>
         </div>
+        {isExpanded && (
+          <div className="conn-cap-tree-children" role="group">
+            {node.subgroups.map((sg) => {
+              const sgActive =
+                effectiveSelection.kind === 'subgroup' &&
+                effectiveSelection.serverName === node.name &&
+                effectiveSelection.groupId === sg.id;
+              const sgCount = hasActiveFilter ? sg.matchedCount : sg.totalCount;
+              return (
+                <button
+                  key={sg.id}
+                  type="button"
+                  role="treeitem"
+                  aria-selected={sgActive}
+                  className={`conn-cap-tree-sub ${sgActive ? 'active' : ''} ${hasActiveFilter && sg.matchedCount === 0 ? 'is-dim' : ''}`}
+                  onClick={() =>
+                    setSelection({ kind: 'subgroup', serverName: node.name, groupId: sg.id })
+                  }
+                >
+                  <span className="truncate">{sg.label}</span>
+                  <span className="conn-cap-tree-cnt">{sgCount}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
+    );
+  };
 
-      <p className="muted small">
-        {activeBot
-          ? t('capabilitiesPolicyHint', { bot: activeBot.config.name })
-          : t('capabilitiesNoBotHint')}
-      </p>
+  const singleBuiltinServer =
+    !treeModel.showTree && treeModel.builtinServers.length === 1 ? treeModel.builtinServers[0] : null;
+  const paneTitle = activeServer
+    ? activeServer.name
+    : singleBuiltinServer
+      ? singleBuiltinServer.name
+      : t('capTreeAll');
+  const paneOrigin: McpServerOrigin | null = activeServer
+    ? activeServer.origin
+    : singleBuiltinServer
+      ? singleBuiltinServer.origin
+      : null;
+  const paneDescription = activeServer?.server.description || singleBuiltinServer?.server.description || '';
 
-      {errors.map((e) => (
-        <div key={e.name} className="bot-card-err small">
-          {t('mcpServerError', { name: e.name, error: e.error })}
+  return (
+    <div className="conn-tab-panel conn-tab-panel--cap">
+      <div className="conn-cap-top">
+        <div className="conn-drawer-head">
+          <strong>{t('capabilitiesAndPermsTitle')}</strong>
+          <div className="row">
+            {boundBots.length > 1 && (
+              <select
+                className="conn-bot-select"
+                value={activeBot?.config.id ?? ''}
+                onChange={(e) => setTargetBotId(e.target.value)}
+              >
+                {boundBots.map((b) => (
+                  <option key={b.config.id} value={b.config.id}>
+                    {b.config.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              className={`icon-btn ${refreshing ? 'is-spinning' : ''}`}
+              title={t('refresh')}
+              onClick={() => loadTools({ silent: serverGroups !== null })}
+            >
+              <Icon name="refresh" size={13} />
+            </button>
+          </div>
         </div>
-      ))}
 
-      {servers.length === 0 ? (
-        <p className="muted small">{t('noMcpServers')}</p>
-      ) : tools === null ? (
-        <p className="muted small">{t('loading')}</p>
-      ) : tools.length === 0 ? (
-        <p className="muted small">{t('noTools')}</p>
-      ) : (
-        <>
+        <p className="muted small conn-cap-hint">
+          {activeBot
+            ? t('capabilitiesPolicyHint', { bot: activeBot.config.name })
+            : t('capabilitiesNoBotHint')}
+        </p>
+
+        {channelCaps.length > 0 && (
+          <div className="conn-cap-channel-bar small">
+            <span className="muted conn-cap-channel-lbl">{t('capChannelCapsLabel')}</span>
+            <div className="conn-cap-channel-pills">
+              {channelCaps.map((lbl) => (
+                <span key={lbl} className="pill conn-cap-channel-pill">
+                  {lbl}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {isDegraded && (
+          <div className="conn-alert-banner tone-warn small">
+            <Icon name="alert" size={14} />
+            <span className="grow">
+              {degradedDetail
+                ? t('capHealthDegradedBanner', { detail: degradedDetail })
+                : t('capHealthDegradedFallback')}
+            </span>
+          </div>
+        )}
+
+        {servers.length > 0 && serverGroups !== null && serverGroups.length > 0 && (
           <div className="conn-cap-search-row">
             <label className="conn-search conn-cap-search grow">
               <Icon name="search" size={13} />
@@ -585,57 +901,231 @@ function CapabilitiesPanel({
                 placeholder={t('capSearchPlaceholder')}
               />
             </label>
+            <div className="conn-cap-risk-pills" role="group">
+              {(
+                [
+                  ['all', t('capRiskAll')],
+                  ['read', t('capRiskRead')],
+                  ['write', t('capRiskWrite')],
+                  ['destructive', t('capRiskDestructive')],
+                ] as const
+              ).map(([rk, label]) => (
+                <button
+                  key={rk}
+                  type="button"
+                  className={`conn-cap-risk-btn ${riskFilter === rk ? `active tone-${rk}` : ''}`}
+                  onClick={() => setRiskFilter(rk)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <span className="conn-cap-count muted small">
-              {searchQuery.trim()
-                ? t('capSearchCountFiltered', { shown: filteredTools.length, total: tools.length })
-                : t('capSearchCountTotal', { n: tools.length })}
+              {refreshing
+                ? t('capRefreshing')
+                : hasActiveFilter
+                  ? t('capSearchCountFiltered', {
+                      shown: treeModel.allMatchedCount,
+                      total: treeModel.allTotalCount,
+                    })
+                  : t('capSearchCountTotal', { n: treeModel.allTotalCount })}
             </span>
           </div>
-          {filteredTools.length === 0 ? (
-            <p className="muted small">{t('capSearchNoMatch')}</p>
-          ) : (
-            <div className="conn-cap-list">
-              {filteredTools.map((tl) => {
-                const srvName = tl.server ?? servers[0]?.name ?? '';
-                const toolKey = `${srvName}:${tl.name}`;
-                const defDec = defaultDecisionForRisk(activeBot?.config.policy, tl.risk);
-                const curDec = activeBot?.config.policy?.toolOverrides?.[toolKey] ?? defDec;
-                const busy = savingKey === toolKey;
-                return (
-                  <div key={toolKey} className="conn-cap-row">
-                    <div className="conn-cap-info">
-                      <div className="row wrap">
-                        <strong className="mono conn-cap-name">{tl.name}</strong>
-                        <span className={`pill ${tl.risk === 'destructive' ? 'pill-warn' : ''}`}>{riskLabel(tl.risk)}</span>
-                      </div>
-                      {tl.description && <div className="muted small conn-cap-desc">{tl.description}</div>}
-                    </div>
-                    {activeBot && (
-                      <div className="conn-seg" role="radiogroup" aria-label={tl.name}>
-                        {(['auto', 'confirm', 'deny'] as const).map((dec) => (
-                          <button
-                            key={dec}
-                            type="button"
-                            disabled={busy}
-                            className={`conn-seg-btn ${curDec === dec ? `active tone-${dec}` : ''}`}
-                            onClick={() => void setToolPolicy(toolKey, dec)}
-                          >
-                            {dec === 'auto' ? t('segAuto') : dec === 'confirm' ? t('segConfirm') : t('segDeny')}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+        )}
+      </div>
+
+      {servers.length === 0 ? (
+        <div className="conn-cap-empty">
+          <p className="muted small">{t('noMcpServers')}</p>
+        </div>
+      ) : serverGroups === null ? (
+        <div className="conn-cap-empty">
+          <p className="muted small">{t('loading')}</p>
+        </div>
+      ) : serverGroups.length === 0 ? (
+        <div className="conn-cap-empty">
+          <p className="muted small">{t('noTools')}</p>
+        </div>
+      ) : (
+        <div className={`conn-cap-workspace ${treeModel.showTree ? 'has-tree' : 'single-col'}`}>
+          {treeModel.showTree && (
+            <nav className="conn-cap-tree" role="tree" aria-label={t('mcpServersTitle')}>
+              <button
+                type="button"
+                role="treeitem"
+                aria-selected={effectiveSelection.kind === 'all'}
+                className={`conn-cap-tree-root ${effectiveSelection.kind === 'all' ? 'active' : ''}`}
+                onClick={() => setSelection({ kind: 'all' })}
+              >
+                <Icon name="list" size={13} />
+                <span className="truncate">{t('capTreeAll')}</span>
+                <span className="conn-cap-tree-cnt">
+                  {hasActiveFilter ? treeModel.allMatchedCount : treeModel.allTotalCount}
+                </span>
+              </button>
+
+              {treeModel.builtinServers.length > 0 && (
+                <div className="conn-cap-tree-section">
+                  <div className="conn-cap-tree-sec-lbl">{t('capTreeBuiltinGroup')}</div>
+                  {treeModel.builtinServers.map(renderTreeServerNode)}
+                </div>
+              )}
+
+              {treeModel.externalServers.length > 0 && (
+                <div className="conn-cap-tree-section">
+                  <div className="conn-cap-tree-sec-lbl">{t('capTreeExternalGroup')}</div>
+                  {treeModel.externalServers.map(renderTreeServerNode)}
+                </div>
+              )}
+            </nav>
           )}
-        </>
+
+          <div className="conn-cap-pane">
+            <div className="conn-cap-pane-head">
+              <div className="conn-cap-pane-meta">
+                <div className="row wrap conn-cap-pane-title-row">
+                  <strong className="conn-cap-pane-title">{paneTitle}</strong>
+                  {paneOrigin && (
+                    <span className={`pill conn-cap-origin-pill is-${paneOrigin}`}>
+                      {originLabel(paneOrigin)}
+                    </span>
+                  )}
+                  {activeSubgroup && (
+                    <span className="muted small conn-cap-pane-crumb">
+                      / {activeSubgroup.label}
+                    </span>
+                  )}
+                  <span className="muted small">
+                    ({visibleTools.length})
+                  </span>
+                </div>
+                {paneDescription && (
+                  <div className="muted small conn-cap-pane-desc truncate" title={paneDescription}>
+                    {paneDescription}
+                  </div>
+                )}
+              </div>
+
+              {activeBot && visibleTools.length > 0 && (
+                <div className="conn-cap-batch">
+                  <span className="muted small conn-cap-batch-lbl">
+                    {t('capBatchLabel', { n: visibleTools.length })}
+                  </span>
+                  <div className="conn-seg conn-seg-sm">
+                    {(['auto', 'confirm', 'deny'] as const).map((dec) => (
+                      <button
+                        key={dec}
+                        type="button"
+                        disabled={savingPolicy}
+                        className="conn-seg-btn"
+                        onClick={() => void applyBatchPolicy(dec)}
+                      >
+                        {dec === 'auto' ? t('segAuto') : dec === 'confirm' ? t('segConfirm') : t('segDeny')}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn small conn-cap-reset-btn"
+                    disabled={savingPolicy || visibleCustomizedCount === 0}
+                    onClick={() => void applyBatchPolicy('default')}
+                  >
+                    {t('capBatchResetDefault')}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="conn-cap-scroll">
+              {effectiveSelection.kind === 'all' &&
+                serverGroups
+                  .filter((g) => g.error)
+                  .map((g) => (
+                    <div key={g.server.name} className="bot-card-err small conn-cap-err-item">
+                      {t('mcpServerError', { name: g.server.name, error: g.error! })}
+                    </div>
+                  ))}
+
+              {activeServer?.error && (
+                <div className="bot-card-err small conn-cap-err-item">
+                  <strong>{t('capServerLoadFailed')}:</strong> {activeServer.error}
+                </div>
+              )}
+
+              {visibleTools.length === 0 ? (
+                !activeServer?.error &&
+                !(effectiveSelection.kind === 'all' && serverGroups.length > 0 && serverGroups.every((g) => Boolean(g.error))) && (
+                  <p className="muted small conn-cap-empty-inline">
+                    {hasActiveFilter ? t('capSearchNoMatch') : t('capServerEmptyTools')}
+                  </p>
+                )
+              ) : (
+                <div className="conn-cap-list">
+                  {visibleTools.map((tl) => {
+                    const srvName = tl.server ?? defaultSrvName;
+                    const toolKey = `${srvName}:${tl.name}`;
+                    const node = treeModel.allNodesByName.get(srvName);
+                    const policyState = resolveToolPolicyState(
+                      activeBot?.config.policy,
+                      srvName,
+                      tl.name,
+                      tl.risk,
+                    );
+                    const showSourceOnRow =
+                      effectiveSelection.kind === 'all' &&
+                      (treeModel.externalServers.length > 0 || serverGroups.length > 1) &&
+                      node !== undefined;
+                    return (
+                      <div key={toolKey} className="conn-cap-row">
+                        <div className="conn-cap-info">
+                          <div className="row wrap conn-cap-title-line">
+                            <strong className="mono conn-cap-name">{tl.name}</strong>
+                            {showSourceOnRow && node && (
+                              <span className={`pill conn-cap-origin-pill is-${node.origin}`}>
+                                {node.origin === 'builtin' ? t('capSourceBuiltin') : node.name}
+                              </span>
+                            )}
+                            <span className={`pill ${tl.risk === 'destructive' ? 'pill-warn' : ''}`}>
+                              {riskLabel(tl.risk)}
+                            </span>
+                            {activeBot && policyState.customized && (
+                              <span className="conn-cap-custom-tag">{t('capCustomBadge')}</span>
+                            )}
+                          </div>
+                          {tl.description && (
+                            <div className="muted small conn-cap-desc" title={tl.description}>
+                              {tl.description}
+                            </div>
+                          )}
+                        </div>
+                        {activeBot && (
+                          <div className="conn-seg" role="radiogroup" aria-label={tl.name}>
+                            {(['auto', 'confirm', 'deny'] as const).map((dec) => (
+                              <button
+                                key={dec}
+                                type="button"
+                                disabled={savingPolicy}
+                                className={`conn-seg-btn ${policyState.decision === dec ? `active tone-${dec}` : ''}`}
+                                onClick={() => void setToolPolicy(srvName, tl.name, dec)}
+                              >
+                                {dec === 'auto' ? t('segAuto') : dec === 'confirm' ? t('segConfirm') : t('segDeny')}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
-      {/* Tucked developer debug tool runner */}
-      {tools && tools.length > 0 && (
-        <div className="conn-dev-box">
+      {/* Tucked developer debug tool runner (height-capped so it never crushes the scrollable tool list) */}
+      {allFlatTools.length > 0 && (
+        <div className={`conn-dev-box conn-dev-box--cap ${showDebug ? 'is-open' : ''}`}>
           <button
             type="button"
             className="link-btn small conn-adv-toggle"
@@ -659,15 +1149,20 @@ function CapabilitiesPanel({
                     }
                   }}
                 >
-                  {tools.map((tl) => {
-                    const srv = tl.server ?? servers[0]?.name ?? '';
-                    const key = `${srv}:${tl.name}`;
-                    return (
-                      <option key={key} value={key}>
-                        {key}
-                      </option>
-                    );
-                  })}
+                  {(serverGroups ?? [])
+                    .filter((g) => g.tools.length > 0)
+                    .map((g) => (
+                      <optgroup key={g.server.name} label={g.server.name}>
+                        {g.tools.map((tl) => {
+                          const key = `${g.server.name}:${tl.name}`;
+                          return (
+                            <option key={key} value={key}>
+                              {tl.name}
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    ))}
                 </select>
               </div>
               <label className="small muted">{t('toolTestInput')}</label>
@@ -1529,6 +2024,7 @@ function ExternalDetailModal({
   const botCall = useBotCall();
   const [activeId, setActiveId] = useState(initialId);
   const [tab, setTab] = useState<'overview' | 'capabilities' | 'bindings' | 'deliveries'>('overview');
+  const [capWide, setCapWide] = useState(false);
   const [bindingsState, setBindingsState] = useState({ dirty: false, busy: false });
   const [secondaryAuthActive, setSecondaryAuthActive] = useState(false);
   const modalBusy = bindingsState.busy || secondaryAuthActive;
@@ -1588,7 +2084,12 @@ function ExternalDetailModal({
         }
       }}
     >
-      <div className="modal conn-modal conn-detail-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+      <div
+        className={`modal conn-modal conn-detail-modal ${tab === 'capabilities' ? 'conn-detail-modal--cap' : ''} ${tab === 'capabilities' && capWide ? 'conn-detail-modal--wide' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="conn-detail-head">
           <ConnectorAppIcon iconKey={iconKey} iconData={iconData} size="sm" />
           <div className="conn-detail-title">
@@ -1695,7 +2196,7 @@ function ExternalDetailModal({
           </button>
         </div>
 
-        <div className="conn-sheet-body">
+        <div className={`conn-sheet-body ${tab === 'capabilities' ? 'conn-sheet-body--cap' : ''}`}>
           {tab === 'overview' && (
             <div className="conn-tab-panel">
               <div className="conn-detail-box">
@@ -1801,7 +2302,16 @@ function ExternalDetailModal({
             </div>
           )}
 
-          {tab === 'capabilities' && <CapabilitiesPanel key={c.id} entry={entry} bots={bots} src={src} devMode={devMode} />}
+          {tab === 'capabilities' && (
+            <CapabilitiesPanel
+              key={c.id}
+              entry={entry}
+              bots={bots}
+              src={src}
+              devMode={devMode}
+              onWideLayoutChange={setCapWide}
+            />
+          )}
           {tab === 'bindings' && (
             <BindingsTabPanel
               key={c.id}

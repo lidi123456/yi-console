@@ -1529,6 +1529,7 @@ class McpBridgeManager:
             server_name=cfg.upstream_server_name,
             description=cfg.upstream_description,
             tools=specs,
+            source=cfg.mode if cfg.mode in ("builtin", "external", "native") else "external",
         )
         self._mounted = True
         self._tool_count = len(specs)

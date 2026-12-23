@@ -644,8 +644,11 @@ class TestMcpBridgeLiveE2E(unittest.TestCase):
             return {"ok": True}
 
         # Conflicting extraMcpServers entry must be skipped cleanly without clobbering `demo_ext`
+        extra_spec = {"name": "custom_sidecar", "transport": "http", "url": "http://127.0.0.1:9/other"}
         c.expose_mcp_server({"name": "demo_ext", "transport": "http", "url": "http://127.0.0.1:9/mcp"})
-        c.expose_mcp_server({"name": "custom_sidecar", "transport": "http", "url": "http://127.0.0.1:9/other"})
+        c.expose_mcp_server(extra_spec)
+        # expose_mcp_server must shallow-copy caller spec and NOT mutate it in place
+        self.assertNotIn("source", extra_spec)
 
         notify_calls: List[List[str]] = []
         reported: List[Tuple[str, str]] = []
@@ -701,6 +704,9 @@ class TestMcpBridgeLiveE2E(unittest.TestCase):
                 self.assertIn("custom_sidecar", refs)
                 self.assertTrue(refs["demo"]["url"].endswith("/mcp"))
                 self.assertTrue(refs["demo_ext"]["url"].endswith("/mcp/upstream"))
+                self.assertEqual(refs["demo"].get("source"), "builtin")
+                self.assertEqual(refs["demo_ext"].get("source"), "external")
+                self.assertEqual(refs["custom_sidecar"].get("source"), "external")
 
                 secret = c._local_mcp.secret  # type: ignore[union-attr]
 

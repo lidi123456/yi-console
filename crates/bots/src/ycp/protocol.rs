@@ -56,6 +56,10 @@ pub struct McpServerRef {
     /// Fallback risk (`read` | `write` | `destructive`) when an MCP tool omits `annotations.readOnlyHint` / `destructiveHint`
     #[serde(default = "default_mcp_risk")]
     pub risk_default: String,
+    /// Optional origin hint (`builtin` | `external` | `native` | forward-compatible custom ASCII tag)
+    /// used by UI and diagnostics to distinguish connector-bundled tools from federated/external MCP servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 fn redact_url_query(url: &str) -> String {
@@ -140,6 +144,7 @@ impl McpServerRef {
             env: self.env.keys().map(|k| (k.clone(), "********".into())).collect(),
             mount: self.mount.clone(),
             risk_default: self.risk_default.clone(),
+            source: self.source.clone(),
         }
     }
 
@@ -686,9 +691,16 @@ mod tests {
                 "--port".into(),
                 "8080".into(),
             ],
+            source: Some("external".into()),
             ..Default::default()
         };
         let red = srv.redacted();
+        assert_eq!(red.source.as_deref(), Some("external"));
+        let unknown_src: McpServerRef = serde_json::from_str(
+            r#"{"name":"future","transport":"http","url":"http://127.0.0.1:9000/mcp","source":"custom_vendor"}"#,
+        )
+        .expect("unknown source must remain forward-compatible");
+        assert_eq!(unknown_src.source.as_deref(), Some("custom_vendor"));
         assert_eq!(
             red.url.as_deref(),
             Some("http://127.0.0.1:8080/mcp?token=********&foo=********")

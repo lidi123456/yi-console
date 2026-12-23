@@ -33,6 +33,7 @@ type McpServerRef struct {
 	Env         map[string]string `json:"env,omitempty"`
 	Mount       string            `json:"mount,omitempty"`       // bot_and_tasks | bot_only | tasks_only
 	RiskDefault string            `json:"riskDefault,omitempty"` // read | write | destructive
+	Source      string            `json:"source,omitempty"`      // builtin | external | native
 }
 
 // OutboxHandler processes a daemon-delivered OutboxEnvelope and returns an optional externalMessageId.

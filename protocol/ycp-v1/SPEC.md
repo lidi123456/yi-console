@@ -49,7 +49,7 @@ Yi Connector Protocol（YCP）是 Yi Console 守护进程（`yi-agentd`）与外
 - `outbox.stream`：支持接收瞬态流式进展推送（`notifications/outbox/stream`）及授权 Owner 发起的流中止请求（`stream/abort`）
 - `outbox.react`：支持接收瞬态消息表情开关通知（`notifications/outbox/react`，如处理中 `Typing` 表情）
 - `interactions`：支持将外部渠道的人工确认回传给守护进程（`interactions/resolve`）
-- `mcp`：通过 `initialize.mcpServers`（及运行期 `notifications/mcp/list_changed`）声明本机标准 MCP Server（`http` / `stdio`）；YCP 本身不桥接 `tools/call`，工具发现与调用直接走标准 MCP JSON-RPC，风险分级优先读取 MCP 标准 `annotations.readOnlyHint` / `destructiveHint`
+- `mcp`：通过 `initialize.mcpServers`（及运行期 `notifications/mcp/list_changed`）声明本机标准 MCP Server（`http` / `stdio`），可选附带 `source`（`builtin` / `external` / `native`）区分连接器内置工具与外部/原生上游 MCP；YCP 本身不桥接 `tools/call`，工具发现与调用直接走标准 MCP JSON-RPC，风险分级优先读取 MCP 标准 `annotations.readOnlyHint` / `destructiveHint`
 - `resources.context`：按需分页读取会话历史（`context/read`）
 - `resources.media`：按需获取图片/文件附件（`media/fetch`，本机可直接返回 `localPath` 或 `dataBase64`）
 

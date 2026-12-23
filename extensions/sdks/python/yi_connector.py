@@ -270,6 +270,7 @@ class _McpRouteSnapshot:
     tools: Dict[str, McpToolSpec]
     mount: str = "bot_and_tasks"
     risk_default: str = "write"
+    source: Optional[str] = None
 
 
 class _McpThreadingHTTPServer(ThreadingHTTPServer):
@@ -318,6 +319,7 @@ class LocalMcpHttpServer:
                 version=self.version,
                 description=self.description,
                 tools=dict(tools),
+                source="builtin",
             )
 
     @staticmethod
@@ -337,11 +339,13 @@ class LocalMcpHttpServer:
         version: Optional[str] = None,
         mount: str = "bot_and_tasks",
         risk_default: str = "write",
+        source: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Atomically install or replace an immutable route snapshot on this loopback HTTP server."""
         norm_path = self._normalize_route_path(path)
         if norm_path == "/":
             raise ValueError("MCP route path must not be root '/' (use '/mcp' or '/mcp/<name>')")
+        effective_source = source if source is not None else ("builtin" if norm_path == "/mcp" else None)
         snap = _McpRouteSnapshot(
             path=norm_path,
             server_name=_sanitize_mcp_server_name(server_name),
@@ -350,6 +354,7 @@ class LocalMcpHttpServer:
             tools=dict(tools),
             mount=mount,
             risk_default=risk_default,
+            source=effective_source,
         )
         with self._routes_lock:
             new_routes = dict(self._routes)
@@ -380,12 +385,13 @@ class LocalMcpHttpServer:
                 version=self.version,
                 description=self.description,
                 tools=dict(self.tools),
+                source="builtin",
             )
         return None
 
     def _route_to_ycp_ref(self, snap: _McpRouteSnapshot) -> Dict[str, Any]:
         host = _format_host_for_url(self._bind_host)
-        return {
+        ref: Dict[str, Any] = {
             "name": snap.server_name,
             "description": snap.description,
             "transport": "http",
@@ -394,6 +400,9 @@ class LocalMcpHttpServer:
             "mount": snap.mount,
             "riskDefault": snap.risk_default,
         }
+        if snap.source:
+            ref["source"] = snap.source
+        return ref
 
     def list_ycp_refs(self) -> List[Dict[str, Any]]:
         routes = self._routes
@@ -406,6 +415,7 @@ class LocalMcpHttpServer:
                 version=self.version,
                 description=self.description,
                 tools=dict(self.tools),
+                source="builtin",
             )
         if primary is not None:
             refs.append(self._route_to_ycp_ref(primary))
@@ -428,6 +438,7 @@ class LocalMcpHttpServer:
                         version=self.version,
                         description=self.description,
                         tools=dict(self.tools),
+                        source="builtin",
                     )
                     self._routes = new_routes
         self._loop = loop
@@ -656,6 +667,7 @@ class LocalMcpHttpServer:
             "headers": {"Authorization": f"Bearer {self.secret}"},
             "mount": "bot_and_tasks",
             "riskDefault": "write",
+            "source": "builtin",
         }
 
     def cancel_active_futures(self) -> None:
@@ -985,7 +997,11 @@ class YcpConnector:
 
     def expose_mcp_server(self, spec: Dict[str, Any]) -> None:
         """Declare an external standard MCP server (http / stdio) to expose to bound Bots."""
-        self._extra_mcp_servers.append(spec)
+        copied = dict(spec)
+        raw_src = copied.get("source")
+        norm_src = raw_src.strip() if isinstance(raw_src, str) else ""
+        copied["source"] = norm_src or "external"
+        self._extra_mcp_servers.append(copied)
         if "mcp" not in self.capabilities:
             self.capabilities.append("mcp")
 
@@ -1009,6 +1025,7 @@ class YcpConnector:
         tools: Dict[str, McpToolSpec],
         mount: str = "bot_and_tasks",
         risk_default: str = "write",
+        source: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Mount or atomically update a secondary MCP server route on this connector's loopback HTTP listener."""
         norm_path = LocalMcpHttpServer._normalize_route_path(path)
@@ -1018,6 +1035,7 @@ class YcpConnector:
             "tools": dict(tools),
             "mount": mount,
             "risk_default": risk_default,
+            "source": source,
         }
         if "mcp" not in self.capabilities:
             self.capabilities.append("mcp")
@@ -1029,6 +1047,7 @@ class YcpConnector:
             tools=tools,
             mount=mount,
             risk_default=risk_default,
+            source=source,
         )
 
     def unmount_dynamic_mcp_route(self, path: str) -> bool:
@@ -1052,6 +1071,7 @@ class YcpConnector:
                     tools=rmeta["tools"],
                     mount=rmeta["mount"],
                     risk_default=rmeta["risk_default"],
+                    source=rmeta.get("source"),
                 )
             for ref in mcp.list_ycp_refs():
                 rname = str(ref.get("name") or "")

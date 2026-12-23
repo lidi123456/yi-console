@@ -132,6 +132,11 @@ pub fn validate_mcp_server(spec: &McpServerRef, allow_stdio: bool) -> Result<()>
     {
         bail!("Invalid MCP server name `{name}`");
     }
+    if let Some(ref src) = spec.source {
+        if src.is_empty() || src.len() > 32 || !src.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            bail!("Invalid MCP server source on `{name}`");
+        }
+    }
     match spec.transport.as_str() {
         "http" => {
             let url = spec
@@ -1335,6 +1340,28 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_mcp_server(&env_spec, true).is_err());
+
+        // Valid known & forward-compatible custom `source` tags pass; empty / whitespace / oversize fail.
+        for ok_src in ["builtin", "external", "native", "custom_cloud_v2"] {
+            let s = McpServerRef {
+                name: "srv".into(),
+                transport: "http".into(),
+                url: Some("http://127.0.0.1:8080/mcp".into()),
+                source: Some(ok_src.into()),
+                ..Default::default()
+            };
+            assert!(validate_mcp_server(&s, false).is_ok(), "expected ok for source={ok_src}");
+        }
+        for bad_src in ["", "bad space", "bad\nline", &"a".repeat(33)] {
+            let s = McpServerRef {
+                name: "srv".into(),
+                transport: "http".into(),
+                url: Some("http://127.0.0.1:8080/mcp".into()),
+                source: Some(bad_src.into()),
+                ..Default::default()
+            };
+            assert!(validate_mcp_server(&s, false).is_err(), "expected err for source={bad_src:?}");
+        }
     }
 
     #[tokio::test]

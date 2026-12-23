@@ -49,7 +49,7 @@ Declared during `initialize`:
 - `outbox.stream` — consume transient streaming progress updates (`notifications/outbox/stream`) and support authorized Owner abort requests (`stream/abort`)
 - `outbox.react` — consume transient message reaction toggles (`notifications/outbox/react`, e.g., `Typing` indicator)
 - `interactions` — resolve pending interactions from external apps (`interactions/resolve`)
-- `mcp` — declare standard MCP servers via `initialize.mcpServers` and `notifications/mcp/list_changed` (`http` / `stdio`); YCP never bridges `tools/call`, and `yi-agentd` classifies tool risk from standard MCP `annotations.readOnlyHint` / `destructiveHint`
+- `mcp` — declare standard MCP servers via `initialize.mcpServers` and `notifications/mcp/list_changed` (`http` / `stdio`), optionally tagged with `source` (`builtin` / `external` / `native`) to distinguish connector-bundled tools from federated external or SaaS-native MCP servers; YCP never bridges `tools/call`, and `yi-agentd` classifies tool risk from standard MCP `annotations.readOnlyHint` / `destructiveHint`
 - `resources.context` — paginated thread history (`context/read`)
 - `resources.media` — on-demand attachment fetching (`media/fetch`, returning `dataBase64` or a local file path `localPath`)
 
