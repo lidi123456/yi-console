@@ -830,6 +830,46 @@ class TestYcpProtocolContracts(unittest.TestCase):
         for invalid in ("", "-bad", "_bad", "Upper", "a" * 65, "../escape", "bad/id", "bad id"):
             self.assertIsNone(rx.fullmatch(invalid), f"Expected {invalid!r} to be rejected by {pattern}")
 
+    def test_official_manifests_provide_complete_zh_i18n_and_schema_contract(self):
+        proto_dir = ROOT.parent / "protocol" / "ycp-v1"
+        schema = json.loads((proto_dir / "schemas" / "ycp-v1.schema.json").read_text(encoding="utf-8"))
+        manifest_props = schema["$defs"]["ConnectorManifest"]["properties"]
+        self.assertIn("i18n", manifest_props)
+        self.assertIn("ConnectorManifestI18n", schema["$defs"])
+        self.assertIn("ConnectorSetupI18n", schema["$defs"])
+
+        official_ids = ("email", "example-echo", "feishu-bot", "gitlab", "jira", "webhook", "wechat-ilink")
+        for cid in official_ids:
+            manifest = json.loads((ROOT / "connectors" / cid / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["id"], cid)
+            zh_meta = manifest.get("i18n", {}).get("zh")
+            self.assertIsInstance(zh_meta, dict, f"{cid}: missing i18n.zh")
+            self.assertTrue(isinstance(zh_meta.get("name"), str) and zh_meta["name"].strip(), f"{cid}: missing i18n.zh.name")
+            self.assertTrue(
+                isinstance(zh_meta.get("description"), str) and zh_meta["description"].strip(),
+                f"{cid}: missing i18n.zh.description",
+            )
+            setup_steps = manifest.get("setup", {}).get("steps")
+            if isinstance(setup_steps, list) and setup_steps:
+                zh_steps = zh_meta.get("setup", {}).get("steps")
+                self.assertIsInstance(zh_steps, list, f"{cid}: missing i18n.zh.setup.steps")
+                self.assertEqual(len(zh_steps), len(setup_steps), f"{cid}: i18n.zh.setup.steps length mismatch")
+
+            props = manifest.get("configSchema", {}).get("properties", {})
+            for field_key, prop in props.items():
+                self.assertIsInstance(prop.get("title"), str, f"{cid}.{field_key}: base title must remain a string")
+                zh_field = prop.get("x-i18n", {}).get("zh")
+                self.assertIsInstance(zh_field, dict, f"{cid}.{field_key}: missing x-i18n.zh")
+                self.assertTrue(
+                    isinstance(zh_field.get("title"), str) and zh_field["title"].strip(),
+                    f"{cid}.{field_key}: missing x-i18n.zh.title",
+                )
+                if isinstance(prop.get("description"), str) and prop["description"].strip():
+                    self.assertTrue(
+                        isinstance(zh_field.get("description"), str) and zh_field["description"].strip(),
+                        f"{cid}.{field_key}: missing x-i18n.zh.description",
+                    )
+
     def test_example_echo_uses_canonical_channel_types(self):
         tool = example_echo.conn._mcp_tools["echo_simulate_event"]
         ch_enum = tool.input_schema["properties"]["channelType"]["enum"]

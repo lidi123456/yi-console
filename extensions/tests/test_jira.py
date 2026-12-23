@@ -455,9 +455,19 @@ class TestManifestAndStaticGuards(unittest.TestCase):
 
     def test_zero_chinese_in_code_and_manifest(self) -> None:
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
-        for path in (JIRA_DIR / "manifest.json", JIRA_DIR / "main.py", Path(__file__)):
+        for path in (JIRA_DIR / "main.py", Path(__file__)):
             content = path.read_text(encoding="utf-8")
             self.assertIsNone(cjk_re.search(content), f"Found Chinese characters in {path.name}")
+        # Base manifest fields (outside explicit i18n / x-i18n overlays) must remain canonical English.
+        manifest = json.loads((JIRA_DIR / "manifest.json").read_text(encoding="utf-8"))
+        manifest.pop("i18n", None)
+        for prop in manifest.get("configSchema", {}).get("properties", {}).values():
+            if isinstance(prop, dict):
+                prop.pop("x-i18n", None)
+        self.assertIsNone(
+            cjk_re.search(json.dumps(manifest, ensure_ascii=False)),
+            "Found Chinese characters in base jira manifest.json fields",
+        )
 
     def test_mcp_server_and_tool_annotations(self) -> None:
         self.assertEqual(jira_mod.conn._mcp_server_name, "jira")

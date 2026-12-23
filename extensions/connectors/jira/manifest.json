@@ -18,6 +18,22 @@
       "Optionally restrict polling to comma-separated project keys, then test credentials and bind a Bot."
     ]
   },
+  "i18n": {
+    "zh": {
+      "name": "Jira",
+      "groupName": "Jira",
+      "description": "连接 Jira Cloud（REST API v3）与自建 Jira Server / Data Center（REST API v2 + PAT）：增量轮询工单指派、状态变更与评论，直接回复工单并暴露标准 Jira MCP 服务。",
+      "setup": {
+        "modeLabel": "Cloud 与 Server / DC",
+        "summary": "跟踪工单分配、状态变更与评论，直接回复并管理工单",
+        "steps": [
+          "填写 Jira 站点 Base URL（Jira Cloud 为 https://your-org.atlassian.net，或自建 Server / Data Center 地址）。",
+          "Jira Cloud 请选 cloud_basic 并填写账号邮箱与 Atlassian API Token；自建 Server / DC 请选 server_pat 并填写 PAT。",
+          "可选填逗号分隔的项目 Key（如 PROJ,OPS）限定监控范围，测试凭证通过后绑定 Bot 即可。"
+        ]
+      }
+    }
+  },
   "description": "Connects Jira Cloud (REST API v3 with ADF and /search/jql) and Jira Server / Data Center (REST API v2 with PAT): polls issue assignments, status transitions, and comments incrementally, posts outbound comments, reads issue context, and exposes a standard Jira MCP server.",
   "language": "python",
   "capabilities": ["inbox", "outbox", "mcp", "resources.context"],
@@ -29,44 +45,86 @@
       "baseUrl": {
         "type": "string",
         "title": "Jira Base URL",
-        "description": "Site root URL, e.g. https://your-org.atlassian.net or https://jira.corp.local/jira"
+        "description": "Site root URL, e.g. https://your-org.atlassian.net or https://jira.corp.local/jira",
+        "x-i18n": {
+          "zh": {
+            "title": "Jira 站点地址",
+            "description": "站点根 URL，例如 https://your-org.atlassian.net 或 https://jira.corp.local/jira。"
+          }
+        }
       },
       "authMode": {
         "type": "string",
         "title": "Auth Mode",
         "enum": ["cloud_basic", "server_pat"],
         "default": "cloud_basic",
-        "description": "Use cloud_basic (Email + API Token, REST API v3) for Jira Cloud or server_pat (Personal Access Token, REST API v2) for Jira Server / Data Center."
+        "description": "Use cloud_basic (Email + API Token, REST API v3) for Jira Cloud or server_pat (Personal Access Token, REST API v2) for Jira Server / Data Center.",
+        "x-i18n": {
+          "zh": {
+            "title": "认证模式",
+            "description": "Jira Cloud 请选 cloud_basic（邮箱 + API Token，REST API v3）；自建 Jira Server / Data Center 请选 server_pat（个人访问令牌 PAT，REST API v2）。"
+          }
+        }
       },
       "apiToken": {
         "type": "string",
         "title": "API Token / PAT",
         "x-secret": true,
-        "description": "Atlassian API token (Jira Cloud) or Personal Access Token (Jira Server / Data Center)."
+        "description": "Atlassian API token (Jira Cloud) or Personal Access Token (Jira Server / Data Center).",
+        "x-i18n": {
+          "zh": {
+            "title": "API Token / 个人访问令牌（PAT）",
+            "description": "Atlassian API Token（Jira Cloud）或个人访问令牌 PAT（Jira Server / Data Center）。"
+          }
+        }
       },
       "email": {
         "type": "string",
         "title": "Account Email (Jira Cloud)",
-        "description": "Required when Auth Mode is cloud_basic."
+        "description": "Required when Auth Mode is cloud_basic.",
+        "x-i18n": {
+          "zh": {
+            "title": "账号邮箱（Jira Cloud）",
+            "description": "当认证模式为 cloud_basic 时必填。"
+          }
+        }
       },
       "projects": {
         "type": "string",
         "title": "Project Keys",
-        "description": "Optional comma-separated Jira project keys to scope polling (e.g. PROJ,OPS)."
+        "description": "Optional comma-separated Jira project keys to scope polling (e.g. PROJ,OPS).",
+        "x-i18n": {
+          "zh": {
+            "title": "项目 Key（可选）",
+            "description": "可选，逗号分隔的 Jira 项目 Key，用于限定轮询范围（如 PROJ,OPS）。"
+          }
+        }
       },
       "jql": {
         "type": "string",
         "title": "Custom JQL",
         "default": "assignee = currentUser() OR watcher = currentUser() ORDER BY updated DESC",
         "x-advanced": true,
-        "description": "Optional custom JQL filter used for polling tracked issues."
+        "description": "Optional custom JQL filter used for polling tracked issues.",
+        "x-i18n": {
+          "zh": {
+            "title": "自定义 JQL",
+            "description": "可选，用于轮询跟踪工单的自定义 JQL 过滤条件。"
+          }
+        }
       },
       "watchComments": {
         "type": "boolean",
         "title": "Watch Comments",
         "default": true,
         "x-advanced": true,
-        "description": "Emit inbound events when new comments from other users are added to tracked issues."
+        "description": "Emit inbound events when new comments from other users are added to tracked issues.",
+        "x-i18n": {
+          "zh": {
+            "title": "监控工单评论",
+            "description": "所跟踪工单有其他用户新增评论时，向 Bot 推送入站事件。"
+          }
+        }
       },
       "pollIntervalSec": {
         "type": "integer",
@@ -75,7 +133,13 @@
         "minimum": 15,
         "maximum": 3600,
         "x-advanced": true,
-        "description": "Polling interval in seconds (clamped between 15 and 3600)."
+        "description": "Polling interval in seconds (clamped between 15 and 3600).",
+        "x-i18n": {
+          "zh": {
+            "title": "轮询间隔（秒）",
+            "description": "轮询周期（秒，范围限制在 15~3600）。"
+          }
+        }
       },
       "maxIssuesPerPoll": {
         "type": "integer",
@@ -84,13 +148,25 @@
         "minimum": 1,
         "maximum": 100,
         "x-advanced": true,
-        "description": "Maximum number of issues fetched per poll cycle (clamped between 1 and 100)."
+        "description": "Maximum number of issues fetched per poll cycle (clamped between 1 and 100).",
+        "x-i18n": {
+          "zh": {
+            "title": "单次轮询最大工单数",
+            "description": "单次轮询周期内拉取的最大工单数（范围限制在 1~100）。"
+          }
+        }
       },
       "caBundlePath": {
         "type": "string",
         "title": "CA Bundle Path",
         "x-advanced": true,
-        "description": "Optional PEM CA certificate bundle path for self-hosted Jira Server / Data Center."
+        "description": "Optional PEM CA certificate bundle path for self-hosted Jira Server / Data Center.",
+        "x-i18n": {
+          "zh": {
+            "title": "CA 证书路径（PEM）",
+            "description": "可选，用于自建 Jira Server / Data Center 的 PEM CA 证书包路径。"
+          }
+        }
       }
     }
   }

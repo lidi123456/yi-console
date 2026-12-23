@@ -11,6 +11,16 @@
     "summary": "Zero-dependency sandbox for testing rules, confirmation cards, and standard MCP tools.",
     "supportsOwnerClaim": true
   },
+  "i18n": {
+    "zh": {
+      "name": "示例回声连接器",
+      "description": "最小化 YCP v1.0 参考实现（零依赖 Python），用于测试入站事件、出站投递、互动确认卡片与标准 MCP 暴露。",
+      "setup": {
+        "modeLabel": "本地沙盒",
+        "summary": "零依赖本地沙盒，用于测试过滤规则、确认卡片与标准 MCP 工具。"
+      }
+    }
+  },
   "description": "Minimal reference YCP v1.0 connector (Python, zero dependencies) for testing inbox, outbox, interactive cards, and standard MCP exposure.",
   "language": "python",
   "capabilities": ["inbox", "outbox", "outbox.interactive", "outbox.update", "mcp", "resources.context"],
@@ -21,7 +31,12 @@
       "prefix": {
         "type": "string",
         "title": "Echo Prefix",
-        "default": "[echo]"
+        "default": "[echo]",
+        "x-i18n": {
+          "zh": {
+            "title": "回声前缀"
+          }
+        }
       }
     }
   }

@@ -278,11 +278,20 @@ class TestWeChatILinkStaticAndManifest(unittest.TestCase):
 
     def test_zero_cjk_characters_in_code_and_manifest(self) -> None:
         cjk_re = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
-        for path in (MANIFEST_JSON, MAIN_PY, Path(__file__)):
+        for path in (MAIN_PY, Path(__file__)):
             text = path.read_text(encoding="utf-8")
             match = cjk_re.search(text)
             if match is not None:
                 self.fail(f"Unexpected CJK character {match.group(0)!r} found in {path.name}")
+        # Base manifest fields (outside explicit i18n / x-i18n overlays) must remain canonical English.
+        manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
+        manifest.pop("i18n", None)
+        for prop in manifest.get("configSchema", {}).get("properties", {}).values():
+            if isinstance(prop, dict):
+                prop.pop("x-i18n", None)
+        match = cjk_re.search(json.dumps(manifest, ensure_ascii=False))
+        if match is not None:
+            self.fail(f"Unexpected CJK character {match.group(0)!r} found in base manifest.json fields")
 
     def test_base_url_validation(self) -> None:
         self.assertEqual(wx.validate_ilink_base_url("https://ilinkai.weixin.qq.com/"), "https://ilinkai.weixin.qq.com")

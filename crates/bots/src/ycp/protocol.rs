@@ -472,6 +472,107 @@ pub struct ConnectorSetup {
     pub supports_owner_claim: bool,
 }
 
+/// Localized UI-facing overrides for `ConnectorSetup` (`manifest.json` `i18n.<lang>.setup`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorSetupI18n {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<String>>,
+}
+
+/// Localized UI-facing overrides for `ConnectorManifest` (`manifest.json` `i18n.<lang>`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorManifestI18n {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<ConnectorSetupI18n>,
+}
+
+/// Resiliently deserialize `manifest.json`'s optional `i18n` map so an explicit `null`,
+/// non-object value, or malformed locale sub-entry never invalidates the entire connector manifest.
+fn deserialize_manifest_i18n<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, ConnectorManifestI18n>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Object(entries)) = raw else {
+        return Ok(HashMap::new());
+    };
+    let mut out = HashMap::new();
+    for (locale_key, entry_val) in entries {
+        if locale_key.trim().is_empty() {
+            continue;
+        }
+        let Some(obj) = entry_val.as_object() else {
+            continue;
+        };
+        let name = obj.get("name").and_then(Value::as_str).map(str::to_string);
+        let group_name = obj
+            .get("groupName")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let setup = obj.get("setup").and_then(Value::as_object).and_then(|sobj| {
+            let mode_label = sobj
+                .get("modeLabel")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let summary = sobj
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let steps = sobj.get("steps").and_then(Value::as_array).and_then(|arr| {
+                let items: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if items.is_empty() {
+                    None
+                } else {
+                    Some(items)
+                }
+            });
+            if mode_label.is_none() && summary.is_none() && steps.is_none() {
+                None
+            } else {
+                Some(ConnectorSetupI18n {
+                    mode_label,
+                    summary,
+                    steps,
+                })
+            }
+        });
+        if name.is_none() && group_name.is_none() && description.is_none() && setup.is_none() {
+            continue;
+        }
+        out.insert(
+            locale_key,
+            ConnectorManifestI18n {
+                name,
+                group_name,
+                description,
+                setup,
+            },
+        );
+    }
+    Ok(out)
+}
+
 /// Discovered `manifest.json` for a managed connector under `extensions/connectors/<dir>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -498,6 +599,13 @@ pub struct ConnectorManifest {
     pub developer_only: bool,
     #[serde(default)]
     pub setup: Option<ConnectorSetup>,
+    /// Optional per-locale UI text overrides keyed by BCP 47 language tag (e.g. `"zh"`, `"en"`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_manifest_i18n",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub i18n: HashMap<String, ConnectorManifestI18n>,
     pub command: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -583,5 +691,126 @@ mod tests {
                 "8080",
             ]
         );
+    }
+
+    #[test]
+    fn connector_manifest_i18n_roundtrips_and_defaults_empty() {
+        let legacy: ConnectorManifest = serde_json::from_str(
+            r#"{
+                "id": "demo",
+                "name": "Demo",
+                "command": ["python3", "main.py"],
+                "configSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "title": "Base URL",
+                            "description": "Service URL"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.i18n.is_empty());
+        let legacy_val = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_val.get("i18n").is_none());
+
+        let localized: ConnectorManifest = serde_json::from_str(
+            r#"{
+                "id": "demo",
+                "name": "Demo",
+                "command": ["python3", "main.py"],
+                "i18n": {
+                    "zh": {
+                        "name": "\u793a\u4f8b",
+                        "groupName": "\u793a\u4f8b\u5e94\u7528",
+                        "description": "\u793a\u4f8b\u8fde\u63a5\u5668",
+                        "setup": {
+                            "modeLabel": "\u4ee4\u724c\u6a21\u5f0f",
+                            "summary": "\u5feb\u901f\u63a5\u5165\u793a\u4f8b\u5e94\u7528",
+                            "steps": ["\u7b2c\u4e00\u6b65", "\u7b2c\u4e8c\u6b65"]
+                        }
+                    }
+                },
+                "configSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "title": "Base URL",
+                            "description": "Service URL",
+                            "x-i18n": {
+                                "zh": {
+                                    "title": "\u670d\u52a1\u5730\u5740",
+                                    "description": "\u8f93\u5165\u670d\u52a1 URL"
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let zh = localized.i18n.get("zh").expect("zh i18n entry");
+        assert_eq!(zh.name.as_deref(), Some("\u{793a}\u{4f8b}"));
+        assert_eq!(zh.group_name.as_deref(), Some("\u{793a}\u{4f8b}\u{5e94}\u{7528}"));
+        let setup = zh.setup.as_ref().expect("zh setup entry");
+        assert_eq!(setup.mode_label.as_deref(), Some("\u{4ee4}\u{724c}\u{6a21}\u{5f0f}"));
+        assert_eq!(setup.steps.as_ref().map(Vec::len), Some(2));
+        let serialized = serde_json::to_value(&localized).unwrap();
+        assert_eq!(
+            serialized["configSchema"]["properties"]["url"]["x-i18n"]["zh"]["title"],
+            "\u{670d}\u{52a1}\u{5730}\u{5740}"
+        );
+    }
+
+    #[test]
+    fn connector_manifest_i18n_tolerates_null_and_malformed_entries() {
+        let null_i18n: ConnectorManifest = serde_json::from_str(
+            r#"{"id":"demo","name":"Demo","command":["python3","main.py"],"i18n":null}"#,
+        )
+        .unwrap();
+        assert!(null_i18n.i18n.is_empty());
+
+        let array_i18n: ConnectorManifest = serde_json::from_str(
+            r#"{"id":"demo","name":"Demo","command":["python3","main.py"],"i18n":["bad"]}"#,
+        )
+        .unwrap();
+        assert!(array_i18n.i18n.is_empty());
+
+        let mixed: ConnectorManifest = serde_json::from_str(
+            r#"{
+                "id": "demo",
+                "name": "Demo",
+                "command": ["python3", "main.py"],
+                "i18n": {
+                    "": { "name": "Ignored empty key" },
+                    "zh": "not-an-object",
+                    "es": { "name": 123, "setup": "invalid" },
+                    "de": {
+                        "name": 42,
+                        "groupName": "Deutsch",
+                        "setup": { "modeLabel": "Token", "steps": ["Step 1", 99, "Step 2"] }
+                    },
+                    "fr": { "name": "Demo FR" }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(!mixed.i18n.contains_key(""));
+        assert!(!mixed.i18n.contains_key("zh"));
+        assert!(!mixed.i18n.contains_key("es"));
+        let de = mixed.i18n.get("de").expect("de entry salvaged");
+        assert_eq!(de.name, None);
+        assert_eq!(de.group_name.as_deref(), Some("Deutsch"));
+        let de_setup = de.setup.as_ref().expect("de setup salvaged");
+        assert_eq!(de_setup.mode_label.as_deref(), Some("Token"));
+        assert_eq!(
+            de_setup.steps.as_deref(),
+            Some(&["Step 1".to_string(), "Step 2".to_string()][..])
+        );
+        assert_eq!(mixed.i18n.get("fr").and_then(|f| f.name.as_deref()), Some("Demo FR"));
     }
 }

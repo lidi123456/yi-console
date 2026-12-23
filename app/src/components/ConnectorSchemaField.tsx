@@ -1,7 +1,8 @@
 // Shared typed JSON-Schema form controls for connectors and interactive auth steps.
 
 import { useEffect, useState } from 'react';
-import { getT } from '../i18n';
+import { getT, useLang } from '../i18n';
+import { effectiveConnectorLocale, resolveSchemaFieldText } from '../connectorI18n';
 import type { SchemaProp } from '../bots';
 
 const t = getT('bots');
@@ -34,6 +35,8 @@ const NUM_DRAFT_RE = /^(?:-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d*)?|-?\.?)$/;
 
 function SchemaNumberField({
   labelText,
+  description,
+  placeholder,
   prop,
   value,
   required,
@@ -41,6 +44,8 @@ function SchemaNumberField({
   onClear,
 }: {
   labelText: string;
+  description?: string;
+  placeholder: string;
   prop: SchemaProp;
   value: unknown;
   required?: boolean;
@@ -70,7 +75,7 @@ function SchemaNumberField({
         inputMode={isInteger ? 'numeric' : 'decimal'}
         autoComplete="off"
         value={draft}
-        placeholder={prop.default !== undefined ? String(prop.default) : ''}
+        placeholder={placeholder}
         onChange={(e) => {
           const rawVal = e.target.value;
           const allowed = isInteger ? INT_DRAFT_RE : NUM_DRAFT_RE;
@@ -96,7 +101,7 @@ function SchemaNumberField({
           setDraft(formatNumericValue(value));
         }}
       />
-      {prop.description && <span className="muted small">{prop.description}</span>}
+      {description && <span className="muted small">{description}</span>}
     </div>
   );
 }
@@ -117,7 +122,16 @@ export function SchemaField({
   onChange: (nextVal: unknown) => void;
   onClear: () => void;
 }) {
-  const labelText = prop.title || fieldKey;
+  const [langPref, lang] = useLang();
+  const locale = effectiveConnectorLocale(
+    langPref,
+    lang,
+    typeof navigator !== 'undefined' ? navigator.language : undefined,
+  );
+  const resolved = resolveSchemaFieldText(prop, fieldKey, locale);
+  const labelText = resolved.title;
+  const description = resolved.description;
+  const placeholder = resolved.placeholder ?? (prop.default !== undefined ? String(prop.default) : '');
 
   if (prop.type === 'boolean') {
     const checked =
@@ -135,7 +149,7 @@ export function SchemaField({
             {required && <span className="conn-req">*</span>}
           </span>
         </label>
-        {prop.description && <span className="muted small">{prop.description}</span>}
+        {description && <span className="muted small">{description}</span>}
       </div>
     );
   }
@@ -178,7 +192,7 @@ export function SchemaField({
             </option>
           ))}
         </select>
-        {prop.description && <span className="muted small">{prop.description}</span>}
+        {description && <span className="muted small">{description}</span>}
       </div>
     );
   }
@@ -187,6 +201,8 @@ export function SchemaField({
     return (
       <SchemaNumberField
         labelText={labelText}
+        description={description}
+        placeholder={placeholder}
         prop={prop}
         value={value}
         required={required}
@@ -205,10 +221,10 @@ export function SchemaField({
       <input
         type={prop['x-secret'] ? 'password' : 'text'}
         value={value !== undefined && value !== null ? String(value) : ''}
-        placeholder={prop.default !== undefined ? String(prop.default) : ''}
+        placeholder={placeholder}
         onChange={(e) => onChange(e.target.value)}
       />
-      {prop.description && <span className="muted small">{prop.description}</span>}
+      {description && <span className="muted small">{description}</span>}
     </div>
   );
 }

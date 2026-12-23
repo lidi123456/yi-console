@@ -8,6 +8,7 @@
 import { createContext, useCallback, useContext, useSyncExternalStore } from 'react';
 import { createBotAttentionAutoResolver, type AutoResolveResult } from './botAttention';
 import { getT } from './i18n';
+import type { ConnectorManifestI18n, SchemaFieldLocaleText } from './connectorI18n';
 import { rpc } from './transport';
 import type { AgentId, SessionInfo } from './types';
 
@@ -588,6 +589,7 @@ export interface DiscoveredManifest {
   dir: string;
   configSchema?: Record<string, unknown>;
   setup?: ConnectorSetup;
+  i18n?: Record<string, ConnectorManifestI18n>;
 }
 
 export interface SchemaProp {
@@ -600,6 +602,8 @@ export interface SchemaProp {
   'x-secret'?: boolean;
   'x-ui'?: string;
   'x-advanced'?: boolean;
+  'x-placeholder'?: string;
+  'x-i18n'?: Record<string, SchemaFieldLocaleText>;
 }
 
 export interface ConnectorAuthQr {

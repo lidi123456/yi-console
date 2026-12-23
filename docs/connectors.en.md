@@ -72,7 +72,8 @@ asyncio.run(conn.run())
    - `"group"` / `"groupName"` (merge multiple variants of the same app under one card)
    - `"developerOnly": true` (hide until Developer Mode is toggled on)
    - `"setup"` (guided credential steps `steps`, `docsUrl`, `recommended`, `experimental`, `supportsOwnerClaim`, `authType`: `credentials` / `oauth` / `bridge` / `qrcode` / `interactive`)
-   - `"configSchema"` supports per-property `"x-secret": true` (secret masking/redaction) and `"x-advanced": true` (collapsed under Advanced Settings)
+   - `"i18n"` (optional per-locale map keyed by BCP 47 tag such as `"zh"` / `"en"` providing localized `name`, `groupName`, `description`, and `setup.{modeLabel,summary,steps}` for UI display while keeping canonical base strings backward-compatible)
+   - `"configSchema"` supports per-property `"x-secret": true` (secret masking/redaction), `"x-advanced": true` (collapsed under Advanced Settings), optional `"x-placeholder"`, and `"x-i18n"` (BCP 47 locale map of `{ "title", "description", "placeholder" }` resolved automatically against the user's system/UI language)
    - Support a `--check-config` CLI flag reading `YCP_CONFIG_JSON` and printing `{"ok": true/false, "detail"/"error": "..."}` for instant credential validation on "Test connection".
    - For `"authType": "qrcode"` or `"interactive"`, implement the single-process JSON-Lines `--auth` session protocol (see [`protocol/ycp-v1/SPEC.en.md`](../protocol/ycp-v1/SPEC.en.md) §2.1) for QR login, Device Flow, 2FA step-up, and re-authentication in edit modals (credentials are merged atomically inside `yi-agentd` and never returned to the browser).
 

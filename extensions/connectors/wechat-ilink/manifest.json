@@ -18,6 +18,22 @@
     ],
     "supportsOwnerClaim": true
   },
+  "i18n": {
+    "zh": {
+      "name": "微信（个人 ClawBot / iLink）",
+      "groupName": "微信",
+      "description": "通过 ClawBot / iLink 长轮询协议接入个人微信：支持二维码扫码登录、文本与附件元信息摘要、context_token 回复路由、防误触文本审批与内嵌微信 MCP 服务。",
+      "setup": {
+        "modeLabel": "个人扫码接入",
+        "summary": "扫码接入个人微信，随时私聊指挥 Bot 与确认审批",
+        "steps": [
+          "点击下方「获取登录二维码」生成个人微信 ClawBot 授权二维码。",
+          "使用手机微信扫码并在手机端确认登录，守护进程将自动注入凭证（无需手动复制 Token）。",
+          "勾选自动认领主人身份后点击保存；连接成功后在微信给机器人发条消息即可开始对话。"
+        ]
+      }
+    }
+  },
   "description": "Connects a personal WeChat account via the ClawBot / iLink long-polling protocol: supports interactive QR login, inbound text and attachment metadata summaries, context_token reply routing, anti-misclick plain-text confirmations, and an embedded WeChat MCP server.",
   "language": "python",
   "capabilities": ["inbox", "outbox", "interactions", "mcp"],
@@ -29,34 +45,64 @@
       "botToken": {
         "type": "string",
         "title": "Bot Token",
-        "x-secret": true
+        "x-secret": true,
+        "x-i18n": {
+          "zh": {
+            "title": "机器人令牌（Bot Token）"
+          }
+        }
       },
       "botId": {
         "type": "string",
         "title": "Bot ID (ilink_bot_id)",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "机器人 ID（ilink_bot_id）"
+          }
+        }
       },
       "ownerUserId": {
         "type": "string",
         "title": "Owner User ID (ilink_user_id)",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "主人用户 ID（ilink_user_id）"
+          }
+        }
       },
       "baseUrl": {
         "type": "string",
         "title": "iLink API Base URL",
         "default": "https://ilinkai.weixin.qq.com",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "iLink API 地址"
+          }
+        }
       },
       "skRouteTag": {
         "type": "string",
         "title": "SK Route Tag",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "SK 路由标签"
+          }
+        }
       },
       "sendTyping": {
         "type": "boolean",
         "title": "Send Typing Indicator Before Replying",
         "default": true,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "回复前发送「正在输入」状态"
+          }
+        }
       },
       "pollTimeoutSec": {
         "type": "integer",
@@ -64,7 +110,12 @@
         "default": 35,
         "minimum": 5,
         "maximum": 60,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "长轮询超时时间（秒）"
+          }
+        }
       },
       "bareApprovalWindowSec": {
         "type": "integer",
@@ -72,7 +123,12 @@
         "default": 300,
         "minimum": 60,
         "maximum": 1800,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "快捷审批回复有效窗口（秒）"
+          }
+        }
       }
     }
   }

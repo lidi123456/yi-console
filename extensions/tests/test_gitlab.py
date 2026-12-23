@@ -639,10 +639,19 @@ class TestGitLabManifestAndHardening(unittest.TestCase):
         manifest_text = (GITLAB_DIR / "manifest.json").read_text(encoding="utf-8")
         main_text = (GITLAB_DIR / "main.py").read_text(encoding="utf-8")
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
-        self.assertIsNone(cjk_re.search(manifest_text), "manifest.json must contain zero Chinese characters")
         self.assertIsNone(cjk_re.search(main_text), "main.py must contain zero Chinese characters")
 
         manifest = json.loads(manifest_text)
+        # Base manifest fields (outside explicit i18n / x-i18n overlays) must remain canonical English.
+        base_manifest = json.loads(manifest_text)
+        base_manifest.pop("i18n", None)
+        for prop in base_manifest.get("configSchema", {}).get("properties", {}).values():
+            if isinstance(prop, dict):
+                prop.pop("x-i18n", None)
+        self.assertIsNone(
+            cjk_re.search(json.dumps(base_manifest, ensure_ascii=False)),
+            "base manifest.json fields must contain zero Chinese characters",
+        )
         self.assertEqual(manifest["id"], "gitlab")
         self.assertEqual(manifest["name"], "GitLab")
         self.assertEqual(manifest["version"], "1.0.0")

@@ -30,6 +30,22 @@
       "Optionally list comma-separated project paths (e.g. org/team/repo) to watch MR/Issue comments and failed pipelines, then test the connection."
     ]
   },
+  "i18n": {
+    "zh": {
+      "name": "GitLab",
+      "groupName": "GitLab",
+      "description": "连接 GitLab Cloud 或自建实例：监控 Todos、MR/Issue 讨论与失败的 CI/CD 流水线，直接回复评论、读取线程历史并暴露 GitLab MCP 服务。",
+      "setup": {
+        "modeLabel": "云端与私有部署",
+        "summary": "跟踪 Todos、MR/Issue 讨论与失败流水线，直接回复评论",
+        "steps": [
+          "在 GitLab「用户设置 → Access Tokens」（或自建 GitLab 实例）创建具备 api 权限的访问令牌（只读监控可选 read_api）。",
+          "填写 GitLab Base URL（支持 https://gitlab.com 或含子路径的自建地址）并粘贴访问令牌。",
+          "可选填逗号分隔的项目路径（如 org/team/repo）以监控 MR/Issue 评论和失败流水线，留空则仅监控个人 Todos。"
+        ]
+      }
+    }
+  },
   "configSchema": {
     "type": "object",
     "required": [
@@ -41,39 +57,75 @@
         "type": "string",
         "title": "GitLab Base URL",
         "default": "https://gitlab.com",
-        "description": "GitLab Cloud (https://gitlab.com) or Self-Hosted instance URL (sub-paths such as https://git.corp.local/gitlab are supported)."
+        "description": "GitLab Cloud (https://gitlab.com) or Self-Hosted instance URL (sub-paths such as https://git.corp.local/gitlab are supported).",
+        "x-i18n": {
+          "zh": {
+            "title": "GitLab 实例地址",
+            "description": "GitLab Cloud（https://gitlab.com）或自建实例地址（支持如 https://git.corp.local/gitlab 的子路径）。"
+          }
+        }
       },
       "token": {
         "type": "string",
         "title": "Access Token",
         "x-secret": true,
-        "description": "Personal, Project, or Group Access Token (scope: api)."
+        "description": "Personal, Project, or Group Access Token (scope: api).",
+        "x-i18n": {
+          "zh": {
+            "title": "访问令牌（Access Token）",
+            "description": "Personal、Project 或 Group Access Token（需要 api 权限）。"
+          }
+        }
       },
       "projects": {
         "type": "string",
         "title": "Projects (optional)",
-        "description": "Comma-separated project paths (e.g. group/sub/repo) or numeric IDs to monitor MR/Issue comments and failed pipelines. Leave empty to watch your Todos only."
+        "description": "Comma-separated project paths (e.g. group/sub/repo) or numeric IDs to monitor MR/Issue comments and failed pipelines. Leave empty to watch your Todos only.",
+        "x-i18n": {
+          "zh": {
+            "title": "监控项目（可选）",
+            "description": "逗号分隔的项目路径（如 group/sub/repo）或数字 ID，用于监控 MR/Issue 评论和失败流水线。留空则仅监控个人 Todos。"
+          }
+        }
       },
       "watchTodos": {
         "type": "boolean",
         "title": "Watch Todos",
         "default": true,
         "x-advanced": true,
-        "description": "Poll pending GitLab Todos (mentions, review requests, assignments, failed builds)."
+        "description": "Poll pending GitLab Todos (mentions, review requests, assignments, failed builds).",
+        "x-i18n": {
+          "zh": {
+            "title": "监控 Todos",
+            "description": "轮询待处理的 GitLab Todos（提及、评审请求、指派、构建失败等）。"
+          }
+        }
       },
       "watchComments": {
         "type": "boolean",
         "title": "Watch MR & Issue Comments",
         "default": true,
         "x-advanced": true,
-        "description": "Poll new comments on recently updated Merge Requests and Issues in configured projects."
+        "description": "Poll new comments on recently updated Merge Requests and Issues in configured projects.",
+        "x-i18n": {
+          "zh": {
+            "title": "监控 MR 与 Issue 评论",
+            "description": "轮询所配置项目中近期更新的 Merge Request 和 Issue 新评论。"
+          }
+        }
       },
       "watchPipelines": {
         "type": "boolean",
         "title": "Watch Failed Pipelines",
         "default": true,
         "x-advanced": true,
-        "description": "Poll failed CI/CD pipelines in configured projects and emit high-priority alerts."
+        "description": "Poll failed CI/CD pipelines in configured projects and emit high-priority alerts.",
+        "x-i18n": {
+          "zh": {
+            "title": "监控失败流水线",
+            "description": "轮询所配置项目中失败的 CI/CD 流水线并触发高优先级告警。"
+          }
+        }
       },
       "pollIntervalSec": {
         "type": "integer",
@@ -82,7 +134,13 @@
         "minimum": 10,
         "maximum": 3600,
         "x-advanced": true,
-        "description": "Polling interval in seconds (clamped to 10..3600)."
+        "description": "Polling interval in seconds (clamped to 10..3600).",
+        "x-i18n": {
+          "zh": {
+            "title": "轮询间隔（秒）",
+            "description": "轮询周期（秒，范围限制在 10~3600）。"
+          }
+        }
       },
       "maxItemsPerPoll": {
         "type": "integer",
@@ -91,13 +149,25 @@
         "minimum": 1,
         "maximum": 100,
         "x-advanced": true,
-        "description": "Maximum number of items fetched per endpoint per poll cycle (clamped to 1..100)."
+        "description": "Maximum number of items fetched per endpoint per poll cycle (clamped to 1..100).",
+        "x-i18n": {
+          "zh": {
+            "title": "单次轮询最大条数",
+            "description": "每个接口在单次轮询周期内拉取的最大条目数（范围限制在 1~100）。"
+          }
+        }
       },
       "caBundlePath": {
         "type": "string",
         "title": "Custom CA Bundle Path (PEM)",
         "x-advanced": true,
-        "description": "Optional path to a private CA certificate PEM file for self-hosted GitLab instances."
+        "description": "Optional path to a private CA certificate PEM file for self-hosted GitLab instances.",
+        "x-i18n": {
+          "zh": {
+            "title": "自定义 CA 证书路径（PEM）",
+            "description": "可选，用于自建 GitLab 实例的私有 CA 证书 PEM 文件路径。"
+          }
+        }
       }
     }
   }

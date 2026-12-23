@@ -17,6 +17,22 @@
       "Test the configuration, save, and bind this connector to one or more Bots."
     ]
   },
+  "i18n": {
+    "zh": {
+      "name": "通用 Webhook 网关",
+      "groupName": "Webhook",
+      "description": "零依赖通用 HTTP Webhook 网关，支持入站告警/事件接入（Sentry、Alertmanager、Grafana、GitHub、GitLab 及通用 JSON/文本）、带 SSRF 防护的出站预设推送与标准 MCP 工具。",
+      "setup": {
+        "modeLabel": "通用收发网关",
+        "summary": "接收告警与任意 HTTP Webhook，按预设推送外部通知",
+        "steps": [
+          "启用本机入站 HTTP 监听并设置端口与入站密钥（支持 Bearer、X-Webhook-Token 与 HMAC-SHA256 验签）。",
+          "如需向外部群或告警平台推送消息，填写出站 Webhook URL 并选择对应预设（Generic JSON、飞书、企微、钉钉、Slack、Bark、ntfy）。",
+          "点击「测试连接」校验端口与配置，保存并绑定到需要接收告警或发送通知的 Bot。"
+        ]
+      }
+    }
+  },
   "description": "Zero-dependency universal HTTP webhook gateway supporting inbound alert/event ingestion (Sentry, Prometheus Alertmanager, Grafana, GitHub, GitLab, generic JSON/text), SSRF-protected outbound delivery presets, and standard MCP tools.",
   "language": "python",
   "capabilities": ["inbox", "outbox", "mcp"],
@@ -28,7 +44,13 @@
         "type": "boolean",
         "title": "Enable Inbound HTTP Listener",
         "default": true,
-        "description": "Start a local HTTP server to receive incoming webhooks and forward them to bound Bots."
+        "description": "Start a local HTTP server to receive incoming webhooks and forward them to bound Bots.",
+        "x-i18n": {
+          "zh": {
+            "title": "启用入站 HTTP 监听",
+            "description": "启动本地 HTTP 服务接收外部 Webhook 请求，并转发给已绑定的 Bot。"
+          }
+        }
       },
       "listenPort": {
         "type": "integer",
@@ -36,18 +58,36 @@
         "default": 19880,
         "minimum": 1,
         "maximum": 65535,
-        "description": "TCP port for the inbound webhook HTTP listener (1-65535)."
+        "description": "TCP port for the inbound webhook HTTP listener (1-65535).",
+        "x-i18n": {
+          "zh": {
+            "title": "入站监听端口",
+            "description": "入站 Webhook HTTP 监听使用的 TCP 端口（1~65535）。"
+          }
+        }
       },
       "inboundSecret": {
         "type": "string",
         "title": "Inbound Auth Secret",
         "x-secret": true,
-        "description": "Optional shared secret verified via Authorization: Bearer, X-Webhook-Token, or HMAC-SHA256 signature headers."
+        "description": "Optional shared secret verified via Authorization: Bearer, X-Webhook-Token, or HMAC-SHA256 signature headers.",
+        "x-i18n": {
+          "zh": {
+            "title": "入站鉴权密钥",
+            "description": "可选共享密钥，支持通过 Authorization: Bearer、X-Webhook-Token 或 HMAC-SHA256 签名头校验。"
+          }
+        }
       },
       "outboundUrl": {
         "type": "string",
         "title": "Outbound Webhook URL",
-        "description": "Target HTTP(S) URL for outbound Bot replies, notifications, and webhook_send MCP calls."
+        "description": "Target HTTP(S) URL for outbound Bot replies, notifications, and webhook_send MCP calls.",
+        "x-i18n": {
+          "zh": {
+            "title": "出站 Webhook 地址",
+            "description": "用于 Bot 回复、主动通知及 webhook_send MCP 调用的目标 HTTP(S) URL。"
+          }
+        }
       },
       "outboundPreset": {
         "type": "string",
@@ -62,21 +102,39 @@
           "ntfy"
         ],
         "default": "generic_json",
-        "description": "Payload format and signing scheme used for outbound webhook delivery."
+        "description": "Payload format and signing scheme used for outbound webhook delivery.",
+        "x-i18n": {
+          "zh": {
+            "title": "出站报文预设",
+            "description": "出站 Webhook 推送使用的报文格式与签名方案。"
+          }
+        }
       },
       "listenHost": {
         "type": "string",
         "title": "Inbound Listen Host",
         "default": "127.0.0.1",
         "x-advanced": true,
-        "description": "Bind address for the inbound HTTP listener (use 127.0.0.1 for local or reverse-proxied access)."
+        "description": "Bind address for the inbound HTTP listener (use 127.0.0.1 for local or reverse-proxied access).",
+        "x-i18n": {
+          "zh": {
+            "title": "入站监听地址",
+            "description": "入站 HTTP 服务的绑定地址（本地或经反向代理访问建议使用 127.0.0.1）。"
+          }
+        }
       },
       "listenPath": {
         "type": "string",
         "title": "Inbound Endpoint Path",
         "default": "/webhook",
         "x-advanced": true,
-        "description": "HTTP path accepting incoming webhook POST requests (must start with /)."
+        "description": "HTTP path accepting incoming webhook POST requests (must start with /).",
+        "x-i18n": {
+          "zh": {
+            "title": "入站端点路径",
+            "description": "接收 Webhook POST 请求的 HTTP 路径（必须以 / 开头）。"
+          }
+        }
       },
       "payloadPreset": {
         "type": "string",
@@ -92,27 +150,51 @@
         ],
         "default": "auto",
         "x-advanced": true,
-        "description": "Parser used for inbound payloads; auto detects Sentry, Alertmanager, Grafana, GitHub, GitLab, or generic payloads."
+        "description": "Parser used for inbound payloads; auto detects Sentry, Alertmanager, Grafana, GitHub, GitLab, or generic payloads.",
+        "x-i18n": {
+          "zh": {
+            "title": "入站报文解析预设",
+            "description": "入站报文解析器；选择 auto 时自动识别 Sentry、Alertmanager、Grafana、GitHub、GitLab 或通用报文。"
+          }
+        }
       },
       "outboundSecret": {
         "type": "string",
         "title": "Outbound Signing Secret / Token",
         "x-secret": true,
         "x-advanced": true,
-        "description": "Optional secret used for Bearer auth (generic_json, bark, ntfy) or HMAC-SHA256 signing (Feishu, DingTalk)."
+        "description": "Optional secret used for Bearer auth (generic_json, bark, ntfy) or HMAC-SHA256 signing (Feishu, DingTalk).",
+        "x-i18n": {
+          "zh": {
+            "title": "出站签名密钥 / Token",
+            "description": "可选密钥，用于 Bearer 鉴权（generic_json、bark、ntfy）或 HMAC-SHA256 签名（飞书、钉钉）。"
+          }
+        }
       },
       "outboundHeadersJson": {
         "type": "string",
         "title": "Extra Outbound Headers (JSON)",
         "x-advanced": true,
-        "description": "Optional JSON object of additional HTTP headers sent with outbound requests to the configured outboundUrl."
+        "description": "Optional JSON object of additional HTTP headers sent with outbound requests to the configured outboundUrl.",
+        "x-i18n": {
+          "zh": {
+            "title": "额外出站请求头（JSON）",
+            "description": "可选 JSON 对象，向所配置的 outboundUrl 发起请求时附加的自定义 HTTP 请求头。"
+          }
+        }
       },
       "allowPrivateOutbound": {
         "type": "boolean",
         "title": "Allow Private / Loopback Outbound URLs",
         "default": false,
         "x-advanced": true,
-        "description": "Permit outbound requests to loopback, RFC1918 private, CGNAT, link-local, or ULA IP addresses."
+        "description": "Permit outbound requests to loopback, RFC1918 private, CGNAT, link-local, or ULA IP addresses.",
+        "x-i18n": {
+          "zh": {
+            "title": "允许访问内网 / 回环出站地址",
+            "description": "允许向回环地址、RFC1918 内网、CGNAT、链路本地或 ULA IP 地址发起出站请求。"
+          }
+        }
       },
       "maxBodyBytes": {
         "type": "integer",
@@ -121,7 +203,13 @@
         "minimum": 4096,
         "maximum": 4194304,
         "x-advanced": true,
-        "description": "Maximum allowed inbound HTTP body size in bytes (clamped to 4096-4194304)."
+        "description": "Maximum allowed inbound HTTP body size in bytes (clamped to 4096-4194304).",
+        "x-i18n": {
+          "zh": {
+            "title": "入站请求体最大字节数",
+            "description": "允许接收的最大入站 HTTP 请求体大小（字节，范围限制在 4096~4194304）。"
+          }
+        }
       }
     }
   }

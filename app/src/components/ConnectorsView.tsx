@@ -55,6 +55,7 @@ import {
   type ConnectRevealInfo,
 } from './ConnectAppModal';
 import { SchemaField } from './ConnectorSchemaField';
+import { effectiveConnectorLocale, resolveManifestName } from '../connectorI18n';
 import { ConnectorAuthPanel, type ConfirmedAuthState } from './ConnectorAuthPanel';
 import {
   areStringSetsEqual,
@@ -884,6 +885,12 @@ function CustomConnectorModal({
   onSaved: (reveal?: ConnectRevealInfo) => void;
   onClose: () => void;
 }) {
+  const [langPref, lang] = useLang();
+  const locale = effectiveConnectorLocale(
+    langPref,
+    lang,
+    typeof navigator !== 'undefined' ? navigator.language : undefined,
+  );
   const botCall = useBotCall();
   const isEdit = !!initial;
 
@@ -907,7 +914,8 @@ function CustomConnectorModal({
     return base;
   }, [initial, manifest, schemaProps, schemaReqSet]);
 
-  const [name, setName] = useState(initial?.name ?? manifest?.name ?? '');
+  const initialNameRef = useRef(initial?.name ?? resolveManifestName(manifest, locale) ?? manifest?.name ?? '');
+  const [name, setName] = useState(initialNameRef.current);
   const [id, setId] = useState(initial?.id ?? '');
   const [mode, setMode] = useState<'standalone' | 'managed'>(
     (initial?.mode as 'standalone' | 'managed') ?? (manifest ? 'managed' : 'standalone'),
@@ -942,7 +950,7 @@ function CustomConnectorModal({
 
   const isInteractiveAuth =
     manifest?.setup?.authType === 'qrcode' || manifest?.setup?.authType === 'interactive';
-  const initialName = initial?.name ?? manifest?.name ?? '';
+  const initialName = initialNameRef.current;
   const initialId = initial?.id ?? '';
   const initialMode: 'standalone' | 'managed' =
     (initial?.mode as 'standalone' | 'managed') ?? (manifest ? 'managed' : 'standalone');
@@ -1312,6 +1320,12 @@ function ExternalDetailModal({
   onAddAccount?: (groupId: string) => void;
   onClose: () => void;
 }) {
+  const [langPref, lang] = useLang();
+  const locale = effectiveConnectorLocale(
+    langPref,
+    lang,
+    typeof navigator !== 'undefined' ? navigator.language : undefined,
+  );
   const botCall = useBotCall();
   const [activeId, setActiveId] = useState(initialId);
   const [tab, setTab] = useState<'overview' | 'capabilities' | 'bindings' | 'deliveries'>('overview');
@@ -1372,7 +1386,7 @@ function ExternalDetailModal({
         <div className="conn-detail-head">
           <ConnectorAppIcon iconKey={iconKey} iconData={iconData} size="sm" />
           <div className="conn-detail-title">
-            <strong>{group ? appGroupName(group) : c.name}</strong>
+            <strong>{group ? appGroupName(group, locale) : c.name}</strong>
             <div className="conn-detail-sub small">
               <span className={`conn-dot ${health.tone}`} />
               <span>{health.label}</span>
@@ -1602,7 +1616,12 @@ interface ConnectedAppTile {
 }
 
 export function ConnectorsView() {
-  const [, lang] = useLang();
+  const [langPref, lang] = useLang();
+  const locale = effectiveConnectorLocale(
+    langPref,
+    lang,
+    typeof navigator !== 'undefined' ? navigator.language : undefined,
+  );
   const src = useBotSource();
   const botCall = useBotCall();
   const bots = useBotList(src) ?? [];
@@ -1752,7 +1771,7 @@ export function ConnectorsView() {
       }
       if (latestEvent > 0) subParts.push(t('lastMessageAgo', { ago: timeAgo(latestEvent) }));
 
-      const name = entries.length === 1 ? entries[0].connector.name : grp ? appGroupName(grp) : entries[0].connector.name;
+      const name = entries.length === 1 ? entries[0].connector.name : grp ? appGroupName(grp, locale) : entries[0].connector.name;
       const botNames = [...uniqueBotIds].map((id) => bots.find((b) => b.config.id === id)?.config.name ?? id).join(' ');
 
       const unboundCount = entries.filter(
@@ -1769,7 +1788,7 @@ export function ConnectorsView() {
         icon: bucket.icon,
         iconData: bucket.iconData,
         name,
-        subtitle: subParts.join(' · ') || (grp ? appGroupValue(grp) : ''),
+        subtitle: subParts.join(' · ') || (grp ? appGroupValue(grp, locale) : ''),
         tone: topTone,
         statusText,
         entries,
@@ -1780,7 +1799,7 @@ export function ConnectorsView() {
     out.sort((a, b) => a.name.localeCompare(b.name));
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, manifests, groupById, bots, lang]);
+  }, [data, manifests, groupById, bots, lang, locale]);
 
   const connectedGroupIds = useMemo(() => new Set(connectedTiles.map((x) => x.groupId)), [connectedTiles]);
 
@@ -1791,13 +1810,13 @@ export function ConnectorsView() {
       if (connectedGroupIds.has(g.groupId)) return false;
       if (activeCat !== 'all' && g.category !== activeCat) return false;
       if (q) {
-        const hay = `${appGroupName(g)} ${g.groupId} ${g.category} ${appGroupValue(g)} ${g.variants.map((v) => v.id).join(' ')}`.toLowerCase();
+        const hay = `${appGroupName(g, locale)} ${g.groupId} ${g.category} ${appGroupValue(g, locale)} ${g.variants.map((v) => v.id).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manifestGroups, connectedGroupIds, activeCat, query, lang]);
+  }, [manifestGroups, connectedGroupIds, activeCat, query, lang, locale]);
 
   const filteredConnected = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -2094,8 +2113,8 @@ export function ConnectorsView() {
                       </span>
                     </div>
                     <div className="conn-a2-body">
-                      <div className="conn-a2-name">{appGroupName(g)}</div>
-                      <div className="conn-a2-sub">{appGroupValue(g)}</div>
+                      <div className="conn-a2-name">{appGroupName(g, locale)}</div>
+                      <div className="conn-a2-sub">{appGroupValue(g, locale)}</div>
                     </div>
                   </button>
                 ))}

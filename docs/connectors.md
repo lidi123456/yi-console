@@ -72,7 +72,8 @@ asyncio.run(conn.run())
    - `"group"` / `"groupName"`（将同一应用的不同接入方式合并展示为一张卡片）
    - `"developerOnly": true`（仅在连接器「开发者模式」下展示，避免干扰普通用户）
    - `"setup"`（分步获取凭证引导 `steps`、`docsUrl`、`recommended`、`experimental`、`supportsOwnerClaim`、`authType`: `credentials` / `oauth` / `bridge` / `qrcode` / `interactive`）
-   - `"configSchema"` 支持字段级 `"x-secret": true`（密文输入与脱敏存储）和 `"x-advanced": true`（折叠至「高级设置」区块）
+   - `"i18n"`（可选，按 BCP 47 语言标签如 `"zh"` / `"en"` 映射的多语言 UI 展示覆写，支持 `name`、`groupName`、`description` 与 `setup.{modeLabel,summary,steps}`，同时保持原有基础字段向后兼容）
+   - `"configSchema"` 支持字段级 `"x-secret": true`（密文输入与脱敏存储）、`"x-advanced": true`（折叠至「高级设置」区块）、可选 `"x-placeholder"`，以及 `"x-i18n"`（按 BCP 47 语言标签映射 `{ "title", "description", "placeholder" }`，界面自动跟随系统/应用语言切换）
    - 实现 `--check-config` CLI 参数（读取 `YCP_CONFIG_JSON` 并输出 `{"ok": true/false, "detail"/"error": "..."}`），用户点击「测试连接」即可当场校验凭证。
    - 若 `"authType"` 为 `"qrcode"` 或 `"interactive"`，实现单进程 JSON-Lines `--auth` 会话协议（详见 [`protocol/ycp-v1/SPEC.md`](../protocol/ycp-v1/SPEC.md) §2.1），支持二维码扫码、Device Flow、2FA 补录及编辑页重新扫码刷新凭证（凭证仅由守护进程在内存中原子合并，不下发浏览器）。
 

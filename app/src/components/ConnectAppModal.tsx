@@ -6,7 +6,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { writeClipboard } from '../clipboard';
-import { getT, useLang } from '../i18n';
+import { getLang, getLangPref, getT, useLang } from '../i18n';
+import {
+  effectiveConnectorLocale,
+  formatMissingSchemaFields,
+  resolveManifestGroupName,
+  resolveManifestModeLabel,
+  resolveManifestName,
+  resolveManifestSteps,
+  resolveManifestSummary,
+  resolveSchemaFieldText,
+} from '../connectorI18n';
 import { errorToast, toast } from '../store';
 import {
   formatCommandArgv,
@@ -49,8 +59,18 @@ export function parseConfigObject(raw: string): Record<string, unknown> | null {
   }
 }
 
+function currentConnectorLocale(): string {
+  return effectiveConnectorLocale(
+    getLangPref(),
+    getLang(),
+    typeof navigator !== 'undefined' ? navigator.language : undefined,
+  );
+}
+
 /** Localized display name for a grouped external app (e.g. merged Feishu card). */
-export function appGroupName(g: ManifestAppGroup): string {
+export function appGroupName(g: ManifestAppGroup, locale = currentConnectorLocale()): string {
+  const fromManifest = resolveManifestGroupName(g.primary, locale);
+  if (fromManifest) return fromManifest;
   if (g.groupId === 'feishu') return t('appGroupFeishuName');
   if (g.groupId === 'wechat') return t('appGroupWechatName');
   if (g.groupId === 'webhook') return t('appGroupWebhookName');
@@ -62,7 +82,9 @@ export function appGroupName(g: ManifestAppGroup): string {
 }
 
 /** Human-oriented value copy for a grouped app card (no low-level protocol jargon). */
-export function appGroupValue(g: ManifestAppGroup): string {
+export function appGroupValue(g: ManifestAppGroup, locale = currentConnectorLocale()): string {
+  const fromManifest = resolveManifestSummary(g.primary, locale);
+  if (fromManifest) return fromManifest;
   if (g.groupId === 'feishu') return t('appGroupFeishuValue');
   if (g.groupId === 'wechat') return t('appGroupWechatValue');
   if (g.groupId === 'webhook') return t('appGroupWebhookValue');
@@ -74,18 +96,22 @@ export function appGroupValue(g: ManifestAppGroup): string {
 }
 
 /** Short mode label for variant pills inside a merged app. */
-export function variantModeLabel(m: DiscoveredManifest): string {
+export function variantModeLabel(m: DiscoveredManifest, locale = currentConnectorLocale()): string {
+  const fromManifest = resolveManifestModeLabel(m, locale);
+  if (fromManifest) return fromManifest;
   if (m.id === 'feishu-bot') return t('variantFeishuEnterprise');
   if (m.id === 'wechat-ilink') return t('variantWechatPersonal');
   if (m.id === 'webhook') return t('variantWebhookGateway');
   if (m.id === 'email') return t('variantEmailImapSmtp');
   if (m.id === 'gitlab') return t('variantGitlabToken');
   if (m.id === 'jira') return t('variantJiraDual');
-  return m.setup?.modeLabel || m.name || m.id;
+  return m.setup?.modeLabel || resolveManifestName(m, locale) || m.name || m.id;
 }
 
-/** Localized setup steps for first-party connectors, falling back to manifest `setup.steps`. */
-function setupStepsFor(m: DiscoveredManifest): string[] {
+/** Localized setup steps: manifest `i18n.<lang>.setup.steps`, falling back to built-in locales then `setup.steps`. */
+function setupStepsFor(m: DiscoveredManifest, locale = currentConnectorLocale()): string[] {
+  const fromManifest = resolveManifestSteps(m, locale);
+  if (fromManifest) return fromManifest;
   if (m.id === 'feishu-bot') {
     return [t('feishuSetupStep1'), t('feishuSetupStep2'), t('feishuSetupStep3')];
   }
@@ -214,7 +240,12 @@ export function ConnectAppModal({
   onOpenGlobal?: () => void;
   onClose: () => void;
 }) {
-  const [, lang] = useLang();
+  const [langPref, lang] = useLang();
+  const locale = effectiveConnectorLocale(
+    langPref,
+    lang,
+    typeof navigator !== 'undefined' ? navigator.language : undefined,
+  );
   const botCall = useBotCall();
 
   const groups = useMemo(
@@ -291,7 +322,10 @@ export function ConnectAppModal({
   });
 
   const defaultConfig = useMemo(() => schemaDefaults(activeManifest ?? undefined), [activeManifest]);
-  const defaultAccountName = activeGroup ? appGroupName(activeGroup) : activeManifest?.name ?? '';
+  const defaultAccountName = activeGroup
+    ? appGroupName(activeGroup, locale)
+    : (resolveManifestName(activeManifest, locale) ?? activeManifest?.name ?? '');
+  const autoAccountNameRef = useRef<string>('');
   const defaultCommandStr = formatCommandArgv(activeManifest?.command ?? []);
   const defaultCwd = activeManifest?.dir ?? '';
   const isFormDirty = useMemo(() => {
@@ -342,17 +376,21 @@ export function ConnectAppModal({
   }, [overview, botId]);
 
   const activeManifestId = activeManifest?.id ?? '';
-  const activeSelectionRef = useRef({ manifest: activeManifest, group: activeGroup });
-  activeSelectionRef.current = { manifest: activeManifest, group: activeGroup };
+  const activeSelectionRef = useRef({ manifest: activeManifest, group: activeGroup, locale });
+  activeSelectionRef.current = { manifest: activeManifest, group: activeGroup, locale };
 
   // Reset form ONLY when the selected manifest ID changes so background overview refreshes never wipe user input
   useEffect(() => {
-    const { manifest, group } = activeSelectionRef.current;
+    const { manifest, group, locale: curLocale } = activeSelectionRef.current;
     if (!manifest) return;
     const defaults = schemaDefaults(manifest);
+    const nextDefaultName = group
+      ? appGroupName(group, curLocale)
+      : (resolveManifestName(manifest, curLocale) ?? manifest.name);
     setCfgObj(defaults);
     setConfigStr(JSON.stringify(defaults, null, 2));
-    setAccountName(group ? appGroupName(group) : manifest.name);
+    autoAccountNameRef.current = nextDefaultName;
+    setAccountName(nextDefaultName);
     setMode('managed');
     setCommandStr(formatCommandArgv(manifest.command ?? []));
     setCwd(manifest.dir ?? '');
@@ -363,6 +401,15 @@ export function ConnectAppModal({
     setAuthActive(false);
     setClaimOwnerFromAuth(true);
   }, [activeManifestId]);
+
+  // Keep unmodified default accountName in sync when UI/system language changes while modal is open.
+  useEffect(() => {
+    if (!activeManifestId) return;
+    const prevAuto = autoAccountNameRef.current;
+    if (prevAuto === defaultAccountName) return;
+    autoAccountNameRef.current = defaultAccountName;
+    setAccountName((cur) => (cur === prevAuto ? defaultAccountName : cur));
+  }, [defaultAccountName, activeManifestId]);
 
   const selectGroup = (g: ManifestAppGroup) => {
     setSelectedGroupId(g.groupId);
@@ -412,7 +459,7 @@ export function ConnectAppModal({
       if (authProvidedKeys.has(k)) continue;
       const v = cfg[k];
       if (v === undefined || v === null || (typeof v === 'string' && !v.trim())) {
-        missing.push(prop.title || k);
+        missing.push(resolveSchemaFieldText(prop, k, locale).title);
       }
     }
     if (missing.length > 0) {
@@ -436,8 +483,16 @@ export function ConnectAppModal({
         setTestResult({ ok: true, msg: res.detail || t('connectTestOk') });
         return true;
       }
+      const schemaRawProps = (activeManifest.configSchema as { properties?: Record<string, SchemaProp> } | undefined)
+        ?.properties;
       const errMsg = res.error?.startsWith('Missing required field(s):')
-        ? t('missingRequiredFields', { fields: res.error.replace(/^Missing required field\(s\):\s*/i, '') })
+        ? t('missingRequiredFields', {
+            fields: formatMissingSchemaFields(
+              res.error.replace(/^Missing required field\(s\):\s*/i, '').split(','),
+              schemaRawProps,
+              locale,
+            ).join(' / '),
+          })
         : res.error || t('connectTestFailed');
       setTestResult({ ok: false, msg: errMsg });
       return false;
@@ -472,7 +527,7 @@ export function ConnectAppModal({
         }
       }
       if (!mountedRef.current) return;
-      const label = accountName.trim() || appGroupName(activeGroup);
+      const label = accountName.trim() || appGroupName(activeGroup, locale);
       const targetBots = botId ? [botId] : selectedBots;
       const res = await botCall<{
         connector: ExternalConnector;
@@ -518,7 +573,7 @@ export function ConnectAppModal({
   const toggleBot = (bid: string) =>
     setSelectedBots((prev) => (prev.includes(bid) ? prev.filter((x) => x !== bid) : [...prev, bid]));
 
-  const steps = activeManifest ? setupStepsFor(activeManifest) : [];
+  const steps = activeManifest ? setupStepsFor(activeManifest, locale) : [];
   const rawDocsUrl = activeManifest?.setup?.docsUrl?.trim() ?? '';
   const safeDocsUrl = /^https?:\/\//i.test(rawDocsUrl) ? rawDocsUrl : '';
 
@@ -619,8 +674,8 @@ export function ConnectAppModal({
                         </span>
                       )}
                     </div>
-                    <div className="conn-pick-name">{appGroupName(g)}</div>
-                    <div className="conn-pick-desc">{appGroupValue(g)}</div>
+                    <div className="conn-pick-name">{appGroupName(g, locale)}</div>
+                    <div className="conn-pick-desc">{appGroupValue(g, locale)}</div>
                   </button>
                 );
               })}
@@ -634,7 +689,7 @@ export function ConnectAppModal({
                 <ConnectorAppIcon iconKey={activeManifest.icon || activeGroup.icon} iconData={activeManifest.iconData} size="sm" />
                 <div className="grow">
                   <div className="row wrap">
-                    <strong>{appGroupName(activeGroup)}</strong>
+                    <strong>{appGroupName(activeGroup, locale)}</strong>
                     {groups.length === 1 && (connectedCountByGroup.get(activeGroup.groupId) ?? 0) > 0 && (
                       <span className="conn-a2-status tone-ok">
                         <span className="conn-dot ok" />
@@ -647,7 +702,7 @@ export function ConnectAppModal({
                       </span>
                     )}
                   </div>
-                  <div className="muted small">{appGroupValue(activeGroup)}</div>
+                  <div className="muted small">{appGroupValue(activeGroup, locale)}</div>
                 </div>
               </div>
 
@@ -663,7 +718,7 @@ export function ConnectAppModal({
                       className={`conn-variant-pill ${active ? 'active' : ''}`}
                       onClick={() => setVariantId(v.id)}
                     >
-                      <span>{variantModeLabel(v)}</span>
+                      <span>{variantModeLabel(v, locale)}</span>
                       {v.setup?.recommended && <span className="conn-tag-rec">{t('tagRecommended')}</span>}
                       {v.setup?.experimental && <span className="conn-tag-exp">{t('tagExperimental')}</span>}
                     </button>

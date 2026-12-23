@@ -259,6 +259,25 @@
         "comment": { "type": ["string", "null"] }
       }
     },
+    "ConnectorSetupI18n": {
+      "type": "object",
+      "description": "Localized overrides for setup metadata in manifest.json.",
+      "properties": {
+        "modeLabel": { "type": "string" },
+        "summary": { "type": "string" },
+        "steps": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ConnectorManifestI18n": {
+      "type": "object",
+      "description": "Localized UI-facing manifest metadata for a BCP 47 language tag (e.g. zh, en).",
+      "properties": {
+        "name": { "type": "string" },
+        "groupName": { "type": "string" },
+        "description": { "type": "string" },
+        "setup": { "$ref": "#/$defs/ConnectorSetupI18n" }
+      }
+    },
     "ConnectorManifest": {
       "type": "object",
       "description": "Manifest file (`manifest.json`) for managed external connectors in extensions/connectors/.",
@@ -289,9 +308,17 @@
             "supportsOwnerClaim": { "type": "boolean" }
           }
         },
+        "i18n": {
+          "type": "object",
+          "description": "Optional per-locale UI text overrides keyed by BCP 47 language tag (e.g. zh, en).",
+          "additionalProperties": { "$ref": "#/$defs/ConnectorManifestI18n" }
+        },
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
         "capabilities": { "type": "array", "items": { "$ref": "#/$defs/Capability" } },
-        "configSchema": { "type": "object" }
+        "configSchema": {
+          "type": "object",
+          "description": "JSON Schema for connector configuration; properties may declare x-secret, x-advanced, x-ui, x-placeholder, and x-i18n (map of BCP 47 language tag to { title, description, placeholder })."
+        }
       }
     }
   }

@@ -16,6 +16,22 @@
       "Only open Advanced settings if you need to override the protocol, Exchange EWS URL, login username (such as DOMAIN\\user), IMAP/SMTP hosts, or a custom CA bundle."
     ]
   },
+  "i18n": {
+    "zh": {
+      "name": "邮件",
+      "groupName": "邮件",
+      "description": "零依赖通用邮件连接器，支持自动探测企业 Microsoft Exchange（EWS / NTLMv2）与标准 IMAP/SMTP，保留邮件线程、拉取附件并暴露标准邮件 MCP 服务。",
+      "setup": {
+        "modeLabel": "自动识别（Exchange / IMAP）",
+        "summary": "只需填写邮箱和密码即可自动识别企业 Exchange（EWS/NTLM）或 IMAP/SMTP 收发与检索邮件",
+        "steps": [
+          "直接填写邮箱地址和密码即可（QQ / 163 / Gmail / iCloud 等请填授权码或应用专用密码；企业 Exchange 请填域账号密码）。",
+          "点击「验证并连接」，系统会像 Foxmail 一样自动探测并配置企业 Exchange（EWS / NTLM）或标准 IMAP / SMTP 服务器。",
+          "仅在自动探测失败或需自定义登录账号（如 DOMAIN\\user）、Exchange EWS 地址、IMAP/SMTP 主机或企业内网 CA 证书时，才需展开「高级设置」。"
+        ]
+      }
+    }
+  },
   "description": "Universal zero-dependency Email connector with Foxmail-style automatic discovery: supports standard IMAP/SMTP (with isolated IDLE push) and Microsoft Exchange Server (EWS SOAP over NTLMv2+EPA / Basic), preserves threads, fetches context and attachments, and exposes a standard Email MCP server.",
   "language": "python",
   "capabilities": [
@@ -39,13 +55,25 @@
       "emailAddress": {
         "type": "string",
         "title": "Email Address",
-        "description": "Your email address. Mail servers (Exchange EWS or IMAP/SMTP) are discovered automatically."
+        "description": "Your email address. Mail servers (Exchange EWS or IMAP/SMTP) are discovered automatically.",
+        "x-i18n": {
+          "zh": {
+            "title": "邮箱地址",
+            "description": "你的邮箱地址，系统将自动探测对应的邮件服务器（Exchange EWS 或 IMAP/SMTP）。"
+          }
+        }
       },
       "password": {
         "type": "string",
         "title": "Password / App Password",
         "description": "Account password (corporate Exchange) or app password / authorization code (Gmail, QQ, 163, iCloud).",
-        "x-secret": true
+        "x-secret": true,
+        "x-i18n": {
+          "zh": {
+            "title": "密码 / 授权码",
+            "description": "邮箱密码（企业 Exchange），或应用专用密码 / 授权码（Gmail、QQ、163、iCloud 等）。"
+          }
+        }
       },
       "protocol": {
         "type": "string",
@@ -57,19 +85,37 @@
           "ews"
         ],
         "default": "auto",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "邮件协议",
+            "description": "自动探测 Exchange EWS 或 IMAP/SMTP，也可强制指定具体协议。"
+          }
+        }
       },
       "username": {
         "type": "string",
         "title": "Login Username",
         "description": "Optional login username if different from Email Address (for example, DOMAIN\\user for corporate Exchange).",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "登录用户名",
+            "description": "可选，当登录账号与邮箱地址不同时填写（例如企业 Exchange 的 DOMAIN\\user）。"
+          }
+        }
       },
       "ewsUrl": {
         "type": "string",
         "title": "Exchange EWS URL",
         "description": "Optional explicit Exchange Web Services endpoint (for example, https://webmail.corp.example.com/EWS/Exchange.asmx). Leave blank for auto-discovery.",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "Exchange EWS 地址",
+            "description": "可选，手动指定 Exchange Web Services 端点（例如 https://webmail.corp.example.com/EWS/Exchange.asmx）。留空则自动探测。"
+          }
+        }
       },
       "ewsAuth": {
         "type": "string",
@@ -81,13 +127,25 @@
           "basic"
         ],
         "default": "auto",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "Exchange 认证方式",
+            "description": "Exchange EWS 认证方式（auto 会优先协商 NTLMv2 并在必要时回退 Basic）。"
+          }
+        }
       },
       "imapHost": {
         "type": "string",
         "title": "IMAP Server Host",
         "description": "Optional explicit IMAP server hostname (for example, imap.gmail.com). Leave blank for auto-discovery.",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "IMAP 服务器地址",
+            "description": "可选，手动指定 IMAP 服务器主机名（例如 imap.gmail.com）。留空则自动探测。"
+          }
+        }
       },
       "imapPort": {
         "type": "integer",
@@ -95,7 +153,12 @@
         "default": 993,
         "minimum": 1,
         "maximum": 65535,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "IMAP 端口"
+          }
+        }
       },
       "imapSecurity": {
         "type": "string",
@@ -106,13 +169,24 @@
           "none"
         ],
         "default": "ssl",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "IMAP 加密方式"
+          }
+        }
       },
       "smtpHost": {
         "type": "string",
         "title": "SMTP Server Host",
         "description": "Optional explicit SMTP server hostname for sending or replying over IMAP/SMTP. Leave blank for auto-discovery (or read-only when IMAP Host is set manually).",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "SMTP 服务器地址",
+            "description": "可选，手动指定用于通过 IMAP/SMTP 发信与回复的 SMTP 服务器主机名。留空则自动探测（手动填写 IMAP 服务器时留空则仅收信）。"
+          }
+        }
       },
       "smtpPort": {
         "type": "integer",
@@ -120,7 +194,12 @@
         "default": 465,
         "minimum": 1,
         "maximum": 65535,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "SMTP 端口"
+          }
+        }
       },
       "smtpSecurity": {
         "type": "string",
@@ -131,21 +210,38 @@
           "none"
         ],
         "default": "ssl",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "SMTP 加密方式"
+          }
+        }
       },
       "folder": {
         "type": "string",
         "title": "Mailbox Folder(s)",
         "description": "Default mailbox folder(s) to monitor (comma-separated for multiple folders, for example INBOX, Alerts). Can also be adjusted dynamically via AI chat with email_set_watch_folders.",
         "default": "INBOX",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "邮箱文件夹",
+            "description": "默认监听的邮箱文件夹（支持逗号分隔多个文件夹，如 INBOX, Alerts）；也可在对话中通过 email_set_watch_folders 动态调整。"
+          }
+        }
       },
       "includeSubfolders": {
         "type": "boolean",
         "title": "Include Subfolders",
         "description": "Automatically monitor nested subfolders under the watched folder(s) (up to 10 folders total).",
         "default": false,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "包含子文件夹",
+            "description": "自动监听所选文件夹下的嵌套子文件夹（最多同时监听 10 个文件夹）。"
+          }
+        }
       },
       "pollIntervalSec": {
         "type": "integer",
@@ -153,31 +249,58 @@
         "default": 30,
         "minimum": 10,
         "maximum": 3600,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "轮询间隔（秒）"
+          }
+        }
       },
       "useIdle": {
         "type": "boolean",
         "title": "Use IMAP IDLE Push",
         "default": true,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "启用 IMAP IDLE 实时推送"
+          }
+        }
       },
       "markSeen": {
         "type": "boolean",
         "title": "Mark Fetched Emails as Read",
         "default": false,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "拉取后标记邮件为已读"
+          }
+        }
       },
       "defaultRecipient": {
         "type": "string",
         "title": "Default Recipient",
         "description": "Fallback recipient email address for proactive send, notify, and confirm outbox envelopes.",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "默认收件人",
+            "description": "主动发信、通知或审批确认未指定收件人时使用的默认邮箱地址。"
+          }
+        }
       },
       "caBundlePath": {
         "type": "string",
         "title": "Custom CA Bundle Path",
         "description": "Optional PEM CA certificate bundle path for private or self-signed mail servers.",
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "自定义 CA 证书路径",
+            "description": "可选，用于私有或自签名邮件服务器的 PEM CA 证书包路径。"
+          }
+        }
       },
       "maxBodyChars": {
         "type": "integer",
@@ -185,7 +308,12 @@
         "default": 16000,
         "minimum": 500,
         "maximum": 100000,
-        "x-advanced": true
+        "x-advanced": true,
+        "x-i18n": {
+          "zh": {
+            "title": "正文最大字符数"
+          }
+        }
       }
     }
   }

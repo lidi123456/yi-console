@@ -19,6 +19,22 @@
     ],
     "supportsOwnerClaim": true
   },
+  "i18n": {
+    "zh": {
+      "name": "飞书 / Lark 开放平台机器人",
+      "groupName": "飞书",
+      "description": "通过官方持久 WebSocket 长连接接入飞书/Lark 企业机器人：收发消息、渲染互动确认卡片、处理卡片回调并暴露标准飞书 MCP 服务。",
+      "setup": {
+        "modeLabel": "企业机器人",
+        "summary": "收发飞书消息，在飞书里直接批准操作",
+        "steps": [
+          "在飞书开放平台创建企业自建应用，并开启「机器人」能力。",
+          "在「事件与回调」中选择「使用长连接接收事件」，订阅「接收消息 v2.0 (im.message.receive_v1)」。",
+          "开通 im:message 等消息权限并发布版本，将 App ID 与 App Secret 填到下方即可。"
+        ]
+      }
+    }
+  },
   "description": "Connects a Feishu/Lark enterprise bot via official persistent WebSocket long-connection: receives messages, renders interactive confirmation cards, handles card callbacks, and exposes a standard Feishu MCP server.",
   "language": "python",
   "capabilities": ["inbox", "outbox", "outbox.interactive", "outbox.update", "interactions", "mcp", "resources.context", "resources.media"],
@@ -27,11 +43,53 @@
     "type": "object",
     "required": ["appId", "appSecret"],
     "properties": {
-      "appId": { "type": "string", "title": "App ID (cli_...)" },
-      "appSecret": { "type": "string", "title": "App Secret", "x-secret": true },
-      "domain": { "type": "string", "title": "API Domain", "default": "https://open.feishu.cn" },
-      "defaultChatId": { "type": "string", "title": "Default Chat ID (oc_...) for proactive notifications" },
-      "ownerOpenId": { "type": "string", "title": "Owner Open ID (ou_...) for DM confirmation cards" }
+      "appId": {
+        "type": "string",
+        "title": "App ID (cli_...)",
+        "x-i18n": {
+          "zh": {
+            "title": "App ID（cli_...）"
+          }
+        }
+      },
+      "appSecret": {
+        "type": "string",
+        "title": "App Secret",
+        "x-secret": true,
+        "x-i18n": {
+          "zh": {
+            "title": "App Secret"
+          }
+        }
+      },
+      "domain": {
+        "type": "string",
+        "title": "API Domain",
+        "default": "https://open.feishu.cn",
+        "x-i18n": {
+          "zh": {
+            "title": "开放平台域名"
+          }
+        }
+      },
+      "defaultChatId": {
+        "type": "string",
+        "title": "Default Chat ID (oc_...) for proactive notifications",
+        "x-i18n": {
+          "zh": {
+            "title": "默认通知会话 ID（oc_...）"
+          }
+        }
+      },
+      "ownerOpenId": {
+        "type": "string",
+        "title": "Owner Open ID (ou_...) for DM confirmation cards",
+        "x-i18n": {
+          "zh": {
+            "title": "主人 Open ID（ou_...，用于私聊审批卡片）"
+          }
+        }
+      }
     }
   }
 }

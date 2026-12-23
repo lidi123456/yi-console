@@ -337,9 +337,19 @@ class TestManifestAndEnglishOnly(unittest.TestCase):
 
     def test_zero_cjk_in_code_and_manifest(self):
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
-        for path in (WEBHOOK_DIR / "manifest.json", WEBHOOK_DIR / "main.py", Path(__file__)):
+        for path in (WEBHOOK_DIR / "main.py", Path(__file__)):
             text = path.read_text(encoding="utf-8")
             self.assertIsNone(cjk_re.search(text), f"Unexpected CJK character found in {path}")
+        # Base manifest fields (outside explicit i18n / x-i18n overlays) must remain canonical English.
+        manifest = json.loads((WEBHOOK_DIR / "manifest.json").read_text(encoding="utf-8"))
+        manifest.pop("i18n", None)
+        for prop in manifest.get("configSchema", {}).get("properties", {}).values():
+            if isinstance(prop, dict):
+                prop.pop("x-i18n", None)
+        self.assertIsNone(
+            cjk_re.search(json.dumps(manifest, ensure_ascii=False)),
+            "Unexpected CJK character found in base webhook manifest fields",
+        )
 
 
 class TestCheckConfig(unittest.TestCase):
