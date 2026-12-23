@@ -12,8 +12,10 @@ Zero external pip dependencies (Python 3.10+ stdlib + `extensions/sdks/python/yi
   - MR & Issue comments (fetches `/notes` ONLY for items updated past cursor, filters system
     notes and self-authored notes to prevent feedback loops, preserves `discussion_id`)
   - Failed CI/CD pipelines (with failed job summaries, `priority="high"`, `meta.severity="high"`)
+  - Dynamic AI-configurable watch rules persisted in YCP KV with 0-flood baseline on newly added projects
 - Strict thread scoping (`gitlab:<project_enc>:mr:<iid>`, `issue:<iid>`, `pipeline:<pid>`),
-  outbound replies to MR/Issue/discussion/commit targets, paginated `context/read`, and 7 MCP tools.
+  outbound replies to MR/Issue/discussion/commit targets, paginated `context/read`, 12 built-in MCP
+  tools, and optional warm upstream MCP federation (`gitlab_ext` stdio or GitLab 18.x `gitlab_native` HTTP).
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import email.utils
 import json
 import os
 import re
+import shutil
 import ssl
 import sys
 import threading
@@ -35,13 +38,23 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 SDK_DIR = Path(__file__).resolve().parents[2] / "sdks" / "python"
 if str(SDK_DIR) not in sys.path:
     sys.path.insert(0, str(SDK_DIR))
 
 from yi_connector import OutboxError, YcpConnector  # noqa: E402
+from yi_mcp_bridge import (  # noqa: E402
+    BridgeRuntimeConfig,
+    HttpMcpUpstream,
+    McpBridgeManager,
+    StatusAggregator,
+    StdioMcpUpstream,
+    build_sanitized_subprocess_env,
+    parse_cli_args,
+    validate_cli_command,
+)
 
 CONNECTOR_NAME = "gitlab"
 CONNECTOR_VERSION = "1.0.0"
@@ -51,13 +64,24 @@ PROMPT_HINT = """GitLab (Cloud & Self-Hosted) connector.
 - Thread IDs are strictly thread-scoped: `gitlab:<project_enc>:mr:<iid>`, `gitlab:<project_enc>:issue:<iid>`, or `gitlab:<project_enc>:pipeline:<pid>`.
 - Replying to an MR or Issue thread posts a GitLab comment directly; when `discussion_id` (or `replyToId`) is set, replies land inside that MR/Issue discussion thread.
 - Pending Todos are marked `addressed: true`; failed CI/CD pipelines emit with `priority: "high"` and `meta.severity: "high"`.
-- Exposes a standard MCP server `gitlab` (discover tools progressively via `yi_mcp` `mcp_guide("gitlab")`).
+- Exposes built-in standard MCP server `gitlab` (discover tools progressively via `yi_mcp` `mcp_guide("gitlab")`), including issue/pipeline/job-trace inspection (`gitlab_list_issues`, `gitlab_list_pipelines`, `gitlab_get_job_trace`) and dynamic runtime watch-rule controls (`gitlab_get_watch_rules`, `gitlab_set_watch_rules`).
+- When `mcpMode` is set to `external` or `native`, federated upstream tools appear as a separate MCP server (`gitlab_ext` or `gitlab_native`) alongside the built-in `gitlab` server.
 """
 
 KV_STATE_KEY = "gitlab_poll_state_v1"
+KV_WATCH_RULES_KEY = "gitlab_watch_rules_v1"
+MAX_WATCH_PROJECTS = 20
+MCP_MODES = ("builtin", "external", "native")
+DEFAULT_EXTERNAL_MCP_COMMAND = "npx"
+DEFAULT_EXTERNAL_MCP_ARGS = ("-y", "@zereight/mcp-gitlab@3.4.3")
+DEFAULT_EXTERNAL_MCP_TOOLSETS = "core,pipelines"
 # Keep persisted state well under 32 KiB (safely below YCP's 64 KiB kv/set limit).
 MAX_KV_STATE_BYTES = 28 * 1024
 MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_JOB_TRACE_DOWNLOAD_BYTES = 2 * 1024 * 1024
+DEFAULT_JOB_TRACE_MAX_BYTES = 16384
+MIN_JOB_TRACE_MAX_BYTES = 1024
+MAX_JOB_TRACE_MAX_BYTES = 16384
 DEFAULT_HTTP_TIMEOUT_SEC = 20.0
 CHECK_CONFIG_TIMEOUT_SEC = 10.0
 
@@ -94,6 +118,19 @@ GITLAB_JOB_SCOPES = (
     "waiting_for_resource",
     "manual",
 )
+GITLAB_PIPELINE_STATUSES = (
+    "created",
+    "waiting_for_resource",
+    "preparing",
+    "pending",
+    "running",
+    "success",
+    "failed",
+    "canceled",
+    "skipped",
+    "manual",
+    "scheduled",
+)
 NOTE_CURSOR_SKEW_GRACE_SEC = 60
 DISCUSSION_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 COMMIT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
@@ -116,9 +153,13 @@ conn = YcpConnector(
     mcp_server_name="gitlab",
     mcp_description=(
         "GitLab Cloud & Self-Hosted MCP server "
-        "(list projects/MRs, inspect MRs/issues/pipelines, post comments, create MRs)"
+        "(list projects/MRs/issues/pipelines, inspect MRs/issues/jobs/traces, "
+        "manage watch rules, post comments, create MRs)"
     ),
 )
+
+status_aggregator = StatusAggregator(conn)
+bridge_manager = McpBridgeManager(conn, status_aggregator)
 
 for _extra in (conn.config.get("extraMcpServers") or []):
     if isinstance(_extra, dict) and _extra.get("name"):
@@ -579,6 +620,97 @@ def parse_projects_config(config: Optional[Dict[str, Any]] = None) -> List[str]:
     return items
 
 
+def _cfg_raw(key: str, env_key: str, config: Optional[Dict[str, Any]] = None) -> Any:
+    cfg = _cfg_dict(config)
+    if key in cfg and cfg[key] is not None:
+        return cfg[key]
+    env_val = os.environ.get(env_key)
+    if env_val is not None:
+        return env_val
+    return None
+
+
+@dataclass
+class WatchRules:
+    projects: List[str] = field(default_factory=list)
+    watch_todos: bool = True
+    watch_comments: bool = True
+    watch_pipelines: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "projects": list(self.projects),
+            "watchTodos": bool(self.watch_todos),
+            "watchComments": bool(self.watch_comments),
+            "watchPipelines": bool(self.watch_pipelines),
+        }
+
+    @classmethod
+    def from_config(cls, cfg: "GitLabConfig") -> "WatchRules":
+        return cls(
+            projects=list(cfg.projects[:MAX_WATCH_PROJECTS]),
+            watch_todos=bool(cfg.watch_todos),
+            watch_comments=bool(cfg.watch_comments),
+            watch_pipelines=bool(cfg.watch_pipelines),
+        )
+
+    @classmethod
+    def from_kv_json(cls, raw: Optional[str], fallback: "WatchRules") -> Optional["WatchRules"]:
+        if not raw or not isinstance(raw, str):
+            return None
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        raw_projs = obj.get("projects")
+        if isinstance(raw_projs, list):
+            projs: List[str] = []
+            seen = set()
+            for item in raw_projs:
+                try:
+                    norm = normalize_project_ref(item)
+                except ValueError:
+                    continue
+                if norm not in seen:
+                    seen.add(norm)
+                    projs.append(norm)
+                if len(projs) >= MAX_WATCH_PROJECTS:
+                    break
+        else:
+            projs = list(fallback.projects)
+        wt = obj.get("watchTodos")
+        wc = obj.get("watchComments")
+        wp = obj.get("watchPipelines")
+        return cls(
+            projects=projs,
+            watch_todos=wt if isinstance(wt, bool) else fallback.watch_todos,
+            watch_comments=wc if isinstance(wc, bool) else fallback.watch_comments,
+            watch_pipelines=wp if isinstance(wp, bool) else fallback.watch_pipelines,
+        )
+
+
+def parse_watch_projects_input(raw: Any) -> List[str]:
+    """Parse watch-rule projects from a list of strings/numeric IDs or a comma-separated string."""
+    if isinstance(raw, list):
+        candidates: List[Any] = raw
+    elif isinstance(raw, str):
+        candidates = [part for part in re.split(r"[,\n]+", raw) if part.strip()]
+    else:
+        raise ValueError("projects must be a list of strings or a comma-separated string")
+    out: List[str] = []
+    seen = set()
+    for item in candidates:
+        if isinstance(item, bool):
+            raise ValueError("projects entries must be strings or positive integer IDs")
+        norm = normalize_project_ref(item)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
 @dataclass
 class GitLabConfig:
     base_url: str
@@ -590,6 +722,16 @@ class GitLabConfig:
     poll_interval_sec: int = DEFAULT_POLL_INTERVAL_SEC
     max_items_per_poll: int = DEFAULT_MAX_ITEMS_PER_POLL
     ca_bundle_path: str = ""
+    mcp_mode: str = "builtin"
+    mcp_token: str = ""
+    external_mcp_command: str = ""
+    external_mcp_args: str = ""
+    external_mcp_toolsets: str = DEFAULT_EXTERNAL_MCP_TOOLSETS
+    external_mcp_denied_tools_regex: str = ""
+
+    def secrets(self) -> Tuple[str, ...]:
+        """Return all non-empty configured secret tokens for log/error redaction."""
+        return tuple(s for s in (self.token, self.mcp_token) if s)
 
     @classmethod
     def from_dict(cls, config: Optional[Dict[str, Any]] = None) -> "GitLabConfig":
@@ -597,6 +739,58 @@ class GitLabConfig:
         base_url = validate_gitlab_base_url(raw_base)
         token = cfg_str("token", "GITLAB_TOKEN", "", config=config)
         projects = parse_projects_config(config=config)
+
+        raw_mode_val = _cfg_raw("mcpMode", "GITLAB_MCP_MODE", config=config)
+        if raw_mode_val is None or (isinstance(raw_mode_val, str) and not raw_mode_val.strip()):
+            mcp_mode = "builtin"
+        elif isinstance(raw_mode_val, str):
+            mcp_mode = raw_mode_val.strip().lower()
+        else:
+            raise ValueError("mcpMode must be a string")
+        if mcp_mode not in MCP_MODES:
+            raise ValueError(f"Invalid mcpMode {mcp_mode!r}; expected one of: {', '.join(MCP_MODES)}")
+
+        raw_mcp_token = _cfg_raw("mcpToken", "GITLAB_MCP_TOKEN", config=config)
+        if raw_mcp_token is not None and not isinstance(raw_mcp_token, str):
+            raise ValueError("mcpToken must be a string")
+        mcp_token = raw_mcp_token.strip() if isinstance(raw_mcp_token, str) else ""
+
+        raw_ext_cmd = _cfg_raw("externalMcpCommand", "GITLAB_EXTERNAL_MCP_COMMAND", config=config)
+        external_mcp_command = validate_cli_command(raw_ext_cmd, "externalMcpCommand")
+
+        raw_ext_args = _cfg_raw("externalMcpArgs", "GITLAB_EXTERNAL_MCP_ARGS", config=config)
+        if raw_ext_args is not None:
+            parsed_args = parse_cli_args(raw_ext_args, "externalMcpArgs")
+            if isinstance(raw_ext_args, str):
+                external_mcp_args = raw_ext_args.strip()
+            else:
+                external_mcp_args = json.dumps(parsed_args, ensure_ascii=False) if parsed_args else ""
+        else:
+            external_mcp_args = ""
+
+        raw_toolsets = _cfg_raw("externalMcpToolsets", "GITLAB_EXTERNAL_MCP_TOOLSETS", config=config)
+        if raw_toolsets is not None and not isinstance(raw_toolsets, str):
+            raise ValueError("externalMcpToolsets must be a string")
+        external_mcp_toolsets = (
+            raw_toolsets.strip()
+            if isinstance(raw_toolsets, str) and raw_toolsets.strip()
+            else DEFAULT_EXTERNAL_MCP_TOOLSETS
+        )
+
+        raw_deny = _cfg_raw(
+            "externalMcpDeniedToolsRegex",
+            "GITLAB_EXTERNAL_MCP_DENIED_TOOLS_REGEX",
+            config=config,
+        )
+        if raw_deny is not None and not isinstance(raw_deny, str):
+            raise ValueError("externalMcpDeniedToolsRegex must be a string")
+        external_mcp_denied_tools_regex = raw_deny.strip() if isinstance(raw_deny, str) else ""
+        if external_mcp_denied_tools_regex:
+            try:
+                re.compile(external_mcp_denied_tools_regex)
+            except re.error as exc:
+                raise ValueError(f"Invalid externalMcpDeniedToolsRegex: {exc}") from exc
+
         return cls(
             base_url=base_url,
             token=token,
@@ -621,6 +815,12 @@ class GitLabConfig:
                 config=config,
             ),
             ca_bundle_path=cfg_str("caBundlePath", "GITLAB_CA_BUNDLE_PATH", "", config=config),
+            mcp_mode=mcp_mode,
+            mcp_token=mcp_token,
+            external_mcp_command=external_mcp_command,
+            external_mcp_args=external_mcp_args,
+            external_mcp_toolsets=external_mcp_toolsets,
+            external_mcp_denied_tools_regex=external_mcp_denied_tools_regex,
         )
 
 
@@ -649,6 +849,48 @@ class GitLabResponse:
     status: int
     data: Any
     headers: Dict[str, str]
+
+
+@dataclass
+class GitLabRawResponse:
+    status: int
+    data: bytes
+    headers: Dict[str, str]
+    total_bytes: int
+    hit_download_cap: bool = False
+
+
+def _slice_utf8_tail(raw: bytes, max_bytes: int, *, end_clipped: bool = False) -> Tuple[str, int, bool]:
+    """Slice at most `max_bytes` from the tail of `raw` without splitting UTF-8 code points."""
+    truncated = end_clipped or (len(raw) > max_bytes)
+    tail = raw[-max_bytes:] if len(raw) > max_bytes else raw
+    if len(raw) > max_bytes and tail:
+        start = 0
+        n = len(tail)
+        while start < n and (tail[start] & 0xC0) == 0x80:
+            start += 1
+        if start:
+            tail = tail[start:]
+    if end_clipped and tail:
+        end_idx = len(tail)
+        last_start = end_idx - 1
+        while last_start >= max(0, end_idx - 4) and (tail[last_start] & 0xC0) == 0x80:
+            last_start -= 1
+        if last_start >= 0:
+            lead = tail[last_start]
+            expected = (
+                1
+                if lead < 0x80
+                else (
+                    2
+                    if (lead & 0xE0) == 0xC0
+                    else (3 if (lead & 0xF0) == 0xE0 else (4 if (lead & 0xF8) == 0xF0 else 1))
+                )
+            )
+            if end_idx - last_start < expected:
+                tail = tail[:last_start]
+    text = tail.decode("utf-8", errors="replace")
+    return text, len(tail), truncated
 
 
 class GitLabClient:
@@ -708,7 +950,7 @@ class GitLabClient:
 
         req = urllib.request.Request(url, data=raw_body, headers=headers, method=method.upper())
         opener = _get_no_redirect_opener(cfg.ca_bundle_path or None)
-        tokens_to_redact = (cfg.token,)
+        tokens_to_redact = cfg.secrets()
         try:
             with opener.open(req, timeout=timeout) as resp:
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -839,6 +1081,147 @@ class GitLabClient:
     ) -> GitLabResponse:
         return await self.request("POST", path, body=body, max_retries_429=max_retries_429)
 
+    def _http_raw_sync(
+        self,
+        cfg: GitLabConfig,
+        path: str,
+        *,
+        query: Optional[Dict[str, Any]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+        max_download_bytes: int = MAX_JOB_TRACE_DOWNLOAD_BYTES,
+    ) -> GitLabRawResponse:
+        if not cfg.token:
+            raise ValueError("GitLab access token is not configured")
+        api_path = path if path.startswith("/") else f"/{path}"
+        url = f"{self._api_root(cfg)}{api_path}"
+        if query:
+            pairs: List[Tuple[str, str]] = []
+            for k, v in query.items():
+                if v is None:
+                    continue
+                if isinstance(v, (list, tuple)):
+                    for item in v:
+                        pairs.append((str(k), str(item)))
+                elif isinstance(v, bool):
+                    pairs.append((str(k), "true" if v else "false"))
+                else:
+                    pairs.append((str(k), str(v)))
+            if pairs:
+                url = f"{url}?{urllib.parse.urlencode(pairs)}"
+
+        headers: Dict[str, str] = {
+            "PRIVATE-TOKEN": cfg.token,
+            "Accept": "text/plain, */*",
+            "User-Agent": USER_AGENT,
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        opener = _get_no_redirect_opener(cfg.ca_bundle_path or None)
+        tokens_to_redact = cfg.secrets()
+        cap = max(1024, int(max_download_bytes))
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                cl_int: Optional[int] = None
+                cl_hdr = resp_headers.get("content-length")
+                if cl_hdr is not None:
+                    with contextlib.suppress(ValueError):
+                        parsed_cl = int(cl_hdr.strip())
+                        if parsed_cl >= 0:
+                            cl_int = parsed_cl
+                chunks: List[bytes] = []
+                downloaded = 0
+                hit_cap = False
+                while True:
+                    remaining = (cap - downloaded) + 1
+                    chunk = resp.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    if downloaded + len(chunk) > cap:
+                        keep = cap - downloaded
+                        if keep > 0:
+                            chunks.append(chunk[:keep])
+                            downloaded += keep
+                        hit_cap = True
+                        break
+                    chunks.append(chunk)
+                    downloaded += len(chunk)
+                raw = b"".join(chunks)
+                total_bytes = max(downloaded, cl_int) if cl_int is not None else downloaded
+                return GitLabRawResponse(
+                    status=resp.status,
+                    data=raw,
+                    headers=resp_headers,
+                    total_bytes=total_bytes,
+                    hit_download_cap=hit_cap,
+                )
+        except urllib.error.HTTPError as exc:
+            try:
+                err_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+                err_raw = ""
+                try:
+                    if exc.fp is not None:
+                        err_raw = exc.fp.read(4096).decode("utf-8", errors="replace")
+                except Exception:
+                    err_raw = ""
+                detail = _extract_gitlab_error_message(err_raw) or str(exc.reason or "")
+                safe_detail = redact_sensitive(detail, tokens_to_redact)[:300]
+                retry_after = parse_retry_after(err_headers) if exc.code in (429, 503) else None
+                msg = f"GitLab HTTP {exc.code}: {safe_detail}" if safe_detail else f"GitLab HTTP {exc.code}"
+                raise GitLabHttpError(
+                    exc.code,
+                    msg,
+                    retry_after_sec=retry_after,
+                    body=redact_sensitive(err_raw, tokens_to_redact)[:1000],
+                    headers=err_headers,
+                ) from exc
+            finally:
+                with contextlib.suppress(Exception):
+                    exc.close()
+        except urllib.error.URLError as exc:
+            reason = redact_sensitive(str(exc.reason or exc), tokens_to_redact)
+            raise ConnectionError(f"Unable to reach GitLab API ({redact_url_query(url)}): {reason}") from exc
+
+    async def get_raw(
+        self,
+        path: str,
+        *,
+        query: Optional[Dict[str, Any]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+        max_download_bytes: int = MAX_JOB_TRACE_DOWNLOAD_BYTES,
+        max_retries_429: int = 2,
+        max_retry_wait_sec: float = 30.0,
+    ) -> GitLabRawResponse:
+        cfg = self.load_config()
+        attempt = 0
+        while True:
+            try:
+                return await asyncio.to_thread(
+                    self._http_raw_sync,
+                    cfg,
+                    path,
+                    query=query,
+                    extra_headers=extra_headers,
+                    timeout=timeout,
+                    max_download_bytes=max_download_bytes,
+                )
+            except GitLabHttpError as exc:
+                if exc.status_code == 429 and attempt < max_retries_429:
+                    wait_sec = float(
+                        exc.retry_after_sec
+                        if exc.retry_after_sec is not None
+                        else min(max_retry_wait_sec, 2 ** attempt)
+                    )
+                    if wait_sec <= max_retry_wait_sec:
+                        attempt += 1
+                        await asyncio.sleep(wait_sec)
+                        continue
+                raise
+
 
 def _extract_gitlab_error_message(raw_body: str) -> str:
     text = (raw_body or "").strip()
@@ -958,6 +1341,25 @@ class PollState:
             return
         self._touch_map(self.etags, key, val, MAX_ETAGS)
         self.dirty = True
+
+    def clear_cursor(self, cursor_key: str) -> None:
+        changed = False
+        if cursor_key in self.updated_after:
+            del self.updated_after[cursor_key]
+            changed = True
+        if cursor_key in self.baseline_at:
+            del self.baseline_at[cursor_key]
+            changed = True
+        if cursor_key in self.boundary_ids:
+            del self.boundary_ids[cursor_key]
+            changed = True
+        if changed:
+            self.dirty = True
+
+    def clear_project_cursors(self, project: str) -> None:
+        proj_path = normalize_project_ref(project)
+        for prefix in ("mr", "issue", "pipeline"):
+            self.clear_cursor(f"{prefix}:{proj_path}")
 
     def _to_payload(self) -> Dict[str, Any]:
         return {
@@ -1102,6 +1504,8 @@ class GitLabPoller:
         self.self_user_id: Optional[int] = None
         self.self_username: str = ""
         self._state_loaded: bool = False
+        self.watch_rules_override: Optional[WatchRules] = None
+        self._watch_rules_loaded: bool = False
 
     async def load_identity(self) -> Dict[str, Any]:
         resp = await self.client.get_json("/user")
@@ -1115,17 +1519,83 @@ class GitLabPoller:
         return user
 
     async def load_state(self) -> None:
-        raw_tok = _raw_token_from_cfg(self.client._config_override)
+        raw_secrets = _raw_secrets_from_cfg(self.client._config_override)
         try:
             raw = await self.connector.kv_get(KV_STATE_KEY)
             self.state = PollState.from_json(raw)
         except Exception as exc:
             sys.stderr.write(
-                f"[gitlab] warning: failed to load kv state: {redact_sensitive(str(exc), (raw_tok,))}\n"
+                f"[gitlab] warning: failed to load kv state: {redact_sensitive(str(exc), raw_secrets)}\n"
             )
             sys.stderr.flush()
             self.state = PollState()
         self._state_loaded = True
+
+    async def load_watch_rules(
+        self,
+        cfg: Optional[GitLabConfig] = None,
+        *,
+        force: bool = False,
+    ) -> Optional[WatchRules]:
+        resolved_cfg = cfg if cfg is not None else self.client.load_config()
+        fallback = WatchRules.from_config(resolved_cfg)
+        async with _get_watch_rules_lock():
+            if self._watch_rules_loaded and not force:
+                return self.watch_rules_override
+            try:
+                raw = await self.connector.kv_get(KV_WATCH_RULES_KEY)
+            except Exception as exc:
+                sys.stderr.write(
+                    f"[gitlab] warning: failed to load kv watch rules: {redact_sensitive(str(exc), resolved_cfg.secrets())}\n"
+                )
+                sys.stderr.flush()
+                # Keep _watch_rules_loaded=False (and preserve any prior override) so the next poll retries
+                # without wiping dynamic project cursors during a transient KV hiccup.
+                return self.watch_rules_override
+            self.watch_rules_override = WatchRules.from_kv_json(raw, fallback)
+            self._watch_rules_loaded = True
+            return self.watch_rules_override
+
+    def apply_watch_rules_override(self, rules: Optional[WatchRules]) -> None:
+        self.watch_rules_override = rules
+        self._watch_rules_loaded = True
+
+    def effective_watch_rules(self, cfg: GitLabConfig) -> Tuple[WatchRules, str]:
+        if self.watch_rules_override is not None:
+            return self.watch_rules_override, "kv_override"
+        return WatchRules.from_config(cfg), "config"
+
+    def _prune_inactive_cursors(self, rules: WatchRules) -> None:
+        """Clear cursors for projects/toggles no longer active so re-adding later re-baselines with 0 flood."""
+        if not rules.watch_todos:
+            if (
+                self.state.todos_initialized
+                or "todos" in self.state.updated_after
+                or "todos" in self.state.baseline_at
+                or "todos" in self.state.boundary_ids
+                or "todos" in self.state.etags
+            ):
+                self.state.todos_initialized = False
+                self.state.clear_cursor("todos")
+                self.state.etags.pop("todos", None)
+                self.state.dirty = True
+        active_projects = set(rules.projects)
+        all_keys = (
+            set(self.state.updated_after.keys())
+            | set(self.state.baseline_at.keys())
+            | set(self.state.boundary_ids.keys())
+        )
+        for ckey in list(all_keys):
+            if ckey == "todos":
+                continue
+            if ckey.startswith(("mr:", "issue:")):
+                cproj = ckey.split(":", 1)[1]
+                if (not rules.watch_comments) or (cproj not in active_projects):
+                    self.state.clear_cursor(ckey)
+            elif ckey.startswith("pipeline:"):
+                cproj = ckey.split(":", 1)[1]
+                if (not rules.watch_pipelines) or (cproj not in active_projects):
+                    self.state.clear_cursor(ckey)
 
     async def save_state(self) -> None:
         if not self.state.dirty:
@@ -1159,7 +1629,7 @@ class GitLabPoller:
     def _warn_isolated_http(cfg: GitLabConfig, scope_label: str, exc: GitLabHttpError) -> None:
         sys.stderr.write(
             f"[gitlab] warning: skipping {scope_label} due to HTTP {exc.status_code}: "
-            f"{redact_sensitive(str(exc), (cfg.token,))}\n"
+            f"{redact_sensitive(str(exc), cfg.secrets())}\n"
         )
         sys.stderr.flush()
 
@@ -1168,19 +1638,27 @@ class GitLabPoller:
         cfg = self.client.load_config()
         if not self._state_loaded:
             await self.load_state()
+        if not self._watch_rules_loaded:
+            await self.load_watch_rules(cfg)
         if self.self_user_id is None and not self.self_username:
             await self.load_identity()
+
+        rules, _source = self.effective_watch_rules(cfg)
+        # Only prune inactive cursors when watch rules were successfully loaded; otherwise a transient
+        # KV failure on startup would prematurely erase persisted dynamic-project cursors.
+        if self._watch_rules_loaded:
+            self._prune_inactive_cursors(rules)
 
         stats = {
             "todosEmitted": 0,
             "commentsEmitted": 0,
             "pipelinesEmitted": 0,
-            "projectsWatched": len(cfg.projects),
+            "projectsWatched": len(rules.projects),
         }
 
         upstream_exc: Optional[BaseException] = None
         try:
-            if cfg.watch_todos:
+            if rules.watch_todos:
                 try:
                     stats["todosEmitted"] += await self._poll_todos(cfg)
                 except GitLabHttpError as exc:
@@ -1191,8 +1669,8 @@ class GitLabPoller:
                     else:
                         raise
 
-            for project in cfg.projects:
-                if cfg.watch_comments:
+            for project in rules.projects:
+                if rules.watch_comments:
                     for kind in ("mr", "issue"):
                         try:
                             stats["commentsEmitted"] += await self._poll_project_comments(
@@ -1205,7 +1683,7 @@ class GitLabPoller:
                                 self._warn_isolated_http(cfg, f"{project} ({kind}s)", exc)
                             else:
                                 raise
-                if cfg.watch_pipelines:
+                if rules.watch_pipelines:
                     try:
                         stats["pipelinesEmitted"] += await self._poll_project_pipelines(cfg, project)
                     except GitLabHttpError as exc:
@@ -1226,7 +1704,7 @@ class GitLabPoller:
                 except Exception as save_exc:
                     sys.stderr.write(
                         f"[gitlab] warning: failed to save kv state after poll error: "
-                        f"{redact_sensitive(str(save_exc), (cfg.token,))}\n"
+                        f"{redact_sensitive(str(save_exc), cfg.secrets())}\n"
                     )
                     sys.stderr.flush()
             else:
@@ -1636,7 +2114,7 @@ class GitLabPoller:
                 except Exception as exc:
                     sys.stderr.write(
                         f"[gitlab] warning: failed to fetch jobs for pipeline {pid_int}: "
-                        f"{redact_sensitive(str(exc), (cfg.token,))}\n"
+                        f"{redact_sensitive(str(exc), cfg.secrets())}\n"
                     )
                     sys.stderr.flush()
 
@@ -1730,6 +2208,20 @@ def _raw_token_from_cfg(config: Optional[Dict[str, Any]] = None) -> str:
     return os.environ.get("GITLAB_TOKEN", "").strip()
 
 
+def _raw_secrets_from_cfg(config: Optional[Dict[str, Any]] = None) -> Tuple[str, ...]:
+    """Safely extract all configured secret tokens (REST token and native mcpToken) for redaction."""
+    cfg = _cfg_dict(config)
+    secrets: List[str] = []
+    tok = _raw_token_from_cfg(config)
+    if tok:
+        secrets.append(tok)
+    raw_mcp = cfg.get("mcpToken")
+    mcp_tok = raw_mcp.strip() if isinstance(raw_mcp, str) and raw_mcp.strip() else os.environ.get("GITLAB_MCP_TOKEN", "").strip()
+    if mcp_tok and mcp_tok not in secrets:
+        secrets.append(mcp_tok)
+    return tuple(secrets)
+
+
 def _extract_discussion_id(note: Dict[str, Any]) -> Optional[str]:
     raw = note.get("discussion_id")
     if not raw and isinstance(note.get("discussion"), dict):
@@ -1805,10 +2297,250 @@ def _extract_max_timestamp(
     return max_ts or parse_http_date_iso(date_header) or now_iso_utc()
 
 
-# ---------- Module-level Client & Poller ----------
+# ---------- Module-level Client, Poller & Upstream MCP Bridge ----------
 
 gitlab = GitLabClient()
 poller = GitLabPoller(conn, gitlab)
+_watch_rules_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+_watch_rules_lock: Optional[asyncio.Lock] = None
+_poll_wake_event_loop: Optional[asyncio.AbstractEventLoop] = None
+_poll_wake_event: Optional[asyncio.Event] = None
+_poll_wake_pending: bool = False
+
+
+def _get_watch_rules_lock() -> asyncio.Lock:
+    """Lazily return an asyncio.Lock bound cleanly to the current running event loop."""
+    global _watch_rules_lock, _watch_rules_lock_loop
+    loop = asyncio.get_running_loop()
+    if _watch_rules_lock is None or _watch_rules_lock_loop is not loop:
+        _watch_rules_lock = asyncio.Lock()
+        _watch_rules_lock_loop = loop
+    return _watch_rules_lock
+
+
+def _get_poll_wake_event() -> asyncio.Event:
+    """Lazily return an asyncio.Event bound cleanly to the current running event loop."""
+    global _poll_wake_event, _poll_wake_event_loop
+    loop = asyncio.get_running_loop()
+    if _poll_wake_event is None or _poll_wake_event_loop is not loop:
+        _poll_wake_event = asyncio.Event()
+        _poll_wake_event_loop = loop
+        if _poll_wake_pending:
+            _poll_wake_event.set()
+    return _poll_wake_event
+
+
+def _get_stop_event() -> asyncio.Event:
+    """Return `conn._stop`, safely rebinding if previously associated with a different event loop."""
+    loop = asyncio.get_running_loop()
+    ev = conn._stop
+    bound_loop = getattr(ev, "_loop", None)
+    if bound_loop is not None and bound_loop is not loop:
+        was_set = ev.is_set()
+        ev = asyncio.Event()
+        if was_set:
+            ev.set()
+        conn._stop = ev
+    return ev
+
+
+def wake_poller() -> None:
+    """Signal the polling loop to run immediately (e.g. after watch-rule mutations)."""
+    global _poll_wake_pending
+    _poll_wake_pending = True
+    try:
+        ev = _get_poll_wake_event()
+        ev.set()
+    except RuntimeError:
+        pass
+
+
+def reset_runtime_for_tests() -> None:
+    """Reset module-level runtime state and loop-bound asyncio primitives between tests."""
+    global _poll_task, _watch_rules_lock, _watch_rules_lock_loop
+    global _poll_wake_event, _poll_wake_event_loop, _poll_wake_pending
+    if _poll_task is not None and not _poll_task.done():
+        with contextlib.suppress(Exception):
+            _poll_task.cancel()
+    _poll_task = None
+    _watch_rules_lock = None
+    _watch_rules_lock_loop = None
+    _poll_wake_event = None
+    _poll_wake_event_loop = None
+    _poll_wake_pending = False
+    conn._stop = asyncio.Event()
+    conn.unmount_dynamic_mcp_route("/mcp/upstream")
+    status_aggregator.reset_for_tests()
+    status_aggregator._lock = asyncio.Lock()
+    bridge_manager.reset_for_tests()
+    bridge_manager._lock = asyncio.Lock()
+    poller.watch_rules_override = None
+    poller._watch_rules_loaded = False
+    poller.state = PollState()
+    poller._state_loaded = False
+    poller.self_user_id = None
+    poller.self_username = ""
+
+
+def build_gitlab_bridge_spec(
+    cfg: GitLabConfig,
+) -> Tuple[BridgeRuntimeConfig, Callable[[], Any], Optional[str]]:
+    """Build `(BridgeRuntimeConfig, upstream_factory, degraded_reason)` for the configured `mcpMode`.
+
+    - `builtin`: zero external processes, zero upstream HTTP requests.
+    - `external`: warm stdio upstream (`gitlab_ext`) with sanitized allowlisted env and CA injection.
+    - `native`: GitLab 18.x Streamable HTTP (`gitlab_native`) requiring `mcpToken` (never probes with REST `token`).
+    """
+    secrets = list(cfg.secrets())
+
+    if cfg.mcp_mode == "external":
+        if not cfg.token:
+            return (
+                BridgeRuntimeConfig(
+                    mode="builtin",
+                    upstream_server_name="gitlab_ext",
+                    upstream_description="",
+                ),
+                lambda: None,
+                "gitlab_ext requires GitLab access token; using built-in tools",
+            )
+        cmd = validate_cli_command(cfg.external_mcp_command, "externalMcpCommand") or DEFAULT_EXTERNAL_MCP_COMMAND
+        args = (
+            parse_cli_args(cfg.external_mcp_args, "externalMcpArgs")
+            if cfg.external_mcp_args
+            else list(DEFAULT_EXTERNAL_MCP_ARGS)
+        )
+        extra_env: Dict[str, str] = {
+            "GITLAB_PERSONAL_ACCESS_TOKEN": cfg.token,
+            "GITLAB_API_URL": f"{cfg.base_url}/api/v4",
+            "GITLAB_TOOLSETS": cfg.external_mcp_toolsets or DEFAULT_EXTERNAL_MCP_TOOLSETS,
+        }
+        if cfg.external_mcp_denied_tools_regex:
+            extra_env["GITLAB_DENIED_TOOLS_REGEX"] = cfg.external_mcp_denied_tools_regex
+        env = build_sanitized_subprocess_env(
+            extra_env,
+            ca_bundle_path=cfg.ca_bundle_path,
+            include_node_ca=True,
+        )
+        runtime_cfg = BridgeRuntimeConfig(
+            mode="external",
+            upstream_server_name="gitlab_ext",
+            upstream_description=(
+                "Federated external GitLab MCP server (warm stdio upstream; complements built-in gitlab server)"
+            ),
+            route_path="/mcp/upstream",
+            deny_regex=cfg.external_mcp_denied_tools_regex or None,
+        )
+
+        def _make_stdio_upstream() -> StdioMcpUpstream:
+            return StdioMcpUpstream(
+                cmd,
+                args,
+                env=env,
+                client_name="yi-console-gitlab",
+                client_version=CONNECTOR_VERSION,
+                secrets_to_scrub=secrets,
+            )
+
+        return runtime_cfg, _make_stdio_upstream, None
+
+    if cfg.mcp_mode == "native":
+        if not cfg.mcp_token:
+            return (
+                BridgeRuntimeConfig(
+                    mode="builtin",
+                    upstream_server_name="gitlab_native",
+                    upstream_description="",
+                ),
+                lambda: None,
+                "gitlab_native requires mcpToken (OAuth or Fine-Grained PAT with mcp scope); using built-in tools",
+            )
+        native_url = f"{cfg.base_url}/api/v4/mcp"
+        runtime_cfg = BridgeRuntimeConfig(
+            mode="native",
+            upstream_server_name="gitlab_native",
+            upstream_description=(
+                "GitLab 18.x native Streamable HTTP MCP server (<baseUrl>/api/v4/mcp; complements built-in gitlab server)"
+            ),
+            route_path="/mcp/upstream",
+        )
+
+        def _make_http_upstream() -> HttpMcpUpstream:
+            return HttpMcpUpstream(
+                native_url,
+                headers={"Authorization": f"Bearer {cfg.mcp_token}"},
+                ca_bundle_path=cfg.ca_bundle_path,
+                client_name="yi-console-gitlab",
+                client_version=CONNECTOR_VERSION,
+                secrets_to_scrub=secrets,
+            )
+
+        return runtime_cfg, _make_http_upstream, None
+
+    return (
+        BridgeRuntimeConfig(
+            mode="builtin",
+            upstream_server_name="gitlab_ext",
+            upstream_description="",
+        ),
+        lambda: None,
+        None,
+    )
+
+
+async def start_mcp_bridge(cfg: Optional[GitLabConfig] = None) -> Optional[asyncio.Task[Any]]:
+    """Start or reconcile the optional federated upstream MCP bridge according to config."""
+    raw_secrets = _raw_secrets_from_cfg(gitlab._config_override)
+    raw_mode_val = _cfg_raw("mcpMode", "GITLAB_MCP_MODE", config=gitlab._config_override)
+    raw_mode = raw_mode_val.strip().lower() if isinstance(raw_mode_val, str) and raw_mode_val.strip() else "builtin"
+    try:
+        resolved_cfg = cfg if cfg is not None else gitlab.load_config()
+        runtime_cfg, factory, degraded_reason = build_gitlab_bridge_spec(resolved_cfg)
+    except ValueError as exc:
+        safe_err = redact_sensitive(str(exc), raw_secrets)
+        teardown_task = bridge_manager.start_background(
+            BridgeRuntimeConfig(mode="builtin", upstream_server_name="gitlab_ext", upstream_description=""),
+            lambda: None,
+        )
+        if teardown_task is not None:
+            await teardown_task
+        err_lower = safe_err.lower()
+        is_mcp_err = any(
+            kw in err_lower
+            for kw in (
+                "mcpmode",
+                "mcptoken",
+                "externalmcpcommand",
+                "externalmcpargs",
+                "externalmcptoolsets",
+                "externalmcpdeniedtoolsregex",
+            )
+        )
+        if raw_mode in ("external", "native") or is_mcp_err:
+            detail = f"Invalid MCP bridge configuration: {safe_err[:160]}"
+            bridge_manager._mode = raw_mode if raw_mode in MCP_MODES else "builtin"
+            bridge_manager._state = "degraded"
+            bridge_manager._detail = detail
+            await status_aggregator.set_component("bridge", "degraded", detail)
+        else:
+            await status_aggregator.clear_component("bridge")
+            await status_aggregator.set_component("poll", "error", safe_err[:200])
+        return None
+
+    if degraded_reason is not None:
+        teardown_task = bridge_manager.start_background(runtime_cfg, factory)
+        if teardown_task is not None:
+            await teardown_task
+        bridge_manager._mode = resolved_cfg.mcp_mode
+        bridge_manager._state = "degraded"
+        bridge_manager._detail = degraded_reason
+        await status_aggregator.set_component("bridge", "degraded", degraded_reason)
+        return None
+
+    task = bridge_manager.start_background(runtime_cfg, factory)
+    if runtime_cfg.mode == "builtin" and task is None:
+        await status_aggregator.clear_component("bridge")
+    return task
 
 
 # ---------- YCP Outbox & Context Handlers ----------
@@ -1936,7 +2668,7 @@ async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
     if not text:
         raise OutboxError("Outbound GitLab comment text must not be empty", disposition="permanent")
 
-    raw_tok = _raw_token_from_cfg(gitlab._config_override)
+    raw_secrets = _raw_secrets_from_cfg(gitlab._config_override)
     try:
         kind, _proj_path, proj_enc, ref_id, discussion_id = _resolve_outbox_target(env)
         if kind == "mr":
@@ -1961,9 +2693,9 @@ async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
     except GitLabHttpError as exc:
         raise _map_outbox_http_error(exc) from exc
     except ValueError as exc:
-        raise OutboxError(redact_sensitive(str(exc), (raw_tok,)), disposition="permanent") from exc
+        raise OutboxError(redact_sensitive(str(exc), raw_secrets), disposition="permanent") from exc
     except Exception as exc:
-        raise OutboxError(redact_sensitive(str(exc), (raw_tok,)), disposition="retryable") from exc
+        raise OutboxError(redact_sensitive(str(exc), raw_secrets), disposition="retryable") from exc
 
     if isinstance(resp.data, dict) and resp.data.get("id") is not None:
         return str(resp.data["id"])
@@ -2101,7 +2833,380 @@ def _resolve_next_page(headers: Dict[str, str], page: int, item_count: int, limi
     return str(page + 1) if item_count >= limit else None
 
 
-# ---------- 7 Standard MCP Tools ----------
+# ---------- 12 Built-in Standard MCP Tools ----------
+
+
+async def _read_watch_rules_for_tool(
+    connector: YcpConnector,
+    target_poller: GitLabPoller,
+    defaults: WatchRules,
+) -> Tuple[WatchRules, str]:
+    """Load effective watch rules from KV when available, syncing the target poller cache."""
+    try:
+        raw = await connector.kv_get(KV_WATCH_RULES_KEY)
+    except RuntimeError as exc:
+        if "not connected" in str(exc).lower():
+            if target_poller.watch_rules_override is not None:
+                return target_poller.watch_rules_override, "kv_override"
+            return defaults, "config"
+        raise
+    override = WatchRules.from_kv_json(raw, defaults)
+    target_poller.apply_watch_rules_override(override)
+    if override is not None:
+        return override, "kv_override"
+    return defaults, "config"
+
+
+@conn.mcp_tool(
+    name="gitlab_get_watch_rules",
+    description="Inspect effective GitLab polling watch rules (KV override vs static config defaults) and MCP bridge status.",
+    read_only=True,
+    destructive=False,
+    input_schema={"type": "object", "properties": {}},
+)
+async def tool_get_watch_rules(inp: Dict[str, Any]) -> Dict[str, Any]:
+    _ = inp
+    async with _get_watch_rules_lock():
+        cfg = gitlab.load_config()
+        defaults = WatchRules.from_config(cfg)
+        effective, source = await _read_watch_rules_for_tool(conn, poller, defaults)
+        return {
+            "source": source,
+            "projects": list(effective.projects),
+            "watchTodos": effective.watch_todos,
+            "watchComments": effective.watch_comments,
+            "watchPipelines": effective.watch_pipelines,
+            "configDefaults": defaults.to_dict(),
+            "mcpBridge": bridge_manager.status_summary(),
+        }
+
+
+@conn.mcp_tool(
+    name="gitlab_set_watch_rules",
+    description=(
+        "Dynamically update GitLab polling watch rules (projects, watchTodos, watchComments, watchPipelines) "
+        "persisted in connector KV. Validates projects live against GitLab before saving and wakes the poller immediately."
+    ),
+    read_only=False,
+    destructive=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["replace", "add_projects", "remove_projects", "reset"],
+                "default": "replace",
+                "description": (
+                    "replace: set projects/toggles; add_projects: append validated projects; "
+                    "remove_projects: stop watching listed projects; reset: clear KV override and revert to static config."
+                ),
+            },
+            "projects": {
+                "anyOf": [
+                    {"type": "array", "items": {"type": "string"}},
+                    {"type": "string"},
+                ],
+                "description": (
+                    f"Project paths (e.g. group/sub/repo) or numeric IDs as a list or comma-separated string "
+                    f"(max {MAX_WATCH_PROJECTS} total watched projects)."
+                ),
+            },
+            "watchTodos": {"type": "boolean", "description": "Enable or disable polling pending GitLab Todos."},
+            "watchComments": {
+                "type": "boolean",
+                "description": "Enable or disable polling MR and Issue comments in watched projects.",
+            },
+            "watchPipelines": {
+                "type": "boolean",
+                "description": "Enable or disable polling failed CI/CD pipelines in watched projects.",
+            },
+        },
+    },
+)
+async def tool_set_watch_rules(inp: Dict[str, Any]) -> Dict[str, Any]:
+    mode = parse_strict_str(inp.get("mode"), "mode", required=False, default="replace").lower() or "replace"
+    if mode not in ("replace", "add_projects", "remove_projects", "reset"):
+        raise ValueError(
+            f"Invalid mode {mode!r}; expected one of: replace, add_projects, remove_projects, reset"
+        )
+
+    raw_wt = inp["watchTodos"] if "watchTodos" in inp else inp.get("watch_todos")
+    raw_wc = inp["watchComments"] if "watchComments" in inp else inp.get("watch_comments")
+    raw_wp = inp["watchPipelines"] if "watchPipelines" in inp else inp.get("watch_pipelines")
+    watch_todos_arg = None if raw_wt is None else parse_strict_bool(raw_wt, "watchTodos", default=True)
+    watch_comments_arg = None if raw_wc is None else parse_strict_bool(raw_wc, "watchComments", default=True)
+    watch_pipelines_arg = None if raw_wp is None else parse_strict_bool(raw_wp, "watchPipelines", default=True)
+
+    has_projects_arg = "projects" in inp and inp["projects"] is not None
+    parsed_projects = parse_watch_projects_input(inp["projects"]) if has_projects_arg else []
+
+    async with _get_watch_rules_lock():
+        cfg = gitlab.load_config()
+        defaults = WatchRules.from_config(cfg)
+
+        if mode == "reset":
+            await conn.kv_set(KV_WATCH_RULES_KEY, None)
+            poller.apply_watch_rules_override(None)
+            wake_poller()
+            return {
+                "updated": True,
+                "mode": "reset",
+                "source": "config",
+                "projects": list(defaults.projects),
+                "watchTodos": defaults.watch_todos,
+                "watchComments": defaults.watch_comments,
+                "watchPipelines": defaults.watch_pipelines,
+                "configDefaults": defaults.to_dict(),
+                "mcpBridge": bridge_manager.status_summary(),
+            }
+
+        current, _source = await _read_watch_rules_for_tool(conn, poller, defaults)
+
+        if mode == "replace":
+            if has_projects_arg:
+                new_projects = list(parsed_projects)
+                projects_to_validate = list(parsed_projects)
+            else:
+                new_projects = list(current.projects)
+                projects_to_validate = []
+        elif mode == "add_projects":
+            if not parsed_projects:
+                raise ValueError("projects must contain at least one project when mode='add_projects'")
+            current_set = set(current.projects)
+            added = [p for p in parsed_projects if p not in current_set]
+            new_projects = list(current.projects) + added
+            projects_to_validate = list(parsed_projects)
+        else:  # remove_projects
+            if not parsed_projects:
+                raise ValueError("projects must contain at least one project when mode='remove_projects'")
+            remove_set = set(parsed_projects)
+            new_projects = [p for p in current.projects if p not in remove_set]
+            projects_to_validate = []
+
+        if len(new_projects) > MAX_WATCH_PROJECTS:
+            raise ValueError(
+                f"Cannot watch more than {MAX_WATCH_PROJECTS} projects (requested {len(new_projects)})"
+            )
+
+        # Live-validate every target/added project BEFORE mutating KV or in-memory state.
+        for proj in projects_to_validate:
+            proj_enc = encode_project(proj)
+            try:
+                resp = await gitlab.get_json(f"/projects/{proj_enc}", max_retries_429=1)
+            except GitLabHttpError as exc:
+                safe_err = redact_sensitive(str(exc), cfg.secrets())
+                raise ValueError(f"Cannot watch GitLab project '{proj}': {safe_err}") from exc
+            if not isinstance(resp.data, dict) or resp.data.get("id") is None:
+                raise ValueError(f"Cannot watch GitLab project '{proj}': unexpected GitLab API response")
+
+        new_rules = WatchRules(
+            projects=new_projects,
+            watch_todos=current.watch_todos if watch_todos_arg is None else watch_todos_arg,
+            watch_comments=current.watch_comments if watch_comments_arg is None else watch_comments_arg,
+            watch_pipelines=current.watch_pipelines if watch_pipelines_arg is None else watch_pipelines_arg,
+        )
+        serialized = json.dumps(new_rules.to_dict(), ensure_ascii=False, separators=(",", ":"))
+        await conn.kv_set(KV_WATCH_RULES_KEY, serialized)
+        poller.apply_watch_rules_override(new_rules)
+        wake_poller()
+        return {
+            "updated": True,
+            "mode": mode,
+            "source": "kv_override",
+            "projects": list(new_rules.projects),
+            "watchTodos": new_rules.watch_todos,
+            "watchComments": new_rules.watch_comments,
+            "watchPipelines": new_rules.watch_pipelines,
+            "configDefaults": defaults.to_dict(),
+            "mcpBridge": bridge_manager.status_summary(),
+        }
+
+
+@conn.mcp_tool(
+    name="gitlab_list_issues",
+    description="List Issues in a GitLab project with optional state, label, assignee, and search filters.",
+    read_only=True,
+    destructive=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "project": {"type": "string", "description": "Project path (e.g. group/sub/repo) or numeric ID."},
+            "state": {
+                "type": "string",
+                "enum": ["opened", "closed", "all"],
+                "default": "opened",
+            },
+            "labels": {"type": "string", "description": "Optional comma-separated label names."},
+            "assigneeUsername": {"type": "string", "description": "Optional assignee username filter."},
+            "search": {"type": "string", "description": "Optional search text matching title/description."},
+            "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 50},
+        },
+        "required": ["project"],
+    },
+)
+async def tool_list_issues(inp: Dict[str, Any]) -> Dict[str, Any]:
+    proj_path = normalize_project_ref(inp.get("project"))
+    proj_enc = encode_project(proj_path)
+    state = parse_strict_str(inp.get("state"), "state", required=False, default="opened").lower() or "opened"
+    if state not in ("opened", "closed", "all"):
+        raise ValueError(f"Invalid issue state: {state!r}")
+    labels = parse_strict_str(inp.get("labels"), "labels", required=False, default="")
+    raw_assignee = inp["assigneeUsername"] if "assigneeUsername" in inp else inp.get("assignee_username")
+    assignee_username = parse_strict_str(raw_assignee, "assigneeUsername", required=False, default="")
+    search = parse_strict_str(inp.get("search"), "search", required=False, default="")
+    limit = parse_strict_int(inp.get("limit"), "limit", default=20, min_val=1, max_val=50)
+
+    query: Dict[str, Any] = {
+        "state": state,
+        "order_by": "updated_at",
+        "sort": "desc",
+        "per_page": limit,
+    }
+    if labels:
+        query["labels"] = labels
+    if assignee_username:
+        query["assignee_username"] = assignee_username
+    if search:
+        query["search"] = search
+
+    resp = await gitlab.get_json(f"/projects/{proj_enc}/issues", query=query)
+    raw_items = resp.data if isinstance(resp.data, list) else []
+    issues = [
+        {
+            "iid": i.get("iid"),
+            "title": i.get("title"),
+            "state": i.get("state"),
+            "author": (i.get("author") or {}).get("username") if isinstance(i.get("author"), dict) else None,
+            "assignees": [
+                a.get("username")
+                for a in (i.get("assignees") or [])
+                if isinstance(a, dict) and a.get("username")
+            ],
+            "labels": i.get("labels") or [],
+            "updatedAt": i.get("updated_at"),
+            "webUrl": i.get("web_url"),
+        }
+        for i in raw_items
+        if isinstance(i, dict)
+    ]
+    return {"project": proj_path, "issues": issues}
+
+
+@conn.mcp_tool(
+    name="gitlab_list_pipelines",
+    description="List CI/CD pipelines in a GitLab project with optional ref and status filters.",
+    read_only=True,
+    destructive=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "project": {"type": "string", "description": "Project path (e.g. group/sub/repo) or numeric ID."},
+            "ref": {"type": "string", "description": "Optional branch or tag ref filter."},
+            "status": {
+                "type": "string",
+                "enum": list(GITLAB_PIPELINE_STATUSES),
+                "description": "Optional GitLab pipeline status filter.",
+            },
+            "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 50},
+        },
+        "required": ["project"],
+    },
+)
+async def tool_list_pipelines(inp: Dict[str, Any]) -> Dict[str, Any]:
+    proj_path = normalize_project_ref(inp.get("project"))
+    proj_enc = encode_project(proj_path)
+    ref = parse_strict_str(inp.get("ref"), "ref", required=False, default="")
+    status = parse_strict_str(inp.get("status"), "status", required=False, default="").lower()
+    if status and status not in GITLAB_PIPELINE_STATUSES:
+        raise ValueError(
+            f"Invalid pipeline status {status!r}; expected one of: {', '.join(GITLAB_PIPELINE_STATUSES)}"
+        )
+    limit = parse_strict_int(inp.get("limit"), "limit", default=20, min_val=1, max_val=50)
+
+    query: Dict[str, Any] = {
+        "order_by": "updated_at",
+        "sort": "desc",
+        "per_page": limit,
+    }
+    if ref:
+        query["ref"] = ref
+    if status:
+        query["status"] = status
+
+    resp = await gitlab.get_json(f"/projects/{proj_enc}/pipelines", query=query)
+    raw_items = resp.data if isinstance(resp.data, list) else []
+    pipelines = [
+        {
+            "id": p.get("id"),
+            "iid": p.get("iid"),
+            "status": p.get("status"),
+            "ref": p.get("ref"),
+            "sha": p.get("sha"),
+            "source": p.get("source"),
+            "createdAt": p.get("created_at"),
+            "updatedAt": p.get("updated_at"),
+            "webUrl": p.get("web_url"),
+        }
+        for p in raw_items
+        if isinstance(p, dict)
+    ]
+    return {"project": proj_path, "pipelines": pipelines}
+
+
+@conn.mcp_tool(
+    name="gitlab_get_job_trace",
+    description="Fetch the tail log trace of a GitLab CI/CD job (UTF-8 boundary-safe and secret-redacted).",
+    read_only=True,
+    destructive=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "project": {"type": "string", "description": "Project path (e.g. group/sub/repo) or numeric ID."},
+            "jobId": {"type": "integer", "description": "CI/CD Job ID."},
+            "maxBytes": {
+                "type": "integer",
+                "default": DEFAULT_JOB_TRACE_MAX_BYTES,
+                "minimum": MIN_JOB_TRACE_MAX_BYTES,
+                "maximum": MAX_JOB_TRACE_MAX_BYTES,
+                "description": "Maximum tail bytes to return (clamped to 1024..16384).",
+            },
+        },
+        "required": ["project", "jobId"],
+    },
+)
+async def tool_get_job_trace(inp: Dict[str, Any]) -> Dict[str, Any]:
+    proj_path = normalize_project_ref(inp.get("project"))
+    proj_enc = encode_project(proj_path)
+    raw_job_id = inp["jobId"] if "jobId" in inp else inp.get("job_id")
+    job_id = validate_positive_int(raw_job_id, "jobId")
+    raw_max_bytes = inp["maxBytes"] if "maxBytes" in inp else inp.get("max_bytes")
+    if raw_max_bytes is None:
+        max_bytes = DEFAULT_JOB_TRACE_MAX_BYTES
+    elif isinstance(raw_max_bytes, bool) or not isinstance(raw_max_bytes, int):
+        raise ValueError("maxBytes must be an integer")
+    else:
+        max_bytes = max(MIN_JOB_TRACE_MAX_BYTES, min(MAX_JOB_TRACE_MAX_BYTES, raw_max_bytes))
+
+    cfg = gitlab.load_config()
+    raw_resp = await gitlab.get_raw(
+        f"/projects/{proj_enc}/jobs/{job_id}/trace",
+        max_download_bytes=MAX_JOB_TRACE_DOWNLOAD_BYTES,
+    )
+    text, _tail_bytes, truncated = _slice_utf8_tail(
+        raw_resp.data,
+        max_bytes,
+        end_clipped=raw_resp.hit_download_cap,
+    )
+    safe_trace = redact_sensitive(text, cfg.secrets())
+    return {
+        "project": proj_path,
+        "jobId": job_id,
+        "trace": safe_trace,
+        "truncated": truncated,
+        "downloadCapReached": bool(raw_resp.hit_download_cap),
+        "totalBytes": raw_resp.total_bytes,
+        "returnedBytes": len(safe_trace.encode("utf-8")),
+    }
 
 
 @conn.mcp_tool(
@@ -2554,68 +3659,113 @@ _poll_task: Optional[asyncio.Task[None]] = None
 
 
 async def _sleep_interruptible(seconds: float) -> None:
+    stop_ev = _get_stop_event()
     try:
-        await asyncio.wait_for(conn._stop.wait(), timeout=max(0.1, seconds))
+        await asyncio.wait_for(stop_ev.wait(), timeout=max(0.1, seconds))
     except asyncio.TimeoutError:
         pass
 
 
+async def _wait_stop_or_wake(seconds: float) -> bool:
+    """Sleep up to `seconds`, waking immediately on connector stop or watch-rule updates."""
+    global _poll_wake_pending
+    wake_ev = _get_poll_wake_event()
+    stop_ev = _get_stop_event()
+    if _poll_wake_pending or wake_ev.is_set():
+        _poll_wake_pending = False
+        wake_ev.clear()
+        return True
+    if stop_ev.is_set():
+        return False
+    stop_task = asyncio.create_task(stop_ev.wait())
+    wake_task = asyncio.create_task(wake_ev.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {stop_task, wake_task},
+            timeout=max(0.1, seconds),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if wake_task in done and not stop_ev.is_set():
+            _poll_wake_pending = False
+            wake_ev.clear()
+            return True
+        return False
+    finally:
+        for t in (stop_task, wake_task):
+            if not t.done():
+                t.cancel()
+
+
 async def gitlab_poll_loop() -> None:
-    raw_tok = _raw_token_from_cfg(gitlab._config_override)
+    raw_secrets = _raw_secrets_from_cfg(gitlab._config_override)
     try:
         cfg = gitlab.load_config()
     except ValueError as exc:
-        await conn.report_status("error", redact_sensitive(str(exc), (raw_tok,)))
+        await status_aggregator.set_component("poll", "error", redact_sensitive(str(exc), raw_secrets))
         return
 
     if not cfg.token:
-        await conn.report_status("degraded", "Configure GitLab baseUrl and access token to start polling")
+        await status_aggregator.set_component(
+            "poll",
+            "degraded",
+            "Configure GitLab baseUrl and access token to start polling",
+        )
         return
 
     backoff = 2.0
-    while not conn._stop.is_set():
+    while not _get_stop_event().is_set():
         cfg = gitlab.load_config()
         try:
-            stats = await poller.poll_once()
+            await poller.poll_once()
             backoff = 2.0
             detail = f"GitLab connected (@{poller.self_username or 'ready'})"
-            await conn.report_status(
-                "ok",
-                detail,
-                metrics={
-                    "user": poller.self_username,
-                    "projectsWatched": stats["projectsWatched"],
-                    "todosEmitted": stats["todosEmitted"],
-                    "commentsEmitted": stats["commentsEmitted"],
-                    "pipelinesEmitted": stats["pipelinesEmitted"],
-                },
-            )
-            await _sleep_interruptible(float(cfg.poll_interval_sec))
+            await status_aggregator.set_component("poll", "ok", detail)
+            await _wait_stop_or_wake(float(cfg.poll_interval_sec))
         except GitLabHttpError as exc:
-            safe_err = redact_sensitive(str(exc), (cfg.token,))
+            safe_err = redact_sensitive(str(exc), cfg.secrets())
             sys.stderr.write(f"[gitlab] poll HTTP error: {safe_err}\n")
             sys.stderr.flush()
             if exc.status_code == 429:
                 wait_sec = float(exc.retry_after_sec) if exc.retry_after_sec is not None else backoff
                 backoff = min(backoff * 2.0, 300.0)
                 with contextlib.suppress(Exception):
-                    await conn.report_status("degraded", f"GitLab rate limited; retrying in {int(wait_sec)}s")
+                    await status_aggregator.set_component(
+                        "poll",
+                        "degraded",
+                        f"GitLab rate limited; retrying in {int(wait_sec)}s",
+                    )
                 await _sleep_interruptible(wait_sec)
             elif exc.status_code in (401, 403):
                 with contextlib.suppress(Exception):
-                    await conn.report_status("error", f"GitLab authentication error: {safe_err[:140]}")
+                    await status_aggregator.set_component(
+                        "poll",
+                        "error",
+                        f"GitLab authentication error: {safe_err[:140]}",
+                    )
                 await _sleep_interruptible(min(300.0, float(cfg.poll_interval_sec) * 2.0))
             else:
                 with contextlib.suppress(Exception):
-                    await conn.report_status("degraded", f"GitLab API error: {safe_err[:140]}")
+                    await status_aggregator.set_component(
+                        "poll",
+                        "degraded",
+                        f"GitLab API error: {safe_err[:140]}",
+                    )
                 await _sleep_interruptible(backoff)
                 backoff = min(backoff * 2.0, 120.0)
         except Exception as exc:
-            safe_err = redact_sensitive(str(exc), (cfg.token,))
+            safe_err = redact_sensitive(str(exc), cfg.secrets())
             sys.stderr.write(f"[gitlab] poll error: {safe_err}\n")
             sys.stderr.flush()
             with contextlib.suppress(Exception):
-                await conn.report_status("degraded", f"GitLab poll error: {safe_err[:140]}")
+                await status_aggregator.set_component(
+                    "poll",
+                    "degraded",
+                    f"GitLab poll error: {safe_err[:140]}",
+                )
             await _sleep_interruptible(backoff)
             backoff = min(backoff * 2.0, 120.0)
 
@@ -2623,6 +3773,13 @@ async def gitlab_poll_loop() -> None:
 @conn.on_ready
 async def on_ready() -> None:
     global _poll_task
+    # Clear dedup cache so a reconnected/restarted daemon always receives current aggregated status
+    # while keeping existing `_states` (e.g. a warm upstream MCP bridge).
+    status_aggregator._last_reported = None
+    await start_mcp_bridge()
+    if status_aggregator._last_reported is None and status_aggregator._states:
+        comp, (st, dt) = next(iter(status_aggregator._states.items()))
+        await status_aggregator.set_component(comp, st, dt)
     if _poll_task is not None and not _poll_task.done():
         return
     _poll_task = conn._spawn_task(gitlab_poll_loop())
@@ -2632,21 +3789,65 @@ async def on_ready() -> None:
 
 
 def check_config_result(config: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
-    """Validate configuration and verify GitLab token + configured projects synchronously."""
+    """Validate configuration and verify GitLab token + configured projects synchronously.
+
+    SECURITY: Never spawns or executes `externalMcpCommand` during `--check-config`.
+    """
     cfg_raw = config if config is not None else (conn.config if isinstance(conn.config, dict) else {})
-    raw_tok = _raw_token_from_cfg(cfg_raw)
+    raw_secrets = _raw_secrets_from_cfg(cfg_raw)
     try:
         cfg = GitLabConfig.from_dict(cfg_raw)
     except ValueError as exc:
-        return 1, {"ok": False, "error": redact_sensitive(str(exc), (raw_tok,))}
+        return 1, {"ok": False, "error": redact_sensitive(str(exc), raw_secrets)}
 
     if not cfg.token:
         return 1, {"ok": False, "error": "Access token is required"}
 
+    secrets_tuple = cfg.secrets()
+
     try:
         _ = _build_ssl_context(cfg.ca_bundle_path or None)
     except ValueError as exc:
-        return 1, {"ok": False, "error": redact_sensitive(str(exc), (cfg.token,))}
+        return 1, {"ok": False, "error": redact_sensitive(str(exc), secrets_tuple)}
+
+    ext_cmd_checked = ""
+    if cfg.mcp_mode == "external":
+        ext_cmd = cfg.external_mcp_command or DEFAULT_EXTERNAL_MCP_COMMAND
+        if os.path.isabs(ext_cmd):
+            if not os.path.isfile(ext_cmd):
+                found_exe = None
+            elif os.name != "nt" and not os.access(ext_cmd, os.X_OK):
+                return 1, {
+                    "ok": False,
+                    "error": (
+                        f"External MCP executable {ext_cmd!r} is not executable (missing execute permission). "
+                        "Grant execute permission (chmod +x) or point externalMcpCommand to a runnable executable."
+                    ),
+                }
+            else:
+                found_exe = ext_cmd
+        else:
+            found_exe = shutil.which(ext_cmd)
+        if not found_exe:
+            return 1, {
+                "ok": False,
+                "error": (
+                    f"External MCP executable {ext_cmd!r} not found on PATH. "
+                    "Install Node.js/npx (or set externalMcpCommand to an installed executable path), "
+                    "or switch mcpMode to 'builtin'."
+                ),
+            }
+        ext_cmd_checked = ext_cmd
+    elif cfg.mcp_mode == "native":
+        if not cfg.mcp_token:
+            return 1, {
+                "ok": False,
+                "error": (
+                    "mcpMode='native' requires mcpToken (GitLab OAuth or Fine-Grained PAT with 'mcp' scope). "
+                    "Standard REST 'api' tokens are rejected with HTTP 403 by /api/v4/mcp. "
+                    "Configure mcpToken or switch mcpMode to 'builtin' or 'external'."
+                ),
+            }
 
     deadline = time.monotonic() + CHECK_CONFIG_TIMEOUT_SEC
     check_client = GitLabClient(config_override=cfg_raw)
@@ -2663,14 +3864,14 @@ def check_config_result(config: Optional[Dict[str, Any]] = None) -> Tuple[int, D
             timeout=remaining,
         )
     except GitLabHttpError as exc:
-        safe_err = redact_sensitive(str(exc), (cfg.token,))
+        safe_err = redact_sensitive(str(exc), secrets_tuple)
         if exc.status_code == 401:
             return 1, {"ok": False, "error": f"GitLab rejected credentials (HTTP 401): {safe_err}"}
         if exc.status_code == 403:
             return 1, {"ok": False, "error": f"GitLab token lacks required API scope (HTTP 403): {safe_err}"}
         return 1, {"ok": False, "error": safe_err}
     except Exception as exc:
-        return 1, {"ok": False, "error": redact_sensitive(str(exc), (cfg.token,))}
+        return 1, {"ok": False, "error": redact_sensitive(str(exc), secrets_tuple)}
 
     user = user_resp.data if isinstance(user_resp.data, dict) else {}
     username = str(user.get("username") or "").strip()
@@ -2695,7 +3896,7 @@ def check_config_result(config: Optional[Dict[str, Any]] = None) -> Tuple[int, D
             if not isinstance(proj_resp.data, dict) or proj_resp.data.get("id") is None:
                 return 1, {"ok": False, "error": f"Unexpected response verifying project '{proj}'"}
         except GitLabHttpError as exc:
-            safe_err = redact_sensitive(str(exc), (cfg.token,))
+            safe_err = redact_sensitive(str(exc), secrets_tuple)
             return 1, {
                 "ok": False,
                 "error": f"Configured project '{proj}' could not be accessed: {safe_err}",
@@ -2703,13 +3904,17 @@ def check_config_result(config: Optional[Dict[str, Any]] = None) -> Tuple[int, D
         except Exception as exc:
             return 1, {
                 "ok": False,
-                "error": f"Failed to verify project '{proj}': {redact_sensitive(str(exc), (cfg.token,))}",
+                "error": f"Failed to verify project '{proj}': {redact_sensitive(str(exc), secrets_tuple)}",
             }
 
     label = username or str(user.get("id"))
     detail = f"Authenticated as @{label}"
     if cfg.projects:
         detail = f"{detail} ({len(cfg.projects)} project(s) verified)"
+    if cfg.mcp_mode == "external":
+        detail = f"{detail}; external MCP executable ready ({ext_cmd_checked})"
+    elif cfg.mcp_mode == "native":
+        detail = f"{detail}; native MCP token configured (gitlab_native)"
     return 0, {"ok": True, "detail": detail}
 
 

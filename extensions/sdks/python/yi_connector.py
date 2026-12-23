@@ -227,6 +227,13 @@ class AuthChannel:
 
 
 @dataclass
+class RawMcpToolResult:
+    """Wrapper telling LocalMcpHttpServer to return an upstream MCP CallToolResult verbatim."""
+
+    payload: Dict[str, Any]
+
+
+@dataclass
 class McpToolSpec:
     """Tool hosted by a connector's embedded standard MCP Streamable HTTP server."""
 
@@ -235,21 +242,34 @@ class McpToolSpec:
     read_only: bool = True
     destructive: bool = False
     input_schema: Dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
-    annotations: Optional[Dict[str, Any]] = None
     handler: Optional[Callable[[Dict[str, Any]], Awaitable[Any]]] = None
+    annotations: Optional[Dict[str, Any]] = None
 
     def to_mcp_wire(self) -> Dict[str, Any]:
         merged_annotations: Dict[str, Any] = {}
         if isinstance(self.annotations, dict):
             merged_annotations.update(self.annotations)
-        merged_annotations["readOnlyHint"] = self.read_only
-        merged_annotations["destructiveHint"] = self.destructive
+        merged_annotations.setdefault("readOnlyHint", self.read_only)
+        merged_annotations.setdefault("destructiveHint", self.destructive)
         return {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
             "annotations": merged_annotations,
         }
+
+
+@dataclass(frozen=True)
+class _McpRouteSnapshot:
+    """Immutable route snapshot read lock-free by ThreadingHTTPServer worker threads."""
+
+    path: str
+    server_name: str
+    version: str
+    description: str
+    tools: Dict[str, McpToolSpec]
+    mount: str = "bot_and_tasks"
+    risk_default: str = "write"
 
 
 class _McpThreadingHTTPServer(ThreadingHTTPServer):
@@ -262,6 +282,8 @@ class LocalMcpHttpServer:
     """Zero-dependency standard MCP Streamable HTTP server bound strictly to 127.0.0.1:<ephemeral-port>.
 
     Secured with a per-process random Bearer token passed to yi-agentd inside `initialize.mcpServers`.
+    Supports multiple logical MCP routes (e.g. `/mcp` for built-in tools and `/mcp/upstream` for a
+    federated upstream MCP server) via atomic immutable route snapshots.
     """
 
     def __init__(
@@ -286,13 +308,128 @@ class LocalMcpHttpServer:
         self._active_futures: Set[ConcurrentFuture[Any]] = set()
         self._closing = False
         self._close_lock = Lock()
+        self._routes_lock = Lock()
+        self._routes: Dict[str, _McpRouteSnapshot] = {}
         self.port: int = 0
+        if tools:
+            self._routes["/mcp"] = _McpRouteSnapshot(
+                path="/mcp",
+                server_name=self.server_name,
+                version=self.version,
+                description=self.description,
+                tools=dict(tools),
+            )
+
+    @staticmethod
+    def _normalize_route_path(path: str) -> str:
+        clean = "/" + str(path or "").strip().lstrip("/")
+        if clean == "/":
+            return "/"
+        return clean.rstrip("/")
+
+    def set_route(
+        self,
+        path: str,
+        *,
+        server_name: str,
+        description: str,
+        tools: Dict[str, McpToolSpec],
+        version: Optional[str] = None,
+        mount: str = "bot_and_tasks",
+        risk_default: str = "write",
+    ) -> Dict[str, Any]:
+        """Atomically install or replace an immutable route snapshot on this loopback HTTP server."""
+        norm_path = self._normalize_route_path(path)
+        if norm_path == "/":
+            raise ValueError("MCP route path must not be root '/' (use '/mcp' or '/mcp/<name>')")
+        snap = _McpRouteSnapshot(
+            path=norm_path,
+            server_name=_sanitize_mcp_server_name(server_name),
+            version=version or self.version,
+            description=description,
+            tools=dict(tools),
+            mount=mount,
+            risk_default=risk_default,
+        )
+        with self._routes_lock:
+            new_routes = dict(self._routes)
+            new_routes[norm_path] = snap
+            self._routes = new_routes
+        return self._route_to_ycp_ref(snap)
+
+    def remove_route(self, path: str) -> bool:
+        norm_path = self._normalize_route_path(path)
+        with self._routes_lock:
+            if norm_path not in self._routes:
+                return False
+            new_routes = dict(self._routes)
+            del new_routes[norm_path]
+            self._routes = new_routes
+            return True
+
+    def _get_route(self, path: str) -> Optional[_McpRouteSnapshot]:
+        norm_path = self._normalize_route_path(path)
+        routes = self._routes
+        snap = routes.get(norm_path)
+        if snap is not None:
+            return snap
+        if norm_path == "/mcp" and self.tools:
+            return _McpRouteSnapshot(
+                path="/mcp",
+                server_name=self.server_name,
+                version=self.version,
+                description=self.description,
+                tools=dict(self.tools),
+            )
+        return None
+
+    def _route_to_ycp_ref(self, snap: _McpRouteSnapshot) -> Dict[str, Any]:
+        host = _format_host_for_url(self._bind_host)
+        return {
+            "name": snap.server_name,
+            "description": snap.description,
+            "transport": "http",
+            "url": f"http://{host}:{self.port}{snap.path}",
+            "headers": {"Authorization": f"Bearer {self.secret}"},
+            "mount": snap.mount,
+            "riskDefault": snap.risk_default,
+        }
+
+    def list_ycp_refs(self) -> List[Dict[str, Any]]:
+        routes = self._routes
+        refs: List[Dict[str, Any]] = []
+        primary = routes.get("/mcp")
+        if primary is None and self.tools:
+            primary = _McpRouteSnapshot(
+                path="/mcp",
+                server_name=self.server_name,
+                version=self.version,
+                description=self.description,
+                tools=dict(self.tools),
+            )
+        if primary is not None:
+            refs.append(self._route_to_ycp_ref(primary))
+        for p in sorted(k for k in routes.keys() if k != "/mcp"):
+            refs.append(self._route_to_ycp_ref(routes[p]))
+        return refs
 
     def start(self, loop: asyncio.AbstractEventLoop) -> Dict[str, Any]:
         if self._httpd is not None:
             return self.to_ycp_ref()
         with self._active_futures_lock:
             self._closing = False
+        if self.tools:
+            with self._routes_lock:
+                if "/mcp" not in self._routes:
+                    new_routes = dict(self._routes)
+                    new_routes["/mcp"] = _McpRouteSnapshot(
+                        path="/mcp",
+                        server_name=self.server_name,
+                        version=self.version,
+                        description=self.description,
+                        tools=dict(self.tools),
+                    )
+                    self._routes = new_routes
         self._loop = loop
         parent = self
 
@@ -314,17 +451,31 @@ class LocalMcpHttpServer:
                 if raw:
                     self.wfile.write(raw)
 
-            def do_POST(self) -> None:
+            def _check_auth_and_route(self) -> Optional[_McpRouteSnapshot]:
                 if "Origin" in self.headers:
                     self._send(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Forbidden: Origin header not allowed"}})
-                    return
+                    return None
                 got_auth = str(self.headers.get("Authorization") or "")
                 expected_auth = f"Bearer {parent.secret}"
                 if not hmac.compare_digest(got_auth.encode("utf-8"), expected_auth.encode("utf-8")):
                     self._send(401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized"}})
-                    return
-                if self.path.split("?", 1)[0] != "/mcp":
+                    return None
+                req_path = self.path.split("?", 1)[0]
+                route = parent._get_route(req_path)
+                if route is None:
                     self._send(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32601, "message": "Not found"}})
+                    return None
+                return route
+
+            def do_DELETE(self) -> None:
+                route = self._check_auth_and_route()
+                if route is None:
+                    return
+                self._send(204, None)
+
+            def do_POST(self) -> None:
+                route = self._check_auth_and_route()
+                if route is None:
                     return
                 raw_len = self.headers.get("Content-Length")
                 if raw_len is None or not raw_len.strip():
@@ -379,7 +530,7 @@ class LocalMcpHttpServer:
                             "result": {
                                 "protocolVersion": params.get("protocolVersion") or MCP_PROTOCOL_VERSION,
                                 "capabilities": {"tools": {}},
-                                "serverInfo": {"name": parent.server_name, "version": parent.version},
+                                "serverInfo": {"name": route.server_name, "version": route.version},
                             },
                         },
                         session_id=sid,
@@ -394,7 +545,7 @@ class LocalMcpHttpServer:
                         {
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": {"tools": [t.to_mcp_wire() for t in parent.tools.values()]},
+                            "result": {"tools": [t.to_mcp_wire() for t in route.tools.values()]},
                         },
                     )
                     return
@@ -425,7 +576,7 @@ class LocalMcpHttpServer:
                             },
                         )
                         return
-                    spec = parent.tools.get(raw_name)
+                    spec = route.tools.get(raw_name)
                     if not spec or not spec.handler:
                         self._send(
                             200,
@@ -455,16 +606,20 @@ class LocalMcpHttpServer:
                                 fut.cancel()
                             with parent._active_futures_lock:
                                 parent._active_futures.discard(fut)
-                        text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+                        if isinstance(out, RawMcpToolResult) and isinstance(out.payload, dict):
+                            result_payload = out.payload
+                        else:
+                            text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+                            result_payload = {
+                                "content": [{"type": "text", "text": text}],
+                                "isError": False,
+                            }
                         self._send(
                             200,
                             {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": {
-                                    "content": [{"type": "text", "text": text}],
-                                    "isError": False,
-                                },
+                                "result": result_payload,
                             },
                         )
                     except Exception as exc:
@@ -727,6 +882,8 @@ class YcpConnector:
         self._mcp_tools: Dict[str, McpToolSpec] = {}
         self._local_mcp: Optional[LocalMcpHttpServer] = None
         self._extra_mcp_servers: List[Dict[str, Any]] = []
+        self._dynamic_mcp_routes: Dict[str, Dict[str, Any]] = {}
+        self._shutdown_handlers: List[Callable[[], Awaitable[None]]] = []
         self._outbox_handler: Optional[Callable[[Dict[str, Any]], Awaitable[Optional[str]]]] = None
         self._stream_handler: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
         self._react_handler: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
@@ -821,24 +978,97 @@ class YcpConnector:
 
         return decorator
 
+    def on_shutdown(self, fn: Callable[[], Awaitable[None]]):
+        """Register an async cleanup callback awaited when `run()` exits."""
+        self._shutdown_handlers.append(fn)
+        return fn
+
     def expose_mcp_server(self, spec: Dict[str, Any]) -> None:
         """Declare an external standard MCP server (http / stdio) to expose to bound Bots."""
         self._extra_mcp_servers.append(spec)
         if "mcp" not in self.capabilities:
             self.capabilities.append("mcp")
 
+    def _ensure_local_mcp_started(self) -> LocalMcpHttpServer:
+        if self._local_mcp is None:
+            self._local_mcp = LocalMcpHttpServer(
+                self._mcp_server_name,
+                self.version,
+                self._mcp_description,
+                self._mcp_tools,
+            )
+        self._local_mcp.start(asyncio.get_running_loop())
+        return self._local_mcp
+
+    def mount_dynamic_mcp_route(
+        self,
+        path: str,
+        *,
+        server_name: str,
+        description: str,
+        tools: Dict[str, McpToolSpec],
+        mount: str = "bot_and_tasks",
+        risk_default: str = "write",
+    ) -> Dict[str, Any]:
+        """Mount or atomically update a secondary MCP server route on this connector's loopback HTTP listener."""
+        norm_path = LocalMcpHttpServer._normalize_route_path(path)
+        self._dynamic_mcp_routes[norm_path] = {
+            "server_name": server_name,
+            "description": description,
+            "tools": dict(tools),
+            "mount": mount,
+            "risk_default": risk_default,
+        }
+        if "mcp" not in self.capabilities:
+            self.capabilities.append("mcp")
+        mcp = self._ensure_local_mcp_started()
+        return mcp.set_route(
+            norm_path,
+            server_name=server_name,
+            description=description,
+            tools=tools,
+            mount=mount,
+            risk_default=risk_default,
+        )
+
+    def unmount_dynamic_mcp_route(self, path: str) -> bool:
+        """Remove a previously mounted secondary MCP route."""
+        norm_path = LocalMcpHttpServer._normalize_route_path(path)
+        removed = self._dynamic_mcp_routes.pop(norm_path, None) is not None
+        if self._local_mcp is not None:
+            removed = self._local_mcp.remove_route(norm_path) or removed
+        return removed
+
     def _collect_mcp_servers(self) -> List[Dict[str, Any]]:
         servers: List[Dict[str, Any]] = []
-        if self._mcp_tools:
-            if self._local_mcp is None:
-                self._local_mcp = LocalMcpHttpServer(
-                    self._mcp_server_name,
-                    self.version,
-                    self._mcp_description,
-                    self._mcp_tools,
+        seen_names: Set[str] = set()
+        if self._mcp_tools or self._dynamic_mcp_routes:
+            mcp = self._ensure_local_mcp_started()
+            for rpath, rmeta in self._dynamic_mcp_routes.items():
+                mcp.set_route(
+                    rpath,
+                    server_name=rmeta["server_name"],
+                    description=rmeta["description"],
+                    tools=rmeta["tools"],
+                    mount=rmeta["mount"],
+                    risk_default=rmeta["risk_default"],
                 )
-            servers.append(self._local_mcp.start(asyncio.get_running_loop()))
-        servers.extend(self._extra_mcp_servers)
+            for ref in mcp.list_ycp_refs():
+                rname = str(ref.get("name") or "")
+                if rname:
+                    seen_names.add(rname)
+                servers.append(ref)
+        for extra in self._extra_mcp_servers:
+            ename = str(extra.get("name") or "").strip() if isinstance(extra, dict) else ""
+            if ename and ename in seen_names:
+                sys.stderr.write(
+                    f"[{self.name}] warning: skipping extraMcpServers entry {ename!r} (conflicts with built-in/upstream MCP server name)\n"
+                )
+                sys.stderr.flush()
+                continue
+            if ename:
+                seen_names.add(ename)
+            servers.append(extra)
         return servers
 
     async def notify_mcp_changed(self) -> None:
@@ -1435,6 +1665,9 @@ class YcpConnector:
             if self._bg_tasks:
                 await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
                 self._bg_tasks.clear()
+            for cb in list(self._shutdown_handlers):
+                with contextlib.suppress(Exception):
+                    await cb()
             if self._active_ws is not None:
                 ws = self._active_ws
                 self._active_ws = None

@@ -11,7 +11,7 @@
     "recommended": true,
     "authType": "credentials",
     "docsUrl": "https://id.atlassian.com/manage-profile/security/api-tokens",
-    "summary": "Monitor Jira issues and comments, post replies from Bots, and manage tickets via Jira MCP tools.",
+    "summary": "Monitor Jira issues and comments with dynamic watch rules, post replies from Bots, and manage tickets via built-in or federated external Jira MCP tools.",
     "steps": [
       "Enter your Jira site Base URL (Cloud https://your-org.atlassian.net or self-hosted Server/DC URL).",
       "Choose cloud_basic (Account Email + Atlassian API Token) or server_pat (Personal Access Token).",
@@ -22,10 +22,10 @@
     "zh": {
       "name": "Jira",
       "groupName": "Jira",
-      "description": "连接 Jira Cloud（REST API v3）与自建 Jira Server / Data Center（REST API v2 + PAT）：增量轮询工单指派、状态变更与评论，直接回复工单并暴露标准 Jira MCP 服务。",
+      "description": "连接 Jira Cloud（REST API v3）与自建 Jira Server / Data Center（REST API v2 + PAT）：增量轮询工单指派、状态变更与评论（支持 AI 动态调整监听规则），直接回复工单并暴露内置 Jira MCP 服务及可选的外部 MCP 联邦。",
       "setup": {
         "modeLabel": "Cloud 与 Server / DC",
-        "summary": "跟踪工单分配、状态变更与评论，直接回复并管理工单",
+        "summary": "跟踪工单分配、状态变更与评论（支持动态监听规则），直接回复并暴露内置或外部 Jira MCP 工具",
         "steps": [
           "填写 Jira 站点 Base URL（Jira Cloud 为 https://your-org.atlassian.net，或自建 Server / Data Center 地址）。",
           "Jira Cloud 请选 cloud_basic 并填写账号邮箱与 Atlassian API Token；自建 Server / DC 请选 server_pat 并填写 PAT。",
@@ -34,7 +34,7 @@
       }
     }
   },
-  "description": "Connects Jira Cloud (REST API v3 with ADF and /search/jql) and Jira Server / Data Center (REST API v2 with PAT): polls issue assignments, status transitions, and comments incrementally, posts outbound comments, reads issue context, and exposes a standard Jira MCP server.",
+  "description": "Connects Jira Cloud (REST API v3 with ADF and /search/jql) and Jira Server / Data Center (REST API v2 with PAT): polls issue assignments, status transitions, and comments incrementally with AI-configurable watch rules, posts outbound comments, reads issue context, and exposes a built-in Jira MCP server with optional external MCP federation.",
   "language": "python",
   "capabilities": ["inbox", "outbox", "mcp", "resources.context"],
   "command": ["python3", "main.py"],
@@ -165,6 +165,56 @@
           "zh": {
             "title": "CA 证书路径（PEM）",
             "description": "可选，用于自建 Jira Server / Data Center 的 PEM CA 证书包路径。"
+          }
+        }
+      },
+      "mcpMode": {
+        "type": "string",
+        "title": "MCP Mode",
+        "enum": ["builtin", "external"],
+        "default": "builtin",
+        "x-advanced": true,
+        "description": "Use builtin for zero-dependency Jira MCP tools only, or external to keep built-in jira stable while mounting a warm third-party stdio MCP server (default uvx mcp-atlassian==0.24.10) as jira_ext.",
+        "x-i18n": {
+          "zh": {
+            "title": "MCP 服务模式",
+            "description": "builtin（默认）：仅使用零依赖内置 Jira MCP 工具；external：保留内置 jira 服务并在后台常驻挂载第三方 stdio MCP（默认 uvx mcp-atlassian==0.24.10）为 jira_ext。"
+          }
+        }
+      },
+      "externalMcpCommand": {
+        "type": "string",
+        "title": "External MCP Command",
+        "x-advanced": true,
+        "description": "Optional executable override when MCP Mode is external (defaults to uvx).",
+        "x-i18n": {
+          "zh": {
+            "title": "外部 MCP 启动命令",
+            "description": "可选，MCP 模式为 external 时覆盖默认可执行命令（默认 uvx）。"
+          }
+        }
+      },
+      "externalMcpArgs": {
+        "type": "string",
+        "title": "External MCP Arguments",
+        "x-advanced": true,
+        "description": "Optional CLI arguments string or JSON string array for External MCP Command (defaults to --python <current-python> mcp-atlassian==0.24.10).",
+        "x-i18n": {
+          "zh": {
+            "title": "外部 MCP 命令参数",
+            "description": "可选，外部 MCP 命令的参数字符串或 JSON 字符串数组（默认 --python <当前Python> mcp-atlassian==0.24.10）。"
+          }
+        }
+      },
+      "externalMcpEnabledTools": {
+        "type": "string",
+        "title": "External MCP Enabled Tools",
+        "x-advanced": true,
+        "description": "Optional comma-separated allowlist of external Jira MCP tool names passed via ENABLED_TOOLS and enforced by the bridge.",
+        "x-i18n": {
+          "zh": {
+            "title": "外部 MCP 启用工具白名单",
+            "description": "可选，逗号分隔的外部 Jira MCP 工具白名单（通过 ENABLED_TOOLS 透传并由桥接层本地强制过滤）。"
           }
         }
       }

@@ -6,7 +6,7 @@
   "icon": "gitlab",
   "group": "gitlab",
   "groupName": "GitLab",
-  "description": "Connects GitLab Cloud or Self-Hosted instances: monitors Todos, Merge Request and Issue discussions, and failed CI/CD pipelines, posts replies back to threads, reads thread history, and exposes a GitLab MCP server.",
+  "description": "Connects GitLab Cloud or Self-Hosted instances: monitors Todos, Merge Request and Issue discussions, and failed CI/CD pipelines with AI-configurable watch rules, posts replies back to threads, reads thread history, and exposes a built-in GitLab MCP server plus optional external or GitLab 18.x native MCP federation.",
   "language": "python",
   "capabilities": [
     "inbox",
@@ -23,7 +23,7 @@
     "authType": "credentials",
     "recommended": true,
     "docsUrl": "https://gitlab.com/-/user_settings/personal_access_tokens",
-    "summary": "Monitor GitLab Todos, MR/Issue comments, and failed pipelines from Cloud or Self-Hosted instances, reply directly to threads, and expose GitLab MCP tools.",
+    "summary": "Monitor GitLab Todos, MR/Issue comments, and failed pipelines with dynamic watch rules, reply directly to threads, and expose built-in or federated external/native GitLab MCP servers.",
     "steps": [
       "Open GitLab User Settings -> Access Tokens (or your self-hosted GitLab URL) and create an Access Token with the api scope (or read_api for read-only monitoring).",
       "Enter your GitLab Base URL (e.g. https://gitlab.com or https://git.corp.local/gitlab) and paste your token.",
@@ -34,10 +34,10 @@
     "zh": {
       "name": "GitLab",
       "groupName": "GitLab",
-      "description": "连接 GitLab Cloud 或自建实例：监控 Todos、MR/Issue 讨论与失败的 CI/CD 流水线，直接回复评论、读取线程历史并暴露 GitLab MCP 服务。",
+      "description": "连接 GitLab Cloud 或自建实例：监控 Todos、MR/Issue 讨论与失败的 CI/CD 流水线（支持 AI 动态调整监听规则），直接回复评论、读取线程历史，并暴露内置 GitLab MCP 服务及可选的外部或 GitLab 18.x 原生 MCP 联邦。",
       "setup": {
         "modeLabel": "云端与私有部署",
-        "summary": "跟踪 Todos、MR/Issue 讨论与失败流水线，直接回复评论",
+        "summary": "跟踪 Todos、MR/Issue 讨论与失败流水线（支持动态监听规则），直接回复并暴露内置或联邦 MCP 服务",
         "steps": [
           "在 GitLab「用户设置 → Access Tokens」（或自建 GitLab 实例）创建具备 api 权限的访问令牌（只读监控可选 read_api）。",
           "填写 GitLab Base URL（支持 https://gitlab.com 或含子路径的自建地址）并粘贴访问令牌。",
@@ -166,6 +166,86 @@
           "zh": {
             "title": "自定义 CA 证书路径（PEM）",
             "description": "可选，用于自建 GitLab 实例的私有 CA 证书 PEM 文件路径。"
+          }
+        }
+      },
+      "mcpMode": {
+        "type": "string",
+        "title": "MCP Server Mode",
+        "enum": [
+          "builtin",
+          "external",
+          "native"
+        ],
+        "default": "builtin",
+        "x-advanced": true,
+        "description": "builtin (default): built-in zero-dependency GitLab MCP tools only. external: keeps built-in gitlab server and mounts a warm third-party stdio MCP server (default npx -y @zereight/mcp-gitlab@3.4.3) as gitlab_ext. native: keeps built-in gitlab server and connects to GitLab 18.x Streamable HTTP <baseUrl>/api/v4/mcp as gitlab_native (requires mcpToken with mcp scope).",
+        "x-i18n": {
+          "zh": {
+            "title": "MCP 服务模式",
+            "description": "builtin（默认）：仅使用零依赖内置 GitLab MCP 工具；external：保留内置 gitlab 服务并在后台常驻挂载第三方 stdio MCP（默认 npx -y @zereight/mcp-gitlab@3.4.3）为 gitlab_ext；native：连接 GitLab 18.x 原生 /api/v4/mcp 为 gitlab_native（需配置具备 mcp 权限的 mcpToken）。"
+          }
+        }
+      },
+      "mcpToken": {
+        "type": "string",
+        "title": "Native MCP Token (mcp scope)",
+        "x-secret": true,
+        "x-advanced": true,
+        "description": "GitLab OAuth or Fine-Grained Personal Access Token with the mcp scope for mcpMode=native (standard REST api PATs are rejected with HTTP 403 by /api/v4/mcp).",
+        "x-i18n": {
+          "zh": {
+            "title": "原生 MCP 令牌（mcp 权限）",
+            "description": "仅 mcpMode=native 时使用：需具备 mcp 作用域的 GitLab OAuth 或细粒度访问令牌（普通 REST api PAT 会被 /api/v4/mcp 返回 403 拒绝）。"
+          }
+        }
+      },
+      "externalMcpCommand": {
+        "type": "string",
+        "title": "External MCP Command",
+        "x-advanced": true,
+        "description": "Optional executable override when mcpMode=external (defaults to npx).",
+        "x-i18n": {
+          "zh": {
+            "title": "外部 MCP 启动命令",
+            "description": "可选，mcpMode=external 时覆盖默认可执行命令（默认 npx）。"
+          }
+        }
+      },
+      "externalMcpArgs": {
+        "type": "string",
+        "title": "External MCP Arguments",
+        "x-advanced": true,
+        "description": "Optional space-separated or JSON-array string of CLI arguments when mcpMode=external (defaults to -y @zereight/mcp-gitlab@3.4.3).",
+        "x-i18n": {
+          "zh": {
+            "title": "外部 MCP 命令参数",
+            "description": "可选，mcpMode=external 时的命令行参数字符串或 JSON 字符串数组（默认 -y @zereight/mcp-gitlab@3.4.3）。"
+          }
+        }
+      },
+      "externalMcpToolsets": {
+        "type": "string",
+        "title": "External MCP Toolsets",
+        "default": "core,pipelines",
+        "x-advanced": true,
+        "description": "Comma-separated toolsets forwarded via GITLAB_TOOLSETS to @zereight/mcp-gitlab when mcpMode=external.",
+        "x-i18n": {
+          "zh": {
+            "title": "外部 MCP 工具集",
+            "description": "mcpMode=external 时通过 GITLAB_TOOLSETS 传给 @zereight/mcp-gitlab 的逗号分隔工具集（默认 core,pipelines）。"
+          }
+        }
+      },
+      "externalMcpDeniedToolsRegex": {
+        "type": "string",
+        "title": "External MCP Denied Tools Regex",
+        "x-advanced": true,
+        "description": "Optional regular expression matching upstream tool names to exclude (forwarded via GITLAB_DENIED_TOOLS_REGEX and enforced locally by the bridge).",
+        "x-i18n": {
+          "zh": {
+            "title": "外部 MCP 禁用工具正则",
+            "description": "可选，用于排除匹配名称的上游 MCP 工具（通过 GITLAB_DENIED_TOOLS_REGEX 透传并由桥接层本地强制过滤）。"
           }
         }
       }

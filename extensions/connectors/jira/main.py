@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Official Jira (Cloud & Server/Data Center) Connector for Yi Console (YCP v1.0).
 
-Zero third-party dependencies (Python 3.10+ stdlib + `extensions/sdks/python/yi_connector.py`):
+Zero third-party dependencies (Python 3.10+ stdlib + `extensions/sdks/python/yi_connector.py`
+and `extensions/sdks/python/yi_mcp_bridge.py`):
 - Jira Cloud (`cloud_basic`): REST API v3 with HTTP Basic Auth (`email:apiToken`),
   mandatory `POST /rest/api/3/search/jql` (`nextPageToken` pagination, never legacy `/rest/api/3/search`),
   and bidirectional Atlassian Document Format (ADF) <-> Markdown/text conversion.
 - Jira Server / Data Center (`server_pat`): REST API v2 with Bearer PAT Auth,
   `POST /rest/api/2/search` (`startAt` pagination), plain text/Wiki descriptions & comments,
   optional sub-path base URLs, and custom CA bundles.
-- Incremental polling with startup baseline sync, self-authored comment filtering,
-  priority -> YCP routing priority / severity mapping, and bounded LRU KV persistence (< 32 KiB).
+- Incremental polling with startup baseline sync, dynamic KV-backed watch rules with incremental
+  seed-only baseline on scope expansion, self-authored comment filtering, priority -> YCP routing
+  priority / severity mapping, and bounded LRU KV persistence (< 32 KiB).
 - Outbound issue comments (`on_outbox`), paginated issue/comment context reading (`context/read`),
-  `--check-config` credential verification, and a standard MCP server (`jira`) with 6 tools.
+  `--check-config` credential & non-executing external command verification, built-in `jira` MCP
+  server (11 tools), and optional warm external stdio MCP federation mounted as `jira_ext`.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import json
 import math
 import os
 import re
+import shutil
 import ssl
 import sys
 import time
@@ -42,11 +46,21 @@ if str(SDK_DIR) not in sys.path:
     sys.path.insert(0, str(SDK_DIR))
 
 from yi_connector import OutboxError, YcpConnector  # noqa: E402
+from yi_mcp_bridge import (  # noqa: E402
+    BridgeRuntimeConfig,
+    McpBridgeManager,
+    StatusAggregator,
+    StdioMcpUpstream,
+    build_sanitized_subprocess_env,
+    parse_cli_args,
+    validate_cli_command,
+)
 
 PROMPT_HINT = """Jira (Cloud & Server/Data Center) connector.
 - Inbound ticket events (`jira.issue.assigned`, `jira.issue.status_changed`, `jira.issue.updated`, `jira.comment.created`) are scoped per issue (`thread.id = "jira:<ISSUE-KEY>"`, `isThreadScoped: true`, `channelType: "ticket"`).
 - Outbound replies post comments directly onto the target Jira issue (automatically formatted as ADF on Jira Cloud v3 or plain text on Server/DC v2).
-- Exposes a standard MCP server `jira` (discover tools progressively via `yi_mcp` `mcp_guide("jira")`): search issues, read issue details, inspect transitions, add comments, transition workflow status, and update allowed fields.
+- Exposes a built-in MCP server `jira` (discover tools progressively via `yi_mcp` `mcp_guide("jira")`): list projects (`jira_list_projects`), search users (`jira_search_users`), search issues (`jira_search`), read issue details (`jira_get_issue`), create issues (`jira_create_issue`), inspect transitions (`jira_get_transitions`), add comments (`jira_add_comment`), transition workflow status (`jira_transition_issue`), update allowed fields (`jira_update_issue`), and inspect/update runtime watch rules (`jira_get_watch_rules`, `jira_set_watch_rules`).
+- When `mcpMode` is set to `external`, an optional warm third-party Jira MCP server mounts separately as `jira_ext` (`mcp_guide("jira_ext")`) while keeping `jira` stable.
 """
 
 conn = YcpConnector(
@@ -55,8 +69,11 @@ conn = YcpConnector(
     capabilities=["inbox", "outbox", "mcp", "resources.context"],
     prompt_hint=PROMPT_HINT,
     mcp_server_name="jira",
-    mcp_description="Jira Cloud & Server/DC MCP server (search JQL, get issue, list transitions, comment, transition, update issue)",
+    mcp_description="Jira Cloud & Server/DC MCP server (projects, users, JQL search, get/create/update/transition/comment issues, dynamic watch rules)",
 )
+
+status_aggregator = StatusAggregator(conn)
+bridge_manager = McpBridgeManager(conn, status_aggregator)
 
 # Optional: users can attach extra standard MCP servers via config.extraMcpServers
 for _extra in (conn.config.get("extraMcpServers") or []):
@@ -68,6 +85,19 @@ for _extra in (conn.config.get("extraMcpServers") or []):
 AUTH_MODE_CLOUD_BASIC = "cloud_basic"
 AUTH_MODE_SERVER_PAT = "server_pat"
 VALID_AUTH_MODES = frozenset({AUTH_MODE_CLOUD_BASIC, AUTH_MODE_SERVER_PAT})
+
+MCP_MODE_BUILTIN = "builtin"
+MCP_MODE_EXTERNAL = "external"
+VALID_MCP_MODES = frozenset({MCP_MODE_BUILTIN, MCP_MODE_EXTERNAL})
+DEFAULT_EXTERNAL_MCP_COMMAND = "uvx"
+DEFAULT_EXTERNAL_MCP_PACKAGE = "mcp-atlassian==0.24.10"
+_UVX_BASENAMES = frozenset({"uvx", "uvx.exe", "uvx.cmd", "uvx.bat"})
+EXTERNAL_MCP_SERVER_NAME = "jira_ext"
+EXTERNAL_MCP_DESCRIPTION = "External Jira MCP server via stdio bridge (extended Jira tools)"
+
+KV_WATCH_RULES_KEY = "jira_watch_rules_v1"
+MAX_WATCH_PROJECTS = 20
+VALID_WATCH_RULE_MODES = frozenset({"replace", "add_projects", "remove_projects", "reset"})
 
 DEFAULT_JQL = "assignee = currentUser() OR watcher = currentUser() ORDER BY updated DESC"
 DEFAULT_POLL_INTERVAL_SEC = 45
@@ -194,6 +224,45 @@ def extract_issue_key(raw: Any, field_name: str = "issueKey") -> str:
     if candidate.startswith("jira:"):
         candidate = candidate[len("jira:"):].strip()
     return validate_issue_key(candidate, field_name=field_name)
+
+
+def validate_project_key(value: Any, field_name: str = "projectKey") -> str:
+    """Strictly validate a single Jira project key (e.g. PROJ) before URL interpolation."""
+    if not isinstance(value, str) or not PROJECT_KEY_RE.fullmatch(value.strip()):
+        raise ValueError(
+            f"Invalid Jira {field_name} {value!r}; expected uppercase key matching ^[A-Z][A-Z0-9_]{{0,30}}$"
+        )
+    return value.strip()
+
+
+def parse_enabled_tools(raw: Any, field_name: str = "externalMcpEnabledTools") -> List[str]:
+    """Parse an optional comma-separated tool allowlist into deduplicated tool names."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        tokens: List[str] = []
+        for elem in raw:
+            if not isinstance(elem, str):
+                raise ValueError(f"{field_name} elements must be strings")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in elem):
+                raise ValueError(f"{field_name} contains forbidden control characters")
+            part = elem.strip()
+            if part:
+                tokens.append(part)
+    elif isinstance(raw, str):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ValueError(f"{field_name} contains forbidden control characters")
+        tokens = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        raise ValueError(f"{field_name} must be a comma-separated string")
+
+    seen: Set[str] = set()
+    out: List[str] = []
+    for tok in tokens:
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
 
 
 def parse_project_keys(raw: Any) -> List[str]:
@@ -977,6 +1046,10 @@ class JiraConfig:
     poll_interval_sec: int = DEFAULT_POLL_INTERVAL_SEC
     max_issues_per_poll: int = DEFAULT_MAX_ISSUES_PER_POLL
     ca_bundle_path: str = ""
+    mcp_mode: str = MCP_MODE_BUILTIN
+    external_mcp_command: str = ""
+    external_mcp_args: str = ""
+    external_mcp_enabled_tools: str = ""
 
     @property
     def api_version(self) -> str:
@@ -1042,8 +1115,41 @@ class JiraConfig:
         )
 
         ca_bundle_path = _get_str("caBundlePath", "JIRA_CA_BUNDLE_PATH")
-        if ca_bundle_path and not os.path.isfile(ca_bundle_path):
-            raise ValueError(f"Configured caBundlePath does not exist or is not a file: {ca_bundle_path!r}")
+        if ca_bundle_path:
+            ca_bundle_path = os.path.expanduser(ca_bundle_path)
+            if not os.path.isfile(ca_bundle_path):
+                raise ValueError(f"Configured caBundlePath does not exist or is not a file: {ca_bundle_path!r}")
+
+        raw_mcp_mode = raw.get("mcpMode")
+        if raw_mcp_mode is not None and not isinstance(raw_mcp_mode, str):
+            raise ValueError("mcpMode must be a string")
+        mcp_mode = _get_str("mcpMode", "JIRA_MCP_MODE", MCP_MODE_BUILTIN).lower()
+        if mcp_mode not in VALID_MCP_MODES:
+            raise ValueError(
+                f"Invalid mcpMode {mcp_mode!r}; expected one of: {', '.join(sorted(VALID_MCP_MODES))}"
+            )
+
+        raw_ext_cmd = raw.get("externalMcpCommand")
+        if raw_ext_cmd is None:
+            raw_ext_cmd = os.environ.get("JIRA_EXTERNAL_MCP_COMMAND", "")
+        external_mcp_command = validate_cli_command(raw_ext_cmd, "externalMcpCommand")
+
+        raw_ext_args = raw.get("externalMcpArgs")
+        if raw_ext_args is None:
+            raw_ext_args = os.environ.get("JIRA_EXTERNAL_MCP_ARGS", "")
+        parsed_ext_args = parse_cli_args(raw_ext_args, "externalMcpArgs")
+        if isinstance(raw_ext_args, (list, tuple)):
+            external_mcp_args = json.dumps(parsed_ext_args, ensure_ascii=False) if parsed_ext_args else ""
+        elif isinstance(raw_ext_args, str):
+            external_mcp_args = raw_ext_args.strip()
+        else:
+            external_mcp_args = ""
+
+        raw_ext_tools = raw.get("externalMcpEnabledTools")
+        if raw_ext_tools is None:
+            raw_ext_tools = os.environ.get("JIRA_EXTERNAL_MCP_ENABLED_TOOLS", "")
+        enabled_tools = parse_enabled_tools(raw_ext_tools, "externalMcpEnabledTools")
+        external_mcp_enabled_tools = ",".join(enabled_tools)
 
         return cls(
             base_url=base_url,
@@ -1056,7 +1162,87 @@ class JiraConfig:
             poll_interval_sec=poll_interval_sec,
             max_issues_per_poll=max_issues_per_poll,
             ca_bundle_path=ca_bundle_path,
+            mcp_mode=mcp_mode,
+            external_mcp_command=external_mcp_command,
+            external_mcp_args=external_mcp_args,
+            external_mcp_enabled_tools=external_mcp_enabled_tools,
         )
+
+
+def _is_uvx_command(cmd: str) -> bool:
+    return os.path.basename(cmd.replace("\\", "/")).lower() in _UVX_BASENAMES
+
+
+def build_jira_bridge_spec(
+    cfg: JiraConfig,
+) -> Tuple[BridgeRuntimeConfig, Callable[[], Optional[StdioMcpUpstream]]]:
+    """Build the BridgeRuntimeConfig and lazy StdioMcpUpstream factory for Jira MCP federation."""
+    if cfg.mcp_mode != MCP_MODE_EXTERNAL:
+        return (
+            BridgeRuntimeConfig(
+                mode=MCP_MODE_BUILTIN,
+                upstream_server_name=EXTERNAL_MCP_SERVER_NAME,
+                upstream_description="",
+            ),
+            lambda: None,
+        )
+
+    cmd = validate_cli_command(cfg.external_mcp_command, "externalMcpCommand") or DEFAULT_EXTERNAL_MCP_COMMAND
+    is_uvx = _is_uvx_command(cmd)
+
+    if cfg.external_mcp_args:
+        args = parse_cli_args(cfg.external_mcp_args, "externalMcpArgs")
+    elif not cfg.external_mcp_command or is_uvx:
+        args = ["--python", sys.executable, DEFAULT_EXTERNAL_MCP_PACKAGE]
+    else:
+        args = []
+
+    extra_env: Dict[str, str] = {"JIRA_URL": cfg.base_url}
+    if is_uvx:
+        extra_env["UV_PYTHON_PREFERENCE"] = "only-system"
+
+    if cfg.auth_mode == AUTH_MODE_SERVER_PAT:
+        extra_env["JIRA_PERSONAL_TOKEN"] = cfg.api_token
+    else:
+        extra_env["JIRA_USERNAME"] = cfg.email
+        extra_env["JIRA_API_TOKEN"] = cfg.api_token
+
+    enabled_list = parse_enabled_tools(cfg.external_mcp_enabled_tools, "externalMcpEnabledTools")
+    allow_tools: Optional[List[str]] = enabled_list if enabled_list else None
+    if enabled_list:
+        extra_env["ENABLED_TOOLS"] = ",".join(enabled_list)
+
+    # Custom CA bundle rule: disable OS truststore override only when a custom CA file is configured.
+    if cfg.ca_bundle_path:
+        extra_env["MCP_ATLASSIAN_USE_SYSTEM_TRUSTSTORE"] = "false"
+        extra_env["JIRA_SSL_VERIFY"] = "true"
+
+    # Never inject CONFLUENCE_* variables so mcp-atlassian exposes Jira tools only.
+    sub_env = build_sanitized_subprocess_env(
+        extra_env,
+        ca_bundle_path=cfg.ca_bundle_path,
+        include_node_ca=False,
+    )
+    runtime_cfg = BridgeRuntimeConfig(
+        mode=MCP_MODE_EXTERNAL,
+        upstream_server_name=EXTERNAL_MCP_SERVER_NAME,
+        upstream_description=EXTERNAL_MCP_DESCRIPTION,
+        route_path="/mcp/upstream",
+        allow_tools=allow_tools,
+    )
+    secrets = [cfg.api_token] if cfg.api_token else []
+
+    def _factory() -> StdioMcpUpstream:
+        return StdioMcpUpstream(
+            cmd,
+            args,
+            env=sub_env,
+            client_name="yi-console-jira",
+            client_version=conn.version,
+            secrets_to_scrub=secrets,
+        )
+
+    return runtime_cfg, _factory
 
 
 def _format_jira_error_body(status_code: int, body: str) -> str:
@@ -1385,6 +1571,91 @@ class JiraClient:
             {"fields": fields},
         )
 
+    async def get_project(self, project_key: str) -> Dict[str, Any]:
+        safe_key = validate_project_key(project_key)
+        res = await self.api("GET", f"/project/{urllib.parse.quote(safe_key, safe='')}")
+        if not isinstance(res, dict):
+            raise RuntimeError(f"Unexpected non-object response fetching project {safe_key}")
+        return res
+
+    async def list_projects(self, *, query: str = "", limit: int = 30) -> List[Dict[str, Any]]:
+        cfg = self.get_config()
+        lim = max(1, min(50, int(limit)))
+        q = str(query or "").strip()
+        raw_items: List[Dict[str, Any]] = []
+        if cfg.is_cloud:
+            params: Dict[str, Any] = {"maxResults": lim}
+            if q:
+                params["query"] = q
+            qs = urllib.parse.urlencode(params)
+            res = await self.api("GET", f"/project/search?{qs}")
+            vals = res.get("values") if isinstance(res, dict) else []
+            if isinstance(vals, list):
+                raw_items = [p for p in vals if isinstance(p, dict)][:lim]
+        else:
+            res = await self.api("GET", "/project")
+            all_items = [p for p in res if isinstance(p, dict)] if isinstance(res, list) else []
+            if q:
+                q_low = q.lower()
+                all_items = [
+                    p
+                    for p in all_items
+                    if q_low in str(p.get("key") or "").lower() or q_low in str(p.get("name") or "").lower()
+                ]
+            raw_items = all_items[:lim]
+
+        out: List[Dict[str, Any]] = []
+        for p in raw_items:
+            key = str(p.get("key") or "").strip()
+            out.append(
+                {
+                    "key": key,
+                    "id": str(p.get("id") or ""),
+                    "name": str(p.get("name") or ""),
+                    "projectTypeKey": str(p.get("projectTypeKey") or ""),
+                    "url": f"{cfg.base_url}/browse/{urllib.parse.quote(key, safe='')}" if key else None,
+                }
+            )
+        return out
+
+    async def search_users(self, query: str, *, limit: int = 20) -> List[Dict[str, Any]]:
+        q = str(query or "").strip()
+        if not q:
+            raise ValueError("query must be a non-empty string")
+        cfg = self.get_config()
+        lim = max(1, min(50, int(limit)))
+        param_key = "query" if cfg.is_cloud else "username"
+        qs = urllib.parse.urlencode({param_key: q, "maxResults": lim})
+        res = await self.api("GET", f"/user/search?{qs}")
+        raw_users = [u for u in res if isinstance(u, dict)][:lim] if isinstance(res, list) else []
+
+        out: List[Dict[str, Any]] = []
+        for u in raw_users:
+            if cfg.is_cloud:
+                entry: Dict[str, Any] = {
+                    "accountId": str(u.get("accountId") or ""),
+                    "displayName": str(u.get("displayName") or ""),
+                    "active": bool(u.get("active", True)),
+                }
+            else:
+                entry = {
+                    "name": str(u.get("name") or ""),
+                    "key": str(u.get("key") or ""),
+                    "displayName": str(u.get("displayName") or ""),
+                    "active": bool(u.get("active", True)),
+                }
+            email_addr = str(u.get("emailAddress") or "").strip()
+            if email_addr:
+                entry["emailAddress"] = email_addr
+            out.append(entry)
+        return out
+
+    async def create_issue(self, fields: Dict[str, Any]) -> Dict[str, Any]:
+        res = await self.api("POST", "/issue", {"fields": fields})
+        if not isinstance(res, dict):
+            raise RuntimeError("Unexpected non-object response from Jira create issue")
+        return res
+
     def browse_url(self, issue_key: str) -> str:
         safe_key = extract_issue_key(issue_key)
         cfg = self.get_config()
@@ -1406,12 +1677,14 @@ class JiraPollState:
         initialized: bool = False,
         last_updated_ms: int = 0,
         issues: Optional[OrderedDict[str, Dict[str, str]]] = None,
+        seed_new_issues_once: bool = False,
         max_bytes: int = MAX_STATE_BYTES,
         max_issues: int = MAX_TRACKED_ISSUES,
     ) -> None:
         self.initialized = bool(initialized)
         self.last_updated_ms = max(0, int(last_updated_ms))
         self.issues: OrderedDict[str, Dict[str, str]] = issues if issues is not None else OrderedDict()
+        self.seed_new_issues_once = bool(seed_new_issues_once)
         self.max_bytes = max(512, int(max_bytes))
         self.max_issues = max(1, int(max_issues))
 
@@ -1447,13 +1720,16 @@ class JiraPollState:
             self.issues.popitem(last=False)
 
         def _dump() -> str:
+            payload: Dict[str, Any] = {
+                "v": 1,
+                "initialized": self.initialized,
+                "last_updated_ms": self.last_updated_ms,
+                "issues": self.issues,
+            }
+            if self.seed_new_issues_once:
+                payload["seed_new_issues_once"] = True
             return json.dumps(
-                {
-                    "v": 1,
-                    "initialized": self.initialized,
-                    "last_updated_ms": self.last_updated_ms,
-                    "issues": self.issues,
-                },
+                payload,
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
@@ -1516,6 +1792,7 @@ class JiraPollState:
             initialized=bool(data.get("initialized")),
             last_updated_ms=last_updated_ms,
             issues=issues_od,
+            seed_new_issues_once=bool(data.get("seed_new_issues_once")),
             max_bytes=max_bytes,
             max_issues=max_issues,
         )
@@ -1523,7 +1800,59 @@ class JiraPollState:
         return state
 
 
-# ---------- Incremental Poller & Change Detection ----------
+# ---------- Runtime Watch Rules & Incremental Poller ----------
+
+
+@dataclass
+class WatchRules:
+    projects: List[str] = field(default_factory=list)
+    jql: str = DEFAULT_JQL
+    watch_comments: bool = True
+    source: str = "config"  # "config" | "kv_override"
+
+
+def _watch_scope_expanded(
+    old_projects: List[str],
+    old_jql: str,
+    new_projects: List[str],
+    new_jql: str,
+) -> bool:
+    """Return True if changing watch rules could expose previously untracked historical issues."""
+    if new_jql != old_jql:
+        return True
+    if new_projects == old_projects:
+        return False
+    # Empty project list means unfiltered (all projects).
+    if not new_projects and bool(old_projects):
+        return True
+    if not old_projects and bool(new_projects):
+        return False
+    return bool(set(new_projects) - set(old_projects))
+
+
+def _parse_persisted_watch_rules(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    override: Dict[str, Any] = {}
+    if "projects" in data and data["projects"] is not None:
+        try:
+            projs = parse_project_keys(data["projects"])
+            override["projects"] = projs[:MAX_WATCH_PROJECTS]
+        except ValueError:
+            return None
+    if "jql" in data and isinstance(data["jql"], str):
+        jql_str = data["jql"].strip()
+        if jql_str:
+            override["jql"] = jql_str
+    if "watchComments" in data and isinstance(data["watchComments"], bool):
+        override["watchComments"] = data["watchComments"]
+    return override if override else None
 
 
 def _extract_comments_from_fields(fields: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
@@ -1592,7 +1921,7 @@ def _format_issue_summary_text(
 
 
 class JiraPoller:
-    """Manages startup baseline sync, incremental JQL polling, change detection, and KV state."""
+    """Manages startup baseline sync, dynamic watch rules, incremental JQL polling, and KV state."""
 
     def __init__(self, connector: YcpConnector, client: JiraClient) -> None:
         self._conn = connector
@@ -1600,15 +1929,86 @@ class JiraPoller:
         self.state = JiraPollState()
         self._state_loaded = False
         self._identity_loaded = False
+        self._watch_rules_loaded = False
+        self._watch_rules_override: Optional[Dict[str, Any]] = None
+        self._seed_generation = 0
+        self._state_load_lock: Optional[asyncio.Lock] = None
+        self._state_load_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._watch_rules_load_lock: Optional[asyncio.Lock] = None
+        self._watch_rules_load_lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
-    async def load_state(self) -> None:
-        raw = await self._conn.kv_get(STATE_KV_KEY)
-        self.state = JiraPollState.from_json(raw)
-        self._state_loaded = True
+    def _get_state_load_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._state_load_lock is None or self._state_load_lock_loop is not loop:
+            self._state_load_lock = asyncio.Lock()
+            self._state_load_lock_loop = loop
+        return self._state_load_lock
+
+    def _get_watch_rules_load_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._watch_rules_load_lock is None or self._watch_rules_load_lock_loop is not loop:
+            self._watch_rules_load_lock = asyncio.Lock()
+            self._watch_rules_load_lock_loop = loop
+        return self._watch_rules_load_lock
+
+    def reset_for_tests(self) -> None:
+        self.state = JiraPollState()
+        self._state_loaded = False
+        self._identity_loaded = False
+        self._watch_rules_loaded = False
+        self._watch_rules_override = None
+        self._seed_generation = 0
+        self._state_load_lock = None
+        self._state_load_lock_loop = None
+        self._watch_rules_load_lock = None
+        self._watch_rules_load_lock_loop = None
+
+    async def load_state(self, *, force: bool = False) -> None:
+        async with self._get_state_load_lock():
+            if self._state_loaded and not force:
+                return
+            raw = await self._conn.kv_get(STATE_KV_KEY)
+            self.state = JiraPollState.from_json(raw)
+            self._state_loaded = True
 
     async def save_state(self) -> None:
         payload = self.state.trim_to_budget()
         await self._conn.kv_set(STATE_KV_KEY, payload)
+
+    async def load_watch_rules(self, *, force: bool = False) -> Optional[Dict[str, Any]]:
+        async with self._get_watch_rules_load_lock():
+            if self._watch_rules_loaded and not force:
+                return self._watch_rules_override
+            raw = await self._conn.kv_get(KV_WATCH_RULES_KEY)
+            self._watch_rules_override = _parse_persisted_watch_rules(raw)
+            self._watch_rules_loaded = True
+            return self._watch_rules_override
+
+    def get_effective_watch_rules(self, cfg: Optional[JiraConfig] = None) -> WatchRules:
+        resolved_cfg = cfg if cfg is not None else self._client.get_config()
+        projects = list(resolved_cfg.projects)
+        jql = resolved_cfg.jql
+        watch_comments = resolved_cfg.watch_comments
+        source = "config"
+        ov = self._watch_rules_override
+        if isinstance(ov, dict):
+            source = "kv_override"
+            if "projects" in ov:
+                projects = list(ov["projects"])
+            if "jql" in ov:
+                jql = str(ov["jql"] or "").strip() or DEFAULT_JQL
+            if "watchComments" in ov:
+                watch_comments = bool(ov["watchComments"])
+        return WatchRules(
+            projects=projects,
+            jql=jql,
+            watch_comments=watch_comments,
+            source=source,
+        )
+
+    def arm_seed_new_issues_once(self) -> None:
+        self._seed_generation += 1
+        self.state.seed_new_issues_once = True
 
     async def ensure_identity(self) -> None:
         if not self._identity_loaded:
@@ -1648,12 +2048,16 @@ class JiraPoller:
             await self.ensure_identity()
         if not self._state_loaded:
             await self.load_state()
+        if not self._watch_rules_loaded:
+            await self.load_watch_rules()
 
+        rules = self.get_effective_watch_rules(cfg)
+        captured_seed_gen = self._seed_generation
         current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
 
         # Baseline sync on first startup: record snapshots without emitting old tickets.
         if not self.state.initialized:
-            jql = build_effective_jql(cfg.jql, projects=cfg.projects, updated_lookback_minutes=None)
+            jql = build_effective_jql(rules.jql, projects=rules.projects, updated_lookback_minutes=None)
             issues = await self._client.search_issues(jql, max_issues=cfg.max_issues_per_poll)
             max_seen_ms = self.state.last_updated_ms
             for issue in reversed(issues):
@@ -1667,7 +2071,7 @@ class JiraPoller:
                 updated_ms = parse_jira_timestamp_ms(updated_str)
                 max_seen_ms = max(max_seen_ms, updated_ms)
                 comments = await self._latest_comments_for_issue(
-                    raw_key, fields, fetch_if_truncated=cfg.watch_comments
+                    raw_key, fields, fetch_if_truncated=rules.watch_comments
                 )
                 last_cid = str(comments[-1].get("id") or "") if comments else ""
                 self.state.put_issue(
@@ -1679,21 +2083,32 @@ class JiraPoller:
                 )
             self.state.last_updated_ms = max_seen_ms or current_ms
             self.state.initialized = True
+            if self._seed_generation == captured_seed_gen:
+                self.state.seed_new_issues_once = False
             await self.save_state()
             return 0
 
-        # Incremental poll
-        if self.state.last_updated_ms > 0 and current_ms >= self.state.last_updated_ms:
-            elapsed_min = max(1, int(math.ceil((current_ms - self.state.last_updated_ms) / 60000.0)))
-            lookback_min = min(MAX_LOOKBACK_MINUTES, elapsed_min + 2)
-        else:
-            lookback_min = max(5, int(math.ceil(cfg.poll_interval_sec / 60.0)) + 2)
+        # Incremental poll (with optional one-shot seed-only handling for newly added scope).
+        seed_only = bool(self.state.seed_new_issues_once)
 
-        jql = build_effective_jql(
-            cfg.jql,
-            projects=cfg.projects,
-            updated_lookback_minutes=lookback_min,
-        )
+        if seed_only:
+            jql = build_effective_jql(
+                rules.jql,
+                projects=rules.projects,
+                updated_lookback_minutes=None,
+            )
+        else:
+            if self.state.last_updated_ms > 0 and current_ms >= self.state.last_updated_ms:
+                elapsed_min = max(1, int(math.ceil((current_ms - self.state.last_updated_ms) / 60000.0)))
+                lookback_min = min(MAX_LOOKBACK_MINUTES, elapsed_min + 2)
+            else:
+                lookback_min = max(5, int(math.ceil(cfg.poll_interval_sec / 60.0)) + 2)
+
+            jql = build_effective_jql(
+                rules.jql,
+                projects=rules.projects,
+                updated_lookback_minutes=lookback_min,
+            )
         issues = await self._client.search_issues(jql, max_issues=cfg.max_issues_per_poll)
 
         # Process oldest-updated first so events arrive in chronological order.
@@ -1748,9 +2163,22 @@ class JiraPoller:
 
             if prev is None:
                 comments = await self._latest_comments_for_issue(
-                    raw_key, fields, fetch_if_truncated=cfg.watch_comments
+                    raw_key, fields, fetch_if_truncated=rules.watch_comments
                 )
                 last_cid = str(comments[-1].get("id") or "") if comments else ""
+                if seed_only:
+                    # Rule-change incremental seed-only baseline: record newly discovered historical
+                    # issues silently without flooding inbound events.
+                    self.state.put_issue(
+                        raw_key,
+                        status=status_name,
+                        assignee=assignee_id,
+                        last_comment_id=last_cid,
+                        updated=updated_str,
+                    )
+                    self.state.last_updated_ms = max(self.state.last_updated_ms, updated_ms)
+                    state_dirty = True
+                    continue
                 assigned_to_self = self._client.is_self_id(assignee_id)
                 ev_type = "jira.issue.assigned" if assigned_to_self else "jira.issue.updated"
                 desc_text = adf_to_text(fields.get("description"))
@@ -1790,7 +2218,7 @@ class JiraPoller:
                 state_dirty = True
                 continue
 
-            # Existing tracked issue: compute targeted deltas.
+            # Existing tracked issue: compute targeted deltas (even during a seed-only poll cycle!).
             prev_status = prev.get("status", "")
             prev_assignee = prev.get("assignee", "")
             prev_comment_id = prev.get("last_comment_id", "")
@@ -1800,7 +2228,7 @@ class JiraPoller:
             comments = await self._latest_comments_for_issue(
                 raw_key,
                 fields,
-                fetch_if_truncated=(cfg.watch_comments and issue_changed_ts),
+                fetch_if_truncated=(rules.watch_comments and issue_changed_ts),
             )
             newest_cid = prev_comment_id
             issue_emitted = 0
@@ -1878,7 +2306,7 @@ class JiraPoller:
                     if self._client.is_self_author(c_author):
                         saw_suppressed_comment = True
                         continue
-                    if not cfg.watch_comments:
+                    if not rules.watch_comments:
                         saw_suppressed_comment = True
                         continue
                     body_text = adf_to_text(comment.get("body")).strip()
@@ -1957,6 +2385,10 @@ class JiraPoller:
                 )
                 self.state.last_updated_ms = max(self.state.last_updated_ms, updated_ms)
                 state_dirty = True
+
+        if seed_only and self._seed_generation == captured_seed_gen:
+            self.state.seed_new_issues_once = False
+            state_dirty = True
 
         if state_dirty:
             await self.save_state()
@@ -2457,20 +2889,457 @@ async def tool_jira_update_issue(inp: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+@conn.mcp_tool(
+    name="jira_list_projects",
+    description="List accessible Jira projects with optional search query filtering (Cloud v3 /project/search and Server/DC v2 /project).",
+    read_only=True,
+    destructive=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Optional search text matching project key or name."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 30},
+        },
+    },
+)
+async def tool_jira_list_projects(inp: Dict[str, Any]) -> Dict[str, Any]:
+    raw_query = inp.get("query")
+    if raw_query is not None and not isinstance(raw_query, str):
+        raise ValueError("query must be a string")
+    limit = parse_clamped_int(inp.get("limit"), 30, 1, 50)
+    projects = await jira.list_projects(query=(raw_query or "").strip(), limit=limit)
+    return {
+        "count": len(projects),
+        "projects": projects,
+    }
+
+
+@conn.mcp_tool(
+    name="jira_search_users",
+    description="Search Jira users by name, username, or email (returns accountId on Cloud v3 or name/key on Server/DC v2).",
+    read_only=True,
+    destructive=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Required search query (name, username, or email fragment)."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+        },
+        "required": ["query"],
+    },
+)
+async def tool_jira_search_users(inp: Dict[str, Any]) -> Dict[str, Any]:
+    raw_query = inp.get("query")
+    if not isinstance(raw_query, str) or not raw_query.strip():
+        raise ValueError("query must be a non-empty string")
+    limit = parse_clamped_int(inp.get("limit"), 20, 1, 50)
+    users = await jira.search_users(raw_query.strip(), limit=limit)
+    return {
+        "count": len(users),
+        "users": users,
+    }
+
+
+@conn.mcp_tool(
+    name="jira_create_issue",
+    description="Create a new Jira issue (formats description as ADF on Cloud v3 and plain text on Server/DC v2).",
+    read_only=False,
+    destructive=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "projectKey": {"type": "string", "description": "Target Jira project key (e.g. PROJ)."},
+            "issueType": {"type": "string", "description": "Jira issue type name (e.g. Task, Bug, Story)."},
+            "summary": {"type": "string", "description": "Issue summary/title."},
+            "description": {"type": "string", "description": "Optional description (converted to ADF automatically on Cloud)."},
+            "priority": {"type": "string", "description": "Optional priority name (e.g. High, Medium, Low)."},
+            "labels": {"type": "array", "items": {"type": "string"}, "description": "Optional list of labels."},
+            "assignee": {"type": "string", "description": "Optional assignee accountId (Cloud) or username (Server)."},
+            "parentKey": {"type": "string", "description": "Optional parent issue key (e.g. PROJ-10) for sub-tasks or epics."},
+        },
+        "required": ["projectKey", "issueType", "summary"],
+    },
+)
+async def tool_jira_create_issue(inp: Dict[str, Any]) -> Dict[str, Any]:
+    raw_proj = inp.get("projectKey") if inp.get("projectKey") is not None else inp.get("project_key")
+    project_key = validate_project_key(raw_proj, field_name="projectKey")
+
+    raw_type = inp.get("issueType") if inp.get("issueType") is not None else inp.get("issue_type")
+    if not isinstance(raw_type, str) or not raw_type.strip():
+        raise ValueError("issueType must be a non-empty string")
+    issue_type = raw_type.strip()
+
+    raw_summary = inp.get("summary")
+    if not isinstance(raw_summary, str) or not raw_summary.strip():
+        raise ValueError("summary must be a non-empty string")
+    summary = raw_summary.strip()
+
+    cfg = jira.get_config()
+    fields: Dict[str, Any] = {
+        "project": {"key": project_key},
+        "issuetype": {"name": issue_type},
+        "summary": summary,
+    }
+
+    if "description" in inp and inp["description"] is not None:
+        if not isinstance(inp["description"], str):
+            raise ValueError("description must be a string")
+        desc = inp["description"]
+        fields["description"] = text_to_adf(desc) if cfg.is_cloud else desc
+
+    if "priority" in inp and inp["priority"] is not None:
+        if not isinstance(inp["priority"], str) or not inp["priority"].strip():
+            raise ValueError("priority must be a non-empty string")
+        fields["priority"] = {"name": inp["priority"].strip()}
+
+    if "labels" in inp and inp["labels"] is not None:
+        raw_labels = inp["labels"]
+        if not isinstance(raw_labels, list) or not all(isinstance(x, str) for x in raw_labels):
+            raise ValueError("labels must be an array of strings")
+        fields["labels"] = [lbl.strip() for lbl in raw_labels if lbl.strip()]
+
+    if "assignee" in inp and inp["assignee"] is not None:
+        if not isinstance(inp["assignee"], str):
+            raise ValueError("assignee must be a string")
+        assignee_str = inp["assignee"].strip()
+        if assignee_str and assignee_str.lower() != "unassigned":
+            fields["assignee"] = {"accountId": assignee_str} if cfg.is_cloud else {"name": assignee_str}
+
+    raw_parent = inp.get("parentKey") if inp.get("parentKey") is not None else inp.get("parent_key")
+    if raw_parent is not None and str(raw_parent).strip():
+        parent_key = extract_issue_key(raw_parent, field_name="parentKey")
+        fields["parent"] = {"key": parent_key}
+
+    res = await jira.create_issue(fields)
+    created_key = str(res.get("key") or "").strip()
+    created_id = str(res.get("id") or "").strip()
+    url = jira.browse_url(created_key) if ISSUE_KEY_RE.fullmatch(created_key) else (
+        f"{cfg.base_url}/browse/{urllib.parse.quote(created_key, safe='')}" if created_key else None
+    )
+    return {
+        "ok": True,
+        "key": created_key,
+        "id": created_id,
+        "url": url,
+    }
+
+
+# ---------- Dynamic Watch Rules MCP Tools & Poll Wake ----------
+
+_watch_rules_lock: asyncio.Lock = asyncio.Lock()
+_watch_rules_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+_poll_wake_event: asyncio.Event = asyncio.Event()
+_poll_wake_event_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_watch_rules_lock() -> asyncio.Lock:
+    global _watch_rules_lock, _watch_rules_lock_loop
+    loop = asyncio.get_running_loop()
+    if _watch_rules_lock_loop is not loop:
+        _watch_rules_lock = asyncio.Lock()
+        _watch_rules_lock_loop = loop
+    return _watch_rules_lock
+
+
+def _get_poll_wake_event() -> asyncio.Event:
+    global _poll_wake_event, _poll_wake_event_loop
+    loop = asyncio.get_running_loop()
+    if _poll_wake_event_loop is not loop:
+        was_set = _poll_wake_event.is_set()
+        _poll_wake_event = asyncio.Event()
+        if was_set:
+            _poll_wake_event.set()
+        _poll_wake_event_loop = loop
+    return _poll_wake_event
+
+
+@conn.mcp_tool(
+    name="jira_get_watch_rules",
+    description="Inspect current effective Jira polling watch rules (runtime KV override or static config defaults) and external MCP bridge status.",
+    read_only=True,
+    destructive=False,
+    input_schema={"type": "object", "properties": {}},
+)
+async def tool_jira_get_watch_rules(inp: Dict[str, Any]) -> Dict[str, Any]:
+    _ = inp
+    cfg = poller._client.get_config()
+    if not poller._watch_rules_loaded:
+        try:
+            await poller.load_watch_rules()
+        except RuntimeError as exc:
+            if "not connected" not in str(exc).lower():
+                raise
+    rules = poller.get_effective_watch_rules(cfg)
+    return {
+        "source": rules.source,
+        "projects": list(rules.projects),
+        "jql": rules.jql,
+        "effectiveJql": build_effective_jql(rules.jql, projects=rules.projects),
+        "watchComments": rules.watch_comments,
+        "configDefaults": {
+            "projects": list(cfg.projects),
+            "jql": cfg.jql,
+            "effectiveJql": build_effective_jql(cfg.jql, projects=cfg.projects),
+            "watchComments": cfg.watch_comments,
+        },
+        "mcpBridge": bridge_manager.status_summary(),
+    }
+
+
+@conn.mcp_tool(
+    name="jira_set_watch_rules",
+    description="Dynamically update Jira polling watch rules (replace, add_projects, remove_projects, or reset). Live-validates project keys and composed JQL before saving, seeds newly added scope silently without flooding historical tickets, and wakes polling immediately.",
+    read_only=False,
+    destructive=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["replace", "add_projects", "remove_projects", "reset"],
+                "default": "replace",
+                "description": "Update mode: replace, add_projects, remove_projects, or reset to static config defaults.",
+            },
+            "projects": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Jira project keys (max 20); also accepts a comma-separated string.",
+            },
+            "jql": {
+                "type": "string",
+                "description": "Custom JQL filter (ORDER BY is preserved safely).",
+            },
+            "watchComments": {
+                "type": "boolean",
+                "description": "Whether to emit inbound events for new comments from other users.",
+            },
+        },
+    },
+)
+async def tool_jira_set_watch_rules(inp: Dict[str, Any]) -> Dict[str, Any]:
+    raw_mode = inp.get("mode")
+    if raw_mode is None:
+        mode = "replace"
+    elif isinstance(raw_mode, str) and raw_mode.strip():
+        mode = raw_mode.strip().lower()
+    else:
+        raise ValueError("mode must be a non-empty string")
+    if mode not in VALID_WATCH_RULE_MODES:
+        raise ValueError(
+            f"Invalid mode {mode!r}; expected one of: {', '.join(sorted(VALID_WATCH_RULE_MODES))}"
+        )
+
+    has_projects = "projects" in inp and inp["projects"] is not None
+    parsed_projects: List[str] = []
+    if has_projects:
+        parsed_projects = parse_project_keys(inp["projects"])
+
+    has_jql = "jql" in inp and inp["jql"] is not None
+    jql_val = ""
+    if has_jql:
+        if not isinstance(inp["jql"], str):
+            raise ValueError("jql must be a string")
+        if "\x00" in inp["jql"]:
+            raise ValueError("jql contains forbidden NUL byte")
+        jql_val = inp["jql"].strip()
+
+    has_wc = ("watchComments" in inp and inp["watchComments"] is not None) or (
+        "watch_comments" in inp and inp["watch_comments"] is not None
+    )
+    raw_wc = inp["watchComments"] if ("watchComments" in inp and inp["watchComments"] is not None) else inp.get("watch_comments")
+    watch_comments_val: Optional[bool] = None
+    if has_wc:
+        if not isinstance(raw_wc, bool):
+            raise ValueError("watchComments must be a boolean")
+        watch_comments_val = raw_wc
+
+    async with _get_watch_rules_lock():
+        cfg = poller._client.get_config()
+        if not poller._watch_rules_loaded:
+            await poller.load_watch_rules()
+        cur = poller.get_effective_watch_rules(cfg)
+
+        if mode == "reset":
+            scope_expanded = _watch_scope_expanded(cur.projects, cur.jql, list(cfg.projects), cfg.jql)
+            if scope_expanded:
+                await poller.load_state()
+                poller.arm_seed_new_issues_once()
+                await poller.save_state()
+            await poller._conn.kv_set(KV_WATCH_RULES_KEY, None)
+            poller._watch_rules_override = None
+            poller._watch_rules_loaded = True
+            _get_poll_wake_event().set()
+            updated = poller.get_effective_watch_rules(cfg)
+            return {
+                "ok": True,
+                "mode": mode,
+                "source": updated.source,
+                "projects": list(updated.projects),
+                "jql": updated.jql,
+                "effectiveJql": build_effective_jql(updated.jql, projects=updated.projects),
+                "watchComments": updated.watch_comments,
+                "seedNewIssuesPending": bool(poller.state.seed_new_issues_once),
+                "configDefaults": {
+                    "projects": list(cfg.projects),
+                    "jql": cfg.jql,
+                    "effectiveJql": build_effective_jql(cfg.jql, projects=cfg.projects),
+                    "watchComments": cfg.watch_comments,
+                },
+            }
+
+        if mode == "replace":
+            if not (has_projects or has_jql or has_wc):
+                raise ValueError("At least one of projects, jql, or watchComments must be provided for mode 'replace'")
+            new_projects = list(parsed_projects) if has_projects else list(cur.projects)
+            new_jql = (jql_val or DEFAULT_JQL) if has_jql else cur.jql
+            new_watch_comments = watch_comments_val if watch_comments_val is not None else cur.watch_comments
+            projects_to_validate = list(new_projects)
+        elif mode == "add_projects":
+            if not has_projects or not parsed_projects:
+                raise ValueError("projects must contain at least one Jira project key for mode 'add_projects'")
+            merged = list(cur.projects)
+            existing = set(merged)
+            for pk in parsed_projects:
+                if pk not in existing:
+                    merged.append(pk)
+                    existing.add(pk)
+            new_projects = merged
+            new_jql = (jql_val or DEFAULT_JQL) if has_jql else cur.jql
+            new_watch_comments = watch_comments_val if watch_comments_val is not None else cur.watch_comments
+            projects_to_validate = list(parsed_projects)
+        else:  # remove_projects
+            if not has_projects or not parsed_projects:
+                raise ValueError("projects must contain at least one Jira project key for mode 'remove_projects'")
+            remove_set = set(parsed_projects)
+            new_projects = [pk for pk in cur.projects if pk not in remove_set]
+            new_jql = (jql_val or DEFAULT_JQL) if has_jql else cur.jql
+            new_watch_comments = watch_comments_val if watch_comments_val is not None else cur.watch_comments
+            projects_to_validate = list(new_projects)
+
+        if len(new_projects) > MAX_WATCH_PROJECTS:
+            raise ValueError(
+                f"At most {MAX_WATCH_PROJECTS} watched Jira projects are allowed (got {len(new_projects)})"
+            )
+
+        # Live validation BEFORE mutating KV or in-memory state.
+        for pk in projects_to_validate:
+            try:
+                await poller._client.get_project(pk)
+            except Exception as exc:
+                raise ValueError(f"Jira project {pk!r} validation failed: {redact_urls_in_text(str(exc))}") from exc
+
+        effective_jql = build_effective_jql(new_jql, projects=new_projects)
+        try:
+            await poller._client.search_issues(effective_jql, max_issues=1, fields=["summary"])
+        except Exception as exc:
+            raise ValueError(
+                f"Jira watch JQL validation failed for {effective_jql!r}: {redact_urls_in_text(str(exc))}"
+            ) from exc
+
+        override_payload: Dict[str, Any] = {
+            "projects": new_projects,
+            "jql": new_jql,
+            "watchComments": new_watch_comments,
+        }
+        scope_expanded = _watch_scope_expanded(cur.projects, cur.jql, new_projects, new_jql)
+        # Arm and persist seed_new_issues_once BEFORE publishing watch rules to KV/memory so a
+        # concurrent poll or crash-restart can never read the expanded rules without seed protection.
+        if scope_expanded:
+            await poller.load_state()
+            poller.arm_seed_new_issues_once()
+            await poller.save_state()
+
+        await poller._conn.kv_set(
+            KV_WATCH_RULES_KEY,
+            json.dumps(override_payload, ensure_ascii=False, separators=(",", ":")),
+        )
+        poller._watch_rules_override = dict(override_payload)
+        poller._watch_rules_loaded = True
+
+        _get_poll_wake_event().set()
+        updated = poller.get_effective_watch_rules(cfg)
+        return {
+            "ok": True,
+            "mode": mode,
+            "source": updated.source,
+            "projects": list(updated.projects),
+            "jql": updated.jql,
+            "effectiveJql": build_effective_jql(updated.jql, projects=updated.projects),
+            "watchComments": updated.watch_comments,
+            "seedNewIssuesPending": bool(poller.state.seed_new_issues_once),
+            "configDefaults": {
+                "projects": list(cfg.projects),
+                "jql": cfg.jql,
+                "effectiveJql": build_effective_jql(cfg.jql, projects=cfg.projects),
+                "watchComments": cfg.watch_comments,
+            },
+        }
+
+
 # ---------- Background Polling Loop ----------
 
 _poll_task: Optional[asyncio.Task[None]] = None
+
+
+def _get_stop_event() -> asyncio.Event:
+    loop = asyncio.get_running_loop()
+    ev = conn._stop
+    bound_loop = getattr(ev, "_loop", None)
+    if bound_loop is not None and bound_loop is not loop:
+        was_set = ev.is_set()
+        ev = asyncio.Event()
+        if was_set:
+            ev.set()
+        conn._stop = ev
+    return ev
+
+
+async def _wait_stop_or_wake(timeout_sec: float) -> bool:
+    """Wait until conn._stop is set, _poll_wake_event is set, or timeout expires.
+
+    Returns True if conn._stop is set (caller should exit), False if woken or timed out.
+    """
+    stop_event = _get_stop_event()
+    wake_event = _get_poll_wake_event()
+    if stop_event.is_set():
+        return True
+    if wake_event.is_set():
+        wake_event.clear()
+        return False
+    stop_task = asyncio.create_task(stop_event.wait())
+    wake_task = asyncio.create_task(wake_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {stop_task, wake_task},
+            timeout=max(0.0, float(timeout_sec)),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for t in done:
+            with contextlib.suppress(asyncio.CancelledError):
+                t.result()
+        if wake_task in done and wake_event.is_set():
+            wake_event.clear()
+        return stop_event.is_set()
+    finally:
+        for t in (stop_task, wake_task):
+            if not t.done():
+                t.cancel()
+                with contextlib.suppress(BaseException):
+                    await t
 
 
 async def jira_poll_loop() -> None:
     try:
         cfg = jira.get_config()
     except ValueError as exc:
-        await conn.report_status("degraded", f"Configure Jira credentials: {exc}")
+        await status_aggregator.set_component("poll", "degraded", f"Configure Jira credentials: {exc}")
         return
 
     backoff = 5.0
-    reported_ok = False
 
     while not conn._stop.is_set():
         try:
@@ -2479,55 +3348,64 @@ async def jira_poll_loop() -> None:
                 await poller.ensure_identity()
             await poller.poll_once()
             backoff = 5.0
-            if not reported_ok:
-                await conn.report_status(
-                    "ok",
-                    f"Jira connected ({cfg.auth_mode}, user={jira.self_display_name or 'authenticated'})",
-                    metrics={"trackedIssues": len(poller.state.issues)},
-                )
-                reported_ok = True
+            await status_aggregator.set_component(
+                "poll",
+                "ok",
+                f"Jira connected ({cfg.auth_mode}, user={jira.self_display_name or 'authenticated'})",
+            )
             sleep_sec: float = float(cfg.poll_interval_sec)
         except asyncio.CancelledError:
             raise
         except JiraHttpError as exc:
-            reported_ok = False
             safe_err = redact_urls_in_text(str(exc))
             sys.stderr.write(f"[jira] poll error: {safe_err}\n")
             sys.stderr.flush()
             if exc.status_code == 429:
                 wait_sec = max(float(cfg.poll_interval_sec), float(exc.retry_after_sec or 60))
                 with contextlib.suppress(Exception):
-                    await conn.report_status("degraded", f"Jira rate-limited (HTTP 429); retrying in {int(wait_sec)}s")
+                    await status_aggregator.set_component(
+                        "poll",
+                        "degraded",
+                        f"Jira rate-limited (HTTP 429); retrying in {int(wait_sec)}s",
+                    )
                 sleep_sec = wait_sec
             elif exc.status_code in (401, 403):
                 with contextlib.suppress(Exception):
-                    await conn.report_status("error", safe_err[:160])
+                    await status_aggregator.set_component("poll", "error", safe_err[:160])
                 sleep_sec = min(max(float(cfg.poll_interval_sec), 60.0), 300.0)
             else:
                 with contextlib.suppress(Exception):
-                    await conn.report_status("degraded", f"Jira API error: {safe_err[:140]}")
+                    await status_aggregator.set_component("poll", "degraded", f"Jira API error: {safe_err[:140]}")
                 sleep_sec = backoff
                 backoff = min(backoff * 2.0, 300.0)
         except Exception as exc:
-            reported_ok = False
             safe_err = redact_urls_in_text(str(exc))
             sys.stderr.write(f"[jira] poll error: {safe_err}\n")
             sys.stderr.flush()
             with contextlib.suppress(Exception):
-                await conn.report_status("degraded", f"Jira polling error: {safe_err[:140]}")
+                await status_aggregator.set_component("poll", "degraded", f"Jira polling error: {safe_err[:140]}")
             sleep_sec = backoff
             backoff = min(backoff * 2.0, 300.0)
 
-        try:
-            await asyncio.wait_for(conn._stop.wait(), timeout=sleep_sec)
+        if await _wait_stop_or_wake(sleep_sec):
             return
-        except asyncio.TimeoutError:
-            pass
 
 
 @conn.on_ready
 async def on_ready() -> None:
     global _poll_task
+    # Force status re-emission after a daemon restart / WebSocket reconnect.
+    status_aggregator._last_reported = None
+    if status_aggregator._states:
+        first_key, (first_state, first_detail) = next(iter(status_aggregator._states.items()))
+        await status_aggregator.set_component(first_key, first_state, first_detail)
+    try:
+        cfg = jira.get_config()
+    except ValueError:
+        cfg = None
+    if cfg is not None:
+        bridge_cfg, bridge_factory = build_jira_bridge_spec(cfg)
+        bridge_manager.start_background(bridge_cfg, bridge_factory)
     if _poll_task is not None and not _poll_task.done():
         return
     _poll_task = asyncio.create_task(jira_poll_loop())
@@ -2542,6 +3420,26 @@ def _check_config(cfg_override: Optional[Dict[str, Any]] = None) -> Tuple[int, D
         cfg = JiraConfig.from_dict(raw_cfg)
     except ValueError as exc:
         return 1, {"ok": False, "error": str(exc)}
+
+    # Security boundary: validate external MCP command syntax and binary presence without ever executing it.
+    if cfg.mcp_mode == MCP_MODE_EXTERNAL:
+        cmd = validate_cli_command(cfg.external_mcp_command, "externalMcpCommand") or DEFAULT_EXTERNAL_MCP_COMMAND
+        if cfg.external_mcp_args:
+            try:
+                parse_cli_args(cfg.external_mcp_args, "externalMcpArgs")
+            except ValueError as exc:
+                return 1, {"ok": False, "error": str(exc)}
+        found = cmd if (os.path.isabs(cmd) and os.path.isfile(cmd)) else shutil.which(cmd)
+        if not found:
+            hint = (
+                " Install uv (https://docs.astral.sh/uv/) or configure externalMcpCommand / switch mcpMode to 'builtin'."
+                if _is_uvx_command(cmd)
+                else " Check externalMcpCommand or switch mcpMode to 'builtin'."
+            )
+            return 1, {
+                "ok": False,
+                "error": f"External MCP executable {cmd!r} was not found.{hint}",
+            }
 
     client = JiraClient(config=cfg)
     try:

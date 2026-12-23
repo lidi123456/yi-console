@@ -18,6 +18,10 @@ const BUNDLED_FILES: &[(&str, &str)] = &[
         include_str!("../../../../extensions/sdks/python/yi_connector.py"),
     ),
     (
+        "sdks/python/yi_mcp_bridge.py",
+        include_str!("../../../../extensions/sdks/python/yi_mcp_bridge.py"),
+    ),
+    (
         "connectors/feishu-bot/manifest.json",
         include_str!("../../../../extensions/connectors/feishu-bot/manifest.json"),
     ),
@@ -545,6 +549,8 @@ mod tests {
             .join("python")
             .join("yi_connector.py");
         assert!(resolved_sdk.is_file(), "Python SDK must resolve via parents[2]/sdks/python");
+        let resolved_bridge = resolved_sdk.with_file_name("yi_mcp_bridge.py");
+        assert!(resolved_bridge.is_file(), "Python MCP bridge SDK must materialize alongside yi_connector.py");
 
         // Verify self-healing when a bundled file is removed.
         fs::remove_file(&feishu_main).unwrap();
