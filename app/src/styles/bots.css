@@ -1666,8 +1666,10 @@ button.link-btn.bot-approval-heading:hover {
 }
 .conn-detail-modal {
   gap: 14px;
+  overflow: hidden;
 }
 .conn-detail-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -1696,6 +1698,7 @@ button.link-btn.bot-approval-heading:hover {
   opacity: 0.45;
 }
 .conn-sheet-tabs {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1736,6 +1739,9 @@ button.link-btn.bot-approval-heading:hover {
   background: var(--text);
 }
 .conn-sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -2567,6 +2573,7 @@ button.link-btn.bot-approval-heading:hover {
   background: var(--bg-2);
 }
 .conn-acct-bar {
+  flex-shrink: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -2594,6 +2601,7 @@ button.link-btn.bot-approval-heading:hover {
   border-style: dashed;
 }
 .conn-alert-banner {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -4030,6 +4038,53 @@ button.link-btn.bot-approval-heading:hover {
 }
 .conn-auth-owner-check {
   margin-top: 2px;
+}
+
+/* ---------- Capabilities Tool Search & Secondary User OAuth (UAT) ---------- */
+.conn-cap-search-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.conn-cap-search {
+  min-width: 180px;
+}
+.conn-cap-count {
+  flex: none;
+  white-space: nowrap;
+}
+.conn-uat-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.conn-uat-head {
+  align-items: center;
+  gap: 8px;
+}
+.conn-uat-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.conn-uat-badge.is-ok {
+  color: var(--ok, #2e9d5b);
+  background: color-mix(in srgb, var(--ok, #2e9d5b) 12%, transparent);
+}
+.conn-uat-badge.is-off {
+  color: var(--text-2);
+  background: var(--bg-2);
+}
+.conn-uat-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 

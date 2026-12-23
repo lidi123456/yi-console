@@ -9,8 +9,10 @@ mod helpers;
 mod inbox;
 mod interactions;
 mod look_around;
+mod media_guard;
 mod memory;
 mod outbox;
+mod stream;
 mod tasks;
 mod tick;
 mod tools;
@@ -164,6 +166,8 @@ pub struct Engine {
     /// Deferred `<connector-connected>` wakes waiting for a newly started managed connector's
     /// initial YCP `initialize` handshake (connector_id -> Vec<(bot_id, connector_name)>).
     pub(super) pending_connect_notifies: Mutex<HashMap<String, Vec<(String, String)>>>,
+    pub(in crate::engine) active_streams: Mutex<HashMap<String, stream::ActiveStream>>,
+    pub(in crate::engine) session_to_bot: Mutex<HashMap<String, String>>,
     pub(in crate::engine) auth_sessions: auth::AuthSessionManager,
     tick_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
@@ -218,6 +222,8 @@ impl Engine {
             adopting_sessions: Mutex::new(HashSet::new()),
             cleaning_bots: Mutex::new(HashSet::new()),
             pending_connect_notifies: Mutex::new(HashMap::new()),
+            active_streams: Mutex::new(HashMap::new()),
+            session_to_bot: Mutex::new(HashMap::new()),
             auth_sessions: auth::AuthSessionManager::default(),
             tick_stop: Mutex::new(None),
         })
@@ -299,6 +305,7 @@ impl Engine {
             h.stop();
         }
         self.pending_connect_notifies.lock().unwrap().clear();
+        self.on_bus_lagged();
         self.auth_sessions.cancel_all();
         self.ycp.stop_all();
     }
@@ -340,31 +347,105 @@ impl Engine {
         }
     }
 
+    /// Compute allowlisted media roots and safe `<data_dir>` subroots for a Bot and connector.
+    pub(super) fn allowed_media_roots_for_bot(
+        &self,
+        c: &BotConfig,
+        connector_id: &str,
+        restrict_to_turn_workspaces: bool,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let data_dir = self.backend.data_dir();
+        let conn_cfg = self
+            .store
+            .external_connector(connector_id)
+            .ok()
+            .map(|r| r.config);
+        let turn_ws = if restrict_to_turn_workspaces {
+            self.bots
+                .lock()
+                .unwrap()
+                .get(&c.id)
+                .map(|rt| rt.turn_workspaces.clone())
+        } else {
+            None
+        };
+        let active_scratch_dirs: Vec<std::path::PathBuf> = self
+            .store
+            .active_tasks()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.bot_id == c.id && t.mode() == "scratch" && !t.cwd.trim().is_empty())
+            .map(|t| std::path::PathBuf::from(t.cwd))
+            .collect();
+        let subroots = media_guard::allowed_data_dir_subroots(
+            &data_dir,
+            &c.id,
+            connector_id,
+            &active_scratch_dirs,
+        );
+        let roots = media_guard::compute_allowed_roots(
+            &data_dir,
+            c,
+            connector_id,
+            conn_cfg.as_ref(),
+            turn_ws.as_ref(),
+            &active_scratch_dirs,
+        );
+        (roots, subroots)
+    }
+
     /// Build `BindingView` array for an external connector (sent in `initialize` and `notifications/bindings/updated`).
+    /// Injects read-only `_allowedMediaRoots` and `_ownerIds` metadata without mutating persisted `binding.meta`.
     pub fn ycp_bindings_view(&self, connector_id: &str) -> Vec<BindingView> {
-        let bots: HashMap<String, (String, bool)> = self
+        let bots: HashMap<String, BotConfig> = self
             .store
             .bots()
             .unwrap_or_default()
             .into_iter()
-            .map(|b| (b.config.id, (b.config.name, b.config.enabled)))
+            .map(|b| (b.config.id.clone(), b.config))
             .collect();
         self.store
             .bindings_for_connector(connector_id)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|b| {
-                let (bot_name, bot_enabled) = bots.get(&b.bot_id)?;
+                let cfg = bots.get(&b.bot_id)?;
+                let mut meta_obj = match b.meta {
+                    Value::Object(m) => m,
+                    _ => serde_json::Map::new(),
+                };
+                let (roots, _) = self.allowed_media_roots_for_bot(cfg, connector_id, false);
+                let root_strs: Vec<String> = roots.iter().map(|p| p.display().to_string()).collect();
+                let mut owner_ids: Vec<String> = Vec::new();
+                for o in &cfg.owners {
+                    if o.connector_id == connector_id {
+                        for oid in &o.ids {
+                            let t = oid.trim();
+                            if !t.is_empty() && !owner_ids.iter().any(|x| x == t) {
+                                owner_ids.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+                meta_obj.insert("_allowedMediaRoots".into(), json!(root_strs));
+                meta_obj.insert("_ownerIds".into(), json!(owner_ids));
                 Some(BindingView {
                     binding_id: b.id,
                     bot_id: b.bot_id,
-                    bot_name: bot_name.clone(),
-                    enabled: b.enabled && *bot_enabled,
+                    bot_name: cfg.name.clone(),
+                    enabled: b.enabled && cfg.enabled,
                     scopes: b.scopes,
-                    meta: b.meta,
+                    meta: Value::Object(meta_obj),
                 })
             })
             .collect()
+    }
+
+    /// Push binding metadata updates to every external connector bound to `bot_id`.
+    pub(super) fn push_bot_bindings_updated(&self, bot_id: &str) {
+        for b in self.store.bindings_for_bot(bot_id).unwrap_or_default() {
+            self.push_bindings_updated(&b.connector_id);
+        }
     }
 
     /// Notify an online connector whenever its bindings changed.

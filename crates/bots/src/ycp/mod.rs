@@ -540,6 +540,7 @@ impl YcpGateway {
                     .env("PYTHONUNBUFFERED", "1")
                     .env("YCP_TRANSPORT", "stdio")
                     .env("YCP_CONNECTOR_ID", &current_row.id)
+                    .env("YCP_DATA_DIR", engine.backend.data_dir())
                     .env("YCP_GATEWAY_URL", &gateway_url)
                     .env("YCP_CONFIG_JSON", current_row.config.to_string());
                 if let Some(ref tok) = current_token {

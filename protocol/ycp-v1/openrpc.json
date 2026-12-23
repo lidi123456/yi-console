@@ -218,6 +218,24 @@
       }
     },
     {
+      "name": "stream/abort",
+      "summary": "Abort an active streaming card turn initiated by an authorized Owner on the same connector.",
+      "x-direction": "connector->daemon",
+      "params": [
+        { "name": "params", "required": true, "schema": { "$ref": "./schemas/ycp-v1.schema.json#/$defs/StreamAbortParams" } }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "object",
+          "required": ["status"],
+          "properties": {
+            "status": { "type": "string", "enum": ["aborted", "not_found", "forbidden"] }
+          }
+        }
+      }
+    },
+    {
       "name": "kv/get",
       "summary": "Read a persisted connector-scoped state key.",
       "x-direction": "connector->daemon",
@@ -264,6 +282,33 @@
       "x-notification": true,
       "params": [
         { "name": "params", "required": true, "schema": { "$ref": "./schemas/ycp-v1.schema.json#/$defs/OutboxEnvelope" } }
+      ]
+    },
+    {
+      "name": "notifications/outbox/stream",
+      "summary": "Transient streaming progress notification (start, thinking, tool, delta, complete, error, abort) for connectors declaring outbox.stream.",
+      "x-direction": "daemon->connector",
+      "x-notification": true,
+      "params": [
+        { "name": "params", "required": true, "schema": { "$ref": "./schemas/ycp-v1.schema.json#/$defs/OutboxStreamParams" } }
+      ]
+    },
+    {
+      "name": "notifications/outbox/react",
+      "summary": "Transient reaction toggle notification (e.g., Typing indicator add/remove) for connectors declaring outbox.react.",
+      "x-direction": "daemon->connector",
+      "x-notification": true,
+      "params": [
+        { "name": "params", "required": true, "schema": { "$ref": "./schemas/ycp-v1.schema.json#/$defs/OutboxReactParams" } }
+      ]
+    },
+    {
+      "name": "notifications/auth/updated",
+      "summary": "Live push notifying an online connector that secondary OAuth/UAT credentials were updated or revoked.",
+      "x-direction": "daemon->connector",
+      "x-notification": true,
+      "params": [
+        { "name": "params", "required": true, "schema": { "$ref": "./schemas/ycp-v1.schema.json#/$defs/AuthUpdatedParams" } }
       ]
     },
     {

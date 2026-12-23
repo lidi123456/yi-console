@@ -29,6 +29,7 @@ import {
   type ExternalConnector,
   type ExternalConnectorEntry,
   type GatewayStatus,
+  type LiveConnectorStatus,
   type OutboxRow,
   type PolicyDecision,
   type SchemaProp,
@@ -86,6 +87,10 @@ function capLabel(c: string): string {
       return t('capInteractive');
     case 'outbox.update':
       return t('capUpdate');
+    case 'outbox.stream':
+      return t('capStream');
+    case 'outbox.react':
+      return t('capReact');
     case 'mcp':
       return t('capMcp');
     case 'tools':
@@ -143,6 +148,146 @@ function defaultDecisionForRisk(policy: ActionPolicy | undefined, risk: string):
   if (risk === 'read') return policy?.toolRead ?? 'auto';
   if (risk === 'destructive') return policy?.toolDestructive ?? 'confirm';
   return policy?.toolWrite ?? 'confirm';
+}
+
+/** Secondary User OAuth (e.g. Feishu UAT) status badge, interactive Device Flow panel, and 1-click revoke.
+ * Strictly decoupled from `connectors.update` (never passes secondary authSessionId to config save). */
+function SecondaryAuthSection({
+  connectorId,
+  config,
+  live,
+  secondaryAuth,
+  onChanged,
+  onActiveChange,
+}: {
+  connectorId: string;
+  config: Record<string, unknown>;
+  live: LiveConnectorStatus | null;
+  secondaryAuth: { mode: string; requiresFields?: string[] };
+  onChanged: () => void;
+  onActiveChange?: (active: boolean) => void;
+}) {
+  useLang();
+  const botCall = useBotCall();
+  const [localConfirmed, setLocalConfirmed] = useState(false);
+  const [localLabel, setLocalLabel] = useState<string>('');
+  const [panelResetKey, setPanelResetKey] = useState(0);
+  const [revoking, setRevoking] = useState(false);
+
+  const metrics = live?.metrics && typeof live.metrics === 'object' ? live.metrics : {};
+  const liveAuthorized = Boolean(metrics.uatAuthorized);
+  const prevLiveAuthRef = useRef<boolean>(liveAuthorized);
+
+  useEffect(() => {
+    setLocalConfirmed(false);
+    setLocalLabel('');
+    setPanelResetKey((k) => k + 1);
+    prevLiveAuthRef.current = Boolean(live?.metrics && typeof live.metrics === 'object' && live.metrics.uatAuthorized);
+  }, [connectorId]);
+
+  useEffect(() => {
+    const prev = prevLiveAuthRef.current;
+    prevLiveAuthRef.current = liveAuthorized;
+    if (liveAuthorized) {
+      // Daemon live metrics have caught up; hand off source-of-truth from local optimistic state.
+      setLocalConfirmed(false);
+      setLocalLabel('');
+    } else if (prev && !liveAuthorized) {
+      // External revocation (e.g. via AI tool or sibling modal): clear optimistic state & reset panel.
+      setLocalConfirmed(false);
+      setLocalLabel('');
+      setPanelResetKey((k) => k + 1);
+    }
+  }, [liveAuthorized]);
+
+  const uatAuthorized = liveAuthorized || localConfirmed;
+  const uatUserName =
+    (typeof metrics.uatUserName === 'string' && metrics.uatUserName.trim()) ||
+    localLabel ||
+    (typeof metrics.uatUserOpenId === 'string' ? metrics.uatUserOpenId.trim() : '');
+  const uatScopeCount = typeof metrics.uatScopeCount === 'number' ? metrics.uatScopeCount : 0;
+
+  const missingReq = (secondaryAuth.requiresFields ?? []).filter((k) => {
+    const v = config[k];
+    return v === undefined || v === null || (typeof v === 'string' && !v.trim());
+  });
+
+  const revoke = async () => {
+    if (
+      !(await askConfirm({
+        title: t('uatRevokeConfirmTitle'),
+        message: t('uatRevokeConfirmBody'),
+        danger: true,
+      }))
+    ) {
+      return;
+    }
+    setRevoking(true);
+    try {
+      await botCall('connectors.auth', { action: 'revoke', id: connectorId });
+      setLocalConfirmed(false);
+      setLocalLabel('');
+      setPanelResetKey((k) => k + 1);
+      toast(t('uatRevokedToast'), 'info');
+      onChanged();
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setRevoking(false);
+    }
+  };
+
+  return (
+    <div className="conn-uat-section">
+      <div className="row wrap conn-uat-head">
+        <div className="row wrap">
+          <strong className="small">{t('uatSectionTitle')}</strong>
+          <span className={`pill conn-uat-badge ${uatAuthorized ? 'is-ok' : 'is-off'}`}>
+            <span className={`conn-dot ${uatAuthorized ? 'ok' : 'idle'}`} />
+            {uatAuthorized ? t('uatAuthorizedBadge') : t('uatNotAuthorizedBadge')}
+          </span>
+        </div>
+        <span className="bot-bar-fill" />
+        {uatAuthorized && (
+          <button
+            type="button"
+            className="btn small conn-btn-danger"
+            disabled={revoking}
+            onClick={() => void revoke()}
+          >
+            <Icon name="trash" size={12} /> {t('uatRevokeBtn')}
+          </button>
+        )}
+      </div>
+
+      {uatAuthorized && (uatUserName || uatScopeCount > 0) && (
+        <div className="conn-uat-meta muted small">
+          {uatUserName && <span>{uatUserName}</span>}
+          {uatUserName && uatScopeCount > 0 && <span className="conn-sep">·</span>}
+          {uatScopeCount > 0 && <span>{t('uatScopeCount', { n: uatScopeCount })}</span>}
+        </div>
+      )}
+
+      {missingReq.length > 0 ? (
+        <p className="muted small conn-qr-lead">{t('uatMissingBaseCredsHint')}</p>
+      ) : (
+        <ConnectorAuthPanel
+          key={panelResetKey}
+          mode="secondary_oauth"
+          secondaryAuth
+          connectorId={connectorId}
+          config={config}
+          onConfirmed={(st) => {
+            setLocalConfirmed(true);
+            if (st.accountLabel) setLocalLabel(st.accountLabel);
+            onChanged();
+          }}
+          onCleared={() => {}}
+          onActiveChange={onActiveChange}
+        />
+      )}
+    </div>
+  );
 }
 
 /** Recent outbound deliveries & one-click retry */
@@ -243,6 +388,7 @@ function CapabilitiesPanel({
   src: string;
   devMode: boolean;
 }) {
+  const [, lang] = useLang();
   const botCall = useBotCall();
   const servers = entry.live?.mcpServers ?? [];
   const boundBots = useMemo(
@@ -262,6 +408,7 @@ function CapabilitiesPanel({
   );
 
   const [tools, setTools] = useState<ConnectorToolDef[] | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const [errors, setErrors] = useState<{ name: string; error: string }[]>([]);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [showDebug, setShowDebug] = useState(devMode);
@@ -271,6 +418,19 @@ function CapabilitiesPanel({
   const [output, setOutput] = useState<string | null>(null);
 
   const reqIdRef = useRef(0);
+
+  const filteredTools = useMemo(() => {
+    if (!tools) return [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return tools;
+    return tools.filter(
+      (tl) =>
+        tl.name.toLowerCase().includes(q) ||
+        (tl.description ?? '').toLowerCase().includes(q) ||
+        (tl.risk ?? '').toLowerCase().includes(q) ||
+        riskLabel(tl.risk).toLowerCase().includes(q),
+    );
+  }, [tools, searchQuery, lang]);
 
   const loadTools = () => {
     const reqId = ++reqIdRef.current;
@@ -312,6 +472,7 @@ function CapabilitiesPanel({
   };
 
   useEffect(() => {
+    setSearchQuery('');
     loadTools();
     return () => {
       reqIdRef.current += 1;
@@ -413,41 +574,63 @@ function CapabilitiesPanel({
       ) : tools.length === 0 ? (
         <p className="muted small">{t('noTools')}</p>
       ) : (
-        <div className="conn-cap-list">
-          {tools.map((tl) => {
-            const srvName = tl.server ?? servers[0]?.name ?? '';
-            const toolKey = `${srvName}:${tl.name}`;
-            const defDec = defaultDecisionForRisk(activeBot?.config.policy, tl.risk);
-            const curDec = activeBot?.config.policy?.toolOverrides?.[toolKey] ?? defDec;
-            const busy = savingKey === toolKey;
-            return (
-              <div key={toolKey} className="conn-cap-row">
-                <div className="conn-cap-info">
-                  <div className="row wrap">
-                    <strong className="mono conn-cap-name">{tl.name}</strong>
-                    <span className={`pill ${tl.risk === 'destructive' ? 'pill-warn' : ''}`}>{riskLabel(tl.risk)}</span>
+        <>
+          <div className="conn-cap-search-row">
+            <label className="conn-search conn-cap-search grow">
+              <Icon name="search" size={13} />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t('capSearchPlaceholder')}
+              />
+            </label>
+            <span className="conn-cap-count muted small">
+              {searchQuery.trim()
+                ? t('capSearchCountFiltered', { shown: filteredTools.length, total: tools.length })
+                : t('capSearchCountTotal', { n: tools.length })}
+            </span>
+          </div>
+          {filteredTools.length === 0 ? (
+            <p className="muted small">{t('capSearchNoMatch')}</p>
+          ) : (
+            <div className="conn-cap-list">
+              {filteredTools.map((tl) => {
+                const srvName = tl.server ?? servers[0]?.name ?? '';
+                const toolKey = `${srvName}:${tl.name}`;
+                const defDec = defaultDecisionForRisk(activeBot?.config.policy, tl.risk);
+                const curDec = activeBot?.config.policy?.toolOverrides?.[toolKey] ?? defDec;
+                const busy = savingKey === toolKey;
+                return (
+                  <div key={toolKey} className="conn-cap-row">
+                    <div className="conn-cap-info">
+                      <div className="row wrap">
+                        <strong className="mono conn-cap-name">{tl.name}</strong>
+                        <span className={`pill ${tl.risk === 'destructive' ? 'pill-warn' : ''}`}>{riskLabel(tl.risk)}</span>
+                      </div>
+                      {tl.description && <div className="muted small conn-cap-desc">{tl.description}</div>}
+                    </div>
+                    {activeBot && (
+                      <div className="conn-seg" role="radiogroup" aria-label={tl.name}>
+                        {(['auto', 'confirm', 'deny'] as const).map((dec) => (
+                          <button
+                            key={dec}
+                            type="button"
+                            disabled={busy}
+                            className={`conn-seg-btn ${curDec === dec ? `active tone-${dec}` : ''}`}
+                            onClick={() => void setToolPolicy(toolKey, dec)}
+                          >
+                            {dec === 'auto' ? t('segAuto') : dec === 'confirm' ? t('segConfirm') : t('segDeny')}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  {tl.description && <div className="muted small conn-cap-desc">{tl.description}</div>}
-                </div>
-                {activeBot && (
-                  <div className="conn-seg" role="radiogroup" aria-label={tl.name}>
-                    {(['auto', 'confirm', 'deny'] as const).map((dec) => (
-                      <button
-                        key={dec}
-                        type="button"
-                        disabled={busy}
-                        className={`conn-seg-btn ${curDec === dec ? `active tone-${dec}` : ''}`}
-                        onClick={() => void setToolPolicy(toolKey, dec)}
-                      >
-                        {dec === 'auto' ? t('segAuto') : dec === 'confirm' ? t('segConfirm') : t('segDeny')}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                );
+              })}
+            </div>
+          )}
+        </>
       )}
 
       {/* Tucked developer debug tool runner */}
@@ -875,13 +1058,17 @@ function InstallExtensionModal({
 function CustomConnectorModal({
   initial,
   manifest,
+  live,
   bots,
+  onSecondaryChanged,
   onSaved,
   onClose,
 }: {
   initial?: ExternalConnector;
   manifest?: DiscoveredManifest;
+  live?: LiveConnectorStatus | null;
   bots: { id: string; name: string }[];
+  onSecondaryChanged?: () => void;
   onSaved: (reveal?: ConnectRevealInfo) => void;
   onClose: () => void;
 }) {
@@ -931,6 +1118,7 @@ function CustomConnectorModal({
   const [busy, setBusy] = useState(false);
   const [authState, setAuthState] = useState<ConfirmedAuthState | null>(null);
   const [authActive, setAuthActive] = useState(false);
+  const [secondaryAuthActive, setSecondaryAuthActive] = useState(false);
   const [claimOwnerFromAuth, setClaimOwnerFromAuth] = useState(true);
   const backdropDownRef = useRef(false);
   const backdropUpRef = useRef(false);
@@ -1102,7 +1290,7 @@ function CustomConnectorModal({
           shouldCloseModalOnBackdrop({
             startedOnBackdrop,
             endedOnBackdrop,
-            busy: busy || authActive,
+            busy: busy || authActive || secondaryAuthActive,
             dirty: isCustomDirty,
           })
         ) {
@@ -1177,6 +1365,16 @@ function CustomConnectorModal({
                 </label>
               )}
             </>
+          )}
+          {isEdit && initial?.id && mode === 'managed' && manifest?.setup?.secondaryAuth && (
+            <SecondaryAuthSection
+              connectorId={initial.id}
+              config={rawJson ? (parseConfigObject(configStr) ?? cfgObj) : cfgObj}
+              live={live ?? null}
+              secondaryAuth={manifest.setup.secondaryAuth}
+              onChanged={() => onSecondaryChanged?.()}
+              onActiveChange={setSecondaryAuthActive}
+            />
           )}
           <div className="field">
             <div className="row">
@@ -1295,6 +1493,7 @@ function ExternalDetailModal({
   iconKey,
   iconData,
   group,
+  manifests,
   bots,
   src,
   devMode,
@@ -1310,6 +1509,7 @@ function ExternalDetailModal({
   iconKey: string;
   iconData?: string;
   group?: ManifestAppGroup;
+  manifests: DiscoveredManifest[];
   bots: BotEntry[];
   src: string;
   devMode: boolean;
@@ -1330,17 +1530,23 @@ function ExternalDetailModal({
   const [activeId, setActiveId] = useState(initialId);
   const [tab, setTab] = useState<'overview' | 'capabilities' | 'bindings' | 'deliveries'>('overview');
   const [bindingsState, setBindingsState] = useState({ dirty: false, busy: false });
+  const [secondaryAuthActive, setSecondaryAuthActive] = useState(false);
+  const modalBusy = bindingsState.busy || secondaryAuthActive;
   const backdropDownRef = useRef(false);
   const backdropUpRef = useRef(false);
 
   useBack(true, () => {
-    if (bindingsState.busy) return false;
+    if (modalBusy) return false;
     onClose();
   });
 
   const entry = useMemo(
     () => entries.find((e) => e.connector.id === activeId) ?? entries[0],
     [entries, activeId],
+  );
+  const activeManifest = useMemo(
+    () => (entry ? matchManifestForEntry(entry, manifests) : undefined),
+    [entry, manifests],
   );
   const botChoices = useMemo(() => bots.map((b) => ({ id: b.config.id, name: b.config.name })), [bots]);
 
@@ -1374,7 +1580,7 @@ function ExternalDetailModal({
           shouldCloseModalOnBackdrop({
             startedOnBackdrop,
             endedOnBackdrop,
-            busy: bindingsState.busy,
+            busy: modalBusy,
             dirty: bindingsState.dirty,
           })
         ) {
@@ -1401,7 +1607,7 @@ function ExternalDetailModal({
           <button type="button" className="btn small" onClick={() => onEdit(entry)}>
             <Icon name="edit" size={12} /> {t('edit')}
           </button>
-          <button type="button" className="icon-btn" title={t('close')} disabled={bindingsState.busy} onClick={onClose}>
+          <button type="button" className="icon-btn" title={t('close')} disabled={modalBusy} onClick={onClose}>
             <Icon name="x" size={16} />
           </button>
         </div>
@@ -1520,7 +1726,7 @@ function ExternalDetailModal({
                   {live && live.capabilities.length > 0 && (
                     <>
                       <dt>{t('capabilitiesLabel')}</dt>
-                      <dd className="muted small">{live.capabilities.map(capLabel).join(' · ')}</dd>
+                      <dd className="muted small">{Array.from(new Set(live.capabilities.map(capLabel))).join(' · ')}</dd>
                     </>
                   )}
                   {(devMode || c.mode === 'standalone') && (
@@ -1533,6 +1739,17 @@ function ExternalDetailModal({
                   )}
                 </dl>
               </div>
+
+              {c.mode === 'managed' && activeManifest?.setup?.secondaryAuth && (
+                <SecondaryAuthSection
+                  connectorId={c.id}
+                  config={c.config ?? {}}
+                  live={live}
+                  secondaryAuth={activeManifest.setup.secondaryAuth}
+                  onChanged={onReload}
+                  onActiveChange={setSecondaryAuthActive}
+                />
+              )}
 
               <div className="conn-detail-actions row wrap">
                 <button
@@ -1653,9 +1870,11 @@ export function ConnectorsView() {
   const [showInstall, setShowInstall] = useState(false);
   const [connectModal, setConnectModal] = useState<{ groupId?: string } | null>(null);
   const [detailGroupId, setDetailGroupId] = useState<string | null>(null);
-  const [customModal, setCustomModal] = useState<{ edit?: ExternalConnector; manifest?: DiscoveredManifest } | null>(
-    null,
-  );
+  const [customModal, setCustomModal] = useState<{
+    edit?: ExternalConnector;
+    manifest?: DiscoveredManifest;
+    live?: LiveConnectorStatus | null;
+  } | null>(null);
   const [revealToken, setRevealToken] = useState<ConnectRevealInfo | null>(null);
 
   const loadReqIdRef = useRef(0);
@@ -2147,6 +2366,7 @@ export function ConnectorsView() {
           iconKey={detailTile.icon}
           iconData={detailTile.iconData}
           group={detailTile.group}
+          manifests={manifests}
           bots={bots}
           src={src}
           devMode={devMode}
@@ -2156,7 +2376,7 @@ export function ConnectorsView() {
           }}
           onEdit={(entry) => {
             const manifest = matchManifestForEntry(entry, manifests);
-            setCustomModal({ edit: entry.connector, manifest });
+            setCustomModal({ edit: entry.connector, manifest, live: entry.live });
           }}
           onRotateToken={rotateToken}
           onDelete={deleteExternal}
@@ -2186,7 +2406,16 @@ export function ConnectorsView() {
         <CustomConnectorModal
           initial={customModal.edit}
           manifest={customModal.manifest}
+          live={
+            customModal.edit
+              ? data?.external.find((e) => e.connector.id === customModal.edit!.id)?.live ?? customModal.live ?? null
+              : null
+          }
           bots={botChoices}
+          onSecondaryChanged={() => {
+            void load();
+            void refreshBots(src);
+          }}
           onClose={() => setCustomModal(null)}
           onSaved={(reveal) => {
             setCustomModal(null);

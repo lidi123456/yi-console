@@ -27,7 +27,10 @@ Yi Console 使用语言无关的 **Yi Connector Protocol (YCP v1.0)** 连接各�
 | 连接器 → 守护进程 | `initialize` / `ping` / `status/report` | 鉴权、能力与 `mcpServers` 声明、心跳与健康状态上报 |
 | 连接器 → 守护进程 | `notifications/mcp/list_changed` | 动态变更暴露的 MCP 服务（无需重启 AI 会话即可热更新） |
 | 连接器 → 守护进程 | `inbox/push` | 批量推送标准化事件（按 `eventId` 幂等去重，支持指定或广播到已绑定 Bot） |
-| 守护进程 → 连接器 | `notifications/outbox/deliver` | 实时下发发件箱消息（`reply` / `send` / `notify` / `confirm` / `update`） |
+| 守护进程 → 连接器 | `notifications/outbox/deliver` | 实时下发发件箱消息（`reply` / `send` / `notify` / `confirm` / `update`，支持经安全校验的 `attachments` 附件） |
+| 守护进程 → 连接器 | `notifications/outbox/stream` / `notifications/outbox/react` | 流式卡片进度推送（`start`/`thinking`/`tool`/`complete`/`abort`/`error`）与 Typing 表情反馈（`add`/`remove`） |
+| 连接器 → 守护进程 | `stream/abort` | 外部流式卡片触发的中断生成回调（服务端严格校验连接器与 Owner 身份） |
+| 守护进程 → 连接器 | `notifications/auth/updated` | 通知在线连接器二级用户 OAuth（如飞书 UAT）已授权或撤销 |
 | 连接器 → 守护进程 | `outbox/pull` / `outbox/ack` / `outbox/nack` / `outbox/extend` | 租约制发件箱拉取、确认回执（回传 `externalMessageId`）与失败重试 |
 | 连接器 → 守护进程 | `interactions/resolve` | 外部平台互动卡片按钮或文本指令触发的双向确认回执（后端严格校验 Owner 身份） |
 | 守护进程 → 连接器 | `context/read` / `media/fetch` | 按需拉取历史会话上下文与附件媒体 |
@@ -71,7 +74,7 @@ asyncio.run(conn.run())
    - `"icon"`（内置图标键，或扩展目录内相对路径如 `"./icon.svg"` / `"./icon.png"`，≤ 64 KiB）
    - `"group"` / `"groupName"`（将同一应用的不同接入方式合并展示为一张卡片）
    - `"developerOnly": true`（仅在连接器「开发者模式」下展示，避免干扰普通用户）
-   - `"setup"`（分步获取凭证引导 `steps`、`docsUrl`、`recommended`、`experimental`、`supportsOwnerClaim`、`authType`: `credentials` / `oauth` / `bridge` / `qrcode` / `interactive`）
+   - `"setup"`（分步获取凭证引导 `steps`、`docsUrl`、`recommended`、`experimental`、`supportsOwnerClaim`、`authType`: `credentials` / `oauth` / `bridge` / `qrcode` / `interactive`，以及可选 `secondaryAuth`: `{ mode, requiresFields }` 用于连接后独立用户 OAuth 如飞书 UAT）
    - `"i18n"`（可选，按 BCP 47 语言标签如 `"zh"` / `"en"` 映射的多语言 UI 展示覆写，支持 `name`、`groupName`、`description` 与 `setup.{modeLabel,summary,steps}`，同时保持原有基础字段向后兼容）
    - `"configSchema"` 支持字段级 `"x-secret": true`（密文输入与脱敏存储）、`"x-advanced": true`（折叠至「高级设置」区块）、可选 `"x-placeholder"`，以及 `"x-i18n"`（按 BCP 47 语言标签映射 `{ "title", "description", "placeholder" }`，界面自动跟随系统/应用语言切换）
    - 实现 `--check-config` CLI 参数（读取 `YCP_CONFIG_JSON` 并输出 `{"ok": true/false, "detail"/"error": "..."}`），用户点击「测试连接」即可当场校验凭证。
@@ -81,7 +84,7 @@ asyncio.run(conn.run())
 
 所有官方零依赖 Python 连接器已随 `yi-agentd` 内嵌打包并在首次启动时自动释放到 `~/.yi-console/bundled-extensions/`（用户在 `~/.yi-console/extensions/connectors/` 下的同名扩展始终优先覆盖）：
 
-- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md)：飞书 / Lark 开放平台长连接机器人（零外部依赖、支持富文本/附件、互动卡片双向确认、飞书 MCP 工具）。
+- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md)：飞书 / Lark 开放平台长连接机器人（零外部依赖 18 模块架构、Owner 私聊专享 CardKit v1 流式卡片与自动降级、竞态安全 Typing 表情反馈、22 种入站消息与 10 类 WS 事件、飞书卡片与桌面端双入口 RFC 8628 UAT 设备流与本机加密存储、6 层媒体防窃取护栏、官方托管 Docs MCP 与 OAPI 回退，以及覆盖消息、云文档、搜索、知识库、云盘/权限、多维表格、电子表格、日历、任务 v2、通讯录与 OAuth 的 58 个风险分级 MCP 工具）。
 - [`extensions/connectors/wechat-ilink/`](../extensions/connectors/wechat-ilink/README.md)：个人微信（ClawBot / iLink 长轮询协议，二维码扫码登录与编辑重扫、文本与附件元信息摘要、`context_token` 回复路由、防误触纯文本审批、微信 MCP 工具）。
 - [`extensions/connectors/webhook/`](../extensions/connectors/webhook/README.md)：通用 Webhook 网关（支持 Sentry / Alertmanager / Grafana / GitHub / GitLab / 通用 JSON 入站验签，7 种出站预设与连接级 SSRF 防护、MCP 工具）。
 - [`extensions/connectors/email/`](../extensions/connectors/email/README.md)：通用邮箱连接器（Foxmail 风格两项极简配置自动发现，支持企业 Microsoft Exchange EWS + NTLMv2/EPA 与标准 IMAP IDLE / SMTP 隔离连接、防 AD 锁号熔断、多目录/子目录热重载监听、`context/read` 与 `media/fetch` 附件拉取、6 个邮箱 MCP 工具）。

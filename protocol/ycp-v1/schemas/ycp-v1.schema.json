@@ -11,6 +11,8 @@
         "outbox",
         "outbox.interactive",
         "outbox.update",
+        "outbox.stream",
+        "outbox.react",
         "interactions",
         "mcp",
         "resources.context",
@@ -116,7 +118,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "channelId": { "type": ["string", "null"] },
-        "channelType": { "type": "string", "enum": ["dm", "group", "topic", "email", "ticket", "webhook", "system"], "default": "group" },
+        "channelType": { "type": "string", "enum": ["dm", "group", "topic", "email", "ticket", "webhook", "system", "doc", "meeting"], "default": "group" },
         "channelName": { "type": ["string", "null"] },
         "replyToId": { "type": ["string", "null"] },
         "isThreadScoped": { "type": "boolean", "default": false }
@@ -305,7 +307,16 @@
             "docsUrl": { "type": "string" },
             "summary": { "type": "string" },
             "steps": { "type": "array", "items": { "type": "string" } },
-            "supportsOwnerClaim": { "type": "boolean" }
+            "supportsOwnerClaim": { "type": "boolean" },
+            "secondaryAuth": {
+              "type": "object",
+              "description": "Optional secondary authorization flow (e.g., OAuth Device Flow for user-scoped tools) available after credentials are saved.",
+              "properties": {
+                "mode": { "type": "string", "enum": ["oauth_device"] },
+                "requiresFields": { "type": "array", "items": { "type": "string" } }
+              },
+              "required": ["mode"]
+            }
           }
         },
         "i18n": {
@@ -319,6 +330,79 @@
           "type": "object",
           "description": "JSON Schema for connector configuration; properties may declare x-secret, x-advanced, x-ui, x-placeholder, and x-i18n (map of BCP 47 language tag to { title, description, placeholder })."
         }
+      }
+    },
+    "OutboxStreamParams": {
+      "type": "object",
+      "required": ["streamId", "bot", "target", "phase"],
+      "properties": {
+        "streamId": { "type": "string" },
+        "bot": {
+          "type": "object",
+          "required": ["id", "name"],
+          "properties": {
+            "id": { "type": "string" },
+            "name": { "type": "string" }
+          }
+        },
+        "bindingMeta": { "type": "object", "default": {} },
+        "target": {
+          "type": "object",
+          "properties": {
+            "threadId": { "type": ["string", "null"] },
+            "channelId": { "type": ["string", "null"] },
+            "replyToId": { "type": ["string", "null"] },
+            "externalMessageId": { "type": ["string", "null"] }
+          }
+        },
+        "phase": { "type": "string", "enum": ["start", "thinking", "tool", "delta", "complete", "error", "abort"] },
+        "thinking": { "type": ["string", "null"] },
+        "text": { "type": ["string", "null"] },
+        "toolStep": { "type": ["object", "null"] },
+        "metrics": { "type": ["object", "null"] },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "OutboxReactParams": {
+      "type": "object",
+      "required": ["bot", "target", "emoji", "op"],
+      "properties": {
+        "bot": {
+          "type": "object",
+          "required": ["id", "name"],
+          "properties": {
+            "id": { "type": "string" },
+            "name": { "type": "string" }
+          }
+        },
+        "target": {
+          "type": "object",
+          "required": ["externalMessageId"],
+          "properties": {
+            "channelId": { "type": ["string", "null"] },
+            "externalMessageId": { "type": "string" }
+          }
+        },
+        "emoji": { "type": "string" },
+        "op": { "type": "string", "enum": ["add", "remove"] }
+      }
+    },
+    "StreamAbortParams": {
+      "type": "object",
+      "required": ["streamId", "botId", "actor"],
+      "properties": {
+        "streamId": { "type": "string" },
+        "botId": { "type": "string" },
+        "actor": { "$ref": "#/$defs/Sender" },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "AuthUpdatedParams": {
+      "type": "object",
+      "required": ["event"],
+      "properties": {
+        "event": { "type": "string" },
+        "userOpenId": { "type": ["string", "null"] }
       }
     }
   }

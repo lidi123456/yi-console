@@ -20,13 +20,13 @@ Machine-readable contracts: [`openrpc.json`](openrpc.json) and [`schemas/ycp-v1.
 | **Loopback WebSocket (Standalone)** | Independently launched external connectors connecting to `ws://127.0.0.1:<port>/ycp/v1` (default port `19800`, discovery file `~/.yi-console/connector-gateway.json`) | One JSON-RPC 2.0 object per WebSocket text frame; browser `Origin` headers are rejected |
 | **Managed Stdio (Subprocess)** | Local or repo-maintained extensions (with `manifest.json`) spawned and supervised by `yi-agentd` | Newline-delimited (`\n`) JSON-RPC 2.0 over stdin/stdout; logs go to `stderr` |
 
-In managed mode, `yi-agentd` injects `YCP_TRANSPORT=stdio`, `YCP_TOKEN`, `YCP_CONNECTOR_ID`, `YCP_GATEWAY_URL`, and `YCP_CONFIG_JSON`.
+In managed mode, `yi-agentd` injects `YCP_TRANSPORT=stdio`, `YCP_TOKEN`, `YCP_CONNECTOR_ID`, `YCP_DATA_DIR`, `YCP_GATEWAY_URL`, and `YCP_CONFIG_JSON`.
 
 UI-facing strings in `manifest.json` remain plain strings in their base fields (`name`, `groupName`, `description`, `setup.*`, and `configSchema.properties.*.title/description`) for JSON Schema and backward compatibility; connectors may optionally provide BCP 47 locale overlays via top-level `i18n.<lang>` and per-field `configSchema.properties.*.x-i18n.<lang>` (`title`, `description`, `placeholder`).
 
-### 2.1 Interactive Auth Sessions (`authType: "qrcode" | "interactive"`)
+### 2.1 Interactive Auth Sessions (`authType: "qrcode" | "interactive"` & `setup.secondaryAuth`)
 
-Managed connectors that authenticate via QR codes, OAuth Device Code flows, or multi-step prompts may declare `"qrcode"` or `"interactive"` in `manifest.json`'s `setup.authType` and implement the `--auth` CLI mode. The daemon supervises a single ephemeral subprocess via `connectors.auth` (`start` / `poll` / `submit` / `cancel`): the connector emits newline-delimited JSON events on `stdout` (`qr`, `status`, `input_required`, `confirmed`, `expired`, `cancelled`, `error`) and reads follow-up user inputs from `stdin`. Any `configPatch` emitted in `confirmed` stays strictly inside daemon memory under `authSessionId` (never sent in plaintext to the browser) and is merged atomically on the daemon side when the connector is tested, created, or updated.
+Managed connectors that authenticate via QR codes, OAuth Device Code flows, or multi-step prompts may declare `"qrcode"` or `"interactive"` in `manifest.json`'s `setup.authType` (or `"secondaryAuth": { "mode": "oauth_device", "requiresFields": [...] }` for optional post-setup user OAuth on credential-based connectors) and implement the `--auth` (and optional `--revoke-uat`) CLI modes. The daemon supervises a single ephemeral subprocess via `connectors.auth` (`start` / `poll` / `submit` / `cancel` / `revoke`): the connector emits newline-delimited JSON events on `stdout` (`qr`, `status`, `input_required`, `confirmed`, `expired`, `cancelled`, `error`) and reads follow-up user inputs from `stdin`. Any `configPatch` emitted in `confirmed` stays strictly inside daemon memory under `authSessionId` (never sent in plaintext to the browser) and is merged atomically on the daemon side when the connector is tested, created, or updated. For `secondaryAuth` sessions on an already-saved connector, confirmation immediately applies any owner claim and pushes `notifications/auth/updated` to the live connector without overwriting stored config.
 
 ## 3. Authentication & Multi-Bot Isolation
 
@@ -46,6 +46,8 @@ Declared during `initialize`:
 - `outbox` — consume outbound deliveries (`notifications/outbox/deliver`, `outbox/pull`, `outbox/ack`, `outbox/nack`, `outbox/extend`)
 - `outbox.interactive` — render `action="confirm"` as native interactive cards (otherwise the daemon falls back to plain-text instructions)
 - `outbox.update` — update previously sent messages/cards (`action="update"`)
+- `outbox.stream` — consume transient streaming progress updates (`notifications/outbox/stream`) and support authorized Owner abort requests (`stream/abort`)
+- `outbox.react` — consume transient message reaction toggles (`notifications/outbox/react`, e.g., `Typing` indicator)
 - `interactions` — resolve pending interactions from external apps (`interactions/resolve`)
 - `mcp` — declare standard MCP servers via `initialize.mcpServers` and `notifications/mcp/list_changed` (`http` / `stdio`); YCP never bridges `tools/call`, and `yi-agentd` classifies tool risk from standard MCP `annotations.readOnlyHint` / `destructiveHint`
 - `resources.context` — paginated thread history (`context/read`)
@@ -57,6 +59,7 @@ Declared during `initialize`:
 - Accepts 1..50 events per batch; deduplicates idempotently on `(connectorId, botId, eventId)`.
 - Key fields:
   - `sender.role`: `owner` | `user` | `bot` | `system`.
+  - `thread.channelType`: `dm` | `group` | `topic` | `email` | `ticket` | `webhook` | `system` | `doc` | `meeting`.
   - `thread.isThreadScoped`: `true` for dedicated reply threads/topics (auto-attaches follow-ups to active tasks on that thread); `false` for general DM/group streams (routed through the Bot to prevent cross-topic bleed).
 - Returns per-event results: `accepted`, `duplicate`, `filtered`, `held`, or `rejected`, plus `matchedRuleId`.
 

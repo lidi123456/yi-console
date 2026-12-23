@@ -235,17 +235,20 @@ class McpToolSpec:
     read_only: bool = True
     destructive: bool = False
     input_schema: Dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
+    annotations: Optional[Dict[str, Any]] = None
     handler: Optional[Callable[[Dict[str, Any]], Awaitable[Any]]] = None
 
     def to_mcp_wire(self) -> Dict[str, Any]:
+        merged_annotations: Dict[str, Any] = {}
+        if isinstance(self.annotations, dict):
+            merged_annotations.update(self.annotations)
+        merged_annotations["readOnlyHint"] = self.read_only
+        merged_annotations["destructiveHint"] = self.destructive
         return {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
-            "annotations": {
-                "readOnlyHint": self.read_only,
-                "destructiveHint": self.destructive,
-            },
+            "annotations": merged_annotations,
         }
 
 
@@ -725,6 +728,9 @@ class YcpConnector:
         self._local_mcp: Optional[LocalMcpHttpServer] = None
         self._extra_mcp_servers: List[Dict[str, Any]] = []
         self._outbox_handler: Optional[Callable[[Dict[str, Any]], Awaitable[Optional[str]]]] = None
+        self._stream_handler: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
+        self._react_handler: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
+        self._auth_updated_handler: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
         self._context_handler: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None
         self._media_handler: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None
         self._bindings_handler: Optional[Callable[[List[Dict[str, Any]]], Awaitable[None]]] = None
@@ -752,6 +758,25 @@ class YcpConnector:
         self._outbox_handler = fn
         return fn
 
+    def on_stream(self, fn: Callable[[Dict[str, Any]], Awaitable[None]]):
+        """Handle transient `notifications/outbox/stream` streaming card updates."""
+        self._stream_handler = fn
+        if "outbox.stream" not in self.capabilities:
+            self.capabilities.append("outbox.stream")
+        return fn
+
+    def on_react(self, fn: Callable[[Dict[str, Any]], Awaitable[None]]):
+        """Handle transient `notifications/outbox/react` reaction toggle notifications."""
+        self._react_handler = fn
+        if "outbox.react" not in self.capabilities:
+            self.capabilities.append("outbox.react")
+        return fn
+
+    def on_auth_updated(self, fn: Callable[[Dict[str, Any]], Awaitable[None]]):
+        """Handle `notifications/auth/updated` pushes after secondary OAuth/UAT changes."""
+        self._auth_updated_handler = fn
+        return fn
+
     def on_context(self, fn: Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]):
         self._context_handler = fn
         if "resources.context" not in self.capabilities:
@@ -776,6 +801,7 @@ class YcpConnector:
         read_only: bool = True,
         destructive: bool = False,
         input_schema: Optional[Dict[str, Any]] = None,
+        annotations: Optional[Dict[str, Any]] = None,
     ):
         """Register a standard MCP tool served by this connector's embedded loopback Streamable HTTP MCP server."""
 
@@ -786,6 +812,7 @@ class YcpConnector:
                 read_only=read_only,
                 destructive=destructive,
                 input_schema=input_schema or {"type": "object", "properties": {}},
+                annotations=dict(annotations) if isinstance(annotations, dict) else None,
                 handler=fn,
             )
             if "mcp" not in self.capabilities:
@@ -938,6 +965,27 @@ class YcpConnector:
             params["comment"] = comment
         return await self.call("interactions/resolve", params)
 
+    async def abort_stream(
+        self,
+        *,
+        stream_id: str,
+        bot_id: str,
+        actor_id: str,
+        actor_name: Optional[str] = None,
+        actor_role: str = "owner",
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "streamId": stream_id,
+            "botId": bot_id,
+            "actor": {"id": actor_id, "role": actor_role},
+        }
+        if actor_name:
+            params["actor"]["name"] = actor_name
+        if reason:
+            params["reason"] = reason
+        return await self.call("stream/abort", params)
+
     async def outbox_ack(self, outbox_id: str, lease_token: str, external_message_id: Optional[str] = None) -> Dict[str, Any]:
         params: Dict[str, Any] = {"outboxId": outbox_id, "leaseToken": lease_token}
         if external_message_id:
@@ -1082,6 +1130,15 @@ class YcpConnector:
             # Daemon -> Connector notification
             if method == "notifications/outbox/deliver":
                 self._spawn_task(self._handle_outbox_deliver(params))
+            elif method == "notifications/outbox/stream":
+                if self._stream_handler:
+                    self._spawn_task(self._stream_handler(params))
+            elif method == "notifications/outbox/react":
+                if self._react_handler:
+                    self._spawn_task(self._react_handler(params))
+            elif method == "notifications/auth/updated":
+                if self._auth_updated_handler:
+                    self._spawn_task(self._auth_updated_handler(params))
             elif method == "notifications/bindings/updated":
                 raw_bindings = params.get("bindings")
                 self.bindings = raw_bindings if isinstance(raw_bindings, list) else []

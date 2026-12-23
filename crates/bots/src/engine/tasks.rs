@@ -321,6 +321,7 @@ impl Engine {
         if transitioned {
             self.journal_task_completion(&t.bot_id, tid, "done", &t.title, journal_note);
             self.release_task_desktop(&t).await;
+            self.push_bot_bindings_updated(&t.bot_id);
             Box::pin(self.start_queued(&t.bot_id)).await;
         }
         self.changed();
@@ -778,6 +779,7 @@ impl Engine {
             return Err(e);
         }
 
+        self.push_bot_bindings_updated(&c.id);
         self.changed();
         Ok(TaskState::Working)
     }
@@ -1039,6 +1041,7 @@ impl Engine {
         .await;
         self.journal_task_completion(&t.bot_id, &t.id, "stopped", &t.title, "Stopped");
         self.release_task_desktop(&t).await;
+        self.push_bot_bindings_updated(&t.bot_id);
         self.start_queued(&t.bot_id).await;
         self.changed();
         Ok(())

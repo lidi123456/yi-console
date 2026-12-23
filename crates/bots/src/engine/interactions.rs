@@ -804,6 +804,20 @@ impl Engine {
                     .or_else(|| p["text"].as_str())
                     .unwrap_or("")
                     .to_string();
+                let mut verified_attachments = vec![];
+                if let Some(raw_atts) = p.get("attachments").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                    let snaps: Vec<super::media_guard::ValidatedAttachment> =
+                        serde_json::from_value(raw_atts.clone())
+                            .map_err(|e| anyhow!("Corrupt attachment snapshot in interaction payload: {e}"))?;
+                    let bot = self.store.bot(&inter.bot_id)?;
+                    let (roots, subroots) = self.allowed_media_roots_for_bot(&bot.config, cid, false);
+                    verified_attachments = super::media_guard::reverify_attachments_for_replay(
+                        &snaps,
+                        &self.backend.data_dir(),
+                        &roots,
+                        &subroots,
+                    )?;
+                }
                 let binding_id = self.store.binding(cid, &inter.bot_id).ok().flatten().map(|b| b.id);
                 let row = self
                     .enqueue_outbox(OutboxRow {
@@ -823,7 +837,7 @@ impl Engine {
                             text,
                             format: p["format"].as_str().unwrap_or("plain").into(),
                             interaction: None,
-                            attachments: vec![],
+                            attachments: verified_attachments,
                             meta: json!({}),
                         },
                         ..Default::default()
@@ -853,6 +867,20 @@ impl Engine {
                     .or_else(|| p.get("input"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                if let Some(raw_vf) = p.get("verifiedFiles").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                    let snaps: Vec<super::media_guard::VerifiedLocalFile> =
+                        serde_json::from_value(raw_vf.clone())
+                            .map_err(|e| anyhow!("Corrupt verifiedFiles snapshot in interaction payload: {e}"))?;
+                    let bot = self.store.bot(&inter.bot_id)?;
+                    let (roots, subroots) = self.allowed_media_roots_for_bot(&bot.config, cid, false);
+                    super::media_guard::reverify_mcp_files_for_replay(
+                        &snaps,
+                        &arguments,
+                        &self.backend.data_dir(),
+                        &roots,
+                        &subroots,
+                    )?;
+                }
                 let live = self
                     .ycp
                     .live_of(cid)

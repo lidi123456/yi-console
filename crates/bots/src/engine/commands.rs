@@ -187,29 +187,28 @@ impl Engine {
                     },
                 }))
             }
-            methods::BOTS_CREATE => self.cmd_bots_create(a).await,
+            methods::BOTS_CREATE => Box::pin(self.cmd_bots_create(a)).await,
             methods::BOTS_SAVE => {
                 // Defer normalize/validate into save_bot_tx so persisted SopHistory protects SOP IDs.
                 let c = super::helpers::parse_bot_config(&a["config"])?;
-                let saved = self.save(c, "user").await?;
+                let saved = Box::pin(self.save(c, "user")).await?;
                 let session = self.store.bot(&saved.id).ok().and_then(|r| r.session);
                 Ok(json!({ "config": saved, "session": session }))
             }
             methods::BOTS_SET_ENABLED => {
                 let id = req_str(&a, "id")?;
                 let enabled = a["enabled"].as_bool().ok_or_else(|| AppError::invalid_params("Missing `enabled`"))?;
-                let saved = self
-                    .save_mut_with(id, "user", enabled, |c| {
-                        c.enabled = enabled;
-                        Ok(())
-                    })
-                    .await?;
+                let saved = Box::pin(self.save_mut_with(id, "user", enabled, |c| {
+                    c.enabled = enabled;
+                    Ok(())
+                }))
+                .await?;
                 Ok(json!({ "config": saved }))
             }
             methods::BOTS_DELETE => {
                 let id = req_str(&a, "id")?;
                 let sessions = a["sessions"].as_bool().unwrap_or(true);
-                let kept_worktrees = self.delete_bot(id, sessions).await?;
+                let kept_worktrees = Box::pin(self.delete_bot(id, sessions)).await?;
                 Ok(json!({ "deleted": true, "keptWorktrees": kept_worktrees }))
             }
             methods::BOTS_RESTART => {
@@ -243,7 +242,7 @@ impl Engine {
                     rt.memory_baseline = None;
                     rt.connectors_sha = None;
                 }
-                let fresh = self.ensure_session(id).await?;
+                let fresh = Box::pin(self.ensure_session(id)).await?;
                 Ok(json!({ "session": fresh }))
             }
             methods::BOTS_SEND => {
@@ -254,7 +253,7 @@ impl Engine {
                 let read_sessions = a.get("readSessions").cloned().unwrap_or(Value::Null);
                 let queue = a["queue"].as_bool().unwrap_or(false);
                 let delivery = opt_str(&a, "delivery").map(str::to_string);
-                self.send_owner_message(id, sid, text, images, read_sessions, queue, delivery)
+                Box::pin(self.send_owner_message(id, sid, text, images, read_sessions, queue, delivery))
                     .await?;
                 Ok(json!({ "ok": true }))
             }
@@ -544,10 +543,10 @@ impl Engine {
             }
             methods::BOTS_LOOK_AROUND_NOW => {
                 let id = req_str(&a, "id")?;
-                self.run_look_around(id, true).await
+                Box::pin(self.run_look_around(id, true)).await
             }
-            methods::BOTS_ADOPT_SESSION => self.cmd_bots_adopt_session(a).await,
-            methods::BOTS_RELEASE_SESSION => self.cmd_bots_release_session(a).await,
+            methods::BOTS_ADOPT_SESSION => Box::pin(self.cmd_bots_adopt_session(a)).await,
+            methods::BOTS_RELEASE_SESSION => Box::pin(self.cmd_bots_release_session(a)).await,
 
             // ---------- Tasks ----------
             methods::TASKS_LIST => {
@@ -840,15 +839,32 @@ impl Engine {
                 let manifests = ycp::discover_local_manifests(&self.backend.data_dir(), extra);
                 Ok(json!({ "manifests": manifests }))
             }
-            methods::CONNECTORS_CREATE => self.cmd_connectors_create(a).await,
-            methods::CONNECTORS_UPDATE => self.cmd_connectors_update(a).await,
+            methods::CONNECTORS_CREATE => Box::pin(self.cmd_connectors_create(a)).await,
+            methods::CONNECTORS_UPDATE => Box::pin(self.cmd_connectors_update(a)).await,
             methods::CONNECTORS_DELETE => {
                 let id = req_str(&a, "id")?;
+                // G3: Validate connector id and snapshot trusted row BEFORE deleting DB row & stopping process.
+                validate_connector_id(id)?;
+                let prev_row = self.store.external_connector(id).ok();
                 // Delete DB row BEFORE stopping/kicking so a concurrent reconnect cannot re-register live.
                 let _ = self.store.kv_set("_managed_tokens", id, None);
                 self.store.delete_external_connector(id)?;
                 self.ycp.stop_managed(id);
                 self.ycp.kick(id, "Connector deleted");
+                if let Some(row) = prev_row {
+                    if !row.command.is_empty() {
+                        let _ = Box::pin(self.invoke_connector_revoke_uat(&row, None, 5)).await;
+                    }
+                    let data_dir = self.backend.data_dir();
+                    super::media_guard::remove_dir_safe_under_data_dir(
+                        &data_dir,
+                        &["connector-secrets", "feishu-uat", id],
+                    );
+                    super::media_guard::remove_dir_safe_under_data_dir(
+                        &data_dir,
+                        &["connector-downloads", id],
+                    );
+                }
                 self.changed();
                 Ok(json!({ "deleted": true }))
             }
@@ -1093,9 +1109,9 @@ impl Engine {
                 let allow_stdio = self.connector_allow_stdio_mcp(cid);
                 crate::ycp::mcp_client::call_tool(&srv, allow_stdio, name, input).await
             }
-            methods::CONNECTORS_TEST => self.cmd_connectors_test(a).await,
-            methods::CONNECTORS_AUTH => self.cmd_connectors_auth(a).await,
-            methods::CONNECTORS_INSTALL => self.cmd_connectors_install(a).await,
+            methods::CONNECTORS_TEST => Box::pin(self.cmd_connectors_test(a)).await,
+            methods::CONNECTORS_AUTH => Box::pin(self.cmd_connectors_auth(a)).await,
+            methods::CONNECTORS_INSTALL => Box::pin(self.cmd_connectors_install(a)).await,
             other => Err(AppError::method_not_found(other).into()),
         }
     }
@@ -2396,6 +2412,8 @@ impl Engine {
             self.ycp.start_managed(self.arc(), row.clone(), raw_tok);
         } else if !row.enabled {
             self.ycp.kick(&row.id, "Connector disabled");
+        } else {
+            self.push_bindings_updated(&row.id);
         }
         self.changed();
         let manifests = ycp::discover_local_manifests(&self.backend.data_dir(), None);

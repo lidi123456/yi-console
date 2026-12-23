@@ -256,6 +256,7 @@ fn serve(foreground: bool) -> Result<()> {
         .unwrap_or(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()?;
     rt.block_on(async {
@@ -281,11 +282,19 @@ fn serve(foreground: bool) -> Result<()> {
                     loop {
                         match bus.recv().await {
                             Ok(ob) => {
-                                if matches!(ob.method, yi_proto::methods::EV_SESSION_UPDATED | yi_proto::methods::EV_SESSION_REMOVED) {
+                                if matches!(
+                                    ob.method,
+                                    yi_proto::methods::EV_SESSION_UPDATED
+                                        | yi_proto::methods::EV_SESSION_REMOVED
+                                        | yi_proto::methods::EV_SESSION_EVENT
+                                ) {
                                     obs.observe(ob.method, &ob.params);
                                 }
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                obs.on_bus_lagged();
+                                continue;
+                            }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }

@@ -30,6 +30,70 @@ const BUNDLED_FILES: &[(&str, &str)] = &[
         include_str!("../../../../extensions/connectors/feishu-bot/frame.py"),
     ),
     (
+        "connectors/feishu-bot/ws_client.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/ws_client.py"),
+    ),
+    (
+        "connectors/feishu-bot/client.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/client.py"),
+    ),
+    (
+        "connectors/feishu-bot/scopes.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/scopes.py"),
+    ),
+    (
+        "connectors/feishu-bot/token_store.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/token_store.py"),
+    ),
+    (
+        "connectors/feishu-bot/auth.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/auth.py"),
+    ),
+    (
+        "connectors/feishu-bot/streaming.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/streaming.py"),
+    ),
+    (
+        "connectors/feishu-bot/messaging.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/messaging.py"),
+    ),
+    (
+        "connectors/feishu-bot/media.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/media.py"),
+    ),
+    (
+        "connectors/feishu-bot/tools_common.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/tools_common.py"),
+    ),
+    (
+        "connectors/feishu-bot/tools_im.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/tools_im.py"),
+    ),
+    (
+        "connectors/feishu-bot/tools_docs.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/tools_docs.py"),
+    ),
+    (
+        "connectors/feishu-bot/tools_drive_wiki.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/tools_drive_wiki.py"),
+    ),
+    (
+        "connectors/feishu-bot/tools_bitable.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/tools_bitable.py"),
+    ),
+    (
+        "connectors/feishu-bot/tools_sheets.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/tools_sheets.py"),
+    ),
+    (
+        "connectors/feishu-bot/tools_calendar.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/tools_calendar.py"),
+    ),
+    (
+        "connectors/feishu-bot/tools_task.py",
+        include_str!("../../../../extensions/connectors/feishu-bot/tools_task.py"),
+    ),
+    (
         "connectors/example-echo/manifest.json",
         include_str!("../../../../extensions/connectors/example-echo/manifest.json"),
     ),
@@ -209,6 +273,14 @@ fn is_expected_connector_dir(name: &str) -> bool {
     })
 }
 
+fn is_expected_connector_file(connector_dir_name: &str, file_name: &str) -> bool {
+    let prefix = format!("connectors/{connector_dir_name}/");
+    BUNDLED_FILES.iter().any(|(rel, _)| {
+        rel.strip_prefix(&prefix)
+            .is_some_and(|rest| rest == file_name)
+    })
+}
+
 fn is_valid_bundled_tree(root: &Path, expected_stamp: &str) -> bool {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return false;
@@ -269,6 +341,24 @@ fn is_valid_bundled_tree(root: &Path, expected_stamp: &str) -> bool {
         }
         if !is_expected_connector_dir(&name) {
             return false;
+        }
+        // Check inside each bundled connector directory for stale files left over from older bundles.
+        let sub_dir = entry.path();
+        let Ok(sub_rd) = fs::read_dir(&sub_dir) else {
+            return false;
+        };
+        for sub_ent in sub_rd {
+            let Ok(sub_ent) = sub_ent else {
+                return false;
+            };
+            let sub_fname = sub_ent.file_name();
+            let sub_name = sub_fname.to_string_lossy();
+            if sub_name.starts_with('.') || sub_name == "__pycache__" {
+                continue;
+            }
+            if !is_expected_connector_file(&name, &sub_name) {
+                return false;
+            }
         }
     }
     true
@@ -350,12 +440,59 @@ fn prune_stale_bundled_connectors(connectors_dir: &Path) {
     }
 }
 
+fn prune_stale_bundled_files(connectors_dir: &Path) {
+    let Ok(rd) = fs::read_dir(connectors_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let dir_fname = entry.file_name();
+        let dir_name = dir_fname.to_string_lossy();
+        if dir_name.starts_with('.') || !is_expected_connector_dir(&dir_name) {
+            continue;
+        }
+        let sub_dir = entry.path();
+        let Ok(sub_meta) = fs::symlink_metadata(&sub_dir) else {
+            continue;
+        };
+        if sub_meta.file_type().is_symlink() || !sub_meta.is_dir() {
+            continue;
+        }
+        let Ok(sub_rd) = fs::read_dir(&sub_dir) else {
+            continue;
+        };
+        for sub_ent in sub_rd.flatten() {
+            let fname = sub_ent.file_name();
+            let name = fname.to_string_lossy();
+            if name.starts_with('.') || is_expected_connector_file(&dir_name, &name) {
+                continue;
+            }
+            let p = sub_ent.path();
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                let res = if meta.file_type().is_symlink() {
+                    fs::remove_file(&p).or_else(|_| fs::remove_dir(&p))
+                } else if meta.is_dir() {
+                    fs::remove_dir_all(&p)
+                } else {
+                    fs::remove_file(&p)
+                };
+                if let Err(e) = res {
+                    eprintln!(
+                        "[yi-bots] failed to prune stale bundled file {}: {e}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn materialize_bundled(data_dir: &Path, root: &Path, stamp: &str) -> anyhow::Result<()> {
     ensure_safe_dir(data_dir, Path::new(BUNDLED_DIR_NAME), true)?;
     // Prune stale or mismatched-case connector directories BEFORE writing BUNDLED_FILES so
     // case-insensitive filesystems (Windows/macOS) never delete freshly materialized connectors.
     let connectors_dir = ensure_safe_dir(root, Path::new("connectors"), false)?;
     prune_stale_bundled_connectors(&connectors_dir);
+    prune_stale_bundled_files(&connectors_dir);
 
     for (rel, content) in BUNDLED_FILES {
         let rel_path = Path::new(rel);
@@ -538,6 +675,54 @@ mod tests {
         assert!(
             !outside.join(STAMP_FILE).exists(),
             "must never write through a symlinked bundled-extensions directory"
+        );
+    }
+
+    #[test]
+    fn ensure_bundled_extensions_materializes_all_feishu_modules_and_prunes_stale_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let connectors_dir = ensure_bundled_extensions(tmp.path()).expect("bundled dir materialized");
+        let feishu_dir = connectors_dir.join("feishu-bot");
+        for expected in [
+            "manifest.json",
+            "main.py",
+            "frame.py",
+            "scopes.py",
+            "token_store.py",
+            "client.py",
+            "ws_client.py",
+            "media.py",
+            "auth.py",
+            "streaming.py",
+            "messaging.py",
+            "tools_common.py",
+            "tools_im.py",
+            "tools_docs.py",
+            "tools_drive_wiki.py",
+            "tools_bitable.py",
+            "tools_sheets.py",
+            "tools_calendar.py",
+            "tools_task.py",
+        ] {
+            assert!(
+                feishu_dir.join(expected).is_file(),
+                "bundled feishu-bot missing {expected}"
+            );
+        }
+
+        // Plant a stale .py module and stale stamp, then re-materialize to verify pruning.
+        let stale_py = feishu_dir.join("stale_legacy_module.py");
+        fs::write(&stale_py, "# stale file\n").unwrap();
+        fs::write(bundled_root(tmp.path()).join(STAMP_FILE), "outdated-stamp").unwrap();
+
+        let connectors_dir2 = ensure_bundled_extensions(tmp.path()).expect("re-materialized");
+        assert!(
+            !connectors_dir2.join("feishu-bot").join("stale_legacy_module.py").exists(),
+            "prune_stale_bundled_files must remove stale .py modules inside bundled connectors"
+        );
+        assert!(
+            is_valid_bundled_tree(&bundled_root(tmp.path()), bundle_stamp()),
+            "bundled tree must remain valid after pruning stale files"
         );
     }
 }

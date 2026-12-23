@@ -20,13 +20,13 @@ Yi Connector Protocol（YCP）是 Yi Console 守护进程（`yi-agentd`）与外
 | **本机 WebSocket（独立进程）** | 用户自行启动的任意语言外部连接器，连接到 `ws://127.0.0.1:<port>/ycp/v1`（默认端口 `19800`，发现文件 `~/.yi-console/connector-gateway.json`） | 每个 Text Frame 为一个 JSON-RPC 2.0 对象；网关强制拒绝带浏览器 `Origin` 头的握手 |
 | **托管 Stdio（子进程）** | 在桌面端配置的本地/仓库扩展连接器（带 `manifest.json`），由 `yi-agentd` 自动拉起并监督生命周期 | 每行（`\n` 分隔）为一个 JSON-RPC 2.0 对象；日志输出到 `stderr` |
 
-托管模式下 `yi-agentd` 自动注入环境变量：`YCP_TRANSPORT=stdio`、`YCP_TOKEN`、`YCP_CONNECTOR_ID`、`YCP_GATEWAY_URL`、`YCP_CONFIG_JSON`。
+托管模式下 `yi-agentd` 自动注入环境变量：`YCP_TRANSPORT=stdio`、`YCP_TOKEN`、`YCP_CONNECTOR_ID`、`YCP_DATA_DIR`、`YCP_GATEWAY_URL`、`YCP_CONFIG_JSON`。
 
 `manifest.json` 中面向界面的基础文本字段（`name`、`groupName`、`description`、`setup.*` 及 `configSchema.properties.*.title/description`）保持纯字符串以兼容 JSON Schema 与旧版客户端；连接器可通过顶层 `i18n.<lang>` 与字段级 `configSchema.properties.*.x-i18n.<lang>`（`title`、`description`、`placeholder`）提供按 BCP 47 语言标签索引的多语言文案。
 
-### 2.1 交互式认证会话（`authType: "qrcode" | "interactive"`）
+### 2.1 交互式认证会话（`authType: "qrcode" | "interactive"` 与 `setup.secondaryAuth`）
 
-对于支持扫码登录、Device Code 或多步交互鉴权的托管连接器，可在 `manifest.json` 的 `setup.authType` 中声明 `"qrcode"` 或 `"interactive"`，并实现 `--auth` 命令行模式。守护进程通过 `connectors.auth`（`start` / `poll` / `submit` / `cancel`）托管单个短生命周期子进程：连接器向 `stdout` 逐行输出标准 JSON-Lines 事件（`qr`、`status`、`input_required`、`confirmed`、`expired`、`cancelled`、`error`），并从 `stdin` 读取用户提交的多步输入。认证成功后返回的 `configPatch` 仅保存在守护进程内存态 `authSessionId` 中（不下发明文给浏览器），在创建或更新连接器时由守护进程服务端原子合并。
+对于支持扫码登录、Device Code 或多步交互鉴权的托管连接器，可在 `manifest.json` 的 `setup.authType` 中声明 `"qrcode"` 或 `"interactive"`（或对凭据型连接器声明可选 `"secondaryAuth": { "mode": "oauth_device", "requiresFields": [...] }` 用于保存后的二级用户身份授权），并实现 `--auth`（及可选 `--revoke-uat`）命令行模式。守护进程通过 `connectors.auth`（`start` / `poll` / `submit` / `cancel` / `revoke`）托管单个短生命周期子进程：连接器向 `stdout` 逐行输出标准 JSON-Lines 事件（`qr`、`status`、`input_required`、`confirmed`、`expired`、`cancelled`、`error`），并从 `stdin` 读取用户提交的多步输入。认证成功后返回的 `configPatch` 仅保存在守护进程内存态 `authSessionId` 中（不下发明文给浏览器），在创建或更新连接器时由守护进程服务端原子合并；对于已保存连接器的 `secondaryAuth` 会话，确认后立即完成 Owner 归属补齐并向在线连接器推送 `notifications/auth/updated` 热刷新，不覆写已有配置。
 
 ## 3. 鉴权与多 Bot 识别
 
@@ -46,6 +46,8 @@ Yi Connector Protocol（YCP）是 Yi Console 守护进程（`yi-agentd`）与外
 - `outbox`：消费出站消息（`notifications/outbox/deliver`、`outbox/pull`、`outbox/ack`、`outbox/nack`、`outbox/extend`）
 - `outbox.interactive`：支持把 `action="confirm"` 渲染为平台原生交互卡片（未声明时守护进程自动降级为带操作指引的文本通知）
 - `outbox.update`：支持 `action="update"` 更新已发消息/卡片状态
+- `outbox.stream`：支持接收瞬态流式进展推送（`notifications/outbox/stream`）及授权 Owner 发起的流中止请求（`stream/abort`）
+- `outbox.react`：支持接收瞬态消息表情开关通知（`notifications/outbox/react`，如处理中 `Typing` 表情）
 - `interactions`：支持将外部渠道的人工确认回传给守护进程（`interactions/resolve`）
 - `mcp`：通过 `initialize.mcpServers`（及运行期 `notifications/mcp/list_changed`）声明本机标准 MCP Server（`http` / `stdio`）；YCP 本身不桥接 `tools/call`，工具发现与调用直接走标准 MCP JSON-RPC，风险分级优先读取 MCP 标准 `annotations.readOnlyHint` / `destructiveHint`
 - `resources.context`：按需分页读取会话历史（`context/read`）
@@ -57,6 +59,7 @@ Yi Connector Protocol（YCP）是 Yi Console 守护进程（`yi-agentd`）与外
 - 单次支持 1~50 条事件，按 `(connectorId, botId, eventId)` 幂等去重。
 - 关键语义字段：
   - `sender.role`：`owner`（Bot 主人本人）/ `user`（普通人）/ `bot`（告警/外部机器人）/ `system`。
+  - `thread.channelType`：`dm` | `group` | `topic` | `email` | `ticket` | `webhook` | `system` | `doc` | `meeting`。
   - `thread.isThreadScoped`：`true` 表示独立话题/回复串（后续消息自动跟进正在处理该话题的 Task）；`false` 表示普通私聊或大群流（由 Bot 判断归属，避免多任务串线）。
 - 守护进程同步执行 L1 确定性规则引擎，逐条返回 `accepted` / `duplicate` / `filtered` / `held` / `rejected` 及 `matchedRuleId`。
 

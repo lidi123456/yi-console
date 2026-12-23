@@ -51,6 +51,25 @@ fn opt_str<'a>(a: &'a Value, key: &str) -> Option<&'a str> {
     a[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn truncate_ascii_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes <= 3 {
+        return String::new();
+    }
+    let limit = max_bytes - 3;
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > limit {
+            break;
+        }
+        end = next;
+    }
+    format!("{}...", s[..end].trim_end())
+}
+
 impl Engine {
     /// Entry point invoked by `yi-agentd`'s `bot_mcp` stdio proxy when a Bot or Task session calls an MCP tool.
     pub async fn mcp_call(&self, session_id: &str, server: &str, tool: &str, args: Value) -> Result<Value> {
@@ -649,7 +668,7 @@ impl Engine {
 
         let sop_ref = opt_str(&a, "sop").and_then(|q| c.find_sop(q)).filter(|s| s.enabled);
         let cwd = if mode == "scratch" {
-            scratch_dir(&c.id, &task_id)
+            scratch_dir(&self.backend.data_dir(), &c.id, &task_id)
         } else {
             workspace.clone()
         };
@@ -1075,6 +1094,7 @@ impl Engine {
         }
         self.journal_task_completion(&c.id, tid, result, &t.title, summary);
         self.release_task_desktop(&t).await;
+        self.push_bot_bindings_updated(&c.id);
         self.start_queued(&c.id).await;
         self.changed();
         Ok(json!({ "closed": true, "taskId": tid, "state": next_state }))
@@ -1130,7 +1150,7 @@ impl Engine {
             }
         }
         let mut count = 0;
-        for id in ids {
+        for id in &ids {
             if let Ok(mut ev) = self.store.event(id) {
                 if ev.bot_id == c.id {
                     ev.disposition = EventDisposition::Ignored;
@@ -1140,8 +1160,55 @@ impl Engine {
                 }
             }
         }
+        self.finalize_stream_if_event_matches(&c.id, &ids, "Ignored");
         self.changed();
         Ok(json!({ "ignored": count }))
+    }
+
+    fn parse_and_validate_attachments(
+        &self,
+        c: &BotConfig,
+        connector_id: &str,
+        a: &Value,
+        restrict_to_turn_workspaces: bool,
+    ) -> Result<Vec<super::media_guard::ValidatedAttachment>> {
+        let Some(raw_arr) = a.get("attachments").and_then(Value::as_array) else {
+            return Ok(vec![]);
+        };
+        if raw_arr.is_empty() {
+            return Ok(vec![]);
+        }
+        if raw_arr.len() > super::media_guard::MAX_ATTACHMENTS_PER_MESSAGE {
+            bail!(
+                "At most {} attachments are allowed per message.",
+                super::media_guard::MAX_ATTACHMENTS_PER_MESSAGE
+            );
+        }
+        let (allowed_roots, allowed_subroots) =
+            self.allowed_media_roots_for_bot(c, connector_id, restrict_to_turn_workspaces);
+        let data_dir = self.backend.data_dir();
+        let mut out = Vec::with_capacity(raw_arr.len());
+        for item in raw_arr {
+            let path = item["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Each attachment requires a non-empty `path`"))?;
+            let name = item["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let kind = item["kind"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let validated = super::media_guard::validate_local_file(
+                path,
+                &data_dir,
+                &allowed_roots,
+                &allowed_subroots,
+                kind,
+                name,
+                super::media_guard::DEFAULT_MAX_IMAGE_BYTES,
+                super::media_guard::DEFAULT_MAX_FILE_BYTES,
+            )?;
+            out.push(validated);
+        }
+        Ok(out)
     }
 
     async fn bot_reply(&self, c: &BotConfig, a: &Value) -> Result<Value> {
@@ -1161,6 +1228,9 @@ impl Engine {
         }
 
         let is_owner_reply = Self::is_owner_dm(c, &ev);
+        let validated_atts =
+            self.parse_and_validate_attachments(c, &ev.connector_id, a, self.engine_turn(&c.id))?;
+        let has_atts = !validated_atts.is_empty();
 
         if c.dry_run && self.engine_turn(&c.id) {
             let mut updated = ev.clone();
@@ -1170,7 +1240,12 @@ impl Engine {
             self.changed();
             return Ok(json!({
                 "dryRun": true,
-                "wouldReply": { "connectorId": ev.connector_id, "threadId": ev.thread, "text": text }
+                "wouldReply": {
+                    "connectorId": ev.connector_id,
+                    "threadId": ev.thread,
+                    "text": text,
+                    "attachments": validated_atts,
+                }
             }));
         }
 
@@ -1179,7 +1254,14 @@ impl Engine {
         } else {
             ("replyExternal", c.policy.reply_external)
         };
-        match self.effective_policy(&c.id, base, true) {
+        let force_att_confirm =
+            has_atts && self.engine_turn(&c.id) && self.turn_trust(&c.id) == TurnTrust::External && !is_owner_reply;
+        let eff = match self.effective_policy(&c.id, base, !force_att_confirm) {
+            PolicyDecision::Deny => PolicyDecision::Deny,
+            _ if force_att_confirm => PolicyDecision::Confirm,
+            other => other,
+        };
+        match eff {
             PolicyDecision::Auto => {}
             PolicyDecision::Deny => {
                 bail!("ActionPolicy denies `{slot}` in external turns.");
@@ -1190,6 +1272,14 @@ impl Engine {
                 } else {
                     ev.channel_name.clone()
                 };
+                let mut details = text.to_string();
+                if has_atts {
+                    details.push_str("\n\nAttachments:\n");
+                    for att in &validated_atts {
+                        details.push_str(&att.summary_line());
+                        details.push('\n');
+                    }
+                }
                 let inter = self
                     .create_interaction(
                         c,
@@ -1198,7 +1288,7 @@ impl Engine {
                             event_id: Some(ev.id.clone()),
                             title: format!("Reply on {} ({target_label})", self.connector_label(&ev.connector_id)),
                             summary: truncate(text, 300),
-                            details: Some(text.to_string()),
+                            details: Some(details),
                             payload: json!({
                                 "connectorId": ev.connector_id,
                                 "threadId": ev.thread,
@@ -1206,10 +1296,11 @@ impl Engine {
                                 "replyToId": ev.event_key,
                                 "text": text,
                                 "format": format,
+                                "attachments": validated_atts,
                                 "policySlot": slot,
                             }),
                             allow_edit: true,
-                            allow_always: true,
+                            allow_always: !force_att_confirm,
                             ..Default::default()
                         },
                     )
@@ -1222,6 +1313,27 @@ impl Engine {
             }
         }
 
+        let stream_meta = self
+            .consume_stream_for_reply(&c.id, &ev.id)
+            .unwrap_or_else(|| json!({}));
+        let wire_atts: Vec<crate::ycp::protocol::Attachment> = validated_atts
+            .iter()
+            .map(super::media_guard::ValidatedAttachment::into_wire_attachment)
+            .collect();
+        if has_atts {
+            for att in &validated_atts {
+                eprintln!(
+                    "[bot media] reply bot={} conn={} target={} file={} bytes={} sha256={} trust={:?}",
+                    c.id,
+                    ev.connector_id,
+                    ev.thread,
+                    att.name,
+                    att.size_bytes,
+                    &att.sha256[..8.min(att.sha256.len())],
+                    self.turn_trust(&c.id),
+                );
+            }
+        }
         let row = self
             .enqueue_outbox(OutboxRow {
                 id: short_id("ob"),
@@ -1240,8 +1352,8 @@ impl Engine {
                     text: text.to_string(),
                     format: format.to_string(),
                     interaction: None,
-                    attachments: vec![],
-                    meta: json!({}),
+                    attachments: wire_atts,
+                    meta: stream_meta,
                 },
                 ..Default::default()
             })
@@ -1275,17 +1387,50 @@ impl Engine {
             bail!("Binding for `{cid}` does not grant `outbox:write` scope.");
         }
 
+        let validated_atts =
+            self.parse_and_validate_attachments(c, cid, a, self.engine_turn(&c.id))?;
+        let has_atts = !validated_atts.is_empty();
+
         if c.dry_run && self.engine_turn(&c.id) {
             return Ok(json!({
                 "dryRun": true,
-                "wouldSend": { "connectorId": cid, "channelId": channel_id, "threadId": thread_id, "text": text }
+                "wouldSend": {
+                    "connectorId": cid,
+                    "channelId": channel_id,
+                    "threadId": thread_id,
+                    "text": text,
+                    "attachments": validated_atts,
+                }
             }));
         }
 
-        match self.effective_policy(&c.id, c.policy.send_external, true) {
+        let has_target = channel_id.is_some() || thread_id.is_some();
+        let is_owner_target = has_target
+            && channel_id
+                .as_deref()
+                .map_or(true, |ch| c.is_owner_sender(cid, ch))
+            && thread_id
+                .as_deref()
+                .map_or(true, |th| c.is_owner_sender(cid, th));
+        let force_att_confirm =
+            has_atts && self.engine_turn(&c.id) && self.turn_trust(&c.id) == TurnTrust::External && !is_owner_target;
+        let eff = match self.effective_policy(&c.id, c.policy.send_external, !force_att_confirm) {
+            PolicyDecision::Deny => PolicyDecision::Deny,
+            _ if force_att_confirm => PolicyDecision::Confirm,
+            other => other,
+        };
+        match eff {
             PolicyDecision::Auto => {}
             PolicyDecision::Deny => bail!("ActionPolicy denies `sendExternal` in external turns."),
             PolicyDecision::Confirm => {
+                let mut details = text.to_string();
+                if has_atts {
+                    details.push_str("\n\nAttachments:\n");
+                    for att in &validated_atts {
+                        details.push_str(&att.summary_line());
+                        details.push('\n');
+                    }
+                }
                 let inter = self
                     .create_interaction(
                         c,
@@ -1294,17 +1439,18 @@ impl Engine {
                             event_id: self.single_turn_event_id(&c.id),
                             title: format!("Send message via {}", self.connector_label(cid)),
                             summary: truncate(text, 300),
-                            details: Some(text.to_string()),
+                            details: Some(details),
                             payload: json!({
                                 "connectorId": cid,
                                 "channelId": channel_id,
                                 "threadId": thread_id,
                                 "text": text,
                                 "format": format,
+                                "attachments": validated_atts,
                                 "policySlot": "sendExternal",
                             }),
                             allow_edit: true,
-                            allow_always: true,
+                            allow_always: !force_att_confirm,
                             ..Default::default()
                         },
                     )
@@ -1317,6 +1463,24 @@ impl Engine {
             }
         }
 
+        let wire_atts: Vec<crate::ycp::protocol::Attachment> = validated_atts
+            .iter()
+            .map(super::media_guard::ValidatedAttachment::into_wire_attachment)
+            .collect();
+        if has_atts {
+            for att in &validated_atts {
+                eprintln!(
+                    "[bot media] send bot={} conn={} target={:?} file={} bytes={} sha256={} trust={:?}",
+                    c.id,
+                    cid,
+                    channel_id.as_deref().or(thread_id.as_deref()),
+                    att.name,
+                    att.size_bytes,
+                    &att.sha256[..8.min(att.sha256.len())],
+                    self.turn_trust(&c.id),
+                );
+            }
+        }
         let row = self
             .enqueue_outbox(OutboxRow {
                 id: short_id("ob"),
@@ -1335,7 +1499,7 @@ impl Engine {
                     text: text.to_string(),
                     format: format.to_string(),
                     interaction: None,
-                    attachments: vec![],
+                    attachments: wire_atts,
                     meta: json!({}),
                 },
                 ..Default::default()
@@ -1744,6 +1908,7 @@ impl Engine {
             "mcp_guide" => {
                 let server_q = opt_str(&args, "server");
                 let tool_q = opt_str(&args, "tool");
+                let query_q = opt_str(&args, "query");
                 let Some(sq) = server_q else {
                     let servers: Vec<Value> = self
                         .exposed_mcp_servers(&c.id, is_task)?
@@ -1776,7 +1941,7 @@ impl Engine {
                     let unavailable = self.unavailable_mcp_connectors(&c.id, is_task)?;
                     let mut resp = json!({
                         "servers": servers,
-                        "usage": "Progressive disclosure: call mcp_guide(server) for a compact tool directory, mcp_guide(server, tool) for full inputSchema, and mcp_call(server, tool, arguments) to invoke.",
+                        "usage": "Progressive disclosure: call mcp_guide(server, query?) for a compact tool directory, mcp_guide(server, tool) for full inputSchema, and mcp_call(server, tool, arguments) to invoke.",
                     });
                     if !unavailable.is_empty() {
                         resp["unavailableConnectors"] = json!(unavailable);
@@ -1822,6 +1987,67 @@ impl Engine {
                     }));
                 }
 
+                if let Some(q) = query_q {
+                    let needle = q.to_ascii_lowercase();
+                    let filtered: Vec<Value> = tools_list
+                        .into_iter()
+                        .filter(|t| {
+                            t.name.to_ascii_lowercase().contains(&needle)
+                                || t.description.to_ascii_lowercase().contains(&needle)
+                        })
+                        .map(|t| {
+                            json!({
+                                "name": t.name,
+                                "description": truncate(&t.description, 160),
+                                "risk": t.risk,
+                            })
+                        })
+                        .collect();
+                    return Ok(json!({
+                        "server": srv.name,
+                        "connectorId": cid,
+                        "query": q,
+                        "matched": filtered.len(),
+                        "tools": filtered,
+                        "note": "Call mcp_guide(server, tool) to inspect a tool's full inputSchema before calling mcp_call.",
+                    }));
+                }
+
+                // For large MCP servers (>25 tools), return an ultra-compact plain-text directory
+                // guaranteed strictly < 3584 bytes (avoiding pretty-JSON whitespace bloat).
+                if tools_list.len() > 25 {
+                    let header = format!(
+                        "MCP server `{}` ({} tools). Filter via mcp_guide(server=\"{}\", query=\"<im|doc|wiki|drive|bitable|sheet|calendar|task|user|oauth>\") or inspect via mcp_guide(server=\"{}\", tool=\"<name>\"):\n",
+                        srv.name,
+                        tools_list.len(),
+                        srv.name,
+                        srv.name,
+                    );
+                    let mut fixed_bytes = header.len();
+                    for t in &tools_list {
+                        // "- {name} [{risk}]: \n"
+                        fixed_bytes += 2 + t.name.len() + 2 + t.risk.len() + 3 + 1;
+                    }
+                    let budget_total = 3500usize;
+                    let per_desc_max = if fixed_bytes >= budget_total {
+                        0usize
+                    } else {
+                        ((budget_total - fixed_bytes) / tools_list.len()).min(45)
+                    };
+                    let mut out = String::with_capacity(budget_total.min(3580));
+                    out.push_str(&header);
+                    for t in &tools_list {
+                        let first_line = t.description.lines().next().unwrap_or("").trim();
+                        if per_desc_max >= 6 && !first_line.is_empty() {
+                            let short = truncate_ascii_bytes(first_line, per_desc_max);
+                            out.push_str(&format!("- {} [{}]: {}\n", t.name, t.risk, short));
+                        } else {
+                            out.push_str(&format!("- {} [{}]\n", t.name, t.risk));
+                        }
+                    }
+                    return Ok(Value::String(out));
+                }
+
                 // Compact directory (names + 1-line descriptions + risk, omitting bulky inputSchemas)
                 let compact: Vec<Value> = tools_list
                     .into_iter()
@@ -1844,7 +2070,7 @@ impl Engine {
             "mcp_call" => {
                 let sq = str_arg(&args, "server")?;
                 let tool_name = str_arg(&args, "tool")?;
-                let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let mut arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 let (cid, allow_stdio, srv) = self.resolve_exposed_mcp_server(&c.id, is_task, sq)?;
 
                 let tools_list = mcp_client::list_tools(&srv, allow_stdio).await?;
@@ -1859,13 +2085,64 @@ impl Engine {
                     })?;
                 let risk = tool_info.risk.as_str();
 
-                if !is_task && self.is_look_around_turn(&c.id) && risk != "read" {
+                // Block sandbox disk downloads/exports in Look Around or dryRun mode (even for risk=read tools).
+                let is_look_around = !is_task && self.is_look_around_turn(&c.id);
+                let is_dry_run_turn = c.dry_run && (is_task || self.engine_turn(&c.id));
+                if super::media_guard::is_sandbox_download_tool(&tool_info.annotations, &arguments)
+                    && (is_look_around || is_dry_run_turn)
+                {
+                    return Ok(json!({
+                        "skipped": true,
+                        "reason": "File download/export to disk is disabled in Look Around / dryRun mode",
+                    }));
+                }
+
+                if is_look_around && risk != "read" {
                     bail!(
                         "Look Around runs in hard read-only mode; mutating MCP tool `{tool_name}` (risk={risk}) is forbidden."
                     );
                 }
 
-                if c.dry_run && (is_task || self.engine_turn(&c.id)) && risk != "read" {
+                // Validate any local file upload arguments through the unified 6-layer media guard
+                // BEFORE policy evaluation or MCP execution, and canonicalize the stored argument (G5).
+                let file_param_keys =
+                    super::media_guard::detect_local_file_params(&tool_info.annotations, risk, &arguments);
+                let mut verified_files: Vec<super::media_guard::VerifiedLocalFile> = Vec::new();
+                if !file_param_keys.is_empty() {
+                    let (allowed_roots, allowed_subroots) =
+                        self.allowed_media_roots_for_bot(c, &cid, !is_task && self.engine_turn(&c.id));
+                    let data_dir = self.backend.data_dir();
+                    for param_key in file_param_keys {
+                        let raw_path = arguments
+                            .get(&param_key)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let validated = super::media_guard::validate_local_file(
+                            &raw_path,
+                            &data_dir,
+                            &allowed_roots,
+                            &allowed_subroots,
+                            None,
+                            None,
+                            super::media_guard::DEFAULT_MAX_FILE_BYTES,
+                            super::media_guard::DEFAULT_MAX_FILE_BYTES,
+                        )?;
+                        if let Some(obj) = arguments.as_object_mut() {
+                            obj.insert(param_key.clone(), json!(validated.canonical_path));
+                        }
+                        verified_files.push(super::media_guard::VerifiedLocalFile {
+                            param_key,
+                            canonical_path: validated.canonical_path,
+                            display_path: validated.display_path,
+                            name: validated.name,
+                            size_bytes: validated.size_bytes,
+                            sha256: validated.sha256,
+                        });
+                    }
+                }
+
+                if is_dry_run_turn && risk != "read" {
                     return Ok(json!({
                         "dryRun": true,
                         "wouldCall": {
@@ -1880,10 +2157,23 @@ impl Engine {
 
                 let (slot, base, allow_rule_override) = c.policy.resolve_tool(&srv.name, tool_name, risk);
                 let tool_override_slot = format!("tool:{}:{tool_name}", srv.name);
-                let eff = if is_task {
+                // Fail closed: uploading any local file in an untrusted external turn ALWAYS forces
+                // owner confirmation (with allow_always disabled), never trusting arbitrary
+                // destination fields (open_id / receive_id / receiveId) in external-turn arguments.
+                let force_file_confirm = !verified_files.is_empty()
+                    && !is_task
+                    && self.engine_turn(&c.id)
+                    && self.turn_trust(&c.id) == TurnTrust::External;
+
+                let base_eff = if is_task {
                     base
                 } else {
-                    self.effective_policy(&c.id, base, allow_rule_override)
+                    self.effective_policy(&c.id, base, allow_rule_override && !force_file_confirm)
+                };
+                let eff = match base_eff {
+                    PolicyDecision::Deny => PolicyDecision::Deny,
+                    _ if force_file_confirm => PolicyDecision::Confirm,
+                    other => other,
                 };
                 match eff {
                     PolicyDecision::Auto => {}
@@ -1894,6 +2184,29 @@ impl Engine {
                         let summary = opt_str(&args, "summary")
                             .map(|s| truncate(s, 300))
                             .unwrap_or_else(|| format!("Call MCP tool `{}.{tool_name}` on {}", srv.name, self.connector_label(&cid)));
+                        let mut details = truncate(
+                            &serde_json::to_string_pretty(&arguments).unwrap_or_default(),
+                            1500,
+                        );
+                        if !verified_files.is_empty() {
+                            details.push_str("\n\nVerified local files:\n");
+                            for vf in &verified_files {
+                                details.push_str(&vf.summary_line());
+                                details.push('\n');
+                            }
+                        }
+                        let mut payload = json!({
+                            "connectorId": cid,
+                            "server": srv.name,
+                            "tool": tool_name,
+                            "risk": risk,
+                            "arguments": arguments,
+                            "policySlot": tool_override_slot,
+                            "taskId": task_id,
+                        });
+                        if !verified_files.is_empty() {
+                            payload["verifiedFiles"] = json!(verified_files);
+                        }
                         let inter = self
                             .create_interaction(
                                 c,
@@ -1903,20 +2216,9 @@ impl Engine {
                                     task_id: task_id.map(str::to_string),
                                     title: format!("Run MCP tool: {}.{} ({risk})", srv.name, tool_name),
                                     summary,
-                                    details: Some(truncate(
-                                        &serde_json::to_string_pretty(&arguments).unwrap_or_default(),
-                                        1500,
-                                    )),
-                                    payload: json!({
-                                        "connectorId": cid,
-                                        "server": srv.name,
-                                        "tool": tool_name,
-                                        "risk": risk,
-                                        "arguments": arguments,
-                                        "policySlot": tool_override_slot,
-                                        "taskId": task_id,
-                                    }),
-                                    allow_always: risk != "destructive",
+                                    details: Some(details),
+                                    payload,
+                                    allow_always: risk != "destructive" && !force_file_confirm,
                                     ..Default::default()
                                 },
                             )
@@ -1929,6 +2231,18 @@ impl Engine {
                     }
                 }
 
+                for vf in &verified_files {
+                    eprintln!(
+                        "[bot media] mcp_call bot={} conn={} tool={} file={} bytes={} sha256={} trust={:?}",
+                        c.id,
+                        cid,
+                        tool_name,
+                        vf.name,
+                        vf.size_bytes,
+                        &vf.sha256[..8.min(vf.sha256.len())],
+                        self.turn_trust(&c.id),
+                    );
+                }
                 let res = mcp_client::call_tool(&srv, allow_stdio, tool_name, arguments).await?;
                 Ok(res)
             }

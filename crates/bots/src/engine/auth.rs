@@ -99,6 +99,9 @@ struct AuthSessionState {
     retryable: Option<bool>,
     config_patch: Option<serde_json::Map<String, Value>>,
     owner_hint: Option<OwnerHint>,
+    secondary_auth: bool,
+    secondary_applied: bool,
+    claim_owner: bool,
     created_at: i64,
     expires_at: i64,
     updated_at: i64,
@@ -137,6 +140,7 @@ impl AuthSessionState {
             "retryable": self.retryable,
             "providedKeys": provided_keys,
             "ownerHint": owner_hint,
+            "secondaryAuth": self.secondary_auth,
             "expiresAt": self.expires_at,
             "updatedAt": self.updated_at,
         })
@@ -288,6 +292,12 @@ impl AuthSessionManager {
             .get(session_id)
             .ok_or_else(|| AppError::not_found(format!("Auth session `{session_id}` not found or expired")))?;
         let st = entry.state.lock().unwrap();
+        if st.secondary_auth {
+            return Err(AppError::invalid_params(format!(
+                "Secondary auth session `{session_id}` is applied immediately and must not be passed to connectors.create/update"
+            ))
+            .into());
+        }
         if st.status != "confirmed" {
             return Err(AppError::invalid_params(format!(
                 "Auth session `{session_id}` is not confirmed yet (status: {})",
@@ -553,13 +563,142 @@ impl Engine {
                     .ok_or_else(|| AppError::invalid_params("Missing required parameter `authSessionId`"))?;
                 Ok(self.auth_sessions.cancel(sid))
             }
+            "revoke" => self.cmd_connectors_auth_revoke(a).await,
             other => Err(AppError::invalid_params(format!("Unsupported connectors.auth action `{other}`")).into()),
         }
+    }
+
+    pub(super) async fn invoke_connector_revoke_uat(
+        &self,
+        row: &crate::store::ExternalConnectorRow,
+        user_open_id: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<bool> {
+        let Some((first, rest)) = row.command.split_first() else {
+            return Ok(false);
+        };
+        let (prog, extra) = ycp::resolve_managed_program(first);
+        let mut cmd = tokio::process::Command::new(&prog);
+        if let Some(arg) = extra {
+            cmd.arg(arg);
+        }
+        cmd.args(rest)
+            .arg("--revoke-uat")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONUNBUFFERED", "1")
+            .env("YCP_CONNECTOR_ID", &row.id)
+            .env("YCP_DATA_DIR", self.backend.data_dir())
+            .env("YCP_CONFIG_JSON", row.config.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(uid) = user_open_id.filter(|s| !s.trim().is_empty()) {
+            cmd.env("YCP_REVOKE_USER_OPEN_ID", uid.trim());
+        }
+        if !row.cwd.trim().is_empty() {
+            cmd.current_dir(&row.cwd);
+        }
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+        let child = cmd.spawn()?;
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Revoke UAT subprocess timed out"))??;
+        Ok(output.status.success())
+    }
+
+    async fn cmd_connectors_auth_revoke(&self, a: Value) -> Result<Value> {
+        let cid = a["id"]
+            .as_str()
+            .or_else(|| a["connectorId"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::invalid_params("Missing required parameter `id`"))?;
+        let user_open_id = a["userOpenId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let row = self
+            .store
+            .external_connector(cid)
+            .map_err(|_| AppError::not_found(format!("Connector `{cid}` not found")))?;
+
+        let mut revoked_online = false;
+        let mut online_err: Option<String> = None;
+        if let Some(live) = self.ycp.live_of(cid) {
+            let allow_stdio = self.connector_allow_stdio_mcp(cid);
+            for srv in live.mcp_servers_snapshot() {
+                if let Ok(tools) = crate::ycp::mcp_client::list_tools(&srv, allow_stdio).await {
+                    if let Some(revoke_tool) = tools.iter().find(|t| t.name == "feishu_oauth_revoke") {
+                        let args = match user_open_id {
+                            Some(uid) => json!({ "user_open_id": uid }),
+                            None => json!({}),
+                        };
+                        match crate::ycp::mcp_client::call_tool(&srv, allow_stdio, &revoke_tool.name, args).await {
+                            Ok(val) if val.get("isError").and_then(Value::as_bool) != Some(true) => {
+                                revoked_online = true;
+                                break;
+                            }
+                            Ok(val) => {
+                                let detail = val["content"]
+                                    .as_array()
+                                    .and_then(|arr| arr.first())
+                                    .and_then(|item| item["text"].as_str())
+                                    .unwrap_or("MCP tool returned isError=true");
+                                online_err = Some(detail.to_string());
+                            }
+                            Err(e) => {
+                                online_err = Some(format!("{e:#}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !revoked_online {
+            match self.invoke_connector_revoke_uat(&row, user_open_id, 10).await {
+                Ok(true) => {
+                    if let Some(live) = self.ycp.live_of(cid) {
+                        let _ = live.notify(
+                            "notifications/auth/updated",
+                            json!({ "event": "uat_revoked", "userOpenId": user_open_id }),
+                        );
+                    }
+                }
+                Ok(false) => {
+                    let suffix = online_err
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
+                    anyhow::bail!(
+                        "Failed to revoke user authorization for connector `{cid}`{suffix}"
+                    );
+                }
+                Err(e) => {
+                    let suffix = online_err
+                        .map(|oe| format!("; online attempt: {oe}"))
+                        .unwrap_or_default();
+                    anyhow::bail!(
+                        "Failed to revoke user authorization for connector `{cid}`: {e:#}{suffix}"
+                    );
+                }
+            }
+        }
+        self.changed();
+        Ok(json!({ "ok": true, "revoked": true }))
     }
 
     async fn cmd_connectors_auth_start(&self, a: Value) -> Result<Value> {
         self.auth_sessions.prune_expired();
 
+        let secondary_auth = a["secondaryAuth"].as_bool().unwrap_or(false);
+        let claim_owner = a["claimOwnerFromAuth"].as_bool().unwrap_or(true);
         let raw_config = a.get("config").cloned().unwrap_or_else(|| json!({}));
         let existing = if let Some(cid) = a["id"]
             .as_str()
@@ -575,6 +714,12 @@ impl Engine {
         } else {
             None
         };
+        if secondary_auth && existing.is_none() {
+            return Err(AppError::invalid_params(
+                "Secondary OAuth authorization requires an already saved connector `id`",
+            )
+            .into());
+        }
 
         let config = match existing.as_ref() {
             Some(row) => merge_redacted_config(&row.config, &raw_config),
@@ -655,11 +800,18 @@ impl Engine {
             .arg("--auth")
             .env("PYTHONUTF8", "1")
             .env("PYTHONUNBUFFERED", "1")
+            .env("YCP_DATA_DIR", self.backend.data_dir())
             .env("YCP_CONFIG_JSON", config.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(ref row) = existing {
+            cmd.env("YCP_CONNECTOR_ID", &row.id);
+        }
+        if secondary_auth {
+            cmd.env("YCP_SECONDARY_AUTH", "1");
+        }
         #[cfg(windows)]
         {
             cmd.creation_flags(0x0800_0000);
@@ -702,6 +854,9 @@ impl Engine {
             retryable: None,
             config_patch: None,
             owner_hint: None,
+            secondary_auth,
+            secondary_applied: false,
+            claim_owner,
             created_at: now,
             expires_at: now + AUTH_SESSION_TTL_MS,
             updated_at: now,
@@ -712,6 +867,7 @@ impl Engine {
 
         let state_bg = state.clone();
         let notify_bg = notify.clone();
+        let engine_bg = self.arc();
         let task = tokio::spawn(async move {
             // Drain stderr safely (bounded per-line and total 4 KiB bytes) so the pipe never blocks
             // and multi-byte UTF-8 or invalid byte sequences never panic or stall draining.
@@ -781,6 +937,49 @@ impl Engine {
                                 }
                                 if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
                                     let is_done = apply_auth_event(&state_bg, &parsed);
+                                    // G1: For secondaryAuth confirmation on an existing connector, apply owner claim
+                                    // and hot-notify the live connector immediately, clear config_patch, and KEEP
+                                    // the read-only `status: "confirmed"` snapshot in `auth_sessions` until TTL/cancel
+                                    // so frontend `poll` reads the green confirmed state without hitting 404.
+                                    let secondary_side_effect = {
+                                        let mut st = state_bg.lock().unwrap();
+                                        if st.status == "confirmed" && st.secondary_auth && !st.secondary_applied {
+                                            st.secondary_applied = true;
+                                            st.config_patch = None;
+                                            st.target.connector_id.clone().map(|cid| {
+                                                (cid, st.owner_hint.clone(), st.claim_owner)
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some((cid, owner_hint, should_claim)) = secondary_side_effect {
+                                        if should_claim {
+                                            if let Some(ref owner) = owner_hint {
+                                                let bound_bots: Vec<String> = engine_bg
+                                                    .store
+                                                    .bindings_for_connector(&cid)
+                                                    .unwrap_or_default()
+                                                    .into_iter()
+                                                    .filter(|b| b.enabled)
+                                                    .map(|b| b.bot_id)
+                                                    .collect();
+                                                engine_bg
+                                                    .apply_auth_owner_claim(&cid, &owner.id, &bound_bots)
+                                                    .await;
+                                            }
+                                        }
+                                        if let Some(live) = engine_bg.ycp.live_of(&cid) {
+                                            let _ = live.notify(
+                                                "notifications/auth/updated",
+                                                json!({
+                                                    "event": "uat_updated",
+                                                    "userOpenId": owner_hint.as_ref().map(|o| o.id.as_str()),
+                                                }),
+                                            );
+                                        }
+                                        engine_bg.changed();
+                                    }
                                     notify_bg.notify_waiters();
                                     if is_done {
                                         let _ = tokio::time::timeout(

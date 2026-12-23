@@ -450,6 +450,27 @@ pub struct InteractionResolveParams {
     pub comment: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamAbortParams {
+    pub stream_id: String,
+    pub bot_id: String,
+    pub actor: Sender,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Optional secondary authorization flow (e.g., OAuth Device Flow for user-scoped tools)
+/// available after a credential-based connector is saved.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecondaryAuthSpec {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub requires_fields: Vec<String>,
+}
+
 /// Optional setup metadata declared in `manifest.json` for guided user onboarding.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -470,6 +491,8 @@ pub struct ConnectorSetup {
     pub steps: Vec<String>,
     #[serde(default)]
     pub supports_owner_claim: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_auth: Option<SecondaryAuthSpec>,
 }
 
 /// Localized UI-facing overrides for `ConnectorSetup` (`manifest.json` `i18n.<lang>.setup`).

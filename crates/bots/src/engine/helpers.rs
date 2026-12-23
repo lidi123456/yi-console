@@ -575,8 +575,14 @@ pub fn phase1_handoff_text(t: &TaskRow) -> String {
     }
 }
 
-pub fn scratch_dir(bot_id: &str, task_id: &str) -> String {
-    format!("~/.yi-console/bots/{bot_id}/tasks/{task_id}")
+pub fn scratch_dir(data_dir: &std::path::Path, bot_id: &str, task_id: &str) -> String {
+    data_dir
+        .join("bots")
+        .join(bot_id)
+        .join("tasks")
+        .join(task_id)
+        .display()
+        .to_string()
 }
 
 pub fn looks_like_path(s: &str) -> bool {

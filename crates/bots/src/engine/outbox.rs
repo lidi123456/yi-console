@@ -287,6 +287,9 @@ impl Engine {
             return None;
         }
         let now = now_ms();
+        let stream_meta = self
+            .consume_stream_for_reply(&t.bot_id, &e.id)
+            .unwrap_or_else(|| json!({}));
         Some(OutboxRow {
             id: short_id("ob"),
             idempotency_key: format!("ack:{}", t.id),
@@ -305,7 +308,7 @@ impl Engine {
                 format: "plain".into(),
                 interaction: None,
                 attachments: vec![],
-                meta: json!({}),
+                meta: stream_meta,
             },
             state: "pending".into(),
             next_at: now,

@@ -54,10 +54,11 @@ pub fn ext_mcp_tools() -> Vec<Value> {
     vec![
         tool(
             "mcp_guide",
-            "PREFERRED gateway for this Bot's connected apps and external services (e.g. Email, Feishu, WeChat, Jira, GitLab, webhooks). ALWAYS call `mcp_guide()` FIRST before local shell commands, local desktop apps/files, browser, or other fallback tools when a request involves an external service. Call with no args to list online bound MCP servers (plus any offline/starting bound connectors); pass `server` to list its tools (compact directory); pass `server` + `tool` (or `tool=\"all\"`) for full JSON inputSchema and risk policy.",
+            "PREFERRED gateway for this Bot's connected apps and external services (e.g. Email, Feishu, WeChat, Jira, GitLab, webhooks). ALWAYS call `mcp_guide()` FIRST before local shell commands, local desktop apps/files, browser, or other fallback tools when a request involves an external service. Call with no args to list online bound MCP servers (plus any offline/starting bound connectors); pass `server` (and optional `query` substring filter) to list its tools (compact directory); pass `server` + `tool` (or `tool=\"all\"`) for full JSON inputSchema and risk policy.",
             json!({
                 "server": {"type": "string", "description": "MCP server name (or `<connectorId>:<serverName>` when disambiguating)"},
-                "tool": {"type": "string", "description": "Optional tool name inside `server` (or `\"all\"`) to fetch its full inputSchema and annotations"}
+                "tool": {"type": "string", "description": "Optional tool name inside `server` (or `\"all\"`) to fetch its full inputSchema and annotations"},
+                "query": {"type": "string", "description": "Optional case-insensitive substring filter on tool name or description (e.g. \"bitable\", \"calendar\", \"doc\")"}
             }),
             &[],
         ),
@@ -229,7 +230,25 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
             "events",
             "reply",
             "Reply in an event's source conversation through its connector. Governed by ActionPolicy (may auto-send or create a confirmation interaction).",
-            json!({"event_id": {"type": "string"}, "text": {"type": "string"}, "format": {"type": "string", "enum": ["plain", "markdown"]}}),
+            json!({
+                "event_id": {"type": "string"},
+                "text": {"type": "string"},
+                "format": {"type": "string", "enum": ["plain", "markdown"]},
+                "attachments": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "description": "Optional local files inside allowlisted workspaces/outbox/scratch directories to attach (max 5; external turns require confirmation)",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "name": {"type": "string"},
+                            "kind": {"type": "string", "enum": ["auto", "image", "file", "audio", "video"]}
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }),
             &["event_id", "text"],
         ),
         bot_action(
@@ -241,7 +260,21 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
                 "channel_id": {"type": "string"},
                 "thread_id": {"type": "string"},
                 "text": {"type": "string"},
-                "format": {"type": "string", "enum": ["plain", "markdown"]}
+                "format": {"type": "string", "enum": ["plain", "markdown"]},
+                "attachments": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "description": "Optional local files inside allowlisted workspaces/outbox/scratch directories to attach (max 5; external turns require confirmation)",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "name": {"type": "string"},
+                            "kind": {"type": "string", "enum": ["auto", "image", "file", "audio", "video"]}
+                        },
+                        "required": ["path"]
+                    }
+                }
             }),
             &["connector_id", "text"],
         ),

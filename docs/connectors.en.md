@@ -27,7 +27,10 @@ A connector declares its `capabilities` and standard MCP servers (`mcpServers`) 
 | Connector → Daemon | `initialize` / `ping` / `status/report` | Auth, capability & `mcpServers` declaration, heartbeat, and health reporting |
 | Connector → Daemon | `notifications/mcp/list_changed` | Dynamically update exposed MCP servers without restarting running AI CLI sessions |
 | Connector → Daemon | `inbox/push` | Push normalized events (idempotent per `eventId`, targeted or broadcast across bound Bots) |
-| Daemon → Connector | `notifications/outbox/deliver` | Live push of outbox envelopes (`reply` / `send` / `notify` / `confirm` / `update`) |
+| Daemon → Connector | `notifications/outbox/deliver` | Live push of outbox envelopes (`reply` / `send` / `notify` / `confirm` / `update`, with validated `attachments`) |
+| Daemon → Connector | `notifications/outbox/stream` / `notifications/outbox/react` | Streaming card progress updates (`start`/`thinking`/`tool`/`complete`/`abort`/`error`) and Typing reaction lifecycle (`add`/`remove`) |
+| Connector → Daemon | `stream/abort` | User-initiated stop-generation callback from an external streaming card (verified against connector & Owner identity) |
+| Daemon → Connector | `notifications/auth/updated` | Notify a live connector that secondary user OAuth (e.g. Feishu UAT) was authorized or revoked |
 | Connector → Daemon | `outbox/pull` / `outbox/ack` / `outbox/nack` / `outbox/extend` | Lease-based outbox polling, delivery receipts (`externalMessageId`), and backoff retries |
 | Connector → Daemon | `interactions/resolve` | Resolve pending confirmations from external cards or text commands (owner identity verified server-side) |
 | Daemon → Connector | `context/read` / `media/fetch` | On-demand thread history and attachment download |
@@ -71,7 +74,7 @@ asyncio.run(conn.run())
    - `"icon"` (built-in icon key or a relative bundled asset path like `"./icon.svg"` / `"./icon.png"`, ≤ 64 KiB)
    - `"group"` / `"groupName"` (merge multiple variants of the same app under one card)
    - `"developerOnly": true` (hide until Developer Mode is toggled on)
-   - `"setup"` (guided credential steps `steps`, `docsUrl`, `recommended`, `experimental`, `supportsOwnerClaim`, `authType`: `credentials` / `oauth` / `bridge` / `qrcode` / `interactive`)
+   - `"setup"` (guided credential steps `steps`, `docsUrl`, `recommended`, `experimental`, `supportsOwnerClaim`, `authType`: `credentials` / `oauth` / `bridge` / `qrcode` / `interactive`, and optional `secondaryAuth`: `{ mode, requiresFields }` for post-connect user OAuth such as Feishu UAT)
    - `"i18n"` (optional per-locale map keyed by BCP 47 tag such as `"zh"` / `"en"` providing localized `name`, `groupName`, `description`, and `setup.{modeLabel,summary,steps}` for UI display while keeping canonical base strings backward-compatible)
    - `"configSchema"` supports per-property `"x-secret": true` (secret masking/redaction), `"x-advanced": true` (collapsed under Advanced Settings), optional `"x-placeholder"`, and `"x-i18n"` (BCP 47 locale map of `{ "title", "description", "placeholder" }` resolved automatically against the user's system/UI language)
    - Support a `--check-config` CLI flag reading `YCP_CONFIG_JSON` and printing `{"ok": true/false, "detail"/"error": "..."}` for instant credential validation on "Test connection".
@@ -81,7 +84,7 @@ asyncio.run(conn.run())
 
 All official zero-dependency Python connectors are embedded inside `yi-agentd` and materialized to `~/.yi-console/bundled-extensions/` on startup (user overrides in `~/.yi-console/extensions/connectors/` always take precedence):
 
-- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md): Feishu / Lark Open Platform long-connection bot (zero dependencies, rich text/media, native Interactive Cards with bidirectional confirmation sync, and Feishu MCP tools).
+- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md): Feishu / Lark Open Platform long-connection bot (zero dependencies, 18-module architecture, CardKit v1 streaming cards with Owner-DM-only isolation & auto-degradation, race-safe Typing reactions, all 22 inbound message types & 10 WS events, dual-entry RFC 8628 UAT Device Flow with encrypted local token storage, 6-layer anti-exfiltration media guard, official Feishu hosted Docs MCP with OAPI fallback, and 58 risk-classified MCP tools across IM, Docs, Search, Wiki, Drive/Perm, Bitable, Sheets, Calendar, Tasks v2, Contacts, and OAuth).
 - [`extensions/connectors/wechat-ilink/`](../extensions/connectors/wechat-ilink/README.en.md): Personal WeChat (ClawBot / iLink long-polling protocol, interactive QR login & re-auth, text & attachment metadata summaries, `context_token` reply routing, anti-misclick plain-text approvals, and WeChat MCP tools).
 - [`extensions/connectors/webhook/`](../extensions/connectors/webhook/README.en.md): Universal Webhook Gateway (inbound Sentry / Alertmanager / Grafana / GitHub / GitLab / generic JSON with signature verification, 7 outbound presets with connection-time SSRF protection, and MCP tools).
 - [`extensions/connectors/email/`](../extensions/connectors/email/README.en.md): Universal Email connector (Foxmail-style 2-field auto-discovery supporting corporate Microsoft Exchange EWS over NTLMv2+EPA and isolated IMAP IDLE / SMTP, AD lockout protection, hot-reloading multi-folder/subfolder watch rules, `context/read` & `media/fetch`, and 6 Email MCP tools).

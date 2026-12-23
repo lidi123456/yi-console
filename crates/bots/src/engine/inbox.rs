@@ -355,6 +355,8 @@ impl Engine {
             )
             .into());
         };
+        // Detach any active external streaming card whenever the owner steers directly in the App.
+        self.finalize_bot_stream(bot_id, "abort", Some("Owner replied in Yi Console"));
         let slash = self.backend.is_bot_slash_bypass(row.config.bot.tool.trim(), &text);
         if slash || !row.config.enabled {
             let resets_context = slash
@@ -494,7 +496,19 @@ impl Engine {
             return;
         };
         let (need_sops, cleared_sops) = self.sops_sync_needed(bot_id, &s.session_id, &row.config.sops);
-        let (items, notes_due, memories_due, rt_sops_due, sops_due, had_sops_update, extra_updates, batch_trust) = {
+        let (
+            items,
+            notes_due,
+            memories_due,
+            rt_sops_due,
+            sops_due,
+            had_sops_update,
+            extra_updates,
+            batch_trust,
+            turn_events_snapshot,
+            turn_look_around,
+            batch_rule_policy,
+        ) = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
             let idle = matches!(rt.status.as_deref(), Some("idle" | "exited" | "error") | None);
@@ -599,7 +613,21 @@ impl Engine {
                     "<sops-updated summary=\"cleared\">\nAll previously configured SOPs have been removed.\n</sops-updated>".to_string(),
                 );
             }
-            (send_now, notes_due, memories_due, rt_sops_due, sops_due, has_sops_update, extra_updates, trust)
+            let turn_events_snapshot = rt.turn_events.clone();
+            let turn_look_around = rt.turn_look_around;
+            (
+                send_now,
+                notes_due,
+                memories_due,
+                rt_sops_due,
+                sops_due,
+                has_sops_update,
+                extra_updates,
+                trust,
+                turn_events_snapshot,
+                turn_look_around,
+                batch_rule_policy,
+            )
         };
 
         let sync =
@@ -630,7 +658,19 @@ impl Engine {
         if !theirs {
             msg["origin"] = json!(ENGINE_ORIGIN);
         }
+        // Pre-register streaming / Typing state before `session.send` so fast early events never race;
+        // rolled back immediately below if `session.send` returns `Err`.
+        self.begin_turn_stream(
+            &row,
+            &s.session_id,
+            &turn_events_snapshot,
+            turn_look_around,
+            batch_rule_policy,
+        );
         let r = self.rpc("session.send", msg).await;
+        if r.is_err() {
+            self.rollback_turn_stream(bot_id);
+        }
         let (delivered_ids, run_ids, drop_session, send_ok) = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
@@ -703,6 +743,10 @@ impl Engine {
     // ---------- Daemon session event observation ----------
 
     pub fn observe(&self, method: &str, params: &Value) {
+        if method == "session.event" {
+            self.on_session_event(params);
+            return;
+        }
         if method == "session.updated" {
             let handles: Vec<(String, std::sync::Arc<builtin::BuiltinHandle>)> = self
                 .builtins
@@ -751,6 +795,7 @@ impl Engine {
             }
             for b in self.store.bots().unwrap_or_default() {
                 if b.session.as_ref().is_some_and(|s| s.session_id == sid) {
+                    self.finalize_bot_stream(&b.config.id, "abort", Some("Session removed"));
                     let _ = self.store.set_bot_session(&b.config.id, None);
                     let mut bots = self.bots.lock().unwrap();
                     let rt = bots.entry(b.config.id.clone()).or_default();
@@ -901,6 +946,15 @@ impl Engine {
                     );
                 }
             }
+        }
+        if matches!(status.as_str(), "idle" | "exited" | "error") {
+            let phase = if status == "error" { "error" } else { "abort" };
+            let reason = if status == "error" {
+                Some("Bot turn ended with an error")
+            } else {
+                None
+            };
+            self.finalize_bot_stream(bot_id, phase, reason);
         }
         if compacted_to_idle {
             self.clear_sops_synced(bot_id);

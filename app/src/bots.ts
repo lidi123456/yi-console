@@ -548,6 +548,7 @@ export interface LiveConnectorStatus {
   mcpServers: McpServerRef[];
   promptHint?: string | null;
   health?: { state: string; detail: string };
+  metrics?: Record<string, unknown>;
   connectedAt: number;
   lastHeartbeatAt: number;
 }
@@ -570,6 +571,10 @@ export interface ConnectorSetup {
   summary?: string;
   steps?: string[];
   supportsOwnerClaim?: boolean;
+  secondaryAuth?: {
+    mode: string;
+    requiresFields?: string[];
+  };
 }
 
 export interface DiscoveredManifest {
@@ -642,6 +647,7 @@ export interface ConnectorAuthSnapshot {
   retryable?: boolean | null;
   providedKeys?: string[];
   ownerHint?: ConnectorAuthOwnerHint | null;
+  secondaryAuth?: boolean;
   expiresAt?: number;
   updatedAt?: number;
 }

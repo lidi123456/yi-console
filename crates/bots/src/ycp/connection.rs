@@ -5,7 +5,7 @@ use crate::engine::Engine;
 use crate::ycp::mcp_client::validate_mcp_server;
 use crate::ycp::protocol::{
     ClientInfo, InboxEvent, InitializeParams, InitializeResult, InteractionResolveParams, McpServerRef, ServerInfo,
-    PROTOCOL_VERSION,
+    StreamAbortParams, PROTOCOL_VERSION,
 };
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -526,12 +526,17 @@ async fn dispatch_connector_request(
             let detail = params["detail"].as_str().unwrap_or("").chars().take(500).collect::<String>();
             let prev_state = conn.health_state.lock().unwrap().clone();
             let prev_detail = conn.health_detail.lock().unwrap().clone();
+            let prev_metrics = conn.metrics.lock().unwrap().clone();
             *conn.health_state.lock().unwrap() = state.into();
             *conn.health_detail.lock().unwrap() = detail.clone();
-            if !params["metrics"].is_null() {
-                *conn.metrics.lock().unwrap() = params["metrics"].clone();
-            }
-            if prev_state != state || prev_detail != detail {
+            let next_metrics = if !params["metrics"].is_null() {
+                let m = params["metrics"].clone();
+                *conn.metrics.lock().unwrap() = m.clone();
+                m
+            } else {
+                prev_metrics.clone()
+            };
+            if prev_state != state || prev_detail != detail || prev_metrics != next_metrics {
                 engine.changed();
             }
             Ok(json!({ "ok": true }))
@@ -597,6 +602,14 @@ async fn dispatch_connector_request(
                 serde_json::from_value(params).map_err(|e| (-32602, format!("Invalid resolve params: {e}")))?;
             engine
                 .ycp_resolve_interaction(&conn.connector_id, p)
+                .await
+                .map_err(|e| (-32000, format!("{e:#}")))
+        }
+        "stream/abort" => {
+            let p: StreamAbortParams =
+                serde_json::from_value(params).map_err(|e| (-32602, format!("Invalid stream/abort params: {e}")))?;
+            engine
+                .ycp_stream_abort(&conn.connector_id, p)
                 .await
                 .map_err(|e| (-32000, format!("{e:#}")))
         }

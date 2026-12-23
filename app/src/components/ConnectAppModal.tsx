@@ -826,6 +826,14 @@ export function ConnectAppModal({
                 </div>
               )}
 
+              {/* Hint that secondary user OAuth (e.g. Feishu UAT) can be enabled immediately after saving */}
+              {activeManifest.setup?.secondaryAuth && (
+                <div className="conn-claim-hint small">
+                  <Icon name="key" size={13} />
+                  <span>{t('secondaryAuthAfterSaveHint')}</span>
+                </div>
+              )}
+
               {/* Bot picker only when opened globally (no pre-bound botId) */}
               {!botId && bots.length > 0 && (
                 <div className="field">

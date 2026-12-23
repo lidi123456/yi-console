@@ -53,6 +53,8 @@ export function ConnectorAuthPanel({
   manifestDir,
   config,
   isReauth = false,
+  mode = 'primary',
+  secondaryAuth = false,
   onConfirmed,
   onCleared,
   onActiveChange,
@@ -62,11 +64,14 @@ export function ConnectorAuthPanel({
   manifestDir?: string;
   config: Record<string, unknown>;
   isReauth?: boolean;
+  mode?: 'primary' | 'secondary_oauth';
+  secondaryAuth?: boolean;
   onConfirmed: (state: ConfirmedAuthState) => void;
   onCleared: () => void;
   onActiveChange?: (active: boolean) => void;
 }) {
   useLang();
+  const isSecondary = mode === 'secondary_oauth' || secondaryAuth;
   const botCall = useBotCall();
   const [snap, setSnap] = useState<ConnectorAuthSnapshot | null>(null);
   const [qrImg, setQrImg] = useState<string>('');
@@ -253,6 +258,9 @@ export function ConnectorAuthPanel({
         action: 'start',
         config,
       };
+      if (isSecondary) {
+        params.secondaryAuth = true;
+      }
       if (connectorId) {
         params.id = connectorId;
       } else {
@@ -337,6 +345,11 @@ export function ConnectorAuthPanel({
       case 'input_required':
         return snap.inputPrompt || snap.message || t('authStatusInputRequired');
       case 'confirmed':
+        if (isSecondary) {
+          return snap.accountLabel
+            ? t('authSecondaryConfirmedAccount', { account: snap.accountLabel })
+            : snap.detail || t('authSecondaryConfirmed');
+        }
         return snap.accountLabel
           ? t('authStatusConfirmedAccount', { account: snap.accountLabel })
           : snap.detail || t('authStatusConfirmed');
@@ -357,7 +370,7 @@ export function ConnectorAuthPanel({
     <div className="conn-qr-box">
       <div className="row wrap conn-qr-head">
         <strong className="small">
-          {isReauth ? t('authReauthTitle') : t('authQrTitle')}
+          {isSecondary ? t('authSecondaryTitle') : isReauth ? t('authReauthTitle') : t('authQrTitle')}
         </strong>
         <span className="bot-bar-fill" />
         {!snap || ['expired', 'cancelled', 'error'].includes(snap.status) ? (
@@ -365,14 +378,18 @@ export function ConnectorAuthPanel({
             {busy
               ? t('authStartingBtn')
               : snap
-                ? t('authRefreshQrBtn')
-                : isReauth
-                  ? t('authRescanBtn')
-                  : t('authGetQrBtn')}
+                ? isSecondary
+                  ? t('authSecondaryStartBtn')
+                  : t('authRefreshQrBtn')
+                : isSecondary
+                  ? t('authSecondaryStartBtn')
+                  : isReauth
+                    ? t('authRescanBtn')
+                    : t('authGetQrBtn')}
           </button>
         ) : snap.status === 'confirmed' ? (
           <button type="button" className="btn small" disabled={busy} onClick={() => void startAuth()}>
-            {t('authRescanBtn')}
+            {isSecondary ? t('authSecondaryReauthBtn') : t('authRescanBtn')}
           </button>
         ) : (
           <button type="button" className="btn small" onClick={() => void cancelCurrent()}>
@@ -383,7 +400,7 @@ export function ConnectorAuthPanel({
 
       {!snap && (
         <p className="muted small conn-qr-lead">
-          {isReauth ? t('authReauthHint') : t('authQrLead')}
+          {isSecondary ? t('authSecondaryLead') : isReauth ? t('authReauthHint') : t('authQrLead')}
         </p>
       )}
 
