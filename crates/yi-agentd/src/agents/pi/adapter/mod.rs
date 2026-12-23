@@ -584,6 +584,20 @@ fn drain_pending_ui(st: &mut State, em: &Emitter) {
     }
 }
 
+fn cancel_pending_ui(st: &mut State, em: &Emitter, out: &mut Vec<Value>) {
+    let mut rids: Vec<String> = st.pending_ui.keys().cloned().collect();
+    rids.sort();
+    for rid in rids {
+        st.pending_ui.remove(&rid);
+        out.push(json!({"type": "extension_ui_response", "id": rid, "cancelled": true}));
+        em.event(EventBody::PermissionResolved {
+            request_id: rid,
+            option_id: "cancelled".into(),
+            answers: vec![],
+        });
+    }
+}
+
 /// Move unconsumed mid-turn steers back into `st.queue` in original send order and ask Pi to clear its queue
 /// so recovered messages run as normal `prompt` turns rather than staying stranded after `agent_settled`.
 fn recover_uninjected_steers(st: &mut State) -> Option<Value> {
@@ -1026,6 +1040,18 @@ fn handle_response(
         PendingCmd::Prompt => {
             if !ok {
                 st.running = false;
+                st.turn_aborted = false;
+                st.last_turn_model = None;
+                flush(st, em);
+                cancel_pending_ui(st, em, out);
+                let steer_in_flight = st.pending.values().any(|p| matches!(p, PendingCmd::Steer));
+                let had_steers = !st.pending_steers.is_empty() || steer_in_flight;
+                st.pending_steers.clear();
+                st.deferred_turn_end = None;
+                if had_steers && !st.clearing_queue {
+                    st.clearing_queue = true;
+                    out.push(st.req(PendingCmd::ClearQueue, json!({"type": "clear_queue"})));
+                }
                 let msg = format_pi_error(err_msg);
                 em.event(EventBody::error(msg));
                 em.event(EventBody::TurnEnd {
@@ -1045,12 +1071,16 @@ fn handle_response(
             if !ok {
                 if let Some(idx) = pos {
                     let entry = st.pending_steers.remove(idx);
-                    if !st.running {
+                    if !st.turn_aborted {
+                        if st.running {
+                            crate::warn!(
+                                "pi session {} steer rejected while running ({err_msg}); re-queuing prompt for next turn",
+                                em.session_id()
+                            );
+                        }
                         st.insert_queued(entry.send_seq, entry.prompt);
-                    } else {
-                        em.event(EventBody::error(err_msg.to_string()));
                     }
-                } else if st.running {
+                } else if st.running && !st.turn_aborted {
                     em.event(EventBody::error(err_msg.to_string()));
                 }
             } else if data["disposition"].as_str() == Some("handled") {
@@ -1904,5 +1934,196 @@ mod tests {
         };
         assert!(!cfg_path.exists());
         assert!(!perm_path.exists());
+    }
+
+    #[test]
+    fn steer_failure_while_running_requeues_prompt_for_follow_up_turn() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = test_spec();
+        let mut st = State {
+            perm: "default".into(),
+            ready: true,
+            ..Default::default()
+        };
+
+        // Start turn 1
+        let reqs = handle_send(&mut st, &em, Prompt { text: "turn 1".into(), images: vec![] });
+        let pid = reqs[0]["id"].as_str().unwrap().to_string();
+        handle_line(
+            &mut st,
+            &spec,
+            &json!({"id": pid, "type": "response", "command": "prompt", "success": true, "data": {"disposition": "started"}}),
+            &em,
+        );
+        assert!(st.running);
+
+        // User steers while st.running is still true, and Pi rejects steer right before agent_settled
+        let steer_reqs = handle_send(
+            &mut st,
+            &em,
+            Prompt { text: "recover me".into(), images: vec![] },
+        );
+        let steer_id = steer_reqs[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(st.pending_steers.len(), 1);
+
+        handle_line(
+            &mut st,
+            &spec,
+            &json!({"id": steer_id, "type": "response", "command": "steer", "success": false, "error": "not streaming"}),
+            &em,
+        );
+        assert!(st.running);
+        assert!(st.pending_steers.is_empty());
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].1.text, "recover me");
+
+        // agent_settled arrives -> TurnEnd stays held so queued prompt runs as follow-up turn
+        handle_line(&mut st, &spec, &json!({"type": "agent_settled", "aborted": false}), &em);
+        assert!(!st.running);
+        assert!(st.ready_to_prompt());
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(
+            !evs.iter().any(|e| matches!(e.body, EventBody::TurnEnd { .. })),
+            "must not emit premature TurnEnd while recovered steer waits in st.queue"
+        );
+        let (_, recovered) = st.queue.remove(0);
+        let next_reqs = start_prompt(&mut st, &em, recovered);
+        assert_eq!(next_reqs.len(), 1);
+        assert_eq!(next_reqs[0]["type"], "prompt");
+        assert_eq!(next_reqs[0]["message"], "recover me");
+    }
+
+    #[test]
+    fn prompt_failure_cancels_pending_ui_and_clears_steers_and_deferred_turn_end() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = test_spec();
+        let mut st = State {
+            perm: "default".into(),
+            ready: true,
+            ..Default::default()
+        };
+
+        // Start a prompt, add a mid-turn steer, a pending UI request, and a stale deferred_turn_end
+        let reqs = handle_send(&mut st, &em, Prompt { text: "turn 1".into(), images: vec![] });
+        let pid = reqs[0]["id"].as_str().unwrap().to_string();
+        let steer_reqs = handle_send(
+            &mut st,
+            &em,
+            Prompt { text: "in-flight steer".into(), images: vec![] },
+        );
+        let steer_id = steer_reqs[0]["id"].as_str().unwrap().to_string();
+
+        let perm_title = format!(
+            "{PERM_TITLE_PREFIX}{}",
+            json!({"toolCallId": "tc-err", "toolName": "bash", "input": {"command": "ls"}})
+        );
+        handle_line(
+            &mut st,
+            &spec,
+            &json!({"type": "extension_ui_request", "id": "ui-err", "method": "confirm", "title": perm_title, "message": "bash: ls"}),
+            &em,
+        );
+        st.deferred_turn_end = Some(("end_turn".into(), None));
+        assert_eq!(hub.info("s").unwrap().pending_permissions, 1);
+
+        // Prompt RPC fails -> must cancel UI, clear steers/deferred_turn_end, send clear_queue, and emit TurnEnd(error)
+        let outs = handle_line(
+            &mut st,
+            &spec,
+            &json!({"id": pid, "type": "response", "command": "prompt", "success": false, "error": "provider rejected request"}),
+            &em,
+        );
+        assert!(!st.running);
+        assert!(st.pending_ui.is_empty());
+        assert!(st.pending_steers.is_empty());
+        assert!(st.deferred_turn_end.is_none());
+        assert!(st.clearing_queue);
+        assert_eq!(hub.info("s").unwrap().pending_permissions, 0);
+        assert!(outs.iter().any(|o| o["type"] == "extension_ui_response" && o["id"] == "ui-err" && o["cancelled"] == true));
+        assert!(outs.iter().any(|o| o["type"] == "clear_queue"));
+
+        // Late error response for the cleared steer must not re-queue or emit an extra error
+        handle_line(
+            &mut st,
+            &spec,
+            &json!({"id": steer_id, "type": "response", "command": "steer", "success": false, "error": "not streaming"}),
+            &em,
+        );
+        assert!(st.queue.is_empty());
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        let resolved_idx = evs
+            .iter()
+            .position(|e| matches!(&e.body, EventBody::PermissionResolved { request_id, option_id, .. } if request_id == "ui-err" && option_id == "cancelled"))
+            .expect("expected PermissionResolved for pending UI");
+        let turn_end_idx = evs
+            .iter()
+            .position(|e| matches!(&e.body, EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "error"))
+            .expect("expected TurnEnd(error)");
+        assert!(resolved_idx < turn_end_idx);
+    }
+
+    #[test]
+    fn steer_failure_after_aborted_message_end_is_not_requeued() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = test_spec();
+        let mut st = State {
+            perm: "default".into(),
+            ready: true,
+            ..Default::default()
+        };
+
+        // Start turn 1 and send an in-flight steer
+        let reqs = handle_send(&mut st, &em, Prompt { text: "turn 1".into(), images: vec![] });
+        let pid = reqs[0]["id"].as_str().unwrap().to_string();
+        handle_line(
+            &mut st,
+            &spec,
+            &json!({"id": pid, "type": "response", "command": "prompt", "success": true, "data": {"disposition": "started"}}),
+            &em,
+        );
+        let steer_reqs = handle_send(
+            &mut st,
+            &em,
+            Prompt { text: "aborted steer".into(), images: vec![] },
+        );
+        let steer_id = steer_reqs[0]["id"].as_str().unwrap().to_string();
+
+        // Assistant message_end reports stopReason == "aborted" before agent_settled arrives
+        handle_line(
+            &mut st,
+            &spec,
+            &json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "openai",
+                    "model": "gpt-6.2-sol",
+                    "stopReason": "aborted"
+                }
+            }),
+            &em,
+        );
+        assert!(st.turn_aborted);
+        assert!(st.running);
+
+        // Steer RPC rejects between message_end(aborted) and agent_settled(aborted: true) -> must NOT re-queue
+        handle_line(
+            &mut st,
+            &spec,
+            &json!({"id": steer_id, "type": "response", "command": "steer", "success": false, "error": "aborted"}),
+            &em,
+        );
+        assert!(st.pending_steers.is_empty());
+        assert!(st.queue.is_empty(), "steer rejected on an aborted turn must not be re-queued");
+
+        handle_line(&mut st, &spec, &json!({"type": "agent_settled", "aborted": true}), &em);
+        assert!(!st.running);
+        assert!(st.queue.is_empty());
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(
+            &e.body,
+            EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "cancelled"
+        )));
     }
 }

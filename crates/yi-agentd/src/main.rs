@@ -243,6 +243,8 @@ fn daemon_request(method: &str, params: serde_json::Value, start: bool, timeout_
 }
 
 fn serve(foreground: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _ = bot_mcp::enable_child_subreaper();
     // When run directly, e.g. by login autostart (HKCU Run), Windows opens a window for console programs;
     // in that case restart ourselves hidden
     #[cfg(windows)]

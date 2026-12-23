@@ -1660,9 +1660,16 @@ impl Engine {
     }
 
     pub(super) fn connector_allow_stdio_mcp(&self, connector_id: &str) -> bool {
+        let is_stdio_live = self
+            .ycp
+            .live_of(connector_id)
+            .is_some_and(|live| live.transport == "stdio");
         self.store
             .external_connector(connector_id)
-            .map(|r| r.mode == "managed" || r.config.get("allowStdioMcp").and_then(Value::as_bool) == Some(true))
+            .map(|r| {
+                (is_stdio_live && r.mode == "managed")
+                    || r.config.get("allowStdioMcp").and_then(Value::as_bool).unwrap_or(false)
+            })
             .unwrap_or(false)
     }
 
@@ -1682,8 +1689,8 @@ impl Engine {
                 continue;
             };
             let cname = ext_row.name;
-            let allow_stdio =
-                ext_row.mode == "managed" || ext_row.config.get("allowStdioMcp").and_then(Value::as_bool) == Some(true);
+            let allow_stdio = (live.transport == "stdio" && ext_row.mode == "managed")
+                || ext_row.config.get("allowStdioMcp").and_then(Value::as_bool).unwrap_or(false);
             for srv in live.mcp_servers_snapshot() {
                 if srv.allows_role(is_task) {
                     out.push((b.connector_id.clone(), cname.clone(), allow_stdio, srv));

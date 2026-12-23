@@ -400,6 +400,7 @@ struct ClaimedDispatch {
     schedule: SessionSchedule,
     scheduled_at: i64,
     claimed_updated_at: i64,
+    claimed_next_run_at: Option<i64>,
     run_no: u32,
     manual: bool,
     effective_overlap: ScheduleOverlapPolicy,
@@ -1077,11 +1078,13 @@ impl SessionScheduler {
                 id: s.id.clone(),
             };
             let claimed_updated_at = s.updated_at;
+            let claimed_next_run_at = s.next_run_at;
             ClaimedDispatch {
                 run_no: s.run_count.saturating_add(1),
                 schedule: s,
                 scheduled_at: now,
                 claimed_updated_at,
+                claimed_next_run_at,
                 manual: true,
                 effective_overlap: ScheduleOverlapPolicy::Queue,
                 _guard: guard,
@@ -1318,12 +1321,14 @@ impl SessionScheduler {
                     touched_sessions.insert(s.session_id.clone());
                 }
 
+                let claimed_next_run_at = s.next_run_at;
                 claimed.push(ClaimedDispatch {
                     run_no: snapshot.run_count.saturating_add(1),
                     effective_overlap: snapshot.overlap_policy,
                     schedule: snapshot,
                     scheduled_at: due_at,
                     claimed_updated_at,
+                    claimed_next_run_at,
                     manual: false,
                     _guard: guard,
                 });
@@ -1431,14 +1436,22 @@ impl SessionScheduler {
                 schedule_still_exists = true;
                 let _ = hub.store.insert_session_schedule_run(&run, KEEP_RUNS_PER_SCHEDULE);
                 let mutated_in_flight = s.updated_at != item.claimed_updated_at;
-                // A metadata-only edit (name/prompt/overlapPolicy) on an in-flight Once schedule
-                // leaves the same due slot (`next_run_at == Some(item.scheduled_at)`) active; still
-                // finalize that slot here so `claim_due()` cannot immediately double-fire it.
+                // A metadata-only edit (name/prompt/overlapPolicy/maxRuns/expiresAt) on an in-flight
+                // Once or Cron schedule leaves its timing slot unchanged; still apply run accounting
+                // (run_count, consecutive_errors, last_run_at, last_status, max_runs/expiry disable)
+                // so edits during delivery never skip accounting or allow double-fires / max_runs bypass.
                 let same_once_slot = !item.manual
                     && s.kind == SessionScheduleKind::Once
+                    && item.schedule.kind == SessionScheduleKind::Once
                     && s.enabled
                     && s.next_run_at == Some(item.scheduled_at);
-                if !mutated_in_flight || same_once_slot {
+                let same_cron_slot = !item.manual
+                    && s.kind == SessionScheduleKind::Cron
+                    && item.schedule.kind == SessionScheduleKind::Cron
+                    && s.enabled
+                    && s.cron_expr == item.schedule.cron_expr
+                    && s.next_run_at == item.claimed_next_run_at;
+                if !mutated_in_flight || same_once_slot || same_cron_slot {
                     s.last_run_at = Some(now);
                     s.last_status = Some(status.into());
                     if is_error {
@@ -1475,9 +1488,17 @@ impl SessionScheduler {
                                     }
                                 }
                                 if s.enabled && s.next_run_at.is_none() {
+                                    let expired_by_limit = s.expires_at.is_some_and(|exp| {
+                                        exp <= now
+                                            || s.cron_expr
+                                                .as_deref()
+                                                .and_then(|e| parse_cron(e).ok())
+                                                .and_then(|c| c.next_ms(now))
+                                                .is_some_and(|n| n > exp)
+                                    });
                                     s.enabled = false;
                                     s.paused_reason = Some(
-                                        if s.expires_at.is_some_and(|exp| exp <= now) {
+                                        if expired_by_limit {
                                             "expired"
                                         } else {
                                             "completed"
@@ -3134,5 +3155,228 @@ mod tests {
         // Starting a new turn from non-schedule origin ("collab") must clear active_schedule_id
         hub.test_emit_user_message("s-clear", "Collab report".into(), Some("collab".into()), false);
         assert_eq!(hub.active_schedule_id("s-clear"), None);
+    }
+
+    #[tokio::test]
+    async fn cron_metadata_edit_in_flight_preserves_run_accounting_and_limits() {
+        let hub = test_hub();
+        let base_ms = 1_766_480_000_000i64;
+        hub.schedules.set_test_clock(Some(base_ms));
+        let _rx = seed_main_session(
+            &hub,
+            "s-cron-meta",
+            yi_proto::SessionStatus::Idle,
+            SessionMode::Structured,
+            Some("bypass"),
+        );
+
+        // 1) Metadata-only edit (name/prompt/overlap_policy) on an in-flight Cron with max_runs = 1
+        // must still increment run_count, record last_run_at/last_status, and disable at max_runs.
+        let c1 = hub
+            .schedules
+            .create(
+                &hub,
+                CreateScheduleInput {
+                    session_id: "s-cron-meta".into(),
+                    name: Some("Cron MaxRuns".into()),
+                    prompt: "Initial prompt".into(),
+                    cron: Some("*/5 * * * *".into()),
+                    delay_seconds: None,
+                    run_at: None,
+                    overlap_policy: Some(ScheduleOverlapPolicy::Skip),
+                    max_runs: Some(1),
+                    expires_at: None,
+                    enabled: Some(true),
+                    created_by: "user".into(),
+                },
+            )
+            .unwrap()
+            .schedule;
+        let first_due = c1.next_run_at.expect("cron next_run_at");
+        hub.schedules.set_test_clock(Some(first_due));
+        let (claimed1, _) = hub.schedules.claim_due(&hub);
+        assert_eq!(claimed1.len(), 1);
+        hub.schedules.set_test_clock(Some(first_due + 1_000));
+        let _ = hub
+            .schedules
+            .update(
+                &hub,
+                UpdateScheduleInput {
+                    id: c1.id.clone(),
+                    name: Some("Cron MaxRuns Renamed".into()),
+                    prompt: Some("Edited prompt".into()),
+                    overlap_policy: Some(ScheduleOverlapPolicy::Queue),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = hub.schedules.finish_dispatch(
+            &hub,
+            claimed1.into_iter().next().unwrap(),
+            ScheduledDeliverOutcome::Sent,
+        );
+        let after1 = hub.schedules.get(&hub, &c1.id).unwrap();
+        assert_eq!(after1.name, "Cron MaxRuns Renamed");
+        assert_eq!(after1.prompt, "Edited prompt");
+        assert_eq!(after1.run_count, 1);
+        assert_eq!(after1.last_status.as_deref(), Some("sent"));
+        assert!(after1.last_run_at.is_some());
+        assert!(!after1.enabled, "max_runs == 1 must disable Cron after metadata edit in flight");
+        assert_eq!(after1.paused_reason.as_deref(), Some("completed"));
+        assert!(after1.next_run_at.is_none());
+
+        // 2) Metadata-only edit on an in-flight Cron at consecutive_errors == MAX_CONSECUTIVE_ERRORS - 1
+        // must still increment consecutive_errors and trip the circuit breaker on failure.
+        let mut c2 = hub
+            .schedules
+            .create(
+                &hub,
+                CreateScheduleInput {
+                    session_id: "s-cron-meta".into(),
+                    name: Some("Cron Errors".into()),
+                    prompt: "Will fail".into(),
+                    cron: Some("*/5 * * * *".into()),
+                    delay_seconds: None,
+                    run_at: None,
+                    overlap_policy: None,
+                    max_runs: None,
+                    expires_at: None,
+                    enabled: Some(true),
+                    created_by: "user".into(),
+                },
+            )
+            .unwrap()
+            .schedule;
+        c2.consecutive_errors = MAX_CONSECUTIVE_ERRORS - 1;
+        hub.store.save_session_schedule(&c2).unwrap();
+        let due2 = c2.next_run_at.expect("cron2 next_run_at");
+        hub.schedules.set_test_clock(Some(due2));
+        let (claimed2, _) = hub.schedules.claim_due(&hub);
+        assert_eq!(claimed2.len(), 1);
+        hub.schedules.set_test_clock(Some(due2 + 1_000));
+        let _ = hub
+            .schedules
+            .update(
+                &hub,
+                UpdateScheduleInput {
+                    id: c2.id.clone(),
+                    name: Some("Cron Errors Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = hub.schedules.finish_dispatch(
+            &hub,
+            claimed2.into_iter().next().unwrap(),
+            ScheduledDeliverOutcome::Failed("boom".into()),
+        );
+        let after2 = hub.schedules.get(&hub, &c2.id).unwrap();
+        assert_eq!(after2.name, "Cron Errors Renamed");
+        assert_eq!(after2.consecutive_errors, MAX_CONSECUTIVE_ERRORS);
+        assert_eq!(after2.last_status.as_deref(), Some("failed"));
+        assert!(!after2.enabled, "circuit breaker must trip even after metadata edit in flight");
+        assert_eq!(after2.paused_reason.as_deref(), Some("consecutive_errors"));
+
+        // 3) Metadata-only edit on an in-flight expiring Cron (next_run_at == None after claim)
+        // must still disable with paused_reason == "expired".
+        let c3_due_base = due2 + 10_000;
+        hub.schedules.set_test_clock(Some(c3_due_base));
+        let preview3 = parse_cron("*/5 * * * *").unwrap().next_ms(c3_due_base).unwrap();
+        let c3 = hub
+            .schedules
+            .create(
+                &hub,
+                CreateScheduleInput {
+                    session_id: "s-cron-meta".into(),
+                    name: Some("Cron Expiring".into()),
+                    prompt: "Last run".into(),
+                    cron: Some("*/5 * * * *".into()),
+                    delay_seconds: None,
+                    run_at: None,
+                    overlap_policy: None,
+                    max_runs: None,
+                    expires_at: Some(json!(preview3 + 60_000)),
+                    enabled: Some(true),
+                    created_by: "user".into(),
+                },
+            )
+            .unwrap()
+            .schedule;
+        hub.schedules.set_test_clock(Some(preview3));
+        let (claimed3, _) = hub.schedules.claim_due(&hub);
+        assert_eq!(claimed3.len(), 1);
+        assert!(hub.schedules.get(&hub, &c3.id).unwrap().next_run_at.is_none());
+        hub.schedules.set_test_clock(Some(preview3 + 1_000));
+        let _ = hub
+            .schedules
+            .update(
+                &hub,
+                UpdateScheduleInput {
+                    id: c3.id.clone(),
+                    name: Some("Cron Expiring Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = hub.schedules.finish_dispatch(
+            &hub,
+            claimed3.into_iter().next().unwrap(),
+            ScheduledDeliverOutcome::Sent,
+        );
+        let after3 = hub.schedules.get(&hub, &c3.id).unwrap();
+        assert_eq!(after3.name, "Cron Expiring Renamed");
+        assert_eq!(after3.run_count, 1);
+        assert!(!after3.enabled);
+        assert_eq!(after3.paused_reason.as_deref(), Some("expired"));
+
+        // 4) Changing the Cron expression in flight must NOT overwrite the newly rescheduled slot.
+        let c4_base = preview3 + 10_000;
+        hub.schedules.set_test_clock(Some(c4_base));
+        let c4 = hub
+            .schedules
+            .create(
+                &hub,
+                CreateScheduleInput {
+                    session_id: "s-cron-meta".into(),
+                    name: Some("Cron Resched".into()),
+                    prompt: "Old slot".into(),
+                    cron: Some("*/5 * * * *".into()),
+                    delay_seconds: None,
+                    run_at: None,
+                    overlap_policy: None,
+                    max_runs: Some(1),
+                    expires_at: None,
+                    enabled: Some(true),
+                    created_by: "user".into(),
+                },
+            )
+            .unwrap()
+            .schedule;
+        let due4 = c4.next_run_at.unwrap();
+        hub.schedules.set_test_clock(Some(due4));
+        let (claimed4, _) = hub.schedules.claim_due(&hub);
+        assert_eq!(claimed4.len(), 1);
+        hub.schedules.set_test_clock(Some(due4 + 1_000));
+        let resched4 = hub
+            .schedules
+            .update(
+                &hub,
+                UpdateScheduleInput {
+                    id: c4.id.clone(),
+                    cron: Some("0 * * * *".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = hub.schedules.finish_dispatch(
+            &hub,
+            claimed4.into_iter().next().unwrap(),
+            ScheduledDeliverOutcome::Sent,
+        );
+        let after4 = hub.schedules.get(&hub, &c4.id).unwrap();
+        assert!(after4.enabled, "rescheduled Cron must stay enabled");
+        assert_eq!(after4.cron_expr.as_deref(), Some("0 * * * *"));
+        assert_eq!(after4.next_run_at, resched4.next_run_at);
+        assert_eq!(after4.run_count, 0);
     }
 }

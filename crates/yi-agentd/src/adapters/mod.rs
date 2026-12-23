@@ -14,8 +14,8 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::mpsc;
 
 /// Tells the model in chat mode how to show diagrams, media, and interactive animations: Yi Console renders Markdown embeds in replies.
@@ -276,12 +276,93 @@ pub fn std_command(program: &Path, args: &[String]) -> std::process::Command {
     c
 }
 
+/// Maximum number of bytes retained per diagnostic stderr line while still draining the rest of
+/// the line to `\n` so the child never hits `SIGPIPE`/`EPIPE`.
+const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
+
+/// Bounded capacity of the async stdin writer channel so large JSON frames (e.g. base64 images)
+/// never block adapter `select!` loops while stdout is simultaneously draining.
+const STDIN_QUEUE_CAPACITY: usize = 64;
+
+/// Line reader that decodes non-UTF-8 bytes lossily instead of aborting on `InvalidData`.
+/// Cancellation-safe: partial bytes stay buffered in `self.buf` across cancelled `tokio::select!` branches.
+pub struct LossyLines<R> {
+    reader: R,
+    buf: Vec<u8>,
+}
+
+impl<R> LossyLines<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl<R: AsyncBufRead + Unpin> LossyLines<R> {
+    pub async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        let n = self.reader.read_until(b'\n', &mut self.buf).await?;
+        if n == 0 && self.buf.is_empty() {
+            return Ok(None);
+        }
+        if self.buf.last() == Some(&b'\n') {
+            self.buf.pop();
+            if self.buf.last() == Some(&b'\r') {
+                self.buf.pop();
+            }
+        }
+        let bytes = std::mem::take(&mut self.buf);
+        let line = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
+        Ok(Some(line))
+    }
+}
+
+/// Read one `\n`-delimited line lossily, retaining at most `max_bytes` while still draining any
+/// remaining bytes up to `\n` or EOF so diagnostic stderr streams never close early or OOM.
+async fn read_lossy_capped_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let mut saw_any = false;
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos.min(max_bytes.saturating_sub(buf.len()));
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let take = avail.len().min(max_bytes.saturating_sub(buf.len()));
+        buf.extend_from_slice(&avail[..take]);
+        let len = avail.len();
+        reader.consume(len);
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
 /// A child process that talks line-delimited JSON
 pub struct JsonProc {
     pub child: Child,
-    pub stdin: ChildStdin,
-    pub stdout: tokio::io::Lines<BufReader<ChildStdout>>,
+    stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
+    pub stdout: LossyLines<BufReader<ChildStdout>>,
     pub stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
     /// The child's whole process tree; killing only `child` would orphan node.exe behind a `cmd /c tool.cmd` shim.
     /// Dropping it (session ended, probe done, daemon shutting down) kills whatever is still running in the tree
     tree: crate::proctree::Tree,
@@ -320,14 +401,30 @@ impl JsonProc {
         crate::proctree::prepare(&mut cmd);
         let mut child = cmd.spawn()?;
         let tree = crate::proctree::Tree::attach(&child);
-        let stdin = child.stdin.take().expect("stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let mut stdin = child.stdin.take().expect("stdin");
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(STDIN_QUEUE_CAPACITY);
+        tokio::spawn(async move {
+            while let Some(bytes) = stdin_rx.recv().await {
+                if stdin.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                if stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+        });
+        let stdout = LossyLines::new(BufReader::new(child.stdout.take().expect("stdout")));
         let stderr = child.stderr.take().expect("stderr");
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let t2 = tail.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            while let Ok(Some(l)) =
+                read_lossy_capped_line(&mut reader, &mut buf, MAX_STDERR_LINE_BYTES).await
+            {
                 let mut t = t2.lock().unwrap();
                 t.push_back(l);
                 if t.len() > 30 {
@@ -337,9 +434,10 @@ impl JsonProc {
         });
         Ok(JsonProc {
             child,
-            stdin,
+            stdin_tx: Some(stdin_tx),
             stdout,
             stderr_tail: tail,
+            stderr_task: Some(stderr_task),
             tree,
         })
     }
@@ -347,8 +445,15 @@ impl JsonProc {
     pub async fn send(&mut self, v: &serde_json::Value) -> std::io::Result<()> {
         let mut s = serde_json::to_string(v)?;
         s.push('\n');
-        self.stdin.write_all(s.as_bytes()).await?;
-        self.stdin.flush().await
+        let Some(tx) = self.stdin_tx.as_ref() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "child stdin closed",
+            ));
+        };
+        tx.send(s.into_bytes()).await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "child stdin closed")
+        })
     }
 
     pub fn stderr_tail_snapshot(&self) -> Vec<String> {
@@ -356,40 +461,66 @@ impl JsonProc {
     }
 
     /// Wait for the process to exit; returns an error message for the user (None on a normal exit)
-    pub async fn finish(mut self, killed: bool) -> Option<String> {
+    pub async fn finish(self, killed: bool) -> Option<String> {
+        self.finish_with_timeout(killed, std::time::Duration::from_secs(5))
+            .await
+    }
+
+    async fn finish_with_timeout(
+        mut self,
+        killed: bool,
+        wait_timeout: std::time::Duration,
+    ) -> Option<String> {
         if killed {
             self.tree.kill();
             let _ = self.child.start_kill();
         }
-        drop(self.stdin);
-        let status =
-            match tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait()).await
-            {
-                Ok(Ok(s)) => Some(s),
-                _ => {
+        // Drop the sender so the writer task flushes any queued frames and closes ChildStdin (EOF).
+        drop(self.stdin_tx.take());
+        let (status, timed_out, wait_err) =
+            match tokio::time::timeout(wait_timeout, self.child.wait()).await {
+                Ok(Ok(s)) => (Some(s), false, None),
+                Ok(Err(e)) => {
                     self.tree.kill();
                     let _ = self.child.start_kill();
-                    None
+                    (None, false, Some(e))
+                }
+                Err(_) => {
+                    self.tree.kill();
+                    let _ = self.child.start_kill();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        self.child.wait(),
+                    )
+                    .await;
+                    (None, true, None)
                 }
             };
         if killed {
             return None;
         }
-        match status {
-            Some(s) if s.success() => None,
-            Some(s) => {
-                let tail = self.stderr_tail.lock().unwrap();
-                let tail: Vec<String> = tail.iter().cloned().collect();
-                Some(format!(
-                    "Process exited ({s}){}",
-                    if tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n{}", tail.join("\n"))
-                    }
-                ))
-            }
-            None => None,
+        if matches!(status, Some(s) if s.success()) {
+            return None;
+        }
+        if let Some(handle) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), handle).await;
+        }
+        let tail = self.stderr_tail_snapshot();
+        let suffix = if tail.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", tail.join("\n"))
+        };
+        if let Some(s) = status {
+            Some(format!("Process exited ({s}){suffix}"))
+        } else if timed_out {
+            Some(format!(
+                "Process did not exit cleanly after EOF (timed out){suffix}"
+            ))
+        } else if let Some(e) = wait_err {
+            Some(format!("Failed to wait for process ({e}){suffix}"))
+        } else {
+            None
         }
     }
 }
@@ -688,5 +819,205 @@ mod tests {
 
         spec.client_mcp_instructions = Some("   ".into());
         assert!(super::acp_client_mcp_reminder(&spec).is_none());
+    }
+
+    #[tokio::test]
+    async fn lossy_lines_decodes_invalid_utf8_crlf_and_preserves_partial_on_cancel() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let raw: &[u8] = b"\xff\xfe\nok\r\n\ntail\x80";
+        let mut lines = super::LossyLines::new(BufReader::new(std::io::Cursor::new(raw)));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("\u{FFFD}\u{FFFD}"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ok"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(""));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("tail\u{FFFD}"));
+        assert_eq!(lines.next_line().await.unwrap(), None);
+
+        // Verify cancellation safety across partial reads (matching tokio::select! usage).
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut duplex_lines = super::LossyLines::new(BufReader::new(reader));
+        writer.write_all(b"partial").await.unwrap();
+        let pending = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            duplex_lines.next_line(),
+        )
+        .await;
+        assert!(pending.is_err(), "incomplete line must stay pending until delimiter");
+        writer.write_all(b"-\xff\r\n").await.unwrap();
+        drop(writer);
+        assert_eq!(
+            duplex_lines.next_line().await.unwrap().as_deref(),
+            Some("partial-\u{FFFD}")
+        );
+        assert_eq!(duplex_lines.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn read_lossy_capped_line_survives_invalid_utf8_and_caps_overlong_lines() {
+        let raw: &[u8] = b"bad \xff\xfe bytes\n1234567890abcdef\nafter\r\n";
+        let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(raw));
+        let mut buf = Vec::new();
+        assert_eq!(
+            super::read_lossy_capped_line(&mut reader, &mut buf, 16)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("bad \u{FFFD}\u{FFFD} bytes")
+        );
+        assert_eq!(
+            super::read_lossy_capped_line(&mut reader, &mut buf, 8)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("12345678")
+        );
+        assert_eq!(
+            super::read_lossy_capped_line(&mut reader, &mut buf, 16)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("after")
+        );
+        assert_eq!(
+            super::read_lossy_capped_line(&mut reader, &mut buf, 16)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn json_proc_handles_non_utf8_stdout_and_stderr_without_sigpipe() {
+        #[cfg(unix)]
+        let (prog, args) = (
+            std::path::Path::new("sh"),
+            vec![
+                "-c".to_string(),
+                r#"printf 'bad \377\376\n' >&2; printf 'after\n' >&2; printf '\377\376\n{"ok":true}\n'"#
+                    .to_string(),
+            ],
+        );
+        #[cfg(windows)]
+        let (prog, args) = (
+            std::path::Path::new("powershell"),
+            vec![
+                "-NoProfile".to_string(),
+                "-InputFormat".to_string(),
+                "None".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "$e=[Console]::OpenStandardError(); $eb=[byte[]]@(98,97,100,32,255,254,10,97,102,116,101,114,10); $e.Write($eb,0,$eb.Length); $e.Flush(); $o=[Console]::OpenStandardOutput(); $ob=[byte[]]@(255,254,10,123,34,111,107,34,58,116,114,117,101,125,10); $o.Write($ob,0,$ob.Length); $o.Flush()"
+                    .to_string(),
+            ],
+        );
+
+        let mut p = super::JsonProc::spawn(prog, &args, &std::env::temp_dir()).unwrap();
+        let line1 = p.stdout.next_line().await.unwrap().unwrap();
+        assert_eq!(line1, "\u{FFFD}\u{FFFD}");
+        let line2 = p.stdout.next_line().await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line2).unwrap(), json!({"ok": true}));
+        assert_eq!(p.stdout.next_line().await.unwrap(), None);
+
+        let tail_arc = p.stderr_tail.clone();
+        assert_eq!(p.finish(false).await, None, "child must exit cleanly without SIGPIPE");
+
+        // Wait briefly for the background stderr drain task to record the final line.
+        let mut captured = Vec::new();
+        for _ in 0..50 {
+            captured = tail_arc.lock().unwrap().iter().cloned().collect();
+            if captured.iter().any(|l| l == "after") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            captured.iter().any(|l| l.contains("bad \u{FFFD}\u{FFFD}")),
+            "stderr tail should decode invalid UTF-8 lossily: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|l| l == "after"),
+            "stderr drain must continue past invalid UTF-8 bytes: {captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn json_proc_stdin_writer_delivers_json_and_closes_cleanly_on_eof() {
+        #[cfg(unix)]
+        let (prog, args) = (
+            std::path::Path::new("sh"),
+            vec![
+                "-c".to_string(),
+                r#"while IFS= read -r line; do printf '%s\n' "$line"; done"#.to_string(),
+            ],
+        );
+        #[cfg(windows)]
+        let (prog, args) = (
+            std::path::Path::new("powershell"),
+            vec![
+                "-NoProfile".to_string(),
+                "-InputFormat".to_string(),
+                "None".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "while ($null -ne ($line=[Console]::In.ReadLine())) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }"
+                    .to_string(),
+            ],
+        );
+
+        let mut p = super::JsonProc::spawn(prog, &args, &std::env::temp_dir()).unwrap();
+        p.send(&json!({"echo": 42})).await.unwrap();
+        let line1 = p.stdout.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line1).unwrap(),
+            json!({"echo": 42})
+        );
+        p.send(&json!({"echo": 43})).await.unwrap();
+        let line2 = p.stdout.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line2).unwrap(),
+            json!({"echo": 43})
+        );
+        // Process remains blocked reading stdin until finish(false) closes the writer channel (EOF).
+        assert_eq!(p.finish(false).await, None);
+    }
+
+    #[tokio::test]
+    async fn json_proc_finish_reports_timeout_error_with_stderr_tail() {
+        #[cfg(unix)]
+        let (prog, args) = (
+            std::path::Path::new("sh"),
+            vec![
+                "-c".to_string(),
+                r#"printf 'hanging\n' >&2; printf 'ready\n'; exec sleep 30"#.to_string(),
+            ],
+        );
+        #[cfg(windows)]
+        let (prog, args) = (
+            std::path::Path::new("powershell"),
+            vec![
+                "-NoProfile".to_string(),
+                "-InputFormat".to_string(),
+                "None".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "$e=[Console]::OpenStandardError(); $eb=[byte[]]@(104,97,110,103,105,110,103,10); $e.Write($eb,0,$eb.Length); $e.Flush(); $o=[Console]::OpenStandardOutput(); $ob=[byte[]]@(114,101,97,100,121,10); $o.Write($ob,0,$ob.Length); $o.Flush(); Start-Sleep -Seconds 30"
+                    .to_string(),
+            ],
+        );
+
+        let mut p = super::JsonProc::spawn(prog, &args, &std::env::temp_dir()).unwrap();
+        assert_eq!(p.stdout.next_line().await.unwrap().as_deref(), Some("ready"));
+        for _ in 0..50 {
+            if p.stderr_tail_snapshot().iter().any(|l| l == "hanging") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let err = p
+            .finish_with_timeout(false, std::time::Duration::from_millis(250))
+            .await
+            .expect("unclean timeout exit must report an error");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(err.contains("hanging"), "stderr tail missing from timeout error: {err}");
     }
 }

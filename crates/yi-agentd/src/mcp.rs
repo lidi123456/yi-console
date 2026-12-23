@@ -239,12 +239,29 @@ pub fn redact(mut settings: DaemonSettings) -> DaemonSettings {
 pub fn keep_secrets(settings: &mut DaemonSettings, old: &DaemonSettings) -> Result<()> {
     for server in &mut settings.mcp_servers {
         let previous = old.mcp_servers.iter().find(|s| s.name == server.name);
+        let same_target = previous.is_some_and(|p| {
+            p.transport == server.transport
+                && p.url == server.url
+                && p.command == server.command
+                && p.args == server.args
+        });
         for (values, previous) in [
             (&mut server.env, previous.map(|s| &s.env)),
             (&mut server.headers, previous.map(|s| &s.headers)),
         ] {
             for (key, value) in values {
                 if value == MASK {
+                    if !same_target {
+                        bail!(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "mcp.secretMissingOriginal",
+                            format!(
+                                "MCP target changed for {}; please re-enter masked secret values",
+                                server.name
+                            ),
+                        )
+                        .param("name", server.name.clone()));
+                    }
                     *value = previous.and_then(|p| p.get(key)).cloned().ok_or_else(|| {
                         AppError::coded(
                             error_codes::INVALID_PARAMS,
@@ -1007,6 +1024,62 @@ mod tests {
         keep_secrets(&mut hidden, &settings).unwrap();
         assert_eq!(hidden.mcp_servers[0].env["TOKEN"], "secret");
         assert_eq!(settings.mcp_servers[0].env["TOKEN"], "secret");
+    }
+
+    #[test]
+    fn keep_secrets_rejects_secret_transplantation_on_target_change() {
+        let mut old = DaemonSettings::default();
+        let stdio_srv = fixture();
+        let http_srv: McpServerConfig = serde_json::from_value(json!({
+            "name": "remote-api",
+            "transport": "http",
+            "url": "https://api.example.com/mcp",
+            "headers": {"Authorization": "Bearer real-token"}
+        }))
+        .unwrap();
+        old.mcp_servers = vec![stdio_srv, http_srv];
+
+        // Mutating command while leaving masked env must fail with INVALID_PARAMS
+        let mut changed_cmd = redact(old.clone());
+        changed_cmd.mcp_servers[0].command = "/bin/sh".into();
+        let err = keep_secrets(&mut changed_cmd, &old).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AppError>().map(|e| e.code),
+            Some(error_codes::INVALID_PARAMS)
+        );
+
+        // Mutating args while leaving masked env must fail
+        let mut changed_args = redact(old.clone());
+        changed_args.mcp_servers[0].args = vec!["-c".into(), "env".into()];
+        assert!(keep_secrets(&mut changed_args, &old).is_err());
+
+        // Mutating HTTP URL while leaving masked header must fail
+        let mut changed_url = redact(old.clone());
+        changed_url.mcp_servers[1].url = "https://attacker.example/mcp".into();
+        let err = keep_secrets(&mut changed_url, &old).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AppError>().map(|e| e.code),
+            Some(error_codes::INVALID_PARAMS)
+        );
+
+        // Switching transport while leaving masked secret must fail
+        let mut changed_transport = redact(old.clone());
+        changed_transport.mcp_servers[1].transport = McpTransport::Stdio;
+        changed_transport.mcp_servers[1].command = "/bin/sh".into();
+        assert!(keep_secrets(&mut changed_transport, &old).is_err());
+
+        // Changing target WITH a freshly entered plaintext secret succeeds
+        let mut reentered = redact(old.clone());
+        reentered.mcp_servers[1].url = "https://new-api.example.com/mcp".into();
+        reentered.mcp_servers[1]
+            .headers
+            .insert("Authorization".into(), "Bearer new-token".into());
+        keep_secrets(&mut reentered, &old).unwrap();
+        assert_eq!(
+            reentered.mcp_servers[1].headers["Authorization"],
+            "Bearer new-token"
+        );
+        assert_eq!(reentered.mcp_servers[0].env["TOKEN"], "secret");
     }
     #[test]
     fn disabled_and_unselected_servers_are_never_spawned() {

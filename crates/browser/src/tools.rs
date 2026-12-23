@@ -14,7 +14,6 @@ pub const MAX_OUTPUT: usize = 50_000;
 pub const READ_ONLY: &[&str] = &["navigate", "snapshot", "get", "scroll", "wait"];
 
 pub fn category(tool: &str, args: &Value) -> Option<&'static str> {
-    let reading = matches!(args["action"].as_str(), None | Some("get"));
     Some(match tool {
         "browser_open" | "browser_tabs" => "navigate",
         "browser_snapshot" | "browser_screenshot" | "browser_find" => "snapshot",
@@ -36,7 +35,6 @@ pub fn category(tool: &str, args: &Value) -> Option<&'static str> {
         "browser_download" => "download",
         "browser_set" => "interact",
         "browser_eval" => "eval",
-        "browser_cookies" | "browser_storage" if reading => "get",
         "browser_cookies" | "browser_storage" => "storage",
         _ => return None,
     })
@@ -289,7 +287,7 @@ impl Outcome {
 /// scheme://host[:port] of a URL
 pub fn origin(url: &str) -> String {
     match url.split_once("://") {
-        Some((scheme, rest)) => format!("{scheme}://{}", rest.split(['/', '?', '#']).next().unwrap_or("")),
+        Some((scheme, rest)) => format!("{scheme}://{}", rest.split(['/', '\\', '?', '#']).next().unwrap_or("")),
         None => url.to_string(),
     }
 }
@@ -586,8 +584,11 @@ mod tests {
         assert_eq!(category("browser_network", &json!({"action": "route"})), Some("network"));
         assert_eq!(category("browser_network", &json!({"action": "detail"})), Some("get"));
         assert_eq!(category("browser_wait", &json!({"fn": "1"})), Some("eval"));
-        assert_eq!(category("browser_cookies", &json!({})), Some("get"));
+        assert_eq!(category("browser_cookies", &json!({})), Some("storage"));
+        assert_eq!(category("browser_cookies", &json!({"action": "get"})), Some("storage"));
         assert_eq!(category("browser_cookies", &json!({"action": "set"})), Some("storage"));
+        assert_eq!(category("browser_storage", &json!({})), Some("storage"));
+        assert_eq!(category("browser_storage", &json!({"action": "get"})), Some("storage"));
         assert_eq!(category("browser_storage", &json!({"action": "clear"})), Some("storage"));
         assert_eq!(category("browser_click", &json!({"kind": "focus"})), Some("interact"));
     }
@@ -606,13 +607,15 @@ mod tests {
     #[test]
     fn plan_mode_allows_reading_and_navigation_only() {
         let allowed = |t: &str, a: Value| READ_ONLY.contains(&category(t, &a).unwrap());
-        for t in ["browser_open", "browser_snapshot", "browser_get", "browser_console", "browser_screenshot", "browser_wait", "browser_scroll", "browser_tabs", "browser_find", "browser_cookies", "browser_storage"] {
+        for t in ["browser_open", "browser_snapshot", "browser_get", "browser_console", "browser_screenshot", "browser_wait", "browser_scroll", "browser_tabs", "browser_find"] {
             assert!(allowed(t, json!({})), "{t}");
         }
-        for t in ["browser_click", "browser_fill", "browser_type", "browser_select", "browser_check", "browser_press", "browser_dialog", "browser_upload", "browser_download", "browser_set", "browser_eval", "browser_drag"] {
+        for t in ["browser_click", "browser_fill", "browser_type", "browser_select", "browser_check", "browser_press", "browser_dialog", "browser_upload", "browser_download", "browser_set", "browser_eval", "browser_drag", "browser_cookies", "browser_storage"] {
             assert!(!allowed(t, json!({})), "{t}");
         }
+        assert!(!allowed("browser_cookies", json!({"action": "get", "all": true})));
         assert!(!allowed("browser_cookies", json!({"action": "set"})));
+        assert!(!allowed("browser_storage", json!({"action": "get"})));
         assert!(!allowed("browser_wait", json!({"fn": "x"})));
     }
 

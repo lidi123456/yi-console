@@ -65,13 +65,19 @@ impl Hub {
             (i.agent_id(), i.account_id.clone())
         };
         if let Some(r) = resets_at {
-            return self.plan_resume(sid, r, limit, false);
+            return self.plan_resume(sid, r, limit, false, None);
         }
         let Some(agent_id) = agent_id else {
             return self.emit(sid, 0, limit_event("skipped", None, limit, None, Some("unknown")));
         };
-        // The agent didn't say when it resets: ask the quota probe for the exhausted window
-        rt.turn.lock().unwrap().limit_probing = true;
+        // The agent didn't say when it resets: ask the quota probe for the exhausted window.
+        // Capture `(resume_token, account_id)` before spawning so clear/rewind/manual-send/account-switch
+        // while the probe is in flight prevents arming a stale auto-resume.
+        let expected_token = {
+            let mut turn_rt = rt.turn.lock().unwrap();
+            turn_rt.limit_probing = true;
+            turn_rt.resume_token
+        };
         let hub = self.clone();
         let sid = sid.to_string();
         tokio::spawn(async move {
@@ -89,9 +95,22 @@ impl Hub {
                 .and_then(|q| exhausted_reset(&q, now_ms())),
                 None => None,
             };
-            rt.turn.lock().unwrap().limit_probing = false;
+            let token_matches = {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                let same = turn_rt.resume_token == expected_token;
+                if same {
+                    turn_rt.limit_probing = false;
+                }
+                same
+            };
+            if rt.deleted.load(Ordering::Acquire) || !token_matches {
+                return;
+            }
+            if rt.info.lock().unwrap().account_id != account_id {
+                return;
+            }
             match reset {
-                Some(r) => hub.plan_resume(&sid, r, limit, true),
+                Some(r) => hub.plan_resume(&sid, r, limit, true, Some((expected_token, account_id))),
                 None => hub.emit(&sid, 0, limit_event("skipped", None, limit, None, Some("unknown"))),
             }
         });
@@ -132,8 +151,16 @@ impl Hub {
     }
 
     /// Decide whether to continue automatically and arm the timer. `late`: decided after the turn already ended (via the probe),
-    /// so if the user has carried on meanwhile, leave it alone
-    fn plan_resume(self: &Arc<Self>, sid: &str, resets_at: i64, limit: Option<String>, late: bool) {
+    /// so if the user has carried on meanwhile, leave it alone. When `expected` is provided, verify both `resume_token`
+    /// and `account_id` still match before arming.
+    pub(super) fn plan_resume(
+        self: &Arc<Self>,
+        sid: &str,
+        resets_at: i64,
+        limit: Option<String>,
+        late: bool,
+        expected: Option<(u64, Option<String>)>,
+    ) {
         let Ok(rt) = self.get(sid) else {
             return;
         };
@@ -148,6 +175,14 @@ impl Hub {
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
                 return;
+            }
+            if let Some((expected_token, ref expected_account)) = expected {
+                if rt.turn.lock().unwrap().resume_token != expected_token {
+                    return;
+                }
+                if rt.info.lock().unwrap().account_id != *expected_account {
+                    return;
+                }
             }
             let (info, decision, changed) = {
                 let mut i = rt.info.lock().unwrap();
@@ -249,8 +284,9 @@ impl Hub {
     }
 
     /// Send the continue message. `token` is the timer's (`None`: the user clicked "Continue now")
-    fn fire_resume(self: &Arc<Self>, sid: &str, token: Option<u64>, reason: &str) -> Result<()> {
+    pub(super) fn fire_resume(self: &Arc<Self>, sid: &str, token: Option<u64>, reason: &str) -> Result<()> {
         let rt = self.get(sid)?;
+        let _delivery = rt.delivery_lock.lock().unwrap();
         enum Trigger {
             Active(AutoResume),
             Paused(AutoResumePaused),
@@ -309,15 +345,17 @@ impl Hub {
         if matches!(
             info.status,
             SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting
-        ) {
+        ) || rt.busy_transition_error().is_some()
+        {
             cancel("busy");
             return Ok(());
         }
         self.emit(sid, 0, limit_event("resumed", resets_at, limit, None, Some(reason)));
-        self.send(sid, &self.continue_text(&info), vec![], false, None)
+        let text = self.continue_text(&info);
+        self.send_with_delivery_locked(&rt, &text, vec![], vec![], true, SendDelivery::Queue, None, vec![], false)
     }
 
-    /// Drop the pending automatic continue; returns whether there was one
+    /// Drop the pending automatic continue (and invalidate any in-flight quota probe); returns whether one was armed
     pub fn cancel_resume(&self, sid: &str, reason: &str) -> bool {
         let Ok(rt) = self.get(sid) else {
             return false;
@@ -327,6 +365,14 @@ impl Hub {
             if rt.deleted.load(Ordering::Acquire) {
                 return false;
             }
+            // Unconditionally clear `limit_probing` and bump `resume_token` under `persist_lock`
+            // even when `auto_resume` is not yet armed, closing the TOCTOU window where an async
+            // quota probe clears `limit_probing` before entering `plan_resume`.
+            {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                turn_rt.limit_probing = false;
+                turn_rt.resume_token = turn_rt.resume_token.wrapping_add(1);
+            }
             let (info, pending) = {
                 let mut i = rt.info.lock().unwrap();
                 let Some(p) = i.auto_resume.take() else {
@@ -334,7 +380,6 @@ impl Hub {
                 };
                 (i.clone(), p)
             };
-            rt.turn.lock().unwrap().resume_token += 1;
             let _ = self.store.save_session(&info);
             self.broadcast_updated(&info);
             pending
@@ -485,7 +530,16 @@ impl Hub {
                     0,
                     limit_event("resumed", Some(resets_at), limit, None, Some("restored")),
                 );
-                self.send(sid, &self.continue_text(&info), vec![], false, None)
+                self.send_with_delivery(
+                    sid,
+                    &self.continue_text(&info),
+                    vec![],
+                    true,
+                    SendDelivery::Queue,
+                    None,
+                    vec![],
+                    false,
+                )
             }
             RestoreOutcome::Probe { limit } => {
                 self.fallback_plan_resume(sid, None, limit);
@@ -629,13 +683,22 @@ impl Hub {
             if let Some(acc) = &next_active {
                 self.apply_account_switch(&rt, acc, "account_deleted", true, true);
             } else {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                if rt.deleted.load(Ordering::Acquire) {
+                    continue;
+                }
                 let (sid, is_term, busy) = {
                     let i = rt.info.lock().unwrap();
+                    if i.account_id.as_deref() != Some(account_id) {
+                        continue;
+                    }
                     (
                         i.id.clone(),
                         i.mode == SessionMode::Terminal,
                         i.mode == SessionMode::Structured
                             && (matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                                || (i.status == SessionStatus::Starting
+                                    && i.turn.as_ref().is_some_and(|t| t.ended_at.is_none()))
                                 || !i.background_tasks.is_empty()
                                 || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)),
                     )
@@ -648,7 +711,7 @@ impl Hub {
                     if is_term {
                         crate::tmux::kill(&crate::tmux::session_name(&sid));
                     }
-                } else {
+                } else if self.running_tx(&rt).is_some() {
                     rt.proc.lock().unwrap().restart_pending = true;
                 }
                 self.set_info_any(&rt, |i| {
@@ -682,21 +745,30 @@ impl Hub {
                 i.account_label = Some(acc.label.clone());
                 true
             });
+            let _delivery = rt.delivery_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                continue;
+            }
             let info = rt.info.lock().unwrap().clone();
+            if info.account_id.as_deref() != Some(acc.id.as_str()) {
+                continue;
+            }
             if self.running_tx(&rt).is_some() {
                 let desktop = info.computer_use && self.desktop.mcp_config(&info.id).is_some();
                 let resolved = self.accounts.resolve(agent, info.account_id.as_deref());
                 let expected = self.session_launch_fingerprint(&self.settings.read().unwrap(), &info, desktop, resolved.as_ref());
                 let fingerprint_changed = rt.proc.lock().unwrap().mcp_fingerprint != expected;
                 if fingerprint_changed {
-                    if matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                    let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                        || (info.status == SessionStatus::Starting
+                            && info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()))
                         || !info.background_tasks.is_empty()
-                        || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
-                    {
+                        || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed);
+                    if busy {
                         rt.proc.lock().unwrap().restart_pending = true;
                     } else {
                         // Drop the proc mutex before set_info_any acquires persist_lock, keeping
-                        // lock order consistent with event emission (persist_lock -> proc).
+                        // lock order consistent with event emission (delivery_lock -> persist_lock -> proc).
                         let retired_tx = rt.proc.lock().unwrap().retire_cmd();
                         if let Some(tx) = retired_tx {
                             let _ = tx.send(AdapterCmd::Kill);
@@ -785,17 +857,25 @@ impl Hub {
         let mut was_live_terminal = false;
         if is_terminal && switched {
             self.guess_terminal_session(sid).await;
-            let has_tx = self.running_tx(&rt).is_some();
             let tmux_name = crate::tmux::session_name(sid);
-            was_live_terminal = has_tx || crate::tmux::alive(&tmux_name);
-            if was_live_terminal {
-                let retired_tx = rt.proc.lock().unwrap().retire_cmd();
-                if let Some(tx) = retired_tx {
-                    let _ = tx.send(AdapterCmd::Kill);
+            let retired_tx = {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                if rt.deleted.load(Ordering::Acquire) {
+                    return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
                 }
-                if !crate::tmux::kill_and_wait(&tmux_name).await {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let has_tx = self.running_tx(&rt).is_some();
+                was_live_terminal = has_tx || crate::tmux::alive(&tmux_name);
+                if was_live_terminal {
+                    rt.proc.lock().unwrap().retire_cmd()
+                } else {
+                    None
                 }
+            };
+            if let Some(tx) = retired_tx {
+                let _ = tx.send(AdapterCmd::Kill);
+            }
+            if was_live_terminal && !crate::tmux::kill_and_wait(&tmux_name).await {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }
 
@@ -921,35 +1001,42 @@ impl Hub {
         } else {
             false
         };
-        let is_terminal = cur.mode == SessionMode::Terminal;
         // Passive host-wide syncs should not wake or append timeline markers on already-exited sessions;
         // Level-2 handoff digests are built lazily on next launch in `spec_for`.
-        let silent = silent_if_inactive
-            && matches!(cur.status, SessionStatus::Exited | SessionStatus::Error)
-            && self.running_tx(rt).is_none()
-            && cur.background_tasks.is_empty()
-            && !rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
-            && (!is_terminal || !crate::tmux::alive(&crate::tmux::session_name(&cur.id)));
-        if silent {
-            {
-                let mut turn_rt = rt.turn.lock().unwrap();
-                if copied || turn_rt.pending_handoff.as_deref().is_some_and(|h| h.starts_with("<yi-account-handoff>")) {
-                    turn_rt.pending_handoff = None;
-                }
+        // Re-check liveness under `delivery_lock` so a concurrent send starting a turn cannot be clobbered.
+        if silent_if_inactive {
+            let _delivery = rt.delivery_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                return rt.info.lock().unwrap().clone();
             }
-            self.set_info_any(rt, |i| {
-                i.account_id = Some(to_acc.id.clone());
-                i.account_label = Some(to_acc.label.clone());
-                i.auto_resume_paused = None;
-                i.limit_hits = 0;
-                if !copied {
-                    i.external_id = None;
-                    i.synced_users = None;
+            let live_cur = rt.info.lock().unwrap().clone();
+            let is_terminal = live_cur.mode == SessionMode::Terminal;
+            let silent = matches!(live_cur.status, SessionStatus::Exited | SessionStatus::Error)
+                && self.running_tx(rt).is_none()
+                && live_cur.background_tasks.is_empty()
+                && !rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+                && (!is_terminal || !crate::tmux::alive(&crate::tmux::session_name(&live_cur.id)));
+            if silent {
+                {
+                    let mut turn_rt = rt.turn.lock().unwrap();
+                    if copied || turn_rt.pending_handoff.as_deref().is_some_and(|h| h.starts_with("<yi-account-handoff>")) {
+                        turn_rt.pending_handoff = None;
+                    }
                 }
-                true
-            });
-            rt.proc.lock().unwrap().clear_commands();
-            return rt.info.lock().unwrap().clone();
+                self.set_info_any(rt, |i| {
+                    i.account_id = Some(to_acc.id.clone());
+                    i.account_label = Some(to_acc.label.clone());
+                    i.auto_resume_paused = None;
+                    i.limit_hits = 0;
+                    if !copied {
+                        i.external_id = None;
+                        i.synced_users = None;
+                    }
+                    true
+                });
+                rt.proc.lock().unwrap().clear_commands();
+                return rt.info.lock().unwrap().clone();
+            }
         }
         let has_history = cur.external_id.is_some()
             || self.store.count_user_messages(&cur.id).unwrap_or(0) > 0;
@@ -967,10 +1054,10 @@ impl Hub {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_apply_account_switch(
+    pub(super) fn finish_apply_account_switch(
         &self,
         rt: &Arc<SessionRt>,
-        cur: &SessionInfo,
+        _cur: &SessionInfo,
         to_acc: &crate::accounts::StoredAccount,
         reason: &str,
         retire_running: bool,
@@ -978,10 +1065,19 @@ impl Hub {
         _preserved_context: bool,
         has_handoff: bool,
     ) -> SessionInfo {
-        let is_terminal = cur.mode == SessionMode::Terminal;
-        let busy = cur.mode == SessionMode::Structured
-            && (matches!(cur.status, SessionStatus::Running | SessionStatus::WaitingPermission)
-                || !cur.background_tasks.is_empty()
+        let _delivery = rt.delivery_lock.lock().unwrap();
+        if rt.deleted.load(Ordering::Acquire) {
+            return rt.info.lock().unwrap().clone();
+        }
+        // Always re-read live `rt.info` under `delivery_lock` rather than trusting any pre-lock
+        // snapshot so a concurrent turn that started during account prep is never retired mid-flight.
+        let live = rt.info.lock().unwrap().clone();
+        let is_terminal = live.mode == SessionMode::Terminal;
+        let busy = live.mode == SessionMode::Structured
+            && (matches!(live.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                || (live.status == SessionStatus::Starting
+                    && live.turn.as_ref().is_some_and(|t| t.ended_at.is_none()))
+                || !live.background_tasks.is_empty()
                 || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed));
         if retire_running && !busy {
             let retired_tx = rt.proc.lock().unwrap().retire_cmd();
@@ -989,14 +1085,14 @@ impl Hub {
                 let _ = tx.send(AdapterCmd::Kill);
             }
             if is_terminal {
-                crate::tmux::kill(&crate::tmux::session_name(&cur.id));
+                crate::tmux::kill(&crate::tmux::session_name(&live.id));
             }
         } else if self.running_tx(rt).is_some() {
             rt.proc.lock().unwrap().restart_pending = true;
         }
 
-        let from_id = cur.account_id.clone();
-        let from_label = cur.account_label.clone();
+        let from_id = live.account_id.clone();
+        let from_label = live.account_label.clone();
         let retired = retire_running && !busy && self.running_tx(rt).is_none();
         self.set_info_any(rt, |i| {
             i.account_id = Some(to_acc.id.clone());
@@ -1025,13 +1121,13 @@ impl Hub {
 
         let context_carried = if copied {
             "native_resume".to_string()
-        } else if cur.mode == SessionMode::Structured && has_handoff {
+        } else if live.mode == SessionMode::Structured && has_handoff {
             "summary_injected".to_string()
         } else {
             "fresh".to_string()
         };
         self.emit(
-            &cur.id,
+            &live.id,
             0,
             EventBody::AccountSwitched {
                 from_id,
@@ -1070,8 +1166,27 @@ impl Hub {
     }
 
     fn continue_after_manual_switch(self: &Arc<Self>, sid: &str, info: &SessionInfo) {
+        if let Ok(rt) = self.get(sid) {
+            let status_busy = matches!(
+                rt.info.lock().unwrap().status,
+                SessionStatus::Running | SessionStatus::WaitingPermission
+            );
+            let restart_pending = rt.proc.lock().unwrap().restart_pending;
+            if status_busy || restart_pending {
+                return;
+            }
+        }
         let text = self.manual_switch_continue_text(info);
-        if let Err(e) = self.send(sid, &text, vec![], false, None) {
+        if let Err(e) = self.send_with_delivery(
+            sid,
+            &text,
+            vec![],
+            true,
+            SendDelivery::Queue,
+            None,
+            vec![],
+            false,
+        ) {
             let detail = ErrorDetail::new("account.failoverContinueFailed")
                 .param_cause("cause", error_detail_of(&e), e.to_string());
             self.emit(

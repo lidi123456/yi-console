@@ -172,7 +172,9 @@ const CHECKPOINT_MAX_UNTRACKED_BYTES: u64 = 50 * 1024 * 1024;
 
 fn git_cmd(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(["-c", "core.quotepath=false"]).args(args).current_dir(cwd);
+    cmd.args(["-c", "core.quotepath=false", "-c", "protocol.ext.allow=never"])
+        .args(args)
+        .current_dir(cwd);
     // Read-only commands like status may otherwise take index.lock to refresh the index; the panel polls status, and an
     // agent's git commit landing at the same moment would fail with "index.lock exists" (VS Code sets the same)
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
@@ -3502,6 +3504,18 @@ fn default_push_remote(root: &Path) -> Result<String> {
     }
 }
 
+fn ensure_configured_remote(root: &Path, r: &str) -> Result<()> {
+    if r.starts_with('-') || !is_safe_ref_token(r) {
+        return Err(invalid_remote_name(r));
+    }
+    let remotes = git_ok(root, &["remote"])?;
+    let configured = remotes.lines().map(str::trim).any(|name| name == r);
+    if !configured {
+        return Err(invalid_remote_name(r));
+    }
+    Ok(())
+}
+
 /// Push the current or specified local branch, optionally using `--force-with-lease`.
 pub fn push_with(
     cwd: &str,
@@ -3534,9 +3548,7 @@ pub fn push_with(
     };
     let explicit_remote = remote.map(str::trim).filter(|s| !s.is_empty());
     if let Some(r) = explicit_remote {
-        if r.starts_with('-') {
-            return Err(invalid_remote_name(r));
-        }
+        ensure_configured_remote(&root, r)?;
     }
     let upstream_info = branch_upstream_info(&root, &current_branch);
 
@@ -3615,9 +3627,7 @@ pub fn fetch(cwd: &str, remote: Option<&str>, prune: bool) -> Result<Value> {
     let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     let explicit_remote = remote.map(str::trim).filter(|s| !s.is_empty());
     if let Some(r) = explicit_remote {
-        if r.starts_with('-') || !is_safe_ref_token(r) {
-            return Err(invalid_remote_name(r));
-        }
+        ensure_configured_remote(&root, r)?;
     }
     let mut args = vec!["fetch"];
     if prune {
@@ -9442,6 +9452,60 @@ mod tests {
         assert_eq!(res["branch"], "local-rel");
         let pushed_oid = git_ok(&remote_bare, &["rev-parse", "refs/heads/release-v2"]).unwrap();
         assert_eq!(pushed_oid, expected_oid);
+    }
+
+    #[test]
+    fn push_with_rejects_arbitrary_urls_ext_and_unconfigured_remotes() {
+        let d = tempfile::tempdir().unwrap();
+        let remote_bare = d.path().join("origin.git");
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&remote_bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(git(&remote_bare, &["init", "--bare", "-q"]).unwrap().status.success());
+
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+        let bare_str = remote_bare.to_string_lossy().to_string();
+        run(&["remote", "add", "origin", &bare_str]);
+
+        let cwd = repo.to_string_lossy().to_string();
+        for bad in [
+            "https://evil.example/exfil.git",
+            "file:///tmp/evil.git",
+            "ext::sh -c id",
+            "/tmp/local-path.git",
+            "--upload-pack=sh",
+            "unconfigured-remote",
+        ] {
+            let err = push_with(&cwd, Some(bad), None, false, false).unwrap_err();
+            let app = err.downcast_ref::<AppError>().expect("AppError expected");
+            assert_eq!(app.code, error_codes::INVALID_PARAMS, "push remote={bad}");
+            assert_eq!(
+                app.detail.as_ref().map(|d| d.key.as_str()),
+                Some("git.invalidRemoteName"),
+                "push remote={bad}"
+            );
+
+            let fetch_err = fetch(&cwd, Some(bad), false).unwrap_err();
+            let fetch_app = fetch_err.downcast_ref::<AppError>().expect("AppError expected");
+            assert_eq!(fetch_app.code, error_codes::INVALID_PARAMS, "fetch remote={bad}");
+            assert_eq!(
+                fetch_app.detail.as_ref().map(|d| d.key.as_str()),
+                Some("git.invalidRemoteName"),
+                "fetch remote={bad}"
+            );
+        }
+
+        // Valid configured remote still succeeds for both push and fetch
+        let ok = push_with(&cwd, Some("origin"), None, false, false).unwrap();
+        assert_eq!(ok["remote"], "origin");
+        fetch(&cwd, Some("origin"), false).unwrap();
     }
 
     #[test]

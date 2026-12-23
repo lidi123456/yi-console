@@ -199,7 +199,7 @@ impl Hub {
             info.status,
             SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting
         );
-        if busy || !info.background_tasks.is_empty() {
+        if busy || !info.background_tasks.is_empty() || rt.watch_active.load(Ordering::Relaxed) {
             return Err(AppError::busy(
                 "rewind.sessionBusy",
                 "Stop the active turn or background tasks before rewinding",
@@ -362,11 +362,18 @@ impl Hub {
         let (updated_info, stale_refs) = {
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                return Err(AppError::not_found("Session was deleted").into());
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "session.deleted",
+                    "Session has been deleted",
+                )
+                .into());
             }
             let mut removed_refs = Vec::new();
+            // Build the rewound SessionInfo snapshot on a clone FIRST so any SQLite error in
+            // `truncate_events_from` or `save_session` leaves in-memory `rt.info` and `rt.turn` uncorrupted.
             let updated = {
-                let mut i = rt.info.lock().unwrap();
+                let mut i = rt.info.lock().unwrap().clone();
                 i.external_id = native_ext_id;
                 i.synced_users = None;
                 i.status = SessionStatus::Exited;
@@ -390,8 +397,18 @@ impl Hub {
                 }
                 i.checkpoints = kept_ckpts;
                 i.updated_at = now_ms();
-                i.clone()
+                i
             };
+            if let Err(e) = self.store.truncate_events_and_save_session(id, target_user_seq, &updated) {
+                if files_restored {
+                    if let Some(ref u) = undo_ref {
+                        let _ = crate::gitops::restore_checkpoint(&info.cwd, u, undo_only_paths.as_deref());
+                        crate::gitops::delete_ref(&info.cwd, u);
+                    }
+                }
+                return Err(e);
+            }
+            *rt.info.lock().unwrap() = updated.clone();
             {
                 let mut turn_rt = rt.turn.lock().unwrap();
                 turn_rt.pending_handoff = digest;
@@ -414,8 +431,6 @@ impl Hub {
             }
             rt.last_event_ts.store(0, Ordering::Release);
             self.console_mcp.clear_pending_confirms(id);
-            self.store.truncate_events_from(id, target_user_seq)?;
-            self.store.save_session(&updated)?;
             self.broadcast_updated(&updated);
             (updated, removed_refs)
         };
@@ -468,7 +483,7 @@ impl Hub {
             info.status,
             SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting
         );
-        if busy || !info.background_tasks.is_empty() {
+        if busy || !info.background_tasks.is_empty() || rt.watch_active.load(Ordering::Relaxed) {
             return Err(AppError::busy(
                 "rewind.sessionBusy",
                 "Stop the active turn or background tasks before undoing rewind",

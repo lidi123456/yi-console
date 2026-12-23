@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use yi_proto::{error_codes, methods, AppError, ClientMcp, Notification};
+use yi_proto::{error_codes, methods, AppError, ClientMcp, ErrorDetail, Notification};
 
 /// How long a tool call may wait for the client. Bot tools may create sessions and worktrees on other hosts
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -140,7 +140,17 @@ impl Clients {
         let kind = p["kind"].as_str().unwrap_or("desktop").to_string();
         let name = p["name"].as_str().unwrap_or("").chars().take(128).collect();
         let desktop = local && kind == "desktop";
-        self.conns.lock().unwrap().insert(id.to_string(), ClientConn { conn, tx, kind, name, local });
+        let mut conns = self.conns.lock().unwrap();
+        if let Some(existing) = conns.get(id) {
+            if existing.conn != conn && !existing.tx.is_closed() {
+                bail!(AppError::coded(
+                    error_codes::ALREADY_EXISTS,
+                    "rpc.alreadyExists",
+                    format!("Client ID is already active on another connection: {id}"),
+                ));
+            }
+        }
+        conns.insert(id.to_string(), ClientConn { conn, tx, kind, name, local });
         Ok(desktop)
     }
 
@@ -190,7 +200,21 @@ impl Clients {
         }
         let (_, reply) = calls.remove(id).unwrap();
         let r = match p["error"].as_str() {
-            Some(e) => Err(AppError::new(error_codes::INTERNAL, e.to_string())),
+            Some(e) => {
+                let code = p["errorCode"]
+                    .as_i64()
+                    .and_then(|c| i32::try_from(c).ok())
+                    .unwrap_or(error_codes::INTERNAL);
+                let detail = p
+                    .get("errorDetail")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::from_value::<ErrorDetail>(v.clone()).ok());
+                Err(AppError {
+                    code,
+                    message: e.to_string(),
+                    detail,
+                })
+            }
             None => Ok(p["result"].clone()),
         };
         let _ = reply.send(r);
@@ -1018,5 +1042,104 @@ mod tests {
                 .and_then(|v| v.as_deref()),
             Some("my-main-repo")
         );
+    }
+
+    #[tokio::test]
+    async fn result_preserves_error_code_and_error_detail() {
+        let clients = std::sync::Arc::new(Clients::default());
+        let (tx, mut rx) = mpsc::channel(8);
+        clients
+            .hello(1, tx, true, &json!({"clientId": "desk", "kind": "desktop", "name": "PC"}))
+            .unwrap();
+
+        let c2 = clients.clone();
+        let task = tokio::spawn(async move {
+            c2.remote_call(&json!({"clientId": "desk", "cmd": "notes.save"}))
+                .await
+        });
+        let n: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let detail = ErrorDetail::new("notes.conflict").param("path", "spec.md");
+        clients
+            .result(
+                1,
+                &json!({
+                    "callId": n["params"]["callId"],
+                    "error": "Conflict",
+                    "errorCode": error_codes::CONFLICT,
+                    "errorDetail": detail,
+                }),
+            )
+            .unwrap();
+        let err = task.await.unwrap().unwrap_err();
+        let app_err = err.downcast_ref::<AppError>().expect("expected AppError");
+        assert_eq!(app_err.code, error_codes::CONFLICT);
+        assert_eq!(app_err.message, "Conflict");
+        assert_eq!(app_err.detail, Some(detail));
+
+        // Legacy clients omitting errorCode/errorDetail still default cleanly to INTERNAL + None
+        let c3 = clients.clone();
+        let task2 = tokio::spawn(async move {
+            c3.remote_call(&json!({"clientId": "desk", "cmd": "notes.save"}))
+                .await
+        });
+        let n2: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        clients
+            .result(
+                1,
+                &json!({
+                    "callId": n2["params"]["callId"],
+                    "error": "legacy error",
+                }),
+            )
+            .unwrap();
+        let err2 = task2.await.unwrap().unwrap_err();
+        let app_err2 = err2.downcast_ref::<AppError>().expect("expected AppError");
+        assert_eq!(app_err2.code, error_codes::INTERNAL);
+        assert_eq!(app_err2.message, "legacy error");
+        assert_eq!(app_err2.detail, None);
+    }
+
+    #[tokio::test]
+    async fn hello_rejects_live_cross_connection_client_id_hijack() {
+        let clients = std::sync::Arc::new(Clients::default());
+        let (tx1, mut rx1) = mpsc::channel(8);
+        assert!(clients
+            .hello(1, tx1.clone(), true, &json!({"clientId": "desk", "kind": "desktop", "name": "PC"}))
+            .unwrap());
+
+        // Another live connection (remote or local) cannot overwrite an active clientId
+        let (tx2, _rx2) = mpsc::channel(8);
+        let err = clients
+            .hello(2, tx2, false, &json!({"clientId": "desk", "kind": "desktop", "name": "Spoof"}))
+            .unwrap_err();
+        let app_err = err.downcast_ref::<AppError>().expect("expected AppError");
+        assert_eq!(app_err.code, error_codes::ALREADY_EXISTS);
+        assert_eq!(clients.desktops(), json!([{"clientId": "desk", "name": "PC"}]));
+
+        // Same connection may refresh its own registration
+        assert!(clients
+            .hello(1, tx1, true, &json!({"clientId": "desk", "kind": "desktop", "name": "PC-2"}))
+            .unwrap());
+        assert_eq!(clients.desktops(), json!([{"clientId": "desk", "name": "PC-2"}]));
+
+        // Calls still route to the original connection 1
+        let c2 = clients.clone();
+        let task = tokio::spawn(async move {
+            c2.call("desk", methods::EV_CLIENT_MCP_CALL, json!({"tool": "notes_list"}))
+                .await
+        });
+        let line = rx1.recv().await.unwrap();
+        let n: Value = serde_json::from_str(&line).unwrap();
+        clients
+            .result(1, &json!({"callId": n["params"]["callId"], "result": "ok"}))
+            .unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), json!("ok"));
+
+        // Once connection 1 closes its channel, another connection may take over the clientId
+        drop(rx1);
+        let (tx3, _rx3) = mpsc::channel(8);
+        assert!(!clients
+            .hello(3, tx3, false, &json!({"clientId": "desk", "kind": "desktop", "name": "Reconnected"}))
+            .unwrap());
     }
 }

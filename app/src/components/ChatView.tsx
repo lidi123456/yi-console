@@ -3315,16 +3315,17 @@ export const ChatView = memo(function ChatView({
   const canOlder = items.length > shown.length || !!hasMore;
   // If a rewind truncated every loaded message in the current window while older turns exist on disk,
   // automatically fetch one older page so the conversation doesn't look empty.
-  const autoOlderAfterRewindRef = useRef<number>(0);
+  const autoOlderAfterRewindRef = useRef<string>('');
   useEffect(() => {
     if (!hasMore || loadingOlder || !onLoadOlder) return;
     const hasConversationEvent = events.some((e) => e.kind !== 'rewound' && e.kind !== 'status');
     if (hasConversationEvent) return;
     const lastRw = [...events].reverse().find((e) => e.kind === 'rewound');
-    if (!lastRw || autoOlderAfterRewindRef.current === lastRw.seq) return;
-    autoOlderAfterRewindRef.current = lastRw.seq;
+    const rwKey = lastRw ? `${scrollKey ?? ''}:${lastRw.seq}` : '';
+    if (!rwKey || autoOlderAfterRewindRef.current === rwKey) return;
+    autoOlderAfterRewindRef.current = rwKey;
     onLoadOlder();
-  }, [events, hasMore, loadingOlder, onLoadOlder]);
+  }, [events, hasMore, loadingOlder, onLoadOlder, scrollKey]);
 
   const [away, setAway] = useState(false);
   const [selectingText, setSelectingText] = useState<string | null>(null);
@@ -3526,7 +3527,7 @@ export const ChatView = memo(function ChatView({
       schedulePromptScroll();
       return;
     }
-    if (keepFrom.current != null) {
+    if (keepFrom.current != null && prevScrollKeyRef.current === scrollKey) {
       el.scrollTop = el.scrollHeight - keepFrom.current;
       if (!loadingOlder) keepFrom.current = null;
       saveScrollSnapshot();
@@ -3623,6 +3624,12 @@ export const ChatView = memo(function ChatView({
     setLimit(Math.max(PAGE, nextSaved?.limit ?? PAGE));
     setAway(false);
     setSelectingText(null);
+    setRewindTarget(null);
+    setChatSearchOpen(false);
+    keepFrom.current = null;
+    if (!autoOlderAfterRewindRef.current.startsWith(`${scrollKey ?? ''}:`)) {
+      autoOlderAfterRewindRef.current = '';
+    }
     focused.current = null;
     seenJumpNonce.current = 0;
     handledJumpNonce.current = 0;
@@ -4291,7 +4298,7 @@ export const ChatView = memo(function ChatView({
       </div>
     </div>
     {selectingText !== null && createPortal(<SelectTextModal text={selectingText} sessionId={info?.id} onClose={() => setSelectingText(null)} />, document.body)}
-    {rewindTarget && hostId && info && createPortal(<RewindPopover hostId={hostId} sessionId={info.id} target={rewindTarget} onClose={() => setRewindTarget(null)} />, document.body)}
+    {rewindTarget && prevScrollKeyRef.current === scrollKey && hostId && info && createPortal(<RewindPopover hostId={hostId} sessionId={info.id} target={rewindTarget} onClose={() => setRewindTarget(null)} />, document.body)}
     </SubagentCtx.Provider>
     </DesktopCtx.Provider>
     </ImgContext.Provider>

@@ -1128,6 +1128,12 @@ pub fn check_url(input: &str) -> Result<String> {
     if v.is_empty() {
         bail!("Missing URL");
     }
+    if v.contains('\\') {
+        bail!("URL cannot contain backslashes");
+    }
+    if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("URL cannot contain control characters");
+    }
     let lower = v.to_ascii_lowercase();
     let full = if lower.starts_with("http://") || lower.starts_with("https://") {
         v.to_string()
@@ -1181,7 +1187,21 @@ mod tests {
         assert_eq!(check_url("3000").unwrap(), "http://localhost:3000");
         assert_eq!(check_url("localhost:5173/x").unwrap(), "http://localhost:5173/x");
         assert_eq!(check_url("HTTP://a.b").unwrap(), "HTTP://a.b");
-        for bad in ["file:///etc/passwd", "javascript:alert(1)", "chrome://settings", "data:text/html,x", "tauri://localhost", "about:blank", ""] {
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "chrome://settings",
+            "data:text/html,x",
+            "tauri://localhost",
+            "about:blank",
+            "",
+            "https://evil.example\\@allowed.example/",
+            "https://example.com/a\\b",
+            "https://example.com/\x00",
+            "https://example.com/\x1f",
+            "https://example.com/\x7f",
+            "https://example.com/a\rb",
+        ] {
             assert!(check_url(bad).is_err(), "{bad}");
         }
         assert!(url_matches("/done", "http://x/done?a"));

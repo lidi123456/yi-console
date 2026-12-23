@@ -41,17 +41,96 @@ pub fn expand_path(p: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-pub fn socket_path() -> PathBuf {
-    let p = base_dir().join("yi-agentd.sock");
+fn is_safe_private_dir(dir: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == uid
+        && (meta.permissions().mode() & 0o077) == 0
+}
+
+#[cfg(unix)]
+fn validate_private_dir(dir: &std::path::Path, uid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing to use symlinked socket directory: {}", dir.display()),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Socket parent path is not a directory: {}", dir.display()),
+        ));
+    }
+    if meta.uid() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing to use socket directory owned by uid {} (expected {}): {}",
+                meta.uid(),
+                uid,
+                dir.display()
+            ),
+        ));
+    }
+    if (meta.permissions().mode() & 0o077) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing to use socket directory with insecure mode {:o}: {}",
+                meta.permissions().mode() & 0o777,
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn socket_hash(base: &std::path::Path) -> u32 {
+    base.to_string_lossy()
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x100000001b3)
+        }) as u32
+}
+
+/// Resolve the Unix IPC socket path for `base` (kept identical to `yi-agentd::paths::socket_path_for`).
+#[cfg(unix)]
+pub fn socket_path_for(
+    base: &std::path::Path,
+    xdg_runtime_dir: Option<&std::path::Path>,
+    uid: u32,
+) -> PathBuf {
+    let p = base.join("yi-agentd.sock");
     if p.as_os_str().len() < 100 {
         return p;
     }
+    let h = socket_hash(base);
+    if let Some(xdg) = xdg_runtime_dir.filter(|d| d.is_absolute()) {
+        if is_safe_private_dir(xdg, uid) {
+            let cand = xdg.join(format!("yi-console-{h:08x}.sock"));
+            if cand.as_os_str().len() < 100 {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(format!("/tmp/yi-console-{uid}/s-{h:08x}.sock"))
+}
+
+#[cfg(unix)]
+pub fn socket_path() -> PathBuf {
     let uid = unsafe { libc::getuid() };
-    let h = base_dir()
-        .to_string_lossy()
-        .bytes()
-        .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    PathBuf::from(format!("/tmp/yi-console-{uid}-{:08x}.sock", h as u32))
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    socket_path_for(&base_dir(), xdg.as_deref(), uid)
 }
 
 #[cfg(windows)]
@@ -73,7 +152,34 @@ pub fn pipe_name() -> String {
 
 #[cfg(unix)]
 pub async fn connect() -> std::io::Result<impl LocalStream> {
-    tokio::net::UnixStream::connect(socket_path()).await
+    let path = socket_path();
+    let uid = unsafe { libc::getuid() };
+    if path != base_dir().join("yi-agentd.sock") {
+        if let Some(parent) = path.parent() {
+            validate_private_dir(parent, uid)?;
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to connect to symlinked socket path: {}", path.display()),
+            ));
+        }
+    }
+    let stream = tokio::net::UnixStream::connect(&path).await?;
+    let cred = stream.peer_cred()?;
+    if cred.uid() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing to connect to daemon owned by uid {} (expected {})",
+                cred.uid(),
+                uid
+            ),
+        ));
+    }
+    Ok(stream)
 }
 
 #[cfg(windows)]

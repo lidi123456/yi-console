@@ -17,6 +17,7 @@ enum Pending {
     Skills,
     Thread,
     Turn,
+    Steer,
     Models,
     Other,
 }
@@ -68,6 +69,12 @@ struct State {
     manual_compact: bool,
     /// Unanswered turn/steer: request id -> message. If it fails because the turn just ended, start a new turn instead
     steers: HashMap<u64, Prompt>,
+    /// Failed turn/steer prompts kept in RPC-id order until all in-flight steers settle
+    failed_steers: BTreeMap<u64, Prompt>,
+    /// Held `TurnEnd` `stop_reason` while in-flight `turn/steer` RPCs settle at turn completion
+    deferred_turn_end: Option<Option<String>>,
+    /// Interrupt requested while `turn/start` was still pending (`turn_id == Some("")`); fired once real `turn_id` arrives
+    pending_interrupt: bool,
     /// This run continues an existing thread (thread/resume was sent) rather than a new one; reset to false when resuming fails and we start a new one
     resumed: bool,
     /// This run attempted a native `thread/fork` from a parent session; on any failure, fall back transparently to `thread/start` with portable context
@@ -304,7 +311,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                         let _ = p.send(&m).await;
                     } else if let (Some(tid), Some(turn)) = (st.thread_id.clone(), st.turn_id.clone().filter(|t| !t.is_empty() && !is_slash_command(&prompt.text))) {
                         // Turn in progress: use turn/steer to insert the message into the current turn
-                        let m = st.req(Pending::Other, "turn/steer", json!({"threadId":tid,"expectedTurnId":turn,
+                        let m = st.req(Pending::Steer, "turn/steer", json!({"threadId":tid,"expectedTurnId":turn,
                             "input":input_items(&st, &prompt)}));
                         st.steers.insert(st.next_id, prompt);
                         let _ = p.send(&m).await;
@@ -334,14 +341,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                     st.effort = Some(e).filter(|e| !e.is_empty());
                 }
                 Some(AdapterCmd::Interrupt) => {
-                    if let (Some(t), Some(turn)) = (
-                        st.thread_id.clone(),
-                        st.turn_id.clone().filter(|t| !t.is_empty()),
-                    ) {
-                        let m = st.req(Pending::Other, "turn/interrupt", json!({"threadId":t,"turnId":turn}));
-                        let _ = p.send(&m).await;
-                    }
-                    for m in resolve_stale_approvals(&mut st, None, true, &em) {
+                    for m in handle_interrupt(&mut st, &em) {
                         let _ = p.send(&m).await;
                     }
                 }
@@ -374,9 +374,99 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     em.exited(msg);
 }
 
+fn flush_pending_interrupt(st: &mut State, out: &mut Vec<Value>) {
+    if !st.pending_interrupt {
+        return;
+    }
+    if let (Some(tid), Some(turn)) = (
+        st.thread_id.clone(),
+        st.turn_id.clone().filter(|t| !t.is_empty()),
+    ) {
+        st.pending_interrupt = false;
+        out.push(st.req(
+            Pending::Other,
+            "turn/interrupt",
+            json!({"threadId": tid, "turnId": turn}),
+        ));
+    }
+}
+
+fn flush_failed_steers_to_queue(st: &mut State) {
+    if st.failed_steers.is_empty() {
+        return;
+    }
+    let mut combined: Vec<Prompt> = std::mem::take(&mut st.failed_steers)
+        .into_values()
+        .collect();
+    combined.extend(std::mem::take(&mut st.queue));
+    st.queue = combined;
+}
+
+/// Settle turn-end state once all in-flight `turn/steer` RPCs have responded.
+fn settle_post_turn_steers(st: &mut State, em: &Emitter, out: &mut Vec<Value>) {
+    if !st.steers.is_empty() || st.turn_id.is_some() {
+        return;
+    }
+    flush_failed_steers_to_queue(st);
+    if ready_for_turn(st) && !st.queue.is_empty() {
+        st.deferred_turn_end = None;
+        let prompt = st.queue.remove(0);
+        out.push(start_turn(st, &prompt));
+        return;
+    }
+    if st.queue.is_empty() {
+        if let Some(stop_reason) = st.deferred_turn_end.take() {
+            em.event(EventBody::TurnEnd {
+                stop_reason,
+                model: None,
+            });
+        }
+    }
+}
+
+fn handle_interrupt(st: &mut State, em: &Emitter) -> Vec<Value> {
+    let mut out = Vec::new();
+    st.queue.clear();
+    st.steers.clear();
+    st.failed_steers.clear();
+    let had_deferred_end = st.deferred_turn_end.take().is_some();
+
+    let turn_id = st.turn_id.clone();
+    match turn_id.as_deref() {
+        Some(turn) if !turn.is_empty() => {
+            st.pending_interrupt = false;
+            if let Some(tid) = st.thread_id.clone() {
+                let m = st.req(
+                    Pending::Other,
+                    "turn/interrupt",
+                    json!({"threadId": tid, "turnId": turn}),
+                );
+                out.push(m);
+            }
+        }
+        Some("") => {
+            // Between turn/start and turn/started: defer turn/interrupt until the real turn id arrives.
+            st.pending_interrupt = true;
+        }
+        _ => {
+            st.pending_interrupt = false;
+        }
+    }
+
+    out.extend(resolve_stale_approvals(st, None, true, em));
+    if had_deferred_end && st.turn_id.is_none() {
+        em.event(EventBody::TurnEnd {
+            stop_reason: Some("interrupted".into()),
+            model: None,
+        });
+    }
+    out
+}
+
 fn ready_for_turn(st: &State) -> bool {
     st.thread_id.is_some()
         && st.turn_id.is_none()
+        && st.steers.is_empty()
         && (st.skills_loaded
             || !st
                 .pending
@@ -713,6 +803,7 @@ fn start_turn(st: &mut State, prompt: &Prompt) -> Value {
     // Reserve the slot first, so another message arriving before turn/started doesn't start a second turn
     st.turn_id = Some(String::new());
     st.turn_error_emitted = None;
+    st.pending_interrupt = false;
     let text = prompt.text.trim();
     let (cmd, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     match cmd {
@@ -916,9 +1007,12 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
     if let (Some(id), None) = (v["id"].as_u64(), v.get("method")) {
         let kind = st.pending.remove(&id).unwrap_or(Pending::Other);
         let steer = st.steers.remove(&id);
-        if let (Some(prompt), Some(_)) = (steer, v.get("error")) {
-            // The turn ended just as we tried to steer: send it with the next turn
-            st.queue.push(prompt);
+        if kind == Pending::Steer || steer.is_some() {
+            if let (Some(prompt), Some(_)) = (steer, v.get("error")) {
+                // The turn ended just as we tried to steer: preserve order and run it as the next turn.
+                st.failed_steers.insert(id, prompt);
+            }
+            settle_post_turn_steers(st, em, &mut out);
             return out;
         }
         if let Some(err) = v.get("error") {
@@ -983,6 +1077,10 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
             if kind == Pending::Thread {
                 let had_turn = !st.queue.is_empty() || st.turn_id.take().is_some();
                 st.queue.clear();
+                st.steers.clear();
+                st.failed_steers.clear();
+                st.deferred_turn_end = None;
+                st.pending_interrupt = false;
                 st.turn_error_emitted = None;
                 if had_turn {
                     em.event(EventBody::TurnEnd {
@@ -1000,6 +1098,10 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 }
                 st.turn_id = None;
                 st.manual_compact = false;
+                st.pending_interrupt = false;
+                st.steers.clear();
+                st.failed_steers.clear();
+                st.deferred_turn_end = None;
                 st.turn_error_emitted = None;
                 em.event(EventBody::TurnEnd {
                     stop_reason: Some("error".into()),
@@ -1110,10 +1212,16 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 }
             }
             Pending::Turn => {
-                if let Some(t) = v["result"]["turn"]["id"].as_str() {
+                if let Some(t) = v["result"]["turn"]["id"]
+                    .as_str()
+                    .or_else(|| v["result"]["turnId"].as_str())
+                    .filter(|t| !t.is_empty())
+                {
                     st.turn_id = Some(t.to_string());
+                    flush_pending_interrupt(st, &mut out);
                 }
             }
+            Pending::Steer => {}
             Pending::Models => {
                 let models = parse_models(&v["result"]);
                 st.models = models.clone();
@@ -1313,31 +1421,62 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
         "turn/started" => {
             st.usage_limited = false;
             st.turn_error_emitted = None;
-            if let Some(t) = params["turn"]["id"].as_str() {
+            if let Some(t) = params["turn"]["id"]
+                .as_str()
+                .or_else(|| params["turnId"].as_str())
+                .filter(|t| !t.is_empty())
+            {
                 st.turn_id = Some(t.to_string());
+                flush_pending_interrupt(st, &mut out);
             }
             em.status(SessionStatus::Running, None);
         }
         "turn/completed" => {
             st.turn_id = None;
             st.manual_compact = false;
+            st.pending_interrupt = false;
             let emitted_err = st.turn_error_emitted.take();
             let turn = &params["turn"];
+            let mut hit_limit = false;
             if turn["status"] == "failed" {
                 let msg = turn["error"]["message"].as_str().unwrap_or("");
                 if !msg.is_empty() && emitted_err.as_deref() != Some(msg) {
                     em.event(EventBody::error(msg));
                 }
                 if std::mem::take(&mut st.usage_limited) || is_usage_limit(&turn["error"]) || crate::adapters::is_usage_limit_text(msg) {
+                    hit_limit = true;
                     em.event(crate::adapters::limit_hit(limit_reset(&st.rate_limits), None));
                 }
             }
             resolve_stale_approvals(st, None, false, em);
-            // Subagents still running carry on as background tasks
-            em.event(EventBody::TurnEnd {
-                stop_reason: turn["status"].as_str().map(str::to_string),
-                model: None,
-            });
+            let stop_reason = turn["status"].as_str().map(str::to_string);
+            let aborted = stop_reason.as_deref() == Some("interrupted") || hit_limit;
+            if aborted {
+                st.queue.clear();
+                st.steers.clear();
+                st.failed_steers.clear();
+                st.deferred_turn_end = None;
+                // Subagents still running carry on as background tasks
+                em.event(EventBody::TurnEnd {
+                    stop_reason,
+                    model: None,
+                });
+            } else if !st.steers.is_empty() {
+                st.deferred_turn_end = Some(stop_reason);
+            } else {
+                flush_failed_steers_to_queue(st);
+                if ready_for_turn(st) && !st.queue.is_empty() {
+                    st.deferred_turn_end = None;
+                    let prompt = st.queue.remove(0);
+                    out.push(start_turn(st, &prompt));
+                } else {
+                    // Subagents still running carry on as background tasks
+                    em.event(EventBody::TurnEnd {
+                        stop_reason,
+                        model: None,
+                    });
+                }
+            }
         }
         "turn/plan/updated" => {
             let entries = params["plan"]
@@ -3300,5 +3439,430 @@ mod tests {
             "codexErrorInfo": "usageLimitExceeded"
         }));
         assert_eq!(log_str, "Rate limited | code=usageLimitExceeded");
+    }
+
+    #[test]
+    fn turn_completed_defers_turn_end_while_steer_in_flight_and_promotes_failed_steer() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let mut st = State {
+            thread_id: Some("main".into()),
+            turn_id: Some("t1".into()),
+            skills_loaded: true,
+            ..Default::default()
+        };
+
+        let turn_end_count = || -> usize {
+            hub.store
+                .events_since("s", 0, 100)
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::TurnEnd { .. }))
+                .count()
+        };
+
+        // 1) Failed in-flight steer after turn/completed promotes straight to turn/start with no premature TurnEnd
+        let steer_req = st.req(
+            Pending::Steer,
+            "turn/steer",
+            json!({"threadId": "main", "expectedTurnId": "t1", "input": []}),
+        );
+        let steer_id = steer_req["id"].as_u64().unwrap();
+        st.steers.insert(
+            steer_id,
+            Prompt {
+                text: "steer_msg".into(),
+                images: vec![],
+            },
+        );
+
+        let outs = handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t1", "status": "completed"}})),
+            &em,
+        );
+        assert!(outs.is_empty());
+        assert_eq!(turn_end_count(), 0, "TurnEnd must be deferred while steer is in flight");
+        assert!(st.deferred_turn_end.is_some());
+
+        let outs = handle(
+            &mut st,
+            &sp,
+            &json!({"id": steer_id, "error": {"code": -32000, "message": "turn already completed"}}),
+            &em,
+        );
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0]["method"], "turn/start");
+        assert_eq!(outs[0]["params"]["input"][0]["text"], "steer_msg");
+        assert_eq!(turn_end_count(), 0, "no premature TurnEnd between promoted turns");
+        assert!(st.deferred_turn_end.is_none());
+        assert_eq!(st.turn_id.as_deref(), Some(""));
+
+        // 2) Successful in-flight steer after turn/completed releases the deferred TurnEnd
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t2"}})), &em);
+        let steer2 = st.req(
+            Pending::Steer,
+            "turn/steer",
+            json!({"threadId": "main", "expectedTurnId": "t2", "input": []}),
+        );
+        let steer2_id = steer2["id"].as_u64().unwrap();
+        st.steers.insert(
+            steer2_id,
+            Prompt {
+                text: "accepted_steer".into(),
+                images: vec![],
+            },
+        );
+        handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t2", "status": "completed"}})),
+            &em,
+        );
+        assert_eq!(turn_end_count(), 0);
+        let outs = handle(&mut st, &sp, &json!({"id": steer2_id, "result": {}}), &em);
+        assert!(outs.is_empty());
+        assert_eq!(turn_end_count(), 1, "deferred TurnEnd must fire once steers drain cleanly");
+        assert!(st.deferred_turn_end.is_none());
+    }
+
+    #[test]
+    fn interrupt_clears_steers_queue_and_deferred_turn_end_without_ghost_turn() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let mut st = State {
+            thread_id: Some("main".into()),
+            turn_id: Some("t1".into()),
+            skills_loaded: true,
+            ..Default::default()
+        };
+
+        // 1) Active turn with in-flight steer and queued prompt -> Interrupt clears both
+        let steer_req = st.req(
+            Pending::Steer,
+            "turn/steer",
+            json!({"threadId": "main", "expectedTurnId": "t1", "input": []}),
+        );
+        let steer_id = steer_req["id"].as_u64().unwrap();
+        st.steers.insert(
+            steer_id,
+            Prompt {
+                text: "steer_msg".into(),
+                images: vec![],
+            },
+        );
+        st.queue.push(Prompt {
+            text: "queued_msg".into(),
+            images: vec![],
+        });
+
+        let int_out = handle_interrupt(&mut st, &em);
+        assert_eq!(int_out.len(), 1);
+        assert_eq!(int_out[0]["method"], "turn/interrupt");
+        assert_eq!(int_out[0]["params"], json!({"threadId": "main", "turnId": "t1"}));
+        assert!(st.steers.is_empty());
+        assert!(st.queue.is_empty());
+
+        // Late error response for the cleared steer must neither launch a ghost turn nor emit an error
+        let late = handle(
+            &mut st,
+            &sp,
+            &json!({"id": steer_id, "error": {"code": -32000, "message": "turn interrupted"}}),
+            &em,
+        );
+        assert!(late.is_empty());
+        assert!(st.queue.is_empty());
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(!evs.iter().any(|e| matches!(e.body, EventBody::Error { .. })));
+
+        // 2) Interrupt arriving while TurnEnd was deferred (turn_id == None) closes the turn cleanly
+        let steer2 = st.req(
+            Pending::Steer,
+            "turn/steer",
+            json!({"threadId": "main", "expectedTurnId": "t1", "input": []}),
+        );
+        let steer2_id = steer2["id"].as_u64().unwrap();
+        st.steers.insert(
+            steer2_id,
+            Prompt {
+                text: "late_steer".into(),
+                images: vec![],
+            },
+        );
+        handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t1", "status": "completed"}})),
+            &em,
+        );
+        assert!(st.turn_id.is_none());
+        assert!(st.deferred_turn_end.is_some());
+
+        let int_out2 = handle_interrupt(&mut st, &em);
+        assert!(int_out2.is_empty());
+        assert!(st.steers.is_empty());
+        assert!(st.deferred_turn_end.is_none());
+        let evs2 = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs2.iter().any(|e| matches!(
+            &e.body,
+            EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "interrupted"
+        )));
+    }
+
+    #[test]
+    fn interrupt_during_turn_start_fires_when_turn_id_arrives() {
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+
+        // 1) turn/started delivers real turn_id -> immediately emits turn/interrupt
+        let mut st = State {
+            thread_id: Some("main".into()),
+            skills_loaded: true,
+            ..Default::default()
+        };
+        let _start = start_turn(
+            &mut st,
+            &Prompt {
+                text: "hello".into(),
+                images: vec![],
+            },
+        );
+        assert_eq!(st.turn_id.as_deref(), Some(""));
+
+        let int_out = handle_interrupt(&mut st, &em);
+        assert!(int_out.is_empty(), "cannot send turn/interrupt before turn_id is known");
+        assert!(st.pending_interrupt);
+
+        let started_out = handle(
+            &mut st,
+            &sp,
+            &note("turn/started", "main", json!({"turn": {"id": "t42"}})),
+            &em,
+        );
+        assert_eq!(started_out.len(), 1);
+        assert_eq!(started_out[0]["method"], "turn/interrupt");
+        assert_eq!(started_out[0]["params"], json!({"threadId": "main", "turnId": "t42"}));
+        assert!(!st.pending_interrupt);
+
+        // 2) Pending::Turn response delivers real turn_id first -> fires once; later turn/started does not duplicate
+        let start2 = start_turn(
+            &mut st,
+            &Prompt {
+                text: "second".into(),
+                images: vec![],
+            },
+        );
+        let start2_id = start2["id"].as_u64().unwrap();
+        assert!(handle_interrupt(&mut st, &em).is_empty());
+        assert!(st.pending_interrupt);
+
+        let resp_out = handle(
+            &mut st,
+            &sp,
+            &json!({"id": start2_id, "result": {"turn": {"id": "t99"}}}),
+            &em,
+        );
+        assert_eq!(resp_out.len(), 1);
+        assert_eq!(resp_out[0]["method"], "turn/interrupt");
+        assert_eq!(resp_out[0]["params"], json!({"threadId": "main", "turnId": "t99"}));
+        assert!(!st.pending_interrupt);
+
+        let dup_out = handle(
+            &mut st,
+            &sp,
+            &note("turn/started", "main", json!({"turn": {"id": "t99"}})),
+            &em,
+        );
+        assert!(dup_out.is_empty(), "pending interrupt must not fire twice");
+    }
+
+    #[test]
+    fn failed_steers_preserve_rpc_id_order_across_mid_turn_and_post_turn_failures() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let mut st = State {
+            thread_id: Some("main".into()),
+            turn_id: Some("t1".into()),
+            skills_loaded: true,
+            ..Default::default()
+        };
+
+        let turn_end_count = || -> usize {
+            hub.store
+                .events_since("s", 0, 100)
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::TurnEnd { .. }))
+                .count()
+        };
+
+        // S1 fails mid-turn while st.turn_id is still Some("t1"): must remain in failed_steers, not flushed prematurely
+        let s1_req = st.req(
+            Pending::Steer,
+            "turn/steer",
+            json!({"threadId": "main", "expectedTurnId": "t1", "input": []}),
+        );
+        let s1_id = s1_req["id"].as_u64().unwrap();
+        st.steers.insert(s1_id, Prompt { text: "S1".into(), images: vec![] });
+
+        let mid = handle(
+            &mut st,
+            &sp,
+            &json!({"id": s1_id, "error": {"code": -32000, "message": "steer rejected"}}),
+            &em,
+        );
+        assert!(mid.is_empty());
+        assert!(st.queue.is_empty(), "failed steer must stay in failed_steers while turn is active");
+        assert!(st.failed_steers.contains_key(&s1_id));
+
+        // S2 is sent later, turn/completed arrives while S2 is in flight, then S2 fails
+        let s2_req = st.req(
+            Pending::Steer,
+            "turn/steer",
+            json!({"threadId": "main", "expectedTurnId": "t1", "input": []}),
+        );
+        let s2_id = s2_req["id"].as_u64().unwrap();
+        st.steers.insert(s2_id, Prompt { text: "S2".into(), images: vec![] });
+
+        let comp = handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t1", "status": "completed"}})),
+            &em,
+        );
+        assert!(comp.is_empty());
+        assert_eq!(turn_end_count(), 0);
+
+        let after_s2 = handle(
+            &mut st,
+            &sp,
+            &json!({"id": s2_id, "error": {"code": -32000, "message": "turn completed"}}),
+            &em,
+        );
+        assert_eq!(after_s2.len(), 1);
+        assert_eq!(after_s2[0]["method"], "turn/start");
+        assert_eq!(after_s2[0]["params"]["input"][0]["text"], "S1", "S1 must run before S2");
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].text, "S2");
+        assert_eq!(turn_end_count(), 0);
+
+        // When S1 finishes, S2 runs next with no premature TurnEnd between them
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t2"}})), &em);
+        let after_s1_turn = handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t2", "status": "completed"}})),
+            &em,
+        );
+        assert_eq!(after_s1_turn.len(), 1);
+        assert_eq!(after_s1_turn[0]["method"], "turn/start");
+        assert_eq!(after_s1_turn[0]["params"]["input"][0]["text"], "S2");
+        assert_eq!(turn_end_count(), 0);
+
+        // Once S2 completes, TurnEnd finally fires
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t3"}})), &em);
+        let done = handle(
+            &mut st,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t3", "status": "completed"}})),
+            &em,
+        );
+        assert!(done.is_empty());
+        assert_eq!(turn_end_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn aborted_and_limit_hit_turn_completed_clear_failed_steers_and_queue() {
+        let sp = spec();
+
+        // 1) Interrupted turn clears failed steers, in-flight steers, and queued prompts
+        let (hub1, em1, _rx1) = crate::hub::test_emitter();
+        let mut st1 = State {
+            thread_id: Some("main".into()),
+            turn_id: Some("t1".into()),
+            skills_loaded: true,
+            ..Default::default()
+        };
+        let s1 = st1.req(
+            Pending::Steer,
+            "turn/steer",
+            json!({"threadId": "main", "expectedTurnId": "t1", "input": []}),
+        );
+        let s1_id = s1["id"].as_u64().unwrap();
+        st1.steers.insert(s1_id, Prompt { text: "S1".into(), images: vec![] });
+        handle(
+            &mut st1,
+            &sp,
+            &json!({"id": s1_id, "error": {"code": -32000, "message": "turn interrupted"}}),
+            &em1,
+        );
+        st1.queue.push(Prompt { text: "Q1".into(), images: vec![] });
+
+        let out1 = handle(
+            &mut st1,
+            &sp,
+            &note("turn/completed", "main", json!({"turn": {"id": "t1", "status": "interrupted"}})),
+            &em1,
+        );
+        assert!(out1.is_empty(), "interrupted turn must not launch a ghost follow-up turn");
+        assert!(st1.queue.is_empty());
+        assert!(st1.steers.is_empty());
+        assert!(st1.failed_steers.is_empty());
+        let evs1 = hub1.store.events_since("s", 0, 100).unwrap();
+        assert!(evs1.iter().any(|e| matches!(
+            &e.body,
+            EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "interrupted"
+        )));
+
+        // 2) Usage-limit-hit turn clears failed steers and queued prompts with zero ghost turns
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let mut st2 = State {
+            thread_id: Some("main".into()),
+            turn_id: Some("t2".into()),
+            skills_loaded: true,
+            ..Default::default()
+        };
+        let s2 = st2.req(
+            Pending::Steer,
+            "turn/steer",
+            json!({"threadId": "main", "expectedTurnId": "t2", "input": []}),
+        );
+        let s2_id = s2["id"].as_u64().unwrap();
+        st2.steers.insert(s2_id, Prompt { text: "S2".into(), images: vec![] });
+        handle(
+            &mut st2,
+            &sp,
+            &json!({"id": s2_id, "error": {"code": -32000, "message": "rate limited"}}),
+            &em2,
+        );
+        st2.queue.push(Prompt { text: "Q2".into(), images: vec![] });
+
+        let out2 = handle(
+            &mut st2,
+            &sp,
+            &note(
+                "turn/completed",
+                "main",
+                json!({
+                    "turn": {
+                        "id": "t2",
+                        "status": "failed",
+                        "error": {"message": "You've hit your usage limit", "codexErrorInfo": "usageLimitExceeded"}
+                    }
+                }),
+            ),
+            &em2,
+        );
+        assert!(out2.is_empty(), "limit-hit turn must not launch a ghost follow-up turn");
+        assert!(st2.queue.is_empty());
+        assert!(st2.steers.is_empty());
+        assert!(st2.failed_steers.is_empty());
+        let evs2 = hub2.store.events_since("s", 0, 100).unwrap();
+        assert!(evs2.iter().any(|e| matches!(&e.body, EventBody::RateLimit { phase, .. } if phase == "hit")));
+        assert!(evs2.iter().any(|e| matches!(
+            &e.body,
+            EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "failed"
+        )));
     }
 }

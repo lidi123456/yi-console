@@ -17,6 +17,7 @@ import {
   buildSessionCacheSnapshot,
   createSessionCacheCoordinator,
   createSessionStream,
+  createSessionSyncFence,
   createUnsubscribeQueue,
   hydrateStreamFromCache,
   invalidateStaleLivePlaceholder,
@@ -528,6 +529,7 @@ function pruneInactiveSessions() {
     sessionData.delete(key);
     lastCatch.delete(key);
     catching.delete(key);
+    syncGen.delete(key);
     staleBackoff.delete(key);
     persistedFingerprints.delete(key);
     inFlightHydrate.delete(key);
@@ -779,7 +781,7 @@ export function useSessionDiffEvents(key: string, enabled: boolean): HubEvent[] 
 function addEvents(
   key: string,
   evs: HubEvent[],
-  opts?: { authoritative?: boolean; sinceSeq?: number; reset?: boolean },
+  opts?: { authoritative?: boolean; sinceSeq?: number; reset?: boolean; historical?: boolean },
 ): { gapDetected: boolean } {
   const d = getSession(key);
   const res = applyEventsToStream(d, evs, {
@@ -925,7 +927,7 @@ export async function loadOlder(hostId: string, sid: string, targetSeq?: number)
     const r = await rpc(hostId, 'session.history', { sessionId: sid, beforeSeq: first, limit });
     if (sessionData.get(key) !== d || isStaleHistoryResponse(d, clearBefore, epochBefore)) return;
     d.hasMore = !!r.hasMore;
-    addEvents(key, r.events);
+    addEvents(key, r.events, { historical: true });
   } finally {
     d.loadingOlder = false;
     if (sessionData.get(key) === d) bump(key);
@@ -987,8 +989,11 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     }
   }
   cancelCatchUpTimer(key);
+  const myGen = syncGen.next(key);
+  catching.delete(key);
   const needsSyncBeforeLoad = !d.loaded || !d.subscribed || replaceCachedWindow;
   d.loading = true;
+  d.syncing = false;
   d.syncError = null;
   staleBackoff.delete(key);
   bump(key);
@@ -996,20 +1001,22 @@ export async function loadSession(hostId: string, sid: string, force = false) {
   try {
     const pendingUnsub = inFlightUnsub.get(key);
     if (pendingUnsub) await pendingUnsub.catch(() => {});
-    if (sessionData.get(key) !== d) return;
+    if (sessionData.get(key) !== d || !syncGen.isCurrent(key, myGen)) return;
     const clearBefore = d.clearSeq;
     // Unloaded sessions (and forced reloads) always fetch a fresh tail window from sinceSeq=0 so gaps never persist.
     const since = 0;
     // The first open only fetches the latest historyTail() events (200 by default), so long sessions (lots of tool output) open quickly even over SSH/relay; older ones are fetched when paging back
     const subT0 = Date.now();
     const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since, tail: historyTail() });
-    if (sessionData.get(key) !== d) return;
+    if (sessionData.get(key) !== d || !syncGen.isCurrent(key, myGen)) return;
     recordHostServerNow(hostId, r.serverNow, { t0: subT0, t1: Date.now(), isBulk: true });
     const clearedDuringLoad = d.clearSeq > clearBefore;
     const clearHistoryBeforeApply = (force || r.reset || !d.loaded || replaceCachedWindow) && !clearedDuringLoad;
-    if ((force || replaceCachedWindow) && !clearedDuringLoad) {
+    if (clearHistoryBeforeApply) {
       d.userMessages = [];
       d.userMessagesLoaded = false;
+    }
+    if ((force || replaceCachedWindow) && !clearedDuringLoad) {
       d.userMessagesUnsupported = false;
       d.clearSeq = 0;
     }
@@ -1036,6 +1043,7 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     // Debounce disk-cache persistence after initial load so first-frame rendering isn't competing with a large IPC write.
     schedulePersistSessionCache(hostId, sid, false);
   } catch (err) {
+    if (!syncGen.isCurrent(key, myGen)) return;
     if (sessionData.get(key) === d) {
       d.pendingLiveDeltas = [];
       if (
@@ -1048,18 +1056,20 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     throw err;
   } finally {
     unsubQueue.finishSubscribe(hostId, sid, subOp);
-    d.loading = false;
-    if (sessionData.get(key) === d) {
-      bump(key);
-      if (d.loaded && !d.syncError) {
-        const curInfo = sessionInfo(hostId, sid);
-        if (d.maxSeq > d.contiguousSeq) {
-          void catchUp(hostId, sid, curInfo?.lastSeq);
-        } else if (curInfo) {
-          reconcileActiveStreamWithInfo(hostId, curInfo);
+    if (syncGen.isCurrent(key, myGen)) {
+      d.loading = false;
+      if (sessionData.get(key) === d) {
+        bump(key);
+        if (d.loaded && !d.syncError) {
+          const curInfo = sessionInfo(hostId, sid);
+          if (d.maxSeq > d.contiguousSeq) {
+            void catchUp(hostId, sid, curInfo?.lastSeq);
+          } else if (curInfo) {
+            reconcileActiveStreamWithInfo(hostId, curInfo);
+          }
         }
+        if (!isSessionActive(key)) scheduleInactiveCleanup(key);
       }
-      if (!isSessionActive(key)) scheduleInactiveCleanup(key);
     }
   }
 }
@@ -1092,6 +1102,7 @@ export async function retrySessionSync(hostId: string, sid: string, toastOnError
 
 const catching = new Map<string, Promise<void>>();
 const lastCatch = new Map<string, number>();
+const syncGen = createSessionSyncFence();
 
 /**
  * Catch up an active opened session from the highest contiguous seq confirmed on the client. ClientHub also catches up on reconnect, but it counts from the seq it received itself:
@@ -1105,6 +1116,7 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
   const d = sessionData.get(key);
   if (!d || !d.loaded || d.loading) return Promise.resolve();
   cancelCatchUpTimer(key);
+  const myGen = syncGen.next(key);
   const subOp = unsubQueue.beginSubscribe(hostId, sid);
   lastCatch.set(key, Date.now());
   d.syncing = true;
@@ -1115,18 +1127,20 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
     try {
       const pendingUnsub = inFlightUnsub.get(key);
       if (pendingUnsub) await pendingUnsub.catch(() => {});
-      if (sessionData.get(key) !== d) return;
+      if (sessionData.get(key) !== d || !syncGen.isCurrent(key, myGen)) return;
       const since = d.contiguousSeq;
       const clearBefore = d.clearSeq;
       const wasSubscribed = d.subscribed;
       const subT0 = Date.now();
       const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since, tail: historyTail() });
-      if (sessionData.get(key) !== d) return;
+      if (sessionData.get(key) !== d || !syncGen.isCurrent(key, myGen)) return;
       recordHostServerNow(hostId, r.serverNow, { t0: subT0, t1: Date.now(), isBulk: since === 0 });
       const sameClear = d.clearSeq === clearBefore;
       const clearHistoryBeforeApply = !!r.reset && sameClear;
       if (clearHistoryBeforeApply) {
         d.hasMore = !!r.hasMore;
+        d.userMessages = [];
+        d.userMessagesLoaded = !d.hasMore;
       }
       const snap = addSnapshotEvents(key, r.events ?? [], {
         authoritative: sameClear,
@@ -1137,6 +1151,13 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
         infoStatus: r.info?.status,
         infoLastSeq: r.info?.lastSeq,
       });
+      if (clearHistoryBeforeApply) {
+        if (!d.hasMore) {
+          d.userMessagesLoaded = true;
+        } else {
+          loadUserMessages(hostId, sid).catch(() => {});
+        }
+      }
       if (r.terminal !== undefined) writeTerm(key, b64(r.terminal), true);
       if (r.info) upsertSnapshotInfo(hostId, r.info);
       d.subscribed = true;
@@ -1151,6 +1172,7 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
         schedulePersistSessionCache(hostId, sid, false);
       }
     } catch (err) {
+      if (!syncGen.isCurrent(key, myGen)) return;
       if (sessionData.get(key) === d) {
         d.pendingLiveDeltas = [];
         if (hostStatus(hostId).status === 'connected') {
@@ -1165,7 +1187,7 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
     } finally {
       unsubQueue.finishSubscribe(hostId, sid, subOp);
       if (catching.get(key) === p) catching.delete(key);
-      if (sessionData.get(key) === d) {
+      if (syncGen.isCurrent(key, myGen) && sessionData.get(key) === d) {
         d.syncing = false;
         bump(key);
         if (!isSessionActive(key)) {
@@ -1320,6 +1342,7 @@ function evictSession(hostId: string, sid: string) {
   sessionSubs.delete(key);
   lastCatch.delete(key);
   catching.delete(key);
+  syncGen.delete(key);
   staleBackoff.delete(key);
   inFlightUnsub.delete(key);
   persistedFingerprints.delete(key);
@@ -1352,6 +1375,7 @@ function evictHost(hostId: string) {
   for (const key of [...catching.keys()]) {
     if (key.startsWith(prefix)) catching.delete(key);
   }
+  syncGen.deleteHost(hostId);
   for (const key of [...staleBackoff.keys()]) {
     if (key.startsWith(prefix)) staleBackoff.delete(key);
   }
@@ -2862,10 +2886,22 @@ export function startEventLoop() {
           for (const key of [...catchUpTimers.keys()]) {
             if (key.startsWith(prefix)) cancelCatchUpTimer(key);
           }
+          for (const key of [...catching.keys()]) {
+            if (key.startsWith(prefix)) catching.delete(key);
+          }
+          syncGen.invalidateHost(hostId, sessionData.keys());
           for (const [key, d] of sessionData) {
             if (!key.startsWith(prefix)) continue;
             let dirty = false;
             d.pendingLiveDeltas = [];
+            if (d.loading) {
+              d.loading = false;
+              dirty = true;
+            }
+            if (d.syncing) {
+              d.syncing = false;
+              dirty = true;
+            }
             if (d.subscribed) {
               d.subscribed = false;
               dirty = true;
@@ -3232,19 +3268,35 @@ function onNotification(hostId: string, method: string, p: any) {
       recordHostServerNow(hostId, p.serverNow);
       const d = getSession(key);
       const wasSubscribed = d.subscribed;
-      if (p.reset) {
+      const wasLoaded = d.loaded;
+      const prevContiguous = d.contiguousSeq;
+      const clearHistoryBeforeApply = !!p.reset;
+      if (clearHistoryBeforeApply) {
         d.hasMore = !!p.hasMore;
+        d.userMessages = [];
+        d.userMessagesLoaded = !d.hasMore;
       }
+      const sinceSeq = typeof p.sinceSeq === 'number' ? p.sinceSeq : 0;
       const snap = addSnapshotEvents(key, p.events ?? [], {
         authoritative: true,
-        sinceSeq: typeof p.sinceSeq === 'number' ? p.sinceSeq : 0,
+        sinceSeq,
         reset: !!p.reset,
-        clearHistoryBeforeApply: !!p.reset,
+        clearHistoryBeforeApply,
         live: p.live as LiveStreamSnapshot | undefined,
         infoStatus: p.info?.status,
         infoLastSeq: p.info?.lastSeq,
       });
       if (p.terminal !== undefined) writeTerm(key, b64(p.terminal), true);
+      if (p.reset || sinceSeq === 0 || (prevContiguous > 0 && sinceSeq <= prevContiguous)) {
+        d.loaded = true;
+      }
+      if (clearHistoryBeforeApply) {
+        if (!d.hasMore) {
+          d.userMessagesLoaded = true;
+        } else {
+          loadUserMessages(hostId, p.sessionId).catch(() => {});
+        }
+      }
       d.subscribed = true;
       d.syncError = null;
       if (p.info) {
@@ -3252,7 +3304,7 @@ function onNotification(hostId: string, method: string, p: any) {
         const latestInfo = sessionInfo(hostId, p.sessionId) ?? p.info;
         reconcileActiveStreamWithInfo(hostId, latestInfo);
       }
-      if ((p.reset || !wasSubscribed) && !snap.changed) bump(key);
+      if ((p.reset || !wasSubscribed || (!wasLoaded && d.loaded)) && !snap.changed) bump(key);
       if (d.loaded && ((p.events?.length ?? 0) > 0 || p.reset)) {
         schedulePersistSessionCache(hostId, p.sessionId, true);
       }

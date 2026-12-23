@@ -235,7 +235,7 @@ async fn handle(
                 }
             };
         let mut head = format!(
-            "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {content_len}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {content_len}\r\nCache-Control: no-cache\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"
         );
         if accept_ranges {
             head.push_str("Accept-Ranges: bytes\r\n");
@@ -654,6 +654,83 @@ mod tests {
         assert!(
             resp2_str.starts_with("HTTP/1.1 403"),
             "expected 403 Forbidden for duplicate Origin headers, got: {resp2_str}"
+        );
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fsv_omits_wildcard_cors_and_emits_sandbox_csp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("yi-web-fsv-csp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg_path = dir.join("diagram.svg");
+        std::fs::write(
+            &svg_path,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+        )
+        .unwrap();
+
+        let hub = yi_client::ClientHub::new(
+            dir.clone(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+        );
+        hub.call(
+            "hosts.save",
+            serde_json::json!({
+                "host": {
+                    "id": "local",
+                    "name": "Local",
+                    "kind": "local",
+                    "autoConnect": false
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let issued = hub
+            .call(
+                "preview.file",
+                serde_json::json!({
+                    "id": "local",
+                    "path": svg_path.display().to_string(),
+                    "kind": "image"
+                }),
+            )
+            .await
+            .unwrap();
+        let token = issued["token"].as_str().unwrap().to_string();
+
+        let (tx, _) = tokio::sync::broadcast::channel::<serde_json::Value>(8);
+        let dist = dir.clone();
+        let srv = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let _ = super::handle(s, hub, tx, &dist, "tok").await;
+        });
+
+        let req = format!(
+            "GET /fsv/{token}/diagram.svg HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = client.read_to_end(&mut resp).await;
+        let resp_str = String::from_utf8_lossy(&resp);
+        let (headers, _) = resp_str.split_once("\r\n\r\n").expect("valid HTTP response");
+        assert!(headers.starts_with("HTTP/1.1 200 OK"), "headers={headers}");
+        assert!(
+            !headers.to_ascii_lowercase().contains("access-control-allow-origin"),
+            "unexpected wildcard CORS header on /fsv/: {headers}"
+        );
+        assert!(
+            headers.contains("Content-Security-Policy: sandbox; default-src 'none'"),
+            "expected restrictive sandbox CSP on /fsv/ svg response: {headers}"
         );
         srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);

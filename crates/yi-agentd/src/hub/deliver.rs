@@ -153,6 +153,35 @@ impl Hub {
         // Validate and save images first, so a failure doesn't start the process
         let (refs, prompt_images) = self.save_images(id, images)?;
         let _delivery = rt.delivery_lock.lock().unwrap();
+        self.send_with_delivery_locked(
+            &rt,
+            text,
+            refs,
+            prompt_images,
+            queue,
+            delivery,
+            origin,
+            reads,
+            human_takeover,
+        )
+    }
+
+    /// Deliver or enqueue a message while the caller already holds `rt.delivery_lock`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_with_delivery_locked(
+        self: &Arc<Self>,
+        rt: &Arc<SessionRt>,
+        text: &str,
+        refs: Vec<ImageRef>,
+        prompt_images: Vec<PromptImage>,
+        queue: bool,
+        delivery: SendDelivery,
+        origin: Option<String>,
+        reads: Vec<String>,
+        human_takeover: bool,
+    ) -> Result<()> {
+        let id_owned = rt.info.lock().unwrap().id.clone();
+        let id = id_owned.as_str();
         if let Some(err) = rt.busy_transition_error() {
             self.remove_images(id, &refs);
             return Err(err.into());
@@ -166,7 +195,7 @@ impl Hub {
             self.remove_images(id, &refs);
             return Err(AppError::unsupported("session.terminalNoImages", "Terminal mode does not support sending images").into());
         }
-        // The user carried on by hand: the automatic continue is no longer needed
+        // The user carried on by hand: cancel any armed automatic continue and invalidate any in-flight quota probe.
         self.cancel_resume(id, "manual");
         self.clear_auto_resume_paused_and_tripped(id);
         self.desktop.resume_if_paused(id);
@@ -200,7 +229,7 @@ impl Hub {
             .param("tool", aid.as_str())
             .into());
         }
-        if !busy && info.mode == SessionMode::Structured && self.running_tx(&rt).is_some() {
+        if !busy && info.mode == SessionMode::Structured && self.running_tx(rt).is_some() {
             // Turning computer use off reloads the tool here without its MCP entry.
             let desktop = info.computer_use && self.desktop.mcp_config(id).is_some();
             let resolved = info
@@ -208,7 +237,7 @@ impl Hub {
                 .and_then(|aid| self.accounts.resolve(&aid, info.account_id.as_deref()));
             let expected = self.session_launch_fingerprint(&self.settings.read().unwrap(), &info, desktop, resolved.as_ref());
             if rt.proc.lock().unwrap().mcp_fingerprint != expected {
-                if let Err(e) = self.relaunch(&rt) {
+                if let Err(e) = self.relaunch(rt) {
                     self.remove_images(id, &refs);
                     return Err(e);
                 }
@@ -226,7 +255,7 @@ impl Hub {
             SendDelivery::Steer => can_steer,
             SendDelivery::Auto => can_steer && queue_empty,
         };
-        if queue && busy && !steer && info.mode == SessionMode::Structured && self.running_tx(&rt).is_some() {
+        if queue && busy && !steer && info.mode == SessionMode::Structured && self.running_tx(rt).is_some() {
             rt.queue.lock().unwrap().push_back(Queued {
                 id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
                 text: text.to_string(),
@@ -237,10 +266,10 @@ impl Hub {
                 human_takeover,
                 schedule_id: None,
             });
-            self.sync_queue(&rt);
+            self.sync_queue(rt);
             return Ok(());
         }
-        self.deliver_with_reads_tracked(&rt, &info, text, refs, prompt_images, origin, &reads, human_takeover)
+        self.deliver_with_reads_tracked(rt, &info, text, refs, prompt_images, origin, &reads, human_takeover)
             .map_err(DeliverError::into_anyhow)
     }
 
@@ -1040,9 +1069,15 @@ impl Hub {
                     self.interrupted_action(id, "continue")?;
                     return Ok(Value::Null);
                 }
-                let status = rt.info.lock().unwrap().status;
+                let (status, has_bg_tasks) = {
+                    let i = rt.info.lock().unwrap();
+                    (i.status, !i.background_tasks.is_empty())
+                };
                 let busy = matches!(status, SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting);
-                if !busy {
+                let restart_pending = rt.proc.lock().unwrap().restart_pending;
+                let pending_worktree = rt.turn.lock().unwrap().pending_enter_worktree.is_some();
+                let watch_active = rt.watch_active.load(Ordering::Relaxed);
+                if !busy && !restart_pending && !pending_worktree && !has_bg_tasks && !watch_active {
                     let next = rt.queue.lock().unwrap().pop_front();
                     if let Some(item) = next {
                         self.sync_queue(&rt);
@@ -1307,15 +1342,43 @@ impl Hub {
             }
         }
         if !was_interrupted {
-            let pending_failover = rt.turn.lock().unwrap().pending_failover.take();
+            let pending_failover = {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                let idle = rt.info.lock().unwrap().status == SessionStatus::Idle;
+                if idle && self.alive(sid, gen).is_some() && rt.busy_transition_error().is_none() {
+                    rt.turn.lock().unwrap().pending_failover.take()
+                } else {
+                    // Do not let a stale rate-limit failover ambush a concurrently started turn.
+                    if !idle {
+                        rt.turn.lock().unwrap().pending_failover = None;
+                    }
+                    None
+                }
+            };
             if let Some((target_id, resets_at, limit)) = pending_failover {
                 match self.switch_session_account(sid, &target_id, Some("rate_limit_failover"), true) {
                     Ok(switched) => {
-                        let text = self.failover_continue_text(&switched);
-                        if let Err(e) = self.send(sid, &text, vec![], false, None) {
-                            let detail = ErrorDetail::new("account.failoverContinueFailed")
-                                .param_cause("cause", error_detail_of(&e), e.to_string());
-                            self.emit(sid, 0, EventBody::error_coded(detail, format!("Auto-continue after switching to backup account failed: {e}")));
+                        let deferred = rt.proc.lock().unwrap().restart_pending
+                            || matches!(
+                                switched.status,
+                                SessionStatus::Running | SessionStatus::WaitingPermission
+                            );
+                        if !deferred {
+                            let text = self.failover_continue_text(&switched);
+                            if let Err(e) = self.send_with_delivery(
+                                sid,
+                                &text,
+                                vec![],
+                                true,
+                                SendDelivery::Queue,
+                                None,
+                                vec![],
+                                false,
+                            ) {
+                                let detail = ErrorDetail::new("account.failoverContinueFailed")
+                                    .param_cause("cause", error_detail_of(&e), e.to_string());
+                                self.emit(sid, 0, EventBody::error_coded(detail, format!("Auto-continue after switching to backup account failed: {e}")));
+                            }
                         }
                         return;
                     }
@@ -1332,58 +1395,130 @@ impl Hub {
             turn_rt.pending_failover = None;
             turn_rt.pending_enter_worktree = None;
         }
-        // A deferred worktree migration or restart would also end background tasks (Claude's shells, subagents) or an active wakeup watch; wait until they finish
-        let tasks_left = !rt.info.lock().unwrap().background_tasks.is_empty()
-            || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed);
-        if !tasks_left {
-            if let Some(req) = rt.turn.lock().unwrap().pending_enter_worktree.take() {
-                // Run git worktree creation & process retirement off the adapter task so it neither blocks
-                // tokio workers nor self-deadlocks waiting on this adapter's own rx to drop, then drain
-                // rt.queue without checking the pre-retirement process generation.
-                self.run_deferred_enter_worktree(sid, &rt, req, limited);
+        // A deferred worktree migration or restart would also end background tasks or an active wakeup watch; wait until they finish.
+        // Verify `status == Idle` under `delivery_lock` before executing deferred transitions.
+        let (tasks_left, deferred_worktree, take_restart) = {
+            let _delivery = rt.delivery_lock.lock().unwrap();
+            let (idle, has_bg) = {
+                let i = rt.info.lock().unwrap();
+                (i.status == SessionStatus::Idle, !i.background_tasks.is_empty())
+            };
+            if !idle || self.alive(sid, gen).is_none() || rt.busy_transition_error().is_some() {
                 return;
             }
-            let needs_relaunch = rt.proc.lock().unwrap().restart_pending;
-            let run_relaunch_and_drain = || -> (Option<anyhow::Error>, Option<anyhow::Error>) {
-                let mut restart_err: Option<anyhow::Error> = None;
-                let mut dispatch_err: Option<anyhow::Error> = None;
-                let _delivery = rt.delivery_lock.lock().unwrap();
-                let idle = rt.info.lock().unwrap().status == SessionStatus::Idle;
-                if !idle || self.alive(sid, gen).is_none() || rt.busy_transition_error().is_some() {
-                    return (None, None);
+            let tasks_left = has_bg || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed);
+            if !tasks_left {
+                if let Some(req) = rt.turn.lock().unwrap().pending_enter_worktree.take() {
+                    (false, Some(req), false)
+                } else {
+                    let take_restart = std::mem::take(&mut rt.proc.lock().unwrap().restart_pending);
+                    (false, None, take_restart)
                 }
-                if std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
-                    if let Err(e) = self.relaunch(&rt) {
-                        // Restore restart_pending and hold queued messages instead of dispatching them to the stale pre-restart process
-                        rt.proc.lock().unwrap().restart_pending = true;
-                        restart_err = Some(e);
-                    }
-                }
-                // `relaunch` sets status to `Starting` (and `emit_user_message` transitions `Starting` -> `Running`
-                // when starting a turn); keep holding `delivery_lock` so no concurrent turn starts before the queued item is dispatched.
-                if restart_err.is_none()
-                    && !rt.deleted.load(std::sync::atomic::Ordering::Acquire)
-                    && rt.busy_transition_error().is_none()
-                {
-                    dispatch_err = self.dispatch_next_queued_locked(&rt, limited, was_interrupted);
-                }
-                (restart_err, dispatch_err)
-            };
-            // On multi-threaded Tokio runtimes, avoid starving async worker threads while holding `delivery_lock`
-            // across blocking `relaunch` (spec building + process spawn).
-            let (restart_err, dispatch_err) = if needs_relaunch
-                && tokio::runtime::Handle::try_current()
-                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-            {
-                tokio::task::block_in_place(run_relaunch_and_drain)
             } else {
-                run_relaunch_and_drain()
+                (true, None, false)
+            }
+        };
+        if let Some(req) = deferred_worktree {
+            // Run git worktree creation & process retirement off the adapter task so it neither blocks
+            // tokio workers nor self-deadlocks waiting on this adapter's own rx to drop, then drain
+            // rt.queue without checking the pre-retirement process generation.
+            self.run_deferred_enter_worktree(sid, &rt, req, limited);
+            return;
+        }
+        if !tasks_left {
+            if take_restart {
+                let hub = self.clone();
+                let sid_owned = sid.to_string();
+                let rt_owned = rt.clone();
+                let stop_reason_owned = stop_reason.map(str::to_string);
+                let work = move || {
+                    let (restart_err, dispatch_err) = {
+                        let mut restart_err: Option<anyhow::Error> = None;
+                        let mut dispatch_err: Option<anyhow::Error> = None;
+                        let _delivery = rt_owned.delivery_lock.lock().unwrap();
+                        if hub.alive(&sid_owned, gen).is_none() {
+                            return;
+                        }
+                        let still_settled = !rt_owned.deleted.load(std::sync::atomic::Ordering::Acquire)
+                            && rt_owned.busy_transition_error().is_none()
+                            && {
+                                let i = rt_owned.info.lock().unwrap();
+                                i.status == SessionStatus::Idle && i.background_tasks.is_empty()
+                            }
+                            && !rt_owned.watch_active.load(std::sync::atomic::Ordering::Relaxed);
+                        if !still_settled {
+                            if !rt_owned.deleted.load(std::sync::atomic::Ordering::Acquire) {
+                                rt_owned.proc.lock().unwrap().restart_pending = true;
+                            }
+                            return;
+                        }
+                        if let Err(e) = hub.relaunch(&rt_owned) {
+                            // Restore restart_pending and hold queued messages instead of dispatching them to the stale pre-restart process.
+                            rt_owned.proc.lock().unwrap().restart_pending = true;
+                            restart_err = Some(e);
+                        }
+                        // `relaunch` sets status to `Starting` (and `emit_user_message` transitions `Starting` -> `Running`
+                        // when starting a turn); keep holding `delivery_lock` so no concurrent turn starts before the queued item is dispatched.
+                        if restart_err.is_none()
+                            && !rt_owned.deleted.load(std::sync::atomic::Ordering::Acquire)
+                            && rt_owned.busy_transition_error().is_none()
+                        {
+                            dispatch_err = hub.dispatch_next_queued_locked(&rt_owned, limited, was_interrupted);
+                        }
+                        (restart_err, dispatch_err)
+                    };
+                    if let Some(e) = restart_err {
+                        let detail = ErrorDetail::new("session.restartFailed")
+                            .param_cause("cause", error_detail_of(&e), e.to_string());
+                        hub.emit(&sid_owned, 0, EventBody::error_coded(detail, format!("Failed to restart session: {e}")));
+                    } else if let Some(e) = dispatch_err {
+                        let detail = ErrorDetail::new("session.sendQueuedFailed")
+                            .param_cause("cause", error_detail_of(&e), e.to_string());
+                        hub.emit(&sid_owned, 0, EventBody::error_coded(detail, format!("Failed to send queued message: {e}")));
+                    }
+                    let (is_idle, has_bg) = {
+                        let i = rt_owned.info.lock().unwrap();
+                        (i.status == SessionStatus::Idle, !i.background_tasks.is_empty())
+                    };
+                    if is_idle {
+                        hub.collab.on_turn_settled(
+                            &hub,
+                            &sid_owned,
+                            stop_reason_owned.as_deref(),
+                            !rt_owned.queue.lock().unwrap().is_empty(),
+                            has_bg || rt_owned.watch_active.load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                    }
+                };
+                // Run deferred relaunch off the adapter task on a Tokio runtime (matching
+                // `run_deferred_enter_worktree` and `restart_when_settled`) so the adapter immediately
+                // returns to process `AdapterCmd::Kill` and drop `rx` instead of self-stalling on exit wait.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(work);
+                } else {
+                    work();
+                }
+                return;
+            }
+            let dispatch_err = {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                let (idle, has_bg) = {
+                    let i = rt.info.lock().unwrap();
+                    (i.status == SessionStatus::Idle, !i.background_tasks.is_empty())
+                };
+                if !idle
+                    || has_bg
+                    || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+                    || self.alive(sid, gen).is_none()
+                    || rt.busy_transition_error().is_some()
+                    || rt.proc.lock().unwrap().restart_pending
+                    || rt.turn.lock().unwrap().pending_enter_worktree.is_some()
+                {
+                    return;
+                }
+                self.dispatch_next_queued_locked(&rt, limited, was_interrupted)
             };
-            if let Some(e) = restart_err {
-                let detail = ErrorDetail::new("session.restartFailed")
-                    .param_cause("cause", error_detail_of(&e), e.to_string());
-                self.emit(sid, 0, EventBody::error_coded(detail, format!("Failed to restart session: {e}")));
-            } else if let Some(e) = dispatch_err {
+            if let Some(e) = dispatch_err {
                 let detail = ErrorDetail::new("session.sendQueuedFailed")
                     .param_cause("cause", error_detail_of(&e), e.to_string());
                 self.emit(sid, 0, EventBody::error_coded(detail, format!("Failed to send queued message: {e}")));
@@ -1412,7 +1547,12 @@ impl Hub {
         let err = {
             let _delivery = rt.delivery_lock.lock().unwrap();
             let idle = rt.info.lock().unwrap().status == SessionStatus::Idle;
-            if !idle || self.alive(sid, gen).is_none() || rt.busy_transition_error().is_some() {
+            if !idle
+                || self.alive(sid, gen).is_none()
+                || rt.busy_transition_error().is_some()
+                || rt.proc.lock().unwrap().restart_pending
+                || rt.turn.lock().unwrap().pending_enter_worktree.is_some()
+            {
                 return;
             }
             self.dispatch_next_queued_locked(&rt, limited, was_interrupted)
@@ -1492,28 +1632,24 @@ impl Hub {
         let sid = sid.to_string();
         let rt = rt.clone();
         let work = move || {
-            if let Err(e) = hub.enter_worktree(
-                &sid,
-                req.name.as_deref(),
-                req.branch.as_deref(),
-                req.base.as_deref(),
-            ) {
+            let enter_err = hub
+                .enter_worktree(
+                    &sid,
+                    req.name.as_deref(),
+                    req.branch.as_deref(),
+                    req.base.as_deref(),
+                )
+                .err();
+            if let Some(e) = enter_err.as_ref() {
                 let detail = ErrorDetail::new("worktree.deferredEnterFailed")
-                    .param_cause("cause", error_detail_of(&e), e.to_string());
+                    .param_cause("cause", error_detail_of(e), e.to_string());
                 hub.emit(
                     &sid,
                     0,
                     EventBody::error_coded(detail, format!("Failed to move into worktree after turn ended: {e}")),
                 );
-                if std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
-                    if let Err(re) = hub.relaunch(&rt) {
-                        let rdetail = ErrorDetail::new("session.restartFailed")
-                            .param_cause("cause", error_detail_of(&re), re.to_string());
-                        hub.emit(&sid, 0, EventBody::error_coded(rdetail, format!("Failed to restart session: {re}")));
-                    }
-                }
             }
-            let err = {
+            let (restart_err, err) = {
                 let _delivery = rt.delivery_lock.lock().unwrap();
                 if rt.deleted.load(Ordering::Acquire) || rt.busy_transition_error().is_some() {
                     return;
@@ -1529,9 +1665,25 @@ impl Hub {
                 if busy || rt.turn.lock().unwrap().pending_enter_worktree.is_some() {
                     return;
                 }
-                hub.dispatch_next_queued_locked(&rt, limited, false)
+                let mut restart_err = None;
+                if enter_err.is_some() && std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
+                    if let Err(re) = hub.relaunch(&rt) {
+                        rt.proc.lock().unwrap().restart_pending = true;
+                        restart_err = Some(re);
+                    }
+                }
+                let dispatch_err = if restart_err.is_none() && !rt.proc.lock().unwrap().restart_pending {
+                    hub.dispatch_next_queued_locked(&rt, limited, false)
+                } else {
+                    None
+                };
+                (restart_err, dispatch_err)
             };
-            if let Some(e) = err {
+            if let Some(re) = restart_err {
+                let rdetail = ErrorDetail::new("session.restartFailed")
+                    .param_cause("cause", error_detail_of(&re), re.to_string());
+                hub.emit(&sid, 0, EventBody::error_coded(rdetail, format!("Failed to restart session: {re}")));
+            } else if let Some(e) = err {
                 let detail = ErrorDetail::new("session.sendQueuedFailed")
                     .param_cause("cause", error_detail_of(&e), e.to_string());
                 hub.emit(&sid, 0, EventBody::error_coded(detail, format!("Failed to send queued message: {e}")));

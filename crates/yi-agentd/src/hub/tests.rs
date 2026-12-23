@@ -1712,7 +1712,17 @@ async fn watch_active_holds_deferred_restart_and_release_until_wakeup_settles() 
     rt.info.lock().unwrap().external_id = None;
     em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
     assert!(!rt.proc.lock().unwrap().restart_pending, "after_turn must consume restart_pending once wakeup finishes");
-    let handoff = test_pending_handoff(&hub, "s").unwrap();
+    // Deferred relaunch runs on tokio's blocking pool so the adapter task can return and process Kill; wait briefly for it to refresh the handoff digest.
+    let mut handoff = String::new();
+    for _ in 0..100 {
+        if let Some(h) = test_pending_handoff(&hub, "s") {
+            handoff = h;
+            if handoff.contains("Wakeup handled failure") {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert!(handoff.contains("Wakeup handled failure"), "deferred relaunch must refresh account handoff digest: {handoff}");
 }
 
@@ -11267,4 +11277,954 @@ fn set_client_mcp_on_resumed_session_marks_client_mcp_notice_dirty() {
     )
     .unwrap();
     assert!(!rt.proc.lock().unwrap().client_mcp_notice_dirty);
+}
+
+#[test]
+fn exited_generation_fence_preserves_replacement_process() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx1 = live(&hub, "s-gen-fence", SessionMode::Structured, SessionStatus::Running, 10);
+    let rt = hub.get("s-gen-fence").unwrap();
+
+    // Simulate a replacement adapter already installed at generation 2.
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    {
+        let mut proc = rt.proc.lock().unwrap();
+        proc.generation = 2;
+        proc.cmd = Some(tx2);
+    }
+
+    // Direct generation fence check: stale generation 1 must not clear generation 2's cmd.
+    assert!(!rt.proc.lock().unwrap().clear_cmd_for_generation(1));
+    assert!(rt.proc.lock().unwrap().cmd.is_some());
+    assert_eq!(rt.proc.lock().unwrap().generation, 2);
+
+    // Calling Hub::exited with gen == 0 reaches the post-emit cmd clear while proc.generation == 2;
+    // the generation fence must preserve generation 2's channel.
+    hub.exited("s-gen-fence", 0, None, None);
+    {
+        let proc = rt.proc.lock().unwrap();
+        assert!(proc.cmd.is_some(), "stale exited() must never clobber replacement proc.cmd");
+        assert_eq!(proc.generation, 2);
+    }
+    assert!(
+        matches!(rx2.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "replacement receiver must stay connected"
+    );
+    hub.running_tx(&rt)
+        .expect("replacement running_tx must remain live")
+        .send(AdapterCmd::Interrupt)
+        .unwrap();
+    assert!(matches!(rx2.try_recv(), Ok(AdapterCmd::Interrupt)));
+
+    // Matching generation 2 DOES clear proc.cmd cleanly.
+    hub.exited("s-gen-fence", 2, None, None);
+    assert!(rt.proc.lock().unwrap().cmd.is_none());
+    assert!(matches!(rx2.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+}
+
+#[test]
+fn finish_apply_account_switch_defers_when_running_never_wedges_cmd_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(
+        Store::open_memory().unwrap(),
+        DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
+        accounts.clone(),
+    );
+    test_hold_launches(&hub);
+
+    let acc_a = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            agent: AgentId::builtin("claude"),
+            id: None,
+            label: Some("Primary".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: Some(true),
+            priority: Some(1),
+            api_config: Some(ApiKeyConfig { api_key: "sk-a".into(), ..Default::default() }),
+            verified_identity: None,
+            activate: true,
+        })
+        .unwrap();
+    let acc_b = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            agent: AgentId::builtin("claude"),
+            id: None,
+            label: Some("Backup".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: Some(true),
+            priority: Some(2),
+            api_config: Some(ApiKeyConfig { api_key: "sk-b".into(), ..Default::default() }),
+            verified_identity: None,
+            activate: false,
+        })
+        .unwrap();
+    let stored_b = accounts.get_stored(&AgentId::builtin("claude"), &acc_b.id).unwrap();
+
+    // Part 1: Stale Idle snapshot passed to finish_apply_account_switch after session became Running
+    let mut rx = live(&hub, "s-fs02", SessionMode::Structured, SessionStatus::Idle, 10);
+    let rt = hub.get("s-fs02").unwrap();
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = dir.path().display().to_string();
+        i.account_id = Some(acc_a.id.clone());
+        i.account_label = Some(acc_a.label.clone());
+    }
+    let resolved_a = accounts.resolve(&AgentId::builtin("claude"), Some(&acc_a.id));
+    let fp_a = hub.session_launch_fingerprint(
+        &hub.settings.read().unwrap(),
+        &hub.info("s-fs02").unwrap(),
+        false,
+        resolved_a.as_ref(),
+    );
+    rt.proc.lock().unwrap().mcp_fingerprint = fp_a.clone();
+    let stale_idle_cur = hub.info("s-fs02").unwrap();
+
+    // Concurrent send transitions the session to Running before finish_apply_account_switch runs.
+    hub.send("s-fs02", "active turn", vec![], false, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(_))));
+    assert_eq!(hub.info("s-fs02").unwrap().status, SessionStatus::Running);
+
+    let after = hub.finish_apply_account_switch(
+        &rt,
+        &stale_idle_cur,
+        &stored_b,
+        "manual",
+        true,
+        false,
+        true,
+        false,
+    );
+    assert_eq!(after.status, SessionStatus::Running);
+    assert!(
+        hub.running_tx(&rt).is_some(),
+        "Running session must never end up with proc.cmd == None"
+    );
+    assert!(
+        rt.proc.lock().unwrap().restart_pending,
+        "switch during active turn must defer via restart_pending"
+    );
+    assert!(
+        matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "running adapter must not be killed mid-turn"
+    );
+
+    // Part 2: Concurrent send vs apply_account_switch across two threads preserves invariant.
+    let _rx_race = live(&hub, "s-fs02-race", SessionMode::Structured, SessionStatus::Idle, 10);
+    let rt_race = hub.get("s-fs02-race").unwrap();
+    {
+        let mut i = rt_race.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = dir.path().display().to_string();
+        i.account_id = Some(acc_a.id.clone());
+        i.account_label = Some(acc_a.label.clone());
+    }
+    rt_race.proc.lock().unwrap().mcp_fingerprint = fp_a;
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let hub1 = hub.clone();
+    let b1 = barrier.clone();
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        hub1.send("s-fs02-race", "concurrent send", vec![], false, None)
+    });
+    let hub2 = hub.clone();
+    let rt2 = rt_race.clone();
+    let b2 = barrier.clone();
+    let stored_b2 = stored_b.clone();
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        hub2.apply_account_switch(&rt2, &stored_b2, "host_switched", true, false)
+    });
+    t1.join().unwrap().unwrap();
+    let _ = t2.join().unwrap();
+
+    let final_info = hub.info("s-fs02-race").unwrap();
+    if matches!(final_info.status, SessionStatus::Running | SessionStatus::WaitingPermission) {
+        assert!(
+            hub.running_tx(&rt_race).is_some(),
+            "Running session must never end up with proc.cmd == None after concurrent switch"
+        );
+    }
+}
+
+#[test]
+fn restore_preserves_seq_monotonicity_clears_transient_before_save_and_skips_empty_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("restore.db");
+
+    let mk_info = |id: &str, status: SessionStatus, last_seq: i64| SessionInfo {
+        id: id.into(),
+        agent: None,
+        tool: ToolKind::Claude,
+        mode: SessionMode::Structured,
+        cwd: dir.path().display().to_string(),
+        title: id.into(),
+        title_auto: false,
+        status,
+        external_id: Some(format!("ext-{id}")),
+        created_at: 100,
+        updated_at: 200,
+        last_process_error_at: None,
+        last_seq,
+        pending_permissions: 0,
+        usage: Usage::default(),
+        model: None,
+        command: None,
+        context_percent: None,
+        permission_mode: None,
+        effort: None,
+        model_config_options: vec![],
+        model_config_pending: false,
+        pinned: false,
+        queued: vec![],
+        queue_paused: None,
+        restart_interrupted: false,
+        background_tasks: vec![],
+        parent_id: None,
+        workspace_dir: None,
+        side_chat: false,
+        synced_users: None,
+        auto_resume: None,
+        auto_resume_paused: None,
+        limit_hits: 0,
+        computer_use: false,
+        browser_use: false,
+        browser_profile_id: None,
+        pending: None,
+        turn: None,
+        bot: None,
+        client_mcp: vec![],
+        append_system_prompt: None,
+        account_id: None,
+        account_label: None,
+        checkpoints: vec![],
+        review: None,
+        collab: None,
+        worktree: None,
+        browser: None,
+        acp_agent_id: None,
+        acp_agent_name: None,
+        ai_dispatched: false,
+        user_taken_over: false,
+        active_schedule_count: 0,
+    };
+
+    {
+        let store = Store::open(&db).unwrap();
+        // 1) Crash mid-/clear: last_seq == 10, events table already wiped (max_seq == 0).
+        let s_clear = mk_info("s-clear-crash", SessionStatus::Exited, 10);
+        store.save_session(&s_clear).unwrap();
+        for seq in 1..=10 {
+            store
+                .append_event("s-clear-crash", &Event { seq, ts: 100 + seq, body: user(&format!("u{seq}")) })
+                .unwrap();
+        }
+        store.delete_events("s-clear-crash").unwrap();
+
+        // 2) Crash mid-rewind: last_seq == 10, events truncated from seq 4 (max_seq == 3).
+        let s_rewind = mk_info("s-rewind-crash", SessionStatus::Exited, 10);
+        store.save_session(&s_rewind).unwrap();
+        for seq in 1..=10 {
+            store
+                .append_event("s-rewind-crash", &Event { seq, ts: 100 + seq, body: user(&format!("r{seq}")) })
+                .unwrap();
+        }
+        store.truncate_events_from("s-rewind-crash", 4).unwrap();
+
+        // 3) Dirty Running session: pending, background_tasks, and open turn must be cleared BEFORE SQLite save.
+        let mut s_dirty = mk_info("s-dirty-running", SessionStatus::Running, 2);
+        s_dirty.pending_permissions = 1;
+        s_dirty.pending = Some(PendingBrief {
+            request_id: "req-1".into(),
+            tool_name: "Bash".into(),
+            title: "Run tests".into(),
+            title_detail: None,
+            detail: Some("cargo test".into()),
+            detail_kind: Some("command".into()),
+            at: 150,
+            question: false,
+            options: vec![],
+        });
+        s_dirty.background_tasks = vec![BackgroundTask {
+            id: "bg-1".into(),
+            kind: "local_bash".into(),
+            description: "Build".into(),
+            started_at: 150,
+            output_file: None,
+            unstoppable: false,
+            ..Default::default()
+        }];
+        s_dirty.turn = Some(TurnInfo {
+            started_at: 150,
+            ended_at: None,
+            files_changed: 0,
+            activity: Some(TurnActivity { name: "Bash".into(), title: "Build".into(), at: 180 }),
+            rejected: None,
+        });
+        store.save_session(&s_dirty).unwrap();
+
+        // 4) Empty brand-new Starting session (last_seq == 0, turn == None): must NOT be marked interrupted.
+        let s_empty = mk_info("s-empty-starting", SessionStatus::Starting, 0);
+        store.save_session(&s_empty).unwrap();
+
+        // 5) Real brand-new Starting session with persisted Status::Starting (last_seq == 1, turn == None): must NOT be marked interrupted.
+        let s_starting_ev = mk_info("s-starting-status-event", SessionStatus::Starting, 1);
+        store.save_session(&s_starting_ev).unwrap();
+        store
+            .append_event(
+                "s-starting-status-event",
+                &Event {
+                    seq: 1,
+                    ts: 120,
+                    body: EventBody::Status {
+                        status: SessionStatus::Starting,
+                        message: None,
+                        detail: None,
+                    },
+                },
+            )
+            .unwrap();
+
+        // 6) Prewarmed Starting session with a closed prior turn (turn.ended_at.is_some()): must NOT be marked interrupted.
+        let mut s_closed_turn = mk_info("s-starting-closed-turn", SessionStatus::Starting, 3);
+        s_closed_turn.turn = Some(TurnInfo {
+            started_at: 110,
+            ended_at: Some(180),
+            files_changed: 0,
+            activity: None,
+            rejected: None,
+        });
+        store.save_session(&s_closed_turn).unwrap();
+
+        // 7) Starting session with an open turn (turn.ended_at.is_none()): MUST be marked interrupted.
+        let mut s_open_turn = mk_info("s-starting-open-turn", SessionStatus::Starting, 2);
+        s_open_turn.turn = Some(TurnInfo {
+            started_at: 130,
+            ended_at: None,
+            files_changed: 0,
+            activity: None,
+            rejected: None,
+        });
+        store.save_session(&s_open_turn).unwrap();
+    }
+
+    let hub = Hub::new(Store::open(&db).unwrap(), DaemonSettings::default());
+
+    // Verify FS-04 monotonicity: last_seq never regresses downward and next emitted seq is 11.
+    assert_eq!(hub.info("s-clear-crash").unwrap().last_seq, 10);
+    hub.emit("s-clear-crash", 0, EventBody::Cleared {});
+    assert_eq!(hub.info("s-clear-crash").unwrap().last_seq, 11);
+    assert_eq!(hub.backlog("s-clear-crash", 0).unwrap().last().unwrap().seq, 11);
+
+    assert_eq!(hub.info("s-rewind-crash").unwrap().last_seq, 10);
+    hub.emit("s-rewind-crash", 0, user("post-crash"));
+    assert_eq!(hub.info("s-rewind-crash").unwrap().last_seq, 11);
+    assert_eq!(hub.backlog("s-rewind-crash", 0).unwrap().last().unwrap().seq, 11);
+
+    // Verify FS-20 clear-before-save directly from SQLite!
+    let persisted = hub
+        .store
+        .load_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == "s-dirty-running")
+        .expect("s-dirty-running persisted");
+    assert_eq!(persisted.status, SessionStatus::Exited);
+    assert_eq!(persisted.pending_permissions, 0);
+    assert!(persisted.pending.is_none(), "pending must be cleared before save_session");
+    assert!(persisted.background_tasks.is_empty(), "background_tasks must be cleared before save_session");
+    let persisted_turn = persisted.turn.expect("turn retained with ended_at");
+    assert!(persisted_turn.ended_at.is_some(), "turn.ended_at must be finalized before save_session");
+    assert!(persisted_turn.activity.is_none(), "turn.activity must be cleared before save_session");
+    assert!(persisted.restart_interrupted);
+
+    // Verify FS-20 Starting variants: only Starting with an open turn is marked interrupted.
+    let empty_info = hub.info("s-empty-starting").unwrap();
+    assert_eq!(empty_info.status, SessionStatus::Exited);
+    assert!(!empty_info.restart_interrupted, "empty Starting session must not be marked restart_interrupted");
+    assert!(hub.backlog("s-empty-starting", 0).unwrap().is_empty(), "no Interrupted event on empty Starting session");
+
+    let starting_ev_info = hub.info("s-starting-status-event").unwrap();
+    assert_eq!(starting_ev_info.status, SessionStatus::Exited);
+    assert!(
+        !starting_ev_info.restart_interrupted,
+        "Starting session with only Status::Starting (last_seq == 1, turn == None) must not be marked restart_interrupted"
+    );
+    assert!(
+        !hub.backlog("s-starting-status-event", 0)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.body, EventBody::Interrupted { .. })),
+        "no Interrupted event when Starting has no open turn"
+    );
+
+    let closed_turn_info = hub.info("s-starting-closed-turn").unwrap();
+    assert_eq!(closed_turn_info.status, SessionStatus::Exited);
+    assert!(
+        !closed_turn_info.restart_interrupted,
+        "Starting session with a closed prior turn must not be marked restart_interrupted"
+    );
+    assert!(
+        !hub.backlog("s-starting-closed-turn", 0)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.body, EventBody::Interrupted { .. })),
+        "no Interrupted event when Starting only has a closed prior turn"
+    );
+
+    let open_turn_info = hub.info("s-starting-open-turn").unwrap();
+    assert_eq!(open_turn_info.status, SessionStatus::Exited);
+    assert!(open_turn_info.restart_interrupted, "Starting session with an open turn MUST be marked restart_interrupted");
+    assert!(
+        open_turn_info.turn.as_ref().is_some_and(|t| t.ended_at.is_some()),
+        "open turn on Starting session must be finalized on restore"
+    );
+    assert!(
+        hub.backlog("s-starting-open-turn", 0)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.body, EventBody::Interrupted { reason } if reason == "restart")),
+        "Starting session with an open turn must emit Interrupted(restart)"
+    );
+}
+
+#[test]
+fn rewind_rejects_watch_active_and_preserves_state_on_sqlite_truncate_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("rewind-safety.db");
+    let hub = Hub::new(
+        Store::open(&db).unwrap(),
+        DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
+    );
+    let _rx = live(&hub, "s-rw-safe", SessionMode::Structured, SessionStatus::Idle, 100);
+    let rt = hub.get("s-rw-safe").unwrap();
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = dir.path().display().to_string();
+        i.checkpoints.push(TurnCheckpoint {
+            turn: 1,
+            user_seq: 1,
+            turn_end_seq: Some(2),
+            base_ref: "refs/yi/checkpoints/s-rw-safe/t1-1-base".into(),
+            end_ref: None,
+            files_changed: 0,
+            added: 0,
+            deleted: 0,
+            paths: vec![],
+        });
+        hub.store.save_session(&i).unwrap();
+    }
+    let u1 = hub.emit_user_message("s-rw-safe", "Turn 1".into(), vec![], None, false);
+    hub.emit("s-rw-safe", 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    // 1) Reject rewind and rewind_undo while watch_active is true.
+    rt.watch_active.store(true, Ordering::Relaxed);
+    let err = hub.rewind("s-rw-safe", u1.seq, false).unwrap_err();
+    assert_eq!(error_detail_of(&err).map(|d| d.key), Some("rewind.sessionBusy".into()));
+    let undo_err = hub
+        .rewind_undo("s-rw-safe", "refs/yi/checkpoints/s-rw-safe/undo-123")
+        .unwrap_err();
+    assert_eq!(error_detail_of(&undo_err).map(|d| d.key), Some("rewind.sessionBusy".into()));
+    rt.watch_active.store(false, Ordering::Relaxed);
+
+    // 2) Inject a SQLite failure during event delete and verify rt.info / rt.turn stay uncorrupted.
+    let before_ext = rt.info.lock().unwrap().external_id.clone();
+    let before_ckpts = rt.info.lock().unwrap().checkpoints.len();
+    let before_token = rt.turn.lock().unwrap().resume_token;
+    rt.turn.lock().unwrap().pending_handoff = Some("keep-me".into());
+    {
+        let raw_conn = rusqlite::Connection::open(&db).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_events_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'injected_truncate_failure'); END;",
+            )
+            .unwrap();
+    }
+    let trunc_err = hub.rewind("s-rw-safe", u1.seq, false);
+    assert!(trunc_err.is_err(), "injected SQLite trigger must fail rewind");
+    {
+        let info = rt.info.lock().unwrap();
+        assert_eq!(info.external_id, before_ext, "external_id must remain intact on SQLite error");
+        assert_eq!(info.checkpoints.len(), before_ckpts, "checkpoints must remain intact on SQLite error");
+    }
+    {
+        let turn_rt = rt.turn.lock().unwrap();
+        assert_eq!(turn_rt.resume_token, before_token, "resume_token must remain intact on SQLite error");
+        assert_eq!(turn_rt.pending_handoff.as_deref(), Some("keep-me"), "turn state must remain intact on SQLite error");
+    }
+
+    // 3) Inject a SQLite failure on `sessions` UPDATE after `DELETE FROM events` inside the same
+    // atomic transaction and verify BOTH the event delete AND memory state are rolled back.
+    {
+        let raw_conn = rusqlite::Connection::open(&db).unwrap();
+        raw_conn
+            .execute_batch(
+                "DROP TRIGGER fail_events_delete;
+                 CREATE TRIGGER fail_sessions_update BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'injected_session_save_failure'); END;",
+            )
+            .unwrap();
+    }
+    let save_err = hub.rewind("s-rw-safe", u1.seq, false);
+    assert!(save_err.is_err(), "injected session UPDATE trigger must fail atomic rewind transaction");
+    assert!(
+        hub.backlog("s-rw-safe", 0).unwrap().iter().any(|e| e.seq == u1.seq),
+        "events deletion must be rolled back atomically when saving SessionInfo fails"
+    );
+    assert_eq!(rt.info.lock().unwrap().external_id, before_ext);
+    assert_eq!(rt.info.lock().unwrap().checkpoints.len(), before_ckpts);
+    assert_eq!(rt.turn.lock().unwrap().pending_handoff.as_deref(), Some("keep-me"));
+}
+
+#[test]
+fn launch_inner_after_delete_returns_not_found_and_delete_retires_proc() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
+    test_hold_launches(&hub);
+
+    let mut rx = live(&hub, "s-del-race", SessionMode::Structured, SessionStatus::Idle, 10);
+    let rt = hub.get("s-del-race").unwrap();
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = dir.path().display().to_string();
+        hub.store.save_session(&i).unwrap();
+    }
+    let spec = hub.spec_for(&hub.info("s-del-race").unwrap(), false, 120, 32).unwrap();
+    let before_gen = rt.proc.lock().unwrap().generation;
+
+    hub.delete("s-del-race").unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Kill)), "delete_with_opts must kill retired process");
+    assert!(rt.proc.lock().unwrap().cmd.is_none(), "delete_with_opts must retire proc.cmd");
+    let gen_after_delete = rt.proc.lock().unwrap().generation;
+    assert!(gen_after_delete > before_gen);
+
+    // Re-register a console_mcp proxy as if a racing spec_for prepared one right before launch_inner.
+    let _ = hub.console_mcp.ensure_session("s-del-race", dir.path(), false);
+    assert!(hub.console_mcp.mcp_config("s-del-race").is_some());
+
+    let err = hub.launch_inner(&rt, spec, false).unwrap_err();
+    let app = err.downcast_ref::<AppError>().expect("AppError");
+    assert_eq!(app.code, error_codes::NOT_FOUND);
+    assert_eq!(error_detail_of(&err).map(|d| d.key), Some("session.deleted".into()));
+    assert!(rt.proc.lock().unwrap().cmd.is_none(), "deleted session must never install proc.cmd");
+    assert_eq!(rt.proc.lock().unwrap().generation, gen_after_delete, "deleted session must not bump generation");
+    assert!(hub.test_take_held_launches().is_empty(), "deleted session must never spawn an adapter");
+    assert!(hub.console_mcp.mcp_config("s-del-race").is_none(), "prepared proxies must be cleaned up");
+}
+
+#[test]
+fn relaunch_waits_for_old_process_exit_before_respawning_same_external_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
+    test_hold_launches(&hub);
+
+    let mut rx = live(&hub, "s-relaunch-wait", SessionMode::Structured, SessionStatus::Idle, 10);
+    let rt = hub.get("s-relaunch-wait").unwrap();
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = dir.path().display().to_string();
+        i.external_id = Some("ext-shared-lock".into());
+        hub.store.save_session(&i).unwrap();
+    }
+
+    let released = Arc::new(AtomicBool::new(false));
+    let released_bg = released.clone();
+    let handle = std::thread::spawn(move || {
+        if let Some(AdapterCmd::Kill) = rx.blocking_recv() {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            released_bg.store(true, Ordering::Release);
+            drop(rx);
+        }
+    });
+
+    let started = std::time::Instant::now();
+    hub.relaunch(&rt).unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        released.load(Ordering::Acquire),
+        "relaunch must wait for the old process to drop rx before respawning on the same external_id"
+    );
+    assert!(elapsed >= std::time::Duration::from_millis(120));
+    assert_eq!(hub.test_take_held_launches().len(), 1);
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn turn_boundary_and_auto_resume_toctou_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(
+        Store::open_memory().unwrap(),
+        DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
+        accounts,
+    );
+    test_hold_launches(&hub);
+
+    // 1) plan_resume(..., late: true) rejects stale resume_token (clear / manual send) and changed account_id.
+    let mut rx_probe = live(&hub, "s-fs18-probe", SessionMode::Structured, SessionStatus::Idle, 10);
+    let rt_probe = hub.get("s-fs18-probe").unwrap();
+    {
+        let mut i = rt_probe.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = dir.path().display().to_string();
+        i.account_id = Some("acc-1".into());
+        hub.store.save_session(&i).unwrap();
+    }
+    let tok_before_clear = rt_probe.turn.lock().unwrap().resume_token;
+    // Close rx_probe promptly when clear sends Kill.
+    let drop_task = tokio::spawn(async move {
+        let _ = rx_probe.recv().await;
+    });
+    hub.clear("s-fs18-probe").await.unwrap();
+    drop_task.await.unwrap();
+    hub.plan_resume(
+        "s-fs18-probe",
+        now_ms() + 3_600_000,
+        Some("five_hour".into()),
+        true,
+        Some((tok_before_clear, Some("acc-1".into()))),
+    );
+    assert!(hub.info("s-fs18-probe").unwrap().auto_resume.is_none(), "stale token after /clear must not arm auto_resume");
+
+    let tok_after_clear = rt_probe.turn.lock().unwrap().resume_token;
+    rt_probe.info.lock().unwrap().account_id = Some("acc-2".into());
+    hub.plan_resume(
+        "s-fs18-probe",
+        now_ms() + 3_600_000,
+        Some("five_hour".into()),
+        true,
+        Some((tok_after_clear, Some("acc-1".into()))),
+    );
+    assert!(hub.info("s-fs18-probe").unwrap().auto_resume.is_none(), "changed account_id must not arm auto_resume");
+
+    // Manual send while limit_probing is true invalidates the in-flight probe token.
+    let _rx_probe2 = crate::hub::test_attach_mock_adapter(&hub, "s-fs18-probe", SessionStatus::Idle);
+    rt_probe.turn.lock().unwrap().limit_probing = true;
+    let tok_before_send = rt_probe.turn.lock().unwrap().resume_token;
+    hub.send("s-fs18-probe", "manual carry on", vec![], false, None).unwrap();
+    assert_ne!(rt_probe.turn.lock().unwrap().resume_token, tok_before_send);
+    assert!(!rt_probe.turn.lock().unwrap().limit_probing);
+    rt_probe.info.lock().unwrap().status = SessionStatus::Idle;
+    hub.plan_resume(
+        "s-fs18-probe",
+        now_ms() + 3_600_000,
+        Some("five_hour".into()),
+        true,
+        Some((tok_before_send, Some("acc-2".into()))),
+    );
+    assert!(hub.info("s-fs18-probe").unwrap().auto_resume.is_none(), "manual send during probe must invalidate stale token");
+
+    // Even after a probe has ALREADY cleared `limit_probing = false` (with `auto_resume == None`),
+    // a concurrent `cancel_resume` / manual send MUST still unconditionally bump `resume_token`.
+    let tok_post_probe_clear = rt_probe.turn.lock().unwrap().resume_token;
+    assert!(!rt_probe.turn.lock().unwrap().limit_probing);
+    assert!(hub.info("s-fs18-probe").unwrap().auto_resume.is_none());
+    assert!(!hub.cancel_resume("s-fs18-probe", "manual"));
+    assert_ne!(rt_probe.turn.lock().unwrap().resume_token, tok_post_probe_clear);
+    hub.plan_resume(
+        "s-fs18-probe",
+        now_ms() + 3_600_000,
+        Some("five_hour".into()),
+        true,
+        Some((tok_post_probe_clear, Some("acc-2".into()))),
+    );
+    assert!(
+        hub.info("s-fs18-probe").unwrap().auto_resume.is_none(),
+        "unconditional token bump in cancel_resume must block late probe after limit_probing was cleared"
+    );
+
+    // Matching (resume_token, account_id) on Idle DOES arm auto_resume.
+    let tok_current = rt_probe.turn.lock().unwrap().resume_token;
+    hub.plan_resume(
+        "s-fs18-probe",
+        now_ms() + 3_600_000,
+        Some("five_hour".into()),
+        true,
+        Some((tok_current, Some("acc-2".into()))),
+    );
+    assert!(hub.info("s-fs18-probe").unwrap().auto_resume.is_some());
+    hub.cancel_resume("s-fs18-probe", "test");
+
+    // 2) queue_action("resume") holds dispatch while restart_pending, pending_enter_worktree, background_tasks, or watch_active is set.
+    let mut rx_q = live(&hub, "s-fs18-q", SessionMode::Structured, SessionStatus::Idle, 10);
+    let rt_q = hub.get("s-fs18-q").unwrap();
+    {
+        let mut i = rt_q.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = dir.path().display().to_string();
+        i.queue_paused = Some("user".into());
+    }
+    rt_q.queue.lock().unwrap().push_back(Queued {
+        id: "q1".into(),
+        text: "later".into(),
+        images: vec![],
+        now: false,
+        origin: None,
+        reads: vec![],
+        human_takeover: false,
+        schedule_id: None,
+    });
+    hub.sync_queue(&rt_q);
+
+    rt_q.proc.lock().unwrap().restart_pending = true;
+    hub.queue_action("s-fs18-q", &json!({ "action": "resume" })).unwrap();
+    assert!(rx_q.try_recv().is_err(), "resume must not dispatch while restart_pending");
+    assert_eq!(queue_texts(&hub, "s-fs18-q"), ["later"]);
+    rt_q.proc.lock().unwrap().restart_pending = false;
+
+    rt_q.turn.lock().unwrap().pending_enter_worktree = Some(PendingEnterWorktree {
+        name: Some("wt".into()),
+        branch: None,
+        base: None,
+    });
+    hub.queue_action("s-fs18-q", &json!({ "action": "resume" })).unwrap();
+    assert!(rx_q.try_recv().is_err(), "resume must not dispatch while pending_enter_worktree");
+    rt_q.turn.lock().unwrap().pending_enter_worktree = None;
+
+    rt_q.info.lock().unwrap().background_tasks.push(BackgroundTask {
+        id: "bg-q".into(),
+        kind: "local_bash".into(),
+        description: "job".into(),
+        started_at: 1,
+        output_file: None,
+        unstoppable: false,
+        ..Default::default()
+    });
+    hub.queue_action("s-fs18-q", &json!({ "action": "resume" })).unwrap();
+    assert!(rx_q.try_recv().is_err(), "resume must not dispatch while background_tasks non-empty");
+    rt_q.info.lock().unwrap().background_tasks.clear();
+
+    rt_q.watch_active.store(true, Ordering::Relaxed);
+    hub.queue_action("s-fs18-q", &json!({ "action": "resume" })).unwrap();
+    assert!(rx_q.try_recv().is_err(), "resume must not dispatch while watch_active");
+    rt_q.watch_active.store(false, Ordering::Relaxed);
+
+    hub.queue_action("s-fs18-q", &json!({ "action": "resume" })).unwrap();
+    assert!(matches!(rx_q.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "later"));
+
+    // 3) fire_resume cancels with "busy" and never injects CONTINUE_* into a Running turn.
+    let mut rx_fire = live(&hub, "s-fs18-fire", SessionMode::Structured, SessionStatus::Running, 10);
+    let rt_fire = hub.get("s-fs18-fire").unwrap();
+    hub.test_set_auto_resume("s-fs18-fire", now_ms() + 60_000);
+    let fire_tok = rt_fire.turn.lock().unwrap().resume_token;
+    hub.fire_resume("s-fs18-fire", Some(fire_tok), "auto").unwrap();
+    assert!(rx_fire.try_recv().is_err(), "fire_resume must not inject CONTINUE_* into a Running session");
+    assert_eq!(limit_phases(&hub, "s-fs18-fire").last().map(String::as_str), Some("cancelled:busy"));
+
+    // 4) after_turn skips deferred failover / worktree / restart when session is no longer Idle.
+    let mut rx_after = live(&hub, "s-fs18-after", SessionMode::Structured, SessionStatus::Running, 10);
+    let rt_after = hub.get("s-fs18-after").unwrap();
+    {
+        let mut turn_rt = rt_after.turn.lock().unwrap();
+        turn_rt.pending_failover = Some(("backup-acc".into(), None, None));
+        turn_rt.pending_enter_worktree = Some(PendingEnterWorktree {
+            name: Some("wt-later".into()),
+            branch: None,
+            base: None,
+        });
+    }
+    rt_after.proc.lock().unwrap().restart_pending = true;
+    hub.after_turn("s-fs18-after", 0, None);
+    assert!(rx_after.try_recv().is_err(), "after_turn must not kill or relaunch a Running session");
+    assert!(rt_after.turn.lock().unwrap().pending_failover.is_none(), "stale failover cleared when no longer Idle");
+    assert!(rt_after.turn.lock().unwrap().pending_enter_worktree.is_some(), "pending worktree preserved until Idle");
+    assert!(rt_after.proc.lock().unwrap().restart_pending, "restart_pending preserved until Idle");
+}
+
+#[test]
+fn retry_system_notices_clear_live_buffers_generically() {
+    for key in [
+        "session.retrying",
+        "session.retryingGeneric",
+        "claude.apiRetry",
+        "claude.apiRetryStatus",
+        "claude.apiRetryWait",
+        "claude.apiRetryStatusWait",
+        "claude.safeguardRetry",
+        "custom.apiRetryWait",
+    ] {
+        let d = ErrorDetail::new(key);
+        assert!(
+            super::emit::is_retry_system_notice(Some(&d)),
+            "expected `{key}` to be recognized as retry notice"
+        );
+    }
+    assert!(!super::emit::is_retry_system_notice(None));
+    assert!(!super::emit::is_retry_system_notice(Some(&ErrorDetail::new("worktree.entered"))));
+
+    let (hub, em, _rx) = test_emitter();
+    let rt = hub.get("s").unwrap();
+    em.event(EventBody::AssistantDelta {
+        id: "m1".into(),
+        delta: "partial text".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    em.event(EventBody::ThinkingDelta {
+        id: "t1".into(),
+        delta: "partial thought".into(),
+        delta_seq: None,
+        after_seq: None,
+    });
+    assert!(!rt.turn.lock().unwrap().live_text.is_empty());
+    assert!(!rt.turn.lock().unwrap().live_thinking.is_empty());
+
+    // Non-retry system notice must leave live buffers intact.
+    em.event(EventBody::system_coded(
+        ErrorDetail::new("worktree.entered").param("branch", "feat").param("base", "main"),
+        "Entered worktree",
+    ));
+    assert!(!rt.turn.lock().unwrap().live_text.is_empty());
+    assert!(!rt.turn.lock().unwrap().live_thinking.is_empty());
+
+    // Provider retry notice clears stale pre-retry live text and thinking buffers.
+    em.event(EventBody::system_coded(
+        ErrorDetail::new("claude.apiRetryWait").param("secs", 5).param("attempt", 1),
+        "API error, retrying in 5s",
+    ));
+    assert!(rt.turn.lock().unwrap().live_text.is_empty());
+    assert!(rt.turn.lock().unwrap().live_thinking.is_empty());
+}
+
+#[test]
+fn search_with_role_preserves_open_v2_and_custom_acp_agent_identity() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+
+    let _rx1 = live(&hub, "s-v2-open", SessionMode::Structured, SessionStatus::Idle, 10);
+    {
+        let rt = hub.get("s-v2-open").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Acp;
+        i.agent = Some(AgentId::builtin("kimi"));
+        i.title = "Open V2 Session".into();
+        hub.store.save_session(&i).unwrap();
+    }
+    hub.emit("s-v2-open", 0, user("needle_v2_identity open builtin"));
+
+    let _rx2 = live(&hub, "s-custom-acp", SessionMode::Structured, SessionStatus::Idle, 20);
+    {
+        let rt = hub.get("s-custom-acp").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Acp;
+        i.agent = Some(AgentId::custom_acp("my-acp").unwrap());
+        i.acp_agent_id = Some("my-acp".into());
+        i.acp_agent_name = Some("My Custom ACP".into());
+        i.title = "Custom ACP Session".into();
+        hub.store.save_session(&i).unwrap();
+    }
+    hub.emit(
+        "s-custom-acp",
+        0,
+        EventBody::AssistantText {
+            id: "a1".into(),
+            text: "needle_v2_identity custom acp reply".into(),
+        },
+    );
+
+    let _rx3 = live(&hub, "s-v1-legacy", SessionMode::Structured, SessionStatus::Idle, 30);
+    {
+        let rt = hub.get("s-v1-legacy").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.agent = None;
+        i.title = "Legacy Session".into();
+        hub.store.save_session(&i).unwrap();
+    }
+    hub.emit("s-v1-legacy", 0, user("needle_v2_identity legacy session"));
+
+    let hits = hub
+        .search_with_role("needle_v2_identity", SearchMessageRole::All, 20)
+        .unwrap();
+    let arr = hits.as_array().expect("search result array");
+    assert_eq!(arr.len(), 3);
+
+    let h_open = arr.iter().find(|h| h["sessionId"] == "s-v2-open").expect("open v2 hit");
+    assert_eq!(h_open["agent"], "kimi");
+    assert_eq!(h_open["tool"], "acp");
+    assert!(h_open.get("acpAgentId").is_none());
+
+    let h_custom = arr.iter().find(|h| h["sessionId"] == "s-custom-acp").expect("custom acp hit");
+    assert_eq!(h_custom["agent"], "acp:my-acp");
+    assert_eq!(h_custom["tool"], "acp");
+    assert_eq!(h_custom["acpAgentId"], "my-acp");
+    assert_eq!(h_custom["acpAgentName"], "My Custom ACP");
+
+    let h_legacy = arr.iter().find(|h| h["sessionId"] == "s-v1-legacy").expect("legacy hit");
+    assert_eq!(h_legacy["agent"], "claude");
+    assert_eq!(h_legacy["tool"], "claude");
+    assert!(h_legacy.get("acpAgentId").is_none());
+}
+
+#[tokio::test]
+async fn after_turn_deferred_relaunch_runs_off_adapter_task_without_stalling() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(
+        Store::open_memory().unwrap(),
+        DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
+        accounts,
+    );
+    test_hold_launches(&hub);
+
+    let mut rx = live(&hub, "s-after-relaunch", SessionMode::Structured, SessionStatus::Running, 10);
+    let rt = hub.get("s-after-relaunch").unwrap();
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = dir.path().display().to_string();
+        i.external_id = Some("ext-shared-turn".into());
+        hub.store.save_session(&i).unwrap();
+    }
+    rt.proc.lock().unwrap().restart_pending = true;
+    let em = Emitter { hub: hub.clone(), sid: "s-after-relaunch".into(), gen: 0 };
+
+    // On a Tokio runtime, TurnEnd -> after_turn offloads relaunch to spawn_blocking and returns
+    // promptly so this adapter task can immediately handle AdapterCmd::Kill and drop `rx`.
+    let started = std::time::Instant::now();
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    let turn_end_elapsed = started.elapsed();
+    assert!(
+        turn_end_elapsed < std::time::Duration::from_millis(400),
+        "after_turn must not synchronously self-stall on relaunch exit wait (took {turn_end_elapsed:?})"
+    );
+    assert!(!rt.proc.lock().unwrap().restart_pending);
+
+    // Adapter task receives Kill and drops `rx`, letting relaunch complete cleanly.
+    let cmd = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for Kill")
+        .expect("channel closed before Kill");
+    assert!(matches!(cmd, AdapterCmd::Kill));
+    drop(rx);
+
+    let mut launched = false;
+    for _ in 0..100 {
+        if !hub.test_take_held_launches().is_empty() {
+            launched = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(launched, "deferred relaunch must spawn replacement after old adapter drops rx");
 }

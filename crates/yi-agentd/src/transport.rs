@@ -15,8 +15,34 @@ pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Duplex for T {}
 
 #[cfg(unix)]
+fn verify_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<()> {
+    let my_uid = unsafe { libc::getuid() };
+    let cred = stream.peer_cred()?;
+    if cred.uid() != my_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing IPC connection with peer uid {} (expected {})",
+                cred.uid(),
+                my_uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn connect_verified(path: &std::path::Path) -> std::io::Result<tokio::net::UnixStream> {
+    crate::paths::validate_socket_path_for_connect(path)?;
+    let stream = tokio::net::UnixStream::connect(path).await?;
+    verify_peer_uid(&stream)?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
 pub async fn connect() -> std::io::Result<impl Duplex> {
-    tokio::net::UnixStream::connect(crate::paths::socket_path()).await
+    let path = crate::paths::socket_path();
+    connect_verified(&path).await
 }
 
 #[cfg(windows)]
@@ -124,6 +150,7 @@ mod pipe_sec {
 #[cfg(unix)]
 pub struct Listener {
     listener: tokio::net::UnixListener,
+    path: std::path::PathBuf,
     /// Single-instance lock, held for the life of the process
     _lock: std::fs::File,
 }
@@ -133,7 +160,7 @@ pub struct Listener {
 #[cfg(unix)]
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(crate::paths::socket_path());
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -156,30 +183,63 @@ pub async fn bind() -> Result<Listener> {
         ));
     }
     let path = crate::paths::socket_path();
-    // Daemons from before the lock existed don't hold it: if one still answers, leave it alone
-    if path.exists() {
-        if tokio::net::UnixStream::connect(&path).await.is_ok() {
-            anyhow::bail!(yi_proto::AppError::coded(
-                yi_proto::error_codes::ALREADY_EXISTS,
-                "transport.alreadyRunning",
-                "yi-agentd is already running",
+    let uid = unsafe { libc::getuid() };
+    if path != crate::paths::base_dir().join("yi-agentd.sock") {
+        if let Some(parent) = path.parent() {
+            crate::paths::ensure_private_dir(parent, uid)?;
+        }
+    }
+    // Daemons from before the lock existed don't hold it: if one still answers (owned by us), leave it alone
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to bind symlinked socket path: {}", path.display()),
             ));
         }
-        let _ = std::fs::remove_file(&path);
+        match tokio::net::UnixStream::connect(&path).await {
+            Ok(stream) => {
+                verify_peer_uid(&stream)?;
+                anyhow::bail!(yi_proto::AppError::coded(
+                    yi_proto::error_codes::ALREADY_EXISTS,
+                    "transport.alreadyRunning",
+                    "yi-agentd is already running",
+                ));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
     let listener = tokio::net::UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     crate::info!("listening on {}", path.display());
-    Ok(Listener { listener, _lock: lock })
+    Ok(Listener { listener, path, _lock: lock })
 }
 
 #[cfg(unix)]
 pub async fn serve(l: Listener, hub: Arc<Hub>) -> Result<()> {
     // Owned by this future: when the daemon shuts down, select! drops it, which removes the socket and releases the lock
+    let my_uid = unsafe { libc::getuid() };
     loop {
         let (stream, _) = l.listener.accept().await?;
+        let cred = match stream.peer_cred() {
+            Ok(c) => c,
+            Err(e) => {
+                crate::warn!("rejecting local IPC peer without credentials: {e}");
+                continue;
+            }
+        };
+        if cred.uid() != my_uid {
+            crate::warn!(
+                "rejecting local IPC peer with mismatched uid {} (expected {})",
+                cred.uid(),
+                my_uid
+            );
+            continue;
+        }
         let hub = hub.clone();
-        let pid = stream.peer_cred().ok().and_then(|c| c.pid()).and_then(|p| u32::try_from(p).ok());
+        let pid = cred.pid().and_then(|p| u32::try_from(p).ok());
         tokio::spawn(PEER_PID.scope(pid, async move {
             let (r, w) = tokio::io::split(stream);
             crate::server::serve_conn(hub, r, w, "local").await;
@@ -262,5 +322,42 @@ pub async fn serve(l: Listener, hub: Arc<Hub>) -> Result<()> {
             let (r, w) = tokio::io::split(client);
             crate::server::serve_conn(hub, r, w, "local").await;
         }));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn unix_connect_verified_checks_peer_uid_and_rejects_symlinks() {
+        let uid = unsafe { libc::getuid() };
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_dir = tmp.path().join("sockdir");
+        crate::paths::ensure_private_dir(&sock_dir, uid).unwrap();
+        let sock_path = sock_dir.join("test.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            verify_peer_uid(&stream).unwrap();
+        });
+
+        let client = connect_verified(&sock_path).await.unwrap();
+        verify_peer_uid(&client).unwrap();
+        accept_task.await.unwrap();
+
+        // Symlinked socket path must be rejected before connecting
+        let link_path = sock_dir.join("link.sock");
+        std::os::unix::fs::symlink(&sock_path, &link_path).unwrap();
+        let err = connect_verified(&link_path).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Insecure parent directory mode must be rejected before connecting
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mode_err = connect_verified(&sock_path).await.unwrap_err();
+        assert_eq!(mode_err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

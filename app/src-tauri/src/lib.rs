@@ -618,6 +618,63 @@ async fn focus_main_window(app: tauri::AppHandle, webview: tauri::Webview) {
     }
 }
 
+/// Strict app-origin allowlist used on Windows where WebView2 `NavigationStarting` fires only for top-level
+/// `"main"` WebView navigations (and `web:` tabs live in separate child WebViews).
+fn is_allowed_main_navigation_strict(url: &tauri::Url, allow_dev: bool) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    match (url.scheme(), url.host_str(), url.port()) {
+        ("tauri", Some("localhost"), None) => true,
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        ("http", Some("localhost" | "127.0.0.1"), Some(1420)) if allow_dev => true,
+        _ => false,
+    }
+}
+
+/// Subframe-compatible allowlist for non-Windows platforms where `wry`'s `on_navigation` also fires for
+/// `<iframe>` subframes inside `"main"` (sandboxed previews, PDF blob iframes, and non-Windows web tabs):
+/// allows the app origin, `about:blank`, app-origin `blob:` URLs, `ahfs` preview frames, and `http(s)`
+/// subframe URLs while still blocking `file:`, `javascript:`, `data:`, non-app `blob:`, `ipc:`, `asset:`,
+/// internal `ipc.localhost` / `asset.localhost` / non-default `tauri.localhost` / `ahfs.localhost` hosts,
+/// and unknown schemes.
+#[cfg_attr(windows, allow(dead_code))]
+fn is_allowed_main_navigation_with_subframes(url: &tauri::Url, allow_dev: bool) -> bool {
+    if is_allowed_main_navigation_strict(url, allow_dev) {
+        return true;
+    }
+    match (url.scheme(), url.host_str(), url.port()) {
+        ("blob", None, None) => tauri::Url::parse(url.path())
+            .ok()
+            .is_some_and(|inner| {
+                inner.as_str() != "about:blank"
+                    && is_allowed_main_navigation_strict(&inner, allow_dev)
+            }),
+        ("ahfs", Some("localhost"), None) => true,
+        ("http", Some("ahfs.localhost"), None) => true,
+        ("http" | "https", Some(host), _) => {
+            let h = host.trim_end_matches('.');
+            !h.eq_ignore_ascii_case("ipc.localhost")
+                && !h.eq_ignore_ascii_case("asset.localhost")
+                && !h.eq_ignore_ascii_case("tauri.localhost")
+                && !h.eq_ignore_ascii_case("ahfs.localhost")
+        }
+        _ => false,
+    }
+}
+
+/// Restrict navigations on the `"main"` WebView without interfering with child `web:` WebViews.
+fn is_allowed_main_navigation(url: &tauri::Url) -> bool {
+    #[cfg(windows)]
+    {
+        is_allowed_main_navigation_strict(url, cfg!(debug_assertions))
+    }
+    #[cfg(not(windows))]
+    {
+        is_allowed_main_navigation_with_subframes(url, cfg!(debug_assertions))
+    }
+}
+
 /// There's no local yi-agentd on mobile; it can only connect to SSH hosts or to computers via a relay
 #[cfg_attr(target_os = "android", allow(dead_code))]
 const LOCAL_SUPPORTED: bool = cfg!(not(any(target_os = "android", target_os = "ios")));
@@ -639,7 +696,7 @@ pub fn run() {
     let builder = builder
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("main-nav-guard")
-                .on_navigation(|webview, url| !(webview.label() == "main" && url.scheme() == "file"))
+                .on_navigation(|webview, url| webview.label() != "main" || is_allowed_main_navigation(url))
                 .build(),
         )
         .plugin(tauri_plugin_notification::init())
@@ -922,5 +979,121 @@ pub fn run() {
                 let _ = handle;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_allowed_main_navigation, is_allowed_main_navigation_strict,
+        is_allowed_main_navigation_with_subframes,
+    };
+
+    #[test]
+    fn main_nav_guard_strict_allows_only_app_origins_and_gates_dev_port() {
+        for ok in [
+            "about:blank",
+            "tauri://localhost",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "http://tauri.localhost/session/abc",
+            "https://tauri.localhost/",
+        ] {
+            let u = tauri::Url::parse(ok).unwrap();
+            assert!(is_allowed_main_navigation_strict(&u, false), "expected allowed in release: {ok}");
+            assert!(is_allowed_main_navigation_strict(&u, true), "expected allowed in debug: {ok}");
+        }
+
+        // Dev server URLs are permitted only when debug_assertions (`allow_dev == true`)
+        for dev in ["http://localhost:1420/", "http://127.0.0.1:1420/index.html"] {
+            let u = tauri::Url::parse(dev).unwrap();
+            assert!(is_allowed_main_navigation_strict(&u, true), "expected allowed in debug: {dev}");
+            assert!(!is_allowed_main_navigation_strict(&u, false), "expected blocked in release: {dev}");
+        }
+
+        for blocked in [
+            "file:///etc/passwd",
+            "file:///C:/Windows/win.ini",
+            "https://evil.example/",
+            "http://evil.example/download",
+            "http://tauri.localhost:8080/",
+            "http://ahfs.localhost/tok/page.html",
+            "ahfs://localhost/tok/page.html",
+            "http://localhost:3001/",
+            "https://localhost:1420/",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "blob:http://tauri.localhost/1234",
+            "ipc://localhost/cmd",
+            "http://ipc.localhost/cmd",
+            "asset://localhost/a.png",
+            "http://asset.localhost/a.png",
+        ] {
+            let u = tauri::Url::parse(blocked).unwrap();
+            assert!(!is_allowed_main_navigation_strict(&u, true), "expected blocked: {blocked}");
+            assert!(!is_allowed_main_navigation_strict(&u, false), "expected blocked: {blocked}");
+        }
+    }
+
+    #[test]
+    fn main_nav_guard_non_windows_allows_ahfs_and_http_subframes_while_blocking_unsafe_schemes() {
+        for ok in [
+            "about:blank",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/",
+            "blob:tauri://localhost/550e8400-e29b-41d4-a716-446655440000",
+            "blob:http://tauri.localhost/1234",
+            "blob:https://tauri.localhost/1234",
+            "ahfs://localhost/tok/index.html",
+            "http://ahfs.localhost/tok/index.html",
+            "https://example.com/embed",
+            "http://127.0.0.1:3000/preview",
+        ] {
+            let u = tauri::Url::parse(ok).unwrap();
+            assert!(is_allowed_main_navigation_with_subframes(&u, false), "expected allowed: {ok}");
+        }
+
+        // Dev-origin blob URLs are allowed only when allow_dev == true
+        for dev_blob in [
+            "blob:http://localhost:1420/1234",
+            "blob:http://127.0.0.1:1420/1234",
+        ] {
+            let u = tauri::Url::parse(dev_blob).unwrap();
+            assert!(is_allowed_main_navigation_with_subframes(&u, true), "expected allowed in debug: {dev_blob}");
+            assert!(!is_allowed_main_navigation_with_subframes(&u, false), "expected blocked in release: {dev_blob}");
+        }
+
+        for blocked in [
+            "file:///etc/passwd",
+            "file:///Users/a/secret.txt",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "blob:https://evil.example/1234",
+            "blob:null/1234",
+            "blob:file:///etc/passwd",
+            "blob:about:blank",
+            "ipc://localhost/cmd",
+            "http://ipc.localhost/cmd",
+            "https://ipc.localhost/cmd",
+            "asset://localhost/file",
+            "http://asset.localhost/file",
+            "https://asset.localhost/file",
+            "http://tauri.localhost:8080/",
+            "https://ahfs.localhost/tok/a.html",
+            "http://ahfs.localhost:8080/tok/a.html",
+            "ahfs://other/tok/a.html",
+            "ftp://example.com/file",
+            "custom://open",
+        ] {
+            let u = tauri::Url::parse(blocked).unwrap();
+            assert!(!is_allowed_main_navigation_with_subframes(&u, false), "expected blocked: {blocked}");
+            assert!(!is_allowed_main_navigation_with_subframes(&u, true), "expected blocked: {blocked}");
+        }
+
+        // Verify platform dispatcher preserves core invariants
+        assert!(is_allowed_main_navigation(&tauri::Url::parse("about:blank").unwrap()));
+        assert!(!is_allowed_main_navigation(&tauri::Url::parse("file:///etc/passwd").unwrap()));
+        assert!(!is_allowed_main_navigation(&tauri::Url::parse("javascript:alert(1)").unwrap()));
     }
 }

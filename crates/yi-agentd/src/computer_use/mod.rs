@@ -141,6 +141,10 @@ struct Grant {
     captures: HashMap<u64, String>,
     /// Window titles seen in list_windows, for the timeline
     titles: HashMap<u64, String>,
+    /// Window ID -> owning PID seen in list_windows / get_window_state / bring_to_front
+    window_pids: HashMap<u64, u64>,
+    /// Cached UIA element metadata keyed by element_token from `get_window_state`
+    element_meta: HashMap<String, batch::capture::ElementEntry>,
     /// The window the last action went to, for the status line
     last: Option<Target>,
     /// The proxy process allowed to use the ticket, and the process that started it (the AI tool)
@@ -212,6 +216,7 @@ impl EmergencyPauseHandle {
             grant.paused = true;
             grant.tokens.clear();
             grant.captures.clear();
+            grant.element_meta.clear();
             grant.last_snapshot = None;
             true
         } else {
@@ -768,6 +773,8 @@ Desktop control is active (`yi_computer_use`). Fast workflow (skip `desktop_guid
             tokens: HashMap::new(),
             captures: HashMap::new(),
             titles: HashMap::new(),
+            window_pids: HashMap::new(),
+            element_meta: HashMap::new(),
             last: None,
             proxy: None,
             last_snapshot: None,
@@ -841,6 +848,7 @@ Desktop control is active (`yi_computer_use`). Fast workflow (skip `desktop_guid
                 grant.paused = true;
                 grant.tokens.clear();
                 grant.captures.clear();
+                grant.element_meta.clear();
                 grant.last_snapshot = None;
             }
             "resume" => {
@@ -1295,6 +1303,230 @@ Desktop control is active (`yi_computer_use`). Fast workflow (skip `desktop_guid
         ))
     }
 
+    fn evaluate_direct_write_safety(
+        &self,
+        grant: &Grant,
+        tool: &str,
+        args: &serde_json::Map<String, Value>,
+    ) -> batch::safety::SafetyDecision {
+        use batch::safety::{SafetyDecision, SafetyGate};
+
+        let protected = self.protected_pids();
+        let protected_vec: Vec<u32> = protected.iter().copied().collect();
+        let mut safety = SafetyGate::new(&protected_vec, &[]);
+
+        let mut eval_snap = grant
+            .last_snapshot
+            .as_ref()
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        let cached_wins: Vec<batch::capture::WindowSummary> = self
+            .window_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, wins)| wins.clone())
+            .unwrap_or_default();
+        if eval_snap.windows.is_empty() && !cached_wins.is_empty() {
+            eval_snap.windows = cached_wins.clone();
+        }
+        for el in grant.element_meta.values() {
+            if eval_snap.find_element(&el.token).is_none() {
+                eval_snap.elements.push(el.clone());
+            }
+        }
+
+        let mut extra_hwnds: Vec<u64> = Vec::new();
+        let mut extra_rects: Vec<batch::capture::BatchRect> = Vec::new();
+        let mut add_if_protected = |w: &batch::capture::WindowSummary| {
+            if u32::try_from(w.pid).is_ok_and(|p| protected.contains(&p)) {
+                if w.window_id > 0 {
+                    extra_hwnds.push(w.window_id);
+                }
+                if let Some(ref r) = w.rect {
+                    extra_rects.push(r.clone());
+                }
+            }
+        };
+        for w in &cached_wins {
+            add_if_protected(w);
+        }
+        for w in &eval_snap.windows {
+            add_if_protected(w);
+        }
+        if let Some(ref w) = eval_snap.active_window {
+            add_if_protected(w);
+        }
+        for (&wid, &pid) in &grant.window_pids {
+            if wid > 0 && u32::try_from(pid).is_ok_and(|p| protected.contains(&p)) {
+                extra_hwnds.push(wid);
+            }
+        }
+        safety.add_protected(&[], &extra_hwnds, &extra_rects);
+
+        let protected_deny = || SafetyDecision::Deny {
+            key: "computerUse.protectedTarget",
+            reason: "Target belongs to Yi Console and is protected from automation".into(),
+        };
+
+        let arg_pid = args
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        let arg_wid = args.get("window_id").and_then(Value::as_u64);
+        let token = args
+            .get("element_token")
+            .or_else(|| args.get("target"))
+            .or_else(|| args.get("alias"))
+            .and_then(Value::as_str);
+
+        // Independently verify EVERY candidate target (caller args, element metadata, grant map,
+        // cached/snapshot windows, and live OS HWND owner) so a spoofed benign `args["pid"]`
+        // can never mask a protected `window_id` or `element_token`.
+        if safety.is_protected_target(arg_pid, arg_wid) {
+            return protected_deny();
+        }
+        let el_target = token.and_then(|t| eval_snap.find_element(t)).map(|el| {
+            (
+                u32::try_from(el.pid).ok().filter(|&p| p > 0),
+                (el.window_id > 0).then_some(el.window_id),
+            )
+        });
+        if let Some((el_pid, el_wid)) = el_target {
+            if safety.is_protected_target(el_pid, el_wid) {
+                return protected_deny();
+            }
+        }
+        let mut auth_wid_pid: Option<u32> = None;
+        if let Some(w) = arg_wid {
+            if let Some(os_pid) = os_window_pid(w) {
+                if safety.is_protected_target(Some(os_pid), Some(w)) {
+                    return protected_deny();
+                }
+                auth_wid_pid.get_or_insert(os_pid);
+            }
+            for win in eval_snap
+                .windows
+                .iter()
+                .chain(cached_wins.iter())
+                .chain(eval_snap.active_window.iter())
+                .filter(|win| win.window_id == w)
+            {
+                let win_pid = u32::try_from(win.pid).ok().filter(|&p| p > 0);
+                if safety.is_protected_target(win_pid, Some(w)) {
+                    return protected_deny();
+                }
+                if let Some(p) = win_pid {
+                    auth_wid_pid.get_or_insert(p);
+                }
+            }
+            if let Some(grant_pid) = grant
+                .window_pids
+                .get(&w)
+                .copied()
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p > 0)
+            {
+                if safety.is_protected_target(Some(grant_pid), Some(w)) {
+                    return protected_deny();
+                }
+                auth_wid_pid.get_or_insert(grant_pid);
+            }
+        }
+        let resolved_pid = auth_wid_pid
+            .or_else(|| el_target.and_then(|(p, _)| p))
+            .or(arg_pid);
+
+        // Check coordinate-bearing actions against live OS Z-order and protected window rects.
+        // Direct `desktop_call` coordinates are in raw driver pixel space (never `desktop_observe`'s
+        // compressed JPEG space), so scale via `raw_width`/`raw_height` -> `logical_width`/`logical_height`
+        // only when `capture_id` matches `eval_snap.capture_id`; otherwise map via window rect or raw screen coords.
+        let num = |k: &str| args.get(k).and_then(Value::as_f64).filter(|n| n.is_finite());
+        let win_rect = arg_wid.and_then(|w| {
+            eval_snap
+                .windows
+                .iter()
+                .chain(cached_wins.iter())
+                .chain(eval_snap.active_window.iter())
+                .find(|win| win.window_id == w)
+                .and_then(|win| win.rect.clone())
+        });
+        let arg_capture_id = args.get("capture_id").and_then(Value::as_str);
+        // Take `eval_snap.frame` (leaving it `None` before `safety.evaluate`) so `SafetyGate`
+        // never remaps raw `desktop_call` coordinates via compressed JPEG dimensions.
+        let frame_matches = arg_capture_id.is_some()
+            && eval_snap.capture_id.as_deref() == arg_capture_id
+            && (arg_wid.is_none()
+                || eval_snap.active_window.as_ref().map(|w| w.window_id) == arg_wid);
+        let raw_frame = eval_snap.frame.take().filter(|_| frame_matches);
+        let map_direct_coord = |x: f64, y: f64| -> (f64, f64) {
+            if let Some(ref frame) = raw_frame {
+                let rw = frame.raw_width.max(1) as f64;
+                let rh = frame.raw_height.max(1) as f64;
+                (
+                    frame.origin_x + (x.clamp(0.0, rw) / rw) * frame.logical_width,
+                    frame.origin_y + (y.clamp(0.0, rh) / rh) * frame.logical_height,
+                )
+            } else if let Some(ref r) = win_rect {
+                (r.x as f64 + x, r.y as f64 + y)
+            } else {
+                (x, y)
+            }
+        };
+        let coord_pairs = [
+            (num("x"), num("y")),
+            (
+                num("from_x").or_else(|| num("x1")),
+                num("from_y").or_else(|| num("y1")),
+            ),
+            (
+                num("to_x").or_else(|| num("x2")),
+                num("to_y").or_else(|| num("y2")),
+            ),
+        ];
+        for (px, py) in coord_pairs {
+            if let (Some(x), Some(y)) = (px, py) {
+                let (sx, sy) = map_direct_coord(x, y);
+                if safety.point_hits_protected(sx, sy) {
+                    return protected_deny();
+                }
+            }
+        }
+
+        // When no explicit target window is specified for focused input, verify live foreground is not protected.
+        let targets_live_fg = resolved_pid.is_none()
+            && arg_wid.is_none()
+            && !matches!(tool, "launch_app" | "clipboard_write" | "move_cursor");
+        if targets_live_fg {
+            if let Some((hwnd, pid)) = batch::hook::foreground_window_info() {
+                if safety.is_protected_target(Some(pid), Some(hwnd)) {
+                    return protected_deny();
+                }
+            }
+        }
+
+        // Reuse `batch::safety::SafetyGate::evaluate` directly for forbidden hotkeys, self-protection,
+        // and high-risk action classification (zero duplicated policy tables).
+        if let Some(batch_action) = direct_write_to_batch_action(tool, args, map_direct_coord) {
+            if arg_wid.is_some() || resolved_pid.is_some() {
+                let matches_active = eval_snap.active_window.as_ref().is_some_and(|w| {
+                    arg_wid.is_none_or(|wid| w.window_id == wid)
+                        && resolved_pid.is_none_or(|p| w.pid == p as u64)
+                });
+                if !matches_active {
+                    eval_snap.active_window = None;
+                }
+            }
+            let decision = safety.evaluate(&batch_action, &eval_snap);
+            if decision != SafetyDecision::Allow {
+                return decision;
+            }
+        }
+
+        SafetyDecision::Allow
+    }
+
     async fn execute_action(
         &self,
         hub: &crate::hub::Hub,
@@ -1305,7 +1537,8 @@ Desktop control is active (`yi_computer_use`). Fast workflow (skip `desktop_guid
     ) -> Result<Value> {
         let grant = self.grant(sid, ticket, true)?;
         let info = hub.info(sid)?;
-        if WRITE_TOOLS.contains(&tool) && info.permission_mode.as_deref() == Some("plan") {
+        let is_write = WRITE_TOOLS.contains(&tool);
+        if is_write && info.permission_mode.as_deref() == Some("plan") {
             return Err(AppError::forbidden(
                 "computerUse.planModeReadOnly",
                 "Desktop input actions are not allowed in read-only plan mode",
@@ -1322,7 +1555,84 @@ Desktop control is active (`yi_computer_use`). Fast workflow (skip `desktop_guid
         if args.contains_key("screenshot_out_file") {
             bail!("Screenshots can only be saved in the current session's artifact directory");
         }
+        let pending_confirm = if is_write {
+            match self.evaluate_direct_write_safety(&grant, tool, &args) {
+                batch::safety::SafetyDecision::Allow => None,
+                batch::safety::SafetyDecision::Deny { key, reason } => {
+                    return Err(AppError::forbidden(key, reason).into());
+                }
+                batch::safety::SafetyDecision::RequireConfirm { risk_class, summary } => {
+                    Some((risk_class, summary))
+                }
+            }
+        } else {
+            None
+        };
         validate_snapshot(&json!(args), &grant, tool)?;
+
+        struct AbortWatcher(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortWatcher {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+        let stop_signal = batch::hook::EmergencyStopSignal::new();
+        let _hook_guard = if is_write && SUPPORTED && desktop_available() {
+            let fg_yield = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            Some(batch::hook::HookGuard::install(stop_signal.clone(), fg_yield))
+        } else {
+            None
+        };
+        let _abort_watcher = if _hook_guard.is_some() {
+            let sig = stop_signal.clone();
+            let pause_handle = self.emergency_pause_handle();
+            let sid_owned = sid.to_string();
+            AbortWatcher(Some(tokio::spawn(async move {
+                sig.notified().await;
+                batch::hook::release_stuck_modifiers();
+                pause_handle.pause_now(&sid_owned);
+            })))
+        } else {
+            AbortWatcher(None)
+        };
+        if let Some((risk_class, summary)) = pending_confirm {
+            let approved = self
+                .request_in_chat_confirm(hub, sid, &risk_class, tool, &summary, &stop_signal)
+                .await
+                .unwrap_or(false);
+            if stop_signal.is_stopped() {
+                return Err(AppError::i18n(
+                    "computerUse.actionInterrupted",
+                    "Desktop action interrupted; verify the result and read the window again",
+                )
+                .into());
+            }
+            if !approved {
+                return Err(AppError::forbidden(
+                    "console.rejectedByUser",
+                    format!("User rejected high-risk desktop action ({risk_class}): {summary}"),
+                )
+                .into());
+            }
+            // Re-verify live self-protection & coordinate Z-order against a fresh grant after
+            // in-chat confirmation resolves so a focus/window move to Yi Console during confirmation
+            // can never turn an approved action into automation against Yi Console.
+            let fresh_grant = self.grant(sid, ticket, true)?;
+            if let batch::safety::SafetyDecision::Deny { key, reason } =
+                self.evaluate_direct_write_safety(&fresh_grant, tool, &args)
+            {
+                return Err(AppError::forbidden(key, reason).into());
+            }
+        }
+        if stop_signal.is_stopped() {
+            return Err(AppError::i18n(
+                "computerUse.actionInterrupted",
+                "Desktop action interrupted; verify the result and read the window again",
+            )
+            .into());
+        }
         let window = args.get("window_id").and_then(Value::as_u64);
         let label = window
             .and_then(|w| grant.titles.get(&w).cloned())
@@ -1545,15 +1855,68 @@ fn remember(grant: &mut Grant, tool: &str, window: Option<u64>, args: &serde_jso
     if matches!(tool, "list_windows" | "launch_app" | "get_window_state" | "bring_to_front") {
         let mut found = vec![];
         collect_targets(data, None, &mut found);
-        for t in found.into_iter().filter(|t| !t.title.is_empty()) {
-            grant.titles.insert(t.window_id, t.title);
+        for t in found {
+            if let Some(auth_pid) = os_window_pid(t.window_id)
+                .map(u64::from)
+                .or_else(|| (t.pid > 0).then_some(t.pid))
+            {
+                grant.window_pids.insert(t.window_id, auth_pid);
+            }
+            if !t.title.is_empty() {
+                grant.titles.insert(t.window_id, t.title);
+            }
+        }
+    }
+    // Never let untrusted caller-supplied `args["pid"]` overwrite an existing/authoritative PID.
+    if let Some(w) = window {
+        if let Some(os_pid) = os_window_pid(w) {
+            grant.window_pids.insert(w, os_pid as u64);
+        } else if let Some(pid) = args.get("pid").and_then(Value::as_u64).filter(|&p| p > 0) {
+            grant.window_pids.entry(w).or_insert(pid);
         }
     }
     match tool {
         "get_window_state" => {
             if let Some(w) = window {
+                let win_pid = os_window_pid(w)
+                    .map(u64::from)
+                    .or_else(|| grant.window_pids.get(&w).copied())
+                    .or_else(|| args.get("pid").and_then(Value::as_u64).filter(|&p| p > 0))
+                    .unwrap_or(0);
+                grant.element_meta.retain(|_, e| e.window_id != w);
                 if let Some(elements) = data["elements"].as_array() {
-                    grant.tokens.insert(w, elements.iter().filter_map(|e| e["element_token"].as_str().map(String::from)).collect());
+                    let mut tok_set = HashSet::new();
+                    for e in elements {
+                        if let Some(tok) = e["element_token"].as_str() {
+                            tok_set.insert(tok.to_string());
+                            let role = e["role"]
+                                .as_str()
+                                .or_else(|| e["control_type"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let name = e["name"]
+                                .as_str()
+                                .or_else(|| e["title"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let el_pid = e["pid"].as_u64().unwrap_or(win_pid);
+                            grant.element_meta.insert(
+                                tok.to_string(),
+                                batch::capture::ElementEntry {
+                                    alias: tok.to_string(),
+                                    token: tok.to_string(),
+                                    window_id: w,
+                                    pid: el_pid,
+                                    role,
+                                    name,
+                                    value: e["value"].as_str().map(String::from),
+                                    enabled: e["enabled"].as_bool(),
+                                    rect: None,
+                                },
+                            );
+                        }
+                    }
+                    grant.tokens.insert(w, tok_set);
                 }
                 match data["capture_id"].as_str() {
                     Some(c) => grant.captures.insert(w, c.to_string()),
@@ -1571,6 +1934,216 @@ fn remember(grant: &mut Grant, tool: &str, window: Option<u64>, args: &serde_jso
     if let (Some(w), Some(pid)) = (window, args.get("pid").and_then(Value::as_u64)) {
         let title = grant.titles.get(&w).cloned().unwrap_or_default();
         grant.last = Some(Target { pid, window_id: w, title });
+    }
+}
+
+fn os_window_pid(window_id: u64) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+        if window_id == 0 {
+            return None;
+        }
+        // Safety: `IsWindow` validates the HWND before querying its process id.
+        unsafe {
+            let hwnd = window_id as usize as windows_sys::Win32::Foundation::HWND;
+            if IsWindow(hwnd) == 0 {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            (pid != 0).then_some(pid)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window_id;
+        None
+    }
+}
+
+fn direct_write_to_batch_action(
+    tool: &str,
+    args: &serde_json::Map<String, Value>,
+    map_coord: impl Fn(f64, f64) -> (f64, f64),
+) -> Option<batch::steps::BatchAction> {
+    use batch::steps::BatchAction;
+    let token = args
+        .get("element_token")
+        .or_else(|| args.get("target"))
+        .or_else(|| args.get("alias"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let num = |k: &str| args.get(k).and_then(Value::as_f64).filter(|n| n.is_finite());
+    match tool {
+        "click" => {
+            if let Some(alias) = token {
+                Some(BatchAction::ClickElement { alias })
+            } else if let (Some(x), Some(y)) = (num("x"), num("y")) {
+                let (sx, sy) = map_coord(x, y);
+                Some(BatchAction::ClickPoint { x: sx, y: sy })
+            } else {
+                None
+            }
+        }
+        "double_click" => {
+            if let Some(alias) = token {
+                Some(BatchAction::DoubleClickElement { alias })
+            } else if let (Some(x), Some(y)) = (num("x"), num("y")) {
+                let (sx, sy) = map_coord(x, y);
+                Some(BatchAction::DoubleClickPoint { x: sx, y: sy })
+            } else {
+                None
+            }
+        }
+        "right_click" => {
+            if let Some(alias) = token {
+                Some(BatchAction::RightClickElement { alias })
+            } else if let (Some(x), Some(y)) = (num("x"), num("y")) {
+                let (sx, sy) = map_coord(x, y);
+                Some(BatchAction::RightClickPoint { x: sx, y: sy })
+            } else {
+                None
+            }
+        }
+        "drag" => {
+            let (sx1, sy1) = map_coord(
+                num("from_x").or_else(|| num("x1"))?,
+                num("from_y").or_else(|| num("y1"))?,
+            );
+            let (sx2, sy2) = map_coord(
+                num("to_x").or_else(|| num("x2"))?,
+                num("to_y").or_else(|| num("y2"))?,
+            );
+            Some(BatchAction::Drag {
+                x1: sx1,
+                y1: sy1,
+                x2: sx2,
+                y2: sy2,
+            })
+        }
+        "type_text" => {
+            let text = args
+                .get("text")
+                .or_else(|| args.get("value"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some(BatchAction::TypeText { text, alias: token })
+        }
+        "set_value" => {
+            let value = args
+                .get("value")
+                .or_else(|| args.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some(BatchAction::SetValue {
+                alias: token.unwrap_or_default(),
+                value,
+            })
+        }
+        "press_key" => {
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            Some(BatchAction::PressKey { key })
+        }
+        "hotkey" => {
+            let mut keys = Vec::new();
+            if let Some(arr) = args.get("keys").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(k) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        for part in k.split('+') {
+                            let p = part.trim();
+                            if !p.is_empty() {
+                                keys.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(s) = args
+                .get("keys")
+                .or_else(|| args.get("key"))
+                .and_then(Value::as_str)
+            {
+                for part in s.split('+') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        keys.push(p.to_string());
+                    }
+                }
+            }
+            (!keys.is_empty()).then_some(BatchAction::Hotkey { keys })
+        }
+        "scroll" => {
+            let dx = args
+                .get("delta_x")
+                .or_else(|| args.get("dx"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(-30, 30) as i32;
+            let dy = args
+                .get("delta_y")
+                .or_else(|| args.get("dy"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(-30, 30) as i32;
+            let (sx, sy) = match (num("x"), num("y")) {
+                (Some(x), Some(y)) => {
+                    let (mx, my) = map_coord(x, y);
+                    (Some(mx), Some(my))
+                }
+                _ => (None, None),
+            };
+            Some(BatchAction::Scroll {
+                dx,
+                dy,
+                alias: token,
+                x: sx,
+                y: sy,
+            })
+        }
+        "invoke_menu" => {
+            let path: Vec<String> = args
+                .get("path")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!path.is_empty()).then_some(BatchAction::InvokeMenu { path })
+        }
+        "bring_to_front" => {
+            let query = args
+                .get("title")
+                .or_else(|| args.get("query"))
+                .or_else(|| args.get("window"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            Some(BatchAction::FocusWindow { query })
+        }
+        "launch_app" => {
+            let name = args
+                .get("name")
+                .or_else(|| args.get("app"))
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            Some(BatchAction::LaunchApp { name })
+        }
+        _ => None,
     }
 }
 
@@ -1928,13 +2501,30 @@ pub(crate) enum ProxyAccess {
 }
 
 /// bound: the proxy pid holding the ticket and its parent (the AI tool). A second proxy of the same tool is allowed
-/// (some CLIs open the server twice); any other process only once the bound proxy has exited.
-pub(crate) fn proxy_access(bound: Option<(u32, Option<u32>)>, pid: u32, parent: Option<u32>, alive: impl Fn(u32) -> bool) -> ProxyAccess {
+/// only when its executable matches this daemon binary (`current_exe`), preventing arbitrary sibling processes spawned
+/// by an AI tool from piggybacking on a bound MCP proxy.
+pub(crate) fn proxy_access(
+    bound: Option<(u32, Option<u32>)>,
+    pid: u32,
+    parent: Option<u32>,
+    alive: impl Fn(u32) -> bool,
+) -> ProxyAccess {
+    proxy_access_with_exe(bound, pid, parent, alive, process::is_self_exe)
+}
+
+pub(crate) fn proxy_access_with_exe(
+    bound: Option<(u32, Option<u32>)>,
+    pid: u32,
+    parent: Option<u32>,
+    alive: impl Fn(u32) -> bool,
+    is_self_exe: impl Fn(u32) -> bool,
+) -> ProxyAccess {
     match bound {
-        Some((b, _)) if b == pid => ProxyAccess::Allow,
-        Some((_, Some(tool))) if parent == Some(tool) => ProxyAccess::Allow,
+        Some((b, _)) if b == pid && is_self_exe(pid) => ProxyAccess::Allow,
+        Some((_, Some(tool))) if parent == Some(tool) && is_self_exe(pid) => ProxyAccess::Allow,
         Some((b, _)) if alive(b) => ProxyAccess::Deny,
-        _ => ProxyAccess::Bind,
+        _ if is_self_exe(pid) => ProxyAccess::Bind,
+        _ => ProxyAccess::Deny,
     }
 }
 
@@ -2055,6 +2645,107 @@ pub(crate) mod process {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok().filter(|p| *p != 0)
     }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn same_exe_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+        if a == b {
+            return true;
+        }
+        #[cfg(windows)]
+        if a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()) {
+            return true;
+        }
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+
+    /// True if `pid`'s executable image matches the current `yi-agentd` binary.
+    #[cfg(target_os = "linux")]
+    pub fn is_self_exe(pid: u32) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if pid == 0 {
+            return false;
+        }
+        let (Ok(peer), Ok(me)) = (
+            std::fs::metadata(format!("/proc/{pid}/exe")),
+            std::fs::metadata("/proc/self/exe"),
+        ) else {
+            return false;
+        };
+        peer.dev() == me.dev() && peer.ino() == me.ino()
+    }
+
+    /// True if `pid`'s executable image matches the current `yi-agentd` binary.
+    #[cfg(target_os = "macos")]
+    pub fn is_self_exe(pid: u32) -> bool {
+        extern "C" {
+            fn proc_pidpath(
+                pid: libc::c_int,
+                buffer: *mut libc::c_void,
+                buffersize: u32,
+            ) -> libc::c_int;
+        }
+        if pid == 0 {
+            return false;
+        }
+        let Ok(self_exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Ok(pid_i32) = libc::c_int::try_from(pid) else {
+            return false;
+        };
+        let mut buf = vec![0u8; 4096];
+        // Safety: `buf` is valid for `buf.len()` bytes and `proc_pidpath` writes at most `buffersize`.
+        let len = unsafe { proc_pidpath(pid_i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if len <= 0 {
+            return false;
+        }
+        let peer_path = std::path::PathBuf::from(
+            String::from_utf8_lossy(&buf[..len as usize]).into_owned(),
+        );
+        same_exe_path(&peer_path, &self_exe)
+    }
+
+    /// True if `pid`'s executable image matches the current `yi-agentd` binary.
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    pub fn is_self_exe(_pid: u32) -> bool {
+        false
+    }
+
+    /// True if `pid`'s executable image matches the current `yi-agentd` binary.
+    #[cfg(windows)]
+    pub fn is_self_exe(pid: u32) -> bool {
+        use std::path::PathBuf;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        if pid == 0 {
+            return false;
+        }
+        let Ok(self_exe) = std::env::current_exe() else {
+            return false;
+        };
+        // Safety: handle is checked for null and closed before returning.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut buf = [0u16; 4096];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(h);
+            if !ok || len == 0 {
+                return false;
+            }
+            let peer_path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+            same_exe_path(&peer_path, &self_exe)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2064,15 +2755,51 @@ mod tests {
     #[test]
     fn ticket_binds_to_the_tools_proxy() {
         let alive = |pid: u32| pid != 9;
-        assert_eq!(proxy_access(None, 10, Some(1), alive), ProxyAccess::Bind);
-        assert_eq!(proxy_access(Some((10, Some(1))), 10, Some(1), alive), ProxyAccess::Allow);
+        let self_exe = |pid: u32| matches!(pid, 10 | 21 | 22);
+        assert_eq!(proxy_access_with_exe(None, 10, Some(1), alive, self_exe), ProxyAccess::Bind);
+        // Non-proxy executable cannot bind an unbound ticket
+        assert_eq!(proxy_access_with_exe(None, 30, Some(1), alive, self_exe), ProxyAccess::Deny);
+        assert_eq!(
+            proxy_access_with_exe(Some((10, Some(1))), 10, Some(1), alive, self_exe),
+            ProxyAccess::Allow
+        );
+        // Recycled bound PID now belonging to a non-proxy executable must be denied
+        assert_eq!(
+            proxy_access_with_exe(Some((10, Some(1))), 10, Some(1), alive, |_| false),
+            ProxyAccess::Deny
+        );
         // The model's own shell read the ticket and started a proxy: different parent, bound proxy still running
-        assert_eq!(proxy_access(Some((10, Some(1))), 20, Some(5), alive), ProxyAccess::Deny);
-        assert_eq!(proxy_access(Some((10, None)), 20, None, alive), ProxyAccess::Deny);
-        // Same tool opening the server again
-        assert_eq!(proxy_access(Some((10, Some(1))), 21, Some(1), alive), ProxyAccess::Allow);
-        // The bound proxy exited (the tool restarted its MCP servers)
-        assert_eq!(proxy_access(Some((9, Some(1))), 22, Some(3), alive), ProxyAccess::Bind);
+        assert_eq!(
+            proxy_access_with_exe(Some((10, Some(1))), 20, Some(5), alive, self_exe),
+            ProxyAccess::Deny
+        );
+        assert_eq!(
+            proxy_access_with_exe(Some((10, None)), 20, None, alive, self_exe),
+            ProxyAccess::Deny
+        );
+        // Same tool opening the official proxy executable again is allowed
+        assert_eq!(
+            proxy_access_with_exe(Some((10, Some(1))), 21, Some(1), alive, self_exe),
+            ProxyAccess::Allow
+        );
+        // Arbitrary sibling process spawned by the same tool (not `current_exe`) must be denied
+        assert_eq!(
+            proxy_access_with_exe(Some((10, Some(1))), 25, Some(1), alive, self_exe),
+            ProxyAccess::Deny
+        );
+        // The bound proxy exited (the tool restarted its MCP servers): only matching proxy exe may rebind
+        assert_eq!(
+            proxy_access_with_exe(Some((9, Some(1))), 22, Some(3), alive, self_exe),
+            ProxyAccess::Bind
+        );
+        assert_eq!(
+            proxy_access_with_exe(Some((9, Some(1))), 26, Some(3), alive, self_exe),
+            ProxyAccess::Deny
+        );
+
+        // Real OS check accepts our own process and rejects pid 0
+        assert!(process::is_self_exe(std::process::id()));
+        assert!(!process::is_self_exe(0));
     }
 
     #[test]
@@ -2116,6 +2843,8 @@ mod tests {
             tokens: HashMap::new(),
             captures: HashMap::new(),
             titles: HashMap::new(),
+            window_pids: HashMap::new(),
+            element_meta: HashMap::new(),
             last: None,
             last_snapshot: None,
             proxy: None,
@@ -2191,7 +2920,18 @@ mod tests {
     #[test]
     fn sessions_share_the_desktop_and_cancel_only_their_own_actions() {
         let desktop = Desktop::new();
-        let grant = || Grant { ticket: "t".into(), paused: false, tokens: HashMap::new(), captures: HashMap::new(), titles: HashMap::new(), last: None, last_snapshot: None, proxy: None };
+        let grant = || Grant {
+            ticket: "t".into(),
+            paused: false,
+            tokens: HashMap::new(),
+            captures: HashMap::new(),
+            titles: HashMap::new(),
+            window_pids: HashMap::new(),
+            element_meta: HashMap::new(),
+            last: None,
+            last_snapshot: None,
+            proxy: None,
+        };
         for sid in ["a", "b"] {
             desktop.control.lock().unwrap().grants.insert(sid.into(), grant());
         }
@@ -2549,6 +3289,288 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "opportunistic request must not wait for a driver cold start"
         );
+        assert!(hub.desktop.driver.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn desktop_call_and_direct_writes_enforce_safety_gate() {
+        let (hub, _em, _rx) = crate::hub::test_emitter();
+        let mut bus_rx = hub.bus.subscribe();
+        let protected_client_pid = 881234u32;
+        let _guard = hub.desktop.register_protected_pid(protected_client_pid).unwrap();
+        let mut g = grant();
+        g.window_pids.insert(9001, protected_client_pid as u64);
+        g.captures.insert(0, "cap-desktop".into());
+        g.tokens.insert(5001, HashSet::from(["tok-del".into(), "tok-pwd".into()]));
+        g.element_meta.insert(
+            "tok-del".into(),
+            batch::capture::ElementEntry {
+                alias: "#e1".into(),
+                token: "tok-del".into(),
+                window_id: 5001,
+                pid: 4242,
+                role: "Button".into(),
+                name: "Delete Account".into(),
+                value: None,
+                enabled: Some(true),
+                rect: None,
+            },
+        );
+        g.element_meta.insert(
+            "tok-pwd".into(),
+            batch::capture::ElementEntry {
+                alias: "#e2".into(),
+                token: "tok-pwd".into(),
+                window_id: 5001,
+                pid: 4242,
+                role: "Edit".into(),
+                name: "Password".into(),
+                value: None,
+                enabled: Some(true),
+                rect: None,
+            },
+        );
+        hub.desktop.update_window_cache(vec![batch::capture::WindowSummary {
+            window_id: 9001,
+            pid: protected_client_pid as u64,
+            title: "Yi Console".into(),
+            process_name: "yi-console".into(),
+            is_foreground: false,
+            rect: Some(batch::capture::BatchRect {
+                x: 100,
+                y: 100,
+                width: 400,
+                height: 300,
+            }),
+        }]);
+        hub.desktop.control.lock().unwrap().grants.insert("s".into(), g);
+
+        let assert_forbidden_key = |err: anyhow::Error, expected_key: &str| {
+            let app = err
+                .chain()
+                .find_map(|c| c.downcast_ref::<AppError>())
+                .expect("AppError expected");
+            assert_eq!(app.code, error_codes::FORBIDDEN, "err={err:#}");
+            assert_eq!(
+                app.detail.as_ref().map(|d| d.key.as_str()),
+                Some(expected_key),
+                "err={err:#}"
+            );
+        };
+
+        // 1. Explicit protected PID via desktop_call and legacy direct click/bring_to_front/set_window_frame
+        let err = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_call", "arguments": {"action": "click", "args": {"pid": protected_client_pid, "window_id": 9001}}}}),
+            )
+            .await
+            .unwrap_err();
+        assert_forbidden_key(err, "computerUse.protectedTarget");
+
+        let err = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "bring_to_front", "arguments": {"window_id": 9001}}}),
+            )
+            .await
+            .unwrap_err();
+        assert_forbidden_key(err, "computerUse.protectedTarget");
+
+        let err = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_call", "arguments": {"action": "set_window_frame", "args": {"pid": std::process::id(), "window_id": 1, "x": 0, "y": 0, "width": 100, "height": 100}}}}),
+            )
+            .await
+            .unwrap_err();
+        assert_forbidden_key(err, "computerUse.protectedTarget");
+
+        // 2. Coordinate click inside protected window rect is rejected
+        let err = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_call", "arguments": {"action": "click", "args": {"x": 200, "y": 200, "capture_id": "cap-desktop"}}}}),
+            )
+            .await
+            .unwrap_err();
+        assert_forbidden_key(err, "computerUse.protectedTarget");
+
+        // 3. Forbidden hotkeys (Alt+Tab, Win+Tab, Ctrl+Alt+Delete) are rejected
+        for keys in [
+            json!(["Alt", "Tab"]),
+            json!(["Win", "Tab"]),
+            json!(["Ctrl", "Alt", "Delete"]),
+            json!("Alt+Tab"),
+        ] {
+            let err = hub
+                .desktop
+                .mcp(
+                    &hub,
+                    "s",
+                    "valid",
+                    json!({"method": "tools/call", "params": {"name": "desktop_call", "arguments": {"action": "hotkey", "args": {"pid": 4242, "keys": keys}}}}),
+                )
+                .await
+                .unwrap_err();
+            assert_forbidden_key(err, "computerUse.forbiddenHotkey");
+        }
+        let legacy_hotkey_err = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "hotkey", "arguments": {"pid": 4242, "keys": ["Alt", "Tab"]}}}),
+            )
+            .await
+            .unwrap_err();
+        assert_forbidden_key(legacy_hotkey_err, "computerUse.forbiddenHotkey");
+
+        // 4. High-risk actions (destructive text, Alt+F4, destructive click, password field) require in-chat confirmation
+        let cases = [
+            json!({"name": "desktop_call", "arguments": {"action": "type_text", "args": {"pid": 4242, "text": "rm -rf /tmp/test"}}}),
+            json!({"name": "desktop_call", "arguments": {"action": "hotkey", "args": {"pid": 4242, "keys": ["Alt", "F4"]}}}),
+            json!({"name": "desktop_call", "arguments": {"action": "click", "args": {"pid": 4242, "window_id": 5001, "element_token": "tok-del"}}}),
+            json!({"name": "desktop_call", "arguments": {"action": "set_value", "args": {"pid": 4242, "window_id": 5001, "element_token": "tok-pwd", "value": "s3cr3t"}}}),
+        ];
+        for params in cases {
+            // Drain prior bus messages
+            while bus_rx.try_recv().is_ok() {}
+            let hub_call = hub.clone();
+            let call_task = tokio::spawn(async move {
+                hub_call
+                    .desktop
+                    .mcp(&hub_call, "s", "valid", json!({"method": "tools/call", "params": params}))
+                    .await
+            });
+            let req_id = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let msg = bus_rx.recv().await.unwrap();
+                    if msg.method == yi_proto::methods::EV_SESSION_EVENT
+                        && msg.params["event"]["kind"] == "permission_request"
+                    {
+                        if let Some(id) = msg.params["event"]["requestId"].as_str() {
+                            return id.to_string();
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("high-risk desktop_call must emit in-chat permission_request");
+            assert!(hub.desktop.try_resolve_confirm(&hub, "s", &req_id, "reject_once"));
+            let err = call_task.await.unwrap().unwrap_err();
+            assert_forbidden_key(err, "console.rejectedByUser");
+        }
+
+        // 5. Post-confirm TOCTOU: if target becomes protected while confirm is pending, approval still denies
+        while bus_rx.try_recv().is_ok() {}
+        let hub_toctou = hub.clone();
+        let toctou_task = tokio::spawn(async move {
+            hub_toctou
+                .desktop
+                .mcp(
+                    &hub_toctou,
+                    "s",
+                    "valid",
+                    json!({"method": "tools/call", "params": {"name": "desktop_call", "arguments": {"action": "type_text", "args": {"pid": 4242, "text": "rm -rf /tmp/toctou"}}}}),
+                )
+                .await
+        });
+        let toctou_req = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let msg = bus_rx.recv().await.unwrap();
+                if msg.method == yi_proto::methods::EV_SESSION_EVENT
+                    && msg.params["event"]["kind"] == "permission_request"
+                {
+                    if let Some(id) = msg.params["event"]["requestId"].as_str() {
+                        return id.to_string();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("toctou test must emit permission_request");
+        let _late_protect = hub.desktop.register_protected_pid(4242).unwrap();
+        assert!(hub.desktop.try_resolve_confirm(&hub, "s", &toctou_req, "allow_once"));
+        let toctou_err = toctou_task.await.unwrap().unwrap_err();
+        assert_forbidden_key(toctou_err, "computerUse.protectedTarget");
+        drop(_late_protect);
+
+        // 6. Spoofed benign `args["pid"]` + protected `window_id` with EMPTY `window_cache` must still deny,
+        //    and `remember()` must never let spoofed `args["pid"]` overwrite an existing `window_pids` entry.
+        {
+            let mut ctl = hub.desktop.control.lock().unwrap();
+            let cur = ctl.grants.get_mut("s").unwrap();
+            let spoof_args = json!({"pid": 4242, "window_id": 9001}).as_object().unwrap().clone();
+            remember(cur, "get_window_state", Some(9001), &spoof_args, &json!({}));
+            assert_eq!(cur.window_pids.get(&9001), Some(&(protected_client_pid as u64)));
+        }
+        hub.desktop.update_window_cache(vec![]);
+        let spoof_err = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_call", "arguments": {"action": "click", "args": {"pid": 4242, "window_id": 9001}}}}),
+            )
+            .await
+            .unwrap_err();
+        assert_forbidden_key(spoof_err, "computerUse.protectedTarget");
+
+        // 7. Raw capture coordinates (1920x1080) with compressed JPEG FrameTransform (640x360) must map via
+        //    `raw_width`/`raw_height` -> `logical_width`/`logical_height` rather than clamping at 640px.
+        hub.desktop.update_window_cache(vec![batch::capture::WindowSummary {
+            window_id: 9002,
+            pid: protected_client_pid as u64,
+            title: "Yi Console".into(),
+            process_name: "yi-console".into(),
+            is_foreground: false,
+            rect: Some(batch::capture::BatchRect {
+                x: 1000,
+                y: 100,
+                width: 400,
+                height: 300,
+            }),
+        }]);
+        {
+            let mut ctl = hub.desktop.control.lock().unwrap();
+            let cur = ctl.grants.get_mut("s").unwrap();
+            cur.captures.insert(0, "cap-raw".into());
+            let mut snap = batch::capture::ScreenSnapshot::default();
+            snap.capture_id = Some("cap-raw".into());
+            snap.capture_is_desktop = true;
+            snap.frame = Some(
+                batch::capture::FrameTransform::new(0.0, 0.0, 1920.0, 1080.0, 640, 360, 1.0)
+                    .with_raw_size(1920, 1080),
+            );
+            cur.last_snapshot = Some((Instant::now(), snap));
+        }
+        let raw_coord_err = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_call", "arguments": {"action": "click", "args": {"x": 1100, "y": 200, "capture_id": "cap-raw"}}}}),
+            )
+            .await
+            .unwrap_err();
+        assert_forbidden_key(raw_coord_err, "computerUse.protectedTarget");
+
         assert!(hub.desktop.driver.lock().await.is_none());
     }
 }

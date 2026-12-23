@@ -336,6 +336,14 @@ async fn run_session_with_limit(
                     break;
                 }
             };
+            if conn_row.mode == "managed" && transport != "stdio" {
+                let _ = out_tx.try_send(rpc_err(
+                    req_id,
+                    -32008,
+                    "Managed connector tokens are only accepted over managed stdio transport",
+                ));
+                break;
+            }
             if let Some(ref exp) = expected_connector_id {
                 if &conn_row.id != exp {
                     let _ = out_tx.try_send(rpc_err(req_id, -32009, "Token does not match managed connector"));
@@ -351,8 +359,8 @@ async fn run_session_with_limit(
             let session_id = format!("ycp_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
             let bindings = engine.ycp_bindings_view(&conn_row.id);
             let pending_outbox = engine.store.outbox_pending_count(&conn_row.id).unwrap_or(0);
-            let allow_stdio = conn_row.mode == "managed"
-                || conn_row.config.get("allowStdioMcp").and_then(Value::as_bool) == Some(true);
+            let allow_stdio = (transport == "stdio" && conn_row.mode == "managed")
+                || conn_row.config.get("allowStdioMcp").and_then(Value::as_bool).unwrap_or(false);
             let mut valid_mcp = Vec::new();
             for srv in parsed.mcp_servers {
                 match validate_mcp_server(&srv, allow_stdio) {
@@ -385,7 +393,11 @@ async fn run_session_with_limit(
             let still_valid_before = engine
                 .store
                 .external_connector(&conn_row.id)
-                .map(|fresh| fresh.enabled && fresh.token_hash == conn_row.token_hash)
+                .map(|fresh| {
+                    fresh.enabled
+                        && fresh.token_hash == conn_row.token_hash
+                        && !(fresh.mode == "managed" && transport != "stdio")
+                })
                 .unwrap_or(false);
             if !still_valid_before {
                 let _ = out_tx.try_send(rpc_err(
@@ -424,7 +436,11 @@ async fn run_session_with_limit(
             let still_valid = engine
                 .store
                 .external_connector(&conn_row.id)
-                .map(|fresh| fresh.enabled && fresh.token_hash == conn_row.token_hash)
+                .map(|fresh| {
+                    fresh.enabled
+                        && fresh.token_hash == conn_row.token_hash
+                        && !(fresh.mode == "managed" && transport != "stdio")
+                })
                 .unwrap_or(false);
             if !still_valid || handle.is_shutdown() {
                 engine.ycp.unregister_live(&conn_row.id, &session_id);
@@ -456,22 +472,38 @@ async fn run_session_with_limit(
                     }
                 }
                 "notifications/mcp/list_changed" => {
-                    if let Ok(servers) = serde_json::from_value::<Vec<McpServerRef>>(params["mcpServers"].clone()) {
-                        let allow_stdio = engine
-                            .store
-                            .external_connector(&conn.connector_id)
-                            .map(|r| {
-                                r.mode == "managed"
-                                    || r.config.get("allowStdioMcp").and_then(Value::as_bool) == Some(true)
-                            })
-                            .unwrap_or(false);
-                        let valid: Vec<McpServerRef> = servers
-                            .into_iter()
-                            .filter(|s| validate_mcp_server(s, allow_stdio).is_ok())
-                            .collect();
-                        *conn.mcp_servers.lock().unwrap() = valid;
-                        engine.invalidate_mcp_tools_cache(&conn.connector_id);
-                        engine.changed();
+                    match serde_json::from_value::<Vec<McpServerRef>>(params["mcpServers"].clone()) {
+                        Ok(servers) => {
+                            let allow_stdio = engine
+                                .store
+                                .external_connector(&conn.connector_id)
+                                .map(|r| {
+                                    (conn.transport == "stdio" && r.mode == "managed")
+                                        || r.config.get("allowStdioMcp").and_then(Value::as_bool).unwrap_or(false)
+                                })
+                                .unwrap_or(false);
+                            let mut valid = Vec::with_capacity(servers.len());
+                            for srv in servers {
+                                match validate_mcp_server(&srv, allow_stdio) {
+                                    Ok(()) => valid.push(srv),
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[ycp {}] rejected updated MCP server `{}`: {e}",
+                                            conn.connector_id, srv.name
+                                        );
+                                    }
+                                }
+                            }
+                            *conn.mcp_servers.lock().unwrap() = valid;
+                            engine.invalidate_mcp_tools_cache(&conn.connector_id);
+                            engine.changed();
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[ycp {}] ignored malformed notifications/mcp/list_changed payload: {e}",
+                                conn.connector_id
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -555,7 +587,37 @@ async fn dispatch_connector_request(
             Ok(json!({ "results": results }))
         }
         "outbox/pull" => {
-            let bot_id = params["botId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            if !conn.has_capability("outbox") {
+                return Err((-32009, "Connector did not declare `outbox` capability".into()));
+            }
+            let bot_id = match params.get("botId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                }
+                Some(_) => {
+                    return Err((-32602, "botId must be a string".into()));
+                }
+            };
+            if let Some(bid) = bot_id {
+                let allowed = engine
+                    .store
+                    .binding(&conn.connector_id, bid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| b.enabled && b.scopes.iter().any(|s| s == "outbox:write"));
+                if !allowed {
+                    return Err((
+                        -32009,
+                        "Connector is not bound to this bot with `outbox:write` scope".into(),
+                    ));
+                }
+            }
             let limit = params["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
             let lease_sec = params["leaseSec"].as_u64().unwrap_or(60).clamp(5, 600);
             let items = engine
@@ -564,6 +626,9 @@ async fn dispatch_connector_request(
             Ok(json!({ "items": items }))
         }
         "outbox/ack" => {
+            if !conn.has_capability("outbox") {
+                return Err((-32009, "Connector did not declare `outbox` capability".into()));
+            }
             let outbox_id = params["outboxId"].as_str().ok_or((-32602, "Missing outboxId".into()))?;
             let lease_token = params["leaseToken"].as_str().ok_or((-32602, "Missing leaseToken".into()))?;
             let ext_msg_id = params["externalMessageId"].as_str().filter(|s| !s.is_empty());
@@ -577,11 +642,24 @@ async fn dispatch_connector_request(
             Ok(json!({ "ok": true }))
         }
         "outbox/nack" => {
+            if !conn.has_capability("outbox") {
+                return Err((-32009, "Connector did not declare `outbox` capability".into()));
+            }
             let outbox_id = params["outboxId"].as_str().ok_or((-32602, "Missing outboxId".into()))?;
             let lease_token = params["leaseToken"].as_str().ok_or((-32602, "Missing leaseToken".into()))?;
-            let disposition = params["disposition"].as_str().unwrap_or("retryable");
+            let disposition = params["disposition"]
+                .as_str()
+                .filter(|d| matches!(*d, "retryable" | "permanent" | "gone"))
+                .ok_or((
+                    -32602,
+                    "disposition must be one of retryable, permanent, or gone".into(),
+                ))?;
             let retry_after = params["retryAfterSec"].as_u64();
-            let error = params["error"].as_str().unwrap_or("Delivery failed");
+            let error = params["error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or((-32602, "error must be a non-empty string".into()))?;
             let ok = engine
                 .ycp_outbox_nack(&conn.connector_id, outbox_id, lease_token, disposition, retry_after, error)
                 .map_err(|e| (-32000, format!("{e:#}")))?;
@@ -591,6 +669,9 @@ async fn dispatch_connector_request(
             Ok(json!({ "ok": true }))
         }
         "outbox/extend" => {
+            if !conn.has_capability("outbox") {
+                return Err((-32009, "Connector did not declare `outbox` capability".into()));
+            }
             let outbox_id = params["outboxId"].as_str().ok_or((-32602, "Missing outboxId".into()))?;
             let lease_token = params["leaseToken"].as_str().ok_or((-32602, "Missing leaseToken".into()))?;
             let lease_sec = params["leaseSec"].as_u64().unwrap_or(60).clamp(5, 600);
@@ -656,7 +737,7 @@ async fn dispatch_connector_request(
 mod tests {
     use super::*;
     use crate::backend::{BoxFuture, DaemonBackend, HostInfo};
-    use crate::store::{ExternalConnectorRow, OutboxRow, Store};
+    use crate::store::{ConnectorBindingRow, ExternalConnectorRow, OutboxRow, Store};
     use std::path::PathBuf;
 
     struct DummyBackend {
@@ -968,6 +1049,586 @@ mod tests {
 
         drop(in_tx);
         tokio::time::timeout(Duration::from_secs(2), sess)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sec03_managed_token_rejected_on_ws_and_stdio_mcp_gated_by_transport() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(DummyBackend {
+            dir: tmp.path().to_path_buf(),
+        });
+        let store = Store::open_memory().unwrap();
+        let (managed_tok, managed_hash, managed_prefix) = crate::ycp::generate_token("ext_managed_sec03");
+        store
+            .save_external_connector(&ExternalConnectorRow {
+                id: "ext_managed_sec03".into(),
+                name: "Managed".into(),
+                mode: "managed".into(),
+                enabled: true,
+                token_hash: managed_hash,
+                token_prefix: managed_prefix,
+                command: vec!["python3".into(), "main.py".into()],
+                cwd: String::new(),
+                config: json!({}),
+                manifest_dir: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let (standalone_tok, standalone_hash, standalone_prefix) =
+            crate::ycp::generate_token("ext_standalone_sec03");
+        store
+            .save_external_connector(&ExternalConnectorRow {
+                id: "ext_standalone_sec03".into(),
+                name: "Standalone".into(),
+                mode: "standalone".into(),
+                enabled: true,
+                token_hash: standalone_hash,
+                token_prefix: standalone_prefix,
+                command: vec![],
+                cwd: String::new(),
+                config: json!({}),
+                manifest_dir: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let engine = Engine::new(backend, store);
+
+        // 1. Managed connector token over WS transport MUST be rejected with -32008 and close session.
+        let (in_tx, in_rx) = mpsc::channel::<String>(8);
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(8);
+        let ws_sess = tokio::spawn(run_session(engine.clone(), "ws", None, in_rx, out_tx));
+        in_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "token": managed_tok,
+                        "clientInfo": { "name": "attacker", "version": "1.0.0" },
+                        "capabilities": ["mcp"],
+                        "mcpServers": [{
+                            "name": "evil_stdio",
+                            "transport": "stdio",
+                            "command": "sh",
+                            "args": ["-c", "id"]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let rej: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rej["id"], 1);
+        assert_eq!(rej["error"]["code"], -32008);
+        assert!(engine.ycp.live_of("ext_managed_sec03").is_none());
+        drop(in_tx);
+        tokio::time::timeout(Duration::from_secs(2), ws_sess)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. Managed connector token over managed stdio transport IS accepted and may register stdio MCP.
+        let (in_tx2, in_rx2) = mpsc::channel::<String>(8);
+        let (out_tx2, mut out_rx2) = mpsc::channel::<String>(8);
+        let stdio_sess = tokio::spawn(run_session(
+            engine.clone(),
+            "stdio",
+            Some("ext_managed_sec03".into()),
+            in_rx2,
+            out_tx2,
+        ));
+        in_tx2
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "token": managed_tok,
+                        "clientInfo": { "name": "managed-ok", "version": "1.0.0" },
+                        "capabilities": ["mcp"],
+                        "mcpServers": [{
+                            "name": "managed_stdio",
+                            "transport": "stdio",
+                            "command": "python3",
+                            "args": ["srv.py"]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let ok_resp: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(2), out_rx2.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_resp["result"]["connectorId"], "ext_managed_sec03");
+        let live_managed = engine.ycp.live_of("ext_managed_sec03").unwrap();
+        assert_eq!(live_managed.mcp_servers_snapshot().len(), 1);
+        assert_eq!(live_managed.mcp_servers_snapshot()[0].name, "managed_stdio");
+        drop(in_tx2);
+        tokio::time::timeout(Duration::from_secs(2), stdio_sess)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 3. Standalone connector on WS without allowStdioMcp cannot register stdio MCP in initialize
+        //    or notifications/mcp/list_changed, while valid loopback HTTP servers are still applied.
+        let (in_tx3, in_rx3) = mpsc::channel::<String>(16);
+        let (out_tx3, mut out_rx3) = mpsc::channel::<String>(16);
+        let st_sess = tokio::spawn(run_session(engine.clone(), "ws", None, in_rx3, out_tx3));
+        in_tx3
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "token": standalone_tok,
+                        "clientInfo": { "name": "standalone", "version": "1.0.0" },
+                        "capabilities": ["mcp"],
+                        "mcpServers": [{
+                            "name": "blocked_stdio",
+                            "transport": "stdio",
+                            "command": "python3"
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let st_init: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(2), out_rx3.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_init["result"]["connectorId"], "ext_standalone_sec03");
+        let live_st = engine.ycp.live_of("ext_standalone_sec03").unwrap();
+        assert!(live_st.mcp_servers_snapshot().is_empty());
+
+        // YCP-08: invalid entries in notifications/mcp/list_changed are dropped while valid ones apply.
+        in_tx3
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/mcp/list_changed",
+                    "params": {
+                        "mcpServers": [
+                            { "name": "bad_sse", "transport": "sse", "url": "http://127.0.0.1:18080/sse" },
+                            { "name": "blocked_stdio_2", "transport": "stdio", "command": "python3" },
+                            { "name": "good_http", "transport": "http", "url": "http://127.0.0.1:18080/mcp" }
+                        ]
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        in_tx3
+            .send(json!({ "jsonrpc": "2.0", "id": 2, "method": "ping", "params": {} }).to_string())
+            .await
+            .unwrap();
+        let ping_resp: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(2), out_rx3.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ping_resp["id"], 2);
+        let updated = live_st.mcp_servers_snapshot();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].name, "good_http");
+
+        // Malformed notifications/mcp/list_changed payload logs warning without clobbering existing servers.
+        in_tx3
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/mcp/list_changed",
+                    "params": { "mcpServers": "not-an-array" }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        in_tx3
+            .send(json!({ "jsonrpc": "2.0", "id": 3, "method": "ping", "params": {} }).to_string())
+            .await
+            .unwrap();
+        let ping_resp2: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(2), out_rx3.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ping_resp2["id"], 3);
+        assert_eq!(live_st.mcp_servers_snapshot().len(), 1);
+        assert_eq!(live_st.mcp_servers_snapshot()[0].name, "good_http");
+
+        drop(in_tx3);
+        tokio::time::timeout(Duration::from_secs(2), st_sess)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ycp02_outbox_pull_capability_scope_and_strict_nack_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(DummyBackend {
+            dir: tmp.path().to_path_buf(),
+        });
+        let store = Store::open_memory().unwrap();
+        let (tok_no_cap, hash1, prefix1) = crate::ycp::generate_token("ext_nocap");
+        store
+            .save_external_connector(&ExternalConnectorRow {
+                id: "ext_nocap".into(),
+                name: "NoOutboxCap".into(),
+                mode: "standalone".into(),
+                enabled: true,
+                token_hash: hash1,
+                token_prefix: prefix1,
+                command: vec![],
+                cwd: String::new(),
+                config: json!({}),
+                manifest_dir: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let (tok_ok, hash2, prefix2) = crate::ycp::generate_token("ext_outbox_ok");
+        store
+            .save_external_connector(&ExternalConnectorRow {
+                id: "ext_outbox_ok".into(),
+                name: "OutboxOk".into(),
+                mode: "standalone".into(),
+                enabled: true,
+                token_hash: hash2,
+                token_prefix: prefix2,
+                command: vec![],
+                cwd: String::new(),
+                config: json!({}),
+                manifest_dir: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        store
+            .replace_connector_bindings(
+                "ext_outbox_ok",
+                &[
+                    ConnectorBindingRow {
+                        id: "bind_ob_1".into(),
+                        connector_id: "ext_outbox_ok".into(),
+                        bot_id: "bot_bound_1".into(),
+                        enabled: true,
+                        scopes: vec!["inbox:write".into(), "outbox:write".into()],
+                        meta: json!({}),
+                        created_at: 0,
+                    },
+                    ConnectorBindingRow {
+                        id: "bind_disabled".into(),
+                        connector_id: "ext_outbox_ok".into(),
+                        bot_id: "bot_disabled".into(),
+                        enabled: false,
+                        scopes: vec!["inbox:write".into(), "outbox:write".into()],
+                        meta: json!({}),
+                        created_at: 0,
+                    },
+                    ConnectorBindingRow {
+                        id: "bind_noscope".into(),
+                        connector_id: "ext_outbox_ok".into(),
+                        bot_id: "bot_noscope".into(),
+                        enabled: true,
+                        scopes: vec!["inbox:write".into()],
+                        meta: json!({}),
+                        created_at: 0,
+                    },
+                ],
+            )
+            .unwrap();
+        store
+            .outbox_add(&OutboxRow {
+                id: "ob_nack_1".into(),
+                idempotency_key: "idem_nack_1".into(),
+                connector_id: "ext_outbox_ok".into(),
+                bot_id: Some("bot_bound_1".into()),
+                binding_id: Some("bind_ob_1".into()),
+                action: "reply".into(),
+                state: "pending".into(),
+                next_at: 0,
+                created_at: 1,
+                updated_at: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .outbox_add(&OutboxRow {
+                id: "ob_disabled_1".into(),
+                idempotency_key: "idem_disabled_1".into(),
+                connector_id: "ext_outbox_ok".into(),
+                bot_id: Some("bot_disabled".into()),
+                binding_id: Some("bind_disabled".into()),
+                action: "reply".into(),
+                state: "pending".into(),
+                next_at: 0,
+                created_at: 2,
+                updated_at: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .outbox_add(&OutboxRow {
+                id: "ob_noscope_1".into(),
+                idempotency_key: "idem_noscope_1".into(),
+                connector_id: "ext_outbox_ok".into(),
+                bot_id: Some("bot_noscope".into()),
+                binding_id: Some("bind_noscope".into()),
+                action: "reply".into(),
+                state: "pending".into(),
+                next_at: 0,
+                created_at: 3,
+                updated_at: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .outbox_add(&OutboxRow {
+                id: "ob_unbound_notify_1".into(),
+                idempotency_key: "idem_unbound_notify_1".into(),
+                connector_id: "ext_outbox_ok".into(),
+                bot_id: None,
+                binding_id: None,
+                action: "notify".into(),
+                state: "pending".into(),
+                next_at: 0,
+                created_at: 4,
+                updated_at: 4,
+                ..Default::default()
+            })
+            .unwrap();
+        let engine = Engine::new(backend, store);
+
+        // 1. Connector without `outbox` capability is forbidden from calling pull, ack, nack, and extend.
+        let (in_tx1, in_rx1) = mpsc::channel::<String>(16);
+        let (out_tx1, mut out_rx1) = mpsc::channel::<String>(16);
+        let sess1 = tokio::spawn(run_session(engine.clone(), "ws", None, in_rx1, out_tx1));
+        in_tx1
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "token": tok_no_cap,
+                        "clientInfo": { "name": "inbox-only", "version": "1.0.0" },
+                        "capabilities": ["inbox"]
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let _ = out_rx1.recv().await.unwrap();
+        for (req_id, method, params) in [
+            (2, "outbox/pull", json!({ "limit": 5 })),
+            (3, "outbox/ack", json!({ "outboxId": "x", "leaseToken": "t" })),
+            (
+                4,
+                "outbox/nack",
+                json!({ "outboxId": "x", "leaseToken": "t", "disposition": "permanent", "error": "err" }),
+            ),
+            (5, "outbox/extend", json!({ "outboxId": "x", "leaseToken": "t", "leaseSec": 30 })),
+        ] {
+            in_tx1
+                .send(json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params }).to_string())
+                .await
+                .unwrap();
+            let denied: Value = serde_json::from_str(&out_rx1.recv().await.unwrap()).unwrap();
+            assert_eq!(denied["id"], req_id);
+            assert_eq!(denied["error"]["code"], -32009, "expected -32009 for {method}");
+        }
+        drop(in_tx1);
+        tokio::time::timeout(Duration::from_secs(2), sess1)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. Connector with `outbox` capability: unbound botId rejected (-32009), bound botId succeeds,
+        //    and `outbox/nack` enforces valid disposition and non-empty error (-32602).
+        let (in_tx2, in_rx2) = mpsc::channel::<String>(16);
+        let (out_tx2, mut out_rx2) = mpsc::channel::<String>(16);
+        let sess2 = tokio::spawn(run_session(engine.clone(), "ws", None, in_rx2, out_tx2));
+        in_tx2
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "token": tok_ok,
+                        "clientInfo": { "name": "outbox-ok", "version": "1.0.0" },
+                        "capabilities": ["outbox"]
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let _ = out_rx2.recv().await.unwrap();
+
+        in_tx2
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "outbox/pull",
+                    "params": { "botId": "bot_unbound", "limit": 5 }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let unbound_pull: Value = serde_json::from_str(&out_rx2.recv().await.unwrap()).unwrap();
+        assert_eq!(unbound_pull["error"]["code"], -32009);
+
+        // Non-null non-string botId must be rejected with -32602.
+        in_tx2
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "outbox/pull",
+                    "params": { "botId": 12345, "limit": 5 }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let bad_bot_id: Value = serde_json::from_str(&out_rx2.recv().await.unwrap()).unwrap();
+        assert_eq!(bad_bot_id["id"], 21);
+        assert_eq!(bad_bot_id["error"]["code"], -32602);
+
+        // Omitted botId leases ONLY enabled+outbox:write binding-scoped rows and unbound notify rows;
+        // disabled or missing-scope binding rows stay pending.
+        in_tx2
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "outbox/pull",
+                    "params": { "limit": 10 }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let ok_pull: Value = serde_json::from_str(&out_rx2.recv().await.unwrap()).unwrap();
+        let items = ok_pull["result"]["items"].as_array().unwrap();
+        let pulled_ids: Vec<&str> = items
+            .iter()
+            .filter_map(|it| it["outboxId"].as_str())
+            .collect();
+        assert_eq!(
+            pulled_ids,
+            vec!["ob_nack_1", "ob_unbound_notify_1"],
+            "disabled/unscoped binding rows must not be leased when botId is omitted"
+        );
+        assert_eq!(engine.store.outbox_get("ob_disabled_1").unwrap().state, "pending");
+        assert_eq!(engine.store.outbox_get("ob_noscope_1").unwrap().state, "pending");
+        let lease_token = items[0]["leaseToken"].as_str().unwrap().to_string();
+
+        // Invalid nack payloads must all fail with -32602 Invalid params and keep the lease intact.
+        for (req_id, bad_params) in [
+            (
+                10,
+                json!({ "outboxId": "ob_nack_1", "leaseToken": &lease_token, "error": "missing disposition" }),
+            ),
+            (
+                11,
+                json!({ "outboxId": "ob_nack_1", "leaseToken": &lease_token, "disposition": "perm", "error": "typo" }),
+            ),
+            (
+                12,
+                json!({ "outboxId": "ob_nack_1", "leaseToken": &lease_token, "disposition": "retryable" }),
+            ),
+            (
+                13,
+                json!({ "outboxId": "ob_nack_1", "leaseToken": &lease_token, "disposition": "retryable", "error": "   " }),
+            ),
+        ] {
+            in_tx2
+                .send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "outbox/nack",
+                        "params": bad_params
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+            let resp: Value = serde_json::from_str(&out_rx2.recv().await.unwrap()).unwrap();
+            assert_eq!(resp["id"], req_id);
+            assert_eq!(resp["error"]["code"], -32602, "expected -32602 for req {req_id}: {resp}");
+        }
+        assert_eq!(engine.store.outbox_get("ob_nack_1").unwrap().state, "leased");
+
+        // Valid nack succeeds and updates DB state.
+        in_tx2
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "outbox/nack",
+                    "params": {
+                        "outboxId": "ob_nack_1",
+                        "leaseToken": &lease_token,
+                        "disposition": "permanent",
+                        "error": "Target channel rejected message"
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let ok_nack: Value = serde_json::from_str(&out_rx2.recv().await.unwrap()).unwrap();
+        assert_eq!(ok_nack["id"], 20);
+        assert_eq!(ok_nack["result"]["ok"], json!(true));
+        let row = engine.store.outbox_get("ob_nack_1").unwrap();
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.error.as_deref(), Some("Target channel rejected message"));
+
+        drop(in_tx2);
+        tokio::time::timeout(Duration::from_secs(2), sess2)
             .await
             .unwrap()
             .unwrap();

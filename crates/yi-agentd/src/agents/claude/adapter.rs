@@ -406,10 +406,9 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
                             "request":{"subtype":"stop_task","task_id":id}})).await;
                     }
                     Some(AdapterCmd::Interrupt) => {
-                        st.interrupting = true;
-                        st.req_n += 1;
-                        let _ = p.send(&json!({"type":"control_request","request_id":format!("int{}", st.req_n),
-                            "request":{"subtype":"interrupt"}})).await;
+                        for m in handle_interrupt(&mut st, &em) {
+                            let _ = p.send(&m).await;
+                        }
                     }
                     Some(AdapterCmd::Permission { request_id, option_id, answers }) => {
                         if let Some(resp) = permission_response(&mut st, &request_id, &option_id, &answers) {
@@ -500,6 +499,30 @@ fn user_msg(p: &Prompt) -> Value {
         json!(blocks)
     };
     json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null,"session_id":""})
+}
+
+fn handle_interrupt(st: &mut State, em: &Emitter) -> Vec<Value> {
+    st.interrupting = true;
+    let mut out = Vec::new();
+    let mut rids: Vec<String> = st.perms.keys().cloned().collect();
+    rids.sort();
+    for request_id in rids {
+        if let Some(resp) = permission_response(st, &request_id, "deny", &[]) {
+            out.push(resp);
+            em.event(EventBody::PermissionResolved {
+                request_id,
+                option_id: "cancelled".into(),
+                answers: vec![],
+            });
+        }
+    }
+    st.req_n += 1;
+    out.push(json!({
+        "type": "control_request",
+        "request_id": format!("int{}", st.req_n),
+        "request": {"subtype": "interrupt"}
+    }));
+    out
 }
 
 fn permission_response(st: &mut State, request_id: &str, option_id: &str, answers: &[QuestionAnswer]) -> Option<Value> {
@@ -2224,6 +2247,83 @@ mod tests {
         assert_eq!(t2.activity.as_deref(), Some("Glob"));
         assert_eq!(t2.activity_detail, None, "switching tool without detail clears stale detail");
         assert_eq!(t2.tool_uses, Some(6));
+    }
+
+    #[test]
+    fn interrupt_drains_pending_perms_sends_deny_and_emits_resolved() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State::default();
+
+        handle(
+            &mut st,
+            &json!({
+                "type": "control_request",
+                "request_id": "req-1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": {"command": "rm -rf /tmp/demo"},
+                    "permission_suggestions": []
+                }
+            }),
+            &em,
+        );
+        handle(
+            &mut st,
+            &json!({
+                "type": "control_request",
+                "request_id": "req-2",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "AskUserQuestion",
+                    "input": {
+                        "questions": [{
+                            "header": "Confirm",
+                            "question": "Proceed?",
+                            "options": [{"label": "Yes", "description": ""}],
+                            "multiSelect": false
+                        }]
+                    }
+                }
+            }),
+            &em,
+        );
+        assert_eq!(st.perms.len(), 2);
+        assert_eq!(hub.info("s").unwrap().pending_permissions, 2);
+
+        let out = handle_interrupt(&mut st, &em);
+        assert!(st.interrupting);
+        assert!(st.perms.is_empty());
+        assert_eq!(hub.info("s").unwrap().pending_permissions, 0);
+        assert!(hub.info("s").unwrap().pending.is_none());
+
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["type"], "control_response");
+        assert_eq!(out[0]["response"]["request_id"], "req-1");
+        assert_eq!(out[0]["response"]["response"]["behavior"], "deny");
+        assert_eq!(out[1]["type"], "control_response");
+        assert_eq!(out[1]["response"]["request_id"], "req-2");
+        assert_eq!(out[1]["response"]["response"]["behavior"], "deny");
+        assert_eq!(out[2]["type"], "control_request");
+        assert_eq!(out[2]["request"]["subtype"], "interrupt");
+
+        let resolved: Vec<(String, String)> = hub
+            .store
+            .events_since("s", 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::PermissionResolved { request_id, option_id, .. } => Some((request_id, option_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                ("req-1".into(), "cancelled".into()),
+                ("req-2".into(), "cancelled".into()),
+            ]
+        );
     }
 }
 

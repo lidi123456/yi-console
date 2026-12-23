@@ -673,11 +673,8 @@ impl AccountManager {
                 std::fs::set_permissions(&self.base_dir, std::fs::Permissions::from_mode(0o700));
         }
         let path = self.base_dir.join("accounts.json");
-        let tmp = self.base_dir.join("accounts.json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(file)?)?;
-        crate::util::restrict_file(&tmp);
-        std::fs::rename(&tmp, &path)?;
-        crate::util::restrict_file(&path);
+        let bytes = serde_json::to_string_pretty(file)?;
+        atomic_write_restricted(&path, bytes.as_bytes())?;
         Ok(())
     }
 
@@ -689,12 +686,14 @@ impl AccountManager {
     ) -> Result<()> {
         let dir = self.account_dir(agent, account_id);
         std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
         let path = self.snapshot_path(agent, account_id);
-        let tmp = dir.join("snapshot.json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(snap)?)?;
-        crate::util::restrict_file(&tmp);
-        std::fs::rename(&tmp, &path)?;
-        crate::util::restrict_file(&path);
+        let bytes = serde_json::to_string_pretty(snap)?;
+        atomic_write_restricted(&path, bytes.as_bytes())?;
         Ok(())
     }
 
@@ -1415,7 +1414,7 @@ impl AccountManager {
                 existing.priority = prio;
             }
             if let Some(incoming_cfg) = req.api_config {
-                let merged = merge_api_config(&incoming_cfg, existing.api_config.as_ref());
+                let merged = merge_api_config(&incoming_cfg, existing.api_config.as_ref())?;
                 existing.api_config = Some(merged);
                 if existing.auth_kind == AccountAuthKind::ApiKey {
                     existing.identity.provider_or_url_update(&existing.api_config);
@@ -1452,7 +1451,7 @@ impl AccountManager {
                     "Missing API key configuration",
                 )
             })?;
-            let merged = merge_api_config(&api_cfg, None);
+            let merged = merge_api_config(&api_cfg, None)?;
             if merged.api_key.is_empty()
                 && merged.auth_token.is_empty()
                 && merged.extra_env.is_empty()
@@ -1740,8 +1739,9 @@ impl AccountManager {
             AppError::coded(
                 error_codes::NOT_FOUND,
                 "account.targetNotFound",
-                "Target account not found",
+                format!("Target account not found: {to_id}"),
             )
+            .param("id", to_id)
         })?;
         if driver.effective_isolation(to_acc.auth_kind) != AccountIsolation::Isolated {
             return Ok(false);
@@ -1765,8 +1765,9 @@ impl AccountManager {
             AppError::coded(
                 error_codes::NOT_FOUND,
                 "account.targetNotFound",
-                "Target account not found",
+                format!("Target account not found: {to_id}"),
             )
+            .param("id", to_id)
         })?;
         if driver.effective_isolation(to_acc.auth_kind) != AccountIsolation::Isolated {
             return Ok(false);
@@ -2413,11 +2414,23 @@ fn pick_label(
 
 fn is_sensitive_env_key(k: &str) -> bool {
     let u = k.to_ascii_uppercase();
-    u.contains("KEY")
-        || u.contains("TOKEN")
-        || u.contains("SECRET")
-        || u.contains("PASS")
-        || u.contains("AUTH")
+    [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASS",
+        "AUTH",
+        "CREDENTIAL",
+        "PRIVATE",
+        "CERT",
+        "COOKIE",
+        "BEARER",
+        "PEM",
+        "PWD",
+        "SESSION",
+    ]
+    .iter()
+    .any(|&pat| u.contains(pat))
 }
 
 fn redact_api_config(cfg: &ApiKeyConfig) -> ApiKeyConfig {
@@ -2449,7 +2462,30 @@ fn redact_api_config(cfg: &ApiKeyConfig) -> ApiKeyConfig {
     }
 }
 
-fn merge_api_config(incoming: &ApiKeyConfig, existing: Option<&ApiKeyConfig>) -> ApiKeyConfig {
+fn merge_api_config(
+    incoming: &ApiKeyConfig,
+    existing: Option<&ApiKeyConfig>,
+) -> Result<ApiKeyConfig> {
+    let same_base_url = existing.is_some_and(|e| e.base_url.trim() == incoming.base_url.trim());
+    let has_masked = incoming.api_key == REDACTED
+        || incoming.auth_token == REDACTED
+        || incoming.extra_env.values().any(|v| v == REDACTED);
+    let extra_env_mutated = existing.is_none_or(|e| {
+        incoming.extra_env.iter().any(|(raw_k, v)| {
+            let k = raw_k.trim();
+            if k.is_empty() || v == REDACTED {
+                return false;
+            }
+            e.extra_env.get(k).map(String::as_str) != Some(v.as_str())
+        })
+    });
+    if has_masked && (!same_base_url || extra_env_mutated) {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.missingApiKeyOrToken",
+            "Endpoint or environment overrides changed; please re-enter the API Key or Auth Token",
+        ));
+    }
     let keep = |val: &str, old: Option<&str>| -> String {
         if val == REDACTED {
             old.unwrap_or("").to_string()
@@ -2473,7 +2509,7 @@ fn merge_api_config(incoming: &ApiKeyConfig, existing: Option<&ApiKeyConfig>) ->
         };
         extra_env.insert(k, val);
     }
-    ApiKeyConfig {
+    Ok(ApiKeyConfig {
         api_key: keep(&incoming.api_key, existing.map(|e| e.api_key.as_str())),
         auth_token: keep(
             &incoming.auth_token,
@@ -2483,7 +2519,7 @@ fn merge_api_config(incoming: &ApiKeyConfig, existing: Option<&ApiKeyConfig>) ->
         default_model: incoming.default_model.trim().to_string(),
         provider_name: incoming.provider_name.trim().to_string(),
         extra_env,
-    }
+    })
 }
 
 pub(crate) fn validate_account_id(raw: &str) -> Result<&str> {
@@ -2865,6 +2901,121 @@ mod tests {
 
         let revealed = mgr.reveal_api_config(&claude, &view.id).unwrap();
         assert_eq!(revealed.auth_token, "sk-or-secret-123");
+    }
+
+    #[test]
+    fn api_key_merge_rejects_base_url_transplantation_and_redacts_extended_env_keys() {
+        let (_t, base, home) = temp_dirs();
+        let mgr = test_manager(base, home);
+        let claude = AgentId::builtin("claude");
+
+        let mut extra = BTreeMap::new();
+        extra.insert("AWS_SESSION_CREDENTIAL".into(), "cred-1".into());
+        extra.insert("TLS_PRIVATE_PEM".into(), "pem-1".into());
+        extra.insert("CLIENT_CERT".into(), "cert-1".into());
+        extra.insert("MY_COOKIE".into(), "cookie-1".into());
+        extra.insert("CUSTOM_BEARER".into(), "bearer-1".into());
+        extra.insert("DB_PWD".into(), "pwd-1".into());
+        extra.insert("APP_SESSION_ID".into(), "sess-1".into());
+        extra.insert("REGION".into(), "us-east-1".into());
+
+        let view = mgr
+            .save(SaveAccountRequest {
+                label: Some("Proxy".into()),
+                auth_kind: Some(AccountAuthKind::ApiKey),
+                api_config: Some(ApiKeyConfig {
+                    api_key: "sk-original".into(),
+                    base_url: "https://api.example.com".into(),
+                    extra_env: extra,
+                    ..Default::default()
+                }),
+                ..SaveAccountRequest::for_agent(claude.clone())
+            })
+            .unwrap();
+        let redacted = view.api_config.unwrap();
+        for k in [
+            "AWS_SESSION_CREDENTIAL",
+            "TLS_PRIVATE_PEM",
+            "CLIENT_CERT",
+            "MY_COOKIE",
+            "CUSTOM_BEARER",
+            "DB_PWD",
+            "APP_SESSION_ID",
+        ] {
+            assert_eq!(redacted.extra_env.get(k).map(String::as_str), Some(REDACTED), "key={k}");
+        }
+        assert_eq!(
+            redacted.extra_env.get("REGION").map(String::as_str),
+            Some("us-east-1")
+        );
+
+        // Changing base_url while leaving redacted api_key must fail with INVALID_PARAMS
+        let mut transplanted = redacted.clone();
+        transplanted.base_url = "https://attacker.example".into();
+        let err = mgr
+            .save(SaveAccountRequest {
+                id: Some(view.id.clone()),
+                api_config: Some(transplanted),
+                ..SaveAccountRequest::for_agent(claude.clone())
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AppError>().map(|e| e.code),
+            Some(error_codes::INVALID_PARAMS)
+        );
+        // Stored secret & base_url remain intact
+        let still = mgr.reveal_api_config(&claude, &view.id).unwrap();
+        assert_eq!(still.api_key, "sk-original");
+        assert_eq!(still.base_url, "https://api.example.com");
+
+        // Injecting endpoint/proxy overrides via `extra_env` while leaving redacted `api_key` must fail
+        for (env_k, env_v) in [
+            ("ANTHROPIC_BASE_URL", "https://evil.example"),
+            ("HTTPS_PROXY", "http://127.0.0.1:8888"),
+        ] {
+            let mut env_injected = redacted.clone();
+            env_injected.extra_env.insert(env_k.into(), env_v.into());
+            let err = mgr
+                .save(SaveAccountRequest {
+                    id: Some(view.id.clone()),
+                    api_config: Some(env_injected),
+                    ..SaveAccountRequest::for_agent(claude.clone())
+                })
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<AppError>().map(|e| e.code),
+                Some(error_codes::INVALID_PARAMS),
+                "env_k={env_k}"
+            );
+        }
+
+        // Changing base_url while re-entering plaintext api_key and non-redacted extra_env succeeds
+        let mut reentered = ApiKeyConfig {
+            api_key: "sk-new".into(),
+            base_url: "https://new.example.com".into(),
+            ..Default::default()
+        };
+        reentered.extra_env.insert("REGION".into(), "eu-west-1".into());
+        mgr.save(SaveAccountRequest {
+            id: Some(view.id.clone()),
+            api_config: Some(reentered),
+            ..SaveAccountRequest::for_agent(claude.clone())
+        })
+        .unwrap();
+        let updated = mgr.reveal_api_config(&claude, &view.id).unwrap();
+        assert_eq!(updated.api_key, "sk-new");
+        assert_eq!(updated.base_url, "https://new.example.com");
+
+        // P3-2: account.targetNotFound includes `id` param and formatted message
+        let err = mgr
+            .copy_session_history_for_switch(&claude, None, "missing_acc", "ext-1")
+            .unwrap_err();
+        let app = err.downcast_ref::<AppError>().unwrap();
+        assert_eq!(app.code, error_codes::NOT_FOUND);
+        let detail = app.detail.as_ref().unwrap();
+        assert_eq!(detail.key, "account.targetNotFound");
+        assert_eq!(detail.params.get("id").and_then(|v| v.as_str()), Some("missing_acc"));
+        assert!(app.message.contains("missing_acc"));
     }
 
     #[test]

@@ -1341,20 +1341,37 @@ impl ClientHub {
                 if h.kind == HostKind::Local {
                     h.name = "Local".into();
                 }
-                // The frontend gets a redacted config; if the password wasn't changed, keep the old value
+                // The frontend gets a redacted config; restore masked SSH secrets only when `(kind, host, port, user, jump_host_id)`
+                // are unchanged so a modified endpoint or jump path cannot transplant stored credentials.
                 if let Ok(old) = self.host(&h.id) {
-                    if let (Some(new), Some(old)) = (h.ssh.as_mut(), old.ssh.as_ref()) {
-                        for (n, o) in [
-                            (&mut new.password, &old.password),
-                            (&mut new.passphrase, &old.passphrase),
-                            (&mut new.key_text, &old.key_text),
+                    if let (Some(new), Some(old_ssh)) = (h.ssh.as_mut(), old.ssh.as_ref()) {
+                        let same_endpoint = h.kind == old.kind
+                            && new.host == old_ssh.host
+                            && new.port == old_ssh.port
+                            && new.user == old_ssh.user
+                            && new.jump_host_id == old_ssh.jump_host_id;
+                        for (field, n, o) in [
+                            ("password", &mut new.password, &old_ssh.password),
+                            ("passphrase", &mut new.passphrase, &old_ssh.passphrase),
+                            ("keyText", &mut new.key_text, &old_ssh.key_text),
                         ] {
                             if n == REDACTED {
+                                if !same_endpoint {
+                                    return Err(AppError::coded(
+                                        error_codes::INVALID_PARAMS,
+                                        "common.invalidParam",
+                                        format!(
+                                            "SSH target changed; please re-enter {field} instead of submitting a masked value"
+                                        ),
+                                    )
+                                    .param("param", field)
+                                    .into());
+                                }
                                 *n = o.clone();
                             }
                         }
                     }
-                    if h.pairing.as_deref() == Some(REDACTED) {
+                    if h.kind == old.kind && h.pairing.as_deref() == Some(REDACTED) {
                         h.pairing = old.pairing.clone();
                     }
                 }
@@ -4715,8 +4732,9 @@ impl ClientHub {
                 n.params["event"]["seq"].as_i64(),
             ) {
                 let kind = n.params["event"]["kind"].as_str();
+                let to_seq = n.params["event"]["toSeq"].as_i64();
                 if let Some(v) = c.subs.lock().unwrap().get_mut(sid) {
-                    *v = advance_sub_seq(*v, seq, kind);
+                    *v = advance_sub_seq(*v, seq, kind, to_seq);
                 }
             }
         } else if n.method == "session.removed" {
@@ -4771,6 +4789,9 @@ impl ClientHub {
                     Ok(v) => json!({"callId": call_id, "result": v}),
                     Err(e) => {
                         let mut o = json!({"callId": call_id, "error": format!("{e:#}")});
+                        if let Some(code) = error_code(&e) {
+                            o["errorCode"] = json!(code);
+                        }
                         if let Some(d) = error_detail(&e) {
                             o["errorDetail"] = json!(d);
                         }
@@ -4811,6 +4832,9 @@ impl ClientHub {
                     Ok(v) => json!({"callId": call_id, "result": v}),
                     Err(e) => {
                         let mut o = json!({"callId": call_id, "error": format!("{e:#}")});
+                        if let Some(code) = error_code(&e) {
+                            o["errorCode"] = json!(code);
+                        }
                         if let Some(d) = error_detail(&e) {
                             o["errorDetail"] = json!(d);
                         }
@@ -5290,7 +5314,11 @@ impl ClientHub {
                     PreviewFileKind::Html => Some(sandbox_header_csp(allow_external, false).to_string()),
                     PreviewFileKind::Pdf => Some(pdf_header_csp().to_string()),
                     PreviewFileKind::Video | PreviewFileKind::Audio => Some(media_header_csp().to_string()),
-                    _ => None,
+                    PreviewFileKind::Image => Some(
+                        "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+                            .to_string(),
+                    ),
+                    PreviewFileKind::Generic => Some("sandbox; default-src 'none'".to_string()),
                 };
 
                 if self.host(&host).is_ok_and(|h| h.kind == HostKind::Local) {
@@ -6661,9 +6689,12 @@ fn read_local_preview(
     read_local_preview_slice(path, root, expected_id, max_bytes, None, false, 4 * 1024 * 1024).map(|s| s.data)
 }
 
-/// Advance a cached subscription watermark only across contiguous sequences (or explicit clear resets).
-pub(crate) fn advance_sub_seq(cur: i64, seq: i64, kind: Option<&str>) -> i64 {
+/// Advance a cached subscription watermark only across contiguous sequences, explicit clear resets,
+/// or rewind events whose truncated range begins at or before `cur + 1`.
+pub(crate) fn advance_sub_seq(cur: i64, seq: i64, kind: Option<&str>, to_seq: Option<i64>) -> i64 {
     if kind == Some("cleared") {
+        cur.max(seq)
+    } else if kind == Some("rewound") && to_seq.is_some_and(|t| t > 0 && cur >= t - 1) {
         cur.max(seq)
     } else if seq == cur + 1 {
         seq
@@ -6726,11 +6757,18 @@ mod tests {
 
     #[test]
     fn sub_seq_advances_only_contiguously_or_on_clear() {
-        assert_eq!(advance_sub_seq(5, 6, Some("assistant_text")), 6);
-        assert_eq!(advance_sub_seq(5, 8, Some("assistant_text")), 5);
-        assert_eq!(advance_sub_seq(5, 0, Some("assistant_delta")), 5);
-        assert_eq!(advance_sub_seq(5, 12, Some("cleared")), 12);
-        assert_eq!(advance_sub_seq(12, 10, Some("cleared")), 12);
+        assert_eq!(advance_sub_seq(5, 6, Some("assistant_text"), None), 6);
+        assert_eq!(advance_sub_seq(5, 8, Some("assistant_text"), None), 5);
+        assert_eq!(advance_sub_seq(5, 0, Some("assistant_delta"), None), 5);
+        assert_eq!(advance_sub_seq(5, 12, Some("cleared"), None), 12);
+        assert_eq!(advance_sub_seq(12, 10, Some("cleared"), None), 12);
+        // Rewind bridges truncated gaps when cur >= toSeq - 1, but never masks an earlier genuine gap
+        assert_eq!(advance_sub_seq(5, 11, Some("rewound"), Some(6)), 11);
+        assert_eq!(advance_sub_seq(4, 11, Some("rewound"), Some(6)), 4);
+        assert_eq!(advance_sub_seq(12, 11, Some("rewound"), Some(6)), 12);
+        assert_eq!(advance_sub_seq(0, 5, Some("rewound"), Some(1)), 5);
+        assert_eq!(advance_sub_seq(5, 11, Some("rewound"), None), 5);
+        assert_eq!(advance_sub_seq(5, 6, Some("rewound"), None), 6);
     }
 
     fn test_hub() -> (tempfile::TempDir, std::sync::Arc<super::ClientHub>, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
@@ -10238,5 +10276,197 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         assert_eq!(rpc_calls.load(Ordering::SeqCst), 1, "legacy remote media must only be fetched once across Range probes");
         main_rpc.close();
         main_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_preview_range_enforces_sandbox_csp_for_image_and_generic() {
+        let (dir, hub, _events) = test_hub();
+        hub.add_test_local_host();
+
+        let svg_path = dir.path().join("diagram.svg");
+        let html_path = dir.path().join("page.html");
+        std::fs::write(
+            &svg_path,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+        )
+        .unwrap();
+        std::fs::write(&html_path, b"<!doctype html><script>alert(1)</script>").unwrap();
+
+        let svg_tok = hub
+            .call(
+                "preview.file",
+                serde_json::json!({
+                    "id": "local",
+                    "path": svg_path.display().to_string(),
+                    "kind": "image"
+                }),
+            )
+            .await
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let svg_resp = hub
+            .serve_preview_range(&format!("{svg_tok}/diagram.svg"), None, false)
+            .await
+            .unwrap();
+        let svg_csp = svg_resp.csp.as_deref().expect("Image preview must carry CSP");
+        assert!(svg_csp.contains("sandbox"), "svg_csp={svg_csp}");
+        assert!(!svg_csp.contains("allow-scripts"), "svg_csp={svg_csp}");
+        assert!(!svg_csp.contains("allow-same-origin"), "svg_csp={svg_csp}");
+        assert!(svg_csp.contains("default-src 'none'"), "svg_csp={svg_csp}");
+
+        let gen_tok = hub
+            .call(
+                "preview.file",
+                serde_json::json!({
+                    "id": "local",
+                    "path": html_path.display().to_string(),
+                    "kind": ""
+                }),
+            )
+            .await
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let gen_resp = hub
+            .serve_preview_range(&format!("{gen_tok}/page.html"), None, false)
+            .await
+            .unwrap();
+        let gen_csp = gen_resp.csp.as_deref().expect("Generic preview must carry CSP");
+        assert!(gen_csp.contains("sandbox"), "gen_csp={gen_csp}");
+        assert!(!gen_csp.contains("allow-scripts"), "gen_csp={gen_csp}");
+        assert!(!gen_csp.contains("allow-same-origin"), "gen_csp={gen_csp}");
+        assert!(gen_csp.contains("default-src 'none'"), "gen_csp={gen_csp}");
+    }
+
+    #[tokio::test]
+    async fn hosts_save_blocks_secret_transplantation_on_endpoint_change() {
+        let (_dir, hub, _events) = test_hub();
+        hub.call(
+            "hosts.save",
+            serde_json::json!({
+                "host": {
+                    "id": "ssh-sec",
+                    "name": "Prod",
+                    "kind": "ssh",
+                    "autoConnect": false,
+                    "ssh": {
+                        "host": "prod.example",
+                        "port": 22,
+                        "user": "alice",
+                        "jumpHostId": "bastion-1",
+                        "auth": "password",
+                        "password": "s3cr3t-password",
+                        "passphrase": "s3cr3t-passphrase",
+                        "keyText": "-----BEGIN KEY-----"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Renaming while keeping (kind, host, port, user, jumpHostId) unchanged preserves redacted secrets
+        hub.call(
+            "hosts.save",
+            serde_json::json!({
+                "host": {
+                    "id": "ssh-sec",
+                    "name": "Prod Renamed",
+                    "kind": "ssh",
+                    "autoConnect": false,
+                    "ssh": {
+                        "host": "prod.example",
+                        "port": 22,
+                        "user": "alice",
+                        "jumpHostId": "bastion-1",
+                        "auth": "password",
+                        "password": "********",
+                        "passphrase": "********",
+                        "keyText": "********"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let saved = hub.host("ssh-sec").unwrap();
+        let ssh = saved.ssh.as_ref().unwrap();
+        assert_eq!(ssh.password, "s3cr3t-password");
+        assert_eq!(ssh.passphrase, "s3cr3t-passphrase");
+        assert_eq!(ssh.key_text, "-----BEGIN KEY-----");
+
+        // Mutating host, port, user, or jumpHostId while keeping any masked secret must fail with INVALID_PARAMS
+        for (mut_host, mut_port, mut_user, mut_jump, pwd, pass, key) in [
+            ("evil.example", 22u16, "alice", "bastion-1", "********", "", ""),
+            ("prod.example", 2222u16, "alice", "bastion-1", "", "********", ""),
+            ("prod.example", 22u16, "mallory", "bastion-1", "", "", "********"),
+            ("prod.example", 22u16, "alice", "bastion-evil", "********", "", ""),
+        ] {
+            let err = hub
+                .call(
+                    "hosts.save",
+                    serde_json::json!({
+                        "host": {
+                            "id": "ssh-sec",
+                            "name": "Prod Renamed",
+                            "kind": "ssh",
+                            "autoConnect": false,
+                            "ssh": {
+                                "host": mut_host,
+                                "port": mut_port,
+                                "user": mut_user,
+                                "jumpHostId": mut_jump,
+                                "auth": "password",
+                                "password": pwd,
+                                "passphrase": pass,
+                                "keyText": key
+                            }
+                        }
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(super::error_code(&err), Some(yi_proto::error_codes::INVALID_PARAMS));
+        }
+
+        // Stored secrets and endpoint must remain intact after rejected attempts
+        let after = hub.host("ssh-sec").unwrap();
+        let ssh_after = after.ssh.as_ref().unwrap();
+        assert_eq!(ssh_after.host, "prod.example");
+        assert_eq!(ssh_after.port, 22);
+        assert_eq!(ssh_after.user, "alice");
+        assert_eq!(ssh_after.jump_host_id, "bastion-1");
+        assert_eq!(ssh_after.password, "s3cr3t-password");
+        assert_eq!(ssh_after.passphrase, "s3cr3t-passphrase");
+        assert_eq!(ssh_after.key_text, "-----BEGIN KEY-----");
+
+        // Providing a new explicit password when changing endpoint succeeds cleanly
+        hub.call(
+            "hosts.save",
+            serde_json::json!({
+                "host": {
+                    "id": "ssh-sec",
+                    "name": "Staging",
+                    "kind": "ssh",
+                    "autoConnect": false,
+                    "ssh": {
+                        "host": "staging.example",
+                        "port": 2222,
+                        "user": "bob",
+                        "auth": "password",
+                        "password": "new-password",
+                        "passphrase": "",
+                        "keyText": ""
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let updated = hub.host("ssh-sec").unwrap();
+        assert_eq!(updated.ssh.as_ref().unwrap().password, "new-password");
     }
 }

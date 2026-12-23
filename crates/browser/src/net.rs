@@ -179,7 +179,7 @@ pub fn domain_allowed(allowed: &[String], url: &str) -> bool {
     if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "ws" | "wss") {
         return true;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or("");
     let host = if let Some(h) = hostport.strip_prefix('[') { h.split(']').next().unwrap_or("") } else { hostport.split(':').next().unwrap_or("") };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
@@ -782,6 +782,12 @@ mod tests {
         assert!(!domain_allowed(&a, "http://example.com@evil.io/"));
         assert!(domain_allowed(&a, "data:text/plain,x"));
         assert!(domain_allowed(&a, "blob:https://evil.io/1"));
+        // WHATWG backslash authority confusion: `\` terminates authority in special schemes
+        let b = vec!["allowed.example".to_string()];
+        assert!(!domain_allowed(&b, "https://evil.example\\@allowed.example/"));
+        assert!(!domain_allowed(&b, "https://evil.example\\allowed.example/"));
+        assert!(!domain_allowed(&b, "http://user@evil.example\\@allowed.example/"));
+        assert!(domain_allowed(&b, "https://allowed.example\\path"));
     }
 
     #[test]

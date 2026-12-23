@@ -1345,7 +1345,7 @@ fn upsert_codex_config_toml_ex(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::{test_manager, SaveAccountRequest, REDACTED};
+    use crate::accounts::{test_manager, SaveAccountRequest};
     use base64::Engine;
 
     fn temp_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -1652,11 +1652,12 @@ mod tests {
         assert!(repaired.contains("base_url = \"https://coding.efficient.center/api/v1\""));
 
         // Explicit reserved provider name ("openai") is remapped to "openai-custom".
+        // Changing `base_url` requires re-entering the API key rather than reusing `REDACTED`.
         let edited = mgr
             .save(SaveAccountRequest {
                 id: Some(turing.id.clone()),
                 api_config: Some(ApiKeyConfig {
-                    api_key: REDACTED.into(),
+                    api_key: "sk-turing-123".into(),
                     base_url: "https://gw2.example/v1".into(),
                     provider_name: "openai".into(),
                     ..Default::default()
@@ -1695,11 +1696,11 @@ mod tests {
         assert!(reg_cfg.contains("openai_base_url = \"https://us.api.openai.com/v1\""));
         assert!(codex_provider(&reg_cfg).is_none());
 
-        // Clearing base_url removes `openai_base_url`.
+        // Clearing base_url removes `openai_base_url` (changing base_url requires re-entering the key).
         mgr.save(SaveAccountRequest {
             id: Some(regional.id.clone()),
             api_config: Some(ApiKeyConfig {
-                api_key: REDACTED.into(),
+                api_key: "sk-us-456".into(),
                 base_url: String::new(),
                 ..Default::default()
             }),

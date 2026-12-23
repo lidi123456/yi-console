@@ -32,6 +32,7 @@ use crate::ycp::{YcpGateway, DEFAULT_PORT};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use yi_proto::{error_codes, AppError};
 
@@ -150,6 +151,18 @@ impl Inbox {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum SendPhase {
+    #[default]
+    Idle,
+    WaitingStart,
+    Running,
+    Ended {
+        status: String,
+        restarted: bool,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct BotRt {
     pub(super) status: Option<String>,
@@ -157,6 +170,7 @@ pub(super) struct BotRt {
     pub(super) inbox: Vec<Inbox>,
     pub(super) starting: bool,
     pub(super) sending: bool,
+    pub(super) send_phase: SendPhase,
     pub(super) error: Option<String>,
     pub(super) notes_due: bool,
     pub(super) memories_due: bool,
@@ -208,6 +222,8 @@ pub struct Engine {
     pub(in crate::engine) session_to_bot: Mutex<HashMap<String, String>>,
     pub(in crate::engine) auth_sessions: auth::AuthSessionManager,
     pub(super) mcp_tools_cache: Mutex<McpToolsCache>,
+    pub(in crate::engine) resync_state: AtomicU8,
+    pub(in crate::engine) shutting_down: AtomicBool,
     tick_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -265,6 +281,8 @@ impl Engine {
             session_to_bot: Mutex::new(HashMap::new()),
             auth_sessions: auth::AuthSessionManager::default(),
             mcp_tools_cache: Mutex::new(McpToolsCache::default()),
+            resync_state: AtomicU8::new(0),
+            shutting_down: AtomicBool::new(false),
             tick_stop: Mutex::new(None),
         })
     }
@@ -405,6 +423,7 @@ impl Engine {
     }
 
     pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         if let Some(tx) = self.tick_stop.lock().unwrap().take() {
             let _ = tx.send(true);
         }
@@ -414,7 +433,7 @@ impl Engine {
         }
         self.pending_connect_notifies.lock().unwrap().clear();
         self.clear_mcp_tools_cache();
-        self.on_bus_lagged();
+        self.abort_all_active_streams("Engine shutting down");
         self.auth_sessions.cancel_all();
         self.ycp.stop_all();
     }

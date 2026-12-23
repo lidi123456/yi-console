@@ -2,7 +2,7 @@ use super::helpers::{
     attr, clip, event_card, final_text, fmt_tokens, follow_up, in_active_hours, is_session_not_found, local_day,
     local_midnight, now_ms, session_tokens, short_id, truncate,
 };
-use super::{Engine, Inbox, TurnTrust, ENGINE_ORIGIN};
+use super::{Engine, Inbox, SendPhase, TurnTrust, ENGINE_ORIGIN};
 use crate::builtin;
 use crate::config::BotConfig;
 use crate::prompt;
@@ -519,6 +519,7 @@ impl Engine {
                 return;
             }
             rt.sending = true;
+            rt.send_phase = SendPhase::WaitingStart;
             let norm_modes = |modes: &[String]| -> Vec<String> {
                 let mut m = modes.to_vec();
                 m.sort();
@@ -671,18 +672,96 @@ impl Engine {
         if r.is_err() {
             self.rollback_turn_stream(bot_id);
         }
-        let (delivered_ids, run_ids, drop_session, send_ok) = {
+        struct FastTurnEnd {
+            end_status: String,
+            compact: bool,
+            finished_events: Vec<String>,
+            queued_inbox_events: HashSet<String>,
+            ended_runs: Vec<String>,
+            ended_reviewing: Vec<String>,
+        }
+        let mut memory_reconciled = false;
+        let (delivered_ids, run_ids, drop_session, send_ok, fast_end) = loop {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
+            if r.is_ok()
+                && !memory_reconciled
+                && matches!(rt.send_phase, SendPhase::Ended { .. })
+            {
+                // Keep `rt.sending == true`, release `self.bots`, and run synchronous memory
+                // anti-tamper reconciliation before ending the send phase.
+                drop(bots);
+                self.reconcile_bot_memory_after_turn(bot_id, batch_trust);
+                memory_reconciled = true;
+                continue;
+            }
+            let phase = std::mem::replace(&mut rt.send_phase, SendPhase::Idle);
             rt.sending = false;
-            match r {
+            break match r {
                 Ok(_) => {
-                    rt.status = Some("running".into());
                     rt.error = None;
-                    rt.turn_trust = batch_trust;
                     let ids: Vec<i64> = items.iter().filter_map(|i| i.db_id).collect();
-                    let runs = rt.turn_runs.clone();
-                    (ids, runs, false, true)
+                    match phase {
+                        SendPhase::Ended { status, restarted } => {
+                            let idle = status == "idle";
+                            if rt.status.is_none() {
+                                rt.status = Some(status.clone());
+                            }
+                            let turn_events = std::mem::take(&mut rt.turn_events);
+                            let mut finished_events = Vec::new();
+                            let mut queued_inbox_events = HashSet::new();
+                            if idle {
+                                finished_events = turn_events;
+                                for item in &rt.inbox {
+                                    queued_inbox_events.extend(item.events.iter().cloned());
+                                }
+                            }
+                            rt.turn_trust = TurnTrust::Owner;
+                            rt.turn_workspaces.clear();
+                            rt.turn_rule_policy = None;
+                            rt.turn_allowed_task_modes.clear();
+                            rt.turn_connector_offers = 0;
+                            rt.turn_look_around = false;
+                            let ended_runs = std::mem::take(&mut rt.turn_runs);
+                            let ended_reviewing = std::mem::take(&mut rt.turn_reviewing);
+                            let compact_at = row.config.compact_at as f64;
+                            let over = rt.context.is_some_and(|c| c >= compact_at);
+                            let compact = if rt.status.as_deref() == Some("idle")
+                                && !restarted
+                                && !rt.compacting
+                                && over
+                            {
+                                rt.compacting = true;
+                                true
+                            } else {
+                                false
+                            };
+                            (
+                                ids,
+                                vec![],
+                                false,
+                                true,
+                                Some(FastTurnEnd {
+                                    end_status: status,
+                                    compact,
+                                    finished_events,
+                                    queued_inbox_events,
+                                    ended_runs,
+                                    ended_reviewing,
+                                }),
+                            )
+                        }
+                        SendPhase::Idle => {
+                            // Session was removed or restarted concurrently during send/reconciliation.
+                            (ids, vec![], false, true, None)
+                        }
+                        _ => {
+                            rt.status = Some("running".into());
+                            rt.turn_trust = batch_trust;
+                            let runs = rt.turn_runs.clone();
+                            (ids, runs, false, true, None)
+                        }
+                    }
                 }
                 Err(e) => {
                     let mut back = items;
@@ -710,13 +789,13 @@ impl Engine {
                     rt.turn_connector_offers = 0;
                     rt.turn_look_around = false;
                     if is_session_not_found(&e) {
-                        (vec![], vec![], true, false)
+                        (vec![], vec![], true, false, None)
                     } else {
                         rt.error = Some(format!("{e:#}"));
-                        (vec![], vec![], false, false)
+                        (vec![], vec![], false, false, None)
                     }
                 }
-            }
+            };
         };
         if !delivered_ids.is_empty() {
             let _ = self.store.delete_inbox(&delivered_ids);
@@ -738,6 +817,77 @@ impl Engine {
         if drop_session {
             let _ = self.store.set_bot_session(bot_id, None);
         }
+        if let Some(fast) = fast_end {
+            if !fast.finished_events.is_empty() {
+                if let Ok(pending_ev_ids) = self.store.pending_interaction_event_ids(Some(bot_id)) {
+                    let target = if row.config.dry_run {
+                        EventDisposition::Observed
+                    } else {
+                        EventDisposition::Delivered
+                    };
+                    for eid in fast.finished_events {
+                        if pending_ev_ids.contains(&eid) || fast.queued_inbox_events.contains(&eid) {
+                            continue;
+                        }
+                        let _ = self.store.transition_event_disposition(
+                            bot_id,
+                            &eid,
+                            EventDisposition::Queued,
+                            target,
+                            None,
+                        );
+                    }
+                }
+            }
+            let phase = if fast.end_status == "error" { "error" } else { "abort" };
+            let reason = if fast.end_status == "error" {
+                Some("Bot turn ended with an error")
+            } else {
+                None
+            };
+            self.finalize_bot_stream(bot_id, phase, reason);
+            for id in fast.ended_runs {
+                if let Ok(mut r) = self.store.run(&id) {
+                    if matches!(r.state.as_str(), "queued" | "running") {
+                        r.state = "done".into();
+                        r.ended_at = Some(now_ms());
+                        let _ = self.store.save_run(&r);
+                    }
+                }
+            }
+            self.changed();
+            self.spawn_post_turn_followup(bot_id, fast.ended_reviewing, fast.compact);
+        }
+    }
+
+    /// Spawn post-turn follow-up work (reviewing promotion, optional compaction, and inbox delivery).
+    /// Extracted as a non-async helper so calling it from `async fn deliver` never creates a recursive
+    /// `async fn` future cycle (keeping `deliver`'s future `Send`).
+    fn spawn_post_turn_followup(&self, bot_id: &str, ended_reviewing: Vec<String>, compact: bool) {
+        let me = self.arc();
+        let id = bot_id.to_string();
+        let session = if compact {
+            self.store.bot(bot_id).ok().and_then(|b| b.session)
+        } else {
+            None
+        };
+        tokio::spawn(async move {
+            for tid in ended_reviewing {
+                let _ = me.promote_reviewing_to_ready(&tid, false, None).await;
+            }
+            if compact {
+                let failed = match session {
+                    Some(s) => me.rpc("session.compact", json!({ "sessionId": s.session_id })).await.is_err(),
+                    None => true,
+                };
+                if failed {
+                    me.bots.lock().unwrap().entry(id.clone()).or_default().compacting = false;
+                    Box::pin(me.deliver(&id)).await;
+                }
+                return;
+            }
+            Box::pin(me.deliver(&id)).await;
+        });
     }
 
     // ---------- Daemon session event observation ----------
@@ -802,6 +952,7 @@ impl Engine {
                     rt.status = None;
                     rt.compacting = false;
                     rt.sending = false;
+                    rt.send_phase = SendPhase::Idle;
                     rt.soul_sha = None;
                     rt.memory_sha = None;
                     rt.connectors_sha = None;
@@ -853,7 +1004,7 @@ impl Engine {
         }
     }
 
-    fn bot_updated(&self, bot_id: &str, info: &Value) {
+    pub(super) fn bot_updated(&self, bot_id: &str, info: &Value) {
         let Ok(bot_row) = self.store.bot(bot_id) else {
             return;
         };
@@ -871,6 +1022,7 @@ impl Engine {
         let mut finished_events: Vec<String> = vec![];
         let mut queued_inbox_events: HashSet<String> = HashSet::new();
         let mut compacted_to_idle = false;
+        let mut was_sending = false;
         let compact = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
@@ -883,49 +1035,77 @@ impl Engine {
             rt.context = info["contextPercent"].as_f64();
             let ended = matches!(status.as_str(), "idle" | "exited" | "error");
             let idle = status == "idle";
-            if ended && !rt.sending {
-                if was_running {
-                    ended_trust = Some(rt.turn_trust);
-                }
-                let turn_events = std::mem::take(&mut rt.turn_events);
-                // Only advance still-queued turn events on normal `idle` completion (never on `error`/`exited`),
-                // skipping any event already queued for a follow-up wake turn in `rt.inbox`.
-                if idle && was_running {
-                    finished_events = turn_events;
-                    for item in &rt.inbox {
-                        queued_inbox_events.extend(item.events.iter().cloned());
+            if rt.sending {
+                was_sending = true;
+                match &mut rt.send_phase {
+                    SendPhase::Idle | SendPhase::WaitingStart => {
+                        if !ended {
+                            rt.send_phase = SendPhase::Running;
+                        }
+                    }
+                    SendPhase::Running => {
+                        if ended {
+                            rt.send_phase = SendPhase::Ended {
+                                status: status.clone(),
+                                restarted: false,
+                            };
+                        }
+                    }
+                    SendPhase::Ended { restarted, .. } => {
+                        *restarted = !ended;
                     }
                 }
-                rt.turn_trust = TurnTrust::Owner;
-                rt.turn_workspaces.clear();
-                rt.turn_rule_policy = None;
-                rt.turn_allowed_task_modes.clear();
-                rt.turn_connector_offers = 0;
-                rt.turn_look_around = false;
-                ended_runs = std::mem::take(&mut rt.turn_runs);
-                ended_reviewing = std::mem::take(&mut rt.turn_reviewing);
-            }
-            if was_compacting && ended {
-                rt.compacting = false;
-                if idle {
-                    rt.notes_due = true;
-                    rt.memories_due = true;
-                    rt.sops_due = true;
-                    rt.soul_sha = None;
-                    rt.memory_sha = None;
-                    rt.connectors_sha = None;
-                    compacted_to_idle = true;
+                false
+            } else {
+                if ended {
+                    if was_running {
+                        ended_trust = Some(rt.turn_trust);
+                    }
+                    let turn_events = std::mem::take(&mut rt.turn_events);
+                    // Only advance still-queued turn events on normal `idle` completion (never on `error`/`exited`),
+                    // skipping any event already queued for a follow-up wake turn in `rt.inbox`.
+                    if idle && was_running {
+                        finished_events = turn_events;
+                        for item in &rt.inbox {
+                            queued_inbox_events.extend(item.events.iter().cloned());
+                        }
+                    }
+                    rt.turn_trust = TurnTrust::Owner;
+                    rt.turn_workspaces.clear();
+                    rt.turn_rule_policy = None;
+                    rt.turn_allowed_task_modes.clear();
+                    rt.turn_connector_offers = 0;
+                    rt.turn_look_around = false;
+                    ended_runs = std::mem::take(&mut rt.turn_runs);
+                    ended_reviewing = std::mem::take(&mut rt.turn_reviewing);
+                }
+                if was_compacting && ended {
+                    rt.compacting = false;
+                    if idle {
+                        rt.notes_due = true;
+                        rt.memories_due = true;
+                        rt.sops_due = true;
+                        rt.soul_sha = None;
+                        rt.memory_sha = None;
+                        rt.connectors_sha = None;
+                        compacted_to_idle = true;
+                    }
+                }
+                let over = rt.context.is_some_and(|c| c >= compact_at);
+                // Skip re-triggering compaction on the very event that just completed compaction to avoid loops.
+                if idle && over && !rt.compacting && !was_compacting {
+                    rt.compacting = true;
+                    true
+                } else {
+                    false
                 }
             }
-            let over = rt.context.is_some_and(|c| c >= compact_at);
-            // Skip re-triggering compaction on the very event that just completed compaction to avoid loops.
-            if idle && over && !rt.compacting && !was_compacting {
-                rt.compacting = true;
-                true
-            } else {
-                false
-            }
         };
+        if was_sending {
+            self.count_tokens(bot_id, info);
+            self.changed();
+            return;
+        }
         if !finished_events.is_empty() {
             if let Ok(pending_ev_ids) = self.store.pending_interaction_event_ids(Some(bot_id)) {
                 let target = if bot_row.config.dry_run {
@@ -974,29 +1154,10 @@ impl Engine {
         }
         self.count_tokens(bot_id, info);
         self.changed();
-        let me = self.arc();
-        let id = bot_id.to_string();
-        let session = self.store.bot(bot_id).ok().and_then(|b| b.session);
-        tokio::spawn(async move {
-            for tid in ended_reviewing {
-                let _ = me.promote_reviewing_to_ready(&tid, false, None).await;
-            }
-            if compact {
-                let failed = match session {
-                    Some(s) => me.rpc("session.compact", json!({ "sessionId": s.session_id })).await.is_err(),
-                    None => true,
-                };
-                if failed {
-                    me.bots.lock().unwrap().entry(id.clone()).or_default().compacting = false;
-                    me.deliver(&id).await;
-                }
-                return;
-            }
-            me.deliver(&id).await;
-        });
+        self.spawn_post_turn_followup(bot_id, ended_reviewing, compact);
     }
 
-    fn task_updated(&self, task_id: &str, info: &Value) {
+    pub(super) fn task_updated(&self, task_id: &str, info: &Value) {
         let Ok(t) = self.store.task(task_id) else { return };
         self.count_tokens(&t.bot_id, info);
         let sid = info["id"].as_str().unwrap_or("");
@@ -1046,7 +1207,11 @@ impl Engine {
         let status = info["status"].as_str().unwrap_or("");
         let has = |k: &str| info[k].as_array().is_some_and(|a| !a.is_empty());
         let busy = !matches!(status, "idle" | "exited" | "error") || has("backgroundTasks") || has("queued");
-        let was = self.task_busy.lock().unwrap().insert(t.id.clone(), busy);
+        let was = if busy {
+            self.task_busy.lock().unwrap().insert(t.id.clone(), true)
+        } else {
+            self.task_busy.lock().unwrap().remove(&t.id)
+        };
         if was == Some(true) && !busy && t.state == TaskState::Working && !t.manual && !t.hold {
             let me = self.arc();
             let (id, error) = (t.id.clone(), status == "error");

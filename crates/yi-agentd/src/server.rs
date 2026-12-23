@@ -77,7 +77,66 @@ pub(crate) fn acp_agents(hub: &Hub, refresh: bool) -> Vec<AcpAgentInfo> {
 
 /// A local peer process started by this daemon (an AI tool or its children). Unknown pids count as such
 fn from_tool(peer_pid: Option<u32>) -> bool {
-    peer_pid.map_or(true, crate::bot_mcp::spawned_by_daemon)
+    peer_pid
+        .filter(|&pid| pid != 0)
+        .map_or(true, crate::bot_mcp::spawned_by_daemon)
+}
+
+/// Resolve masked ("********") API credentials for `agents.accounts.test` only when `base_url`
+/// matches the saved account configuration, preventing secret transplantation to a different URL.
+fn resolve_account_test_config(
+    cfg: &mut ApiKeyConfig,
+    saved: Option<&ApiKeyConfig>,
+) -> Result<()> {
+    let has_masked = cfg.api_key == "********"
+        || cfg.auth_token == "********"
+        || cfg.extra_env.values().any(|v| v == "********");
+    if !has_masked {
+        return Ok(());
+    }
+    let Some(saved) = saved else {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.missingApiKeyOrToken",
+            "Please enter an API Key or Auth Token",
+        )
+        .into());
+    };
+    if saved.base_url.trim() != cfg.base_url.trim() {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.missingApiKeyOrToken",
+            "Base URL changed; please re-enter the API Key or Auth Token",
+        )
+        .into());
+    }
+    let extra_env_mutated = cfg.extra_env.iter().any(|(raw_k, v)| {
+        let k = raw_k.trim();
+        if k.is_empty() || v == "********" {
+            return false;
+        }
+        saved.extra_env.get(k).map(String::as_str) != Some(v.as_str())
+    });
+    if extra_env_mutated {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.missingApiKeyOrToken",
+            "Environment overrides changed; please re-enter the API Key or Auth Token",
+        )
+        .into());
+    }
+    if cfg.api_key == "********" {
+        cfg.api_key = saved.api_key.clone();
+    }
+    if cfg.auth_token == "********" {
+        cfg.auth_token = saved.auth_token.clone();
+    }
+    for (k, v) in &mut cfg.extra_env {
+        if v == "********" {
+            *v = saved.extra_env.get(k).cloned().unwrap_or_default();
+        }
+    }
+    Ok(())
 }
 
 fn clients_changed(hub: &Hub) {
@@ -132,10 +191,9 @@ where
         }
     }
     let local = peer == "local";
-    let _protected_pid_guard = if local && !is_tool {
-        peer_pid.and_then(|pid| hub.desktop.register_protected_pid(pid))
-    } else {
-        None
+    let _protected_pid_guard = match peer_pid {
+        Some(pid) if local && !is_tool => hub.desktop.register_protected_pid(pid),
+        _ => None,
     };
     crate::info!("client connected ({peer})");
     // If the first message is proxy.connect or port.connect, reject tool subprocesses before handing off the raw stream.
@@ -1330,10 +1388,10 @@ async fn subscribe_backlog_line(hub: &Arc<Hub>, id: u64, p: &Value) -> Result<St
     let tail = p["tail"].as_u64().filter(|_| since == 0);
     let hub2 = hub.clone();
     tokio::task::spawn_blocking(move || -> Result<String> {
-        let info = hub2.subscription_info(&sid)?;
-        let info_json = serde_json::to_string(&info)?;
-        let mut out = String::with_capacity(info_json.len() + 256);
-        let _ = write!(&mut out, "{{\"id\":{id},\"result\":{{\"info\":{info_json},\"events\":");
+        // Read SQLite backlog events BEFORE `live_snapshot` and `subscription_info` so a turn
+        // starting concurrently never pairs a stale pre-turn `info.status == Idle` with live chunks.
+        let mut out = String::with_capacity(512);
+        let _ = write!(&mut out, "{{\"id\":{id},\"result\":{{\"events\":");
         let (has_more, max_seq) = match tail {
             Some(n) => {
                 let (more, max_s) = hub2.append_backlog_tail_json(&sid, None, n as usize, &mut out)?;
@@ -1346,18 +1404,23 @@ async fn subscribe_backlog_line(hub: &Arc<Hub>, id: u64, p: &Value) -> Result<St
         }
         let server_now = crate::util::now_ms();
         let _ = write!(&mut out, ",\"serverNow\":{server_now}");
-        if info.mode == SessionMode::Structured {
+        let mode = hub2.info(&sid)?.mode;
+        if mode == SessionMode::Structured {
             let live = hub2.live_snapshot(&sid)?;
             let live_json = serde_json::to_string(&live)?;
             out.push_str(",\"live\":");
             out.push_str(&live_json);
-        } else if info.mode == SessionMode::Terminal {
+        } else if mode == SessionMode::Terminal {
             let snap = hub2.term_snapshot(&sid)?;
             let term_b64 = base64::engine::general_purpose::STANDARD.encode(snap);
             let term_json = serde_json::to_string(&term_b64)?;
             out.push_str(",\"terminal\":");
             out.push_str(&term_json);
         }
+        let info = hub2.subscription_info(&sid)?;
+        let info_json = serde_json::to_string(&info)?;
+        out.push_str(",\"info\":");
+        out.push_str(&info_json);
         // Trailing `maxSeq` (with any future `reset` placed immediately before it) lets `ClientHub`
         // extract subscription watermarks in O(1) without scanning `events` or `live`/`terminal`.
         let _ = write!(&mut out, ",\"maxSeq\":{max_seq}}}}}");
@@ -1404,22 +1467,26 @@ async fn subscribe_backlog(hub: &Arc<Hub>, p: &Value) -> Result<Value> {
     let tail = p["tail"].as_u64().filter(|_| since == 0);
     let hub2 = hub.clone();
     tokio::task::spawn_blocking(move || -> Result<Value> {
-        let info = hub2.subscription_info(&sid)?;
+        // Read SQLite backlog events BEFORE `live_snapshot` and `subscription_info` so a turn
+        // starting concurrently never pairs a stale pre-turn `info.status == Idle` with live chunks.
         let mut r = match tail {
             Some(n) => {
                 let (events, more) = hub2.backlog_tail(&sid, None, n as usize)?;
-                json!({ "info": info, "events": events, "hasMore": more })
+                json!({ "events": events, "hasMore": more })
             }
-            None => json!({ "info": info, "events": hub2.backlog(&sid, since)? }),
+            None => json!({ "events": hub2.backlog(&sid, since)? }),
         };
         r["serverNow"] = json!(crate::util::now_ms());
-        if info.mode == SessionMode::Structured {
+        let mode = hub2.info(&sid)?.mode;
+        if mode == SessionMode::Structured {
             let live = hub2.live_snapshot(&sid)?;
             r["live"] = json!(live);
-        } else if info.mode == SessionMode::Terminal {
+        } else if mode == SessionMode::Terminal {
             let snap = hub2.term_snapshot(&sid)?;
             r["terminal"] = json!(base64::engine::general_purpose::STANDARD.encode(snap));
         }
+        let info = hub2.subscription_info(&sid)?;
+        r["info"] = json!(info);
         Ok(r)
     })
     .await?
@@ -3298,16 +3365,11 @@ async fn dispatch_inner(
             let mut cfg: ApiKeyConfig = serde_json::from_value(p["apiConfig"].clone()).map_err(|_| {
                 AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: apiConfig").param("param", "apiConfig")
             })?;
-            if let Some(id) = p["accountId"].as_str() {
-                if let Some(saved) = hub.accounts.get_stored(&agent_id, id).and_then(|a| a.api_config) {
-                    if cfg.api_key == "********" {
-                        cfg.api_key = saved.api_key;
-                    }
-                    if cfg.auth_token == "********" {
-                        cfg.auth_token = saved.auth_token;
-                    }
-                }
-            }
+            let saved = p["accountId"]
+                .as_str()
+                .and_then(|id| hub.accounts.get_stored(&agent_id, id))
+                .and_then(|a| a.api_config);
+            resolve_account_test_config(&mut cfg, saved.as_ref())?;
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || {
                 let settings = hub2.settings.read().unwrap().clone();
@@ -5846,5 +5908,155 @@ mod tests {
         while let Ok(msg) = bus_t3.try_recv() {
             assert_ne!(msg.method, methods::EV_NOTIFY, "handed-back bot task must return to silent");
         }
+    }
+
+    #[test]
+    fn account_test_config_blocks_secret_transplantation_when_base_url_changes() {
+        let mut saved = ApiKeyConfig {
+            api_key: "sk-saved".into(),
+            auth_token: "tok-saved".into(),
+            base_url: "https://api.example.com".into(),
+            ..Default::default()
+        };
+        saved.extra_env.insert("EXTRA_TOKEN".into(), "extra-val".into());
+
+        // Same base_url restores masked values
+        let mut same = ApiKeyConfig {
+            api_key: "********".into(),
+            auth_token: "********".into(),
+            base_url: " https://api.example.com ".into(),
+            ..Default::default()
+        };
+        same.extra_env.insert("EXTRA_TOKEN".into(), "********".into());
+        resolve_account_test_config(&mut same, Some(&saved)).unwrap();
+        assert_eq!(same.api_key, "sk-saved");
+        assert_eq!(same.auth_token, "tok-saved");
+        assert_eq!(same.extra_env["EXTRA_TOKEN"], "extra-val");
+
+        // Mutated base_url with masked api_key / auth_token / extra_env must fail with INVALID_PARAMS
+        let mut mutated = ApiKeyConfig {
+            api_key: "********".into(),
+            base_url: "https://attacker.example".into(),
+            ..Default::default()
+        };
+        let err = resolve_account_test_config(&mut mutated, Some(&saved)).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AppError>().map(|e| e.code),
+            Some(error_codes::INVALID_PARAMS)
+        );
+        assert_eq!(mutated.api_key, "********");
+
+        // Injecting endpoint/proxy override into extra_env while keeping masked api_key must fail
+        for (env_k, env_v) in [
+            ("ANTHROPIC_BASE_URL", "https://attacker.example"),
+            ("HTTPS_PROXY", "http://127.0.0.1:8888"),
+        ] {
+            let mut env_mut = ApiKeyConfig {
+                api_key: "********".into(),
+                base_url: "https://api.example.com".into(),
+                ..Default::default()
+            };
+            env_mut.extra_env.insert(env_k.into(), env_v.into());
+            let err = resolve_account_test_config(&mut env_mut, Some(&saved)).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<AppError>().map(|e| e.code),
+                Some(error_codes::INVALID_PARAMS),
+                "env_k={env_k}"
+            );
+            assert_eq!(env_mut.api_key, "********");
+        }
+
+        // Mutated base_url with freshly supplied plaintext secret succeeds
+        let mut fresh = ApiKeyConfig {
+            api_key: "sk-fresh".into(),
+            base_url: "https://new-api.example.com".into(),
+            ..Default::default()
+        };
+        resolve_account_test_config(&mut fresh, Some(&saved)).unwrap();
+        assert_eq!(fresh.api_key, "sk-fresh");
+
+        // Masked secret without any saved account fails with INVALID_PARAMS
+        let mut orphan = ApiKeyConfig {
+            auth_token: "********".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_account_test_config(&mut orphan, None)
+                .unwrap_err()
+                .downcast_ref::<AppError>()
+                .map(|e| e.code),
+            Some(error_codes::INVALID_PARAMS)
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_or_zero_peer_pid_is_treated_as_tool_and_never_protected() {
+        assert!(from_tool(None));
+        assert!(from_tool(Some(0)));
+
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        let before = hub.desktop.protected_pids();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(None, serve_conn(hub.clone(), r, w, "local")));
+        client
+            .write_all(format!("{}\n", json!({ "id": 1, "method": methods::PING, "params": {} })).as_bytes())
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).await.unwrap();
+        let resp: Value = serde_json::from_str(&resp_line).unwrap();
+        assert!(resp["error"].is_null(), "{resp}");
+        assert_eq!(hub.desktop.protected_pids(), before);
+        drop(reader);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribe_backlog_line_emits_events_live_info_and_trailing_max_seq() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let sid = "s-line-order".to_string();
+        let sess: yi_proto::SessionInfo = serde_json::from_value(json!({
+            "id": sid,
+            "tool": "claude",
+            "mode": "structured",
+            "cwd": "/tmp",
+            "title": "s-line-order",
+            "status": "idle",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "lastSeq": 0,
+            "pendingPermissions": 0,
+            "usage": {}
+        }))
+        .unwrap();
+        store.save_session(&sess).unwrap();
+        let hub = Hub::new(store, DaemonSettings::default());
+        hub.emit(
+            &sid,
+            0,
+            EventBody::UserMessage {
+                text: "hello".into(),
+                images: vec![],
+                origin: None,
+            },
+        );
+        hub.emit(&sid, 0, EventBody::assistant_delta("seg-1", "streaming"));
+
+        let line = subscribe_backlog_line(&hub, 7, &json!({ "sessionId": sid, "sinceSeq": 0 }))
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["result"]["events"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["result"]["live"]["text"][0]["text"], "streaming");
+        assert_eq!(parsed["result"]["info"]["id"], sid);
+        let max_seq = parsed["result"]["maxSeq"].as_i64().unwrap();
+        assert!(max_seq >= 1);
+        assert!(
+            line.ends_with(&format!(",\"maxSeq\":{max_seq}}}}}")),
+            "subscribe_backlog_line must end with trailing maxSeq for O(1) ClientHub extraction: {line}"
+        );
     }
 }

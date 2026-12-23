@@ -5,9 +5,9 @@
 
 use super::helpers::{
     attr, default_name, is_session_not_found, local_day, local_midnight, merge_redacted_config, now_ms,
-    redact_connector_config, short_id, stats, truncate,
+    redact_connector_config, short_id, stats, truncate, REDACTED_SECRET,
 };
-use super::{Engine, TurnTrust, GATEWAY_KV_NS};
+use super::{Engine, SendPhase, TurnTrust, GATEWAY_KV_NS};
 use crate::builtin;
 use crate::config::{BotConfig, SessionSpec, TaskDefaults};
 use crate::store::{
@@ -226,6 +226,7 @@ impl Engine {
                     rt.status = None;
                     rt.compacting = false;
                     rt.sending = false;
+                    rt.send_phase = SendPhase::Idle;
                     rt.turn_trust = TurnTrust::Owner;
                     rt.turn_events.clear();
                     rt.turn_runs.clear();
@@ -2340,6 +2341,9 @@ impl Engine {
         let id = req_str(&a, "id")?;
         let mut row = self.store.external_connector(id)?;
         let prev_mode = row.mode.clone();
+        let prev_command = row.command.clone();
+        let prev_cwd = row.cwd.clone();
+        let prev_manifest_dir = row.manifest_dir.clone();
         let auth_sid = opt_str(&a, "authSessionId").map(str::to_string);
         let claim_owner_from_auth = a["claimOwnerFromAuth"].as_bool().unwrap_or(true);
 
@@ -2368,32 +2372,73 @@ impl Engine {
         if let Some(c) = a["cwd"].as_str() {
             row.cwd = c.trim().to_string();
         }
+        if let Some(md) = a["manifestDir"].as_str() {
+            row.manifest_dir = md.trim().to_string();
+        }
+        let target_changed = row.command != prev_command
+            || row.cwd != prev_cwd
+            || row.mode != prev_mode
+            || row.manifest_dir != prev_manifest_dir;
+        // Prevent secret transplantation: refuse to preserve masked `"********"` secrets (or carry over
+        // existing secrets implicitly) when execution target (`command`, `cwd`, `mode`, or `manifestDir`) changes.
         // Merge strictly in order: existing.config <- redacted form config <- authSession.configPatch
         // so `********` placeholders in the form never clobber freshly authorized credentials.
         if let Some(cfg) = a.get("config").filter(|v| v.is_object()) {
+            if target_changed && config_contains_redacted_secret(cfg) {
+                let reason =
+                    "Connector command, cwd, mode, or manifestDir changed; please re-enter masked secret values";
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "connector.invalidInstance",
+                    reason,
+                )
+                .param("cause", reason)
+                .into());
+            }
             row.config = merge_redacted_config(&row.config, cfg);
+        } else if target_changed {
+            let manifests = ycp::discover_local_manifests(&self.backend.data_dir(), None);
+            let schema = manifests
+                .iter()
+                .find(|m| {
+                    (!prev_manifest_dir.is_empty() && m.dir.eq_ignore_ascii_case(&prev_manifest_dir))
+                        || m.id == row.id
+                })
+                .map(|m| &m.config_schema);
+            if redact_connector_config(&row.config, schema) != row.config {
+                let reason =
+                    "Connector command, cwd, mode, or manifestDir changed; please re-enter masked secret values";
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "connector.invalidInstance",
+                    reason,
+                )
+                .param("cause", reason)
+                .into());
+            }
         }
         if let Some(ref payload) = auth_payload {
             row.config = super::auth::merge_config_patch(row.config, &payload.config_patch);
         }
-        if let Some(md) = a["manifestDir"].as_str() {
-            row.manifest_dir = md.trim().to_string();
-        }
-        // When switching standalone -> managed (or if managed token is missing), ensure a managed token exists.
+        // When switching standalone -> managed (or if managed token is missing), always rotate token
+        // and kick any live standalone WS session so prior credentials cannot persist across modes.
         // When switching managed -> standalone, rotate a fresh token so the caller can immediately display it.
         // Stop managed child and persist DB BEFORE clearing `_managed_tokens` or kicking WS so a DB failure never leaves dirty state.
         let mut revealed_token: Option<String> = None;
         let mut pending_managed_tok: Option<Option<String>> = None;
         let mut kick_reason: Option<&'static str> = None;
         if row.mode == "managed" {
-            if self.store.kv_get("_managed_tokens", &row.id).ok().flatten().is_none() {
+            let switched_to_managed = prev_mode != "managed";
+            if switched_to_managed
+                || self.store.kv_get("_managed_tokens", &row.id).ok().flatten().is_none()
+            {
                 let (raw_token, token_hash, token_prefix) = ycp::generate_token(&row.id);
                 row.token_hash = token_hash;
                 row.token_prefix = token_prefix;
                 pending_managed_tok = Some(Some(raw_token));
-                if prev_mode != "managed" {
-                    kick_reason = Some("Connector switched to managed mode");
-                }
+            }
+            if switched_to_managed {
+                kick_reason = Some("Connector switched to managed mode");
             }
         } else if prev_mode == "managed" {
             let (raw_token, token_hash, token_prefix) = ycp::generate_token(&row.id);
@@ -2450,6 +2495,15 @@ impl Engine {
             out["gateway"] = json!(self.ycp.status());
         }
         Ok(out)
+    }
+}
+
+fn config_contains_redacted_secret(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s == REDACTED_SECRET,
+        Value::Array(arr) => arr.iter().any(config_contains_redacted_secret),
+        Value::Object(map) => map.values().any(config_contains_redacted_secret),
+        _ => false,
     }
 }
 

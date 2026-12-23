@@ -214,11 +214,16 @@ fn is_subagent_bind_tool_call(input: &Value) -> bool {
 }
 
 /// True for structured `System` notices reporting a transient mid-turn stream retry that abandons in-flight deltas.
-fn is_retry_system_notice(detail: Option<&ErrorDetail>) -> bool {
-    matches!(
-        detail.map(|d| d.key.as_str()),
-        Some("session.retrying" | "session.retryingGeneric")
-    )
+pub(super) fn is_retry_system_notice(detail: Option<&ErrorDetail>) -> bool {
+    let Some(key) = detail.map(|d| d.key.as_str()) else {
+        return false;
+    };
+    matches!(key, "session.retrying" | "session.retryingGeneric")
+        || key.ends_with(".apiRetry")
+        || key.ends_with(".apiRetryStatus")
+        || key.ends_with(".apiRetryWait")
+        || key.ends_with(".apiRetryStatusWait")
+        || key.ends_with(".safeguardRetry")
 }
 
 /// Atomic commit metadata returned by `Hub::emit_user_message` for `AfterCommit` rollback.
@@ -2104,8 +2109,9 @@ impl Hub {
                 detail,
             },
         );
-        // A failure still allows sending another message to trigger a restart, so after Error everything falls back to Exited semantics, handled by send
-        rt.proc.lock().unwrap().cmd = None;
+        // A failure still allows sending another message to trigger a restart, so after Error everything falls back to Exited semantics, handled by send.
+        // Fence clearing `cmd` on `proc.generation == gen` so an exiting old generation can never clobber a newly launched replacement process.
+        rt.proc.lock().unwrap().clear_cmd_for_generation(gen);
     }
 }
 

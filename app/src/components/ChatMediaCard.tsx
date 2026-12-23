@@ -289,12 +289,40 @@ export function ChatMediaCard({
         }
       }
     }
-    const a = document.createElement('a');
-    a.href = targetUrl;
-    a.download = label;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    const triggerDownload = (href: string, revokeAfter = false) => {
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = label;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      if (revokeAfter) window.setTimeout(() => URL.revokeObjectURL(href), 30_000);
+    };
+    if (/^(blob|data):/i.test(targetUrl)) {
+      triggerDownload(targetUrl);
+      return;
+    }
+    try {
+      const resp = await fetch(targetUrl);
+      if (resp.ok) {
+        const blob = await resp.blob();
+        triggerDownload(URL.createObjectURL(blob), true);
+        return;
+      }
+    } catch {
+      // Fall through to daemon fs.read fallback below
+    }
+    if (sourceKind === 'file' && ctx) {
+      try {
+        const r = await rpc<{ base64: string }>(ctx.hostId, 'fs.read', { path: absPath, raw: true });
+        triggerDownload(`data:application/octet-stream;base64,${r.base64}`);
+        return;
+      } catch (e) {
+        toast(trErr(e), 'error');
+        return;
+      }
+    }
+    toast(t('mediaUnavailable', { name: label }), 'error');
   };
 
   const copyRef = async () => {

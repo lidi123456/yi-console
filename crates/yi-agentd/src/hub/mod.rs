@@ -337,6 +337,17 @@ impl ProcessRt {
         tx
     }
 
+    /// Clear `cmd` only when `gen` still owns the process slot so a late exiting generation
+    /// never clobbers a newly launched replacement process.
+    pub(super) fn clear_cmd_for_generation(&mut self, gen: u64) -> bool {
+        if self.generation == gen {
+            self.cmd = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Take any command channel and unconditionally bump `generation` so in-flight events/timers are retired.
     fn invalidate(&mut self) -> Option<mpsc::UnboundedSender<AdapterCmd>> {
         let tx = self.cmd.take();
@@ -1121,20 +1132,31 @@ impl Hub {
                 info.effort.clone(),
                 &cached_list,
             );
+            let mut needs_save = false;
             if info.effort != clean_effort {
                 info.effort = clean_effort;
-                let _ = self.store.save_session(&info);
+                needs_save = true;
             }
             let queue = queues
                 .remove(&info.id)
                 .filter(|_| info.tool.has_process() && info.mode == SessionMode::Structured)
                 .unwrap_or_default();
             info.queued = queue.iter().map(Queued::view).collect();
+            // Preserve sequence monotonicity across crashes mid-/clear or mid-rewind so sequence
+            // numbers are never reused downward.
+            let next_last_seq = info.last_seq.max(self.store.max_seq(&info.id).unwrap_or(0));
+            if next_last_seq != info.last_seq {
+                info.last_seq = next_last_seq;
+                needs_save = true;
+            }
             // A chat turn still running when the daemon stopped was cut off with its process. Terminal sessions in tmux
-            // keep running, so only chat mode counts
+            // keep running, so only chat mode counts. A session in Starting only had an active turn if `turn.ended_at`
+            // is still `None` (persisting `Status::Starting` alone bumps `last_seq` to 1 with no open turn).
+            let has_open_turn = info.turn.as_ref().is_some_and(|t| t.ended_at.is_none());
             let cut = info.tool.has_process()
                 && info.mode == SessionMode::Structured
-                && matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting);
+                && (matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                    || (info.status == SessionStatus::Starting && has_open_turn));
             if cut {
                 info.restart_interrupted = true;
                 interrupted.push(info.id.clone());
@@ -1149,32 +1171,46 @@ impl Hub {
                 info.computer_use = false;
                 info.browser_use = false;
                 info.browser_profile_id = None;
-                let _ = self.store.save_session(&info);
+                needs_save = true;
             }
-            info.last_seq = self.store.max_seq(&info.id).unwrap_or(info.last_seq);
             if !info.tool.has_process() {
                 // Files sessions have no process: always idle
                 if info.status != SessionStatus::Idle {
                     info.status = SessionStatus::Idle;
-                    let _ = self.store.save_session(&info);
+                    needs_save = true;
                 }
             } else if info.status != SessionStatus::Exited || cut {
                 info.status = SessionStatus::Exited;
                 info.pending_permissions = 0;
-                let _ = self.store.save_session(&info);
+                needs_save = true;
             }
             // The process that asked or was busy is gone, and its background tasks with it (they were saved with the
-            // info; a resumed tool only sends task_notification for them, not another background_tasks_changed)
-            info.pending = None;
-            info.background_tasks.clear();
+            // info; a resumed tool only sends task_notification for them, not another background_tasks_changed).
+            // Clear transient runtime fields and finalize open turns BEFORE persisting to SQLite so a subsequent
+            // restart never reloads stale approvals, background tasks, or unclosed turns.
+            if info.pending.take().is_some() {
+                needs_save = true;
+            }
+            if !info.background_tasks.is_empty() {
+                info.background_tasks.clear();
+                needs_save = true;
+            }
             if let Ok(Some(repaired)) = self.store.repaired_updated_at(&info.id, info.created_at, info.updated_at) {
                 info.updated_at = repaired;
-                let _ = self.store.save_session(&info);
+                needs_save = true;
             }
             let stopped = info.updated_at;
             if let Some(t) = &mut info.turn {
-                t.activity = None;
-                t.ended_at.get_or_insert(stopped);
+                if t.activity.take().is_some() {
+                    needs_save = true;
+                }
+                if t.ended_at.is_none() {
+                    t.ended_at = Some(stopped);
+                    needs_save = true;
+                }
+            }
+            if needs_save {
+                let _ = self.store.save_session(&info);
             }
             let rt = new_rt(info);
             *rt.queue.lock().unwrap() = queue;
@@ -1501,25 +1537,44 @@ impl Hub {
             // Fall through to enable when not yet enabled
         }
         if action == "enable" || action == "setProfile" {
-            if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission {
-                return Err(AppError::busy("browser.stopReplyFirst", "Stop the current reply before enabling AI Browser").into());
-            }
-            let target_prof = self.resolve_ai_browser_profile(p["profileId"].as_str())?;
-            self.browsers.configure_with_profile(
-                sid,
-                target_prof.as_ref().map(|x| x.id.as_str()),
-                &settings,
-            )?;
-            let active_pid = target_prof.map(|x| x.id);
-            self.persist_info(&rt, |info| {
-                info.browser_use = self.browsers.enabled(sid);
-                info.browser_profile_id = if info.browser_use { active_pid.clone() } else { None };
-                true
-            })?;
-            if let Err(error) = self.relaunch(&rt) {
-                self.revoke_browser(sid);
-                return Err(error);
-            }
+            let hub_bg = self.clone();
+            let rt_bg = rt.clone();
+            let sid_bg = sid.to_string();
+            let profile_id = p["profileId"].as_str().map(str::to_string);
+            let settings_bg = settings.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let _delivery = rt_bg.delivery_lock.lock().unwrap();
+                if let Some(err) = rt_bg.busy_transition_error() {
+                    return Err(err.into());
+                }
+                let live_busy = {
+                    let i = rt_bg.info.lock().unwrap();
+                    matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                        || (i.status == SessionStatus::Starting
+                            && i.turn.as_ref().is_some_and(|t| t.ended_at.is_none()))
+                };
+                if live_busy {
+                    return Err(AppError::busy("browser.stopReplyFirst", "Stop the current reply before enabling AI Browser").into());
+                }
+                let target_prof = hub_bg.resolve_ai_browser_profile(profile_id.as_deref())?;
+                hub_bg.browsers.configure_with_profile(
+                    &sid_bg,
+                    target_prof.as_ref().map(|x| x.id.as_str()),
+                    &settings_bg,
+                )?;
+                let active_pid = target_prof.map(|x| x.id);
+                hub_bg.persist_info(&rt_bg, |info| {
+                    info.browser_use = hub_bg.browsers.enabled(&sid_bg);
+                    info.browser_profile_id = if info.browser_use { active_pid.clone() } else { None };
+                    true
+                })?;
+                if let Err(error) = hub_bg.relaunch(&rt_bg) {
+                    hub_bg.revoke_browser(&sid_bg);
+                    return Err(error);
+                }
+                Ok(())
+            })
+            .await??;
             if let Some(url) = p["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 self.browsers.navigate(sid, "open", &json!({ "url": url }), &settings).await?;
             }
@@ -1556,31 +1611,59 @@ impl Hub {
             return Ok(self.desktop.status_checked(Some(sid)).await);
         }
         if action == "enable" {
-            if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission {
-                return Err(AppError::busy("computerUse.stopReplyFirst", "Stop the current reply before enabling Computer Use").into());
+            let hub_bg = self.clone();
+            let rt_bg = rt.clone();
+            let sid_bg = sid.to_string();
+            let relaunch_err = tokio::task::spawn_blocking(move || -> Result<Option<anyhow::Error>> {
+                let _delivery = rt_bg.delivery_lock.lock().unwrap();
+                if let Some(err) = rt_bg.busy_transition_error() {
+                    return Err(err.into());
+                }
+                let live_busy = {
+                    let i = rt_bg.info.lock().unwrap();
+                    matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                        || (i.status == SessionStatus::Starting
+                            && i.turn.as_ref().is_some_and(|t| t.ended_at.is_none()))
+                };
+                if live_busy {
+                    return Err(AppError::busy("computerUse.stopReplyFirst", "Stop the current reply before enabling Computer Use").into());
+                }
+                // Scope covers the whole desktop so the model picks windows itself
+                hub_bg.desktop.configure(&sid_bg)?;
+                hub_bg.persist_info(&rt_bg, |info| {
+                    info.computer_use = hub_bg.desktop.status(Some(&sid_bg))["enabled"] == true;
+                    true
+                })?;
+                // Attach the new MCP entry while continuing the same CLI session.
+                match hub_bg.relaunch(&rt_bg) {
+                    Ok(()) => Ok(None),
+                    Err(error) => {
+                        hub_bg.revoke_desktop(&sid_bg);
+                        Ok(Some(error))
+                    }
+                }
+            })
+            .await??;
+            if let Some(error) = relaunch_err {
+                self.desktop.close_if_idle().await;
+                return Err(error);
             }
-            // Scope covers the whole desktop so the model picks windows itself
-            self.desktop.configure(sid)?;
-        } else {
-            self.desktop.change(sid, action)?;
-            if matches!(action, "disable" | "stop" | "pause") {
-                self.desktop.cancel_pending_confirms(self, sid);
-            }
-            self.desktop.close_if_idle().await;
-        }
-        self.persist_info(&rt, |info| {
-            info.computer_use = self.desktop.status(Some(sid))["enabled"] == true;
-            true
-        })?;
-        if action == "enable" {
-            // Attach the new MCP entry while continuing the same CLI session.
-            if let Err(error) = self.relaunch(&rt) { self.revoke_desktop(sid); self.desktop.close_if_idle().await; return Err(error); }
             // Pre-warm the native desktop driver & window list cache only after relaunch succeeds
             // so a failed enable never leaves an orphan driver process behind.
             let warm_hub = self.clone();
             tokio::spawn(async move {
                 warm_hub.desktop.warmup().await;
             });
+        } else {
+            self.desktop.change(sid, action)?;
+            if matches!(action, "disable" | "stop" | "pause") {
+                self.desktop.cancel_pending_confirms(self, sid);
+            }
+            self.desktop.close_if_idle().await;
+            self.persist_info(&rt, |info| {
+                info.computer_use = self.desktop.status(Some(sid))["enabled"] == true;
+                true
+            })?;
         }
         // Turning off does not interrupt the reply (the user stops it if they want); the revoked ticket refuses further desktop calls.
         self.desktop_event(sid, EventBody::ComputerUse { action_id: uuid::Uuid::new_v4().to_string(), tool: action.into(), status: "control".into(), message: String::new(), duration_ms: 0, images: vec![] });
@@ -2925,6 +3008,18 @@ impl Hub {
         self.launch_inner(rt, spec, true)
     }
 
+    fn cleanup_deleted_proxies(&self, sid: &str) {
+        self.revoke_desktop(sid);
+        self.desktop.release_proxy(sid);
+        self.browsers.release_proxy(sid);
+        self.memories.remove_session(sid);
+        self.session_mcp.remove_session(sid);
+        self.review_mcp.remove_session(sid);
+        self.console_mcp.remove_session(sid);
+        self.bot_mcp.remove_session(sid);
+        self.clients.forget(sid);
+    }
+
     fn launch_inner(
         self: &Arc<Self>,
         rt: &Arc<SessionRt>,
@@ -2934,17 +3029,26 @@ impl Hub {
         if !spec.tool.has_process() {
             return Err(AppError::unsupported("session.filesNoProcess", "Files sessions have no process").into());
         }
+        let sid = rt.info.lock().unwrap().id.clone();
+        if rt.deleted.load(Ordering::Acquire) {
+            self.cleanup_deleted_proxies(&sid);
+            return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
+        }
         if only_if_stopped {
             if let Some(existing) = self.running_tx(rt) {
                 return Ok(existing);
             }
         }
-        let sid = rt.info.lock().unwrap().id.clone();
         if spec.mode == SessionMode::Structured && spec.tool != ToolKind::Shell {
             self.make_room(&sid);
         }
         let (tx, rx, gen) = {
             let mut proc = rt.proc.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                drop(proc);
+                self.cleanup_deleted_proxies(&sid);
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
+            }
             if only_if_stopped {
                 if let Some(existing) = proc.running_tx() {
                     return Ok(existing);
@@ -3026,9 +3130,14 @@ impl Hub {
         }
         let em = Emitter {
             hub: self.clone(),
-            sid,
+            sid: sid.clone(),
             gen,
         };
+        if rt.deleted.load(Ordering::Acquire) {
+            rt.proc.lock().unwrap().clear_cmd_for_generation(gen);
+            self.cleanup_deleted_proxies(&sid);
+            return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
+        }
         em.status(SessionStatus::Starting, None);
         #[cfg(test)]
         if let Some(held) = self.held_launches.lock().unwrap().as_mut() {
@@ -3676,6 +3785,16 @@ impl Hub {
         };
         if let Some(tx) = old {
             let _ = tx.send(AdapterCmd::Kill);
+            if spec.resume.is_some() {
+                // Wait briefly for the previous process to exit before respawning on the same
+                // native session (`external_id`) so two processes do not race on native session locks.
+                for _ in 0..60 {
+                    if tx.is_closed() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
         }
         self.launch(rt, spec)
     }
@@ -3694,6 +3813,10 @@ impl Hub {
     /// Switch permission mode: recorded on the session (kept on resume), and the tool switches right away if running
     pub fn set_permission_mode(self: &Arc<Self>, id: &str, mode: &str) -> Result<()> {
         let rt = self.get(id)?;
+        let _delivery = rt.delivery_lock.lock().unwrap();
+        if let Some(err) = rt.busy_transition_error() {
+            return Err(err.into());
+        }
         let info = {
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
@@ -3743,6 +3866,8 @@ impl Hub {
             .is_some_and(|a| a.requires_restart_on_perm_change(&launched, mode, &settings));
         if restart {
             let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                || (info.status == SessionStatus::Starting
+                    && info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()))
                 || !info.background_tasks.is_empty()
                 || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed);
             if busy {
@@ -3783,11 +3908,20 @@ impl Hub {
                     EventBody::AssistantText { text, .. } => ("assistant", text.as_str()),
                     _ => return None,
                 };
-                Some(json!({
+                let mut hit = json!({
                     "sessionId": sid, "seq": seq, "ts": ts, "kind": kind,
-                    "title": info.title, "tool": info.tool, "cwd": info.cwd,
+                    "title": info.title, "agent": info.session_kind_str(), "tool": info.tool, "cwd": info.cwd,
                     "snippet": around_tokens(text, &tokens, 45, 75),
-                }))
+                });
+                if let Some(obj) = hit.as_object_mut() {
+                    if let Some(ref acp_id) = info.acp_agent_id {
+                        obj.insert("acpAgentId".into(), json!(acp_id));
+                    }
+                    if let Some(ref acp_name) = info.acp_agent_name {
+                        obj.insert("acpAgentName".into(), json!(acp_name));
+                    }
+                }
+                Some(hit)
             })
             .collect();
         Ok(json!(out))
@@ -3853,12 +3987,21 @@ impl Hub {
                     EventBody::AssistantText { text, .. } => ("assistant", text.as_str()),
                     _ => return None,
                 };
-                Some(json!({
+                let mut hit = json!({
                     "sessionId": sid, "seq": seq, "ts": ts, "kind": kind,
-                    "title": info.title, "tool": info.tool, "cwd": info.cwd,
+                    "title": info.title, "agent": info.session_kind_str(), "tool": info.tool, "cwd": info.cwd,
                     "parentId": info.parent_id, "sideChat": info.side_chat,
                     "snippet": around(text, q, 60),
-                }))
+                });
+                if let Some(obj) = hit.as_object_mut() {
+                    if let Some(ref acp_id) = info.acp_agent_id {
+                        obj.insert("acpAgentId".into(), json!(acp_id));
+                    }
+                    if let Some(ref acp_name) = info.acp_agent_name {
+                        obj.insert("acpAgentName".into(), json!(acp_name));
+                    }
+                }
+                Some(hit)
             })
             .collect();
         Ok(out)
@@ -4653,6 +4796,11 @@ impl Hub {
         let rt = self.get(id)?;
         rt.deleted.store(true, Ordering::Release);
         rt.turn.lock().unwrap().resume_token += 1;
+        // Retire `rt.proc` immediately after setting `deleted` so any concurrent `launch_inner`
+        // either sees `deleted == true` under `rt.proc` or has its newly installed channel retired and killed.
+        if let Some(tx) = rt.proc.lock().unwrap().retire_cmd() {
+            let _ = tx.send(AdapterCmd::Kill);
+        }
         self.revoke_desktop(id);
         self.memories.remove_session(id);
         self.session_mcp.remove_session(id);

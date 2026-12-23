@@ -954,6 +954,7 @@ export function NoteAiSidePane({
       <div className="nai-body">
         {activeRef && activeInfo ? (
           <ChatView
+            key={skey(activeRef.hostId, activeRef.sessionId)}
             events={data.events}
             live={data.live}
             liveMeta={data.liveMeta}

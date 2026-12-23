@@ -45,7 +45,7 @@ async function initTauri() {
 let ws: WebSocket | null = null;
 let wsReady: Promise<void> | null = null;
 let nextId = 1;
-const pending = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>();
+const pending = new Map<number, { res: (v: any) => void; rej: (e: Error) => void; sock: WebSocket }>();
 let webStatus: 'connecting' | 'open' | 'closed' = 'connecting';
 
 function webToken(): string {
@@ -67,31 +67,54 @@ function webToken(): string {
 }
 
 function connectWeb(): Promise<void> {
-  if (wsReady && ws && ws.readyState <= 1) return wsReady;
+  if (wsReady && ws && ws.readyState <= WebSocket.OPEN) return wsReady;
   wsReady = new Promise((resolve, reject) => {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const sock = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(webToken())}`);
     ws = sock;
     webStatus = 'connecting';
     sock.onopen = () => {
+      if (ws !== sock) {
+        reject(new Error(t('connectionClosed')));
+        try {
+          sock.close();
+        } catch {
+          // ignore close errors on superseded socket
+        }
+        return;
+      }
       webStatus = 'open';
       dispatch({ type: 'transport', status: 'open' });
       resolve();
     };
-    sock.onerror = () => reject(new Error(t('cannotConnectToYiConsole')));
+    sock.onerror = () => {
+      if (ws !== sock) return;
+      reject(new Error(t('cannotConnectToYiConsole')));
+    };
     sock.onclose = () => {
+      const err = new Error(t('connectionClosed'));
+      const dropped: { res: (v: any) => void; rej: (e: Error) => void; sock: WebSocket }[] = [];
+      for (const [id, p] of pending) {
+        if (p.sock === sock) {
+          pending.delete(id);
+          dropped.push(p);
+        }
+      }
+      for (const p of dropped) p.rej(err);
+      reject(err);
+      if (ws !== sock) return;
       webStatus = 'closed';
-      for (const [, p] of pending) p.rej(new Error(t('connectionClosed')));
-      pending.clear();
+      wsReady = null;
       dispatch({ type: 'transport', status: 'closed' });
       // Reconnect automatically when the page server restarts
       setTimeout(() => connectWeb().catch(() => {}), 2000);
     };
     sock.onmessage = (m) => {
+      if (ws !== sock) return;
       const d = JSON.parse(m.data);
       if (d.event) return dispatch(d.event);
       const p = pending.get(d.id);
-      if (!p) return;
+      if (!p || p.sock !== sock) return;
       pending.delete(d.id);
       if (d.error)
         p.rej(
@@ -124,9 +147,19 @@ export async function hubCall<T = any>(cmd: string, args: Record<string, unknown
   }
   await connectWeb();
   return new Promise<T>((res, rej) => {
+    const sock = ws;
+    if (!sock || sock.readyState !== WebSocket.OPEN) {
+      rej(new Error(t('connectionClosed')));
+      return;
+    }
     const id = nextId++;
-    pending.set(id, { res, rej });
-    ws!.send(JSON.stringify({ id, cmd, args }));
+    pending.set(id, { res, rej, sock });
+    try {
+      sock.send(JSON.stringify({ id, cmd, args }));
+    } catch (e) {
+      pending.delete(id);
+      rej(e instanceof Error ? e : new Error(String(e)));
+    }
   });
 }
 

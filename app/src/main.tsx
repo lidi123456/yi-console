@@ -19,14 +19,21 @@ import { startUpdateChecks } from './update';
 
 const t = getT('main');
 
+// Only app-generated blob:/data: download links may bypass guardLink; never allow http(s): or relative links with `download` to navigate the main WebView.
+function isAllowedDownloadHref(rawHref: string, resolvedHref: string): boolean {
+  return /^(blob|data):/i.test(rawHref.trim()) && /^(blob|data):/i.test(resolvedHref.trim());
+}
+
 // Links in the page (AI replies, Markdown preview, etc.) never navigate inside the app window: external URLs open in the system browser,
 // anything else (relative paths, file:, etc.) is blocked, otherwise the whole app would be replaced by that page.
-// Clicks components already handled (preventDefault, e.g. relative links in the Markdown preview) are left alone; links with download are downloads
+// Clicks components already handled (preventDefault, e.g. relative links in the Markdown preview) are left alone;
+// only blob:/data: download links are exempted from preventDefault.
 function guardLink(e: MouseEvent) {
   if (e.defaultPrevented || (e.type === 'auxclick' && e.button !== 1)) return;
   const a = (e.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
-  if (!a || a.hasAttribute('download')) return;
+  if (!a) return;
   const href = a.getAttribute('href') ?? '';
+  if (e.type === 'click' && a.hasAttribute('download') && isAllowedDownloadHref(href, a.href)) return;
   if (href.startsWith('#')) return;
   e.preventDefault();
   // Test the href as written: a.href is resolved against the page, so /path/file.md would become http://tauri.localhost/path/file.md

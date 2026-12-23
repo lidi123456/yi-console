@@ -2160,6 +2160,42 @@ impl Store {
         Ok(n)
     }
 
+    /// Atomically truncate events from `from_seq` (inclusive) onward and persist the updated
+    /// `SessionInfo` inside a single SQLite transaction (used by `session.rewind`).
+    pub fn truncate_events_and_save_session(
+        &self,
+        id: &str,
+        from_seq: i64,
+        info: &SessionInfo,
+    ) -> Result<usize> {
+        let info_json = serde_json::to_string(info)?;
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM events WHERE session_id = ?1 AND seq >= ?2",
+            params![id, from_seq],
+        )?;
+        tx.execute(
+            "DELETE FROM user_message_search WHERE session_id = ?1 AND seq >= ?2",
+            params![id, from_seq],
+        )?;
+        tx.execute(
+            "INSERT INTO sessions(id, info) VALUES(?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET info = excluded.info",
+            params![info.id, info_json],
+        )?;
+        if let Some(wt) = info.worktree.as_ref().filter(|w| !w.repo_root.is_empty()) {
+            if !info.cwd.is_empty() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO worktree_history(worktree_cwd, repo_root) VALUES(?1, ?2)",
+                    params![info.cwd, wt.repo_root],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// Read persisted events in ascending `seq` order up to an optional `up_to_seq` (inclusive).
     pub fn events_up_to(&self, session_id: &str, up_to_seq: Option<i64>, limit: usize) -> Result<Vec<Event>> {
         let raw_rows: Vec<(i64, i64, String)> = self.with_read_conn(|c| {

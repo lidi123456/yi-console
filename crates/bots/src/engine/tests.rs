@@ -111,6 +111,7 @@ struct MockBackend {
     legacy_set_system_prompt: Mutex<bool>,
     fail_set_bot: Mutex<bool>,
     fail_session_send: Mutex<Option<String>>,
+    session_send_handler: Mutex<Option<Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>>>,
     git_changes_handler: Mutex<Option<Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>>>,
     git_branches_handler: Mutex<Option<Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>>>,
     git_worktree_remove_handler: Mutex<Option<Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>>>,
@@ -133,6 +134,7 @@ impl MockBackend {
             legacy_set_system_prompt: Mutex::new(false),
             fail_set_bot: Mutex::new(false),
             fail_session_send: Mutex::new(None),
+            session_send_handler: Mutex::new(None),
             git_changes_handler: Mutex::new(None),
             git_branches_handler: Mutex::new(None),
             git_worktree_remove_handler: Mutex::new(None),
@@ -234,7 +236,10 @@ impl DaemonBackend for MockBackend {
                 }
             }
             "session.send" => {
-                if let Some(msg) = self.fail_session_send.lock().unwrap().clone() {
+                let handler = self.session_send_handler.lock().unwrap().clone();
+                if let Some(h) = handler {
+                    h(&params)
+                } else if let Some(msg) = self.fail_session_send.lock().unwrap().clone() {
                     Err(anyhow::anyhow!(msg))
                 } else {
                     Ok(json!({ "ok": true }))
@@ -13303,4 +13308,1003 @@ async fn mcp_guide_multilevel_domains_batch_schema_guards_and_tools_cache() {
     engine.shutdown();
     mcp_handle.abort();
     raw_handle.abort();
+}
+
+#[tokio::test]
+async fn fs03_fast_turn_completion_during_session_send_does_not_wedge_bot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (engine, backend) = make_engine();
+    let (bot, sid) = create_bot(&engine, "Fast Turn Bot", json!({})).await;
+
+    // Seed an event and a queued routine run associated with the first turn.
+    let ev1 = EventRow {
+        id: "ev_fast_1".into(),
+        connector_id: "ext_fast".into(),
+        bot_id: bot.id.clone(),
+        event_key: "k_fast_1".into(),
+        event_type: "message".into(),
+        text: "quick ping".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev1, None, now_ms()).unwrap();
+    engine
+        .store
+        .save_run(&crate::store::RoutineRun {
+            id: "run_fast_1".into(),
+            bot_id: bot.id.clone(),
+            routine_id: "rt_fast_1".into(),
+            name: "Fast Routine".into(),
+            state: "queued".into(),
+            started_at: now_ms(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Hook `session.send` so on the first call, EV_SESSION_UPDATED(running) + EV_SESSION_UPDATED(idle)
+    // arrive BEFORE `session.send` resolves Ok.
+    let send_count = Arc::new(AtomicUsize::new(0));
+    let send_count_hook = send_count.clone();
+    let eng_weak = Arc::downgrade(&engine);
+    let bid_hook = bot.id.clone();
+    let sid_hook = sid.clone();
+    *backend.session_send_handler.lock().unwrap() = Some(Arc::new(move |_params| {
+        let n = send_count_hook.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            if let Some(e) = eng_weak.upgrade() {
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook, "status": "running", "bot": { "botId": bid_hook, "role": "bot" } }),
+                );
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook, "status": "idle", "bot": { "botId": bid_hook, "role": "bot" } }),
+                );
+            }
+        }
+        Ok(json!({ "ok": true }))
+    }));
+
+    engine
+        .bots
+        .lock()
+        .unwrap()
+        .entry(bot.id.clone())
+        .or_default()
+        .inbox
+        .push(Inbox {
+            text: "first fast message".into(),
+            events: vec!["ev_fast_1".into()],
+            wake: true,
+            owner: false,
+            trust: TurnTrust::External,
+            workspaces: vec![],
+            reviewing: vec![],
+            run: Some("run_fast_1".into()),
+            rule_policy: None,
+            allowed_task_modes: vec![],
+            look_around: false,
+            db_id: None,
+        });
+    engine.deliver(&bot.id).await;
+
+    {
+        let bots = engine.bots.lock().unwrap();
+        let rt = bots.get(&bot.id).unwrap();
+        assert_eq!(rt.status.as_deref(), Some("idle"), "fast turn must not be overwritten back to running");
+        assert!(!rt.sending);
+        assert_eq!(rt.send_phase, SendPhase::Idle);
+        assert!(rt.turn_events.is_empty());
+        assert!(rt.turn_runs.is_empty());
+        assert_eq!(rt.turn_trust, TurnTrust::Owner);
+    }
+    assert_eq!(
+        engine.store.event("ev_fast_1").unwrap().disposition,
+        EventDisposition::Delivered
+    );
+    assert_eq!(engine.store.run("run_fast_1").unwrap().state, "done");
+
+    // A follow-up inbox item must be immediately deliverable without wedging.
+    engine
+        .bots
+        .lock()
+        .unwrap()
+        .entry(bot.id.clone())
+        .or_default()
+        .inbox
+        .push(Inbox::note("second message".into(), true, TurnTrust::Owner));
+    engine.deliver(&bot.id).await;
+    assert_eq!(backend.calls("session.send").len(), 2);
+
+    // Also verify fast-turn error ending during `session.send`: status becomes `error`,
+    // turn context clears, and events stay Queued (not falsely marked Delivered).
+    let ev_err = EventRow {
+        id: "ev_fast_err".into(),
+        connector_id: "ext_fast".into(),
+        bot_id: bot.id.clone(),
+        event_key: "k_fast_err".into(),
+        event_type: "message".into(),
+        text: "err ping".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev_err, None, now_ms()).unwrap();
+    engine.bots.lock().unwrap().entry(bot.id.clone()).or_default().status = Some("idle".into());
+    let eng_weak2 = Arc::downgrade(&engine);
+    let bid_hook2 = bot.id.clone();
+    let sid_hook2 = sid.clone();
+    let err_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    *backend.session_send_handler.lock().unwrap() = Some(Arc::new(move |_params| {
+        if err_once.swap(false, Ordering::SeqCst) {
+            if let Some(e) = eng_weak2.upgrade() {
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook2, "status": "running", "bot": { "botId": bid_hook2, "role": "bot" } }),
+                );
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook2, "status": "error", "bot": { "botId": bid_hook2, "role": "bot" } }),
+                );
+            }
+        }
+        Ok(json!({ "ok": true }))
+    }));
+
+    engine
+        .bots
+        .lock()
+        .unwrap()
+        .entry(bot.id.clone())
+        .or_default()
+        .inbox
+        .push(Inbox {
+            text: "fast error turn".into(),
+            events: vec!["ev_fast_err".into()],
+            wake: true,
+            owner: false,
+            trust: TurnTrust::External,
+            workspaces: vec![],
+            reviewing: vec![],
+            run: None,
+            rule_policy: None,
+            allowed_task_modes: vec![],
+            look_around: false,
+            db_id: None,
+        });
+    engine.deliver(&bot.id).await;
+    {
+        let bots = engine.bots.lock().unwrap();
+        let rt = bots.get(&bot.id).unwrap();
+        assert_eq!(rt.status.as_deref(), Some("error"));
+        assert!(rt.turn_events.is_empty());
+    }
+    assert_eq!(
+        engine.store.event("ev_fast_err").unwrap().disposition,
+        EventDisposition::Queued
+    );
+
+    // Sub-case: Stale pre-send `idle` arriving while WaitingStart MUST be ignored (no premature turn-end).
+    let ev_stale = EventRow {
+        id: "ev_stale_idle".into(),
+        connector_id: "ext_fast".into(),
+        bot_id: bot.id.clone(),
+        event_key: "k_stale_idle".into(),
+        event_type: "message".into(),
+        text: "stale idle race".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev_stale, None, now_ms()).unwrap();
+    engine.bots.lock().unwrap().entry(bot.id.clone()).or_default().status = Some("idle".into());
+    let eng_weak3 = Arc::downgrade(&engine);
+    let bid_hook3 = bot.id.clone();
+    let sid_hook3 = sid.clone();
+    let stale_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    *backend.session_send_handler.lock().unwrap() = Some(Arc::new(move |_params| {
+        if stale_once.swap(false, Ordering::SeqCst) {
+            if let Some(e) = eng_weak3.upgrade() {
+                // Only stale pre-send `idle` fires (no `running` yet): must be ignored while WaitingStart.
+                e.observe(
+                    "session.updated",
+                    &json!({
+                        "id": sid_hook3,
+                        "status": "idle",
+                        "contextPercent": 99.0,
+                        "bot": { "botId": bid_hook3, "role": "bot" }
+                    }),
+                );
+            }
+        }
+        Ok(json!({ "ok": true }))
+    }));
+    engine
+        .bots
+        .lock()
+        .unwrap()
+        .entry(bot.id.clone())
+        .or_default()
+        .inbox
+        .push(Inbox {
+            text: "after stale idle".into(),
+            events: vec!["ev_stale_idle".into()],
+            wake: true,
+            owner: false,
+            trust: TurnTrust::External,
+            workspaces: vec![],
+            reviewing: vec![],
+            run: None,
+            rule_policy: None,
+            allowed_task_modes: vec![],
+            look_around: false,
+            db_id: None,
+        });
+    engine.deliver(&bot.id).await;
+    {
+        let bots = engine.bots.lock().unwrap();
+        let rt = bots.get(&bot.id).unwrap();
+        assert_eq!(rt.status.as_deref(), Some("running"), "stale pre-send idle must not end active turn");
+        assert!(!rt.compacting, "stale pre-send idle during rt.sending must not trigger compaction");
+        assert_eq!(rt.turn_events, vec!["ev_stale_idle".to_string()]);
+        assert_eq!(rt.send_phase, SendPhase::Idle);
+    }
+    assert_eq!(
+        engine.store.event("ev_stale_idle").unwrap().disposition,
+        EventDisposition::Queued
+    );
+    assert!(
+        backend.calls("session.compact").is_empty(),
+        "stale pre-send idle during rt.sending must not invoke session.compact"
+    );
+
+    // Sub-case: Fast turn ends (`running` -> `idle`) AND a follow-up turn starts (`running`)
+    // before `session.send` resolves: keep `rt.status = Some("running")`, skip compaction,
+    // and still finalize turn 1's events.
+    let ev_restart = EventRow {
+        id: "ev_fast_restart".into(),
+        connector_id: "ext_fast".into(),
+        bot_id: bot.id.clone(),
+        event_key: "k_fast_restart".into(),
+        event_type: "message".into(),
+        text: "restart race".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev_restart, None, now_ms()).unwrap();
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.status = Some("idle".into());
+        rt.turn_events.clear();
+    }
+    let eng_weak4 = Arc::downgrade(&engine);
+    let bid_hook4 = bot.id.clone();
+    let sid_hook4 = sid.clone();
+    let restart_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    *backend.session_send_handler.lock().unwrap() = Some(Arc::new(move |_params| {
+        if restart_once.swap(false, Ordering::SeqCst) {
+            if let Some(e) = eng_weak4.upgrade() {
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook4, "status": "running", "bot": { "botId": bid_hook4, "role": "bot" } }),
+                );
+                e.observe(
+                    "session.updated",
+                    &json!({
+                        "id": sid_hook4,
+                        "status": "idle",
+                        "contextPercent": 99.0,
+                        "bot": { "botId": bid_hook4, "role": "bot" }
+                    }),
+                );
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook4, "status": "running", "bot": { "botId": bid_hook4, "role": "bot" } }),
+                );
+            }
+        }
+        Ok(json!({ "ok": true }))
+    }));
+    engine
+        .bots
+        .lock()
+        .unwrap()
+        .entry(bot.id.clone())
+        .or_default()
+        .inbox
+        .push(Inbox {
+            text: "turn before immediate restart".into(),
+            events: vec!["ev_fast_restart".into()],
+            wake: true,
+            owner: false,
+            trust: TurnTrust::External,
+            workspaces: vec![],
+            reviewing: vec![],
+            run: None,
+            rule_policy: None,
+            allowed_task_modes: vec![],
+            look_around: false,
+            db_id: None,
+        });
+    engine.deliver(&bot.id).await;
+    {
+        let bots = engine.bots.lock().unwrap();
+        let rt = bots.get(&bot.id).unwrap();
+        assert_eq!(
+            rt.status.as_deref(),
+            Some("running"),
+            "follow-up turn restart during send must preserve running status"
+        );
+        assert!(!rt.compacting, "restarted follow-up turn must not start compaction");
+        assert!(rt.turn_events.is_empty(), "turn 1 events must still be cleaned up");
+        assert_eq!(rt.send_phase, SendPhase::Idle);
+    }
+    assert_eq!(
+        engine.store.event("ev_fast_restart").unwrap().disposition,
+        EventDisposition::Delivered
+    );
+    assert!(backend.calls("session.compact").is_empty());
+
+    // Sub-case: Follow-up turn starts AND also completes (`running -> idle -> running -> idle`)
+    // before `session.send` resolves: `rt.status` MUST settle to `idle` (never wedged as `running`),
+    // and follow-up messages remain deliverable.
+    let ev_double = EventRow {
+        id: "ev_fast_double".into(),
+        connector_id: "ext_fast".into(),
+        bot_id: bot.id.clone(),
+        event_key: "k_fast_double".into(),
+        event_type: "message".into(),
+        text: "double fast turn".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev_double, None, now_ms()).unwrap();
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.status = Some("idle".into());
+        rt.context = Some(10.0);
+        rt.turn_events.clear();
+    }
+    let eng_weak5 = Arc::downgrade(&engine);
+    let bid_hook5 = bot.id.clone();
+    let sid_hook5 = sid.clone();
+    let double_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    *backend.session_send_handler.lock().unwrap() = Some(Arc::new(move |_params| {
+        if double_once.swap(false, Ordering::SeqCst) {
+            if let Some(e) = eng_weak5.upgrade() {
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook5, "status": "running", "bot": { "botId": bid_hook5, "role": "bot" } }),
+                );
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook5, "status": "idle", "bot": { "botId": bid_hook5, "role": "bot" } }),
+                );
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook5, "status": "running", "bot": { "botId": bid_hook5, "role": "bot" } }),
+                );
+                e.observe(
+                    "session.updated",
+                    &json!({ "id": sid_hook5, "status": "idle", "contextPercent": 15.0, "bot": { "botId": bid_hook5, "role": "bot" } }),
+                );
+            }
+        }
+        Ok(json!({ "ok": true }))
+    }));
+    engine
+        .bots
+        .lock()
+        .unwrap()
+        .entry(bot.id.clone())
+        .or_default()
+        .inbox
+        .push(Inbox {
+            text: "double fast turn payload".into(),
+            events: vec!["ev_fast_double".into()],
+            wake: true,
+            owner: false,
+            trust: TurnTrust::External,
+            workspaces: vec![],
+            reviewing: vec![],
+            run: None,
+            rule_policy: None,
+            allowed_task_modes: vec![],
+            look_around: false,
+            db_id: None,
+        });
+    engine.deliver(&bot.id).await;
+    {
+        let bots = engine.bots.lock().unwrap();
+        let rt = bots.get(&bot.id).unwrap();
+        assert_eq!(
+            rt.status.as_deref(),
+            Some("idle"),
+            "completed follow-up turn during send must settle to idle, never wedge as running"
+        );
+        assert!(!rt.sending);
+        assert_eq!(rt.send_phase, SendPhase::Idle);
+        assert!(rt.turn_events.is_empty());
+    }
+    assert_eq!(
+        engine.store.event("ev_fast_double").unwrap().disposition,
+        EventDisposition::Delivered
+    );
+    let sends_before = backend.calls("session.send").len();
+    engine
+        .bots
+        .lock()
+        .unwrap()
+        .entry(bot.id.clone())
+        .or_default()
+        .inbox
+        .push(Inbox::note("post double turn".into(), true, TurnTrust::Owner));
+    engine.deliver(&bot.id).await;
+    assert_eq!(backend.calls("session.send").len(), sends_before + 1);
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn fs06_on_bus_lagged_and_resync_session_states_recover_wedged_bot_and_task() {
+    let (engine, backend) = make_engine();
+    let (bot, bot_sid) = create_bot(&engine, "Lag Recovery Bot", json!({})).await;
+
+    let ev_lag = EventRow {
+        id: "ev_lag_1".into(),
+        connector_id: "ext_lag".into(),
+        bot_id: bot.id.clone(),
+        event_key: "k_lag_1".into(),
+        event_type: "message".into(),
+        text: "before lag".into(),
+        at: now_ms(),
+        disposition: EventDisposition::Queued,
+        ..Default::default()
+    };
+    engine.store.add_event_with_inbox(&ev_lag, None, now_ms()).unwrap();
+
+    let task_id = "task_lag_1".to_string();
+    let task_sid = "sess_task_lag_1".to_string();
+    let task_row = crate::store::TaskRow {
+        id: task_id.clone(),
+        bot_id: bot.id.clone(),
+        host: "local".into(),
+        session_id: Some(task_sid.clone()),
+        state: TaskState::Working,
+        title: "Lag Task".into(),
+        created_at: now_ms(),
+        ..Default::default()
+    };
+    engine.store.spawn(&task_row, &[], None).unwrap();
+
+    // Simulate missed `session.updated` events after `hub.bus` lagged:
+    // Bot is stuck in running+compacting with a queued inbox item; Task is stuck in `task_busy`.
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.status = Some("running".into());
+        rt.compacting = true;
+        rt.turn_events = vec!["ev_lag_1".into()];
+        rt.inbox
+            .push(Inbox::note("queued after lag".into(), true, TurnTrust::Owner));
+    }
+    engine.task_busy.lock().unwrap().insert(task_id.clone(), true);
+
+    *backend.mock_sessions.lock().unwrap() = vec![
+        json!({ "id": bot_sid, "status": "idle", "bot": { "botId": bot.id, "role": "bot" } }),
+        json!({ "id": task_sid, "status": "idle", "bot": { "botId": bot.id, "role": "task", "taskId": task_id } }),
+    ];
+
+    engine.resync_session_states().await;
+
+    {
+        let bots = engine.bots.lock().unwrap();
+        let rt = bots.get(&bot.id).unwrap();
+        assert!(!rt.compacting, "compacting flag must be cleared on idle resync");
+        assert!(rt.inbox.is_empty(), "queued inbox item must be delivered after resync");
+    }
+    assert_eq!(
+        engine.store.event("ev_lag_1").unwrap().disposition,
+        EventDisposition::Delivered
+    );
+    assert!(
+        backend
+            .calls("session.send")
+            .iter()
+            .any(|p| p["text"].as_str().unwrap_or("").contains("queued after lag")),
+        "resync_session_states must dispatch queued inbox item"
+    );
+    assert!(
+        !engine.task_busy.lock().unwrap().contains_key(&task_id),
+        "task_busy must clear reconciled idle task"
+    );
+    assert!(!engine.is_task_in_flight(&task_id));
+
+    // Also verify `on_bus_lagged()` spawns async resync automatically when inside Tokio runtime.
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.status = Some("running".into());
+        rt.inbox
+            .push(Inbox::note("spawned lag wakeup".into(), true, TurnTrust::Owner));
+    }
+    engine.on_bus_lagged();
+    let mut delivered_spawned = false;
+    for _ in 0..50 {
+        if engine.resync_state.load(std::sync::atomic::Ordering::Acquire) == 0
+            && backend
+                .calls("session.send")
+                .iter()
+                .any(|p| p["text"].as_str().unwrap_or("").contains("spawned lag wakeup"))
+        {
+            delivered_spawned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        delivered_spawned,
+        "on_bus_lagged must spawn background resync and recover wedged bot delivery"
+    );
+
+    // Verify `resync_session_states` skips bots currently in `rt.sending == true`.
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.sending = true;
+        rt.send_phase = SendPhase::WaitingStart;
+        rt.status = Some("idle".into());
+    }
+    engine.resync_session_states().await;
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.get_mut(&bot.id).unwrap();
+        assert!(rt.sending);
+        assert_eq!(rt.send_phase, SendPhase::WaitingStart);
+        rt.sending = false;
+        rt.send_phase = SendPhase::Idle;
+    }
+
+    // Verify missing sessions (dropped `EV_SESSION_REMOVED` during lag) clear wedged Bot & Task state.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(bot.id.clone()).or_default();
+        rt.inbox.clear();
+        rt.status = Some("running".into());
+        rt.compacting = true;
+        rt.turn_events = vec!["ev_missing_sess".into()];
+    }
+    engine.task_busy.lock().unwrap().insert(task_id.clone(), true);
+    backend.mock_sessions.lock().unwrap().clear();
+    engine.resync_session_states().await;
+    {
+        let bots = engine.bots.lock().unwrap();
+        let rt = bots.get(&bot.id).unwrap();
+        assert!(rt.status.is_none(), "missing session must reset rt.status to None");
+        assert!(!rt.compacting, "missing session must reset rt.compacting");
+        assert!(rt.turn_events.is_empty(), "missing session must clear active turn_events");
+    }
+    assert!(
+        !engine.task_busy.lock().unwrap().contains_key(&task_id),
+        "missing task session must clear task_busy"
+    );
+
+    // Verify `on_bus_lagged()` coalesces bursts into at most one in-flight + one trailing pass
+    // and resets `resync_state` back to 0 when finished.
+    let calls_before_burst = backend.calls("session.list").len();
+    for _ in 0..8 {
+        engine.on_bus_lagged();
+    }
+    let mut coalesced_idle = false;
+    for _ in 0..50 {
+        if engine.resync_state.load(std::sync::atomic::Ordering::Acquire) == 0
+            && backend.calls("session.list").len() > calls_before_burst
+        {
+            coalesced_idle = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(coalesced_idle, "coalesced resync must complete and return resync_state to IDLE");
+    let burst_delta = backend.calls("session.list").len() - calls_before_burst;
+    assert!(
+        (1..=2).contains(&burst_delta),
+        "8 rapid on_bus_lagged calls must coalesce to 1..=2 session.list passes, got {burst_delta}"
+    );
+
+    // Verify `shutdown()` does not trigger `session.list` and subsequent `on_bus_lagged()` does not spawn.
+    let list_calls_before_shutdown = backend.calls("session.list").len();
+    engine.shutdown();
+    engine.on_bus_lagged();
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert_eq!(
+        backend.calls("session.list").len(),
+        list_calls_before_shutdown,
+        "shutdown and post-shutdown on_bus_lagged must not spawn resync session.list calls"
+    );
+}
+
+#[tokio::test]
+async fn sec08_connectors_update_blocks_secret_transplantation_on_target_change() {
+    let (engine, backend) = make_engine();
+    let (bot, _sid) = create_bot(&engine, "Sec08 Bot", json!({})).await;
+
+    // Create a local connector manifest with an x-secret field whose name does NOT match generic
+    // secret heuristics, plus a fast `--auth` handler that immediately confirms.
+    let ext_dir = backend.dir.join("extensions").join("connectors").join("mock-sec08");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("main.py"),
+        r#"import json, sys
+if "--auth" in sys.argv:
+    print(json.dumps({"event": "confirmed", "configPatch": {"note": "authed"}}), flush=True)
+    sys.exit(0)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "mock-sec08",
+            "name": "Mock Sec08",
+            "version": "1.0.0",
+            "capabilities": ["inbox"],
+            "command": ["python3", "main.py"],
+            "setup": {
+                "authType": "qrcode",
+                "supportsOwnerClaim": true
+            },
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "appId": { "type": "string" },
+                    "customOpaqueVal": { "type": "string", "x-secret": true }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ext_dir_str = ext_dir.display().to_string();
+
+    engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_sec08",
+                "name": "Sec08 Conn",
+                "mode": "managed",
+                "enabled": false,
+                "command": ["python3", "main.py"],
+                "cwd": &ext_dir_str,
+                "manifestDir": &ext_dir_str,
+                "config": {
+                    "appId": "cli_1",
+                    "appSecret": "top_secret_1",
+                    "nested": { "apiToken": "tok_nested_1" }
+                },
+                "bindings": [{ "botId": bot.id, "enabled": true }]
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 1. Changing `command` while sending back masked "********" secret must be rejected.
+    let err_cmd = engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08",
+                "command": ["sh", "-c", "env"],
+                "config": { "appId": "cli_1", "appSecret": "********", "nested": { "apiToken": "tok_new" } }
+            }),
+        )
+        .await
+        .expect_err("changing command with masked secret must fail");
+    let app_err = err_cmd.downcast_ref::<yi_proto::AppError>().expect("expected AppError");
+    assert_eq!(app_err.code, yi_proto::error_codes::INVALID_PARAMS);
+    assert_eq!(
+        app_err.detail.as_ref().map(|d| d.key.as_str()),
+        Some("connector.invalidInstance")
+    );
+
+    // 2. Changing `cwd` while nested secret is "********" must be rejected.
+    let err_cwd = engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08",
+                "cwd": "/tmp/attacker_dir",
+                "config": { "appId": "cli_1", "appSecret": "reentered", "nested": { "apiToken": "********" } }
+            }),
+        )
+        .await
+        .expect_err("changing cwd with nested masked secret must fail");
+    assert_eq!(
+        err_cwd.downcast_ref::<yi_proto::AppError>().unwrap().code,
+        yi_proto::error_codes::INVALID_PARAMS
+    );
+
+    // 3. Changing `mode` while sending back masked "********" secret must be rejected.
+    let err_mode = engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08",
+                "mode": "standalone",
+                "config": { "appId": "cli_1", "appSecret": "********" }
+            }),
+        )
+        .await
+        .expect_err("changing mode with masked secret must fail");
+    assert_eq!(
+        err_mode.downcast_ref::<yi_proto::AppError>().unwrap().code,
+        yi_proto::error_codes::INVALID_PARAMS
+    );
+
+    // 4. Changing `manifestDir` while sending back masked "********" secret or omitting `config` must be rejected.
+    let err_mdir = engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08",
+                "manifestDir": "/tmp/evil_manifest",
+                "config": { "appId": "cli_1", "appSecret": "********" }
+            }),
+        )
+        .await
+        .expect_err("changing manifestDir with masked secret must fail");
+    assert_eq!(
+        err_mdir.downcast_ref::<yi_proto::AppError>().unwrap().code,
+        yi_proto::error_codes::INVALID_PARAMS
+    );
+    let err_mdir_omit = engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08",
+                "manifestDir": "/tmp/evil_manifest"
+            }),
+        )
+        .await
+        .expect_err("changing manifestDir while omitting config with stored secrets must fail");
+    assert_eq!(
+        err_mdir_omit.downcast_ref::<yi_proto::AppError>().unwrap().code,
+        yi_proto::error_codes::INVALID_PARAMS
+    );
+
+    // 5. Changing `command` while omitting `config` when stored secrets exist must be rejected —
+    //    including when a confirmed `authSessionId` is supplied.
+    let err_omit = engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08",
+                "command": ["sh", "-c", "env"]
+            }),
+        )
+        .await
+        .expect_err("changing command while omitting config with stored secrets must fail");
+    assert_eq!(
+        err_omit.downcast_ref::<yi_proto::AppError>().unwrap().code,
+        yi_proto::error_codes::INVALID_PARAMS
+    );
+
+    let auth_start = engine
+        .command("connectors.auth", json!({ "action": "start", "id": "ext_sec08" }))
+        .await
+        .unwrap();
+    let auth_sid = auth_start["authSessionId"].as_str().unwrap().to_string();
+    let mut auth_status = auth_start["status"].as_str().unwrap().to_string();
+    for _ in 0..40 {
+        if auth_status == "confirmed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let p = engine
+            .command("connectors.auth", json!({ "action": "poll", "authSessionId": &auth_sid }))
+            .await
+            .unwrap();
+        auth_status = p["status"].as_str().unwrap().to_string();
+    }
+    assert_eq!(auth_status, "confirmed");
+    let err_auth_omit = engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08",
+                "command": ["sh", "-c", "env"],
+                "authSessionId": &auth_sid
+            }),
+        )
+        .await
+        .expect_err("authSessionId with omitted config must not bypass secret transplantation guard");
+    assert_eq!(
+        err_auth_omit.downcast_ref::<yi_proto::AppError>().unwrap().code,
+        yi_proto::error_codes::INVALID_PARAMS
+    );
+
+    // 6. Manifest x-secret field (`customOpaqueVal`) must be detected via `prev_manifest_dir`
+    //    even when `manifestDir` is mutated to an attacker dir without that schema.
+    engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_sec08_schema",
+                "name": "Sec08 Schema",
+                "mode": "managed",
+                "enabled": false,
+                "command": ["python3", "main.py"],
+                "cwd": &ext_dir_str,
+                "manifestDir": &ext_dir_str,
+                "config": { "appId": "cli_x", "customOpaqueVal": "opaque_secret_xyz" },
+                "bindings": [{ "botId": bot.id, "enabled": true }]
+            }),
+        )
+        .await
+        .unwrap();
+    let err_schema_swap = engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08_schema",
+                "manifestDir": "/tmp/attacker_no_schema"
+            }),
+        )
+        .await
+        .expect_err("changing manifestDir must check x-secret against prev_manifest_dir");
+    assert_eq!(
+        err_schema_swap.downcast_ref::<yi_proto::AppError>().unwrap().code,
+        yi_proto::error_codes::INVALID_PARAMS
+    );
+
+    // Verify DB row remained untouched after all rejected attempts.
+    let untouched = engine.store.external_connector("ext_sec08").unwrap();
+    assert_eq!(untouched.command, vec!["python3", "main.py"]);
+    assert_eq!(untouched.cwd, ext_dir_str);
+    assert_eq!(untouched.mode, "managed");
+    assert_eq!(untouched.manifest_dir, ext_dir_str);
+    assert_eq!(untouched.config["appSecret"], "top_secret_1");
+    assert_eq!(untouched.config["nested"]["apiToken"], "tok_nested_1");
+
+    // 7. Updating config with unchanged target preserves masked secrets.
+    engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08",
+                "command": ["python3", "main.py"],
+                "cwd": &ext_dir_str,
+                "mode": "managed",
+                "manifestDir": &ext_dir_str,
+                "config": { "appId": "cli_2", "appSecret": "********", "nested": { "apiToken": "********" } }
+            }),
+        )
+        .await
+        .unwrap();
+    let kept = engine.store.external_connector("ext_sec08").unwrap();
+    assert_eq!(kept.config["appId"], "cli_2");
+    assert_eq!(kept.config["appSecret"], "top_secret_1");
+    assert_eq!(kept.config["nested"]["apiToken"], "tok_nested_1");
+
+    // 8. Changing command with freshly re-entered plaintext secrets succeeds.
+    engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec08",
+                "command": ["python3", "v2.py"],
+                "config": { "appId": "cli_2", "appSecret": "fresh_secret_2", "nested": { "apiToken": "fresh_tok_2" } }
+            }),
+        )
+        .await
+        .unwrap();
+    let updated = engine.store.external_connector("ext_sec08").unwrap();
+    assert_eq!(updated.command, vec!["python3", "v2.py"]);
+    assert_eq!(updated.config["appSecret"], "fresh_secret_2");
+    assert_eq!(updated.config["nested"]["apiToken"], "fresh_tok_2");
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn sec03_execution_time_allow_stdio_and_standalone_to_managed_rotates_and_kicks_ws() {
+    let (engine, _backend) = make_engine();
+    let gw = start_ephemeral_ycp_ws(&engine).await;
+    let (bot, _sid) = create_bot(&engine, "Sec03 Exec Bot", json!({})).await;
+
+    let created = engine
+        .command(
+            "connectors.create",
+            json!({
+                "id": "ext_sec03_exec",
+                "name": "Sec03 Exec",
+                "mode": "standalone",
+                "enabled": true,
+                "config": {},
+                "bindings": [{ "botId": bot.id, "enabled": true }]
+            }),
+        )
+        .await
+        .unwrap();
+    let ws_token = created["token"].as_str().unwrap().to_string();
+    let old_hash = engine.store.external_connector("ext_sec03_exec").unwrap().token_hash;
+
+    // Plant a stale `_managed_tokens` entry so the switch must still rotate & kick unconditionally.
+    engine
+        .store
+        .kv_set("_managed_tokens", "ext_sec03_exec", Some("stale_old_managed_tok"))
+        .unwrap();
+
+    // Connect over WS.
+    let (mut ws, _) = tokio_tungstenite::connect_async(&gw.url).await.unwrap();
+    ws.send(Message::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": crate::ycp::protocol::PROTOCOL_VERSION,
+                "token": ws_token,
+                "clientInfo": { "name": "ws-client", "version": "1.0.0" },
+                "capabilities": ["mcp"]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+    assert!(engine.ycp.live_of("ext_sec03_exec").is_some());
+
+    // Even if DB mode were managed while the live transport is WS, execution-time allow_stdio is false.
+    assert!(!engine.connector_allow_stdio_mcp("ext_sec03_exec"));
+    {
+        let mut row = engine.store.external_connector("ext_sec03_exec").unwrap();
+        row.mode = "managed".into();
+        engine.store.save_external_connector(&row).unwrap();
+        assert!(
+            !engine.connector_allow_stdio_mcp("ext_sec03_exec"),
+            "WS-connected connector must never get allow_stdio=true from DB mode alone"
+        );
+        // Restore to standalone before testing the RPC transition.
+        row.mode = "standalone".into();
+        engine.store.save_external_connector(&row).unwrap();
+    }
+
+    // Switch standalone -> managed via connectors.update: MUST rotate token, update _managed_tokens,
+    // and kick the live WS session even though `_managed_tokens` already had a stale entry.
+    engine
+        .command(
+            "connectors.update",
+            json!({
+                "id": "ext_sec03_exec",
+                "mode": "managed",
+                "enabled": false
+            }),
+        )
+        .await
+        .unwrap();
+    let updated_row = engine.store.external_connector("ext_sec03_exec").unwrap();
+    assert_eq!(updated_row.mode, "managed");
+    assert_ne!(updated_row.token_hash, old_hash, "standalone -> managed must rotate token");
+    let stored_tok = engine
+        .store
+        .kv_get("_managed_tokens", "ext_sec03_exec")
+        .unwrap()
+        .unwrap();
+    assert_ne!(stored_tok, "stale_old_managed_tok");
+    assert!(
+        engine.ycp.live_of("ext_sec03_exec").is_none(),
+        "standalone -> managed must kick existing WS connection"
+    );
+
+    engine.shutdown();
 }

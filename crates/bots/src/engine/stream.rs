@@ -18,6 +18,13 @@ use crate::ycp::protocol::{OutboxTarget, StreamAbortParams};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+const RESYNC_IDLE: u8 = 0;
+const RESYNC_RUNNING: u8 = 1;
+const RESYNC_DIRTY: u8 = 2;
 
 const RUST_STREAM_THROTTLE_MS: i64 = 100;
 const MAX_THINKING_BUF_BYTES: usize = 16 * 1024;
@@ -538,12 +545,256 @@ impl Engine {
         }
     }
 
-    /// Called by `yi-agentd` when `hub.bus` reports `RecvError::Lagged`: safely closes all active
-    /// streams and clears `Typing` reactions so no card or reaction hangs forever.
-    pub fn on_bus_lagged(&self) {
+    /// Synchronously abort all active streaming cards and remove `Typing` reactions without
+    /// spawning any background reconciliation tasks (used by `Engine::shutdown` and `on_bus_lagged`).
+    pub(super) fn abort_all_active_streams(&self, reason: &str) {
         let bot_ids: Vec<String> = self.active_streams.lock().unwrap().keys().cloned().collect();
         for bid in bot_ids {
-            self.finalize_bot_stream(&bid, "abort", Some("Event stream lagged"));
+            self.finalize_bot_stream(&bid, "abort", Some(reason));
+        }
+    }
+
+    /// Called by `yi-agentd` when `hub.bus` reports `RecvError::Lagged`: safely closes all active
+    /// streams, clears `Typing` reactions, and coalesces a single-flight background reconciliation
+    /// against `session.list` so missed `session.updated` / `session.removed` events never wedge
+    /// Bots or Tasks.
+    pub fn on_bus_lagged(&self) {
+        self.abort_all_active_streams("Event stream lagged");
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        // Single-flight coalescing: IDLE(0) -> RUNNING(1) spawns one worker; RUNNING(1) -> DIRTY(2)
+        // schedules at most one trailing pass; DIRTY(2) stays coalesced.
+        let mut cur = self.resync_state.load(Ordering::Acquire);
+        loop {
+            match cur {
+                RESYNC_IDLE => {
+                    match self.resync_state.compare_exchange_weak(
+                        RESYNC_IDLE,
+                        RESYNC_RUNNING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                RESYNC_RUNNING => {
+                    match self.resync_state.compare_exchange_weak(
+                        RESYNC_RUNNING,
+                        RESYNC_DIRTY,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                _ => return,
+            }
+        }
+        handle.spawn(async move {
+            struct ResyncResetGuard {
+                engine: Arc<Engine>,
+                active: bool,
+            }
+            impl Drop for ResyncResetGuard {
+                fn drop(&mut self) {
+                    if self.active {
+                        self.engine.resync_state.store(RESYNC_IDLE, Ordering::Release);
+                    }
+                }
+            }
+            let mut guard = ResyncResetGuard {
+                engine: me.clone(),
+                active: true,
+            };
+            loop {
+                if me.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                me.resync_session_states().await;
+                if me.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                match me.resync_state.compare_exchange(
+                    RESYNC_RUNNING,
+                    RESYNC_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        guard.active = false;
+                        break;
+                    }
+                    Err(RESYNC_DIRTY) => {
+                        me.resync_state.store(RESYNC_RUNNING, Ordering::Release);
+                    }
+                    Err(_) => {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Reconcile in-memory Bot runtime state (`status`, `compacting`, active turn context) and
+    /// `task_busy` flags against live daemon `session.list`, triggering turn-end cleanup and
+    /// inbox delivery for any Bot/Task whose session is no longer running or was removed.
+    pub async fn resync_session_states(&self) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(list) = self.rpc("session.list", json!({})).await else {
+            return;
+        };
+        let Some(sessions) = list.as_array() else {
+            return;
+        };
+        let mut by_id: HashMap<&str, &Value> = HashMap::with_capacity(sessions.len());
+        for s in sessions {
+            if let Some(sid) = s["id"].as_str().filter(|id| !id.is_empty()) {
+                by_id.insert(sid, s);
+            }
+        }
+
+        // 1. Reconcile tracked Bots against live session snapshots.
+        let mut bots_to_deliver: Vec<String> = Vec::new();
+        for b in self.store.bots().unwrap_or_default() {
+            let Some(ref sess) = b.session else {
+                continue;
+            };
+            if let Some(info) = by_id.get(sess.session_id.as_str()) {
+                let is_sending = self
+                    .bots
+                    .lock()
+                    .unwrap()
+                    .get(&b.config.id)
+                    .is_some_and(|rt| rt.sending);
+                if is_sending {
+                    continue;
+                }
+                self.bot_updated(&b.config.id, info);
+                let status = info["status"].as_str().unwrap_or("");
+                if matches!(status, "idle" | "exited" | "error") {
+                    bots_to_deliver.push(b.config.id);
+                }
+            } else {
+                // Session missing from live daemon list (e.g. `session.removed` dropped during lag).
+                let (should_deliver, ended_runs, ended_reviewing, ended_trust) = {
+                    let mut bots = self.bots.lock().unwrap();
+                    let Some(rt) = bots.get_mut(&b.config.id) else {
+                        continue;
+                    };
+                    if rt.sending || rt.starting {
+                        continue;
+                    }
+                    let was_running = matches!(
+                        rt.status.as_deref(),
+                        Some("running" | "waiting-permission" | "starting")
+                    );
+                    let had_stuck_state = was_running || rt.compacting || rt.status.is_some();
+                    rt.status = None;
+                    rt.compacting = false;
+                    let mut ended_runs = vec![];
+                    let mut ended_reviewing = vec![];
+                    let mut ended_trust = None;
+                    if was_running {
+                        ended_trust = Some(rt.turn_trust);
+                        rt.turn_events.clear();
+                        rt.turn_trust = super::TurnTrust::Owner;
+                        rt.turn_workspaces.clear();
+                        rt.turn_rule_policy = None;
+                        rt.turn_allowed_task_modes.clear();
+                        rt.turn_connector_offers = 0;
+                        rt.turn_look_around = false;
+                        ended_runs = std::mem::take(&mut rt.turn_runs);
+                        ended_reviewing = std::mem::take(&mut rt.turn_reviewing);
+                    }
+                    let has_wake = rt.inbox.iter().any(|i| i.wake);
+                    (had_stuck_state || has_wake, ended_runs, ended_reviewing, ended_trust)
+                };
+                if let Some(trust) = ended_trust {
+                    self.reconcile_bot_memory_after_turn(&b.config.id, trust);
+                }
+                for rid in ended_runs {
+                    if let Ok(mut r) = self.store.run(&rid) {
+                        if r.state == "running" {
+                            r.state = "done".into();
+                            r.ended_at = Some(now_ms());
+                            let _ = self.store.save_run(&r);
+                        }
+                    }
+                }
+                if !ended_reviewing.is_empty() {
+                    let me = self.arc();
+                    tokio::spawn(async move {
+                        for tid in ended_reviewing {
+                            let _ = me.promote_reviewing_to_ready(&tid, false, None).await;
+                        }
+                    });
+                }
+                if should_deliver {
+                    bots_to_deliver.push(b.config.id);
+                }
+            }
+        }
+
+        // 2. Reconcile active tasks and clear any stale `task_busy` entries.
+        let mut seen_tasks: HashSet<String> = HashSet::new();
+        for t in self.store.active_tasks().unwrap_or_default() {
+            seen_tasks.insert(t.id.clone());
+            match t.session_id.as_deref().and_then(|sid| by_id.get(sid)) {
+                Some(info) => self.task_updated(&t.id, info),
+                None => {
+                    let is_starting = self.starting_tasks.lock().unwrap().contains_key(&t.id);
+                    if !is_starting {
+                        self.task_busy.lock().unwrap().remove(&t.id);
+                    }
+                }
+            }
+        }
+        let tracked_busy: Vec<String> = self
+            .task_busy
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(tid, &busy)| busy.then_some(tid.clone()))
+            .collect();
+        for tid in tracked_busy {
+            if seen_tasks.contains(&tid) {
+                continue;
+            }
+            match self.store.task(&tid) {
+                Ok(t) if t.state.is_active() => {
+                    match t.session_id.as_deref().and_then(|sid| by_id.get(sid)) {
+                        Some(info) => self.task_updated(&t.id, info),
+                        None => {
+                            let is_starting = self.starting_tasks.lock().unwrap().contains_key(&t.id);
+                            if !is_starting {
+                                self.task_busy.lock().unwrap().remove(&t.id);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.task_busy.lock().unwrap().remove(&tid);
+                }
+            }
+        }
+
+        // 3. Deterministically trigger inbox delivery for Bots reconciled to a non-running state.
+        for bid in bots_to_deliver {
+            if self.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            self.deliver(&bid).await;
         }
     }
 

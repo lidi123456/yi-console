@@ -630,7 +630,9 @@ impl Store {
         }
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
-        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000; PRAGMA foreign_keys=ON;",
+        )?;
         Self::init(&c)?;
         Ok(Store { db: Mutex::new(c) })
     }
@@ -2760,15 +2762,63 @@ impl Store {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         } else {
+            // Load connector bindings in the same transaction so binding-scoped rows whose binding
+            // was disabled, removed, or lacks `outbox:write` are never leased when `botId` is omitted.
+            let mut allowed_binding_ids = std::collections::HashSet::new();
+            let mut allowed_bot_ids = std::collections::HashSet::new();
+            let mut bound_bot_ids = std::collections::HashSet::new();
+            {
+                let mut bst = tx.prepare(
+                    "SELECT id, bot_id, enabled, scopes_json FROM connector_bindings WHERE connector_id = ?1",
+                )?;
+                let mut b_rows = bst.query([connector_id])?;
+                while let Some(br) = b_rows.next()? {
+                    let bid: String = br.get(0)?;
+                    let bot: String = br.get(1)?;
+                    let enabled: i64 = br.get(2)?;
+                    let scopes_raw: String = br.get(3)?;
+                    let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+                    bound_bot_ids.insert(bot.clone());
+                    if enabled != 0 && scopes.iter().any(|s| s == "outbox:write") {
+                        allowed_binding_ids.insert(bid);
+                        allowed_bot_ids.insert(bot);
+                    }
+                }
+            }
             let sql = format!(
-                "SELECT {} FROM ycp_outbox WHERE connector_id = ?1 AND state = 'pending' AND next_at <= ?2 ORDER BY created_at ASC LIMIT ?3",
+                "SELECT {} FROM ycp_outbox WHERE connector_id = ?1 AND state = 'pending' AND next_at <= ?2 ORDER BY created_at ASC",
                 Self::OUTBOX_COLS
             );
             let mut st = tx.prepare(&sql)?;
-            let rows = st
-                .query_map(params![connector_id, now, limit as i64], Self::parse_outbox)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
+            let mut q = st.query(params![connector_id, now])?;
+            let mut picked = Vec::with_capacity(limit);
+            while picked.len() < limit {
+                let Some(r) = q.next()? else {
+                    break;
+                };
+                let row = Self::parse_outbox(r)?;
+                let permitted = match (
+                    row.binding_id.as_deref().filter(|s| !s.is_empty()),
+                    row.bot_id.as_deref().filter(|s| !s.is_empty()),
+                ) {
+                    (Some(bid), Some(bot)) => {
+                        allowed_binding_ids.contains(bid) && allowed_bot_ids.contains(bot)
+                    }
+                    (Some(bid), None) => allowed_binding_ids.contains(bid),
+                    (None, Some(bot)) => {
+                        if matches!(row.action.as_str(), "notify" | "confirm" | "update") {
+                            !bound_bot_ids.contains(bot) || allowed_bot_ids.contains(bot)
+                        } else {
+                            allowed_bot_ids.contains(bot)
+                        }
+                    }
+                    (None, None) => true,
+                };
+                if permitted {
+                    picked.push(row);
+                }
+            }
+            picked
         };
         for row in &mut rows {
             let token = format!("ls_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
@@ -2807,6 +2857,16 @@ impl Store {
         max_attempts: u32,
         now: i64,
     ) -> Result<Option<OutboxRow>> {
+        if !matches!(disposition, "retryable" | "permanent" | "gone") {
+            return Err(AppError::invalid_params(format!(
+                "Invalid outbox nack disposition: {disposition}"
+            ))
+            .into());
+        }
+        let error = error.trim();
+        if error.is_empty() {
+            return Err(AppError::invalid_params("Outbox nack error must be non-empty").into());
+        }
         let mut conn = self.db.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let sql = format!("SELECT {} FROM ycp_outbox WHERE id=?1 AND connector_id=?2 AND state='leased' AND lease_token=?3", Self::OUTBOX_COLS);
@@ -2821,7 +2881,7 @@ impl Store {
         match disposition {
             "gone" => row.state = "gone".into(),
             "permanent" => row.state = "failed".into(),
-            _ => {
+            "retryable" => {
                 if row.attempts >= max_attempts {
                     row.state = "failed".into();
                 } else {
@@ -2832,6 +2892,7 @@ impl Store {
                     row.next_at = now + backoff_ms;
                 }
             }
+            _ => unreachable!(),
         }
         tx.execute(
             "UPDATE ycp_outbox SET state=?2, lease_token=NULL, lease_expires_at=NULL, error=?3, next_at=?4, updated_at=?5 WHERE id=?1",
@@ -3335,5 +3396,63 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn outbox_nack_validates_disposition_and_non_empty_error_and_wal_pragmas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("bots.db");
+        let store = Store::open(&db_path).unwrap();
+        {
+            let c = store.db.lock().unwrap();
+            let sync_mode: i64 = c.query_row("PRAGMA synchronous;", [], |r| r.get(0)).unwrap();
+            assert_eq!(sync_mode, 1, "WAL store should use PRAGMA synchronous=NORMAL (1)");
+            let journal: String = c.query_row("PRAGMA journal_mode;", [], |r| r.get(0)).unwrap();
+            assert_eq!(journal.to_ascii_lowercase(), "wal");
+        }
+
+        let now = 1_700_000_000_000i64;
+        store
+            .outbox_add(&OutboxRow {
+                id: "ob_val_1".into(),
+                idempotency_key: "idem_val_1".into(),
+                connector_id: "c1".into(),
+                action: "reply".into(),
+                state: "pending".into(),
+                next_at: 0,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+        let leased = store.outbox_lease("c1", None, 10, 60_000, 8, now).unwrap();
+        assert_eq!(leased.len(), 1);
+        let tok = leased[0].lease_token.clone().unwrap();
+
+        assert!(store
+            .outbox_nack("c1", "ob_val_1", &tok, "perm", None, "bad disp", 8, now + 10)
+            .is_err());
+        assert!(store
+            .outbox_nack("c1", "ob_val_1", &tok, "", None, "empty disp", 8, now + 10)
+            .is_err());
+        assert!(store
+            .outbox_nack("c1", "ob_val_1", &tok, "retryable", None, "", 8, now + 10)
+            .is_err());
+        assert!(store
+            .outbox_nack("c1", "ob_val_1", &tok, "retryable", None, "   ", 8, now + 10)
+            .is_err());
+
+        // Row remains leased after rejected nacks.
+        let still_leased = store.outbox_get("ob_val_1").unwrap();
+        assert_eq!(still_leased.state, "leased");
+        assert_eq!(still_leased.lease_token.as_deref(), Some(tok.as_str()));
+
+        // Valid disposition + non-empty error succeeds.
+        let nacked = store
+            .outbox_nack("c1", "ob_val_1", &tok, "gone", None, "message deleted", 8, now + 20)
+            .unwrap()
+            .expect("valid nack should update leased row");
+        assert_eq!(nacked.state, "gone");
+        assert_eq!(nacked.error.as_deref(), Some("message deleted"));
     }
 }

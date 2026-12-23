@@ -723,7 +723,16 @@ function isSubagentBindToolCall(e: HubEvent): boolean {
 function isRetrySystemEvent(e: HubEvent): boolean {
   if (e.kind !== 'system') return false;
   const key = e.detail?.key;
-  return key === 'session.retrying' || key === 'session.retryingGeneric';
+  if (!key) return false;
+  return (
+    key === 'session.retrying' ||
+    key === 'session.retryingGeneric' ||
+    key.endsWith('.apiRetry') ||
+    key.endsWith('.apiRetryStatus') ||
+    key.endsWith('.apiRetryWait') ||
+    key.endsWith('.apiRetryStatusWait') ||
+    key.endsWith('.safeguardRetry')
+  );
 }
 
 function hasUserMessageBetween(events: HubEvent[], fromAfterSeq: number, toAfterSeq: number): boolean {
@@ -880,6 +889,7 @@ function isLiveSegmentSuperseded(
       isRetrySystemEvent(e) ||
       e.kind === 'turn_end' ||
       e.kind === 'cleared' ||
+      e.kind === 'rewound' ||
       e.kind === 'interrupted' ||
       (e.kind === 'status' && (e.status === 'exited' || e.status === 'error'))
     ) {
@@ -897,6 +907,7 @@ export function applyEventsToStream(
     sinceSeq?: number;
     reset?: boolean;
     replay?: boolean;
+    historical?: boolean;
     onClear?: () => void;
     onRewind?: () => void;
   },
@@ -927,6 +938,14 @@ export function applyEventsToStream(
   let changed = false;
   let diffChanged = false;
   let inOrder = true;
+  const prevMaxSeq = d.maxSeq;
+  let prevMinSeq = 0;
+  for (let i = 0; i < d.events.length; i++) {
+    if (d.events[i].seq > 0) {
+      prevMinSeq = d.events[i].seq;
+      break;
+    }
+  }
   let lastSeq = d.events.length ? d.events[d.events.length - 1].seq : 0;
   let authMax = 0;
   let incomingMax = 0;
@@ -1006,8 +1025,10 @@ export function applyEventsToStream(
     if (cut >= 0) {
       diffChanged = true;
       const clearedAt = d.events[cut].seq;
+      const droppedExisting = prevMinSeq > 0 && prevMinSeq <= clearedAt;
+      const isHistoricalClear = !!opts?.historical || (prevMaxSeq > 0 && clearedAt < prevMaxSeq && !droppedExisting);
       d.clearSeq = Math.max(d.clearSeq, clearedAt);
-      d.resetEpoch++;
+      if (!isHistoricalClear) d.resetEpoch++;
       for (const e of d.events.slice(0, cut + 1)) d.seqs.delete(e.seq);
       d.seqs.add(clearedAt);
       d.events = d.events.slice(cut + 1);
@@ -1018,11 +1039,15 @@ export function applyEventsToStream(
       d.hasMore = false;
       d.userMessages = d.userMessages.filter((um) => um.seq > d.clearSeq);
       d.userMessagesLoaded = true;
-      clearAllLive(d);
-      d.livePlaceholderSeq = null;
-      d.pendingLiveDeltas = [];
-      d.syncError = null;
-      opts?.onClear?.();
+      clearAllLiveBefore(d, clearedAt);
+      if (clearedAt <= 0 || d.livePlaceholderSeq === null || d.livePlaceholderSeq < clearedAt) {
+        d.livePlaceholderSeq = null;
+      }
+      prunePendingDeltas(d, (pd) => clearedAt <= 0 || pd.afterSeq < clearedAt);
+      if (!isHistoricalClear) {
+        d.syncError = null;
+        opts?.onClear?.();
+      }
     }
     const postUsers = addedUsers.filter((um) => um.seq > d.clearSeq);
     if (postUsers.length > 0) {
@@ -1031,12 +1056,29 @@ export function applyEventsToStream(
     const rewoundEvents = d.events.filter((e): e is Extract<HubEvent, { kind: 'rewound' }> => e.kind === 'rewound');
     if (rewoundEvents.length > 0) {
       let anyDropped = false;
-      const incomingRewind = evs.some((e) => e.kind === 'rewound' && e.seq > d.clearSeq);
+      let anyLiveDropped = false;
+      let maxDroppedRewindSeq = 0;
+      let maxLiveRewindSeq = 0;
+      if (!opts?.historical) {
+        for (const e of evs) {
+          if (e.kind === 'rewound' && e.seq > d.clearSeq && (prevMaxSeq === 0 || e.seq >= prevMaxSeq)) {
+            if (e.seq > maxLiveRewindSeq) maxLiveRewindSeq = e.seq;
+          }
+        }
+      }
+      const incomingLiveRewind = maxLiveRewindSeq > 0;
       // Apply all `rewound` markers in chronological ascending seq order so multi-rewind backlogs never resurrect earlier turns.
       for (const rw of rewoundEvents) {
         const hadDropped = d.events.some((e) => e.seq >= rw.toSeq && e.seq < rw.seq);
         if (hadDropped) {
           anyDropped = true;
+          if (rw.seq > maxDroppedRewindSeq) maxDroppedRewindSeq = rw.seq;
+          if (
+            !opts?.historical &&
+            (prevMaxSeq === 0 || (prevMinSeq > 0 && prevMinSeq < rw.seq && prevMaxSeq >= rw.toSeq))
+          ) {
+            anyLiveDropped = true;
+          }
           const kept: HubEvent[] = [];
           for (const e of d.events) {
             if (e.seq >= rw.toSeq && e.seq < rw.seq) {
@@ -1058,12 +1100,17 @@ export function applyEventsToStream(
       }
       if (anyDropped) {
         diffChanged = true;
-        d.resetEpoch++;
-        clearAllLive(d);
-        d.livePlaceholderSeq = null;
-        d.pendingLiveDeltas = [];
       }
-      if (anyDropped || incomingRewind) {
+      const rewindClearSeq = Math.max(maxDroppedRewindSeq, maxLiveRewindSeq);
+      if (rewindClearSeq > 0) {
+        clearAllLiveBefore(d, rewindClearSeq);
+        if (d.livePlaceholderSeq !== null && d.livePlaceholderSeq < rewindClearSeq) {
+          d.livePlaceholderSeq = null;
+        }
+        prunePendingDeltas(d, (pd) => pd.afterSeq < rewindClearSeq);
+      }
+      if (anyLiveDropped || incomingLiveRewind) {
+        d.resetEpoch++;
         opts?.onRewind?.();
       }
     }
@@ -1074,7 +1121,8 @@ export function applyEventsToStream(
   }
   advanceContiguous(d);
 
-  const gapDetected = !opts?.authoritative && d.loaded && incomingMax > d.clearSeq && incomingMax > d.contiguousSeq;
+  const gapDetected =
+    !opts?.authoritative && !opts?.historical && d.loaded && incomingMax > d.clearSeq && incomingMax > d.contiguousSeq;
   return { changed, diffChanged, gapDetected };
 }
 
@@ -1138,8 +1186,9 @@ export function applySnapshotToStream(
     }
     d.events = [];
     d.seqs.clear();
-    d.maxSeq = 0;
-    d.contiguousSeq = 0;
+    if (d.clearSeq > 0) d.seqs.add(d.clearSeq);
+    d.maxSeq = d.clearSeq;
+    d.contiguousSeq = d.clearSeq;
     clearAllLive(d);
     d.resetEpoch++;
     d.diffVersion++;
@@ -1166,8 +1215,10 @@ export function applySnapshotToStream(
   diffChanged = diffChanged || trailRes.diffChanged;
 
   if (opts.live !== undefined) {
+    const infoStale = opts.infoLastSeq != null && snapshotMax > opts.infoLastSeq;
     const settledStatus =
-      opts.infoStatus === 'idle' || opts.infoStatus === 'exited' || opts.infoStatus === 'error';
+      !infoStale &&
+      (opts.infoStatus === 'idle' || opts.infoStatus === 'exited' || opts.infoStatus === 'error');
     const snapshotSeqBound = Math.max(snapshotMax, opts.sinceSeq, opts.infoLastSeq ?? 0);
     const isStale = (kind: 'text' | 'thinking', id: string, afterSeq: number) =>
       isLiveSegmentSuperseded(kind, { id, afterSeq }, d.events, d.clearSeq) ||
@@ -1654,6 +1705,62 @@ export function createSessionCacheCoordinator(): SessionCacheCoordinator {
       );
       globalBarrier = settled;
       return result;
+    },
+  };
+}
+
+export interface SessionSyncFence {
+  next(key: string): number;
+  get(key: string): number | undefined;
+  isCurrent(key: string, gen: number): boolean;
+  invalidateHost(hostId: string, extraKeys?: Iterable<string>): void;
+  delete(key: string): void;
+  deleteHost(hostId: string): void;
+}
+
+/**
+ * Monotonic per-session sync epoch fence shared across `loadSession`, `catchUp`, and host disconnects.
+ * Uses a global monotonic counter so evicted/recreated session keys can never collide with stale generations.
+ */
+export function createSessionSyncFence(): SessionSyncFence {
+  const gens = new Map<string, number>();
+  let seq = 0;
+
+  return {
+    next(key) {
+      const g = ++seq;
+      gens.set(key, g);
+      return g;
+    },
+    get(key) {
+      return gens.get(key);
+    },
+    isCurrent(key, gen) {
+      return gens.get(key) === gen;
+    },
+    invalidateHost(hostId, extraKeys) {
+      const prefix = `${hostId}::`;
+      const seen = new Set<string>();
+      for (const key of gens.keys()) {
+        if (key.startsWith(prefix)) seen.add(key);
+      }
+      if (extraKeys) {
+        for (const key of extraKeys) {
+          if (key.startsWith(prefix)) seen.add(key);
+        }
+      }
+      for (const key of seen) {
+        gens.set(key, ++seq);
+      }
+    },
+    delete(key) {
+      gens.delete(key);
+    },
+    deleteHost(hostId) {
+      const prefix = `${hostId}::`;
+      for (const key of [...gens.keys()]) {
+        if (key.startsWith(prefix)) gens.delete(key);
+      }
     },
   };
 }

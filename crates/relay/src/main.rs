@@ -111,6 +111,65 @@ fn parse_args(argv: &[String]) -> Result<Args> {
     Ok(a)
 }
 
+fn ensure_data_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid path: {}", path.display()))?;
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}", yi_link::random_id()));
+    let res = (|| -> Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// Generate a self-signed certificate if there is none (long validity; as long as the fingerprint doesn't change, clients don't need reconfiguring)
 fn ensure_self_signed(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let cert = dir.join("relay-cert.pem");
@@ -123,13 +182,8 @@ fn ensure_self_signed(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     params.not_after = rcgen::date_time_ymd(2124, 1, 1);
     let kp = rcgen::KeyPair::generate()?;
     let c = params.self_signed(&kp)?;
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(&key, kp.serialize_pem())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
-    }
+    ensure_data_dir(dir)?;
+    write_restricted_file(&key, kp.serialize_pem().as_bytes())?;
     std::fs::write(&cert, c.pem())?;
     eprintln!("generated self-signed certificate: {}", cert.display());
     Ok((cert, key))
@@ -278,6 +332,7 @@ async fn main() -> Result<()> {
         return admin(cmd, &argv[1..]);
     }
     let args = parse_args(&argv)?;
+    ensure_data_dir(&args.data)?;
     let store = Store::new(&args.data)?;
     let files = match (&args.tls_cert, &args.tls_key, args.self_signed) {
         (Some(c), Some(k), false) => Some((c.clone(), k.clone())),
@@ -375,5 +430,40 @@ mod tests {
         assert_eq!(link_pin(&args("--self-signed --trusted-proxy 127.0.0.1"), "ab".into()), "");
         assert_eq!(link_pin(&args("--tls-cert c.pem --tls-key k.pem"), "ab".into()), "");
         assert_eq!(link_pin(&args("--trusted-proxy 127.0.0.1"), "ab".into()), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_signed_key_and_data_dir_have_restricted_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "yi-relay-sec13-{}-{}",
+            std::process::id(),
+            yi_link::random_id()
+        ));
+        let (cert, key) = ensure_self_signed(&dir).unwrap();
+        assert!(cert.is_file());
+        assert!(key.is_file());
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let key_mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(key_mode, 0o600);
+
+        // Pre-existing directory permissions must NOT be clobbered by ensure_data_dir,
+        // while relay-key.pem inside it is still atomically created with 0o600.
+        let existing = std::env::temp_dir().join(format!(
+            "yi-relay-sec13-existing-{}-{}",
+            std::process::id(),
+            yi_link::random_id()
+        ));
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_cert2, key2) = ensure_self_signed(&existing).unwrap();
+        let existing_mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        let key2_mode = std::fs::metadata(&key2).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&existing);
+        assert_eq!(existing_mode, 0o755);
+        assert_eq!(key2_mode, 0o600);
     }
 }

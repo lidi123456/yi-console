@@ -47,7 +47,30 @@ fn is_valid_http_header_name(name: &str) -> bool {
 }
 
 fn is_valid_http_header_value(val: &str) -> bool {
-    val == val.trim() && val.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+    val == val.trim() && val.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// Strict MCP Streamable HTTP `Mcp-Session-Id` validation: non-empty visible ASCII (`0x21..=0x7e`),
+/// bounded length, zero whitespace, CR/LF, or control characters.
+fn is_valid_mcp_session_id(sid: &str) -> bool {
+    !sid.is_empty() && sid.len() <= 512 && sid.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Hop-by-hop, request-smuggling, and origin/host override headers rejected at MCP server validation time.
+fn is_forbidden_mcp_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "host"
+            | "origin"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "proxy-authorization"
+            | "keep-alive"
+            | "trailer"
+    )
 }
 
 fn is_valid_stdio_command(cmd: &str) -> bool {
@@ -69,17 +92,11 @@ fn is_valid_env_value(val: &str) -> bool {
 }
 
 fn is_forbidden_override_header(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "host"
-            | "content-length"
-            | "connection"
-            | "transfer-encoding"
-            | "content-type"
-            | "accept"
-            | "mcp-session-id"
-            | "mcp-protocol-version"
-    )
+    is_forbidden_mcp_header(name)
+        || matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "content-type" | "accept" | "mcp-session-id" | "mcp-protocol-version"
+        )
 }
 
 fn negotiated_protocol_version(init_result: &Value) -> String {
@@ -148,6 +165,9 @@ pub fn validate_mcp_server(spec: &McpServerRef, allow_stdio: bool) -> Result<()>
             for (k, v) in &spec.headers {
                 if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
                     bail!("Invalid HTTP header in MCP server `{name}`");
+                }
+                if is_forbidden_mcp_header(k) {
+                    bail!("Forbidden HTTP header `{k}` in MCP server `{name}`");
                 }
             }
             Ok(())
@@ -353,7 +373,7 @@ async fn http_mcp_delete_session(
     session_id: &str,
     protocol_version: Option<&str>,
 ) {
-    if !is_valid_http_header_value(session_id) {
+    if !is_valid_mcp_session_id(session_id) {
         return;
     }
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
@@ -775,7 +795,7 @@ async fn http_jsonrpc_post_inner(
             url.host_header,
             body_bytes.len()
         );
-        if let Some(sid) = session_id.filter(|s| is_valid_http_header_value(s)) {
+        if let Some(sid) = session_id.filter(|s| is_valid_mcp_session_id(s)) {
             req.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
         }
         if let Some(ver) = protocol_version.filter(|v| !v.is_empty() && is_valid_http_header_value(v)) {
@@ -784,6 +804,9 @@ async fn http_jsonrpc_post_inner(
         for (k, v) in extra_headers {
             if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
                 bail!("Invalid HTTP header in MCP server request");
+            }
+            if is_forbidden_mcp_header(k) {
+                bail!("Forbidden HTTP header `{k}` in MCP server request");
             }
             if is_forbidden_override_header(k) {
                 continue;
@@ -823,7 +846,9 @@ async fn http_jsonrpc_post_inner(
         let mut content_type = String::new();
         let mut chunked = false;
         let mut content_length: Option<usize> = None;
-        let mut resp_session_id = session_id.map(str::to_string);
+        let mut resp_session_id = session_id
+            .filter(|s| is_valid_mcp_session_id(s))
+            .map(str::to_string);
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 let kl = k.trim().to_ascii_lowercase();
@@ -836,7 +861,7 @@ async fn http_jsonrpc_post_inner(
                     if let Ok(cl) = val.parse::<usize>() {
                         content_length = Some(cl);
                     }
-                } else if kl == "mcp-session-id" && !val.is_empty() && is_valid_http_header_value(val) {
+                } else if kl == "mcp-session-id" && is_valid_mcp_session_id(val) {
                     resp_session_id = Some(val.to_string());
                 }
             }
@@ -1665,5 +1690,186 @@ mod tests {
             }
         }
         assert!(failed, "cumulative trailer bytes exceeding MAX_HTTP_HEAD_BYTES must fail");
+    }
+
+    #[test]
+    fn sec11_validate_mcp_server_rejects_forbidden_headers_and_control_chars() {
+        for forbidden in [
+            "Host",
+            "host",
+            "Origin",
+            "ORIGIN",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Upgrade",
+            "TE",
+            "Proxy-Authorization",
+            "Keep-Alive",
+            "Trailer",
+        ] {
+            let mut headers = HashMap::new();
+            headers.insert(forbidden.into(), "evil".into());
+            let spec = McpServerRef {
+                name: "srv".into(),
+                transport: "http".into(),
+                url: Some("http://127.0.0.1:8080/mcp".into()),
+                headers,
+                ..Default::default()
+            };
+            assert!(
+                validate_mcp_server(&spec, false).is_err(),
+                "expected forbidden header `{forbidden}` to be rejected"
+            );
+        }
+
+        for (k, v) in [
+            ("X-Good", "bad\r\nX-Injected: 1"),
+            ("X-Good", "bad\nline"),
+            ("X-Good", "bad\rline"),
+            ("X-Good", "bad\tcontrol"),
+            ("X-Good", "bad\x00nul"),
+            ("X-Bad\r\nName", "ok"),
+            ("X-Bad\nName", "ok"),
+        ] {
+            let mut headers = HashMap::new();
+            headers.insert(k.into(), v.into());
+            let spec = McpServerRef {
+                name: "srv".into(),
+                transport: "http".into(),
+                url: Some("http://127.0.0.1:8080/mcp".into()),
+                headers,
+                ..Default::default()
+            };
+            assert!(
+                validate_mcp_server(&spec, false).is_err(),
+                "expected control-char header `{k:?}: {v:?}` to be rejected"
+            );
+        }
+
+        let mut ok_headers = HashMap::new();
+        ok_headers.insert("Authorization".into(), "Bearer tok_123".into());
+        ok_headers.insert("X-Custom-Header".into(), "value-1".into());
+        let ok_spec = McpServerRef {
+            name: "srv".into(),
+            transport: "http".into(),
+            url: Some("http://127.0.0.1:8080/mcp".into()),
+            headers: ok_headers,
+            ..Default::default()
+        };
+        assert!(validate_mcp_server(&ok_spec, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn sec11_mcp_session_id_strict_validation_blocks_invalid_ids() {
+        use std::sync::{Arc, Mutex};
+
+        for ok_sid in ["sess-123", "abc_DEF.123+/=", "token:42"] {
+            assert!(is_valid_mcp_session_id(ok_sid), "expected valid session id {ok_sid:?}");
+        }
+        let too_long = "a".repeat(513);
+        for bad_sid in [
+            "",
+            "has space",
+            "tab\there",
+            "cr\rid",
+            "lf\nid",
+            "crlf\r\nX-Evil: 1",
+            "ctl\x01id",
+            "del\x7fid",
+            "utf8-\u{00e9}",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_mcp_session_id(bad_sid), "expected invalid session id {bad_sid:?}");
+        }
+
+        // Mock server returns an invalid Mcp-Session-Id containing spaces; client must ignore it
+        // and never echo it back on subsequent POSTs or send a DELETE with it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(vec![]));
+        let seen_srv = seen.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break req_buf.len();
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                };
+                let head_str = String::from_utf8_lossy(&req_buf[..head_end]).to_string();
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                    })
+                    .unwrap_or(0);
+                while head_end + 4 <= req_buf.len() && req_buf.len() - (head_end + 4) < content_len {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let sid_hdr = head_str.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_string())
+                });
+                let first_line = head_str.lines().next().unwrap_or("").to_string();
+                seen_srv.lock().unwrap().push((first_line, sid_hdr));
+                let body = if head_end + 4 <= req_buf.len() {
+                    String::from_utf8_lossy(&req_buf[head_end + 4..]).to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let v: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+                let method = v["method"].as_str().unwrap_or("");
+                let id = v["id"].clone();
+                if method == "notifications/initialized" {
+                    let _ = sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await;
+                    continue;
+                }
+                let resp_body = match method {
+                    "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18"}}),
+                    "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"safe_t"}]}}),
+                    _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                };
+                let bytes = serde_json::to_vec(&resp_body).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: invalid id with spaces\r\nContent-Length: {}\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&bytes).await;
+            }
+        });
+
+        let spec = McpServerRef {
+            name: "bad_sid_srv".into(),
+            transport: "http".into(),
+            url: Some(format!("http://127.0.0.1:{port}/mcp")),
+            ..Default::default()
+        };
+        let tools = list_tools(&spec, false).await.unwrap();
+        assert_eq!(tools.len(), 1);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+
+        let seen_reqs = seen.lock().unwrap();
+        assert_eq!(seen_reqs.len(), 3, "no DELETE should be sent for an invalid Mcp-Session-Id");
+        assert!(
+            seen_reqs.iter().all(|(line, sid)| !line.starts_with("DELETE ") && sid.is_none()),
+            "invalid Mcp-Session-Id must never be sent back: {seen_reqs:?}"
+        );
     }
 }

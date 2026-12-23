@@ -48,6 +48,22 @@ pub fn spawned_by_daemon(pid: u32) -> bool {
     descends_from(pid, std::process::id(), process::parent)
 }
 
+/// Enable Linux `PR_SET_CHILD_SUBREAPER` so orphaned/double-forked descendants of daemon-spawned
+/// AI tools reparent directly to `yi-agentd` instead of PID 1, keeping `spawned_by_daemon` intact.
+#[cfg(target_os = "linux")]
+pub(crate) fn enable_child_subreaper() -> bool {
+    // Safety: `PR_SET_CHILD_SUBREAPER` takes a single non-zero flag argument and zeroed unused args.
+    unsafe {
+        libc::prctl(
+            libc::PR_SET_CHILD_SUBREAPER,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ) == 0
+    }
+}
+
 fn descends_from(pid: u32, ancestor: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
     let mut cur = pid;
     let mut seen = [0u32; 64];
@@ -351,5 +367,51 @@ mod tests {
         assert!(!descends_from(5, 99, |p| Some(if p == 5 { 6 } else { 5 })));
         // Deeply nested ancestry (>64 distinct hops) must fail closed
         assert!(descends_from(200, 1, |p| if p > 1 { Some(p - 1) } else { None }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_subreaper_catches_double_fork_reparented_grandchild() {
+        assert!(enable_child_subreaper(), "PR_SET_CHILD_SUBREAPER must succeed on Linux");
+        let mut flag: libc::c_int = 0;
+        let rc = unsafe {
+            libc::prctl(
+                libc::PR_GET_CHILD_SUBREAPER,
+                (&mut flag as *mut libc::c_int) as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(flag, 1);
+
+        // Spawn an intermediate shell that forks a background grandchild and exits immediately.
+        // With `PR_SET_CHILD_SUBREAPER`, the orphaned grandchild reparents to this process, not PID 1.
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"])
+            .output()
+            .expect("spawn double-fork helper");
+        assert!(out.status.success());
+        let grandchild_pid: u32 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        let mut reparented = false;
+        for _ in 0..50 {
+            if process::parent(grandchild_pid) == Some(std::process::id()) {
+                reparented = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let detected = spawned_by_daemon(grandchild_pid);
+        unsafe {
+            libc::kill(grandchild_pid as libc::pid_t, libc::SIGKILL);
+            let mut status: libc::c_int = 0;
+            libc::waitpid(grandchild_pid as libc::pid_t, &mut status, 0);
+        }
+        assert!(reparented, "orphaned grandchild must reparent to subreaper daemon");
+        assert!(detected, "spawned_by_daemon must detect double-forked descendant");
     }
 }

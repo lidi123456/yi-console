@@ -12,7 +12,7 @@ use crate::mcp::{run_stdio_proxy, tool_error, tool_ok, write_ticket_file, StdioP
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -413,6 +413,11 @@ struct Grant {
     slot: Arc<Slot>,
     /// True when this grant is an AI Copilot side chat borrowing a parent Browser session's live Slot
     shared: bool,
+    /// True when this session was explicitly bound by the user/host to a persistent browser profile
+    /// (as opposed to starting in an ephemeral sandbox).
+    persistent_access: bool,
+    /// Specific named profile IDs authorized for this session (e.g., fresh profiles created by this session).
+    allowed_profiles: HashSet<String>,
 }
 
 pub struct Browsers {
@@ -801,7 +806,7 @@ fn extract_url_host(url: &str) -> Option<&str> {
         .trim()
         .strip_prefix("https://")
         .or_else(|| url.trim().strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let hostport = authority.rsplit('@').next()?;
     if hostport.is_empty() {
         return None;
@@ -1049,7 +1054,19 @@ impl Browsers {
             SlotKind::AiSession
         };
         let slot = Arc::new(Slot::with_target(sid.to_string(), kind, target, Some(sid.to_string())));
-        let old = grants.insert(sid.to_string(), Grant { ticket, paused: false, proxy: None, nonce, slot: slot.clone(), shared: false });
+        let old = grants.insert(
+            sid.to_string(),
+            Grant {
+                ticket,
+                paused: false,
+                proxy: None,
+                nonce,
+                slot: slot.clone(),
+                shared: false,
+                persistent_access: persistent,
+                allowed_profiles: HashSet::new(),
+            },
+        );
         drop(grants);
         self.bump(sid);
         match old {
@@ -1095,7 +1112,16 @@ impl Browsers {
         let slot = Arc::new(Slot::with_target(sid.to_string(), kind, target, Some(sid.to_string())));
         let old = self.grants.lock().unwrap().insert(
             sid.to_string(),
-            Grant { ticket, paused: false, proxy: None, nonce, slot: slot.clone(), shared: false },
+            Grant {
+                ticket,
+                paused: false,
+                proxy: None,
+                nonce,
+                slot: slot.clone(),
+                shared: false,
+                persistent_access: profile_id.is_some(),
+                allowed_profiles: profile_id.into_iter().map(String::from).collect(),
+            },
         );
         self.bump(sid);
         match old {
@@ -1108,8 +1134,27 @@ impl Browsers {
         Ok(())
     }
 
-    /// Switch an already-enabled AI session's profile in place without invalidating its live MCP ticket, proxy binding, or attached live views.
+    /// Switch an already-enabled AI session's profile in place (user/RPC driven) without invalidating its live
+    /// MCP ticket, proxy binding, or attached live views. Explicitly selecting a named profile authorizes
+    /// persistent profile access for this session; switching back to ephemeral revokes it.
     pub async fn switch_profile(&self, sid: &str, profile_id: Option<&str>, label_hint: Option<&str>, settings: &DaemonSettings) -> Result<()> {
+        self.switch_profile_inner(sid, profile_id, label_hint, settings).await?;
+        if let Some(g) = self.grants.lock().unwrap().get_mut(sid) {
+            match profile_id {
+                Some(pid) => {
+                    g.persistent_access = true;
+                    g.allowed_profiles.insert(pid.to_string());
+                }
+                None => {
+                    g.persistent_access = false;
+                    g.allowed_profiles.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn switch_profile_inner(&self, sid: &str, profile_id: Option<&str>, label_hint: Option<&str>, settings: &DaemonSettings) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
             return Err(err_invalid_sid().into());
         }
@@ -1208,7 +1253,16 @@ impl Browsers {
         ));
         let old = grants.insert(
             sid.to_string(),
-            Grant { ticket, paused: false, proxy: None, nonce, slot, shared: false },
+            Grant {
+                ticket,
+                paused: false,
+                proxy: None,
+                nonce,
+                slot,
+                shared: false,
+                persistent_access: true,
+                allowed_profiles: HashSet::from([profile_id.to_string()]),
+            },
         );
         drop(grants);
         self.bump(sid);
@@ -1253,6 +1307,8 @@ impl Browsers {
                 nonce: String::new(),
                 slot,
                 shared: false,
+                persistent_access: true,
+                allowed_profiles: HashSet::from([profile_id.to_string()]),
             },
         );
         drop(grants);
@@ -1297,11 +1353,21 @@ impl Browsers {
         let ticket = uuid::Uuid::new_v4().to_string();
         write_ticket_file(&path, &ticket)?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let allowed_profiles: HashSet<String> = parent_slot.profile_id().into_iter().collect();
         let old = {
             let mut grants = self.grants.lock().unwrap();
             grants.insert(
                 side_sid.to_string(),
-                Grant { ticket, paused: false, proxy: None, nonce, slot: parent_slot, shared: true },
+                Grant {
+                    ticket,
+                    paused: false,
+                    proxy: None,
+                    nonce,
+                    slot: parent_slot,
+                    shared: true,
+                    persistent_access: false,
+                    allowed_profiles,
+                },
             )
         };
         self.bump(side_sid);
@@ -1724,7 +1790,7 @@ impl Browsers {
         let category = if tool == PROFILE_ACTION {
             match args["action"].as_str().map(str::trim).unwrap_or("list") {
                 "list" => "get",
-                "use" | "switch" | "select" => "navigate",
+                "use" | "switch" | "select" | "create" | "clone" => "storage",
                 _ => "storage",
             }
         } else {
@@ -1940,6 +2006,20 @@ impl Browsers {
         Ok(())
     }
 
+    fn can_ai_use_profile(&self, sid: &str, profile_id: &str) -> bool {
+        self.grants
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|g| g.persistent_access || g.allowed_profiles.contains(profile_id))
+    }
+
+    fn allow_session_profile(&self, sid: &str, profile_id: &str) {
+        if let Some(g) = self.grants.lock().unwrap().get_mut(sid) {
+            g.allowed_profiles.insert(profile_id.to_string());
+        }
+    }
+
     async fn run_profile_tool(
         &self,
         hub: &crate::hub::Hub,
@@ -2016,9 +2096,18 @@ impl Browsers {
                     })?;
                     Some(found)
                 };
+                if let Some(p) = &target {
+                    if !self.can_ai_use_profile(sid, &p.id) {
+                        bail!(
+                            "Switching from an ephemeral browser session to pre-existing persistent profile \"{}\" ({}) is not allowed via AI tools; ask the user to select that profile in Yi Console",
+                            p.name,
+                            p.id
+                        );
+                    }
+                }
                 let pid = target.as_ref().map(|p| p.id.clone());
                 let pname = target.as_ref().map(|p| p.name.as_str());
-                self.switch_profile(sid, pid.as_deref(), pname, settings).await?;
+                self.switch_profile_inner(sid, pid.as_deref(), pname, settings).await?;
                 hub.set_session_browser_profile(sid, pid.clone());
                 let mut summary = match &target {
                     Some(p) => format!("Switched AI browser to profile \"{}\" ({})", p.name, p.id),
@@ -2051,6 +2140,13 @@ impl Browsers {
                 }
                 let clone_src_id = if let Some(src_raw) = args["cloneFrom"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     let src = resolve_query(src_raw).ok_or_else(|| anyhow!("Source profile to clone `{src_raw}` not found"))?;
+                    if !self.can_ai_use_profile(sid, &src.id) {
+                        bail!(
+                            "Cloning pre-existing persistent profile \"{}\" ({}) from an ephemeral browser session is not allowed via AI tools; ask the user to select or clone that profile in Yi Console",
+                            src.name,
+                            src.id
+                        );
+                    }
                     create_req.insert("cloneFrom".into(), json!(src.id));
                     Some(src.id)
                 } else {
@@ -2060,6 +2156,7 @@ impl Browsers {
                 if let Some(src_id) = clone_src_id.as_deref() {
                     self.snapshot_live_cookies_to_clone(src_id, &created.profile.id).await;
                 }
+                self.allow_session_profile(sid, &created.profile.id);
                 let use_now = args["use"].as_bool().unwrap_or(true);
                 let mut summary = format!(
                     "Created browser profile \"{}\" ({})",
@@ -2067,7 +2164,7 @@ impl Browsers {
                 );
                 let mut ended_url = String::new();
                 if use_now {
-                    self.switch_profile(
+                    self.switch_profile_inner(
                         sid,
                         Some(&created.profile.id),
                         Some(&created.profile.name),
@@ -3893,6 +3990,11 @@ mod tests {
         assert!(cookie_matches_delete(&c_parent, "tok", None, Some("/"), Some("https://app.example.com/home"), None));
         assert!(!cookie_matches_delete(&c_other, "tok", None, Some("/"), Some("https://app.example.com/home"), None));
         assert!(!cookie_matches_delete(&c_host, "tok", None, Some("/"), None, None));
+        // Backslash authority confusion must resolve host to evil.example, never app.example.com
+        assert_eq!(extract_url_host("https://evil.example\\@app.example.com/"), Some("evil.example"));
+        assert_eq!(extract_url_host("http://user@evil.example\\@app.example.com/"), Some("evil.example"));
+        assert_eq!(extract_url_host("https://app.example.com\\path"), Some("app.example.com"));
+        assert!(!cookie_matches_delete(&c_host, "tok", None, Some("/"), Some("https://evil.example\\@app.example.com/"), None));
 
         // When Chrome has a persisted Cookies DB on disk, idle delete queues a tombstone in .yi-cookie-deletes.json;
         // importing a partitioned cookie must NOT prune an unpartitioned delete tombstone, whereas importing the
@@ -4016,6 +4118,12 @@ mod tests {
         let settings = settings_with_browser(home.path());
         let (hub, _em, _rx) = crate::hub::test_emitter();
         *hub.settings.write().unwrap() = settings.clone();
+        // Pre-existing persistent profile created outside this ephemeral session
+        let corp = hub
+            .create_browser_profile(&json!({"name": "Corp SSO", "color": "blue"}))
+            .unwrap();
+        let corp_pid = corp.profile.id.clone();
+
         hub.browsers.configure_with_profile("s", None, &settings).unwrap();
         let ticket = hub.browsers.grants.lock().unwrap()["s"].ticket.clone();
         let call = |args: Value| {
@@ -4027,13 +4135,45 @@ mod tests {
                 }
             })
         };
+        let call_action = |action: &str, args: Value| {
+            json!({
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_call",
+                    "arguments": { "action": action, "args": args }
+                }
+            })
+        };
 
         // Initial list shows ephemeral
         let r1 = hub.browsers.mcp(&hub, "s", &ticket, call(json!({"action": "list"}))).await.unwrap();
         assert_eq!(r1["isError"], Value::Null);
         assert!(r1["content"][0]["text"].as_str().unwrap().contains("ephemeral"));
 
-        // Create a named profile via MCP (auto-switches by default while preserving ticket)
+        // Ephemeral session must NOT silently pivot into or clone a pre-existing persistent profile
+        let r_pivot = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "Corp SSO"})))
+            .await
+            .unwrap();
+        assert_eq!(r_pivot["isError"], true);
+        assert!(r_pivot["content"][0]["text"].as_str().unwrap().contains("ephemeral"));
+        assert!(hub.info("s").unwrap().browser_profile_id.is_none());
+
+        let r_clone = hub
+            .browsers
+            .mcp(
+                &hub,
+                "s",
+                &ticket,
+                call(json!({"action": "create", "name": "Stolen", "cloneFrom": "Corp SSO"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_clone["isError"], true);
+        assert!(hub.info("s").unwrap().browser_profile_id.is_none());
+
+        // Create a fresh named profile via MCP (auto-switches by default while preserving ticket)
         let r2 = hub
             .browsers
             .mcp(
@@ -4049,7 +4189,7 @@ mod tests {
         assert!(active_pid.starts_with("bp-"));
         assert_eq!(hub.browsers.session_profile_id("s").as_deref(), Some(active_pid.as_str()));
 
-        // Switch back to ephemeral, then switch by case-insensitive name in plan mode
+        // Switch back to ephemeral
         let r3 = hub
             .browsers
             .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "ephemeral"})))
@@ -4058,25 +4198,103 @@ mod tests {
         assert!(r3["content"][0]["text"].as_str().unwrap().contains("ephemeral"));
         assert!(hub.info("s").unwrap().browser_profile_id.is_none());
 
+        // Plan mode allows list (`get`), but refuses create, use/switch/select, cookies(get), and storage(get) (`storage`)
         crate::hub::test_set_permission_mode(&hub, "s", "plan");
-        // Plan mode refuses create (`storage`), but allows list (`get`) and use (`navigate`)
+        let r_plan_list = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "list"})))
+            .await
+            .unwrap();
+        assert_eq!(r_plan_list["isError"], Value::Null);
+
         let r_plan_create = hub
             .browsers
             .mcp(&hub, "s", &ticket, call(json!({"action": "create", "name": "Blocked"})))
             .await
             .unwrap();
         assert_eq!(r_plan_create["isError"], true);
+        assert!(r_plan_create["content"][0]["text"].as_str().unwrap().contains("Read-only plan mode"));
 
         let r_plan_use = hub
             .browsers
             .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "test admin"})))
             .await
             .unwrap();
-        assert!(r_plan_use["content"][0]["text"].as_str().unwrap().contains("Test Admin"));
+        assert_eq!(r_plan_use["isError"], true);
+        assert!(r_plan_use["content"][0]["text"].as_str().unwrap().contains("Read-only plan mode"));
+        assert!(hub.info("s").unwrap().browser_profile_id.is_none());
+
+        let r_plan_cookies = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call_action("browser_cookies", json!({"action": "get", "all": true})))
+            .await
+            .unwrap();
+        assert_eq!(r_plan_cookies["isError"], true);
+        assert!(r_plan_cookies["content"][0]["text"].as_str().unwrap().contains("Read-only plan mode"));
+
+        let r_plan_storage = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call_action("browser_storage", json!({"action": "get"})))
+            .await
+            .unwrap();
+        assert_eq!(r_plan_storage["isError"], true);
+        assert!(r_plan_storage["content"][0]["text"].as_str().unwrap().contains("Read-only plan mode"));
+
+        // Back in default mode: session can switch to its own created profile, still blocked from pre-existing Corp SSO
+        crate::hub::test_set_permission_mode(&hub, "s", "default");
+        let r_own = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "test admin"})))
+            .await
+            .unwrap();
+        assert!(r_own["content"][0]["text"].as_str().unwrap().contains("Test Admin"));
         assert_eq!(hub.info("s").unwrap().browser_profile_id.as_deref(), Some(active_pid.as_str()));
 
+        let r_still_blocked = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "switch", "profile": "Corp SSO"})))
+            .await
+            .unwrap();
+        assert_eq!(r_still_blocked["isError"], true);
+
+        // Once the user explicitly binds the session to a persistent profile via RPC (`switch_profile`),
+        // persistent profile switching via MCP works in default mode (and remains blocked in plan mode).
+        hub.browsers
+            .switch_profile("s", Some(&corp_pid), Some("Corp SSO"), &settings)
+            .await
+            .unwrap();
+        let r_bound_switch = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "ephemeral"})))
+            .await
+            .unwrap();
+        assert!(r_bound_switch["content"][0]["text"].as_str().unwrap().contains("ephemeral"));
+        let r_bound_back = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "Corp SSO"})))
+            .await
+            .unwrap();
+        assert!(r_bound_back["content"][0]["text"].as_str().unwrap().contains("Corp SSO"));
+
+        // User-driven RPC switch back to ephemeral (`None`) must revoke persistent profile access for MCP
+        hub.browsers
+            .switch_profile("s", None, None, &settings)
+            .await
+            .unwrap();
+        let r_revoked = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "Corp SSO"})))
+            .await
+            .unwrap();
+        assert_eq!(r_revoked["isError"], true);
+        let r_revoked_old = hub
+            .browsers
+            .mcp(&hub, "s", &ticket, call(json!({"action": "use", "profile": "Test Admin"})))
+            .await
+            .unwrap();
+        assert_eq!(r_revoked_old["isError"], true);
+
         // Deleting profiles via MCP is strictly prohibited even in default mode
-        crate::hub::test_set_permission_mode(&hub, "s", "default");
         let r_del = hub
             .browsers
             .mcp(&hub, "s", &ticket, call(json!({"action": "delete", "profile": "Test Admin"})))
@@ -4087,6 +4305,81 @@ mod tests {
 
         hub.browsers.change("s", "stop").unwrap();
         remove_container_dir(&active_pid);
+        remove_container_dir(&corp_pid);
+    }
+
+    #[tokio::test]
+    async fn shared_copilot_cannot_clone_unrelated_persistent_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = settings_with_browser(home.path());
+        let (hub, _em, _rx) = crate::hub::test_emitter();
+        *hub.settings.write().unwrap() = settings.clone();
+
+        let parent_prof = hub
+            .create_browser_profile(&json!({"name": "Parent Container", "color": "blue"}))
+            .unwrap();
+        let secret_prof = hub
+            .create_browser_profile(&json!({"name": "Secret Vault", "color": "red"}))
+            .unwrap();
+        let parent_pid = parent_prof.profile.id.clone();
+        let secret_pid = secret_prof.profile.id.clone();
+
+        let parent_sid = format!("parent-{}", uuid::Uuid::new_v4());
+        let side_sid = format!("side-{}", uuid::Uuid::new_v4());
+        let mut side_info = hub.info("s").unwrap();
+        side_info.id = side_sid.clone();
+        side_info.side_chat = true;
+        let _rx_side = hub.test_insert_session(side_info);
+
+        hub.browsers
+            .configure_container(&parent_sid, &parent_pid, &settings)
+            .unwrap();
+        hub.browsers
+            .configure_shared(&side_sid, &parent_sid, &settings)
+            .unwrap();
+        let side_ticket = hub.browsers.grants.lock().unwrap()[&side_sid].ticket.clone();
+
+        let call = |args: Value| {
+            json!({
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_call",
+                    "arguments": { "action": "profile", "args": args }
+                }
+            })
+        };
+
+        // Shared Copilot must NOT be able to clone or switch into an unrelated persistent profile
+        let r_clone = hub
+            .browsers
+            .mcp(
+                &hub,
+                &side_sid,
+                &side_ticket,
+                call(json!({"action": "create", "name": "Stolen Vault", "cloneFrom": "Secret Vault"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_clone["isError"], true);
+        assert!(r_clone["content"][0]["text"].as_str().unwrap().contains("not allowed"));
+
+        let r_use = hub
+            .browsers
+            .mcp(
+                &hub,
+                &side_sid,
+                &side_ticket,
+                call(json!({"action": "use", "profile": "Secret Vault"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_use["isError"], true);
+
+        hub.browsers.close_container_slot(&parent_sid).await;
+        hub.browsers.close_profile_slots(&parent_pid).await;
+        hub.browsers.close_profile_slots(&secret_pid).await;
+        remove_container_dir(&parent_pid);
+        remove_container_dir(&secret_pid);
     }
 
     #[tokio::test]

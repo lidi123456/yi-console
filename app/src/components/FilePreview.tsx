@@ -369,6 +369,57 @@ const IMG_MIME: Record<string, string> = {
   ico: 'image/x-icon',
 };
 
+/** Resolve a workspace Markdown image path strictly inside `root` (or `dir` when `root` is omitted),
+ *  rejecting UNC paths, drive-relative paths, NUL/control characters, and `..` / absolute escapes outside the workspace. */
+export function resolveWorkspaceImagePath(dir: string, raw: string, root?: string): string | null {
+  const trimmedRaw = raw.trim();
+  if (!trimmedRaw) return null;
+  for (let i = 0; i < trimmedRaw.length; i++) {
+    const code = trimmedRaw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return null;
+  }
+  if (/^[\\/]{2}/.test(trimmedRaw)) return null;
+
+  const rel = decodeRelPath(trimmedRaw).trim();
+  if (!rel) return null;
+  for (let i = 0; i < rel.length; i++) {
+    const code = rel.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return null;
+  }
+  if (/^[\\/]{2}/.test(rel)) return null;
+  if (/^[a-zA-Z]:(?![\\/])/.test(rel)) return null;
+
+  const baseRoot = (root && root.trim()) || dir.trim();
+  if (!baseRoot) return null;
+
+  const normBase = resolvePath(baseRoot, '.').replace(/\\/g, '/');
+  const normRoot = /^[a-zA-Z]:\/$/.test(normBase)
+    ? normBase.toLowerCase()
+    : normBase === '/'
+      ? '/'
+      : /^[a-zA-Z]:\//.test(normBase)
+        ? normBase.replace(/\/+$/, '').toLowerCase()
+        : normBase.replace(/\/+$/, '');
+  const baseIsUnc = normRoot.startsWith('//');
+
+  const abs = resolvePath(dir, rel, root);
+  const absSlash = abs.replace(/\\/g, '/');
+  if (absSlash.startsWith('//') && !baseIsUnc) return null;
+
+  const normAbs = /^[a-zA-Z]:\/$/.test(absSlash)
+    ? absSlash.toLowerCase()
+    : absSlash === '/'
+      ? '/'
+      : /^[a-zA-Z]:\//.test(absSlash)
+        ? absSlash.replace(/\/+$/, '').toLowerCase()
+        : absSlash.replace(/\/+$/, '');
+
+  if (normAbs === normRoot) return null;
+  const prefix = normRoot.endsWith('/') ? normRoot : `${normRoot}/`;
+  if (!normAbs.startsWith(prefix)) return null;
+  return abs;
+}
+
 /** Render top-level blocks with math placeholders and source-line anchors for split scroll sync and outline jumps */
 export function renderMdPreview(src: string): { html: string; maths: MathItem[]; marker: string } {
   const maths: MathItem[] = [];
@@ -403,14 +454,22 @@ export function renderMdPreview(src: string): { html: string; maths: MathItem[];
     }
     line += (t.raw.match(/\n/g) ?? []).length;
   }
-  // Defer relative & Windows-drive images (`C:/...`) to `data-src` BEFORE DOMPurify so DOMPurify does not strip
-  // single-letter drive prefixes as unknown URI schemes, while leaving real `2+`-char schemes (including `javascript:`)
-  // in `src` for DOMPurify to validate or strip.
+  // Defer relative & Windows-drive images (`C:/...`) to a per-render random marker attribute BEFORE DOMPurify so
+  // DOMPurify does not strip single-letter drive prefixes as unknown URI schemes, while raw attacker-supplied
+  // `data-src` and navigation-bypass attributes (`download`, `target`, `formaction`) are stripped during sanitization.
+  const imgSrcAttr = `data-yi-src-${marker}`;
   const preSanitize = html.replace(
     /<img([^>]*?)\ssrc="(?![a-zA-Z][a-zA-Z0-9+.-]+:|\/\/|#)([^"]*)"/g,
-    '<img$1 data-src="$2"',
+    `<img$1 ${imgSrcAttr}="$2"`,
   );
-  const clean = previewPurify ? previewPurify.sanitize(preSanitize, { FORBID_TAGS: ['style'] }) : preSanitize;
+  const clean = previewPurify
+    ? previewPurify.sanitize(preSanitize, {
+        FORBID_TAGS: ['style'],
+        FORBID_ATTR: ['download', 'target', 'formaction', 'data-src'],
+        ADD_ATTR: [imgSrcAttr],
+        ADD_URI_SAFE_ATTR: [imgSrcAttr],
+      })
+    : preSanitize;
   return { html: clean, maths, marker };
 }
 
@@ -546,11 +605,17 @@ export function MdPreview({
     });
     enhanceTables(el, copiedUntil.current);
     measure();
-    for (const img of el.querySelectorAll<HTMLImageElement>('img[data-src]')) {
-      const raw = img.dataset.src ?? '';
-      const rel = decodeRelPath(raw);
-      const abs = resolvePath(dir, rel, root);
-      const mime = IMG_MIME[rel.slice(rel.lastIndexOf('.') + 1).toLowerCase()];
+    const imgSrcAttr = `data-yi-src-${model.marker}`;
+    for (const img of el.querySelectorAll<HTMLImageElement>(`img[${imgSrcAttr}]`)) {
+      const raw = img.getAttribute(imgSrcAttr) ?? '';
+      const abs = resolveWorkspaceImagePath(dir, raw, root);
+      if (!abs) {
+        img.removeAttribute(imgSrcAttr);
+        continue;
+      }
+      const base = abs.slice(Math.max(abs.lastIndexOf('/'), abs.lastIndexOf('\\')) + 1);
+      const dot = base.lastIndexOf('.');
+      const mime = dot >= 0 ? IMG_MIME[base.slice(dot + 1).toLowerCase()] : undefined;
       if (!mime) continue;
       const p = imgs.current.getOrLoad(abs, () =>
         rpc<{ base64: string }>(hostId, 'fs.read', { path: abs, image: true }).then((r) => `data:${mime};base64,${r.base64}`),
