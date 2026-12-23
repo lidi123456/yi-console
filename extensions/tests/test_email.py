@@ -190,9 +190,19 @@ class MockImapServer:
         self.folders: Dict[str, Dict[str, Any]] = {
             "INBOX": {"uidvalidity": uidvalidity, "next_uid": 1, "messages": []},
             "Sent": {"uidvalidity": uidvalidity + 1, "next_uid": 1, "messages": []},
-            "Archive/2026": {"uidvalidity": uidvalidity + 2, "next_uid": 1, "messages": []},
-            "Shared/ReadOnly": {"uidvalidity": uidvalidity + 3, "next_uid": 1, "messages": [], "readonly": True},
-            email_mod.encode_imap_utf7("\u91cd\u8981"): {"uidvalidity": uidvalidity + 4, "next_uid": 1, "messages": []},
+            "Archive": {"uidvalidity": uidvalidity + 2, "next_uid": 1, "messages": [], "flags": [r"\HasChildren"]},
+            "Archive/2026": {"uidvalidity": uidvalidity + 3, "next_uid": 1, "messages": []},
+            "Archive/2025": {"uidvalidity": uidvalidity + 4, "next_uid": 1, "messages": []},
+            "Shared/ReadOnly": {"uidvalidity": uidvalidity + 5, "next_uid": 1, "messages": [], "readonly": True},
+            "[Container]": {
+                "uidvalidity": uidvalidity + 6,
+                "next_uid": 1,
+                "messages": [],
+                "flags": [r"\Noselect", r"\HasChildren"],
+            },
+            "[Container]/Alerts": {"uidvalidity": uidvalidity + 7, "next_uid": 1, "messages": []},
+            email_mod.encode_imap_utf7("R&D"): {"uidvalidity": uidvalidity + 8, "next_uid": 1, "messages": []},
+            email_mod.encode_imap_utf7("\u91cd\u8981"): {"uidvalidity": uidvalidity + 9, "next_uid": 1, "messages": []},
         }
         self._idle_clients: List[Tuple[socket.socket, str]] = []
         self.idle_entered_event = threading.Event()
@@ -320,10 +330,11 @@ class MockImapServer:
                             self._send(f'* ID ("name" "MockIMAP" "version" "1.0")\r\n{tag} OK ID completed\r\n')
                         elif cmd == "LIST":
                             with parent.lock:
-                                names = list(parent.folders.keys())
-                            for fname in names:
+                                entries = [(fname, list(box.get("flags") or [r"\HasNoChildren"])) for fname, box in parent.folders.items()]
+                            for fname, fflags in entries:
                                 escaped = fname.replace("\\", "\\\\").replace('"', '\\"')
-                                self._send(f'* LIST (\\HasNoChildren) "/" "{escaped}"\r\n')
+                                flag_str = " ".join(fflags)
+                                self._send(f'* LIST ({flag_str}) "/" "{escaped}"\r\n')
                             self._send(f"{tag} OK LIST completed\r\n")
                         elif cmd in ("SELECT", "EXAMINE"):
                             folder_name = _unquote_imap_arg(rest)
@@ -331,6 +342,9 @@ class MockImapServer:
                                 box = parent.folders.get(folder_name)
                                 if box is None:
                                     self._send(f"{tag} NO Mailbox does not exist\r\n")
+                                    continue
+                                if any(f.lower() == r"\noselect" for f in (box.get("flags") or [])):
+                                    self._send(f"{tag} NO Mailbox is not selectable (\\Noselect)\r\n")
                                     continue
                                 selected = folder_name
                                 count = len(box["messages"])
@@ -779,6 +793,7 @@ class TestEmailManifestAndCodeHygiene(unittest.TestCase):
             "smtpPort",
             "smtpSecurity",
             "folder",
+            "includeSubfolders",
             "pollIntervalSec",
             "useIdle",
             "markSeen",
@@ -793,7 +808,14 @@ class TestEmailManifestAndCodeHygiene(unittest.TestCase):
         self.assertEqual(email_mod.conn._mcp_server_name, "email")
         self.assertEqual(
             set(email_mod.conn._mcp_tools.keys()),
-            {"email_list_folders", "email_search", "email_read", "email_send"},
+            {
+                "email_list_folders",
+                "email_search",
+                "email_read",
+                "email_send",
+                "email_get_watch_folders",
+                "email_set_watch_folders",
+            },
         )
 
     def test_zero_cjk_characters_in_code_and_manifest(self):
@@ -2213,6 +2235,258 @@ class TestEmailConnectorE2E(unittest.TestCase):
         self.assertEqual(code, 0, res)
         self.assertGreaterEqual(len(self.imap.id_commands), 1)
         self.assertIn("YiConsole", self.imap.id_commands[0])
+
+    def test_imap_watch_folders_multi_folder_subfolders_noselect_and_idle_hot_reload(self):
+        # Comma-separated folder config check_config verifies every configured folder
+        code_ok, res_ok = email_mod.check_config_dict(self._make_config(folder="INBOX, Archive/2026"))
+        self.assertEqual(code_ok, 0, res_ok)
+        self.assertIn("folders=INBOX, Archive/2026", res_ok["detail"])
+
+        code_bad, res_bad = email_mod.check_config_dict(self._make_config(folder="INBOX, MissingFolder"))
+        self.assertEqual(code_bad, 1)
+        self.assertIn("MissingFolder", res_bad["error"])
+
+        # Seed historical emails BEFORE starting poller (must NOT flood!)
+        self.imap.add_message(
+            build_raw_email(
+                sender="seed@example.com",
+                to="bot@example.com",
+                subject="Old Inbox Seed",
+                body_text="Historical inbox",
+                message_id="<imap-seed-inbox@example.com>",
+            ),
+            folder="INBOX",
+        )
+        self.imap.add_message(
+            build_raw_email(
+                sender="seed@example.com",
+                to="bot@example.com",
+                subject="Old Archive Seed",
+                body_text="Historical archive",
+                message_id="<imap-seed-arch@example.com>",
+            ),
+            folder="Archive/2026",
+        )
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                # 1) \Noselect container rejected without include_subfolders, allowed with include_subfolders=True!
+                with self.assertRaises(ValueError) as ctx_ns:
+                    await email_mod.tool_set_watch_folders({"mode": "replace", "folders": ["[Container]"], "include_subfolders": False})
+                self.assertIn("Noselect", str(ctx_ns.exception))
+
+                res_ns = await email_mod.tool_set_watch_folders({
+                    "mode": "replace",
+                    "folders": ["[Container]"],
+                    "include_subfolders": True,
+                })
+                self.assertEqual(res_ns["effectiveFolders"], ["[Container]/Alerts"])
+
+                # Subfolder expansion + exclusion on Archive
+                res_arch = await email_mod.tool_set_watch_folders({
+                    "mode": "replace",
+                    "folders": ["Archive"],
+                    "include_subfolders": True,
+                    "exclude_folders": ["Archive/2025"],
+                })
+                self.assertEqual(res_arch["effectiveFolders"], ["Archive", "Archive/2026"])
+
+                # Reset back to INBOX default before starting live IDLE poller
+                await email_mod.tool_set_watch_folders({"mode": "reset"})
+
+                # 2) Live ImapPoller blocked in RFC 2177 IDLE (30s renew): adding Archive/2026 wakes IDLE immediately!
+                self.imap.idle_entered_event.clear()
+                live_poller = email_mod.ImapPoller(
+                    email_mod.conn,
+                    email_mod.state_store,
+                    idle_renew_sec=30.0,
+                    poll_interval_override_sec=0.1,
+                )
+                task = live_poller.start()
+                try:
+                    entered = await asyncio.to_thread(self.imap.idle_entered_event.wait, 5.0)
+                    self.assertTrue(entered, "Single-folder IMAP poller must enter IDLE")
+                    done_before = self.imap.done_count
+
+                    t0 = time.monotonic()
+                    res_add = await email_mod.tool_set_watch_folders({"mode": "add", "folders": ["Archive/2026"]})
+                    self.assertEqual(res_add["effectiveFolders"], ["INBOX", "Archive/2026"])
+
+                    # Wait for IDLE DONE + baseline of Archive/2026 (should happen in < 2s, NOT 30s!)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and (
+                        self.imap.done_count <= done_before
+                        or email_mod.state_store.get_imap_cursor("Archive/2026")[0] is None
+                    ):
+                        await asyncio.sleep(0.03)
+                    self.assertLess(time.monotonic() - t0, 4.0)
+                    self.assertGreater(self.imap.done_count, done_before)
+                    self.assertEqual(self.pushed_events, [], "Newly added Archive/2026 must baseline without flooding")
+
+                    # Deliver a new email with attachment into Archive/2026 -> ingested with folder-qualified fetchRef!
+                    att_payload = b"multi-folder-imap-attachment"
+                    self.imap.add_message(
+                        build_raw_email(
+                            sender="ops@example.com",
+                            to="bot@example.com",
+                            subject="Archive Alert",
+                            body_text="Delivered to Archive/2026",
+                            message_id="<imap-arch-live@example.com>",
+                            attachments=[("alert.txt", "text/plain", att_payload)],
+                        ),
+                        folder="Archive/2026",
+                    )
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and len(self.pushed_events) == 0:
+                        await asyncio.sleep(0.03)
+                    self.assertEqual(len(self.pushed_events), 1)
+                    ev = self.pushed_events[0]
+                    self.assertEqual(ev["event_id"], "<imap-arch-live@example.com>")
+                    self.assertEqual(ev["meta"]["folder"], "Archive/2026")
+                    self.assertTrue(ev["attachments"][0]["fetchRef"].startswith("Archive/2026|"))
+
+                    # media/fetch and context/read work seamlessly on the non-INBOX email!
+                    med = await email_mod.handle_media({"fetchRef": ev["attachments"][0]["fetchRef"]})
+                    self.assertEqual(base64.b64decode(med["dataBase64"]), att_payload)
+                    ctx = await email_mod.handle_context({"threadId": ev["thread_id"], "limit": 5})
+                    self.assertEqual(len(ctx["messages"]), 1)
+                    self.assertIn("Delivered to Archive/2026", ctx["messages"][0]["text"])
+
+                    # Resetting back to single folder (INBOX) seamlessly re-enters RFC 2177 IDLE!
+                    idle_before_reset = self.imap.idle_count
+                    await email_mod.tool_set_watch_folders({"mode": "reset"})
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and self.imap.idle_count <= idle_before_reset:
+                        await asyncio.sleep(0.03)
+                    self.assertGreater(self.imap.idle_count, idle_before_reset)
+                finally:
+                    live_poller.stop()
+                    await asyncio.wait_for(task, timeout=5.0)
+
+        asyncio.run(_run())
+
+    def test_imap_review_regressions_reply_folder_preservation_ampersand_utf7_and_noselect_check_config(self):
+        # 1) Minor #11: check_config accepts \Noselect container when includeSubfolders=True, rejects when False
+        code_ns_fail, _ = email_mod.check_config_dict(
+            self._make_config(folder="[Container]", includeSubfolders=False)
+        )
+        self.assertEqual(code_ns_fail, 1)
+        code_ns_ok, res_ns_ok = email_mod.check_config_dict(
+            self._make_config(folder="[Container]", includeSubfolders=True)
+        )
+        self.assertEqual(code_ns_ok, 0, res_ns_ok)
+
+        # 2) Major #4: ASCII folder name containing '&' ("R&D" -> wire "R&-D") works across quote/select/watch/read
+        self.assertEqual(email_mod.quote_imap_mailbox("R&D"), '"R&-D"')
+        self.assertEqual(email_mod.quote_imap_mailbox("R&-D"), '"R&-D"')
+        rd_wire = email_mod.encode_imap_utf7("R&D")
+        self.assertEqual(rd_wire, "R&-D")
+
+        # Put an unrelated email at UID 1 in INBOX, and a target thread at UID 1 in Archive/2026!
+        self.imap.add_message(
+            build_raw_email(
+                sender="unrelated@example.com",
+                to="bot@example.com",
+                subject="SECRET UNRELATED INBOX UID 1",
+                body_text="Must NEVER leak into Archive/2026 thread context!",
+                message_id="<unrelated-inbox-1@example.com>",
+            ),
+            folder="INBOX",
+        )
+        self.imap.add_message(
+            build_raw_email(
+                sender="seed-rd@example.com",
+                to="bot@example.com",
+                subject="R&D Baseline",
+                body_text="Old R&D",
+                message_id="<rd-seed@example.com>",
+            ),
+            folder=rd_wire,
+        )
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                # Watch INBOX, Archive/2026, and R&D
+                res_set = await email_mod.tool_set_watch_folders({
+                    "mode": "replace",
+                    "folders": ["INBOX", "Archive/2026", "R&D"],
+                })
+                self.assertEqual(res_set["effectiveFolders"], ["INBOX", "Archive/2026", "R&D"])
+                cfg = email_mod.load_active_config()
+                poller = email_mod.ImapPoller(email_mod.conn, email_mod.state_store)
+                await poller.sync_once_isolated(cfg)  # baseline all 3
+
+                # Add new email at UID 1 in Archive/2026 AND new email in R&D
+                uid_arch = self.imap.add_message(
+                    build_raw_email(
+                        sender="alice@example.com",
+                        to="bot@example.com",
+                        subject="Archive Thread",
+                        body_text="Real Archive/2026 body",
+                        message_id="<arch-thread-1@example.com>",
+                    ),
+                    folder="Archive/2026",
+                )
+                self.assertEqual(uid_arch, 1, "Archive/2026 UID 1 intentionally collides with INBOX UID 1")
+                self.imap.add_message(
+                    build_raw_email(
+                        sender="rd@example.com",
+                        to="bot@example.com",
+                        subject="R&D Update",
+                        body_text="Hello from R&D",
+                        message_id="<rd-new-1@example.com>",
+                    ),
+                    folder=rd_wire,
+                )
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(
+                    {e["event_id"] for e in self.pushed_events},
+                    {"<arch-thread-1@example.com>", "<rd-new-1@example.com>"},
+                )
+
+                # Blocker #1 (part 1): Bot replies to Archive/2026 thread -> folder MUST stay "Archive/2026",
+                # and context/read MUST NOT select INBOX UID 1!
+                await email_mod.handle_outbox({
+                    "action": "reply",
+                    "bot": {"id": "bot1", "name": "OpsBot"},
+                    "target": {"threadId": "email:arch-thread-1@example.com", "channelId": "alice@example.com"},
+                    "payload": {"text": "Got it!"},
+                })
+                th_after_reply = email_mod.state_store.get_thread("email:arch-thread-1@example.com")
+                assert th_after_reply is not None
+                self.assertEqual(th_after_reply.get("folder"), "Archive/2026")
+                ctx_after_reply = await email_mod.handle_context({"threadId": "email:arch-thread-1@example.com", "limit": 10})
+                ctx_texts = "\n".join(m["text"] for m in ctx_after_reply["messages"])
+                self.assertIn("Real Archive/2026 body", ctx_texts)
+                self.assertNotIn("SECRET UNRELATED INBOX UID 1", ctx_texts)
+
+                # Blocker #1 (part 2): Later reply on same thread arrives in INBOX (UID 2) -> cached UIDs MUST
+                # reset to [2] (NOT [1, 2], which would leak unrelated INBOX UID 1!).
+                uid_inbox_reply = self.imap.add_message(
+                    build_raw_email(
+                        sender="alice@example.com",
+                        to="bot@example.com",
+                        subject="Re: Archive Thread",
+                        body_text="Follow-up landed in INBOX",
+                        message_id="<arch-thread-2@example.com>",
+                        in_reply_to="<arch-thread-1@example.com>",
+                        references="<arch-thread-1@example.com>",
+                    ),
+                    folder="INBOX",
+                )
+                await poller.sync_once_isolated(cfg)
+                th_moved = email_mod.state_store.get_thread("email:arch-thread-1@example.com")
+                assert th_moved is not None
+                self.assertEqual(th_moved.get("folder"), "INBOX")
+                self.assertEqual(th_moved.get("uids"), [uid_inbox_reply])
+                ctx_moved = await email_mod.handle_context({"threadId": "email:arch-thread-1@example.com", "limit": 10})
+                moved_texts = "\n".join(m["text"] for m in ctx_moved["messages"])
+                self.assertIn("Follow-up landed in INBOX", moved_texts)
+                self.assertNotIn("SECRET UNRELATED INBOX UID 1", moved_texts)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

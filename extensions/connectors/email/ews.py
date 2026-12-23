@@ -349,6 +349,8 @@ class EwsClient:
         self._http = NtlmHttpClient(ews_url, ssl_context=ssl_context)
         self._redact = secret_redactor or (lambda s: s.replace(password, "***") if password else s)
         self._folder_id_cache: Dict[str, str] = {}
+        self._known_folder_ids: set[str] = set()
+        self._inbox_folder_id: str = ""
 
     def close(self) -> None:
         self._http.close()
@@ -464,51 +466,197 @@ class EwsClient:
             raise EwsAuthError(f"{rcode}: {rtext}", code=rcode)
         raise EwsError(f"{rcode}: {rtext}" if rcode else rtext, code=rcode, permanent=(rcode in _EWS_PERMANENT_CODES))
 
+    def invalidate_folder_cache(self, folder_name: Optional[str] = None) -> None:
+        """Clear cached folder ID mappings (all or a specific folder name)."""
+        if folder_name is None:
+            self._folder_id_cache.clear()
+            self._known_folder_ids.clear()
+            return
+        clean = str(folder_name or "").strip()
+        if clean:
+            self._known_folder_ids.discard(clean)
+            self._folder_id_cache.pop(clean.lower(), None)
+
     def list_folders(self, *, timeout: float = 15.0) -> List[Dict[str, Any]]:
-        body = (
-            '<m:FindFolder Traversal="Deep">'
-            "<m:FolderShape>"
-            "<t:BaseShape>Default</t:BaseShape>"
-            "</m:FolderShape>"
-            '<m:IndexedPageFolderView MaxEntriesReturned="200" Offset="0" BasePoint="Beginning"/>'
-            "<m:ParentFolderIds>"
-            '<t:DistinguishedFolderId Id="msgfolderroot"/>'
-            "</m:ParentFolderIds>"
-            "</m:FindFolder>"
-        )
-        root, _ = self._soap_call(body, timeout=timeout)
-        msg_el = root.find(".//m:FindFolderResponseMessage", NS_MAP)
-        self._check_response_message(msg_el)
-        folders: List[Dict[str, Any]] = []
-        assert msg_el is not None
-        for f in msg_el.findall(".//t:Folder", NS_MAP):
-            fid_el = f.find("t:FolderId", NS_MAP)
-            fid = fid_el.attrib.get("Id", "") if fid_el is not None else ""
-            dname = _t_text(f, "t:DisplayName")
-            if not dname:
-                continue
-            self._folder_id_cache[dname.lower()] = fid
-            folders.append({
-                "name": dname,
-                "displayName": dname,
-                "folderId": fid,
-                "delimiter": "/",
-                "flags": [],
-            })
-        # Also ensure INBOX is discoverable by standard name.
-        if not any(f["name"].lower() == "inbox" for f in folders):
+        raw_nodes: List[Dict[str, Any]] = []
+        seen_raw_fids: set[str] = set()
+        offset = 0
+        for _page in range(5):
+            body = (
+                '<m:FindFolder Traversal="Deep">'
+                "<m:FolderShape>"
+                "<t:BaseShape>Default</t:BaseShape>"
+                "<t:AdditionalProperties>"
+                '<t:FieldURI FieldURI="folder:ParentFolderId"/>'
+                "</t:AdditionalProperties>"
+                "</m:FolderShape>"
+                f'<m:IndexedPageFolderView MaxEntriesReturned="200" Offset="{offset}" BasePoint="Beginning"/>'
+                "<m:ParentFolderIds>"
+                '<t:DistinguishedFolderId Id="msgfolderroot"/>'
+                "</m:ParentFolderIds>"
+                "</m:FindFolder>"
+            )
+            root, _ = self._soap_call(body, timeout=timeout)
+            msg_el = root.find(".//m:FindFolderResponseMessage", NS_MAP)
+            self._check_response_message(msg_el)
+            assert msg_el is not None
+            # Count ALL folder types (including Calendar/Contacts/Tasks/SearchFolder) for paging offset,
+            # while only ingesting mail folders (<t:Folder>).
+            all_folder_elems = msg_el.findall(".//t:Folders/*", NS_MAP)
+            if not all_folder_elems:
+                all_folder_elems = msg_el.findall(".//m:Folders/*", NS_MAP)
+            page_elems = msg_el.findall(".//t:Folder", NS_MAP)
+            for f in page_elems:
+                fid_el = f.find("t:FolderId", NS_MAP)
+                fid = fid_el.attrib.get("Id", "").strip() if fid_el is not None else ""
+                if fid:
+                    if fid in seen_raw_fids:
+                        continue
+                    seen_raw_fids.add(fid)
+                pfid_el = f.find("t:ParentFolderId", NS_MAP)
+                parent_fid = pfid_el.attrib.get("Id", "").strip() if pfid_el is not None else ""
+                dname = _t_text(f, "t:DisplayName")
+                if not dname:
+                    continue
+                try:
+                    total_count = int(_t_text(f, "t:TotalCount") or "0")
+                except ValueError:
+                    total_count = 0
+                try:
+                    unread_count = int(_t_text(f, "t:UnreadCount") or "0")
+                except ValueError:
+                    unread_count = 0
+                raw_nodes.append({
+                    "folderId": fid,
+                    "parentFolderId": parent_fid,
+                    "displayName": dname,
+                    "totalCount": total_count,
+                    "unreadCount": unread_count,
+                })
+            rf = msg_el.find("m:RootFolder", NS_MAP)
+            includes_last = (
+                rf.attrib.get("IncludesLastItemInRange", "true").lower() == "true"
+                if rf is not None
+                else True
+            )
+            if includes_last or not all_folder_elems:
+                break
+            next_offset: Optional[int] = None
+            if rf is not None:
+                raw_next = rf.attrib.get("IndexedPagingOffset", "").strip()
+                if raw_next:
+                    try:
+                        parsed_next = int(raw_next)
+                        if parsed_next > offset:
+                            next_offset = parsed_next
+                    except ValueError:
+                        next_offset = None
+            offset = next_offset if next_offset is not None else (offset + len(all_folder_elems))
+
+        # Resolve the distinguished Inbox folder ID once so localized mailboxes (e.g. non-English)
+        # still map Inbox and all its subfolders under canonical "INBOX" / "INBOX/...".
+        inbox_info: Optional[Dict[str, Any]] = None
+        if not self._inbox_folder_id:
             try:
                 inbox_info = self.get_folder("INBOX", timeout=min(timeout, 6.0))
                 if inbox_info.get("folderId"):
-                    folders.insert(0, {
-                        "name": "INBOX",
-                        "displayName": inbox_info.get("displayName") or "INBOX",
-                        "folderId": inbox_info["folderId"],
-                        "delimiter": "/",
-                        "flags": ["\\Inbox"],
-                    })
+                    self._inbox_folder_id = str(inbox_info["folderId"]).strip()
+            except EwsAuthError:
+                raise
             except Exception:
-                pass
+                inbox_info = None
+
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for node in raw_nodes:
+            if node["folderId"]:
+                by_id[node["folderId"]] = node
+
+        inbox_fid = self._inbox_folder_id
+
+        def _is_inbox_node(node: Dict[str, Any]) -> bool:
+            fid = node["folderId"]
+            if inbox_fid and fid and fid == inbox_fid:
+                return True
+            if not inbox_fid and node["displayName"].lower() == "inbox" and node["parentFolderId"] not in by_id:
+                return True
+            return False
+
+        def _build_path(node: Dict[str, Any]) -> str:
+            segs: List[str] = []
+            cur: Optional[Dict[str, Any]] = node
+            visited = set()
+            for _depth in range(32):
+                if cur is None:
+                    break
+                cid = cur["folderId"]
+                if cid and cid in visited:
+                    break
+                if cid:
+                    visited.add(cid)
+                if _is_inbox_node(cur):
+                    segs.append("INBOX")
+                    break
+                segs.append(cur["displayName"])
+                pfid = cur["parentFolderId"]
+                cur = by_id.get(pfid) if pfid else None
+            segs.reverse()
+            return "/".join(segs) if segs else node["displayName"]
+
+        folders: List[Dict[str, Any]] = []
+        display_counts: Dict[str, int] = {}
+        for node in raw_nodes:
+            dl = node["displayName"].lower()
+            display_counts[dl] = display_counts.get(dl, 0) + 1
+
+        self._folder_id_cache.clear()
+        self._known_folder_ids.clear()
+        has_inbox_entry = False
+        for node in raw_nodes:
+            is_inbox = _is_inbox_node(node)
+            path = "INBOX" if is_inbox else _build_path(node)
+            if is_inbox:
+                has_inbox_entry = True
+            fid = node["folderId"]
+            dname = node["displayName"]
+            if fid:
+                self._known_folder_ids.add(fid)
+                self._folder_id_cache[path.lower()] = fid
+                if display_counts.get(dname.lower(), 0) == 1:
+                    self._folder_id_cache[dname.lower()] = fid
+            folders.append({
+                "name": path,
+                "displayName": dname,
+                "path": path,
+                "folderId": fid,
+                "parentFolderId": node["parentFolderId"],
+                "totalCount": node["totalCount"],
+                "unreadCount": node["unreadCount"],
+                "delimiter": "/",
+                "flags": ["\\Inbox"] if is_inbox else [],
+            })
+
+        # Ensure INBOX is always discoverable even if FindFolder excluded it or used a distinct ID.
+        if not has_inbox_entry and not any(f["path"].lower() == "inbox" for f in folders):
+            if inbox_info is None and self._inbox_folder_id:
+                inbox_info = {"folderId": self._inbox_folder_id, "displayName": "INBOX", "totalCount": 0, "unreadCount": 0}
+            if inbox_info and inbox_info.get("folderId"):
+                fid = str(inbox_info["folderId"]).strip()
+                dname = str(inbox_info.get("displayName") or "INBOX")
+                self._known_folder_ids.add(fid)
+                self._folder_id_cache["inbox"] = fid
+                if display_counts.get(dname.lower(), 0) == 0:
+                    self._folder_id_cache[dname.lower()] = fid
+                folders.insert(0, {
+                    "name": "INBOX",
+                    "displayName": dname,
+                    "path": "INBOX",
+                    "folderId": fid,
+                    "parentFolderId": "",
+                    "totalCount": int(inbox_info.get("totalCount") or 0),
+                    "unreadCount": int(inbox_info.get("unreadCount") or 0),
+                    "delimiter": "/",
+                    "flags": ["\\Inbox"],
+                })
         return folders
 
     def resolve_folder_id(self, folder_name: str, *, timeout: float = 10.0) -> Optional[str]:
@@ -516,15 +664,39 @@ class EwsClient:
         low = clean.lower()
         if low in ("", "inbox", "sent", "sentitems", "sent items", "drafts", "trash", "deleted", "deleteditems", "deleted items", "junk", "spam", "junkemail"):
             return None  # Handled by DistinguishedFolderId directly.
+        if clean in self._known_folder_ids:
+            return clean
         if low in self._folder_id_cache:
             return self._folder_id_cache[low]
         folders = self.list_folders(timeout=timeout)
+        # Priority 1: exact case-sensitive folderId
         for f in folders:
-            if f["name"].lower() == low or f["displayName"].lower() == low:
-                fid = f.get("folderId") or ""
+            fid = str(f.get("folderId") or "")
+            if fid and fid == clean:
+                self._known_folder_ids.add(fid)
+                return fid
+        # Priority 2: exact hierarchical path or name (case-insensitive)
+        for f in folders:
+            fpath = str(f.get("path") or f.get("name") or "")
+            fname = str(f.get("name") or "")
+            if fpath.lower() == low or fname.lower() == low:
+                fid = str(f.get("folderId") or "")
                 if fid:
                     self._folder_id_cache[low] = fid
                     return fid
+        # Priority 3: displayName (must be unambiguous)
+        disp_matches = [f for f in folders if str(f.get("displayName") or "").lower() == low and f.get("folderId")]
+        if len(disp_matches) == 1:
+            fid = str(disp_matches[0]["folderId"])
+            self._folder_id_cache[low] = fid
+            return fid
+        if len(disp_matches) > 1:
+            paths = ", ".join(str(m.get("path") or m.get("name") or "") for m in disp_matches[:6])
+            raise EwsError(
+                f"Ambiguous Exchange folder name {clean!r}; specify full path: {paths}",
+                code="ErrorFolderNotFound",
+                permanent=True,
+            )
         raise EwsError(f"Exchange folder {clean!r} not found", code="ErrorFolderNotFound", permanent=True)
 
     def get_folder(self, folder: str = "INBOX", *, timeout: float = 10.0) -> Dict[str, Any]:

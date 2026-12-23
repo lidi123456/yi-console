@@ -13,8 +13,10 @@ Zero third-party dependencies (Python 3.10+ stdlib + `extensions/sdks/python/yi_
 - Strictly isolated IMAP connections: one dedicated background IDLE/polling connection (with RFC
   2177 IDLE + 20-min renewal and NetEase RFC 2971 IMAP ID) and short-lived per-request connections
   for MCP tools, `context/read`, and `media/fetch`.
-- Bounded persistent KV state (< 32 KiB) for UID/EWS watermarks, sent Message-ID LRU, and threads.
-- Exposes standard MCP server `email` (`email_list_folders`, `email_search`, `email_read`, `email_send`).
+- Bounded persistent KV state (< 32 KiB) for per-folder UID/EWS watermarks, sent Message-ID LRU, and threads.
+- Dynamic multi-folder & subfolder watching persisted in KV (`email_watch_rules_v1`) with live hot-reload.
+- Exposes standard MCP server `email` (`email_list_folders`, `email_search`, `email_read`, `email_send`,
+  `email_get_watch_folders`, `email_set_watch_folders`).
 """
 
 from __future__ import annotations
@@ -85,7 +87,8 @@ PROMPT_HINT = """Universal Email (Exchange EWS / IMAP / SMTP) connector.
 - Inbound emails arrive as `eventType: "email.received"`, `channelType: "email"`, and `isThreadScoped: true` with `thread.id = "email:<root-message-id>"`.
 - Replies automatically set `In-Reply-To`, `References`, and `Re:` subjects from thread metadata.
 - Attachments expose `fetchRef` (`<uid>:<part_idx>` for IMAP or `ews:<attachment_id>` for Exchange EWS) for `media/fetch`; thread history is available via `context/read`.
-- Exposes a standard MCP server `email` (discover tools via `yi_mcp` `mcp_guide("email")`): `email_list_folders`, `email_search`, `email_read`, `email_send`.
+- Exposes a standard MCP server `email` (discover tools via `yi_mcp` `mcp_guide("email")`): `email_list_folders`, `email_search`, `email_read`, `email_send`, `email_get_watch_folders`, `email_set_watch_folders`.
+- When the user asks to monitor additional mailbox folders, include/exclude subfolders, or inspect which folders trigger bot messages, use `email_get_watch_folders` and `email_set_watch_folders` (applies immediately without restart and persists across restarts).
 """
 
 conn = YcpConnector(
@@ -100,7 +103,7 @@ conn = YcpConnector(
     ],
     prompt_hint=PROMPT_HINT,
     mcp_server_name="email",
-    mcp_description="Universal Email (Exchange EWS / IMAP / SMTP) MCP server (list folders, search emails, read email, send email)",
+    mcp_description="Universal Email (Exchange EWS / IMAP / SMTP) MCP server (list folders, search/read/send emails, and manage watched folders)",
 )
 
 # 5.5 MiB raw (~7.33 MiB Base64), staying safely under the 8 MiB YCP WS message limit.
@@ -110,6 +113,11 @@ MAX_KV_STATE_BYTES = 28 * 1024
 KV_STATE_KEY = "email_state_v1"
 KV_DISCOVERED_KEY = "email_discovered_v1"
 KV_AUTH_LATCH_KEY = "email_auth_latch_v1"
+KV_WATCH_RULES_KEY = "email_watch_rules_v1"
+MAX_WATCHED_FOLDERS = 10
+MAX_EXCLUDED_FOLDERS = 50
+MAX_FOLDER_CURSORS = 24
+FOLDER_CATALOG_TTL_SEC = 300.0
 BOT_HEADER_NAME = "X-Yi-Console-Bot"
 BOT_HEADER_VALUE = "1"
 IMAP_IDLE_RENEW_SEC = 20 * 60  # RFC 2177 recommends re-issuing IDLE before 29 min.
@@ -366,6 +374,281 @@ def validate_folder(raw: Any, default: str = "INBOX") -> str:
     return val
 
 
+def _folder_cursor_key(folder: str) -> str:
+    clean = str(folder or "INBOX").strip()
+    if not clean or clean.lower() == "inbox":
+        return "INBOX"
+    return clean
+
+
+def _ews_cursor_key(folder: str) -> str:
+    clean = str(folder or "INBOX").strip()
+    if not clean or clean.lower() == "inbox":
+        return "INBOX"
+    return clean.lower()
+
+
+def parse_folder_list(
+    raw: Any,
+    *,
+    field_name: str = "folder",
+    allow_empty: bool = False,
+    default: Sequence[str] = ("INBOX",),
+) -> List[str]:
+    """Parse a comma-separated string or list of folder names/paths, validated and deduplicated."""
+    if raw is None:
+        return [] if allow_empty else list(default)
+    items: List[str] = []
+    if isinstance(raw, str):
+        validate_no_crlf_nul(raw, field_name)
+        stripped = raw.strip()
+        if not stripped:
+            return [] if allow_empty else list(default)
+        items = [seg.strip() for seg in stripped.split(",") if seg.strip()]
+    elif isinstance(raw, (list, tuple)):
+        for elem in raw:
+            if elem is None:
+                continue
+            val = validate_no_crlf_nul(elem, field_name).strip()
+            if val:
+                items.append(val)
+    else:
+        raise ValueError(f"{field_name} must be a string or list of folder names")
+
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in items:
+        clean = validate_folder(item)
+        if clean.lower() == "inbox":
+            clean = "INBOX"
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+    if not out:
+        return [] if allow_empty else list(default)
+    return out
+
+
+def _is_imap_noselect(entry: Dict[str, Any]) -> bool:
+    flags = entry.get("flags") or []
+    return any(str(f).strip().lower() == "\\noselect" for f in flags)
+
+
+def _canonical_folder_name(entry: Dict[str, Any], *, protocol: str) -> str:
+    flags_low = {str(f).strip().lower() for f in (entry.get("flags") or [])}
+    raw_path = str(entry.get("path") or "").strip()
+    raw_name = str(entry.get("name") or "").strip()
+    raw_disp = str(entry.get("displayName") or "").strip()
+    if "\\inbox" in flags_low or raw_path.lower() == "inbox" or raw_name.lower() == "inbox":
+        return "INBOX"
+    if protocol == "ews":
+        return raw_path or raw_name or raw_disp
+    return raw_path or raw_disp or raw_name
+
+
+def resolve_folder_in_catalog(
+    requested: str,
+    catalog: Sequence[Dict[str, Any]],
+    *,
+    protocol: str,
+) -> Optional[Dict[str, Any]]:
+    """Resolve a user/AI-supplied folder name, path, displayName, or EWS folderId against live catalog."""
+    clean = str(requested or "").strip()
+    if not clean:
+        return None
+    low = clean.lower()
+
+    if low == "inbox":
+        for entry in catalog:
+            flags_low = {str(f).strip().lower() for f in (entry.get("flags") or [])}
+            if "\\inbox" in flags_low:
+                return entry
+        for entry in catalog:
+            if str(entry.get("path") or entry.get("name") or "").strip().lower() == "inbox":
+                return entry
+        return None
+
+    # Priority 1 (EWS): exact case-sensitive folderId match
+    if protocol == "ews":
+        for entry in catalog:
+            fid = str(entry.get("folderId") or "").strip()
+            if fid and fid == clean:
+                return entry
+
+    # Priority 2: exact hierarchical path (case-insensitive)
+    for entry in catalog:
+        epath = str(entry.get("path") or "").strip()
+        if epath and epath.lower() == low:
+            return entry
+
+    # Priority 3: exact name (case-insensitive)
+    for entry in catalog:
+        ename = str(entry.get("name") or "").strip()
+        if ename and ename.lower() == low:
+            return entry
+
+    # Priority 4: displayName (case-insensitive; must be unambiguous)
+    disp_matches = [
+        entry
+        for entry in catalog
+        if str(entry.get("displayName") or "").strip().lower() == low
+    ]
+    if len(disp_matches) == 1:
+        return disp_matches[0]
+    if len(disp_matches) > 1:
+        paths = ", ".join(_canonical_folder_name(m, protocol=protocol) for m in disp_matches[:6])
+        raise ValueError(f"Ambiguous folder name {clean!r}; specify the full path instead: {paths}")
+    return None
+
+
+def _collect_folder_descendants(
+    root_entry: Dict[str, Any],
+    catalog: Sequence[Dict[str, Any]],
+    *,
+    protocol: str,
+) -> List[Dict[str, Any]]:
+    """Return all descendant folders of `root_entry` sorted deterministically by canonical path."""
+    root_canon = _canonical_folder_name(root_entry, protocol=protocol)
+    root_canon_low = root_canon.lower()
+    descendants: List[Dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    if protocol == "ews":
+        children_by_parent: Dict[str, List[Dict[str, Any]]] = {}
+        for entry in catalog:
+            pfid = str(entry.get("parentFolderId") or "").strip()
+            if pfid:
+                children_by_parent.setdefault(pfid, []).append(entry)
+        root_fid = str(root_entry.get("folderId") or "").strip()
+        if root_fid:
+            queue: List[str] = [root_fid]
+            visited_fids: set[str] = {root_fid}
+            while queue:
+                cur_fid = queue.pop(0)
+                for child in children_by_parent.get(cur_fid, ()):
+                    cfid = str(child.get("folderId") or "").strip()
+                    ckey = _canonical_folder_name(child, protocol=protocol).lower()
+                    if ckey and ckey != root_canon_low and ckey not in seen_keys:
+                        seen_keys.add(ckey)
+                        descendants.append(child)
+                    if cfid and cfid not in visited_fids:
+                        visited_fids.add(cfid)
+                        queue.append(cfid)
+        # Path-prefix fallback when parentFolderId is omitted (e.g. minimal mock or alternate root).
+        prefix = root_canon_low + "/"
+        for entry in catalog:
+            ckey = _canonical_folder_name(entry, protocol=protocol).lower()
+            if ckey.startswith(prefix) and ckey not in seen_keys:
+                seen_keys.add(ckey)
+                descendants.append(entry)
+    else:
+        default_delim = str(root_entry.get("delimiter") or "/")
+        for entry in catalog:
+            delim = str(entry.get("delimiter") or default_delim or "/")
+            if not delim:
+                continue
+            ckey = _canonical_folder_name(entry, protocol=protocol).lower()
+            if ckey.startswith(root_canon_low + delim.lower()) and ckey not in seen_keys:
+                seen_keys.add(ckey)
+                descendants.append(entry)
+
+    descendants.sort(key=lambda e: _canonical_folder_name(e, protocol=protocol).lower())
+    return descendants
+
+
+def expand_watch_folders(
+    base_folders: Sequence[str],
+    *,
+    include_subfolders: bool,
+    exclude_folders: Sequence[str],
+    catalog: Optional[Sequence[Dict[str, Any]]],
+    protocol: str,
+    max_folders: Optional[int] = MAX_WATCHED_FOLDERS,
+) -> Tuple[List[str], bool]:
+    """Expand base watch folders + optional subfolders minus exclusions into an ordered pollable list.
+
+    Returns `(effective_folders, truncated)`.
+    """
+    cleaned_base = parse_folder_list(list(base_folders), allow_empty=True, default=())
+    if not cleaned_base:
+        cleaned_base = ["INBOX"]
+
+    if not include_subfolders and not exclude_folders and catalog is None:
+        if max_folders is not None and len(cleaned_base) > max_folders:
+            return cleaned_base[:max_folders], True
+        return cleaned_base, False
+
+    cat = list(catalog or ())
+    base_resolved: List[Tuple[str, Optional[Dict[str, Any]]]] = []
+    base_keys: set[str] = set()
+    for bf in cleaned_base:
+        entry = resolve_folder_in_catalog(bf, cat, protocol=protocol) if cat else None
+        canon = _canonical_folder_name(entry, protocol=protocol) if entry is not None else bf
+        base_resolved.append((canon, entry))
+        base_keys.add(canon.lower())
+
+    excluded_keys: set[str] = set()
+    for ex in exclude_folders:
+        ex_clean = str(ex or "").strip()
+        if not ex_clean:
+            continue
+        ex_entry = resolve_folder_in_catalog(ex_clean, cat, protocol=protocol) if cat else None
+        if ex_entry is not None:
+            ex_canon = _canonical_folder_name(ex_entry, protocol=protocol)
+            ex_key = ex_canon.lower()
+            excluded_keys.add(ex_key)
+            # Exclude descendants of excluded folders unless explicitly re-included via base_folders
+            # (or under a more specific explicitly included base folder when include_subfolders is enabled).
+            if ex_key not in base_keys:
+                ex_desc = _collect_folder_descendants(ex_entry, cat, protocol=protocol)
+                protected_keys: set[str] = set(base_keys)
+                if include_subfolders:
+                    for desc in ex_desc:
+                        if _canonical_folder_name(desc, protocol=protocol).lower() in base_keys:
+                            for sub_desc in _collect_folder_descendants(desc, cat, protocol=protocol):
+                                protected_keys.add(_canonical_folder_name(sub_desc, protocol=protocol).lower())
+                for desc in ex_desc:
+                    dkey = _canonical_folder_name(desc, protocol=protocol).lower()
+                    if dkey not in protected_keys:
+                        excluded_keys.add(dkey)
+        else:
+            excluded_keys.add(ex_clean.lower())
+
+    effective: List[str] = []
+    seen_eff: set[str] = set()
+
+    def _add_if_eligible(canon: str, entry: Optional[Dict[str, Any]]) -> None:
+        key = canon.lower()
+        if not canon or key in seen_eff or key in excluded_keys:
+            return
+        if protocol == "imap" and entry is not None and _is_imap_noselect(entry):
+            return
+        seen_eff.add(key)
+        effective.append(canon)
+
+    for canon, entry in base_resolved:
+        _add_if_eligible(canon, entry)
+        if include_subfolders and entry is not None:
+            for desc in _collect_folder_descendants(entry, cat, protocol=protocol):
+                _add_if_eligible(_canonical_folder_name(desc, protocol=protocol), desc)
+
+    if max_folders is not None and len(effective) > max_folders:
+        return effective[:max_folders], True
+    return effective, False
+
+
+def _format_watched_folders_status(folders: Sequence[str]) -> str:
+    clean = [str(f) for f in folders if str(f).strip()]
+    if not clean:
+        return "folder=INBOX"
+    if len(clean) == 1:
+        return f"folder={clean[0]}"
+    if len(clean) <= 3:
+        return f"folders={', '.join(clean)}"
+    return f"folders={', '.join(clean[:3])} (+{len(clean) - 3} more)"
+
+
 def sanitize_filename(name: Optional[str], fallback: str) -> str:
     if not name:
         return fallback
@@ -374,10 +657,23 @@ def sanitize_filename(name: Optional[str], fallback: str) -> str:
     return cleaned or fallback
 
 
+def _is_already_imap_utf7_encoded(folder: str) -> bool:
+    """Return True if an ASCII mailbox string is already valid RFC 3501 Modified UTF-7 containing '&'."""
+    if not folder.isascii() or "&" not in folder:
+        return False
+    decoded = decode_imap_utf7(folder)
+    if decoded == folder:
+        return False
+    return encode_imap_utf7(decoded) == folder
+
+
 def quote_imap_mailbox(folder: str) -> str:
     """Encode and quote an IMAP mailbox name safely for SELECT / STATUS commands."""
     validate_folder(folder)
-    encoded = encode_imap_utf7(folder) if not folder.isascii() else folder
+    if _is_already_imap_utf7_encoded(folder):
+        encoded = folder
+    else:
+        encoded = encode_imap_utf7(folder)
     escaped = encoded.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
@@ -558,6 +854,8 @@ class EmailConfig:
     ews_url: str = ""
     ews_auth: str = "auto"
     folder: str = "INBOX"
+    folders: List[str] = field(default_factory=lambda: ["INBOX"])
+    include_subfolders: bool = False
     poll_interval_sec: int = 30
     use_idle: bool = True
     mark_seen: bool = False
@@ -647,7 +945,17 @@ class EmailConfig:
             smtp_security = "ssl"
             smtp_port = 465
 
-        folder = validate_folder(_get("folder", "EMAIL_FOLDER", "INBOX"), "INBOX")
+        folders = parse_folder_list(_get("folder", "EMAIL_FOLDER", "INBOX"), field_name="folder", default=("INBOX",))
+        if len(folders) > MAX_WATCHED_FOLDERS:
+            raise ValueError(f"folder list cannot exceed {MAX_WATCHED_FOLDERS} folders (got {len(folders)})")
+        folder = folders[0]
+
+        raw_inc_sub = _get("includeSubfolders", "EMAIL_INCLUDE_SUBFOLDERS", False)
+        include_subfolders = (
+            raw_inc_sub
+            if isinstance(raw_inc_sub, bool)
+            else str(raw_inc_sub).strip().lower() in ("1", "true", "yes")
+        )
 
         raw_poll = _get("pollIntervalSec", "EMAIL_POLL_INTERVAL_SEC", 30)
         try:
@@ -695,6 +1003,8 @@ class EmailConfig:
             ews_url=ews_url,
             ews_auth=ews_auth,
             folder=folder,
+            folders=folders,
+            include_subfolders=include_subfolders,
             poll_interval_sec=poll_sec,
             use_idle=use_idle,
             mark_seen=mark_seen,
@@ -1351,8 +1661,157 @@ def parse_email_message(
 # ---------- Bounded Persistent State (Strictly < 32 KiB) ----------
 
 
+class WatchRulesStore:
+    """Persistent runtime watch-folder rules (`email_watch_rules_v1`) configurable by AI or config."""
+
+    def __init__(self) -> None:
+        self._loaded: bool = False
+        self._override: bool = False
+        self._folders: List[str] = []
+        self._include_subfolders: bool = False
+        self._exclude_folders: List[str] = []
+        self._updated_at: Optional[int] = None
+        self._version: int = 0
+        self._lock = asyncio.Lock()
+        self._mutation_lock = asyncio.Lock()
+
+    @property
+    def version(self) -> int:
+        return self._version
+
+    def reset_for_tests(self) -> None:
+        self._loaded = False
+        self._override = False
+        self._folders = []
+        self._include_subfolders = False
+        self._exclude_folders = []
+        self._updated_at = None
+        self._version += 1
+
+    def load_from_json(self, raw: Optional[str]) -> None:
+        self._override = False
+        self._folders = []
+        self._include_subfolders = False
+        self._exclude_folders = []
+        self._updated_at = None
+        if not raw:
+            self._loaded = True
+            return
+        try:
+            data = json.loads(raw)
+        except Exception:
+            self._loaded = True
+            return
+        if not isinstance(data, dict) or not data.get("override"):
+            self._loaded = True
+            return
+        try:
+            folders = parse_folder_list(data.get("folders"), field_name="folders", allow_empty=True, default=())
+            excludes = parse_folder_list(data.get("excludeFolders"), field_name="excludeFolders", allow_empty=True, default=())
+        except ValueError:
+            self._loaded = True
+            return
+        if not folders:
+            self._loaded = True
+            return
+        self._override = True
+        self._folders = folders
+        self._include_subfolders = bool(data.get("includeSubfolders", False))
+        self._exclude_folders = excludes
+        raw_ts = data.get("updatedAt")
+        self._updated_at = int(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None
+        self._loaded = True
+
+    async def ensure_loaded(self, connector: YcpConnector) -> None:
+        async with self._lock:
+            if self._loaded:
+                return
+            raw = await connector.kv_get(KV_WATCH_RULES_KEY)
+            self.load_from_json(raw)
+
+    def current_rule(self, cfg: EmailConfig) -> Dict[str, Any]:
+        if self._override and self._folders:
+            return {
+                "source": "runtime_rule",
+                "folders": list(self._folders),
+                "includeSubfolders": bool(self._include_subfolders),
+                "excludeFolders": list(self._exclude_folders),
+                "updatedAt": self._updated_at,
+            }
+        return {
+            "source": "config",
+            "folders": list(cfg.folders or [cfg.folder]),
+            "includeSubfolders": bool(cfg.include_subfolders),
+            "excludeFolders": [],
+            "updatedAt": None,
+        }
+
+    async def set_rule(
+        self,
+        connector: YcpConnector,
+        *,
+        folders: Sequence[str],
+        include_subfolders: bool,
+        exclude_folders: Sequence[str],
+    ) -> Dict[str, Any]:
+        clean_folders = parse_folder_list(list(folders), field_name="folders", allow_empty=False)
+        clean_excludes = parse_folder_list(list(exclude_folders), field_name="excludeFolders", allow_empty=True, default=())
+        if len(clean_excludes) > MAX_EXCLUDED_FOLDERS:
+            raise ValueError(
+                f"exclude_folders cannot exceed {MAX_EXCLUDED_FOLDERS} entries (got {len(clean_excludes)})"
+            )
+        now_ts = int(time.time())
+        payload = json.dumps(
+            {
+                "v": 1,
+                "override": True,
+                "folders": clean_folders,
+                "includeSubfolders": bool(include_subfolders),
+                "excludeFolders": clean_excludes,
+                "updatedAt": now_ts,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if len(payload.encode("utf-8")) > MAX_KV_STATE_BYTES:
+            raise ValueError(
+                f"Watch folder rules payload exceeds maximum storage size ({MAX_KV_STATE_BYTES} bytes)"
+            )
+        async with self._lock:
+            await connector.kv_set(KV_WATCH_RULES_KEY, payload)
+            self._loaded = True
+            self._override = True
+            self._folders = clean_folders
+            self._include_subfolders = bool(include_subfolders)
+            self._exclude_folders = clean_excludes
+            self._updated_at = now_ts
+            self._version += 1
+        return {
+            "source": "runtime_rule",
+            "folders": list(clean_folders),
+            "includeSubfolders": bool(include_subfolders),
+            "excludeFolders": list(clean_excludes),
+            "updatedAt": now_ts,
+        }
+
+    async def clear_rule(self, connector: YcpConnector, cfg: EmailConfig) -> Dict[str, Any]:
+        async with self._lock:
+            await connector.kv_set(KV_WATCH_RULES_KEY, None)
+            self._loaded = True
+            self._override = False
+            self._folders = []
+            self._include_subfolders = False
+            self._exclude_folders = []
+            self._updated_at = None
+            self._version += 1
+        return self.current_rule(cfg)
+
+
+watch_rules_store = WatchRulesStore()
+
+
 class EmailStateStore:
-    """In-memory + YCP KV state holding IMAP UID / EWS watermarks, sent Message-ID LRU, and threads."""
+    """In-memory + YCP KV state holding per-folder IMAP UID / EWS watermarks, sent Message-ID LRU, and threads."""
 
     def __init__(self, *, max_bytes: int = MAX_KV_STATE_BYTES) -> None:
         self.max_bytes = max_bytes
@@ -1361,6 +1820,8 @@ class EmailStateStore:
         self.last_uid: int = 0
         self.ews_folder: str = ""
         self.ews_watermark_dt: Optional[str] = None
+        self._imap_cursors: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._ews_cursors: "OrderedDict[str, str]" = OrderedDict()
         self._ews_seen_ids: "OrderedDict[str, None]" = OrderedDict()
         self._sent_ids: "OrderedDict[str, None]" = OrderedDict()
         self._threads: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -1373,12 +1834,15 @@ class EmailStateStore:
         self.last_uid = 0
         self.ews_folder = ""
         self.ews_watermark_dt = None
+        self._imap_cursors.clear()
+        self._ews_cursors.clear()
         self._ews_seen_ids.clear()
         self._sent_ids.clear()
         self._threads.clear()
         self._loaded = False
         auth_latch.reset_for_tests()
         endpoint_manager.reset_for_tests()
+        watch_rules_store.reset_for_tests()
 
     def load_from_json(self, raw: Optional[str]) -> None:
         self.folder = ""
@@ -1386,6 +1850,8 @@ class EmailStateStore:
         self.last_uid = 0
         self.ews_folder = ""
         self.ews_watermark_dt = None
+        self._imap_cursors.clear()
+        self._ews_cursors.clear()
         self._ews_seen_ids.clear()
         self._sent_ids.clear()
         self._threads.clear()
@@ -1409,11 +1875,44 @@ class EmailStateStore:
         except (TypeError, ValueError):
             self.last_uid = 0
 
+        raw_imap_cursors = data.get("imap_cursors")
+        if isinstance(raw_imap_cursors, dict):
+            for fname, cval in raw_imap_cursors.items():
+                if isinstance(fname, str) and fname.strip() and isinstance(cval, dict):
+                    cuv = cval.get("uidvalidity")
+                    if cuv is None or not str(cuv):
+                        continue
+                    try:
+                        clast = max(0, int(cval.get("last_uid") or 0))
+                    except (TypeError, ValueError):
+                        clast = 0
+                    key = _folder_cursor_key(fname)
+                    self._imap_cursors[key] = {"uidvalidity": str(cuv), "last_uid": clast}
+            while len(self._imap_cursors) > MAX_FOLDER_CURSORS:
+                self._imap_cursors.popitem(last=False)
+        if self.folder and self.uidvalidity is not None:
+            pkey = _folder_cursor_key(self.folder)
+            if pkey not in self._imap_cursors:
+                self._imap_cursors[pkey] = {"uidvalidity": self.uidvalidity, "last_uid": self.last_uid}
+
         if isinstance(data.get("ews_folder"), str):
             self.ews_folder = data["ews_folder"]
         raw_wm = data.get("ews_watermark_dt")
         if isinstance(raw_wm, str) and raw_wm.strip():
             self.ews_watermark_dt = raw_wm.strip()
+
+        raw_ews_cursors = data.get("ews_cursors")
+        if isinstance(raw_ews_cursors, dict):
+            for fname, wm in raw_ews_cursors.items():
+                if isinstance(fname, str) and fname.strip() and isinstance(wm, str) and wm.strip():
+                    self._ews_cursors[_ews_cursor_key(fname)] = wm.strip()
+            while len(self._ews_cursors) > MAX_FOLDER_CURSORS:
+                self._ews_cursors.popitem(last=False)
+        if self.ews_folder and self.ews_watermark_dt:
+            ekey = _ews_cursor_key(self.ews_folder)
+            if ekey not in self._ews_cursors:
+                self._ews_cursors[ekey] = self.ews_watermark_dt
+
         raw_ews_seen = data.get("ews_seen_ids")
         if isinstance(raw_ews_seen, list):
             for item in raw_ews_seen[-MAX_EWS_SEEN_IDS:]:
@@ -1435,8 +1934,58 @@ class EmailStateStore:
                 self._threads.popitem(last=False)
         self._loaded = True
 
+    def get_imap_cursor(self, folder: str) -> Tuple[Optional[str], int]:
+        key = _folder_cursor_key(folder)
+        entry = self._imap_cursors.get(key)
+        if entry is not None:
+            return str(entry["uidvalidity"]), max(0, int(entry.get("last_uid") or 0))
+        if self.uidvalidity is not None and _folder_cursor_key(self.folder) == key:
+            return self.uidvalidity, self.last_uid
+        return None, 0
+
+    def set_imap_cursor(self, folder: str, uidvalidity: str, last_uid: int, *, is_primary: bool = False) -> None:
+        key = _folder_cursor_key(folder)
+        clean_uv = str(uidvalidity)
+        clean_uid = max(0, int(last_uid))
+        if key in self._imap_cursors:
+            self._imap_cursors.move_to_end(key)
+        self._imap_cursors[key] = {"uidvalidity": clean_uv, "last_uid": clean_uid}
+        while len(self._imap_cursors) > MAX_FOLDER_CURSORS:
+            self._imap_cursors.popitem(last=False)
+        if is_primary:
+            self.folder = folder
+            self.uidvalidity = clean_uv
+            self.last_uid = clean_uid
+
+    def get_ews_cursor(self, folder: str) -> Optional[str]:
+        key = _ews_cursor_key(folder)
+        wm = self._ews_cursors.get(key)
+        if wm:
+            return wm
+        if self.ews_watermark_dt and _ews_cursor_key(self.ews_folder) == key:
+            return self.ews_watermark_dt
+        return None
+
+    def set_ews_cursor(self, folder: str, watermark_iso: str, *, is_primary: bool = False) -> None:
+        key = _ews_cursor_key(folder)
+        clean_wm = str(watermark_iso).strip()
+        if not clean_wm:
+            return
+        if key in self._ews_cursors:
+            self._ews_cursors.move_to_end(key)
+        self._ews_cursors[key] = clean_wm
+        while len(self._ews_cursors) > MAX_FOLDER_CURSORS:
+            self._ews_cursors.popitem(last=False)
+        if is_primary:
+            self.ews_folder = folder
+            self.ews_watermark_dt = clean_wm
+
     def serialize(self) -> str:
         """Serialize state to compact JSON strictly bounded under `self.max_bytes` (< 32 KiB)."""
+        while len(self._imap_cursors) > MAX_FOLDER_CURSORS:
+            self._imap_cursors.popitem(last=False)
+        while len(self._ews_cursors) > MAX_FOLDER_CURSORS:
+            self._ews_cursors.popitem(last=False)
         while len(self._sent_ids) > MAX_SENT_IDS:
             self._sent_ids.popitem(last=False)
         while len(self._ews_seen_ids) > MAX_EWS_SEEN_IDS:
@@ -1453,10 +2002,14 @@ class EmailStateStore:
                 "sent_ids": list(self._sent_ids.keys()),
                 "threads": dict(self._threads),
             }
-            if self.ews_folder or self.ews_watermark_dt or self._ews_seen_ids:
+            if self._imap_cursors:
+                payload["imap_cursors"] = dict(self._imap_cursors)
+            if self.ews_folder or self.ews_watermark_dt or self._ews_seen_ids or self._ews_cursors:
                 payload["ews_folder"] = self.ews_folder
                 payload["ews_watermark_dt"] = self.ews_watermark_dt
                 payload["ews_seen_ids"] = list(self._ews_seen_ids.keys())
+                if self._ews_cursors:
+                    payload["ews_cursors"] = dict(self._ews_cursors)
             return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
         encoded = _dump()
@@ -1469,6 +2022,10 @@ class EmailStateStore:
                 self._ews_seen_ids.popitem(last=False)
             elif self._sent_ids:
                 self._sent_ids.popitem(last=False)
+            elif len(self._imap_cursors) > 1:
+                self._imap_cursors.popitem(last=False)
+            elif len(self._ews_cursors) > 1:
+                self._ews_cursors.popitem(last=False)
             else:
                 break
             encoded = _dump()
@@ -1574,15 +2131,27 @@ class EmailStateStore:
             entry["replyTo"] = reply_to[:256]
         if sender:
             entry["from"] = sender[:256]
-        if folder:
+
+        existing_folder = str(entry.get("folder") or "").strip()
+        folder_changed = (
+            bool(folder)
+            and bool(existing_folder)
+            and _folder_cursor_key(folder).lower() != _folder_cursor_key(existing_folder).lower()
+        )
+        # Preserve existing inbound folder on outbound bot replies (which carry neither uid nor ews_item_id).
+        if folder and (not existing_folder or uid is not None or ews_item_id is not None):
             entry["folder"] = folder[:128]
         if conversation_id:
             entry["conversationId"] = conversation_id[:256]
 
-        uids = [int(u) for u in (entry.get("uids") or []) if isinstance(u, int) and u > 0]
-        if uid is not None and uid > 0 and uid not in uids:
-            uids.append(uid)
-            uids = sorted(uids)[-MAX_UIDS_PER_THREAD:]
+        # IMAP UIDs are strictly folder-scoped (RFC 3501): reset cached UIDs if a thread moves across IMAP folders.
+        if uid is not None and uid > 0 and folder_changed:
+            uids = [int(uid)]
+        else:
+            uids = [int(u) for u in (entry.get("uids") or []) if isinstance(u, int) and u > 0]
+            if uid is not None and uid > 0 and uid not in uids:
+                uids.append(uid)
+                uids = sorted(uids)[-MAX_UIDS_PER_THREAD:]
         if uids:
             entry["uids"] = uids
 
@@ -1603,10 +2172,16 @@ class EmailStateStore:
         while len(self._threads) > MAX_THREAD_ENTRIES:
             self._threads.popitem(last=False)
 
-    def clear_cached_uids(self) -> None:
+    def clear_cached_uids(self, folder: Optional[str] = None) -> None:
         """Drop cached folder-specific UID lists after UIDVALIDITY or folder changes."""
+        target_key = _folder_cursor_key(folder).lower() if folder else None
         for entry in self._threads.values():
-            entry.pop("uids", None)
+            if target_key is None:
+                entry.pop("uids", None)
+            else:
+                ef = str(entry.get("folder") or "")
+                if not ef or _folder_cursor_key(ef).lower() == target_key:
+                    entry.pop("uids", None)
 
     def get_thread(self, thread_id: str) -> Optional[Dict[str, Any]]:
         if not thread_id:
@@ -1900,11 +2475,12 @@ def imap_idle_wait(
     imap: imaplib.IMAP4,
     stop_event: threading.Event,
     *,
+    wake_event: Optional[threading.Event] = None,
     renew_sec: float = IMAP_IDLE_RENEW_SEC,
 ) -> bool:
-    """Enter RFC 2177 IDLE on the dedicated poller connection until new mail, renew timeout, or stop.
+    """Enter RFC 2177 IDLE on the dedicated poller connection until new mail, wake, renew timeout, or stop.
 
-    Returns True if server signaled new mail (EXISTS/RECENT), False on renew timeout or stop.
+    Returns True if server signaled new mail (EXISTS/RECENT), False on wake, renew timeout, or stop.
     Raises `_IdleNotSupportedError` if the server rejects IDLE.
     """
     sock = imap.socket()
@@ -1941,7 +2517,11 @@ def imap_idle_wait(
 
         # Now idling: watch socket cleanly without poisoning SocketIO with socket timeouts.
         deadline = time.monotonic() + max(1.0, float(renew_sec))
-        while not stop_event.is_set() and not saw_activity:
+        while (
+            not stop_event.is_set()
+            and not (wake_event is not None and wake_event.is_set())
+            and not saw_activity
+        ):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -1986,6 +2566,44 @@ def imap_idle_wait(
             sock.settimeout(prev_timeout)
 
 
+async def _wait_stop_or_wake(
+    async_stop: Optional[asyncio.Event],
+    async_wake: Optional[asyncio.Event],
+    stop_event: threading.Event,
+    timeout_sec: float,
+) -> str:
+    """Wait up to `timeout_sec` for either stop or watch-rule wake signal. Returns 'stop', 'wake', or 'timeout'."""
+    if stop_event.is_set() or (async_stop is not None and async_stop.is_set()):
+        return "stop"
+    if async_wake is not None and async_wake.is_set():
+        return "wake"
+    if async_stop is None and async_wake is None:
+        stopped = await asyncio.to_thread(stop_event.wait, timeout_sec)
+        return "stop" if stopped else "timeout"
+
+    waiters: List[asyncio.Task[Any]] = []
+    if async_stop is not None:
+        waiters.append(asyncio.create_task(async_stop.wait()))
+    if async_wake is not None:
+        waiters.append(asyncio.create_task(async_wake.wait()))
+    try:
+        done, pending = await asyncio.wait(waiters, timeout=max(0.01, float(timeout_sec)), return_when=asyncio.FIRST_COMPLETED)
+        for p in pending:
+            p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if not done:
+            return "timeout"
+        if stop_event.is_set() or (async_stop is not None and async_stop.is_set()):
+            return "stop"
+        return "wake"
+    except asyncio.CancelledError:
+        for w in waiters:
+            w.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
+        raise
+
+
 # ---------- Background Poller / IDLE Sync Engine ----------
 
 
@@ -2005,42 +2623,106 @@ class ImapPoller:
         self._idle_renew_sec = idle_renew_sec
         self._poll_interval_override_sec = poll_interval_override_sec
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._async_stop: Optional[asyncio.Event] = None
+        self._async_wake: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task[None]] = None
         self._imap: Optional[imaplib.IMAP4] = None
         self._idle_disabled_for_server = False
+        self._catalog_cache: Optional[List[Dict[str, Any]]] = None
+        self._catalog_ts: float = 0.0
+        self._catalog_rules_version: int = -1
+        self._last_effective_folders: List[str] = []
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         if self._async_stop is not None:
             self._async_stop.set()
+        if self._async_wake is not None:
+            self._async_wake.set()
+
+    def notify_watch_rules_changed(self) -> None:
+        self._catalog_rules_version = -1
+        self._wake_event.set()
+        if self._async_wake is not None:
+            self._async_wake.set()
 
     def start(self) -> asyncio.Task[None]:
         if self._task is not None and not self._task.done():
             return self._task
         self._stop_event.clear()
+        self._wake_event.clear()
         self._async_stop = asyncio.Event()
+        self._async_wake = asyncio.Event()
         self._task = asyncio.create_task(self.run_loop())
         return self._task
+
+    def _list_folders_on_connection(self, imap: imaplib.IMAP4) -> List[Dict[str, Any]]:
+        typ, data = imap.list()
+        if typ != "OK":
+            raise imaplib.IMAP4.error(f"IMAP LIST failed: {typ}")
+        folders: List[Dict[str, Any]] = []
+        for item in data or ():
+            parsed = parse_imap_list_item(item)
+            if parsed is not None:
+                folders.append(parsed)
+        return folders
+
+    async def _resolve_effective_folders(self, imap: imaplib.IMAP4, cfg: EmailConfig) -> List[str]:
+        await watch_rules_store.ensure_loaded(self._conn)
+        rule = watch_rules_store.current_rule(cfg)
+        need_catalog = bool(rule["includeSubfolders"] or rule["excludeFolders"])
+        catalog: Optional[List[Dict[str, Any]]] = None
+        if need_catalog:
+            now = time.monotonic()
+            if (
+                self._catalog_cache is None
+                or self._catalog_rules_version != watch_rules_store.version
+                or (now - self._catalog_ts) >= FOLDER_CATALOG_TTL_SEC
+            ):
+                self._catalog_cache = await asyncio.to_thread(self._list_folders_on_connection, imap)
+                self._catalog_ts = now
+                self._catalog_rules_version = watch_rules_store.version
+            catalog = self._catalog_cache
+
+        effective, truncated = expand_watch_folders(
+            rule["folders"],
+            include_subfolders=bool(rule["includeSubfolders"]),
+            exclude_folders=rule["excludeFolders"],
+            catalog=catalog,
+            protocol="imap",
+            max_folders=MAX_WATCHED_FOLDERS,
+        )
+        if truncated:
+            sys.stderr.write(
+                f"[email] warning: IMAP watched folder list exceeded {MAX_WATCHED_FOLDERS}; capped at {len(effective)} folder(s)\n"
+            )
+            sys.stderr.flush()
+        if not effective:
+            effective = [cfg.folder]
+        self._last_effective_folders = list(effective)
+        return effective
 
     def _sync_fetch_blocking(
         self,
         imap: imaplib.IMAP4,
-        cfg: EmailConfig,
+        folder: str,
+        mark_seen: bool,
         saved_uv: Optional[str],
-        saved_folder: str,
         saved_last_uid: int,
     ) -> Dict[str, Any]:
         """Run on poller thread using the poller's private IMAP connection."""
-        uv = imap_select_folder(imap, cfg.folder, readonly=not cfg.mark_seen)
+        uv = imap_select_folder(imap, folder, readonly=not mark_seen)
 
-        # First startup or UIDVALIDITY/folder reset: record baseline without flooding historical mail.
-        if saved_uv is None or saved_uv != uv or saved_folder != cfg.folder:
+        # First startup, newly added folder, or UIDVALIDITY reset: record baseline without flooding historical mail.
+        if saved_uv is None or saved_uv != uv:
             typ, data = imap.uid("SEARCH", None, "ALL")
             all_uids = imap_parse_uid_list(data) if typ == "OK" else []
             highest = max(all_uids) if all_uids else 0
             return {
                 "baseline_reset": True,
+                "uidvalidity_changed": saved_uv is not None and saved_uv != uv,
                 "uidvalidity": uv,
                 "highest_uid": highest,
                 "messages": [],
@@ -2054,13 +2736,14 @@ class ImapPoller:
         candidate_uids = imap_parse_uid_list(data) if typ == "OK" else []
         new_uids = [u for u in candidate_uids if u > saved_last_uid]
         fetched: List[Tuple[int, bytes]] = []
-        # Process up to 50 emails per cycle so cursor advances promptly and stays responsive.
+        # Process up to 50 emails per cycle per folder so cursors advance promptly and stay responsive.
         for uid in new_uids[:50]:
             raw = imap_fetch_raw_peek(imap, uid)
             if raw is not None:
                 fetched.append((uid, raw))
         return {
             "baseline_reset": False,
+            "uidvalidity_changed": False,
             "uidvalidity": uv,
             "highest_uid": max(new_uids) if new_uids else saved_last_uid,
             "has_more": len(new_uids) > 50,
@@ -2068,111 +2751,142 @@ class ImapPoller:
         }
 
     async def sync_once_with_connection(self, imap: imaplib.IMAP4, cfg: EmailConfig) -> bool:
-        """Perform one incremental sync cycle on the poller's dedicated IMAP connection.
+        """Perform one incremental sync cycle across all effective watched folders.
 
         Returns True if more new emails remain to be fetched immediately.
         """
         await self._store.ensure_loaded(self._conn)
-        res = await asyncio.to_thread(
-            self._sync_fetch_blocking,
-            imap,
-            cfg,
-            self._store.uidvalidity,
-            self._store.folder,
-            self._store.last_uid,
-        )
+        effective_folders = await self._resolve_effective_folders(imap, cfg)
 
-        if res["baseline_reset"]:
-            self._store.clear_cached_uids()
-            self._store.folder = cfg.folder
-            self._store.uidvalidity = str(res["uidvalidity"])
-            self._store.last_uid = int(res["highest_uid"])
-            await self._store.save(self._conn)
-            return False
+        any_has_more = False
+        first_folder_err: Optional[Exception] = None
+        succeeded_count = 0
 
-        uv = str(res["uidvalidity"])
-        messages: List[Tuple[int, bytes]] = res["messages"]
-        dirty = False
+        for idx, folder in enumerate(effective_folders):
+            is_primary = idx == 0
+            saved_uv, saved_last_uid = self._store.get_imap_cursor(folder)
+            try:
+                res = await asyncio.to_thread(
+                    self._sync_fetch_blocking,
+                    imap,
+                    folder,
+                    cfg.mark_seen,
+                    saved_uv,
+                    saved_last_uid,
+                )
+            except imaplib.IMAP4.abort:
+                raise
+            except EmailAuthError:
+                raise
+            except imaplib.IMAP4.error as folder_exc:
+                if len(effective_folders) == 1:
+                    raise
+                if first_folder_err is None:
+                    first_folder_err = folder_exc
+                sys.stderr.write(
+                    f"[email] warning: skipping watched IMAP folder {folder!r}: {_format_exc_redacted(folder_exc, cfg.password)}\n"
+                )
+                sys.stderr.flush()
+                continue
 
-        for uid, raw_bytes in messages:
-            parsed = parse_email_message(
-                raw_bytes,
-                uid=uid,
-                uidvalidity=uv,
-                folder=cfg.folder,
-                default_folder=cfg.folder,
-                max_body_chars=cfg.max_body_chars,
-            )
+            succeeded_count += 1
+            uv = str(res["uidvalidity"])
+            if res["baseline_reset"]:
+                if res.get("uidvalidity_changed"):
+                    self._store.clear_cached_uids(folder=folder)
+                self._store.set_imap_cursor(folder, uv, int(res["highest_uid"]), is_primary=is_primary)
+                await self._store.save(self._conn)
+                continue
 
-            # Self-loop protection:
-            # 1) Message-ID matches our recently sent LRU -> skip.
-            # 2) Sender is our own address AND carries X-Yi-Console-Bot header -> skip.
-            # 3) Owner emailing themselves from a normal mail client (no X-Yi-Console-Bot) -> allowed & addressed=True!
-            is_self_sender = bool(parsed.from_addr) and (parsed.from_addr.lower() == cfg.email_address.lower())
-            skip_self_loop = self._store.has_sent_message_id(parsed.message_id) or (
-                is_self_sender and parsed.is_bot_message
-            )
+            messages: List[Tuple[int, bytes]] = res["messages"]
+            cur_last_uid = saved_last_uid
+            dirty = False
 
-            if not skip_self_loop:
-                to_lower = {a.lower() for a in parsed.to_addrs}
-                addressed = is_self_sender or (cfg.email_address.lower() in to_lower)
-                channel_id = parsed.reply_to_addr or parsed.from_addr or cfg.email_address
-                channel_name = (parsed.subject or "(No Subject)")[:200]
-
-                self._store.record_thread(
-                    thread_id=parsed.thread_id,
-                    root_id=parsed.root_id,
-                    message_id=parsed.message_id,
-                    references=parsed.references,
-                    subject=parsed.subject,
-                    reply_to=channel_id,
-                    sender=parsed.from_addr,
+            for uid, raw_bytes in messages:
+                parsed = parse_email_message(
+                    raw_bytes,
                     uid=uid,
-                    folder=cfg.folder,
+                    uidvalidity=uv,
+                    folder=folder,
+                    default_folder=cfg.folder,
+                    max_body_chars=cfg.max_body_chars,
                 )
 
-                await self._conn.push_event(
-                    event_id=parsed.event_id,
-                    event_type="email.received",
-                    thread_id=parsed.thread_id,
-                    channel_id=channel_id,
-                    channel_type="email",
-                    channel_name=channel_name,
-                    reply_to_id=parsed.in_reply_to,
-                    is_thread_scoped=True,
-                    sender_id=parsed.from_addr or "unknown",
-                    sender_name=parsed.from_name or parsed.from_addr or "unknown",
-                    sender_role="user",
-                    addressed=addressed,
-                    priority=parsed.priority,
-                    text=parsed.formatted_text,
-                    attachments=parsed.attachments,
-                    occurred_at=parsed.occurred_at_ms,
-                    meta={
-                        "uid": uid,
-                        "uidvalidity": uv,
-                        "folder": cfg.folder,
-                        "messageId": parsed.message_id,
-                        "inReplyTo": parsed.in_reply_to,
-                        "references": parsed.references,
-                        "subject": parsed.subject,
-                        "from": parsed.from_addr,
-                        "replyTo": parsed.reply_to_addr,
-                        "to": parsed.to_addrs,
-                        "cc": parsed.cc_addrs,
-                        "date": parsed.raw_date,
-                    },
+                # Self-loop protection:
+                # 1) Message-ID matches our recently sent LRU -> skip.
+                # 2) Sender is our own address AND carries X-Yi-Console-Bot header -> skip.
+                # 3) Owner emailing themselves from a normal mail client (no X-Yi-Console-Bot) -> allowed & addressed=True!
+                is_self_sender = bool(parsed.from_addr) and (parsed.from_addr.lower() == cfg.email_address.lower())
+                skip_self_loop = self._store.has_sent_message_id(parsed.message_id) or (
+                    is_self_sender and parsed.is_bot_message
                 )
-                if cfg.mark_seen:
-                    await asyncio.to_thread(imap_mark_seen, imap, uid)
 
-            if uid > self._store.last_uid:
-                self._store.last_uid = uid
-                dirty = True
+                if not skip_self_loop:
+                    to_lower = {a.lower() for a in parsed.to_addrs}
+                    addressed = is_self_sender or (cfg.email_address.lower() in to_lower)
+                    channel_id = parsed.reply_to_addr or parsed.from_addr or cfg.email_address
+                    channel_name = (parsed.subject or "(No Subject)")[:200]
 
-        if dirty:
-            await self._store.save(self._conn)
-        return bool(res.get("has_more"))
+                    self._store.record_thread(
+                        thread_id=parsed.thread_id,
+                        root_id=parsed.root_id,
+                        message_id=parsed.message_id,
+                        references=parsed.references,
+                        subject=parsed.subject,
+                        reply_to=channel_id,
+                        sender=parsed.from_addr,
+                        uid=uid,
+                        folder=folder,
+                    )
+
+                    await self._conn.push_event(
+                        event_id=parsed.event_id,
+                        event_type="email.received",
+                        thread_id=parsed.thread_id,
+                        channel_id=channel_id,
+                        channel_type="email",
+                        channel_name=channel_name,
+                        reply_to_id=parsed.in_reply_to,
+                        is_thread_scoped=True,
+                        sender_id=parsed.from_addr or "unknown",
+                        sender_name=parsed.from_name or parsed.from_addr or "unknown",
+                        sender_role="user",
+                        addressed=addressed,
+                        priority=parsed.priority,
+                        text=parsed.formatted_text,
+                        attachments=parsed.attachments,
+                        occurred_at=parsed.occurred_at_ms,
+                        meta={
+                            "uid": uid,
+                            "uidvalidity": uv,
+                            "folder": folder,
+                            "messageId": parsed.message_id,
+                            "inReplyTo": parsed.in_reply_to,
+                            "references": parsed.references,
+                            "subject": parsed.subject,
+                            "from": parsed.from_addr,
+                            "replyTo": parsed.reply_to_addr,
+                            "to": parsed.to_addrs,
+                            "cc": parsed.cc_addrs,
+                            "date": parsed.raw_date,
+                        },
+                    )
+                    if cfg.mark_seen:
+                        await asyncio.to_thread(imap_mark_seen, imap, uid)
+
+                if uid > cur_last_uid:
+                    cur_last_uid = uid
+                    dirty = True
+
+            if dirty:
+                self._store.set_imap_cursor(folder, uv, cur_last_uid, is_primary=is_primary)
+                await self._store.save(self._conn)
+            if res.get("has_more"):
+                any_has_more = True
+
+        if succeeded_count == 0 and first_folder_err is not None:
+            raise first_folder_err
+        return any_has_more
 
     async def sync_once_isolated(self, cfg: EmailConfig) -> None:
         """Convenience helper for tests and single-shot sync using an isolated IMAP connection."""
@@ -2183,6 +2897,23 @@ class ImapPoller:
             await asyncio.to_thread(close_imap_quietly, imap)
 
     async def run_loop(
+        self,
+        *,
+        cfg_override: Optional[EmailConfig] = None,
+        latch_cfg: Optional[EmailConfig] = None,
+        max_consecutive_net_errors: Optional[int] = None,
+    ) -> str:
+        _active_pollers.add(self)
+        try:
+            return await self._run_loop_inner(
+                cfg_override=cfg_override,
+                latch_cfg=latch_cfg,
+                max_consecutive_net_errors=max_consecutive_net_errors,
+            )
+        finally:
+            _active_pollers.discard(self)
+
+    async def _run_loop_inner(
         self,
         *,
         cfg_override: Optional[EmailConfig] = None,
@@ -2202,6 +2933,8 @@ class ImapPoller:
                 await self._conn.report_status("degraded", f"Email connector configuration incomplete: {exc}")
                 return "stopped"
         auth_cfg = latch_cfg or cfg
+        if self._async_wake is None:
+            self._async_wake = asyncio.Event()
 
         await auth_latch.ensure_loaded(self._conn, auth_cfg)
         if auth_latch.is_latched_for(auth_cfg):
@@ -2227,18 +2960,14 @@ class ImapPoller:
                     and not self._idle_disabled_for_server
                     and await asyncio.to_thread(imap_supports_idle, imap)
                 )
-                mode = "IDLE" if supports_idle else f"poll/{cfg.poll_interval_sec}s"
                 if auth_latch.is_latched_for(auth_cfg):
                     await asyncio.to_thread(close_imap_quietly, imap)
                     imap = None
                     await self._wait_until_stopped()
                     return "auth_latched"
-                await self._conn.report_status(
-                    "ok",
-                    f"IMAP connected ({cfg.email_address} @ {cfg.imap_host}, folder={cfg.folder}, mode={mode})",
-                )
                 backoff = 2.0
                 consecutive_net_errors = 0
+                last_status_sig: Optional[Tuple[Tuple[str, ...], str]] = None
 
                 while not self._stop_event.is_set():
                     if auth_latch.is_latched_for(auth_cfg):
@@ -2246,11 +2975,25 @@ class ImapPoller:
                         imap = None
                         await self._wait_until_stopped()
                         return "auth_latched"
+                    self._wake_event.clear()
+                    self._async_wake.clear()
                     has_more = await self.sync_once_with_connection(imap, cfg)
-                    if has_more:
+
+                    eff = self._last_effective_folders or list(cfg.folders or [cfg.folder])
+                    use_idle_now = supports_idle and len(eff) == 1
+                    mode = "IDLE" if use_idle_now else f"poll/{cfg.poll_interval_sec}s"
+                    status_sig = (tuple(eff), mode)
+                    if status_sig != last_status_sig:
+                        last_status_sig = status_sig
+                        await self._conn.report_status(
+                            "ok",
+                            f"IMAP connected ({cfg.email_address} @ {cfg.imap_host}, {_format_watched_folders_status(eff)}, mode={mode})",
+                        )
+
+                    if has_more or self._wake_event.is_set() or self._async_wake.is_set():
                         continue
 
-                    if supports_idle:
+                    if use_idle_now:
                         idle_done = threading.Event()
 
                         def _run_idle() -> bool:
@@ -2258,6 +3001,7 @@ class ImapPoller:
                                 return imap_idle_wait(
                                     imap,
                                     self._stop_event,
+                                    wake_event=self._wake_event,
                                     renew_sec=self._idle_renew_sec,
                                 )
                             finally:
@@ -2276,32 +3020,33 @@ class ImapPoller:
                             sys.stderr.flush()
                             self._idle_disabled_for_server = True
                             supports_idle = False
+                            last_status_sig = (tuple(eff), f"poll/{cfg.poll_interval_sec}s")
                             await self._conn.report_status(
                                 "ok",
-                                f"IMAP connected ({cfg.email_address}, fallback mode=poll/{cfg.poll_interval_sec}s)",
+                                f"IMAP connected ({cfg.email_address}, {_format_watched_folders_status(eff)}, fallback mode=poll/{cfg.poll_interval_sec}s)",
                             )
                     else:
-                        # Interval polling: wait poll_interval_sec (waking immediately on stop) and keep alive with NOOP.
+                        # Interval polling: wait poll_interval_sec (waking immediately on stop or watch-rule updates).
                         wait_sec = (
                             self._poll_interval_override_sec
                             if self._poll_interval_override_sec is not None
                             else float(cfg.poll_interval_sec)
                         )
-                        if self._async_stop is not None:
-                            try:
-                                await asyncio.wait_for(self._async_stop.wait(), timeout=wait_sec)
-                            except asyncio.TimeoutError:
-                                pass
-                        else:
-                            await asyncio.to_thread(self._stop_event.wait, wait_sec)
-                        if self._stop_event.is_set():
+                        wait_res = await _wait_stop_or_wake(
+                            self._async_stop,
+                            self._async_wake,
+                            self._stop_event,
+                            wait_sec,
+                        )
+                        if wait_res == "stop" or self._stop_event.is_set():
                             break
                         if auth_latch.is_latched_for(auth_cfg):
                             await asyncio.to_thread(close_imap_quietly, imap)
                             imap = None
                             await self._wait_until_stopped()
                             return "auth_latched"
-                        await asyncio.to_thread(imap.noop)
+                        if wait_res == "timeout":
+                            await asyncio.to_thread(imap.noop)
             except asyncio.CancelledError:
                 self._stop_event.set()
                 raise
@@ -2331,15 +3076,18 @@ class ImapPoller:
 
             if self._stop_event.is_set():
                 break
-            if self._async_stop is not None:
-                try:
-                    await asyncio.wait_for(self._async_stop.wait(), timeout=backoff)
-                    break
-                except asyncio.TimeoutError:
-                    pass
+            wait_res = await _wait_stop_or_wake(
+                self._async_stop,
+                self._async_wake,
+                self._stop_event,
+                backoff,
+            )
+            if wait_res == "stop":
+                break
+            if wait_res == "wake":
+                backoff = 2.0
             else:
-                await asyncio.sleep(backoff)
-            backoff = min(backoff * 2.0, 60.0)
+                backoff = min(backoff * 2.0, 60.0)
         return "stopped"
 
     async def _wait_until_stopped(self) -> None:
@@ -2350,7 +3098,7 @@ class ImapPoller:
 
 
 class EwsPoller:
-    """Background Exchange EWS polling engine with 1-call baseline and anti-lockout latch."""
+    """Background Exchange EWS polling engine with per-folder baselines, hot-reload, and anti-lockout latch."""
 
     def __init__(
         self,
@@ -2363,19 +3111,36 @@ class EwsPoller:
         self._store = store
         self._poll_interval_override_sec = poll_interval_override_sec
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._async_stop: Optional[asyncio.Event] = None
+        self._async_wake: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task[None]] = None
+        self._catalog_cache: Optional[List[Dict[str, Any]]] = None
+        self._catalog_ts: float = 0.0
+        self._catalog_rules_version: int = -1
+        self._last_effective_folders: List[str] = []
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         if self._async_stop is not None:
             self._async_stop.set()
+        if self._async_wake is not None:
+            self._async_wake.set()
+
+    def notify_watch_rules_changed(self) -> None:
+        self._catalog_rules_version = -1
+        self._wake_event.set()
+        if self._async_wake is not None:
+            self._async_wake.set()
 
     def start(self, cfg_override: Optional[EmailConfig] = None) -> asyncio.Task[None]:
         if self._task is not None and not self._task.done():
             return self._task
         self._stop_event.clear()
+        self._wake_event.clear()
         self._async_stop = asyncio.Event()
+        self._async_wake = asyncio.Event()
         self._task = asyncio.create_task(self.run_loop(cfg_override=cfg_override))
         return self._task
 
@@ -2385,17 +3150,57 @@ class EwsPoller:
         else:
             await asyncio.to_thread(self._stop_event.wait)
 
-    async def sync_once_with_client(self, client: EwsClient, cfg: EmailConfig) -> bool:
-        """Perform one EWS incremental sync cycle. Returns True if more items remain."""
-        await self._store.ensure_loaded(self._conn)
+    async def _resolve_effective_folders(self, client: EwsClient, cfg: EmailConfig) -> List[str]:
+        await watch_rules_store.ensure_loaded(self._conn)
+        rule = watch_rules_store.current_rule(cfg)
+        need_catalog = bool(rule["includeSubfolders"] or rule["excludeFolders"])
+        catalog: Optional[List[Dict[str, Any]]] = None
+        if need_catalog:
+            now = time.monotonic()
+            if (
+                self._catalog_cache is None
+                or self._catalog_rules_version != watch_rules_store.version
+                or (now - self._catalog_ts) >= FOLDER_CATALOG_TTL_SEC
+            ):
+                self._catalog_cache = await asyncio.to_thread(client.list_folders, timeout=DEFAULT_IO_TIMEOUT_SEC)
+                self._catalog_ts = now
+                self._catalog_rules_version = watch_rules_store.version
+            catalog = self._catalog_cache
 
-        # First startup or folder switch: 1-call baseline watermark without flooding historical mail.
-        if self._store.ews_watermark_dt is None or self._store.ews_folder != cfg.folder:
-            wm_iso, newest_id = await asyncio.to_thread(
-                client.baseline_watermark, cfg.folder, timeout=DEFAULT_IO_TIMEOUT_SEC
+        effective, truncated = expand_watch_folders(
+            rule["folders"],
+            include_subfolders=bool(rule["includeSubfolders"]),
+            exclude_folders=rule["excludeFolders"],
+            catalog=catalog,
+            protocol="ews",
+            max_folders=MAX_WATCHED_FOLDERS,
+        )
+        if truncated:
+            sys.stderr.write(
+                f"[email] warning: EWS watched folder list exceeded {MAX_WATCHED_FOLDERS}; capped at {len(effective)} folder(s)\n"
             )
-            self._store.ews_folder = cfg.folder
-            self._store.ews_watermark_dt = wm_iso
+            sys.stderr.flush()
+        if not effective:
+            effective = [cfg.folder]
+        self._last_effective_folders = list(effective)
+        return effective
+
+    async def _sync_single_folder_with_client(
+        self,
+        client: EwsClient,
+        cfg: EmailConfig,
+        folder: str,
+        *,
+        is_primary: bool,
+    ) -> bool:
+        saved_wm = self._store.get_ews_cursor(folder)
+
+        # First startup or newly added folder: 1-call baseline watermark without flooding historical mail.
+        if saved_wm is None:
+            wm_iso, newest_id = await asyncio.to_thread(
+                client.baseline_watermark, folder, timeout=DEFAULT_IO_TIMEOUT_SEC
+            )
+            self._store.set_ews_cursor(folder, wm_iso, is_primary=is_primary)
             if newest_id:
                 self._store.record_ews_seen(newest_id)
             await self._store.save(self._conn)
@@ -2407,8 +3212,8 @@ class EwsPoller:
         for _page in range(20):
             candidates, has_more = await asyncio.to_thread(
                 client.poll_new_items,
-                cfg.folder,
-                watermark_iso=self._store.ews_watermark_dt,
+                folder,
+                watermark_iso=saved_wm,
                 limit=50,
                 offset=offset,
                 timeout=DEFAULT_IO_TIMEOUT_SEC,
@@ -2424,13 +3229,14 @@ class EwsPoller:
         messages = await asyncio.to_thread(
             client.get_items,
             new_ids,
-            folder=cfg.folder,
+            folder=folder,
             max_body_chars=cfg.max_body_chars,
             timeout=DEFAULT_IO_TIMEOUT_SEC,
         )
         messages.sort(key=lambda m: m.occurred_at_ms)
 
-        cur_wm_dt = parse_ews_datetime(self._store.ews_watermark_dt)
+        cur_wm_dt = parse_ews_datetime(saved_wm)
+        cur_wm_iso = saved_wm
         fetched_ids = set()
         dirty = False
 
@@ -2458,7 +3264,7 @@ class EwsPoller:
                     sender=msg.from_addr,
                     ews_item_id=msg.item_id,
                     conversation_id=msg.conversation_id,
-                    folder=cfg.folder,
+                    folder=folder,
                 )
 
                 await self._conn.push_event(
@@ -2481,7 +3287,7 @@ class EwsPoller:
                     meta={
                         "itemId": msg.item_id,
                         "protocol": "ews",
-                        "folder": cfg.folder,
+                        "folder": folder,
                         "conversationId": msg.conversation_id,
                         "messageId": msg.message_id,
                         "inReplyTo": msg.in_reply_to,
@@ -2502,7 +3308,7 @@ class EwsPoller:
             msg_dt = parse_ews_datetime(msg.raw_date)
             if msg_dt is not None and (cur_wm_dt is None or msg_dt > cur_wm_dt):
                 cur_wm_dt = msg_dt
-                self._store.ews_watermark_dt = format_ews_datetime(msg_dt)
+                cur_wm_iso = format_ews_datetime(msg_dt)
             dirty = True
 
         # Mark any skipped/non-message candidates as seen so we never loop over them.
@@ -2513,12 +3319,54 @@ class EwsPoller:
                 cdt = parse_ews_datetime(cand.get("receivedAt", ""))
                 if cdt is not None and (cur_wm_dt is None or cdt > cur_wm_dt):
                     cur_wm_dt = cdt
-                    self._store.ews_watermark_dt = format_ews_datetime(cdt)
+                    cur_wm_iso = format_ews_datetime(cdt)
                 dirty = True
 
         if dirty:
+            self._store.set_ews_cursor(folder, cur_wm_iso, is_primary=is_primary)
             await self._store.save(self._conn)
         return bool(has_more)
+
+    async def sync_once_with_client(self, client: EwsClient, cfg: EmailConfig) -> bool:
+        """Perform one EWS incremental sync cycle across all effective watched folders."""
+        await self._store.ensure_loaded(self._conn)
+        effective_folders = await self._resolve_effective_folders(client, cfg)
+
+        any_has_more = False
+        first_folder_err: Optional[Exception] = None
+        succeeded_count = 0
+
+        for idx, folder in enumerate(effective_folders):
+            is_primary = idx == 0
+            try:
+                folder_has_more = await self._sync_single_folder_with_client(
+                    client,
+                    cfg,
+                    folder,
+                    is_primary=is_primary,
+                )
+                succeeded_count += 1
+                if folder_has_more:
+                    any_has_more = True
+            except (EwsAuthError, NtlmAuthError, EmailAuthError):
+                raise
+            except EwsError as ews_exc:
+                if ews_exc.code == "ErrorFolderNotFound":
+                    client.invalidate_folder_cache(folder)
+                    self._catalog_cache = None
+                    if len(effective_folders) > 1:
+                        if first_folder_err is None:
+                            first_folder_err = ews_exc
+                        sys.stderr.write(
+                            f"[email] warning: skipping missing watched Exchange folder {folder!r}: {_format_exc_redacted(ews_exc, cfg.password)}\n"
+                        )
+                        sys.stderr.flush()
+                        continue
+                raise
+
+        if succeeded_count == 0 and first_folder_err is not None:
+            raise first_folder_err
+        return any_has_more
 
     async def sync_once_isolated(self, cfg: EmailConfig) -> None:
         client = make_ews_client(cfg)
@@ -2536,6 +3384,8 @@ class EwsPoller:
     ) -> str:
         cfg = cfg_override or load_active_config()
         auth_cfg = latch_cfg or cfg
+        if self._async_wake is None:
+            self._async_wake = asyncio.Event()
         await auth_latch.ensure_loaded(self._conn, auth_cfg)
         if auth_latch.is_latched_for(auth_cfg):
             with contextlib.suppress(Exception):
@@ -2546,8 +3396,9 @@ class EwsPoller:
         host = urllib.parse.urlparse(cfg.ews_url).hostname or cfg.ews_url
         backoff = 2.0
         consecutive_net_errors = 0
-        reported_ok = False
+        last_status_folders: Optional[Tuple[str, ...]] = None
         client = make_ews_client(cfg)
+        _active_pollers.add(self)
         try:
             while not self._stop_event.is_set():
                 if auth_latch.is_latched_for(auth_cfg):
@@ -2555,6 +3406,8 @@ class EwsPoller:
                     await self._wait_until_stopped()
                     return "auth_latched"
                 try:
+                    self._wake_event.clear()
+                    self._async_wake.clear()
                     has_more = await self.sync_once_with_client(client, cfg)
                     consecutive_net_errors = 0
                     backoff = 2.0
@@ -2562,26 +3415,28 @@ class EwsPoller:
                         await asyncio.to_thread(client.close)
                         await self._wait_until_stopped()
                         return "auth_latched"
-                    if not reported_ok:
-                        reported_ok = True
+                    eff = tuple(self._last_effective_folders or cfg.folders or [cfg.folder])
+                    if eff != last_status_folders:
+                        last_status_folders = eff
                         await self._conn.report_status(
                             "ok",
-                            f"Exchange EWS connected ({cfg.email_address} @ {host}, folder={cfg.folder}, poll/{cfg.poll_interval_sec}s)",
+                            f"Exchange EWS connected ({cfg.email_address} @ {host}, {_format_watched_folders_status(eff)}, poll/{cfg.poll_interval_sec}s)",
                         )
-                    if has_more:
+                    if has_more or self._wake_event.is_set() or self._async_wake.is_set():
                         continue
                     wait_sec = (
                         self._poll_interval_override_sec
                         if self._poll_interval_override_sec is not None
                         else float(cfg.poll_interval_sec)
                     )
-                    if self._async_stop is not None:
-                        try:
-                            await asyncio.wait_for(self._async_stop.wait(), timeout=wait_sec)
-                        except asyncio.TimeoutError:
-                            pass
-                    else:
-                        await asyncio.to_thread(self._stop_event.wait, wait_sec)
+                    wait_res = await _wait_stop_or_wake(
+                        self._async_stop,
+                        self._async_wake,
+                        self._stop_event,
+                        wait_sec,
+                    )
+                    if wait_res == "stop":
+                        break
                 except asyncio.CancelledError:
                     self._stop_event.set()
                     raise
@@ -2597,7 +3452,9 @@ class EwsPoller:
                     safe_err = _format_exc_redacted(exc, cfg.password)
                     sys.stderr.write(f"[email] Exchange EWS poll error: {safe_err}\n")
                     sys.stderr.flush()
-                    reported_ok = False
+                    last_status_folders = None
+                    self._catalog_cache = None
+                    client.invalidate_folder_cache()
                     consecutive_net_errors += 1
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(client.close)
@@ -2607,16 +3464,20 @@ class EwsPoller:
                         return "rediscover"
                     if self._stop_event.is_set():
                         break
-                    if self._async_stop is not None:
-                        try:
-                            await asyncio.wait_for(self._async_stop.wait(), timeout=backoff)
-                            break
-                        except asyncio.TimeoutError:
-                            pass
+                    wait_res = await _wait_stop_or_wake(
+                        self._async_stop,
+                        self._async_wake,
+                        self._stop_event,
+                        backoff,
+                    )
+                    if wait_res == "stop":
+                        break
+                    if wait_res == "wake":
+                        backoff = 2.0
                     else:
-                        await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2.0, 60.0)
+                        backoff = min(backoff * 2.0, 60.0)
         finally:
+            _active_pollers.discard(self)
             await asyncio.to_thread(client.close)
         return "stopped"
 
@@ -2657,7 +3518,11 @@ def _verify_ews_endpoint_blocking(
         )
         try:
             tried += 1
-            client.get_folder(cfg.folder, timeout=min(rem, 6.0))
+            for f_name in cfg.folders:
+                f_rem = deadline - time.monotonic()
+                if f_rem <= 0.3:
+                    raise TimeoutError("timed out")
+                client.get_folder(f_name, timeout=min(f_rem, 6.0))
             return (
                 ResolvedEndpoint(
                     protocol="ews",
@@ -2682,6 +3547,36 @@ def _verify_ews_endpoint_blocking(
     return None, None
 
 
+def _verify_imap_folders_blocking(imap: imaplib.IMAP4, cfg: EmailConfig, deadline: float) -> None:
+    """Verify configured IMAP folders (expanding \\Noselect containers when includeSubfolders is true)."""
+    target_folders = list(cfg.folders or [cfg.folder])
+    if cfg.include_subfolders:
+        _clamp_socket_timeout(imap, deadline)
+        typ, data = imap.list()
+        if typ != "OK":
+            raise imaplib.IMAP4.error(f"IMAP LIST failed: {typ}")
+        catalog: List[Dict[str, Any]] = []
+        for item in data or ():
+            parsed = parse_imap_list_item(item)
+            if parsed is not None:
+                catalog.append(parsed)
+        target_folders, _ = expand_watch_folders(
+            target_folders,
+            include_subfolders=True,
+            exclude_folders=[],
+            catalog=catalog,
+            protocol="imap",
+            max_folders=MAX_WATCHED_FOLDERS,
+        )
+        if not target_folders:
+            raise imaplib.IMAP4.error(
+                f"Configured folder(s) {cfg.folders!r} matched 0 selectable IMAP mailboxes"
+            )
+    for f_name in target_folders:
+        _clamp_socket_timeout(imap, deadline)
+        imap_select_folder(imap, f_name, readonly=not cfg.mark_seen)
+
+
 def _verify_imap_smtp_endpoint_blocking(
     cfg: EmailConfig,
     ep: ResolvedEndpoint,
@@ -2702,11 +3597,11 @@ def _verify_imap_smtp_endpoint_blocking(
             raise TimeoutError("timed out")
         test_cfg = cfg_with_endpoint(cfg, replace(ep, username=uname))
         imap_budget = min(rem * (0.55 if (verify_smtp and ep.smtp_host) else 0.9), CHECK_CONFIG_IMAP_ONLY_TIMEOUT_SEC)
+        imap_deadline = time.monotonic() + max(0.8, imap_budget)
         imap: Optional[imaplib.IMAP4] = None
         try:
             imap = open_imap_connection(test_cfg, timeout=max(0.8, imap_budget))
-            _clamp_socket_timeout(imap, time.monotonic() + max(0.5, imap_budget))
-            imap_select_folder(imap, test_cfg.folder, readonly=not test_cfg.mark_seen)
+            _verify_imap_folders_blocking(imap, test_cfg, imap_deadline)
             working_user = uname
             break
         except EmailAuthError as auth_exc:
@@ -3155,6 +4050,11 @@ class MailRuntimePoller:
             with contextlib.suppress(Exception):
                 self._active_sub.stop()
 
+    def notify_watch_rules_changed(self) -> None:
+        if self._active_sub is not None:
+            with contextlib.suppress(Exception):
+                self._active_sub.notify_watch_rules_changed()
+
     def start(self) -> asyncio.Task[None]:
         if self._task is not None and not self._task.done():
             return self._task
@@ -3250,6 +4150,14 @@ class MailRuntimePoller:
 
 
 poller = MailRuntimePoller(conn, state_store)
+_active_pollers: set[Any] = set()
+
+
+def _notify_all_pollers_watch_rules_changed() -> None:
+    poller.notify_watch_rules_changed()
+    for p in list(_active_pollers):
+        with contextlib.suppress(Exception):
+            p.notify_watch_rules_changed()
 
 
 async def _prepare_runtime_config(*, for_outbox: bool = False) -> Tuple[EmailConfig, EmailConfig]:
@@ -3503,6 +4411,8 @@ async def send_email_outbound(
         raise _classify_smtp_error(exc, cfg.password) from exc
 
     if thread_id:
+        existing_thread = state_store.get_thread(thread_id)
+        existing_folder = str((existing_thread or {}).get("folder") or "").strip()
         state_store.record_thread(
             thread_id=thread_id,
             root_id=root_id or (clean_refs[0] if clean_refs else msg_id),
@@ -3510,7 +4420,7 @@ async def send_email_outbound(
             references=clean_refs,
             subject=clean_subject,
             reply_to=clean_to[0],
-            folder=cfg.folder,
+            folder="" if existing_folder else cfg.folder,
         )
     await state_store.save(conn)
     return msg_id
@@ -3745,12 +4655,13 @@ def _context_read_blocking(
     thread_id: str,
     channel_id: str,
     cached_uids: Sequence[int],
+    folder: str,
     limit: int,
     cursor_offset: int,
 ) -> Dict[str, Any]:
     imap = open_imap_connection(cfg, timeout=DEFAULT_IO_TIMEOUT_SEC)
     try:
-        uv = imap_select_folder(imap, cfg.folder, readonly=True)
+        uv = imap_select_folder(imap, folder, readonly=True)
         uid_set = set(u for u in cached_uids if isinstance(u, int) and u > 0)
 
         root_term = ""
@@ -3796,7 +4707,7 @@ def _context_read_blocking(
                 raw,
                 uid=uid,
                 uidvalidity=uv,
-                folder=cfg.folder,
+                folder=folder,
                 default_folder=cfg.folder,
                 max_body_chars=cfg.max_body_chars,
             )
@@ -3823,6 +4734,7 @@ def _context_read_ews_blocking(
     *,
     cached_item_ids: Sequence[str],
     channel_id: str,
+    folder: str,
     limit: int,
     cursor_offset: int,
 ) -> Dict[str, Any]:
@@ -3831,7 +4743,7 @@ def _context_read_ews_blocking(
         return client.get_thread_messages(
             cached_item_ids=cached_item_ids,
             channel_id=channel_id,
-            folder=cfg.folder,
+            folder=folder,
             limit=limit,
             cursor_offset=cursor_offset,
             max_body_chars=cfg.max_body_chars,
@@ -3862,6 +4774,7 @@ async def handle_context(params: Dict[str, Any]) -> Dict[str, Any]:
 
     await state_store.ensure_loaded(conn)
     thread_meta = state_store.get_thread(thread_id) if thread_id else None
+    thread_folder = str((thread_meta or {}).get("folder") or "").strip() or cfg.folder
     try:
         if cfg.protocol == "ews":
             cached_ews_ids = list(thread_meta.get("ewsItemIds") or []) if thread_meta else []
@@ -3870,6 +4783,7 @@ async def handle_context(params: Dict[str, Any]) -> Dict[str, Any]:
                 cfg,
                 cached_item_ids=cached_ews_ids,
                 channel_id=channel_id,
+                folder=thread_folder,
                 limit=limit,
                 cursor_offset=cursor_offset,
             )
@@ -3880,6 +4794,7 @@ async def handle_context(params: Dict[str, Any]) -> Dict[str, Any]:
             thread_id=thread_id,
             channel_id=channel_id,
             cached_uids=cached_uids,
+            folder=thread_folder,
             limit=limit,
             cursor_offset=cursor_offset,
         )
@@ -4030,9 +4945,11 @@ def parse_imap_list_item(item: Any) -> Optional[Dict[str, Any]]:
             raw_name = rest
     if not raw_name:
         return None
+    decoded = decode_imap_utf7(raw_name)
     return {
         "name": raw_name,
-        "displayName": decode_imap_utf7(raw_name),
+        "displayName": decoded,
+        "path": decoded,
         "delimiter": delimiter,
         "flags": flags,
     }
@@ -4064,7 +4981,7 @@ def _list_folders_ews_blocking(cfg: EmailConfig) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="email_list_folders",
-    description="List available mailbox folders for the configured email account (Exchange EWS or IMAP).",
+    description="List available mailbox folders (with hierarchy paths and unread counts) for the configured email account (Exchange EWS or IMAP).",
     read_only=True,
     input_schema={"type": "object", "properties": {}},
 )
@@ -4074,6 +4991,351 @@ async def tool_list_folders(_inp: Dict[str, Any]) -> Dict[str, Any]:
         if cfg.protocol == "ews":
             return await asyncio.to_thread(_list_folders_ews_blocking, cfg)
         return await asyncio.to_thread(_list_folders_blocking, cfg)
+    except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
+        await auth_latch.trip(conn, base_cfg, str(auth_exc))
+        raise
+
+
+async def _fetch_live_folder_catalog(cfg: EmailConfig) -> List[Dict[str, Any]]:
+    if cfg.protocol == "ews":
+        res = await asyncio.to_thread(_list_folders_ews_blocking, cfg)
+    else:
+        res = await asyncio.to_thread(_list_folders_blocking, cfg)
+    return list(res.get("folders") or [])
+
+
+def _format_available_folder_summary(catalog: Sequence[Dict[str, Any]], *, protocol: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for entry in catalog:
+        item: Dict[str, Any] = {
+            "path": _canonical_folder_name(entry, protocol=protocol),
+            "displayName": str(entry.get("displayName") or entry.get("name") or ""),
+        }
+        if "totalCount" in entry:
+            item["totalCount"] = int(entry.get("totalCount") or 0)
+        if "unreadCount" in entry:
+            item["unreadCount"] = int(entry.get("unreadCount") or 0)
+        if entry.get("flags"):
+            item["flags"] = list(entry["flags"])
+        out.append(item)
+    return out
+
+
+@conn.mcp_tool(
+    name="email_get_watch_folders",
+    description=(
+        "Get the current inbound email watch-folder rules, the resolved list of monitored folders, "
+        "and (by default) all available mailbox folders."
+    ),
+    read_only=True,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "include_available_folders": {
+                "type": "boolean",
+                "description": "If true (default), include all available mailbox folders with paths and unread counts.",
+            },
+        },
+    },
+)
+async def tool_get_watch_folders(inp: Dict[str, Any]) -> Dict[str, Any]:
+    base_cfg, cfg = await _prepare_runtime_config()
+    raw_inc_avail = inp.get("include_available_folders")
+    if raw_inc_avail is None:
+        raw_inc_avail = inp.get("includeAvailableFolders")
+    include_avail = True if raw_inc_avail is None else bool(raw_inc_avail)
+
+    try:
+        await watch_rules_store.ensure_loaded(conn)
+        rule = watch_rules_store.current_rule(cfg)
+        catalog: Optional[List[Dict[str, Any]]] = None
+        if include_avail or rule["includeSubfolders"] or rule["excludeFolders"]:
+            catalog = await _fetch_live_folder_catalog(cfg)
+        effective, truncated = expand_watch_folders(
+            rule["folders"],
+            include_subfolders=bool(rule["includeSubfolders"]),
+            exclude_folders=rule["excludeFolders"],
+            catalog=catalog,
+            protocol=cfg.protocol,
+            max_folders=MAX_WATCHED_FOLDERS,
+        )
+        result: Dict[str, Any] = {
+            "source": rule["source"],
+            "protocol": cfg.protocol,
+            "folders": rule["folders"],
+            "includeSubfolders": rule["includeSubfolders"],
+            "excludeFolders": rule["excludeFolders"],
+            "effectiveFolders": effective,
+            "truncated": truncated,
+            "maxWatchedFolders": MAX_WATCHED_FOLDERS,
+            "configDefault": {
+                "folders": list(cfg.folders or [cfg.folder]),
+                "includeSubfolders": bool(cfg.include_subfolders),
+            },
+            "updatedAt": rule["updatedAt"],
+        }
+        if include_avail and catalog is not None:
+            result["availableFolders"] = _format_available_folder_summary(catalog, protocol=cfg.protocol)
+        return result
+    except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
+        await auth_latch.trip(conn, base_cfg, str(auth_exc))
+        raise
+
+
+@conn.mcp_tool(
+    name="email_set_watch_folders",
+    description=(
+        "Configure which mailbox folders are monitored for incoming emails delivered to the bot. "
+        "Supports replace/add/remove/reset modes, optional subfolder expansion, and exclusion lists. "
+        "Persists across restarts and applies immediately without restarting the connector."
+    ),
+    read_only=False,
+    destructive=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["replace", "add", "remove", "reset"],
+                "description": (
+                    "Update mode: 'replace' (default) sets the watched folder list; "
+                    "'add' appends folders; 'remove' removes folders (or excludes an expanded subfolder); "
+                    "'reset' clears runtime overrides and reverts to connector config defaults."
+                ),
+            },
+            "folders": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Mailbox folder paths or display names (for example, ['INBOX', 'INBOX/Alerts', 'Security']).",
+            },
+            "include_subfolders": {
+                "type": "boolean",
+                "description": "If true, also watch all nested subfolders under the watched folders (up to the 10-folder cap).",
+            },
+            "exclude_folders": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional folder paths or names to exclude (for example, ['INBOX/Promotions']).",
+            },
+        },
+    },
+)
+async def tool_set_watch_folders(inp: Dict[str, Any]) -> Dict[str, Any]:
+    base_cfg, cfg = await _prepare_runtime_config()
+
+    raw_mode = inp.get("mode")
+    mode = "replace" if raw_mode is None or not str(raw_mode).strip() else str(raw_mode).strip().lower()
+    if mode not in ("replace", "add", "remove", "reset"):
+        raise ValueError(f"Invalid mode {raw_mode!r}; expected one of 'replace', 'add', 'remove', or 'reset'")
+
+    raw_inc_sub = inp.get("include_subfolders")
+    if raw_inc_sub is None:
+        raw_inc_sub = inp.get("includeSubfolders")
+    has_inc_sub = raw_inc_sub is not None
+    if has_inc_sub and not isinstance(raw_inc_sub, bool):
+        raise ValueError("include_subfolders must be a boolean")
+
+    raw_folders = inp.get("folders")
+    has_folders = raw_folders is not None
+
+    raw_excludes = inp.get("exclude_folders")
+    if raw_excludes is None:
+        raw_excludes = inp.get("excludeFolders")
+    has_excludes = raw_excludes is not None
+
+    try:
+        if mode == "reset":
+            async with watch_rules_store._mutation_lock:
+                rule = await watch_rules_store.clear_rule(conn, cfg)
+                _notify_all_pollers_watch_rules_changed()
+            catalog: Optional[List[Dict[str, Any]]] = None
+            if rule["includeSubfolders"] or rule["excludeFolders"]:
+                catalog = await _fetch_live_folder_catalog(cfg)
+            effective, truncated = expand_watch_folders(
+                rule["folders"],
+                include_subfolders=bool(rule["includeSubfolders"]),
+                exclude_folders=rule["excludeFolders"],
+                catalog=catalog,
+                protocol=cfg.protocol,
+                max_folders=MAX_WATCHED_FOLDERS,
+            )
+            return {
+                "updated": True,
+                "mode": "reset",
+                "source": rule["source"],
+                "folders": rule["folders"],
+                "includeSubfolders": rule["includeSubfolders"],
+                "excludeFolders": rule["excludeFolders"],
+                "effectiveFolders": effective,
+                "truncated": truncated,
+                "maxWatchedFolders": MAX_WATCHED_FOLDERS,
+                "note": "Reset to connector config defaults and applied immediately.",
+            }
+
+        req_folders = (
+            parse_folder_list(raw_folders, field_name="folders", allow_empty=True, default=())
+            if has_folders
+            else None
+        )
+        req_excludes = (
+            parse_folder_list(raw_excludes, field_name="exclude_folders", allow_empty=True, default=())
+            if has_excludes
+            else None
+        )
+
+        if mode == "replace" and req_folders is None and not has_inc_sub and req_excludes is None:
+            raise ValueError(
+                "Provide at least one of 'folders', 'include_subfolders', or 'exclude_folders' (or use mode='reset')"
+            )
+        if mode == "replace" and req_folders is not None and not req_folders:
+            raise ValueError("folders cannot be empty in mode='replace'")
+        if mode in ("add", "remove") and not req_folders:
+            raise ValueError(f"folders is required and cannot be empty for mode={mode!r}")
+
+        # Fetch live folder catalog outside the mutation lock so concurrent reads don't stall I/O,
+        # then serialize read -> merge -> validate -> KV write -> notify atomically under _mutation_lock.
+        catalog = await _fetch_live_folder_catalog(cfg)
+        avail_paths = [_canonical_folder_name(e, protocol=cfg.protocol) for e in catalog]
+        avail_hint = ", ".join(avail_paths[:25]) + (" ..." if len(avail_paths) > 25 else "")
+
+        def _require_catalog_folder(name: str, *, allow_noselect: bool) -> str:
+            entry = resolve_folder_in_catalog(name, catalog, protocol=cfg.protocol)
+            if entry is None:
+                raise ValueError(
+                    f"Mailbox folder {name!r} not found. Available folders: {avail_hint or '(none)'}"
+                )
+            canon = _canonical_folder_name(entry, protocol=cfg.protocol)
+            if cfg.protocol == "imap" and _is_imap_noselect(entry) and not allow_noselect:
+                raise ValueError(
+                    f"Folder {canon!r} is non-selectable (\\Noselect); select a child folder or set include_subfolders=true"
+                )
+            return canon
+
+        def _canonicalize_existing_list(items: Sequence[str]) -> List[str]:
+            out_list: List[str] = []
+            seen_keys: set[str] = set()
+            for item in items:
+                try:
+                    entry = resolve_folder_in_catalog(item, catalog, protocol=cfg.protocol)
+                except ValueError:
+                    entry = None
+                canon = _canonical_folder_name(entry, protocol=cfg.protocol) if entry is not None else item
+                if canon.lower() not in seen_keys:
+                    seen_keys.add(canon.lower())
+                    out_list.append(canon)
+            return out_list
+
+        async with watch_rules_store._mutation_lock:
+            await watch_rules_store.ensure_loaded(conn)
+            cur_rule = watch_rules_store.current_rule(cfg)
+            new_include_sub = bool(raw_inc_sub) if has_inc_sub else bool(cur_rule["includeSubfolders"])
+
+            # Normalize exclusions against catalog where possible so canonical path matching stays consistent.
+            if req_excludes is not None:
+                new_excludes = _canonicalize_existing_list(req_excludes)
+            else:
+                new_excludes = _canonicalize_existing_list(cur_rule["excludeFolders"])
+
+            cur_folders = _canonicalize_existing_list(cur_rule["folders"])
+            if mode == "replace":
+                if req_folders is not None:
+                    new_folders = []
+                    seen_nf: set[str] = set()
+                    for f in req_folders:
+                        canon = _require_catalog_folder(f, allow_noselect=new_include_sub)
+                        if canon.lower() not in seen_nf:
+                            seen_nf.add(canon.lower())
+                            new_folders.append(canon)
+                else:
+                    new_folders = cur_folders
+            elif mode == "add":
+                new_folders = list(cur_folders)
+                seen_nf = {f.lower() for f in new_folders}
+                added_keys: set[str] = set()
+                for f in req_folders or ():
+                    canon = _require_catalog_folder(f, allow_noselect=new_include_sub)
+                    added_keys.add(canon.lower())
+                    if canon.lower() not in seen_nf:
+                        seen_nf.add(canon.lower())
+                        new_folders.append(canon)
+                # If user explicitly adds a folder that was previously excluded, un-exclude it automatically.
+                if added_keys and new_excludes:
+                    new_excludes = [ex for ex in new_excludes if ex.lower() not in added_keys]
+            else:
+                # mode == "remove"
+                cur_eff, _ = expand_watch_folders(
+                    cur_folders,
+                    include_subfolders=new_include_sub,
+                    exclude_folders=new_excludes,
+                    catalog=catalog,
+                    protocol=cfg.protocol,
+                    max_folders=None,
+                )
+                cur_eff_keys = {f.lower() for f in cur_eff}
+                new_folders = list(cur_folders)
+                seen_ex = {ex.lower() for ex in new_excludes}
+                for f in req_folders or ():
+                    entry = resolve_folder_in_catalog(f, catalog, protocol=cfg.protocol)
+                    canon = _canonical_folder_name(entry, protocol=cfg.protocol) if entry is not None else f
+                    targets = {f.lower(), canon.lower()}
+                    matched_base = [bf for bf in new_folders if bf.lower() in targets]
+                    if matched_base:
+                        new_folders = [bf for bf in new_folders if bf.lower() not in targets]
+                    elif new_include_sub and canon.lower() in cur_eff_keys:
+                        # Removing an auto-expanded subfolder translates cleanly into adding it to exclude_folders.
+                        if canon.lower() not in seen_ex:
+                            seen_ex.add(canon.lower())
+                            new_excludes.append(canon)
+                    else:
+                        raise ValueError(
+                            f"Folder {f!r} is not currently watched (watched folders: {', '.join(cur_folders)})"
+                        )
+                if not new_folders:
+                    raise ValueError(
+                        "Cannot remove all watched folders; at least one watched folder must remain."
+                    )
+
+            effective, _ = expand_watch_folders(
+                new_folders,
+                include_subfolders=new_include_sub,
+                exclude_folders=new_excludes,
+                catalog=catalog,
+                protocol=cfg.protocol,
+                max_folders=None,
+            )
+            if not effective:
+                raise ValueError(
+                    "Watch rules matched 0 selectable mailbox folders; adjust folders or exclude_folders."
+                )
+            if len(effective) > MAX_WATCHED_FOLDERS:
+                preview = ", ".join(effective[:15]) + (" ..." if len(effective) > 15 else "")
+                raise ValueError(
+                    f"Watch rules matched {len(effective)} folders, exceeding the safety limit of {MAX_WATCHED_FOLDERS}. "
+                    f"Select specific folders or exclude folders to stay within {MAX_WATCHED_FOLDERS}. Matched: {preview}"
+                )
+
+            saved = await watch_rules_store.set_rule(
+                conn,
+                folders=new_folders,
+                include_subfolders=new_include_sub,
+                exclude_folders=new_excludes,
+            )
+            _notify_all_pollers_watch_rules_changed()
+            return {
+                "updated": True,
+                "mode": mode,
+                "source": saved["source"],
+                "folders": saved["folders"],
+                "includeSubfolders": saved["includeSubfolders"],
+                "excludeFolders": saved["excludeFolders"],
+                "effectiveFolders": effective,
+                "maxWatchedFolders": MAX_WATCHED_FOLDERS,
+                "updatedAt": saved["updatedAt"],
+                "note": (
+                    "Applied immediately without restart. Newly added folders start from their latest email "
+                    "(historical emails are not re-pushed)."
+                ),
+            }
     except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
         await auth_latch.trip(conn, base_cfg, str(auth_exc))
         raise
@@ -4513,8 +5775,7 @@ def check_config_dict(raw_cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, Di
             try:
                 imap = open_imap_connection(cfg, timeout=imap_budget)
                 active_imap[0] = imap
-                _clamp_socket_timeout(imap, imap_deadline)
-                imap_select_folder(imap, cfg.folder, readonly=not cfg.mark_seen)
+                _verify_imap_folders_blocking(imap, cfg, imap_deadline)
             except Exception:
                 force_close_imap(imap)
                 active_imap[0] = None
@@ -4570,12 +5831,12 @@ def check_config_dict(raw_cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, Di
                 return 1, {"ok": False, "error": f"SMTP connection or authentication failed: {err}"}
             return 0, {
                 "ok": True,
-                "detail": f"IMAP ({cfg.imap_host}, folder={cfg.folder}) and SMTP ({cfg.smtp_host}) credentials verified",
+                "detail": f"IMAP ({cfg.imap_host}, {_format_watched_folders_status(cfg.folders)}) and SMTP ({cfg.smtp_host}) credentials verified",
             }
 
         return 0, {
             "ok": True,
-            "detail": f"IMAP ({cfg.imap_host}, folder={cfg.folder}) credentials verified (read-only; SMTP not configured)",
+            "detail": f"IMAP ({cfg.imap_host}, {_format_watched_folders_status(cfg.folders)}) credentials verified (read-only; SMTP not configured)",
         }
 
     # Explicit Exchange EWS or Foxmail-style 2-field Auto-Discovery path.
@@ -4594,7 +5855,7 @@ def check_config_dict(raw_cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, Di
         return 0, {
             "ok": True,
             "detail": (
-                f"Exchange EWS ({ews_host}, folder={cfg.folder}, user={ep.username}, "
+                f"Exchange EWS ({ews_host}, {_format_watched_folders_status(cfg.folders)}, user={ep.username}, "
                 f"source={ep.source}) credentials verified"
             ),
         }
@@ -4602,14 +5863,14 @@ def check_config_dict(raw_cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, Di
         return 0, {
             "ok": True,
             "detail": (
-                f"IMAP ({ep.imap_host}:{ep.imap_port}, folder={cfg.folder}) and "
+                f"IMAP ({ep.imap_host}:{ep.imap_port}, {_format_watched_folders_status(cfg.folders)}) and "
                 f"SMTP ({ep.smtp_host}:{ep.smtp_port}) credentials verified (source={ep.source})"
             ),
         }
     return 0, {
         "ok": True,
         "detail": (
-            f"IMAP ({ep.imap_host}:{ep.imap_port}, folder={cfg.folder}) credentials verified "
+            f"IMAP ({ep.imap_host}:{ep.imap_port}, {_format_watched_folders_status(cfg.folders)}) credentials verified "
             f"(read-only; source={ep.source})"
         ),
     }

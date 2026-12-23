@@ -290,9 +290,12 @@ class MockExchangeServer:
         self.return_xxe: bool = False
         self.oversized_body_size: int = 0
         self.custom_folders: Dict[str, str] = {
-            "inbox": "Inbox-Localized",
+            "F-INBOX": "Inbox-Localized",
             "F-CUSTOM-1": "Project Alerts",
         }
+        self.folder_parents: Dict[str, str] = {}
+        self.non_mail_folders: List[Tuple[str, str, str]] = []  # (tag_name, fid, display_name)
+        self.find_folder_page_size: int = 200
         self._server: Optional[socketserver.ThreadingTCPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port: int = 0
@@ -533,6 +536,7 @@ class MockExchangeServer:
 
                 # Mirror real Exchange types.xsd UnindexedFieldURIType schema validation!
                 valid_field_uris = {
+                    "folder:ParentFolderId",
                     "item:Attachments",
                     "item:Body",
                     "item:ConversationId",
@@ -573,34 +577,88 @@ class MockExchangeServer:
                         return 500, fault_xml
 
                 if op == "GetFolder":
+                    fid_el = op_el.find(".//t:FolderId", NS_MAP)
+                    dfid_el = op_el.find(".//t:DistinguishedFolderId", NS_MAP)
                     with parent.lock:
-                        cnt = len(parent.messages)
+                        if fid_el is not None:
+                            req_fid = fid_el.attrib.get("Id", "")
+                            if req_fid not in parent.custom_folders:
+                                return 200, self._wrap_soap(
+                                    "<m:GetFolderResponse><m:ResponseMessages>"
+                                    '<m:GetFolderResponseMessage ResponseClass="Error">'
+                                    "<m:ResponseCode>ErrorFolderNotFound</m:ResponseCode>"
+                                    "<m:MessageText>The specified folder could not be found in the store.</m:MessageText>"
+                                    "</m:GetFolderResponseMessage>"
+                                    "</m:ResponseMessages></m:GetFolderResponse>"
+                                )
+                            disp = parent.custom_folders[req_fid]
+                            matching = [m for m in parent.messages if m.folder == req_fid or (req_fid == "F-INBOX" and m.folder == "inbox")]
+                            resp_fid = req_fid
+                        else:
+                            _did = dfid_el.attrib.get("Id", "inbox") if dfid_el is not None else "inbox"
+                            resp_fid = "F-INBOX"
+                            disp = parent.custom_folders.get("F-INBOX", "Inbox-Localized")
+                            matching = [m for m in parent.messages if m.folder in ("inbox", "F-INBOX")]
+                        cnt = len(matching)
+                        unread = sum(1 for m in matching if not m.is_read)
                     return 200, self._wrap_soap(
                         "<m:GetFolderResponse><m:ResponseMessages>"
                         '<m:GetFolderResponseMessage ResponseClass="Success">'
                         "<m:ResponseCode>NoError</m:ResponseCode>"
                         "<m:Folders><t:Folder>"
-                        '<t:FolderId Id="F-INBOX"/>'
-                        "<t:DisplayName>Inbox-Localized</t:DisplayName>"
-                        f"<t:TotalCount>{cnt}</t:TotalCount><t:UnreadCount>{cnt}</t:UnreadCount>"
+                        f'<t:FolderId Id="{ews.sanitize_xml_attr(resp_fid)}"/>'
+                        f"<t:DisplayName>{ews.sanitize_xml_text(disp)}</t:DisplayName>"
+                        f"<t:TotalCount>{cnt}</t:TotalCount><t:UnreadCount>{unread}</t:UnreadCount>"
                         "</t:Folder></m:Folders>"
                         "</m:GetFolderResponseMessage>"
                         "</m:ResponseMessages></m:GetFolderResponse>"
                     )
 
                 if op == "FindFolder":
-                    folders_xml = "".join(
-                        "<t:Folder>"
-                        f'<t:FolderId Id="{ews.sanitize_xml_attr(fid)}"/>'
-                        f"<t:DisplayName>{ews.sanitize_xml_text(name)}</t:DisplayName>"
-                        "</t:Folder>"
-                        for fid, name in parent.custom_folders.items()
-                    )
+                    view = op_el.find("m:IndexedPageFolderView", NS_MAP)
+                    req_offset = int(view.attrib.get("Offset", "0")) if view is not None else 0
+                    req_max = int(view.attrib.get("MaxEntriesReturned", "200")) if view is not None else 200
+                    with parent.lock:
+                        folder_items = list(parent.custom_folders.items())
+                        parents_map = dict(parent.folder_parents)
+                        non_mail = list(parent.non_mail_folders)
+                        page_cap = min(req_max, max(1, int(parent.find_folder_page_size)))
+                        all_msgs = list(parent.messages)
+                    all_chunks: List[str] = []
+                    for tag_name, fid, dname in non_mail:
+                        all_chunks.append(
+                            f"<t:{tag_name}>"
+                            f'<t:FolderId Id="{ews.sanitize_xml_attr(fid)}"/>'
+                            f"<t:DisplayName>{ews.sanitize_xml_text(dname)}</t:DisplayName>"
+                            f"</t:{tag_name}>"
+                        )
+                    for fid, name in folder_items:
+                        pfid = parents_map.get(fid, "")
+                        parent_xml = f'<t:ParentFolderId Id="{ews.sanitize_xml_attr(pfid)}"/>' if pfid else ""
+                        f_msgs = [
+                            m for m in all_msgs
+                            if m.folder == fid or (fid == "F-INBOX" and m.folder == "inbox")
+                        ]
+                        total_c = len(f_msgs)
+                        unread_c = sum(1 for m in f_msgs if not m.is_read)
+                        all_chunks.append(
+                            "<t:Folder>"
+                            f'<t:FolderId Id="{ews.sanitize_xml_attr(fid)}"/>'
+                            f"{parent_xml}"
+                            f"<t:DisplayName>{ews.sanitize_xml_text(name)}</t:DisplayName>"
+                            f"<t:TotalCount>{total_c}</t:TotalCount>"
+                            f"<t:UnreadCount>{unread_c}</t:UnreadCount>"
+                            "</t:Folder>"
+                        )
+                    sliced = all_chunks[req_offset : req_offset + page_cap]
+                    next_off = req_offset + len(sliced)
+                    includes_last = "true" if next_off >= len(all_chunks) else "false"
+                    folders_xml = "".join(sliced)
                     return 200, self._wrap_soap(
                         "<m:FindFolderResponse><m:ResponseMessages>"
                         '<m:FindFolderResponseMessage ResponseClass="Success">'
                         "<m:ResponseCode>NoError</m:ResponseCode>"
-                        f'<m:RootFolder IncludesLastItemInRange="true"><t:Folders>{folders_xml}</t:Folders></m:RootFolder>'
+                        f'<m:RootFolder IndexedPagingOffset="{next_off}" IncludesLastItemInRange="{includes_last}"><t:Folders>{folders_xml}</t:Folders></m:RootFolder>'
                         "</m:FindFolderResponseMessage>"
                         "</m:ResponseMessages></m:FindFolderResponse>"
                     )
@@ -646,8 +704,34 @@ class MockExchangeServer:
                     order_el = op_el.find(".//t:FieldOrder", NS_MAP)
                     desc = (order_el.attrib.get("Order", "Ascending") == "Descending") if order_el is not None else False
 
+                    pf_el = op_el.find("m:ParentFolderIds", NS_MAP)
+                    target_fid_el = pf_el.find("t:FolderId", NS_MAP) if pf_el is not None else None
+                    target_dfid_el = pf_el.find("t:DistinguishedFolderId", NS_MAP) if pf_el is not None else None
+
                     with parent.lock:
-                        items = list(parent.messages)
+                        if target_fid_el is not None:
+                            req_fid = target_fid_el.attrib.get("Id", "")
+                            if req_fid not in parent.custom_folders:
+                                return 200, self._wrap_soap(
+                                    "<m:FindItemResponse><m:ResponseMessages>"
+                                    '<m:FindItemResponseMessage ResponseClass="Error">'
+                                    "<m:ResponseCode>ErrorFolderNotFound</m:ResponseCode>"
+                                    "<m:MessageText>The specified folder could not be found in the store.</m:MessageText>"
+                                    "</m:FindItemResponseMessage>"
+                                    "</m:ResponseMessages></m:FindItemResponse>"
+                                )
+                            items = [
+                                m for m in parent.messages
+                                if m.folder == req_fid or (req_fid == "F-INBOX" and m.folder == "inbox")
+                            ]
+                        elif target_dfid_el is not None:
+                            did = (target_dfid_el.attrib.get("Id") or "inbox").lower()
+                            if did == "inbox":
+                                items = [m for m in parent.messages if m.folder in ("inbox", "F-INBOX")]
+                            else:
+                                items = [m for m in parent.messages if m.folder.lower() == did]
+                        else:
+                            items = list(parent.messages)
 
                     # Apply Restriction or QueryString filtering.
                     restr = op_el.find("m:Restriction", NS_MAP)
@@ -1754,6 +1838,396 @@ class TestExchangeEwsE2E(unittest.TestCase):
                 finally:
                     live_poller.stop()
                     await asyncio.wait_for(task, timeout=5.0)
+
+        asyncio.run(_run())
+
+    def test_ews_watch_folders_hierarchy_subfolders_exclusions_hot_reload_and_validation(self):
+        # Build nested Exchange folder hierarchy including duplicate leaf names ("Archive") for disambiguation.
+        self.ews_srv.custom_folders = {
+            "F-INBOX": "Inbox-Localized",
+            "F-ALERTS": "Alerts",
+            "F-CRIT": "Critical",
+            "F-NEWS": "Newsletters",
+            "F-INBOX-ARCH": "Archive",
+            "F-SEC": "Security",
+            "F-SEC-ARCH": "Archive",
+        }
+        self.ews_srv.folder_parents = {
+            "F-ALERTS": "F-INBOX",
+            "F-CRIT": "F-ALERTS",
+            "F-NEWS": "F-INBOX",
+            "F-INBOX-ARCH": "F-INBOX",
+            "F-SEC-ARCH": "F-SEC",
+        }
+
+        # Historical messages present BEFORE watching -> must NEVER flood on baseline!
+        self.ews_srv.add_message(
+            MockEwsMessage(
+                item_id="HIST-INBOX",
+                folder="F-INBOX",
+                subject="Old Inbox Mail",
+                received_at="2026-12-22T01:00:00Z",
+                message_id="<hist-inbox@corp.example.com>",
+            )
+        )
+        self.ews_srv.add_message(
+            MockEwsMessage(
+                item_id="HIST-SEC",
+                folder="F-SEC",
+                subject="Old Security Mail",
+                received_at="2026-12-22T01:02:00Z",
+                message_id="<hist-sec@corp.example.com>",
+            )
+        )
+        self.ews_srv.add_message(
+            MockEwsMessage(
+                item_id="HIST-CRIT",
+                folder="F-CRIT",
+                subject="Old Critical Mail",
+                received_at="2026-12-22T01:03:00Z",
+                message_id="<hist-crit@corp.example.com>",
+            )
+        )
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                cfg = email_mod.load_active_config()
+
+                # 1) email_list_folders returns full hierarchical paths with canonical INBOX root
+                fl = await email_mod.tool_list_folders({})
+                paths = {f["path"] for f in fl["folders"]}
+                self.assertIn("INBOX", paths)
+                self.assertIn("INBOX/Alerts", paths)
+                self.assertIn("INBOX/Alerts/Critical", paths)
+                self.assertIn("INBOX/Archive", paths)
+                self.assertIn("Security", paths)
+                self.assertIn("Security/Archive", paths)
+
+                # 2) email_get_watch_folders reports config defaults + availableFolders
+                gw0 = await email_mod.tool_get_watch_folders({})
+                self.assertEqual(gw0["source"], "config")
+                self.assertEqual(gw0["effectiveFolders"], ["INBOX"])
+                self.assertIn("availableFolders", gw0)
+                self.assertGreaterEqual(len(gw0["availableFolders"]), 7)
+
+                # 3) Input validation: unknown folder, ambiguous leaf name, invalid mode, empty folders, safety cap
+                with self.assertRaises(ValueError) as ctx_unk:
+                    await email_mod.tool_set_watch_folders({"mode": "add", "folders": ["NoSuchFolder"]})
+                self.assertIn("not found", str(ctx_unk.exception).lower())
+                self.assertIn("Security", str(ctx_unk.exception))
+
+                with self.assertRaises(ValueError) as ctx_amb:
+                    await email_mod.tool_set_watch_folders({"mode": "add", "folders": ["Archive"]})
+                self.assertIn("Ambiguous", str(ctx_amb.exception))
+                self.assertIn("INBOX/Archive", str(ctx_amb.exception))
+                self.assertIn("Security/Archive", str(ctx_amb.exception))
+
+                with self.assertRaises(ValueError):
+                    await email_mod.tool_set_watch_folders({"mode": "invalid"})
+                with self.assertRaises(ValueError):
+                    await email_mod.tool_set_watch_folders({"mode": "replace", "folders": []})
+                with self.assertRaises(ValueError):
+                    await email_mod.tool_set_watch_folders({"mode": "remove", "folders": ["INBOX"]})
+
+                # Exceeding MAX_WATCHED_FOLDERS (10) MUST be rejected with clear error
+                for extra_i in range(12):
+                    self.ews_srv.custom_folders[f"F-CAP-{extra_i}"] = f"Extra{extra_i:02d}"
+                    self.ews_srv.folder_parents[f"F-CAP-{extra_i}"] = "F-INBOX"
+                try:
+                    with self.assertRaises(ValueError) as ctx_cap:
+                        await email_mod.tool_set_watch_folders({"folders": ["INBOX"], "include_subfolders": True})
+                    self.assertIn("safety limit", str(ctx_cap.exception).lower())
+                finally:
+                    for extra_i in range(12):
+                        self.ews_srv.custom_folders.pop(f"F-CAP-{extra_i}", None)
+                        self.ews_srv.folder_parents.pop(f"F-CAP-{extra_i}", None)
+
+                # 4) Establish baseline on INBOX first, then add "Security" via MCP tool -> Security baselines with 0 flood!
+                poller = email_mod.EwsPoller(email_mod.conn, email_mod.state_store)
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(self.pushed_events, [])
+
+                res_add = await email_mod.tool_set_watch_folders({"mode": "add", "folders": ["Security"]})
+                self.assertTrue(res_add["updated"])
+                self.assertEqual(res_add["effectiveFolders"], ["INBOX", "Security"])
+                self.assertIn(email_mod.KV_WATCH_RULES_KEY, self.kv_store)
+
+                # First sync after adding Security establishes Security baseline (HIST-SEC NOT pushed!)
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(self.pushed_events, [])
+
+                # New email in Security IS pushed with meta.folder == "Security", and context/read works!
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="NEW-SEC-1",
+                        folder="F-SEC",
+                        subject="Security Rule Match",
+                        body="Auto-sorted into Security folder.",
+                        received_at="2026-12-22T01:10:00Z",
+                        message_id="<new-sec-1@corp.example.com>",
+                    )
+                )
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual([e["event_id"] for e in self.pushed_events], ["<new-sec-1@corp.example.com>"])
+                self.assertEqual(self.pushed_events[0]["meta"]["folder"], "Security")
+
+                ctx_sec = await email_mod.handle_context({"threadId": "email:new-sec-1@corp.example.com", "limit": 5})
+                self.assertEqual(len(ctx_sec["messages"]), 1)
+                self.assertIn("Auto-sorted into Security folder", ctx_sec["messages"][0]["text"])
+
+                # 5) Enable include_subfolders on INBOX excluding INBOX/Newsletters
+                res_sub = await email_mod.tool_set_watch_folders({
+                    "mode": "replace",
+                    "folders": ["INBOX"],
+                    "include_subfolders": True,
+                    "exclude_folders": ["INBOX/Newsletters"],
+                })
+                self.assertEqual(
+                    res_sub["effectiveFolders"],
+                    ["INBOX", "INBOX/Alerts", "INBOX/Alerts/Critical", "INBOX/Archive"],
+                )
+                # Baseline newly added subfolders (HIST-CRIT NOT pushed!)
+                self.pushed_events.clear()
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(self.pushed_events, [])
+
+                # New email in INBOX/Alerts/Critical IS ingested; new email in excluded INBOX/Newsletters is NOT!
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="NEW-CRIT-1",
+                        folder="F-CRIT",
+                        subject="Critical Production Alert",
+                        body="Disk usage 99%",
+                        received_at="2026-12-22T01:15:00Z",
+                        message_id="<new-crit-1@corp.example.com>",
+                    )
+                )
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="NEW-NEWS-1",
+                        folder="F-NEWS",
+                        subject="Weekly Digest",
+                        body="Should be ignored",
+                        received_at="2026-12-22T01:15:00Z",
+                        message_id="<new-news-1@corp.example.com>",
+                    )
+                )
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual([e["event_id"] for e in self.pushed_events], ["<new-crit-1@corp.example.com>"])
+                self.assertEqual(self.pushed_events[0]["meta"]["folder"], "INBOX/Alerts/Critical")
+
+                # 6) mode="remove" on an auto-expanded subfolder cleanly appends it to excludeFolders
+                res_rm_sub = await email_mod.tool_set_watch_folders({
+                    "mode": "remove",
+                    "folders": ["INBOX/Archive"],
+                })
+                self.assertIn("INBOX/Archive", res_rm_sub["excludeFolders"])
+                self.assertNotIn("INBOX/Archive", res_rm_sub["effectiveFolders"])
+
+                # 7) Simulated restart preserves both watch rules and per-folder watermarks with 0 duplicate pushes
+                email_mod.state_store._loaded = False
+                email_mod.watch_rules_store._loaded = False
+                self.pushed_events.clear()
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual(self.pushed_events, [])
+                gw_after_restart = await email_mod.tool_get_watch_folders({"include_available_folders": False})
+                self.assertEqual(gw_after_restart["source"], "runtime_rule")
+                self.assertTrue(gw_after_restart["includeSubfolders"])
+                self.assertNotIn("availableFolders", gw_after_restart)
+
+                # 8) Resilient missing-folder handling: deleting one watched folder does NOT break polling other folders!
+                await email_mod.tool_set_watch_folders({"mode": "replace", "folders": ["INBOX", "Security"], "include_subfolders": False})
+                self.ews_srv.custom_folders.pop("F-SEC", None)
+                self.ews_srv.add_message(
+                    MockEwsMessage(
+                        item_id="NEW-INBOX-RESILIENT",
+                        folder="F-INBOX",
+                        subject="Still Delivered",
+                        body="Inbox keeps working even if Security was deleted",
+                        received_at="2026-12-22T01:20:00Z",
+                        message_id="<resilient-inbox@corp.example.com>",
+                    )
+                )
+                await poller.sync_once_isolated(cfg)
+                self.assertEqual([e["event_id"] for e in self.pushed_events], ["<resilient-inbox@corp.example.com>"])
+                self.ews_srv.custom_folders["F-SEC"] = "Security"
+
+                # 9) Live EwsPoller hot-reload: wakes immediately from long sleep when AI changes watch rules!
+                await email_mod.tool_set_watch_folders({"mode": "reset"})
+                self.pushed_events.clear()
+                self.reported_statuses.clear()
+                live_poller = email_mod.EwsPoller(email_mod.conn, email_mod.state_store, poll_interval_override_sec=30.0)
+                task = live_poller.start(cfg_override=cfg)
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not any(st == "ok" for st, _ in self.reported_statuses):
+                        await asyncio.sleep(0.02)
+                    self.assertIn("folder=INBOX", self.reported_statuses[-1][1])
+
+                    # Add new email in Security, then hot-add Security via MCP tool while poller is sleeping 30s!
+                    self.ews_srv.add_message(
+                        MockEwsMessage(
+                            item_id="NEW-SEC-HOT",
+                            folder="F-SEC",
+                            subject="Hot Reloaded Delivery",
+                            body="Arrived right after hot-reload",
+                            received_at="2026-12-22T01:25:00Z",
+                            message_id="<hot-sec@corp.example.com>",
+                        )
+                    )
+                    t0 = time.monotonic()
+                    await email_mod.tool_set_watch_folders({"mode": "add", "folders": ["Security"]})
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not any(
+                        e["event_id"] == "<hot-sec@corp.example.com>" for e in self.pushed_events
+                    ):
+                        await asyncio.sleep(0.03)
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 4.0, "Hot reload must wake sleeping EwsPoller immediately")
+                    self.assertTrue(any(e["event_id"] == "<hot-sec@corp.example.com>" for e in self.pushed_events))
+                    self.assertIn("folders=INBOX, Security", self.reported_statuses[-1][1])
+                finally:
+                    live_poller.stop()
+                    await asyncio.wait_for(task, timeout=5.0)
+
+                # 10) mode="reset" clears KV override and reverts to config default (0 SOAP calls when includeSubfolders=False!)
+                self.ews_srv.soap_ops.clear()
+                res_reset = await email_mod.tool_set_watch_folders({"mode": "reset"})
+                self.assertEqual(res_reset["source"], "config")
+                self.assertEqual(res_reset["effectiveFolders"], ["INBOX"])
+                self.assertNotIn(email_mod.KV_WATCH_RULES_KEY, self.kv_store)
+                self.assertEqual(self.ews_srv.soap_ops, [], "reset with default includeSubfolders=False must make 0 EWS calls")
+
+        asyncio.run(_run())
+
+    def test_watch_folders_review_regressions_pagination_concurrency_cache_exclusions_and_case_cursor(self):
+        self.ews_srv.custom_folders = {
+            "F-INBOX": "Inbox-Localized",
+            "F-ALERTS": "Alerts",
+            "F-CRIT": "Critical",
+            "F-CRIT-P0": "P0",
+            "F-INFO": "Info",
+            "F-SEC": "Security",
+        }
+        self.ews_srv.folder_parents = {
+            "F-ALERTS": "F-INBOX",
+            "F-CRIT": "F-ALERTS",
+            "F-CRIT-P0": "F-CRIT",
+            "F-INFO": "F-ALERTS",
+        }
+        # Major #2: Paginated FindFolder where page 1 contains ONLY non-mail folders (Calendar/Contacts/Tasks).
+        self.ews_srv.non_mail_folders = [
+            ("CalendarFolder", "F-CAL", "Calendar"),
+            ("ContactsFolder", "F-CONT", "Contacts"),
+            ("TasksFolder", "F-TASK", "Tasks"),
+        ]
+        self.ews_srv.find_folder_page_size = 3
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                # 1) Major #2: Paginated FindFolder traverses past non-mail-only page without duplicates or truncation
+                fl = await email_mod.tool_list_folders({})
+                paths = [f["path"] for f in fl["folders"]]
+                self.assertEqual(len(paths), len(set(paths)), f"Duplicate folders returned: {paths}")
+                self.assertIn("INBOX", paths)
+                self.assertIn("INBOX/Alerts/Critical/P0", paths)
+                self.assertIn("Security", paths)
+                self.assertNotIn("Calendar", paths)
+                self.ews_srv.find_folder_page_size = 200
+                self.ews_srv.non_mail_folders = []
+
+                # 2) Major #3: Concurrent mode="add" calls serialize cleanly without dropping either update
+                await asyncio.gather(
+                    email_mod.tool_set_watch_folders({"mode": "add", "folders": ["Security"]}),
+                    email_mod.tool_set_watch_folders({"mode": "add", "folders": ["INBOX/Alerts"]}),
+                )
+                gw_conc = await email_mod.tool_get_watch_folders({"include_available_folders": False})
+                self.assertEqual(set(gw_conc["folders"]), {"INBOX", "Security", "INBOX/Alerts"})
+
+                # 3) Major #6 + Minor #9: Re-including child under excluded ancestor + null-coalescing camelCase fallback
+                await email_mod.tool_set_watch_folders({
+                    "mode": "replace",
+                    "folders": ["INBOX"],
+                    "include_subfolders": None,
+                    "includeSubfolders": True,
+                    "exclude_folders": None,
+                    "excludeFolders": ["INBOX/Alerts"],
+                })
+                res_reinc = await email_mod.tool_set_watch_folders({
+                    "mode": "add",
+                    "folders": ["INBOX/Alerts/Critical"],
+                })
+                self.assertIn("INBOX/Alerts/Critical", res_reinc["effectiveFolders"])
+                self.assertIn("INBOX/Alerts/Critical/P0", res_reinc["effectiveFolders"])
+                self.assertNotIn("INBOX/Alerts", res_reinc["effectiveFolders"])
+                self.assertNotIn("INBOX/Alerts/Info", res_reinc["effectiveFolders"])
+
+                # 4) Major #7: Canonicalizing config cur_folders ("Alerts" -> "INBOX/Alerts") & exclude_folders cap
+                await email_mod.tool_set_watch_folders({"mode": "reset"})
+                self._set_config(folder="INBOX, Alerts")
+                res_dup = await email_mod.tool_set_watch_folders({"mode": "add", "folders": ["INBOX/Alerts"]})
+                self.assertEqual(res_dup["folders"], ["INBOX", "INBOX/Alerts"])
+                res_rem = await email_mod.tool_set_watch_folders({"mode": "remove", "folders": ["INBOX/Alerts"]})
+                self.assertEqual(res_rem["folders"], ["INBOX"])
+
+                with self.assertRaises(ValueError) as ctx_excap:
+                    await email_mod.tool_set_watch_folders({
+                        "mode": "replace",
+                        "folders": ["INBOX"],
+                        "exclude_folders": [f"ExFolder{i}" for i in range(email_mod.MAX_EXCLUDED_FOLDERS + 1)],
+                    })
+                self.assertIn(str(email_mod.MAX_EXCLUDED_FOLDERS), str(ctx_excap.exception))
+                self._set_config(folder="INBOX")
+
+                # 5) Minor #10: Case-insensitive EWS cursor ("security" vs "Security") keeps watermark without reset
+                await email_mod.state_store.ensure_loaded(email_mod.conn)
+                email_mod.state_store.set_ews_cursor("security", "2026-12-22T01:00:00Z")
+                self.assertEqual(email_mod.state_store.get_ews_cursor("Security"), "2026-12-22T01:00:00Z")
+
+                # 6) Major #5: Single-folder stale FolderId cache invalidated on ErrorFolderNotFound -> recovers on same client!
+                await email_mod.tool_set_watch_folders({"mode": "replace", "folders": ["Security"], "include_subfolders": False})
+                cfg = email_mod.load_active_config()
+                client = email_mod.make_ews_client(cfg)
+                poller = email_mod.EwsPoller(email_mod.conn, email_mod.state_store)
+                try:
+                    # First sync populates client._folder_id_cache["security"] = "F-SEC"
+                    await poller.sync_once_with_client(client, cfg)
+                    # Recreate "Security" under a brand-new FolderId F-SEC-V2
+                    self.ews_srv.custom_folders.pop("F-SEC")
+                    self.ews_srv.custom_folders["F-SEC-V2"] = "Security"
+                    self.ews_srv.add_message(
+                        MockEwsMessage(
+                            item_id="SEC-V2-MSG",
+                            folder="F-SEC-V2",
+                            subject="Recreated Security Folder",
+                            body="Delivered after FolderId refresh",
+                            received_at="2026-12-22T02:35:00Z",
+                            message_id="<sec-v2@corp.example.com>",
+                        )
+                    )
+                    # First poll hits ErrorFolderNotFound AND invalidates stale F-SEC from client cache
+                    with self.assertRaises(ews.EwsError) as ctx_nf:
+                        await poller.sync_once_with_client(client, cfg)
+                    self.assertEqual(ctx_nf.exception.code, "ErrorFolderNotFound")
+                    # Next poll on the EXACT SAME client resolves F-SEC-V2 and delivers the new email!
+                    self.pushed_events.clear()
+                    await poller.sync_once_with_client(client, cfg)
+                    self.assertEqual([e["event_id"] for e in self.pushed_events], ["<sec-v2@corp.example.com>"])
+
+                    # Blocker #1 (EWS): replying preserves entry["folder"] == "Security"
+                    await email_mod.handle_outbox({
+                        "action": "reply",
+                        "bot": {"id": "bot1", "name": "OpsBot"},
+                        "target": {"threadId": "email:sec-v2@corp.example.com", "channelId": "alice@corp.example.com"},
+                        "payload": {"text": "Acknowledged!"},
+                    })
+                    th = email_mod.state_store.get_thread("email:sec-v2@corp.example.com")
+                    assert th is not None
+                    self.assertEqual(th.get("folder"), "Security")
+                finally:
+                    client.close()
 
         asyncio.run(_run())
 

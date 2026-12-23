@@ -135,8 +135,16 @@
       },
       "folder": {
         "type": "string",
-        "title": "Mailbox Folder",
+        "title": "Mailbox Folder(s)",
+        "description": "Default mailbox folder(s) to monitor (comma-separated for multiple folders, for example INBOX, Alerts). Can also be adjusted dynamically via AI chat with email_set_watch_folders.",
         "default": "INBOX",
+        "x-advanced": true
+      },
+      "includeSubfolders": {
+        "type": "boolean",
+        "title": "Include Subfolders",
+        "description": "Automatically monitor nested subfolders under the watched folder(s) (up to 10 folders total).",
+        "default": false,
         "x-advanced": true
       },
       "pollIntervalSec": {
