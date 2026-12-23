@@ -191,7 +191,15 @@ fn strip_all_yi_context_blocks(s: &str) -> String {
 /// leading engine/handoff/naming wrappers, and all `<yi-context>` blocks.
 /// Returns `Some((clean_text, clean_text_lower))` when searchable user text remains.
 pub(crate) fn clean_user_message_for_search(text: &str, origin: Option<&str>) -> Option<(String, String)> {
-    const OWNER_SYNC_TAGS: &[&str] = &["notes", "soul-updated", "memories", "sops", "sops-updated"];
+    const OWNER_SYNC_TAGS: &[&str] = &[
+        "notes",
+        "soul-updated",
+        "memories",
+        "connectors",
+        "connectors-updated",
+        "sops",
+        "sops-updated",
+    ];
     const SYSTEM_WRAPPER_TAGS: &[&str] = &[
         "yi-account-handoff",
         "yi-workspace-handoff",
@@ -4797,8 +4805,8 @@ mod tests {
         )
         .is_none());
 
-        // bot-owner strips leading sync blocks and keeps real user text
-        let owner_msg = "<notes count=\"1\">secret note</notes>\n<memories>mem</memories>\n请帮我排查 nginx 超时";
+        // bot-owner strips leading sync blocks (including connectors / connectors-updated) and keeps real user text
+        let owner_msg = "<notes count=\"1\">secret note</notes>\n<memories>mem</memories>\n<connectors>\n[YiConsole: yi_mcp capabilities]\n</connectors>\n<connectors-updated>\n- `ext_mail` (Email): MCP servers: [`email`]\n</connectors-updated>\n<sops>sop-1</sops>\n请帮我排查 nginx 超时";
         let (clean, lower) = clean_user_message_for_search(owner_msg, Some("bot-owner")).unwrap();
         assert_eq!(clean, "请帮我排查 nginx 超时");
         assert_eq!(lower, "请帮我排查 nginx 超时");

@@ -11,13 +11,15 @@ export const SYNC_BLOCK_TAGS: ReadonlySet<string> = new Set([
   'notes',
   'soul-updated',
   'memories',
+  'connectors',
+  'connectors-updated',
   'sops',
   'sops-updated',
 ]);
 
 const BLOCK = /<([a-z][a-z-]*)((?:\s+[a-z_-]+="[^"]*")*)\s*>([\s\S]*?)<\/\1>/g;
 const ATTR = /([a-z_-]+)="([^"]*)"/g;
-const LEADING_SYNC_BLOCK = /^<(notes|soul-updated|memories|sops|sops-updated)((?:\s+[a-z_-]+="[^"]*")*)\s*>([\s\S]*?)<\/\1>(?:\s+|$)/;
+const LEADING_SYNC_BLOCK = /^<(notes|soul-updated|memories|connectors|connectors-updated|sops|sops-updated)((?:\s+[a-z_-]+="[^"]*")*)\s*>([\s\S]*?)<\/\1>(?:\s+|$)/;
 
 /** The tagged blocks of an engine message; text outside them (instructions for the AI) is left out */
 export function parseEngine(text: string): EngineBlock[] {
@@ -30,7 +32,7 @@ export function parseEngine(text: string): EngineBlock[] {
   return out;
 }
 
-/** Split leading engine sync blocks (`<notes>`, `<soul-updated>`, `<memories>`, `<sops>`, `<sops-updated>`) from an owner message */
+/** Split leading engine sync blocks (`<notes>`, `<soul-updated>`, `<memories>`, `<connectors>`, `<connectors-updated>`, `<sops>`, `<sops-updated>`) from an owner message */
 export function splitLeadingEngineBlocks(text: string): { prefix: string; body: string } | null {
   let rest = text;
   const blocks: string[] = [];

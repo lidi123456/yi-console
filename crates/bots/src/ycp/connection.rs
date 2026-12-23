@@ -431,6 +431,7 @@ async fn run_session_with_limit(
                 break;
             }
             engine.changed();
+            engine.flush_connector_connected_notifies(&conn_row.id);
             shutdown_rx = Some(rx);
             live = Some(handle);
             continue;

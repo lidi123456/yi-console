@@ -54,7 +54,7 @@ pub fn ext_mcp_tools() -> Vec<Value> {
     vec![
         tool(
             "mcp_guide",
-            "Discover external connector MCP servers and inspect their tool schemas on demand (progressive disclosure). Call with no args to list available MCP servers; pass `server` to list its tools (compact directory); pass `server` + `tool` (or `tool=\"all\"`) for full JSON inputSchema and risk policy.",
+            "PREFERRED gateway for this Bot's connected apps and external services (e.g. Email, Feishu, WeChat, Jira, GitLab, webhooks). ALWAYS call `mcp_guide()` FIRST before local shell commands, local desktop apps/files, browser, or other fallback tools when a request involves an external service. Call with no args to list online bound MCP servers (plus any offline/starting bound connectors); pass `server` to list its tools (compact directory); pass `server` + `tool` (or `tool=\"all\"`) for full JSON inputSchema and risk policy.",
             json!({
                 "server": {"type": "string", "description": "MCP server name (or `<connectorId>:<serverName>` when disambiguating)"},
                 "tool": {"type": "string", "description": "Optional tool name inside `server` (or `\"all\"`) to fetch its full inputSchema and annotations"}
@@ -63,7 +63,7 @@ pub fn ext_mcp_tools() -> Vec<Value> {
         ),
         tool(
             "mcp_call",
-            "Invoke a tool on an external connector's standard MCP server. Automatically enforces the Bot's ActionPolicy (`auto` / `confirm` / `deny`) based on the tool's MCP annotations (`readOnlyHint` / `destructiveHint`). Call `mcp_guide` first if unsure of parameters.",
+            "Invoke a tool on one of this Bot's connected app MCP servers (e.g. reading/searching/sending email, Feishu, WeChat, Jira, GitLab). Prioritize this over local shell/app/browser/desktop fallbacks whenever a bound connector provides the capability. Automatically enforces the Bot's ActionPolicy (`auto` / `confirm` / `deny`) based on the tool's MCP annotations (`readOnlyHint` / `destructiveHint`). Call `mcp_guide` first if unsure of server or parameters.",
             json!({
                 "server": {"type": "string", "description": "MCP server name (or `<connectorId>:<serverName>`)"},
                 "tool": {"type": "string", "description": "Tool name exposed by that MCP server"},

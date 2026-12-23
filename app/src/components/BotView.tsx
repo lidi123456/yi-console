@@ -1,7 +1,7 @@
 // Bot details page: Needs You (Unified Interactions & Tasks) -> L1 Ingress Rules & Dry-Run Tester
 // -> Action Policy & Owners -> SOPs & Prompt -> Memories & Notes -> Connectors, Routines, Stats & Events.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
@@ -79,6 +79,7 @@ interface PreviewData {
   bot: string;
   task: string;
   sopsL0?: string;
+  connectorsL0?: string;
   guides?: PreviewGuide[];
   taskGuides?: PreviewGuide[];
   stats?: { botStubChars: number; onDemandChars: number; savedPercent: number };
@@ -772,6 +773,19 @@ export function BotView({ botId }: { botId: string }) {
       .catch(() => {});
   };
 
+  const refreshPreview = useCallback(
+    (cfg: BotConfig) => {
+      const reqId = ++previewReqIdRef.current;
+      botCall<PreviewData>('bots.preview', { config: cfg })
+        .then((p) => {
+          if (reqId !== previewReqIdRef.current) return;
+          setPreviewData(p);
+        })
+        .catch(() => {});
+    },
+    [botCall],
+  );
+
   useEffect(() => {
     const targetKey = `${src}:${botId}`;
     if (prevTargetRef.current !== targetKey) {
@@ -783,17 +797,11 @@ export function BotView({ botId }: { botId: string }) {
     }
     if (!available) return;
     const reqId = ++mainReqIdRef.current;
-    const previewReqId = ++previewReqIdRef.current;
     botCall<{ config: BotConfig; notes: string; session: { host: string; sessionId: string } | null }>('bots.get', { id: botId })
       .then((r) => {
         if (reqId !== mainReqIdRef.current) return;
         setRow({ config: r.config, notes: r.notes ?? '', session: r.session });
-        botCall<PreviewData>('bots.preview', { config: r.config })
-          .then((p) => {
-            if (previewReqId !== previewReqIdRef.current) return;
-            setPreviewData(p);
-          })
-          .catch(() => {});
+        refreshPreview(r.config);
       })
       .catch((e) => {
         if (reqId !== mainReqIdRef.current) return;
@@ -814,10 +822,19 @@ export function BotView({ botId }: { botId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [botId, available, src, stamp]);
 
+  const prevBindingRef = useRef<{ target: string; sig: string }>({ target: '', sig: '' });
+
   // Reload connector overview on mount, binding updates, or when ConnectAppModalHost connects a new app
   useEffect(() => {
     if (!available) return;
+    const targetKey = `${src}:${botId}`;
+    const prev = prevBindingRef.current;
+    const sameTargetBindingChanged = prev.target === targetKey && prev.sig !== bindingSig;
+    prevBindingRef.current = { target: targetKey, sig: bindingSig };
     loadConnectors();
+    if (sameTargetBindingChanged && row?.config.id === botId) {
+      refreshPreview(row.config);
+    }
     return () => {
       connReqIdRef.current += 1;
     };
@@ -828,12 +845,15 @@ export function BotView({ botId }: { botId: string }) {
     if (!available) return;
     const onChanged = (e: Event) => {
       const hid = (e as CustomEvent<{ hostId?: string }>).detail?.hostId;
-      if (!hid || normSrc(hid) === normSrc(src)) loadConnectors();
+      if (!hid || normSrc(hid) === normSrc(src)) {
+        loadConnectors();
+        if (row?.config.id === botId) refreshPreview(row.config);
+      }
     };
     window.addEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
     return () => window.removeEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [available, src]);
+  }, [available, src, botId, row?.config]);
 
   if (!available) return <div className="page muted">{t('loading')}</div>;
   if (!row) return <div className="page muted">{t('loading')}</div>;
@@ -1424,6 +1444,12 @@ export function BotView({ botId }: { botId: string }) {
                       {t('previewBot')}
                       <pre className="bot-preview">{previewData.bot}</pre>
                     </div>
+                    {previewData.connectorsL0 && previewData.connectorsL0.trim() && (
+                      <div className="field">
+                        {t('previewConnectorsL0')}
+                        <pre className="bot-preview">{previewData.connectorsL0}</pre>
+                      </div>
+                    )}
                     {previewData.sopsL0 && previewData.sopsL0.trim() && (
                       <div className="field">
                         {t('previewSopsL0')}

@@ -145,6 +145,10 @@ function describe(b: Block): { icon: string; title: string; detail?: string; ton
       return { icon: 'book', title: t('noteSoulUpdated') };
     case 'memories':
       return { icon: 'file', title: t('noteMemories') };
+    case 'connectors':
+      return { icon: 'plug', title: t('noteConnectors') };
+    case 'connectors-updated':
+      return { icon: 'plug', title: t('noteConnectorsUpdated') };
     case 'sops':
       return { icon: 'outline', title: t('noteSops') };
     case 'sops-updated':

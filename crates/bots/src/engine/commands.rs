@@ -165,6 +165,7 @@ impl Engine {
                 let bot_p = self.bot_prompt(&c);
                 let task_p = crate::prompt::task_prompt(&c);
                 let sops_l0 = crate::prompt::format_sops_for_bot(&c.sops);
+                let connectors_l0 = crate::prompt::format_connectors_for_bot(&self.connector_summaries(&c));
                 let guides = crate::guides::bot_guide_topics(&c, &self.connector_guides(&c));
                 let task_guides = crate::guides::task_guide_topics();
                 let stub_chars = bot_p.chars().count();
@@ -176,6 +177,7 @@ impl Engine {
                     "bot": bot_p,
                     "task": task_p,
                     "sopsL0": sops_l0,
+                    "connectorsL0": connectors_l0,
                     "guides": guides,
                     "taskGuides": task_guides,
                     "stats": {
@@ -218,6 +220,7 @@ impl Engine {
                 }
                 self.store.set_bot_session(id, None)?;
                 self.clear_sops_synced(id);
+                self.clear_connectors_synced(id);
                 {
                     let mut bots = self.bots.lock().unwrap();
                     let rt = bots.entry(id.into()).or_default();
@@ -238,6 +241,7 @@ impl Engine {
                     rt.soul_baseline = None;
                     rt.memory_sha = None;
                     rt.memory_baseline = None;
+                    rt.connectors_sha = None;
                 }
                 let fresh = self.ensure_session(id).await?;
                 Ok(json!({ "session": fresh }))
@@ -1940,12 +1944,17 @@ impl Engine {
             }
         }
 
-        if row.enabled && row.mode == "managed" && !row.command.is_empty() {
+        let started_managed = row.enabled && row.mode == "managed" && !row.command.is_empty();
+        if started_managed {
             self.ycp.start_managed(self.arc(), row.clone(), Some(raw_token.clone()));
         }
-        if row.enabled {
-            for bid in newly_bound_bots {
-                self.notify_bot_connector_connected(&bid, &row.id, &row.name);
+        if row.enabled && !newly_bound_bots.is_empty() {
+            if started_managed {
+                self.schedule_connector_connected_notify(row.id.clone(), row.name.clone(), newly_bound_bots);
+            } else {
+                for bid in newly_bound_bots {
+                    self.notify_bot_connector_connected(&bid, &row.id, &row.name);
+                }
             }
         }
         self.changed();
@@ -2195,12 +2204,69 @@ impl Engine {
         Ok(json!({ "ok": true, "taskId": task.id }))
     }
 
+    /// Defer waking offered Bots until a newly spawned managed connector finishes YCP `initialize`
+    /// (with a short fallback timer so failed/slow startups still wake the Bot cleanly).
+    pub(super) fn schedule_connector_connected_notify(
+        &self,
+        connector_id: String,
+        connector_name: String,
+        bot_ids: Vec<String>,
+    ) {
+        let mut eligible = Vec::new();
+        for bid in bot_ids {
+            let Ok(row) = self.store.bot(&bid) else { continue };
+            if !row.config.enabled || row.session.is_none() {
+                continue;
+            }
+            let has_offer = self
+                .bots
+                .lock()
+                .unwrap()
+                .get(&bid)
+                .is_some_and(|rt| !rt.offered_connectors.is_empty());
+            if has_offer {
+                eligible.push((bid, connector_name.clone()));
+            }
+        }
+        if eligible.is_empty() {
+            return;
+        }
+        {
+            let mut map = self.pending_connect_notifies.lock().unwrap();
+            map.entry(connector_id.clone()).or_default().extend(eligible);
+        }
+        if self.ycp.live_of(&connector_id).is_some() {
+            self.flush_connector_connected_notifies(&connector_id);
+            return;
+        }
+        let me = self.arc();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            me.flush_connector_connected_notifies(&connector_id);
+        });
+    }
+
     /// Wake a Bot with a trusted continuation notice when an external app it offered (or was bound to) connects.
     pub(super) fn notify_bot_connector_connected(&self, bot_id: &str, connector_id: &str, connector_name: &str) {
         let Ok(row) = self.store.bot(bot_id) else {
             return;
         };
         if !row.config.enabled || row.session.is_none() {
+            return;
+        }
+        // Re-verify the connector still exists, is enabled, and remains bound to this Bot
+        // (protects deferred 4s fallback wakeups if the owner disabled/unbound/deleted it meanwhile).
+        let still_bound = self
+            .store
+            .external_connector(connector_id)
+            .is_ok_and(|ext| ext.enabled)
+            && self
+                .store
+                .binding(connector_id, bot_id)
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.enabled);
+        if !still_bound {
             return;
         }
         // Only auto-wake if the Bot explicitly offered a connector in chat and is waiting for the user
@@ -2218,11 +2284,12 @@ impl Engine {
         if !should_wake {
             return;
         }
+        let safe_name = crate::prompt::sanitize_connector_inline_text(connector_name, 80);
         let note = format!(
-            "<connector-connected id=\"{}\" name=\"{}\">\nThe owner just connected and bound \"{}\" to you. Briefly acknowledge that it is now connected and continue any pending setup or task (remind them to DM the bot \"hello\" once if owner identity is not claimed yet).\n</connector-connected>",
-            attr(connector_id),
-            attr(connector_name),
-            attr(connector_name),
+            "<connector-connected id=\"{}\" name=\"{}\">\nThe owner just connected and bound \"{}\" to you. Briefly acknowledge that it is now connected and continue any pending request using `yi_mcp` (`mcp_guide()` / `mcp_call`) if it exposes MCP tools (for IM/chat connectors without an owner claimed yet, remind them to DM the bot \"hello\" once).\n</connector-connected>",
+            attr(&crate::prompt::sanitize_connector_inline_text(connector_id, 64)),
+            attr(&safe_name),
+            safe_name,
         );
         self.push_trusted(bot_id, note, true, TurnTrust::Owner);
     }

@@ -1501,18 +1501,18 @@ impl Engine {
             if !b.enabled || !b.scopes.iter().any(|s| s == "mcp:expose") {
                 continue;
             }
+            let Ok(ext_row) = self.store.external_connector(&b.connector_id) else {
+                continue;
+            };
+            if !ext_row.enabled {
+                continue;
+            }
             let Some(live) = self.ycp.live_of(&b.connector_id) else {
                 continue;
             };
-            let ext_row = self.store.external_connector(&b.connector_id).ok();
-            let cname = ext_row
-                .as_ref()
-                .map(|e| e.name.clone())
-                .unwrap_or_else(|| b.connector_id.clone());
-            let allow_stdio = ext_row
-                .as_ref()
-                .map(|r| r.mode == "managed" || r.config.get("allowStdioMcp").and_then(Value::as_bool) == Some(true))
-                .unwrap_or(false);
+            let cname = ext_row.name;
+            let allow_stdio =
+                ext_row.mode == "managed" || ext_row.config.get("allowStdioMcp").and_then(Value::as_bool) == Some(true);
             for srv in live.mcp_servers_snapshot() {
                 if srv.allows_role(is_task) {
                     out.push((b.connector_id.clone(), cname.clone(), allow_stdio, srv));
@@ -1522,6 +1522,132 @@ impl Engine {
         Ok(out)
     }
 
+    fn connector_declares_mcp(
+        live: Option<&std::sync::Arc<crate::ycp::connection::LiveConnector>>,
+        manifest_meta: Option<&super::ManifestMeta>,
+    ) -> bool {
+        if let Some(l) = live {
+            return l.has_capability("mcp") || !l.mcp_servers_snapshot().is_empty();
+        }
+        if let Some(m) = manifest_meta {
+            return m.capabilities.iter().any(|c| c == "mcp");
+        }
+        // Standalone/custom connector without a local manifest: assume it may expose MCP so
+        // offline/starting/missing_scope diagnostics remain visible.
+        true
+    }
+
+    fn unavailable_mcp_connectors_detailed(
+        &self,
+        bot_id: &str,
+        is_task: bool,
+    ) -> Result<Vec<(Value, Option<super::ManifestMeta>)>> {
+        let mut out = vec![];
+        for b in self.store.bindings_for_bot(bot_id)? {
+            if !b.enabled {
+                continue;
+            }
+            let Ok(ext) = self.store.external_connector(&b.connector_id) else {
+                continue;
+            };
+            let live = if ext.enabled { self.ycp.live_of(&ext.id) } else { None };
+            let has_mcp_scope = b.scopes.iter().any(|s| s == "mcp:expose");
+            // Fast path: skip reading manifest.json on disk when the connector is online,
+            // granted `mcp:expose`, and already exposes at least one role-compatible MCP server.
+            if ext.enabled && has_mcp_scope {
+                if let Some(ref l) = live {
+                    if l.mcp_servers_snapshot().iter().any(|s| s.allows_role(is_task)) {
+                        continue;
+                    }
+                }
+            }
+            let manifest_meta = super::read_manifest_meta(&ext.manifest_dir);
+            let app_tag = manifest_meta.as_ref().and_then(|m| {
+                let g = m.group.trim();
+                if !g.is_empty() {
+                    Some(g.to_string())
+                } else if !m.id.trim().is_empty() {
+                    Some(m.id.trim().to_string())
+                } else {
+                    None
+                }
+            });
+            let mut push_entry = |status: &str, reason: &str, meta: Option<super::ManifestMeta>| {
+                let mut v = json!({
+                    "connectorId": ext.id,
+                    "connectorName": ext.name,
+                    "status": status,
+                    "reason": reason,
+                });
+                if let Some(ref app) = app_tag {
+                    v["app"] = json!(app);
+                }
+                out.push((v, meta));
+            };
+
+            if !ext.enabled {
+                if Self::connector_declares_mcp(None, manifest_meta.as_ref()) {
+                    push_entry(
+                        "disabled",
+                        "Connector is bound to this Bot but currently disabled.",
+                        manifest_meta,
+                    );
+                }
+                continue;
+            }
+            if !has_mcp_scope {
+                if Self::connector_declares_mcp(live.as_ref(), manifest_meta.as_ref()) {
+                    push_entry(
+                        "missing_scope",
+                        "Connector is bound to this Bot, but the binding does not grant `mcp:expose` scope.",
+                        manifest_meta,
+                    );
+                }
+                continue;
+            }
+            let Some(live) = live else {
+                if !Self::connector_declares_mcp(None, manifest_meta.as_ref()) {
+                    continue;
+                }
+                if ext.mode == "managed" && self.ycp.is_managed_running(&ext.id) {
+                    push_entry(
+                        "starting",
+                        "Managed connector is starting up and has not finished initializing yet; retry `mcp_guide()` shortly.",
+                        manifest_meta,
+                    );
+                } else {
+                    push_entry(
+                        "offline",
+                        "Connector is bound to this Bot but currently offline (not connected to YCP gateway).",
+                        manifest_meta,
+                    );
+                }
+                continue;
+            };
+            let has_role_server = live.mcp_servers_snapshot().iter().any(|s| s.allows_role(is_task));
+            if !has_role_server && live.has_capability("mcp") {
+                push_entry(
+                    "no_mcp_servers",
+                    if is_task {
+                        "Connector is online, but none of its MCP servers are mounted for background tasks."
+                    } else {
+                        "Connector is online, but it has not registered any MCP servers yet."
+                    },
+                    manifest_meta,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    fn unavailable_mcp_connectors(&self, bot_id: &str, is_task: bool) -> Result<Vec<Value>> {
+        Ok(self
+            .unavailable_mcp_connectors_detailed(bot_id, is_task)?
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect())
+    }
+
     fn resolve_exposed_mcp_server(
         &self,
         bot_id: &str,
@@ -1529,12 +1655,72 @@ impl Engine {
         query: &str,
     ) -> Result<(String, bool, McpServerRef)> {
         let servers = self.exposed_mcp_servers(bot_id, is_task)?;
-        let matches: Vec<_> = servers
-            .into_iter()
+        let exact: Vec<_> = servers
+            .iter()
             .filter(|(cid, _, _, s)| s.name == query || format!("{cid}:{}", s.name) == query)
+            .cloned()
             .collect();
+        let matches = if !exact.is_empty() {
+            exact
+        } else {
+            // Tolerant fallback: case-insensitive match on server name, qualified name, connector id, or connector name
+            servers
+                .into_iter()
+                .filter(|(cid, cname, _, s)| {
+                    s.name.eq_ignore_ascii_case(query)
+                        || format!("{cid}:{}", s.name).eq_ignore_ascii_case(query)
+                        || cid.eq_ignore_ascii_case(query)
+                        || cname.eq_ignore_ascii_case(query)
+                })
+                .collect()
+        };
         match matches.len() {
-            0 => bail!("MCP server `{query}` is not exposed by any online bound connector (call `mcp_guide()` to list available servers)."),
+            0 => {
+                if let Ok(unavail) = self.unavailable_mcp_connectors_detailed(bot_id, is_task) {
+                    let (q_prefix, q_suffix) = match query.split_once(':') {
+                        Some((p, s)) => (Some(p.trim()), Some(s.trim())),
+                        None => (None, None),
+                    };
+                    let matches_str = |cand: &str| -> bool {
+                        let c = cand.trim();
+                        !c.is_empty()
+                            && (c.eq_ignore_ascii_case(query)
+                                || q_prefix.is_some_and(|p| c.eq_ignore_ascii_case(p))
+                                || q_suffix.is_some_and(|s| c.eq_ignore_ascii_case(s)))
+                    };
+                    if let Some((hit, _)) = unavail.iter().find(|(u, meta)| {
+                        u["connectorId"].as_str().is_some_and(matches_str)
+                            || u["connectorName"].as_str().is_some_and(matches_str)
+                            || u["app"].as_str().is_some_and(matches_str)
+                            || meta.as_ref().is_some_and(|m| {
+                                matches_str(&m.id) || matches_str(&m.group) || matches_str(&m.name)
+                            })
+                    }) {
+                        let cname = hit["connectorName"].as_str().unwrap_or(query);
+                        let status = hit["status"].as_str().unwrap_or("offline");
+                        let reason = hit["reason"].as_str().unwrap_or("Connector is unavailable.");
+                        bail!("Bound connector `{cname}` is currently `{status}`: {reason}");
+                    }
+                    if !unavail.is_empty() {
+                        let summary: Vec<String> = unavail
+                            .iter()
+                            .map(|(u, _)| {
+                                format!(
+                                    "{} ({}, {})",
+                                    u["connectorName"].as_str().unwrap_or("?"),
+                                    u["connectorId"].as_str().unwrap_or("?"),
+                                    u["status"].as_str().unwrap_or("offline"),
+                                )
+                            })
+                            .collect();
+                        bail!(
+                            "MCP server `{query}` is not exposed by any online bound connector (call `mcp_guide()` to inspect). Unavailable bound connectors: {}.",
+                            summary.join(", ")
+                        );
+                    }
+                }
+                bail!("MCP server `{query}` is not exposed by any online bound connector (call `mcp_guide()` to list available servers).");
+            }
             1 => {
                 let (cid, _, allow_stdio, srv) = matches.into_iter().next().unwrap();
                 Ok((cid, allow_stdio, srv))
@@ -1563,7 +1749,16 @@ impl Engine {
                         .exposed_mcp_servers(&c.id, is_task)?
                         .into_iter()
                         .map(|(cid, cname, _, s)| {
-                            json!({
+                            let health = self.ycp.live_of(&cid).and_then(|l| {
+                                let st = l.health_state.lock().unwrap().trim().to_string();
+                                let dt = l.health_detail.lock().unwrap().trim().to_string();
+                                if st.is_empty() || st == "ok" {
+                                    None
+                                } else {
+                                    Some(json!({ "state": st, "detail": dt }))
+                                }
+                            });
+                            let mut entry = json!({
                                 "server": s.name,
                                 "qualifiedName": format!("{cid}:{}", s.name),
                                 "connectorId": cid,
@@ -1571,13 +1766,25 @@ impl Engine {
                                 "description": s.description,
                                 "transport": s.transport,
                                 "mount": s.mount,
-                            })
+                            });
+                            if let Some(h) = health {
+                                entry["health"] = h;
+                            }
+                            entry
                         })
                         .collect();
-                    return Ok(json!({
+                    let unavailable = self.unavailable_mcp_connectors(&c.id, is_task)?;
+                    let mut resp = json!({
                         "servers": servers,
                         "usage": "Progressive disclosure: call mcp_guide(server) for a compact tool directory, mcp_guide(server, tool) for full inputSchema, and mcp_call(server, tool, arguments) to invoke.",
-                    }));
+                    });
+                    if !unavailable.is_empty() {
+                        resp["unavailableConnectors"] = json!(unavailable);
+                        resp["note"] = json!(
+                            "Some bound connectors are not currently exposing MCP servers (see `unavailableConnectors`). Report their status to the owner instead of bypassing them with local tools or browser fallbacks."
+                        );
+                    }
+                    return Ok(resp);
                 };
 
                 let (cid, allow_stdio, srv) = self.resolve_exposed_mcp_server(&c.id, is_task, sq)?;
@@ -1958,32 +2165,85 @@ impl Engine {
             if !ext.enabled {
                 continue;
             }
-            let bound = self
+            let Some(binding) = self
                 .store
                 .binding(&ext.id, &c.id)
                 .ok()
                 .flatten()
-                .is_some_and(|b| b.enabled);
-            if !bound {
+                .filter(|b| b.enabled)
+            else {
                 continue;
-            }
+            };
             let manifest = manifests.iter().find(|m| {
-                (!ext.manifest_dir.is_empty() && m.dir == ext.manifest_dir) || m.id == ext.id
+                (!ext.manifest_dir.is_empty() && m.dir.eq_ignore_ascii_case(&ext.manifest_dir)) || m.id == ext.id
             });
+            let local_meta = if manifest.is_none() {
+                super::read_manifest_meta(&ext.manifest_dir)
+            } else {
+                None
+            };
+            let live = self.ycp.live_of(&ext.id);
             let matches_ext = ext.id.eq_ignore_ascii_case(&app_lc)
                 || ext.name.to_ascii_lowercase().contains(&app_lc)
                 || manifest.is_some_and(|m| {
                     m.id.eq_ignore_ascii_case(&app_lc)
                         || (!m.group.is_empty() && m.group.eq_ignore_ascii_case(&app_lc))
                         || m.name.to_ascii_lowercase().contains(&app_lc)
+                })
+                || local_meta.as_ref().is_some_and(|m| {
+                    m.id.eq_ignore_ascii_case(&app_lc)
+                        || (!m.group.is_empty() && m.group.eq_ignore_ascii_case(&app_lc))
+                        || m.name.to_ascii_lowercase().contains(&app_lc)
+                })
+                || live.as_ref().is_some_and(|l| {
+                    l.client_info.name.eq_ignore_ascii_case(&app_lc)
+                        || l.mcp_servers_snapshot()
+                            .iter()
+                            .any(|s| s.name.eq_ignore_ascii_case(&app_lc))
                 });
             if matches_ext {
+                let has_mcp_scope = binding.scopes.iter().any(|s| s == "mcp:expose");
+                let mcp_servers: Vec<String> = if has_mcp_scope {
+                    live.as_ref()
+                        .map(|l| {
+                            l.mcp_servers_snapshot()
+                                .into_iter()
+                                .filter(|s| s.allows_role(false))
+                                .map(|s| s.name)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                let status = if live.is_some() {
+                    "online"
+                } else if ext.mode == "managed" && self.ycp.is_managed_running(&ext.id) {
+                    "starting"
+                } else {
+                    "offline"
+                };
+                let hint = if status == "starting" {
+                    "This connector is already bound and starting up. Wait briefly and check `yi_mcp` (`mcp_guide()`) or `list_connectors`."
+                } else if status == "offline" {
+                    "This connector is already bound to you, but it is currently offline. Report this status to the owner instead of offering a duplicate or bypassing it with local tools."
+                } else if !has_mcp_scope {
+                    "This connector is already bound to you, but its binding does not grant `mcp:expose` scope. Ask the owner to enable `mcp:expose` if MCP tools are needed."
+                } else if !mcp_servers.is_empty() {
+                    "This connector is already bound and online. Use `yi_mcp` (`mcp_guide` / `mcp_call`) directly instead of offering it again."
+                } else {
+                    "This connector is already bound and online (no Bot-mounted `yi_mcp` servers are currently exposed; inspect `list_connectors` or use `yi_bot` actions)."
+                };
                 return Ok(json!({
                     "offered": false,
                     "alreadyConnected": true,
                     "connectorId": ext.id,
                     "name": ext.name,
-                    "online": self.ycp.live_of(&ext.id).is_some(),
+                    "online": live.is_some(),
+                    "status": status,
+                    "hasMcpScope": has_mcp_scope,
+                    "mcpServers": mcp_servers,
+                    "hint": hint,
                 }));
             }
         }
@@ -2071,25 +2331,54 @@ impl Engine {
                             "scopes": b.scopes,
                         })
                     });
-                let live = self.ycp.live_of(&e.id);
+                let live = if e.enabled { self.ycp.live_of(&e.id) } else { None };
+                let status = if !e.enabled {
+                    "disabled"
+                } else if live.is_some() {
+                    "online"
+                } else if e.mode == "managed" && self.ycp.is_managed_running(&e.id) {
+                    "starting"
+                } else {
+                    "offline"
+                };
                 let capabilities = live
                     .as_ref()
                     .map(|l| l.capabilities.clone())
                     .unwrap_or_default();
-                let mcp_servers: Vec<String> = live
+                let mcp_snapshot = live
                     .as_ref()
-                    .map(|l| l.mcp_servers_snapshot().into_iter().map(|s| s.name).collect())
+                    .map(|l| l.mcp_servers_snapshot())
                     .unwrap_or_default();
-                json!({
+                let mcp_servers: Vec<String> = mcp_snapshot.iter().map(|s| s.name.clone()).collect();
+                let mcp_server_details: Vec<Value> = mcp_snapshot
+                    .into_iter()
+                    .map(|s| json!({ "name": s.name, "description": s.description, "mount": s.mount }))
+                    .collect();
+                let health = live.as_ref().and_then(|l| {
+                    let st = l.health_state.lock().unwrap().trim().to_string();
+                    let dt = l.health_detail.lock().unwrap().trim().to_string();
+                    if st.is_empty() || st == "ok" {
+                        None
+                    } else {
+                        Some(json!({ "state": st, "detail": dt }))
+                    }
+                });
+                let mut item = json!({
                     "id": e.id,
                     "name": e.name,
                     "mode": e.mode,
                     "enabled": e.enabled,
                     "online": live.is_some(),
+                    "status": status,
                     "capabilities": capabilities,
                     "mcpServers": mcp_servers,
+                    "mcpServerDetails": mcp_server_details,
                     "binding": my_binding,
-                })
+                });
+                if let Some(h) = health {
+                    item["health"] = h;
+                }
+                item
             })
             .collect();
         let instances: Vec<Value> = self

@@ -598,6 +598,7 @@ impl Engine {
 
         let sop = t.spec["sop"].as_str().and_then(|id| c.sop_by_id(id)).filter(|s| s.enabled);
         let memories = self.store.memories_for_task(&c.id, "local", &t.workspace).unwrap_or_default();
+        let connectors = self.connector_summaries_for(c, true);
         let branch = worktree.as_ref().and_then(|w| w["branch"].as_str());
         let env = prompt::TaskEnv {
             mode: &mode,
@@ -606,6 +607,7 @@ impl Engine {
             branch,
             sop,
             memories: &memories,
+            connectors: &connectors,
         };
         let task_prompt = prompt::task_prompt_for(c, Some(&env));
         let events: Vec<EventRow> = t.event_ids.iter().filter_map(|id| self.store.event(id).ok()).collect();
@@ -837,6 +839,7 @@ impl Engine {
 
         let sop = t.spec["sop"].as_str().and_then(|id| c.sop_by_id(id)).filter(|s| s.enabled);
         let memories = self.store.memories_for_task(&c.id, "local", &t.workspace).unwrap_or_default();
+        let connectors = self.connector_summaries_for(c, true);
         let env = prompt::TaskEnv {
             mode: "worktree",
             cwd: &wt_path,
@@ -844,6 +847,7 @@ impl Engine {
             branch: branch.as_deref(),
             sop,
             memories: &memories,
+            connectors: &connectors,
         };
         let task_prompt = prompt::task_prompt_for(c, Some(&env));
         let task_agent = super::session_agent_id(&t.spec)

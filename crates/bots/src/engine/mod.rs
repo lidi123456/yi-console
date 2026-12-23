@@ -23,7 +23,7 @@ use crate::backend::DaemonBackend;
 use crate::builtin::{self, BuiltinHandle, APP_INSTANCE};
 use crate::config::BotConfig;
 use crate::guides::ConnectorGuide;
-use crate::prompt::{self, ConnectorSummary};
+use crate::prompt::{self, ConnectorSummary, McpServerSummary};
 use crate::store::{SessionRef, Store};
 use crate::ycp::protocol::{BindingView, InboxEvent};
 use crate::ycp::{YcpGateway, DEFAULT_PORT};
@@ -140,6 +140,8 @@ pub(super) struct BotRt {
     pub(super) memory_sha: Option<String>,
     /// Known disk baseline of `MEMORY.md` before the current turn (for anti-silent-delete restoration).
     pub(super) memory_baseline: Option<String>,
+    /// Last synced SHA-256 of the Bot's live bound connectors & MCP servers snapshot (zero-restart hot reload).
+    pub(super) connectors_sha: Option<String>,
     pub(super) routine_due: HashMap<String, (String, i64)>,
 }
 
@@ -159,6 +161,9 @@ pub struct Engine {
     pub(super) look_around_running: Mutex<HashSet<String>>,
     pub(super) adopting_sessions: Mutex<HashSet<String>>,
     pub(super) cleaning_bots: Mutex<HashSet<String>>,
+    /// Deferred `<connector-connected>` wakes waiting for a newly started managed connector's
+    /// initial YCP `initialize` handshake (connector_id -> Vec<(bot_id, connector_name)>).
+    pub(super) pending_connect_notifies: Mutex<HashMap<String, Vec<(String, String)>>>,
     pub(in crate::engine) auth_sessions: auth::AuthSessionManager,
     tick_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
@@ -212,6 +217,7 @@ impl Engine {
             look_around_running: Mutex::new(HashSet::new()),
             adopting_sessions: Mutex::new(HashSet::new()),
             cleaning_bots: Mutex::new(HashSet::new()),
+            pending_connect_notifies: Mutex::new(HashMap::new()),
             auth_sessions: auth::AuthSessionManager::default(),
             tick_stop: Mutex::new(None),
         })
@@ -292,6 +298,7 @@ impl Engine {
         for h in handles {
             h.stop();
         }
+        self.pending_connect_notifies.lock().unwrap().clear();
         self.auth_sessions.cancel_all();
         self.ycp.stop_all();
     }
@@ -369,6 +376,10 @@ impl Engine {
     }
 
     pub(super) fn connector_summaries(&self, c: &BotConfig) -> Vec<ConnectorSummary> {
+        self.connector_summaries_for(c, false)
+    }
+
+    pub(super) fn connector_summaries_for(&self, c: &BotConfig, is_task: bool) -> Vec<ConnectorSummary> {
         let mut out = vec![];
         let mut seen = HashSet::new();
         let builtins = self.store.builtin_instances().unwrap_or_default();
@@ -381,24 +392,82 @@ impl Engine {
                 continue;
             }
             let Some(ext) = externals.iter().find(|e| e.id == b.connector_id) else { continue };
-            let live = self.ycp.live_of(&ext.id);
-            let caps = live.as_ref().map(|l| l.capabilities.clone()).unwrap_or_default();
-            let mcp_servers = if b.scopes.iter().any(|s| s == "mcp:expose") {
+            let live = if ext.enabled { self.ycp.live_of(&ext.id) } else { None };
+            let has_mcp_scope = b.scopes.iter().any(|s| s == "mcp:expose");
+            let status = if !ext.enabled {
+                "disabled"
+            } else if live.is_some() {
+                "online"
+            } else if ext.mode == "managed" && self.ycp.is_managed_running(&ext.id) {
+                "starting"
+            } else {
+                "offline"
+            };
+            let mut mcp_servers: Vec<McpServerSummary> = if has_mcp_scope {
                 live.as_ref()
-                    .map(|l| l.mcp_servers_snapshot().into_iter().map(|s| s.name).collect())
+                    .map(|l| {
+                        l.mcp_servers_snapshot()
+                            .into_iter()
+                            .filter(|s| s.allows_role(is_task))
+                            .map(|s| McpServerSummary {
+                                name: s.name,
+                                description: helpers::truncate(s.description.trim(), 160),
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default()
             } else {
                 vec![]
+            };
+            mcp_servers.sort_by(|a, b| a.name.cmp(&b.name));
+            // Read local manifest.json at most once (only when offline/disabled/starting or lacking MCP server descriptions).
+            let manifest_meta = if live.is_none() || mcp_servers.is_empty() {
+                read_manifest_meta(&ext.manifest_dir)
+            } else {
+                None
+            };
+            let mut caps = live
+                .as_ref()
+                .map(|l| l.capabilities.clone())
+                .unwrap_or_else(|| {
+                    manifest_meta
+                        .as_ref()
+                        .map(|m| m.capabilities.clone())
+                        .unwrap_or_default()
+                });
+            caps.sort();
+            caps.dedup();
+            let (health_state, health_detail) = live
+                .as_ref()
+                .map(|l| {
+                    let hs = l.health_state.lock().unwrap().trim().to_string();
+                    let hd = l.health_detail.lock().unwrap().trim().to_string();
+                    if hs.is_empty() || hs == "ok" {
+                        (None, None)
+                    } else {
+                        (Some(hs), (!hd.is_empty()).then(|| helpers::truncate(&hd, 160)))
+                    }
+                })
+                .unwrap_or((None, None));
+            let description = if mcp_servers.is_empty() {
+                manifest_meta.and_then(|m| m.description)
+            } else {
+                None
             };
             let has_guide = live.as_ref().and_then(|l| l.prompt_hint.as_ref()).is_some();
             out.push(ConnectorSummary {
                 id: ext.id.clone(),
                 name: ext.name.clone(),
                 kind: format!("external:{}", ext.mode),
-                online: live.is_some(),
+                status: status.into(),
                 capabilities: caps,
                 mcp_servers,
                 has_guide,
+                has_binding: true,
+                has_mcp_scope,
+                health_state,
+                health_detail,
+                description,
             });
         }
 
@@ -412,26 +481,57 @@ impl Engine {
                     id: bi.id.clone(),
                     name: bi.name.clone(),
                     kind: format!("builtin:{}", bi.connector_id),
-                    online: bi.enabled,
+                    status: if bi.enabled { "online" } else { "disabled" }.into(),
                     capabilities: vec!["inbox".into()],
                     mcp_servers: vec![],
                     has_guide: true,
+                    has_binding: false,
+                    has_mcp_scope: false,
+                    health_state: None,
+                    health_detail: None,
+                    description: None,
                 });
             } else if let Some(ext) = externals.iter().find(|e| &e.id == id) {
-                let live = self.ycp.live_of(&ext.id);
-                let caps = live.as_ref().map(|l| l.capabilities.clone()).unwrap_or_default();
+                let live = if ext.enabled { self.ycp.live_of(&ext.id) } else { None };
+                let status = if !ext.enabled {
+                    "disabled"
+                } else if live.is_some() {
+                    "online"
+                } else if ext.mode == "managed" && self.ycp.is_managed_running(&ext.id) {
+                    "starting"
+                } else {
+                    "offline"
+                };
+                let manifest_meta = read_manifest_meta(&ext.manifest_dir);
+                let mut caps = live
+                    .as_ref()
+                    .map(|l| l.capabilities.clone())
+                    .unwrap_or_else(|| {
+                        manifest_meta
+                            .as_ref()
+                            .map(|m| m.capabilities.clone())
+                            .unwrap_or_default()
+                    });
+                caps.sort();
+                caps.dedup();
                 let has_guide = live.as_ref().and_then(|l| l.prompt_hint.as_ref()).is_some();
                 out.push(ConnectorSummary {
                     id: ext.id.clone(),
                     name: ext.name.clone(),
                     kind: format!("external:{}", ext.mode),
-                    online: live.is_some(),
+                    status: status.into(),
                     capabilities: caps,
                     mcp_servers: vec![],
                     has_guide,
+                    has_binding: false,
+                    has_mcp_scope: false,
+                    health_state: None,
+                    health_detail: None,
+                    description: manifest_meta.and_then(|m| m.description),
                 });
             }
         }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
 
@@ -472,7 +572,7 @@ impl Engine {
     }
 
     pub(super) fn bot_prompt(&self, c: &BotConfig) -> String {
-        prompt::bot_prompt(c, &self.connector_summaries(c))
+        prompt::bot_prompt(c)
     }
 
     pub(super) fn link(&self, c: &BotConfig, role: &str, task_id: Option<&str>) -> Value {
@@ -639,9 +739,55 @@ impl Engine {
             rt.sops_due = true;
             rt.soul_sha = None;
             rt.memory_sha = None;
+            rt.connectors_sha = None;
         }
         self.clear_sops_synced(bot_id);
+        self.clear_connectors_synced(bot_id);
         Ok(sref)
+    }
+
+    pub(super) fn connectors_prev_synced_digest(&self, bot_id: &str, sid: &str) -> Option<String> {
+        let key = format!("bot:{bot_id}");
+        let prev = self
+            .store
+            .kv_get(&key, "bot_connectors_synced")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())?;
+        if prev["sessionId"].as_str() != Some(sid) {
+            return None;
+        }
+        prev["digest"].as_str().map(str::to_string)
+    }
+
+    pub(super) fn mark_connectors_synced(&self, bot_id: &str, sid: &str, digest: &str, count: usize) {
+        let key = format!("bot:{bot_id}");
+        let val = json!({
+            "sessionId": sid,
+            "digest": digest,
+            "count": count,
+        });
+        let _ = self
+            .store
+            .kv_set(&key, "bot_connectors_synced", Some(&val.to_string()));
+    }
+
+    pub(super) fn clear_connectors_synced(&self, bot_id: &str) {
+        let _ = self.store.kv_set(&format!("bot:{bot_id}"), "bot_connectors_synced", None);
+    }
+
+    /// Flush any deferred `<connector-connected>` wakeups for `connector_id` once its YCP
+    /// `initialize` handshake lands (or on fallback timeout).
+    pub(crate) fn flush_connector_connected_notifies(&self, connector_id: &str) {
+        let waiters = self
+            .pending_connect_notifies
+            .lock()
+            .unwrap()
+            .remove(connector_id)
+            .unwrap_or_default();
+        for (bot_id, connector_name) in waiters {
+            self.notify_bot_connector_connected(&bot_id, connector_id, &connector_name);
+        }
     }
 
     pub(super) fn sops_digest(sops: &[crate::config::Sop]) -> String {
@@ -763,8 +909,10 @@ impl Engine {
                     rt.sops_due = true;
                     rt.soul_sha = None;
                     rt.memory_sha = None;
+                    rt.connectors_sha = None;
                 }
                 self.clear_sops_synced(&b.config.id);
+                self.clear_connectors_synced(&b.config.id);
             }
         }
     }
@@ -908,6 +1056,39 @@ impl Engine {
         }
         id.to_string()
     }
+}
+
+pub(super) struct ManifestMeta {
+    pub(super) id: String,
+    pub(super) group: String,
+    pub(super) name: String,
+    pub(super) capabilities: Vec<String>,
+    pub(super) description: Option<String>,
+}
+
+/// Read metadata from a connector's local `manifest.json` (rejecting symlinks and oversized files)
+/// so offline/starting connectors remain descriptive and matchable by canonical app id/group.
+pub(super) fn read_manifest_meta(manifest_dir: &str) -> Option<ManifestMeta> {
+    let dir = manifest_dir.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(dir).join("manifest.json");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let mf = serde_json::from_str::<crate::ycp::protocol::ConnectorManifest>(&raw).ok()?;
+    let desc = mf.description.trim();
+    let description = (!desc.is_empty()).then(|| helpers::truncate(desc, 180));
+    Some(ManifestMeta {
+        id: mf.id,
+        group: mf.group,
+        name: mf.name,
+        capabilities: mf.capabilities,
+        description,
+    })
 }
 
 /// Resolve the canonical AI agent identifier (`"claude"`, `"acp:foo"`, …) from a `SessionInfo` JSON object,

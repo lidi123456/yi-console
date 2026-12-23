@@ -14,6 +14,18 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use yi_proto::{error_codes, AppError};
 
+struct BotSyncPrefix {
+    text: String,
+    prev_soul_sha: Option<String>,
+    applied_soul_sha: Option<String>,
+    prev_mem_sha: Option<String>,
+    applied_mem_sha: Option<String>,
+    prev_conn_sha: Option<String>,
+    applied_conn_sha: Option<String>,
+    conn_changed: bool,
+    conn_count: usize,
+}
+
 impl Engine {
     pub(super) fn push(&self, bot_id: &str, text: String, wake: bool) {
         self.push_item(bot_id, Inbox::note(text, wake, TurnTrust::External));
@@ -167,12 +179,13 @@ impl Engine {
     fn build_bot_sync_prefix(
         &self,
         row: &crate::store::BotRow,
+        sid: &str,
         notes_due: bool,
         memories_due: bool,
         sops_due: bool,
         sops_updates: &[String],
         update_baselines: bool,
-    ) -> (String, Option<String>, Option<String>, Option<String>, Option<String>) {
+    ) -> BotSyncPrefix {
         let mut out = String::new();
         let mut prev_soul_sha: Option<String> = None;
         let mut applied_soul_sha: Option<String> = None;
@@ -265,6 +278,40 @@ impl Engine {
             }
         }
 
+        // Live bound connectors & exposed `yi_mcp` servers hot-sync via SHA-256 fingerprint (zero CLI restart).
+        // Uses persisted `bot_connectors_synced` across daemon restarts so unbinding the last connector
+        // before the next turn still notifies the resumed session.
+        let conn_summaries = self.connector_summaries(&row.config);
+        let conn_count = conn_summaries.len();
+        let conn_body = prompt::format_connectors_for_bot(&conn_summaries);
+        let conn_sha = crate::memory_files::sha256_hex(&prompt::connectors_fingerprint_input(&conn_summaries));
+        let persisted_conn_sha = self.connectors_prev_synced_digest(&row.config.id, sid);
+        let (prev_conn_sha, effective_prev_conn_sha, conn_changed) = {
+            let mut bots = self.bots.lock().unwrap();
+            let rt = bots.entry(row.config.id.clone()).or_default();
+            let in_mem = rt.connectors_sha.clone();
+            let effective = in_mem.clone().or(persisted_conn_sha);
+            let changed = effective.as_deref() != Some(conn_sha.as_str());
+            rt.connectors_sha = Some(conn_sha.clone());
+            (in_mem, effective, changed)
+        };
+        let applied_conn_sha = Some(conn_sha);
+        if conn_changed {
+            if effective_prev_conn_sha.is_none() {
+                if !conn_body.is_empty() {
+                    out.push_str(&format!("<connectors>\n{conn_body}\n</connectors>\n\n"));
+                }
+            } else if conn_body.is_empty() {
+                out.push_str(
+                    "<connectors-updated>\n[YiConsole: live bound connectors updated — no external or built-in connectors are currently bound to this Bot.]\n</connectors-updated>\n\n",
+                );
+            } else {
+                out.push_str(&format!(
+                    "<connectors-updated>\n{conn_body}\n</connectors-updated>\n\n"
+                ));
+            }
+        }
+
         if sops_due {
             let body = prompt::format_sops_for_bot(&row.config.sops);
             if !body.is_empty() {
@@ -276,13 +323,17 @@ impl Engine {
                 out.push_str("\n\n");
             }
         }
-        (
-            out.trim_end().to_string(),
+        BotSyncPrefix {
+            text: out.trim_end().to_string(),
             prev_soul_sha,
             applied_soul_sha,
             prev_mem_sha,
             applied_mem_sha,
-        )
+            prev_conn_sha,
+            applied_conn_sha,
+            conn_changed,
+            conn_count,
+        }
     }
 
     pub(super) async fn send_owner_message(
@@ -331,8 +382,10 @@ impl Engine {
                     rt.sops_due = true;
                     rt.soul_sha = None;
                     rt.memory_sha = None;
+                    rt.connectors_sha = None;
                 }
                 self.clear_sops_synced(bot_id);
+                self.clear_connectors_synced(bot_id);
             }
             return r;
         }
@@ -367,15 +420,15 @@ impl Engine {
             (notes_due, memories_due, rt_sops_due, sops_due, extracted, update_baselines)
         };
         let update_texts: Vec<String> = sops_updates.iter().map(|i| i.text.clone()).collect();
-        let (prefix, prev_soul_sha, applied_soul_sha, prev_memory_sha, applied_mem_sha) =
-            self.build_bot_sync_prefix(&row, notes_due, memories_due, sops_due, &update_texts, update_baselines);
+        let sync =
+            self.build_bot_sync_prefix(&row, sid, notes_due, memories_due, sops_due, &update_texts, update_baselines);
         let synced_sops = sops_due || !sops_updates.is_empty();
-        let mut msg = if prefix.is_empty() {
+        let mut msg = if sync.text.is_empty() {
             json!({"sessionId": sid, "text": text, "queue": queue})
         } else {
             json!({
                 "sessionId": sid,
-                "text": format!("{prefix}\n\n{text}"),
+                "text": format!("{}\n\n{text}", sync.text),
                 "queue": queue,
                 "origin": "bot-owner",
             })
@@ -398,6 +451,11 @@ impl Engine {
                 if synced_sops {
                     self.mark_sops_synced(bot_id, sid, &row.config.sops);
                 }
+                if sync.conn_changed {
+                    if let Some(ref sha) = sync.applied_conn_sha {
+                        self.mark_connectors_synced(bot_id, sid, sha, sync.conn_count);
+                    }
+                }
                 Ok(())
             }
             Err(e) => {
@@ -407,11 +465,14 @@ impl Engine {
                 rt.memories_due |= memories_due;
                 rt.sops_due |= rt_sops_due;
                 // Only roll back SHAs if no concurrent edit/reset invalidated them while awaiting RPC.
-                if applied_soul_sha.is_some() && rt.soul_sha == applied_soul_sha {
-                    rt.soul_sha = prev_soul_sha;
+                if sync.applied_soul_sha.is_some() && rt.soul_sha == sync.applied_soul_sha {
+                    rt.soul_sha = sync.prev_soul_sha;
                 }
-                if applied_mem_sha.is_some() && rt.memory_sha == applied_mem_sha {
-                    rt.memory_sha = prev_memory_sha;
+                if sync.applied_mem_sha.is_some() && rt.memory_sha == sync.applied_mem_sha {
+                    rt.memory_sha = sync.prev_mem_sha;
+                }
+                if sync.applied_conn_sha.is_some() && rt.connectors_sha == sync.applied_conn_sha {
+                    rt.connectors_sha = sync.prev_conn_sha;
                 }
                 let mut back = sops_updates;
                 back.append(&mut rt.inbox);
@@ -541,8 +602,9 @@ impl Engine {
             (send_now, notes_due, memories_due, rt_sops_due, sops_due, has_sops_update, extra_updates, trust)
         };
 
-        let (mut text, prev_soul_sha, applied_soul_sha, prev_memory_sha, applied_mem_sha) =
-            self.build_bot_sync_prefix(&row, notes_due, memories_due, sops_due, &extra_updates, true);
+        let sync =
+            self.build_bot_sync_prefix(&row, &s.session_id, notes_due, memories_due, sops_due, &extra_updates, true);
+        let mut text = sync.text;
         if !text.is_empty() {
             text.push_str("\n\n");
         }
@@ -560,6 +622,8 @@ impl Engine {
             && !text.starts_with("<notes>")
             && !text.starts_with("<soul-updated>")
             && !text.starts_with("<memories>")
+            && !text.starts_with("<connectors>")
+            && !text.starts_with("<connectors-updated>")
             && !text.starts_with("<sops>")
             && !text.starts_with("<sops-updated");
         let mut msg = json!({"sessionId": s.session_id, "text": text.trim_end()});
@@ -587,11 +651,14 @@ impl Engine {
                     rt.notes_due |= notes_due;
                     rt.memories_due |= memories_due;
                     rt.sops_due |= rt_sops_due;
-                    if applied_soul_sha.is_some() && rt.soul_sha == applied_soul_sha {
-                        rt.soul_sha = prev_soul_sha;
+                    if sync.applied_soul_sha.is_some() && rt.soul_sha == sync.applied_soul_sha {
+                        rt.soul_sha = sync.prev_soul_sha;
                     }
-                    if applied_mem_sha.is_some() && rt.memory_sha == applied_mem_sha {
-                        rt.memory_sha = prev_memory_sha;
+                    if sync.applied_mem_sha.is_some() && rt.memory_sha == sync.applied_mem_sha {
+                        rt.memory_sha = sync.prev_mem_sha;
+                    }
+                    if sync.applied_conn_sha.is_some() && rt.connectors_sha == sync.applied_conn_sha {
+                        rt.connectors_sha = sync.prev_conn_sha;
                     }
                     rt.turn_trust = TurnTrust::Owner;
                     rt.turn_events.clear();
@@ -616,6 +683,11 @@ impl Engine {
         }
         if send_ok && (sops_due || had_sops_update || !extra_updates.is_empty()) {
             self.mark_sops_synced(bot_id, &s.session_id, &row.config.sops);
+        }
+        if send_ok && sync.conn_changed {
+            if let Some(ref sha) = sync.applied_conn_sha {
+                self.mark_connectors_synced(bot_id, &s.session_id, sha, sync.conn_count);
+            }
         }
         for id in &run_ids {
             if let Ok(mut r) = self.store.run(id) {
@@ -687,6 +759,7 @@ impl Engine {
                     rt.sending = false;
                     rt.soul_sha = None;
                     rt.memory_sha = None;
+                    rt.connectors_sha = None;
                     rt.turn_trust = TurnTrust::Owner;
                     rt.turn_events.clear();
                     rt.turn_runs.clear();
@@ -697,6 +770,7 @@ impl Engine {
                     rt.turn_connector_offers = 0;
                     rt.turn_look_around = false;
                     drop(bots);
+                    self.clear_connectors_synced(&b.config.id);
                     self.changed();
                 }
             }
@@ -794,6 +868,7 @@ impl Engine {
                     rt.sops_due = true;
                     rt.soul_sha = None;
                     rt.memory_sha = None;
+                    rt.connectors_sha = None;
                     compacted_to_idle = true;
                 }
             }
@@ -829,6 +904,7 @@ impl Engine {
         }
         if compacted_to_idle {
             self.clear_sops_synced(bot_id);
+            self.clear_connectors_synced(bot_id);
         }
         if let Some(trust) = ended_trust {
             self.reconcile_bot_memory_after_turn(bot_id, trust);
